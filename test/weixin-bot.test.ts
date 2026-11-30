@@ -1,6 +1,7 @@
 // 微信渠道的收发流程：假的 agent 驱动 + 本地假 iLink 服务，走真的 HTTP 客户端，不连真微信。
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { createCipheriv, createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -25,6 +26,7 @@ const fake = {
   sendResp: (() => ({ ret: 0, message_id: 7500000000000000001n.toString() })) as () => object | string,
   updatesResp: undefined as object | undefined,
 };
+const cdnFiles = new Map<string, Buffer>();
 let lastCursor = "";
 
 const server = http.createServer((req, res) => {
@@ -35,6 +37,11 @@ const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://x");
     requests.push({ path: url.pathname + url.search, headers: req.headers, body: raw ? JSON.parse(raw) : undefined });
     const json = (v: object | string) => res.end(typeof v === "string" ? v : JSON.stringify(v));
+    if (url.pathname.startsWith("/cdn/")) {
+      const data = cdnFiles.get(url.searchParams.get("encrypted_query_param") ?? url.pathname);
+      res.writeHead(data ? 200 : 404);
+      return res.end(data);
+    }
     switch (url.pathname) {
       case "/ilink/bot/get_bot_qrcode":
         return json({ qrcode: "qr1", qrcode_img_content: "https://liteapp.weixin.qq.com/q/qr1" });
@@ -61,6 +68,7 @@ const server = http.createServer((req, res) => {
 await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 process.env.AGENT_LOFT_ILINK_BASE_URL = base;
+process.env.AGENT_LOFT_ILINK_CDN_BASE_URL = base + "/cdn";
 
 const { hub } = await import("../src/core/hub.js");
 const { interactions } = await import("../src/core/interactions.js");
@@ -72,7 +80,7 @@ const login = await import("../src/channels/weixin/login.js");
 const { weixinEvents } = await import("../src/channels/weixin/events.js");
 const { parseIlinkJson } = await import("../src/channels/weixin/client.js");
 const fmt = await import("../src/channels/weixin/format.js");
-import type { AgentDriver, AgentEvents, InteractionHost, InteractionOutcome } from "../src/core/types.js";
+import type { UserInput, AgentDriver, AgentEvents, InteractionHost, InteractionOutcome } from "../src/core/types.js";
 
 loadConfig();
 
@@ -80,6 +88,7 @@ const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 const outcomes: InteractionOutcome[] = [];
 const LONG = Array.from({ length: 6 }, (_, i) => `第${i}段`.padEnd(3700, "字")).join("\n");
 let sessionSeq = 0;
+const driverInputs: UserInput[] = [];
 let slowReply: Promise<void> | undefined;
 const histories = new Map<string, import("../src/core/types.js").HistoryMessage[]>();
 
@@ -99,6 +108,7 @@ function fakeDriver(): AgentDriver {
         sessionId: undefined,
         send(input) {
           queue = queue.then(async () => {
+            driverInputs.push(input);
             events.onSessionId(sessionId);
             histories.get(sessionId)!.push({ role: "user", text: input.text });
             events.onStep("tool", "🔧 做点什么");
@@ -390,11 +400,65 @@ test("相邻的 uint64 编号不会被当成重投", async () => {
   await until(() => sends().length >= before + 2, "两条都处理");
 });
 
-test("语音用微信转好的文字；图片这类先告诉用户不支持", async () => {
+test("语音用微信转好的文字；视频提示到网页上发", async () => {
   say("", { item_list: [{ type: 3, voice_item: { text: "语音内容" } }] });
   await until(() => sentTexts().includes("收到：语音内容"), "语音转文字");
-  say("", { item_list: [{ type: 2 }] });
-  await until(() => sentTexts().at(-1)!.includes("暂时只能处理文字和语音"), "不支持的提示");
+  say("", { item_list: [{ type: 5 }] });
+  await until(() => sentTexts().at(-1)!.includes("视频请到网页上发"), "不支持的提示");
+});
+
+test("图片、文件和文字一起到达专家：解密、保留文件名、隔离会话", async () => {
+  const { uploadKeyOf } = await import("../src/core/uploads.js");
+  const secret = Buffer.from("0123456789abcdef");
+  const encrypt = (data: Buffer) => {
+    const cipher = createCipheriv("aes-128-ecb", secret, null);
+    return Buffer.concat([cipher.update(data), cipher.final()]);
+  };
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  const doc = Buffer.from("微信文件内容");
+  cdnFiles.set("/cdn/photo", encrypt(png));
+  cdnFiles.set("f+/=", encrypt(doc));
+  const media = { encrypt_query_param: "f+/=", aes_key: Buffer.from(secret.toString("hex")).toString("base64") };
+  say("", { item_list: [
+    { type: 2, image_item: { aeskey: secret.toString("hex"), media: { full_url: base + "/cdn/photo", aes_key: "ignored" } } },
+    { type: 1, text_item: { text: "请看这两个附件" } },
+    { type: 4, file_item: { file_name: "../说明.txt", len: String(doc.length), md5: createHash("md5").update(doc).digest("hex"), media } },
+  ] });
+  await until(() => sentTexts().includes("收到：请看这两个附件"), "图文和文件交给专家");
+  const files = driverInputs.at(-1)!.attachments;
+  assert.deepEqual(files.map((f) => f.kind), ["image", "file"]);
+  assert.equal(files[0]!.mediaType, "image/png");
+  assert.equal(files[1]!.name, "说明.txt");
+  assert.deepEqual(files.map((f) => fs.readFileSync(f.path)), [png, doc]);
+  assert.ok(files.every((f) => uploadKeyOf(f.path) === key));
+  assert.ok(requests.filter((r) => r.path.startsWith("/cdn/")).every((r) => !r.headers.authorization));
+
+  // 微信也可能给明文图片，或者给 base64(raw key)，单发附件就能触发一轮。
+  cdnFiles.set("/cdn/plain", png);
+  const before = driverInputs.length;
+  say("", { item_list: [{ type: 2, image_item: { media: { full_url: base + "/cdn/plain" } } }] });
+  say("", { item_list: [{ type: 4, file_item: { media: { ...media, aes_key: secret.toString("base64") } } }] });
+  await until(() => driverInputs.length === before + 2, "两条纯附件消息");
+  assert.deepEqual(driverInputs.slice(before).map((i) => fs.readFileSync(i.attachments[0]!.path)), [png, doc]);
+});
+
+test("附件失败不投递残缺消息，不保留已下载的部分，不请求陌生地址", async () => {
+  const { uploadsDirFor } = await import("../src/core/uploads.js");
+  const dir = uploadsDirFor(key);
+  const files = fs.readdirSync(dir).sort();
+  cdnFiles.set("/cdn/partial", Buffer.from("89504e470d0a1a0a", "hex"));
+  const inputs = driverInputs.length;
+  say("", { item_list: [
+    { type: 1, text_item: { text: "对比两张图" } },
+    { type: 2, image_item: { media: { full_url: base + "/cdn/partial" } } },
+    { type: 2, image_item: { media: { full_url: "http://127.0.0.1/private" } } },
+  ] });
+  await until(() => sentTexts().at(-1)!.includes("缺少有效的微信附件地址"), "下载失败提示");
+  say("", { item_list: [{ type: 4, file_item: { len: "999999999", media: { full_url: base + "/cdn/toolarge", aes_key: Buffer.alloc(16).toString("base64") } } }] });
+  await until(() => sentTexts().at(-1)!.includes("50 MB"), "超限提示");
+  assert.ok(!requests.some((r) => r.path === "/cdn/toolarge"));
+  assert.deepEqual(fs.readdirSync(dir).sort(), files);
+  assert.equal(driverInputs.length, inputs);
 });
 
 test("授权：回数字处理，发别的话不算放行；网页上处理了微信不再多话", async () => {

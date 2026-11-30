@@ -92,10 +92,14 @@ async function request<T>(url: string, init: RequestInit, label: string, timeout
   return parseIlinkJson<T>(raw);
 }
 
+export type WeixinMedia = { full_url?: string; encrypt_query_param?: string; aes_key?: string };
+
 export type WeixinMessageItem = {
   type?: number;
   text_item?: { text?: string };
   voice_item?: { text?: string };
+  image_item?: { media?: WeixinMedia; aeskey?: string };
+  file_item?: { media?: WeixinMedia; file_name?: string; len?: string; md5?: string };
 };
 
 export type WeixinMessage = {

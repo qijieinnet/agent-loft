@@ -7,6 +7,7 @@
 //     这里自己数着：长回复分段，发不完的等用户回「继续」，这条入站又会把额度补回来；
 //   - 大约 24 小时没收到用户消息后，微信会拒绝发送（ret=-2），所以微信不是可靠的提醒渠道。
 //     发不出去、或者接口受理了却没给 message_id，都要在 Web 上说一声，并走系统推送。
+import type { SavedAttachment } from "../../core/types.js";
 import { config } from "../../core/config.js";
 import { Dedup } from "../../core/dedup.js";
 import { hub, type EventEnvelope } from "../../core/hub.js";
@@ -20,13 +21,14 @@ import {
   approvalPrompt,
   commandReplyText,
   currentQuestion,
-  inboundText,
+  parseInbound,
   parseApproval,
   parseQuestionAnswer,
   questionPrompt,
   splitText,
   toWeixinText,
 } from "./format.js";
+import { receiveAttachments } from "./media.js";
 import { weixinEvents } from "./events.js";
 import { ensureWeixinConversation } from "./conversation.js";
 
@@ -244,13 +246,13 @@ export class WeixinBot {
 
   private async handleInbound(msg: WeixinMessage): Promise<void> {
     const user = this.user;
-    if (!user) return;
-    const { text, unsupported } = inboundText(msg);
+    if (!user || this.stop_.signal.aborted) return;
+    const { text, attachments, unsupported } = parseInbound(msg);
     if (unsupported) {
-      this.say("暂时只能处理文字和语音（语音要微信能转成文字）。图片、文件、视频请到网页上发。");
+      this.say("这类消息暂时处理不了。可以发文字、图片、文件或微信能转成文字的语音。视频请到网页上发。");
       return;
     }
-    if (!text) return;
+    if (!text && !attachments.length) return;
 
     const allowed = await ensureWeixinConversation(user.id);
     if (!allowed) {
@@ -258,7 +260,8 @@ export class WeixinBot {
       return;
     }
 
-    const command = parseCommand(text);
+    const key = this.key;
+    const command = attachments.length ? { kind: "chat" as const, text } : parseCommand(text);
     if (command.kind !== "chat") {
       const reply = await hub.command(this.key, command, {
         allowedAgents: allowed,
@@ -274,11 +277,23 @@ export class WeixinBot {
       return;
     }
 
-    if (this.answerPrompt(text)) return;
+    if (!attachments.length && this.answerPrompt(text)) return;
 
-    if (this.pendingChunks.length > 0 && text === "继续") {
+    if (!attachments.length && this.pendingChunks.length > 0 && text === "继续") {
       this.enqueueSend(() => this.sendRound());
       return;
+    }
+
+    let saved: SavedAttachment[] = [];
+    if (attachments.length) {
+      try {
+        saved = await receiveAttachments(key, attachments, this.stop_.signal, () => !!this.user && this.key === key && !getConversation(key)?.hidden);
+      } catch (err) {
+        if (this.user && !this.stop_.signal.aborted) {
+          this.say(`附件接收失败：${errText(err)}。请重新发送这条消息。`);
+        }
+        return;
+      }
     }
 
     // 回了别的话，上一条没看完的就不再接着发了（网页上有完整内容）
@@ -286,7 +301,7 @@ export class WeixinBot {
       this.pendingChunks = [];
     });
     this.lastOrigin = ORIGIN.channel;
-    hub.send(this.key, { text, attachments: [] }, { ...ORIGIN, channelId: user.id });
+    hub.send(key, { text, attachments: saved }, { ...ORIGIN, channelId: user.id });
     void this.startTyping();
   }
 
