@@ -1,25 +1,39 @@
-// 微信这边只有文字：把回复、授权请求、提问和命令结果都画成纯文本，把数字回复解析回来。
+// 微信回复使用文字：把回复、授权请求、提问和命令结果都画成纯文本，把数字回复解析回来。
 import { albumsToText } from "../../core/albums.js";
 import { chartsToTables } from "../../core/charts.js";
 import type { CommandReply } from "../../core/hub.js";
 import type { Interaction } from "../../core/interactions.js";
 import type { ApprovalDecision } from "../../core/types.js";
-import type { WeixinMessage } from "./client.js";
+import type { WeixinMedia, WeixinMessage } from "./client.js";
 
 /** 官方插件的单条上限是 4000。留点余量，分段提示接在最后一段后面 */
 export const CHUNK_LIMIT = 3800;
 
-const ITEM_TEXT = 1;
-const ITEM_VOICE = 3;
+export type InboundAttachment = {
+  kind: "image" | "file";
+  media?: WeixinMedia;
+  imageKey?: string;
+  name?: string;
+  len?: string;
+  md5?: string;
+};
 
-/** 入站消息里的文字：文字项，或者微信给语音转好的文字。其它类型 unsupported=true */
-export function inboundText(msg: WeixinMessage): { text: string; unsupported: boolean } {
+export function parseInbound(msg: WeixinMessage) {
+  const text: string[] = [];
+  const attachments: InboundAttachment[] = [];
   const items = msg.item_list ?? [];
   for (const item of items) {
-    if (item.type === ITEM_TEXT && item.text_item?.text != null) return { text: String(item.text_item.text).trim(), unsupported: false };
-    if (item.type === ITEM_VOICE && item.voice_item?.text) return { text: String(item.voice_item.text).trim(), unsupported: false };
+    if (item.type === 1 || item.type === 3) {
+      const part = item.type === 1 ? item.text_item?.text : item.voice_item?.text;
+      if (part?.trim()) text.push(part.trim());
+    } else if (item.type === 2) {
+      attachments.push({ kind: "image", media: item.image_item?.media, imageKey: item.image_item?.aeskey });
+    } else if (item.type === 4) {
+      const file = item.file_item;
+      attachments.push({ kind: "file", media: file?.media, name: file?.file_name, len: file?.len, md5: file?.md5 });
+    }
   }
-  return { text: "", unsupported: items.length > 0 };
+  return { text: text.join("\n"), attachments, unsupported: items.length > 0 && !text.length && !attachments.length };
 }
 
 /** 回复正文：图表换成表格、相册换成摘要；微信发不了 Markdown 图片，只留说明文字 */
