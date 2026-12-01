@@ -10,7 +10,7 @@ import { openConversation } from "./messages.js";
 import { changeCwd } from "./conv-actions.js";
 import { convExpert, expertChoices, findExpert } from "./experts.js";
 import { modelPicker } from "./model-picker.js";
-import { capOfAccess, FULL_WARNING, minPermission, PERMISSIONS, permissionsUpTo } from "../lib/permission.js";
+import { capOfAccess, fullWarningFor, permissionDescription, minPermission, PERMISSIONS, permissionsUpTo } from "../lib/permission.js";
 
 // ---------- 定时任务页 ----------
 // 到点让 agent 按提示词干活，结果回到一条对话里；「有需要才提醒」时由 agent 判断这次要不要打扰你。
@@ -517,7 +517,7 @@ export function openTaskForm(task, preset) {
     fill(
       permission,
       h("option", { value: "", selected: !permissionValue }, "默认（Claude 逐次询问，Codex 按沙箱设置）"),
-      levels.map((l) => h("option", { value: l, selected: l === permissionValue }, `${PERMISSIONS[l].label}：${PERMISSIONS[l].desc}`)),
+      levels.map((l) => h("option", { value: l, selected: l === permissionValue }, `${PERMISSIONS[l].label}：${permissionDescription(findExpert(expert.value)?.engine, l)}`)),
     );
     permissionHint.textContent =
       permission.value === "full" ? "⚠️ 到点无人值守地执行，不会询问任何操作。提示词要写清楚，只给信得过的任务用。" : "需要授权时会推送给你，没人处理就按拒绝。";
@@ -543,7 +543,7 @@ export function openTaskForm(task, preset) {
     const label = PERMISSIONS[info.permission]?.label ?? "默认";
     const levels = info.max ? permissionsUpTo(info.max, info.expert?.engine) : [];
     if (!info.locked && levels.length > 1) {
-      convPermission = h("select", { class: "task-conv-permission" }, levels.map((l) => h("option", { value: l, selected: l === info.permission }, `${PERMISSIONS[l].label}：${PERMISSIONS[l].desc}`)));
+      convPermission = h("select", { class: "task-conv-permission" }, levels.map((l) => h("option", { value: l, selected: l === info.permission }, `${PERMISSIONS[l].label}：${permissionDescription(info.expert?.engine, l)}`)));
     }
     fill(
       convBox,
@@ -624,7 +624,7 @@ export function openTaskForm(task, preset) {
     const convLevel = convPermission?.value;
     const convInfo = dedicated ? null : convTargetInfo(target.value, task);
     const convLevelChanged = !!convLevel && convLevel !== convInfo?.permission;
-    if (convLevelChanged && convLevel === "full" && !(await confirmDialog(FULL_WARNING))) return;
+    if (convLevelChanged && convLevel === "full" && !(await confirmDialog(fullWarningFor(convInfo?.expert?.engine)))) return;
     const fresh = context.value === "fresh";
     if (
       task?.freshContext &&

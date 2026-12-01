@@ -61,8 +61,16 @@ function fakeDriver(id: string): AgentDriver {
               const outcome = await host({ kind: "approval", title: "需要授权：Bash", detail: "rm -rf x", alwaysLabel: "总是允许" });
               outcomes.push(outcome);
             }
-            events.onText(`${id} 收到：${input.text}`);
-            events.onResult({ text: `${id} 收到：${input.text}`, durationMs: 10 });
+            let reply = `${id} 收到：${input.text}`;
+            if (id === "agy" && input.text === "AGY 测试选择题") {
+              const { answerForm } = await import("../src/agents/agy/questions.js");
+              const response = await answerForm({ mode: "form", requestedSchema: { type: "object", properties: {
+                fruit: { type: "string", title: "选一种水果", oneOf: [{ title: "梨", const: "pear-2" }] },
+              } } }, host);
+              reply = JSON.stringify(response);
+            }
+            events.onText(reply);
+            events.onResult({ text: reply, durationMs: 10 });
           })();
         },
         interrupt: async () => {},
@@ -517,6 +525,48 @@ test("机器人直接勾选共享专家：绑定后默认使用、限制命令�
     delete bot.cfg.experts;
     delete bot.cfg.defaultExpert;
     Object.assign(bot.cfg, legacy);
+  }
+});
+
+test("Antigravity 允许绑定人私聊，群聊不能挂载他的 Web 对话", async () => {
+  const { config, saveConfig } = await import("../src/core/config.js");
+  const { createUser } = await import("../src/core/users.js");
+  const { createLinkCode } = await import("../src/core/feishu-links.js");
+  hub.registerDriver(fakeDriver("agy"));
+  const user = createUser({ name: "agy-owner", role: "admin", password: "password-agy" });
+  const original = structuredClone(config());
+  const selection = bot.cfg.experts;
+  const cfg = structuredClone(original);
+  Object.assign(cfg.agents.agy, { enabled: true, owner: user.id });
+  saveConfig(cfg);
+  const dm = "oc_agy_dm";
+  try {
+    bot.cfg.experts = ["agy"];
+    await message("ou_owner", "/bind " + createLinkCode(user.id).code, dm);
+    await message("ou_owner", "AGY 测试消息", dm);
+    await tick();
+    assert.ok(sent.some(e => cardText(e.body).includes("agy 收到：AGY 测试消息")));
+    await message("ou_owner", "AGY 测试选择题", dm);
+    await tick();
+    const question = sent.find(e => e.chatId === dm && e.kind === "card" && cardText(e.body).includes("选一种水果"));
+    assert.ok(question);
+    const option = (question.body as any).body.elements.flatMap((e: any) => e.columns ?? [])
+      .flatMap((c: any) => c.elements).find((b: any) => b.text?.content === "梨");
+    const response = await (bot as any).handleCardAction({ token: "agy-question", operator: { open_id: "ou_owner" },
+      context: { open_chat_id: dm, open_message_id: question.messageId }, action: { value: option.behaviors[0].value } });
+    assert.equal(response.toast.type, "success");
+    await tick();
+    assert.ok(sent.some(e => e.chatId === dm && cardText(e.body).includes("pear-2")));
+    const web = "web:agy-test";
+    hub.ensure({ key: web, channel: "web", channelId: "web", defaultAgent: "agy", owner: user.id });
+    await bot.attachTo(bot.keyOf(dm), web, "ou_owner");
+    const group = "oc_agy_group";
+    await groupMessage("ou_owner", "/web", group);
+    await assert.rejects(bot.attachTo(bot.keyOf(group), web));
+    assert.deepEqual(bot.chatsOf(web), [dm]);
+  } finally {
+    bot.cfg.experts = selection;
+    saveConfig(original);
   }
 });
 

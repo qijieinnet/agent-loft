@@ -17,7 +17,7 @@ import { config } from "../../core/config.js";
 import type { PermissionLevel } from "../../core/permission.js";
 import type { ModelInfo } from "../../core/types.js";
 import { dataDir } from "../../home.js";
-import { AcpConnection, flatOptions, initialize, type AcpSpawn, type ConfigOption } from "./acp.js";
+import { AcpConnection, flatOptions, initialize, type AcpSpawn, type ConfigOption } from "../acp/connection.js";
 
 export function dshHome(): string {
   const c = config().agents.dsh;

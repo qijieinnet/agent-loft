@@ -4,7 +4,7 @@ import { legacyOwnerId, listUsers, ownedBy, type User } from "../../core/users.j
 import type { OwnerFilter } from "./push.js";
 
 export function canSeeConv(user: User, conv: Conversation | undefined): conv is Conversation {
-  return !!conv && (conv.assistant ? conv.owner === user.id : ownedBy(user, conv.owner));
+  return !!conv && ((conv.assistant || conv.agent === "agy") ? conv.owner === user.id : ownedBy(user, conv.owner));
 }
 
 export function canSeeKey(user: User, key: string): boolean {

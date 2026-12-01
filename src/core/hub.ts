@@ -513,7 +513,7 @@ class Hub extends EventEmitter<{
     const fallback = this.defaultsCache.get(conv.agent);
     if (!fallback) this.loadDefaults(conv.agent);
     const model = peek.model ?? binding.model ?? lastRt.model ?? (defaults?.defaultModel || undefined) ?? fallback?.model;
-    const effort = peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
+    const effort = conv.agent === "agy" && peek.model ? peek.effort : peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
@@ -589,8 +589,9 @@ class Hub extends EventEmitter<{
     return [...this.drivers.values()].filter((d) => agents[d.id]?.enabled !== false);
   }
 
-  private requireDriver(agent: string): AgentDriver {
+  private requireDriver({ agent, owner }: Pick<Conversation, "agent" | "owner">): AgentDriver {
     const driver = this.drivers.get(agent);
+    if (agent === "agy" && !canUseExpert(owner, agent)) throw new Error("Antigravity 仅限绑定的个人账号使用");
     const enabled = (config().agents as Record<string, { enabled: boolean }>)[agent]?.enabled !== false;
     if (!driver || !enabled) throw new Error(`agent「${agent}」不可用（未启用或未安装）`);
     return driver;
@@ -777,7 +778,7 @@ class Hub extends EventEmitter<{
       const { agent, cwd } = conv;
       const sessionId = agentBinding(conv).sessionId;
       const driver = this.enabledAgents().find((d) => d.id === agent);
-      if (!sessionId || !driver) return info;
+      if (!sessionId || !driver || (agent === "agy" && !canUseExpert(conv.owner, agent))) return info;
       try {
         const messages = await withTimeout(driver.readHistory(sessionId, cwd), "读取会话标题", 3000);
         const first = messages.find((m) => m.role === "user" && m.text.trim());
@@ -800,7 +801,7 @@ class Hub extends EventEmitter<{
     const conv = getConversation(key);
     if (!conv) throw new Error(`会话不存在：${key}`);
     // 先检查 agent 还启用着：设置里关掉了，已经打开的会话也不能再用
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     // 撤回共享后，即使上一轮还在运行，也不能把新输入交给缓存着的会话。
     if (!canUseExpert(memoryOwnerOf(conv), conv.expert ?? conv.agent)) throw new Error("这条对话用的专家或 Agent 已删除、取消共享或未获授权。新开一个对话，换个专家吧。");
     const existing = this.live.get(key);
@@ -1234,6 +1235,21 @@ class Hub extends EventEmitter<{
       id: crypto.randomUUID(),
       queued: false,
     };
+    const steering = conv.agent === "agy" && !task && expanded === null && !input.attachments.length
+      ? /^\/steer(?:\s+([\s\S]+))?$/i.exec(input.text.trim()) : null;
+    if (steering) {
+      this.requireDriver(conv);
+      const live = this.live.get(key);
+      if (!steering[1]) throw new Error("用法：/steer 补充内容");
+      if (live?.agent !== "agy" || !live.session.steer || this.pendingOps.get(key) || this.currentTaskTurn(key)) {
+        throw new Error("当前没有可以补充指令的 AGY 对话轮次。");
+      }
+      if (interactions.listPending(key).length) throw new Error("请先处理当前的审批或提问，再补充指令。");
+      live.session.steer(steering[1]);
+      this.emitEvent(key, { ...shown, text: steering[1] });
+      touchConversation(key);
+      return;
+    }
     input = { ...input, id: shown.id };
     const by = `${origin.name ?? "用户"}以消息作答`;
     // 不阻塞的提问不等这条消息：用户另外说了话，卡就不用再答了（这条消息照常发给 agent）
@@ -1505,7 +1521,7 @@ class Hub extends EventEmitter<{
 
   /** 旧会话的记录，一个会话一段。不带 anchor：它们已经不是当前会话，不能从这里回退或分叉 */
   private async pastHistory(conv: Conversation, ids: string[] = agentBinding(conv).pastSessions ?? []): Promise<HistoryMessage[][]> {
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     const out: HistoryMessage[][] = [];
     for (const id of ids) {
       try {
@@ -1562,7 +1578,7 @@ class Hub extends EventEmitter<{
 
   private async runtimeNow(key: string): Promise<RuntimeInfo> {
     const conv = getConversation(key)!;
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     const binding = agentBinding(conv);
     let runtime: RuntimeInfo = {};
     try {
@@ -1576,7 +1592,7 @@ class Hub extends EventEmitter<{
         ? {}
         : await withTimeout(driver.defaults(), "读取默认配置").catch(() => ({}) as RuntimeInfo);
     const model = runtime.model ?? binding.model ?? (defaults?.defaultModel || undefined) ?? fallback.model;
-    const effort = runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
+    const effort = conv.agent === "agy" && runtime.model ? runtime.effort : runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
     if (runtime.model || runtime.effort) this.lastRuntime.set(key, { agent: conv.agent, runtime });
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
@@ -1615,6 +1631,8 @@ class Hub extends EventEmitter<{
 
   private async forkNow(key: string, op: SwitchOp): Promise<string> {
     const conv = getConversation(key)!;
+    const driver = this.requireDriver(conv);
+    if (!driver.capabilities.fork) return driver.label + " 不支持分叉会话。";
     const binding = agentBinding(conv);
     const current = binding.forkFrom ?? binding.sessionId;
     if (!current) return "当前还没有可分叉的会话。";
@@ -1633,7 +1651,7 @@ class Hub extends EventEmitter<{
     const conv = getConversation(key)!;
     const privateOwner = assistantSessionOwner(sessionId);
     if (privateOwner && (!conv.assistant || conv.owner !== privateOwner)) return "请在本人的私人对话里恢复这段历史。";
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     if (!(await withTimeout(driver.sessionExists(sessionId, conv.cwd), "查询会话"))) {
       return `找不到会话 ${sessionId}。\n发 /sessions 看看有哪些可恢复的。`;
     }
@@ -1659,7 +1677,7 @@ class Hub extends EventEmitter<{
     visible?: (sessionId: string) => boolean,
   ): Promise<Extract<CommandReply, { type: "sessions" }>> {
     const conv = getConversation(key)!;
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     // 要过滤的话多拿一些，滤完再截到 10 条
     const list = async (cwd: string | undefined) =>
       visible ? (await driver.listSessions(cwd, 100)).filter((s) => visible(s.id)).slice(0, 10) : driver.listSessions(cwd, 10);
@@ -1681,7 +1699,7 @@ class Hub extends EventEmitter<{
 
   private async modelsNow(key: string): Promise<Extract<CommandReply, { type: "models" }>> {
     const conv = getConversation(key)!;
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     const models = await withTimeout(driver.listModels(this.session(key)), "读取模型列表");
     const runtime = await this.runtimeNow(key);
     return {
@@ -1701,14 +1719,16 @@ class Hub extends EventEmitter<{
     await withTimeout(session.setModel(model), "切换模型");
     const fastModel = agentBinding(conv).fastModel === model ? model : undefined;
     session.setFastModel?.(fastModel);
-    updateAgentBinding(key, conv.agent, { model, fastModel });
+    const previousEffort = agentBinding(conv).effort;
+    const clearEffort = conv.agent === "agy" && previousEffort && session.peekRuntime?.().effort !== previousEffort;
+    updateAgentBinding(key, conv.agent, { model, fastModel, ...(clearEffort ? { effort: undefined } : {}) });
     this.emitEvent(key, { type: "meta" });
     return `模型已切换为 ${model}。`;
   }
 
   private async setEffortNow(key: string, effort: string): Promise<string> {
     const conv = getConversation(key)!;
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     if (!driver.capabilities.effort) return `${driver.label} 不支持切换思考程度。`;
     await withTimeout(this.session(key).setModel(undefined, effort), "切换思考程度");
     updateAgentBinding(key, conv.agent, { effort });
@@ -1805,9 +1825,9 @@ class Hub extends EventEmitter<{
     return [
       `当前权限：${PERMISSION_LABEL[this.permissionOf(conv)]}${conv.plan ? "，计划模式开着" : ""}。`,
       "",
-      "- `/permission ask`：逐次询问",
+      conv.agent === "agy" ? "- `/permission ask`：按 AGY 本机规则询问，已放行的操作可直接执行" : "- `/permission ask`：逐次询问",
       "- `/permission edit`：自动改文件",
-      ...(engineSupports(conv.agent, "auto") ? ["- `/permission auto`：自动判断（Claude 逐个判断安不安全，拿不准再问你）"] : []),
+      ...(engineSupports(conv.agent, "auto") ? ["- `/permission auto`：由当前引擎自动判断，需要确认时询问"] : []),
       "- `/permission full`：完全允许",
       "- `/permission default`：恢复默认（设置 → 助手 → 专家 → 内置 Agent 的「设置」里定的默认权限）",
       "- `/planmode on` / `/planmode off`：开关计划模式（先出方案，你批准了再动手）",
@@ -1819,6 +1839,12 @@ class Hub extends EventEmitter<{
   private permissionDone(conv: Conversation, level: PermissionLevel | undefined): string {
     const nextTurn = conv.agent === "codex" ? "下一轮起生效。" : "";
     if (!level) return `已恢复默认：${PERMISSION_LABEL[this.permissionOf(conv)]}。${nextTurn}`;
+    if (conv.agent === "agy") {
+      if (level === "full") return "已切换为「完全允许」：本会话自动同意 AGY 发来的工具审批。沙箱、本机拒绝规则和问答卡继续生效。";
+      if (level === "ask") return "已切换为「逐次询问」：按 AGY 本机规则逐次转交审批，已放行的操作可直接执行。";
+      if (level === "auto") return "已选择 AGY 自动判断模式，下一轮起生效，需要确认时会询问。";
+      if (level === "edit") return "已切换为「自动改文件」：使用 AGY 的 accept-edits 模式，其他操作按本机规则处理。";
+    }
     if (level === "full") {
       return `⚠️ 已切换为「完全允许」：agent 的操作不再询问，可以跑任意命令、改任意文件。提问和标了「调用前询问」的 MCP 照常询问；开新会话后恢复默认。${nextTurn}`;
     }
@@ -1833,7 +1859,7 @@ class Hub extends EventEmitter<{
     const conv = getConversation(key)!;
     if (conv.taskId) return "这是定时任务的专用对话，权限跟着任务走。到定时任务页面编辑这个任务来改。";
     if (level === "full" && !allowFull) return "只有管理员本人能选「完全允许」。飞书上要在私聊里、并且绑定了管理员账号。";
-    if (level && !engineSupports(conv.agent, level)) return `「${PERMISSION_LABEL[level]}」只有 Claude Code 能用。`;
+    if (level && !engineSupports(conv.agent, level)) return `「${PERMISSION_LABEL[level]}」只有 Claude Code 和 Antigravity 能用。`;
     const max = this.permissionMax(conv);
     if (level && exceedsPermission(level, max)) return `这条对话最高只能到「${PERMISSION_LABEL[max]}」（看对话的主人和专家的权限）。`;
     this.applyPermission(key, level);
@@ -2009,7 +2035,7 @@ class Hub extends EventEmitter<{
     const want = target.trim().toLowerCase();
     const hit = choices.find((c) => c.id.toLowerCase() === want) ?? choices.find((c) => c.label.toLowerCase().includes(want));
     if (!hit) return `这里没有「${target}」这个专家。可选：${choices.map((c) => c.label).join("、")}`;
-    this.requireDriver(hit.engine);
+    this.requireDriver({ agent: hit.engine, owner: conv.owner });
     if (expertIdOf(conv) === hit.id) return `当前已经是 ${hit.label}。`;
     await this.drop(key, `已换成 ${hit.label}`);
     this.markSwitched(key, op.seq);
@@ -2074,7 +2100,7 @@ class Hub extends EventEmitter<{
       return await this.switchOp(key, async (op) => {
         const conv = getConversation(key);
         if (!conv) throw new Error("会话不存在");
-        const driver = this.requireDriver(conv.agent);
+        const driver = this.requireDriver(conv);
         if (!driver.rewindTo) throw new Error(`${driver.label} 暂不支持回退`);
         const source = agentBinding(conv).sessionId;
         if (target.sessionId && target.sessionId !== source) throw new Error("会话已经变化，请刷新后重试");
@@ -2260,7 +2286,7 @@ class Hub extends EventEmitter<{
 
   private async statusNow(key: string): Promise<string> {
     const conv = getConversation(key)!;
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     const runtime = await this.runtimeNow(key);
     const extra = await withTimeout(driver.statusLines(), "读取状态").catch(() => [] as string[]);
     const memoryOwner = memoryOwnerOf(conv);
@@ -2293,7 +2319,7 @@ class Hub extends EventEmitter<{
     const main = parked ? parked.sessionId : sessionId;
     const others = parked && sessionId ? [...pastSessions, sessionId] : pastSessions;
     if (!main && !others.length) return [];
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     const past = await this.pastHistory(conv, others);
     if (!main) return past.flat();
     try {
@@ -2326,7 +2352,7 @@ class Hub extends EventEmitter<{
   async forkConversation(key: string, anchor?: string, owner?: string): Promise<string> {
     const conv = getConversation(key);
     if (!conv) throw new Error(`会话不存在：${key}`);
-    const driver = this.requireDriver(conv.agent);
+    const driver = this.requireDriver(conv);
     if (!driver.forkAt) throw new Error(`${driver.label} 不支持从这里分叉`);
     const binding = agentBinding(conv);
     // /fork 之后还没发消息：真正的内容还在原会话里。任务在临时会话里跑时，分叉的是聊天的会话
@@ -2390,7 +2416,7 @@ class Hub extends EventEmitter<{
     if (!conv) throw new Error(`会话不存在：${key}`);
     if (this.rewinding.has(key)) throw new Error("会话正在回退，请稍后再交接");
     if (expertIdOf(conv) === (target.expert ?? target.agent) && !opts.worktree) throw new Error(`这条对话已经是 ${target.label} 了`);
-    this.requireDriver(target.agent);
+    this.requireDriver({ agent: target.agent, owner: opts.owner ?? conv.owner });
     const busy = this.isBusy(key) || (this.waitingSends.get(key) ?? 0) > 0;
     if (busy && !opts.stop && !opts.worktree) throw new Error("这条对话还在回复，请确认停止后再交接");
 
@@ -2402,7 +2428,7 @@ class Hub extends EventEmitter<{
     const chat = binding.parked ?? binding;
     let messages = await withTimeout(this.history(key), "读取对话记录");
     // /fork 之后还没发消息：内容还在被分叉的会话里
-    if (!messages.length && chat.forkFrom) messages = await withTimeout(this.requireDriver(conv.agent).readHistory(chat.forkFrom, conv.cwd), "读取对话记录");
+    if (!messages.length && chat.forkFrom) messages = await withTimeout(this.requireDriver(conv).readHistory(chat.forkFrom, conv.cwd), "读取对话记录");
     if (!messages.length && !work?.unfinished.text.trim()) throw new Error("这条对话还没有可以交接的内容");
 
     let targetCwd = conv.cwd;
@@ -2530,12 +2556,12 @@ class Hub extends EventEmitter<{
         const conv = getConversation(key)!;
         const owner = memoryOwnerOf(conv);
         const all = await this.commandCatalog(conv.agent, {
-          cwd: conv.cwd,
+          owner: conv.owner, cwd: conv.cwd,
           allowedAgents: ctx.allowedAgents,
           ...(channel ? { channel } : {}),
           ...(owner && getUser(owner)?.role !== "admin" ? { member: true } : {}),
         });
-        return { type: "commands", agent: conv.agent, commands: all.filter((c) => !c.hidden && (!["claude", "codex", "workbuddy", "pi", "dsh"].includes(c.name) || ctx.allowedExperts === undefined || ctx.allowedExperts.includes(c.name))) };
+        return { type: "commands", agent: conv.agent, commands: all.filter((c) => !c.hidden && (!["claude", "codex", "workbuddy", "pi", "dsh", "agy"].includes(c.name) || ctx.allowedExperts === undefined || ctx.allowedExperts.includes(c.name))) };
       }
       case "pwd":
         return text(getConversation(key)!.cwd);
@@ -2607,11 +2633,11 @@ class Hub extends EventEmitter<{
    */
   async commandCatalog(
     agent: string,
-    opts: { cwd?: string; allowedAgents: string[]; channel?: string; member?: boolean; defaultOrder?: boolean },
+    opts: { owner?: string; cwd?: string; allowedAgents: string[]; channel?: string; member?: boolean; defaultOrder?: boolean },
   ): Promise<CommandEntry[]> {
     const driver = this.enabledAgents().find((d) => d.id === agent);
     let native: AgentCommand[] = [];
-    if (driver?.commands) {
+    if (driver?.commands && (agent !== "agy" || canUseExpert(opts.owner, agent))) {
       native = await withTimeout(driver.commands(opts.cwd), "读取命令列表").catch((err) => {
         console.error(`[${agent}] 读取命令列表失败:`, err instanceof Error ? err.message : err);
         return [];

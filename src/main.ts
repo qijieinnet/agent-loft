@@ -10,6 +10,7 @@ import { ClaudeDriver } from "./agents/claude/driver.js";
 import { CodexDriver } from "./agents/codex/driver.js";
 import { WorkBuddyDriver } from "./agents/workbuddy/driver.js";
 import { PiDriver } from "./agents/pi/driver.js";
+import { AgyDriver } from "./agents/agy/driver.js";
 import { DshDriver } from "./agents/dsh/driver.js";
 import { agentHealth } from "./agents/health.js";
 import { startFeishu, stopFeishu } from "./channels/feishu/index.js";
@@ -48,6 +49,7 @@ async function main(): Promise<void> {
   hub.registerDriver(new WorkBuddyDriver());
   hub.registerDriver(new PiDriver());
   hub.registerDriver(new DshDriver());
+  hub.registerDriver(new AgyDriver());
   if (config().agents.claude.enabled) await startDriver("claude");
   if (config().agents.codex.enabled) await startDriver("codex");
   if (config().agents.workbuddy.enabled) void startDriver("workbuddy");

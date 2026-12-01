@@ -8,7 +8,7 @@ const pages = [
   ["skills", "技能", "助手", "bolt", "安装技能 技能包 上传 共享技能 变量", () => import("./skills.js"), "skillsTab"],
   ["mcp", "MCP", "助手", "plug", "工具服务 共享 MCP 凭据 密钥", () => import("./experts.js"), "mcpTab"],
   ["usage", "用量", "对话", "clock", "Token 费用 统计 成本", () => import("./usage.js"), "usageTab"],
-  ["quota", "订阅额度查询", "对话", "bolt", "订阅额度 查询 刷新间隔", () => import("./agents.js"), "quotaTab", true],
+  ["quota", "订阅额度查询", "对话", "bolt", "订阅额度 查询 刷新间隔", () => import("./agents.js"), "quotaTab"],
   ["engines", "引擎与模型", "对话", "bolt", "换模型 引擎 实例默认模型 默认思考程度 API Key 登录 沙箱 标题 配额", () => import("./agents.js"), "agentsTab", true],
   ["sessions", "会话规则", "对话", "shield", "工作目录 工作区 闲置 超时 Claude 总是允许 白名单", () => import("./general.js"), "conversationTab", true],
   ["commands", "斜杠命令", "对话", "terminal", "斜杠命令 指令 命令列表", () => import("./commands.js"), "commandsTab", true],
@@ -23,7 +23,7 @@ const pages = [
 ];
 
 const parents = { "memory-prefs": "memory", quota: "usage", feishu: "bindings" };
-const restricted = new Set(["quota", "engines", "sessions", "commands", "feishu", "remote", "servers", "network", "users", "service"]);
+const restricted = new Set(["engines", "sessions", "commands", "feishu", "remote", "servers", "network", "users", "service"]);
 export const directory = pages.map(([id, label, group, icon, keywords, load, method, config]) => ({
   id, label, group, icon, keywords, load, method, config, parent: parents[id], admin: restricted.has(id),
 }));
@@ -49,7 +49,7 @@ export const sections = {
   account: [["devices", "登录设备", "下线设备"]],
   bindings: [["feishu", "绑定飞书", "飞书账号"]],
   "memory-prefs": [["about", "关于我", "自我介绍"], ["automatic", "自动整理与聊天历史", "以前的聊天 历史索引"]],
-  engines: [["claude", "Claude Code", "换模型 默认模型 默认思考程度"], ["codex", "Codex", "换模型 默认模型"], ["codex-sandbox", "Codex 沙箱", "沙箱权限限制"], ["codex-path", "Codex 可执行文件", "路径 CLI"], ["pi", "pi", "默认模型"], ["pi-providers", "pi 模型服务商", "API Key 订阅登录"], ["workbuddy", "WorkBuddy", "默认模型"], ["workbuddy-site", "WorkBuddy 账号站点", "腾讯 CodeBuddy"], ["dsh", "dsh", "DeepSeek Harness"], ["dsh-patch", "dsh 补丁文件", "patch"]],
+  engines: [["claude", "Claude Code", "换模型 默认模型 默认思考程度"], ["codex", "Codex", "换模型 默认模型"], ["codex-sandbox", "Codex 沙箱", "沙箱权限限制"], ["codex-path", "Codex 可执行文件", "路径 CLI"], ["pi", "pi", "默认模型"], ["pi-providers", "pi 模型服务商", "API Key 订阅登录"], ["workbuddy", "WorkBuddy", "默认模型"], ["workbuddy-site", "WorkBuddy 账号站点", "腾讯 CodeBuddy"], ["dsh", "dsh", "DeepSeek Harness"], ["agy", "Antigravity", "Google agy CLI"], ["dsh-patch", "dsh 补丁文件", "patch"]],
   sessions: [["workspace", "工作目录", "workspace"], ["approval", "授权等待时间", "授权超时"], ["allowlist", "Claude 总是允许名单", "白名单"]],
   skills: [["shared", "安装共享技能", "安装技能"], ["upload", "上传技能包", "导入技能"]],
   network: [["port", "监听端口", "改端口 端口号"], ["lan", "局域网访问", "允许局域网"]],

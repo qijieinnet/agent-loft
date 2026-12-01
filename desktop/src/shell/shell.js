@@ -2,6 +2,7 @@
 // 当前服务器正常时，面板被服务器自己的页面盖住，看不到。
 
 let state = null;
+let quotaSelection;
 const $servers = document.getElementById("servers");
 const $panel = document.getElementById("panel");
 const $usage = document.getElementById("usage");
@@ -13,6 +14,7 @@ const call = (method, ...args) => window.loft.call(method, ...args);
 
 function renderBar() {
   document.body.classList.toggle("fullscreen", !!state.fullscreen);
+  renderToolbarQuota();
   $servers.replaceChildren(
     ...state.servers.map((s) => {
       const active = s.id === state.activeId && !state.managing;
@@ -417,61 +419,42 @@ function awakePrefs(p, toggle) {
   return [toggle("keepAwake", "本机有会话在跑时不休眠", keepAwakeHint()), mode, windows, locked, lid, lidAuth];
 }
 
-/**
- * macOS 菜单栏图标上显示哪些额度条（5 小时 + 周）：「所有服务器（取最高）」一行，连着多台时每台再一行，
- * 每行 Claude / Codex 可多选。存成「服务器 id:agent」，* 是所有服务器；顺序就是这里从上到下、Claude 在前。
- * 图标上不写服务器名，只看宠物的样子分 Claude / Codex
- */
 function trayPicker(items) {
-  const AGENTS = [
-    ["claude", "Claude"],
-    ["codex", "Codex"],
-  ];
+  const selected = quotaSelection.expandItems(items);
   const lines = [["*", "所有服务器（取最高）"]];
-  if (state.servers.length > 1) for (const s of state.servers) lines.push([s.id, `${s.icon ? `${s.icon} ` : ""}${s.name}`]);
-  const order = lines.flatMap(([sid]) => AGENTS.map(([a]) => `${sid}:${a}`));
-  return h(
-    "div",
-    { class: "row" },
-    h(
-      "div",
-      { class: "grow" },
-      "菜单栏显示额度",
-      h("div", { class: "sub" }, "小宠物的身子显示 5 小时额度，下方显示周额度。只有周额度时，Codex 用圆环显示，Claude 用身子显示。都不选就只显示图标。"),
-      h(
-        "div",
-        { class: "tray-pick" },
-        lines.map(([sid, label]) =>
-          h(
-            "div",
-            { class: "tray-line" },
-            h("span", { class: "tray-label" }, label),
-            h(
-              "div",
-              { class: "pick" },
-              AGENTS.map(([agent, name]) => {
-                const key = `${sid}:${agent}`;
-                const on = items.includes(key);
-                return h(
-                  "button",
-                  {
-                    class: on ? "on" : "",
-                    "aria-pressed": String(on),
-                    onclick: () => {
-                      // 删掉的服务器留下的项顺手清掉
-                      const next = order.filter((k) => (k === key ? !on : items.includes(k)));
-                      void call("setPref", "trayItems", next);
-                    },
-                  },
-                  name,
-                );
-              }),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
+  for (const s of state.servers) {
+    if (state.servers.length > 1 || selected.some(key => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
+  }
+  return h("div", { class: "row" }, h("div", { class: "grow" }, IS_MAC ? "工具栏和菜单栏快捷显示" : "工具栏快捷显示",
+    h("div", { class: "sub" }, "选择常驻显示的额度。悬停可查看全部明细。"),
+    h("div", { class: "tray-pick" }, lines.map(([sid, label]) => {
+      const pool = sid === "*" ? state.servers : state.servers.filter(s => s.id === sid);
+      return h("div", { class: "tray-line" }, h("span", { class: "tray-label" }, label),
+        h("div", { class: "pick quota-picks" }, quotaSelection.quotaChoices(pool).map(w => {
+          const key = sid + ":" + w.key;
+          const checked = selected.includes(key);
+          return h("label", {}, h("input", { type: "checkbox", checked,
+            onchange: e => {
+              const next = new Set(quotaSelection.expandItems(state.prefs.trayItems));
+              if (e.target.checked) next.add(key);
+              else next.delete(key);
+              state.prefs.trayItems = [...next];
+              void call("setPref", "trayItems", state.prefs.trayItems);
+            } }), w.label);
+        })));
+    }))));
+}
+
+function renderToolbarQuota() {
+  const button = document.getElementById("toolbar-quota");
+  button.hidden = !state.servers.some(s => s.quotas?.length);
+  const compact = quotaSelection.compactWindows(state.servers, state.prefs.trayItems);
+  button.textContent = compact.map(w => {
+    const name = w.agent === "agy" ? "" : w.name + " ";
+    const server = w.scope === "*" ? "" : (state.servers.find(s => s.id === w.scope)?.name || w.scope) + " ";
+    return `${server}${name}${w.short} ${Math.round(w.percent)}%`;
+  }).join(" · ") || "额度";
+  button.setAttribute("aria-label", `${button.textContent}，查看全部订阅额度`);
 }
 
 /** 额度条的实心部分表示剩余还是已用 */
@@ -517,7 +500,7 @@ function renderPrefs() {
   if ((manage.quota.contains(editing) || manage.sleep.contains(editing)) && ["number", "time"].includes(editing.type)) return;
   fill(
     manage.quota,
-    IS_MAC ? trayPicker(p.trayItems) : null,
+    trayPicker(p.trayItems),
     IS_MAC ? trayBarMode(p.trayBarMode) : null,
     h("div", { class: "row" }, h("div", { class: "grow" }, "额度刷新间隔（分钟）", h("div", { class: "sub" }, PLATFORM === "linux" ? "跑完一轮时也会刷新。" : `跑完一轮、打开${TRAY_PLACE}面板时也会刷新。`)), interval),
     toggle("openAtLogin", "登录时自动启动", `启动后只在${TRAY_PLACE}，不弹窗口。`),
@@ -546,15 +529,28 @@ function flushRender() {
   render();
 }
 
-window.loft.onState((s) => {
-  state = s;
-  render();
-});
-window.loft.onShow((what) => {
-  if (what === "add") requestAnimationFrame(() => void openServerDialog(null));
-  if (what === "update") requestAnimationFrame(() => document.getElementById("update-card")?.scrollIntoView({ behavior: "smooth", block: "center" }));
-});
-window.loft.state().then((s) => {
-  state = s;
-  render();
+const toolbarQuota = document.getElementById("toolbar-quota");
+let peekTimer;
+function openToolbarQuota(peek) {
+  const { left, top, width, height } = toolbarQuota.getBoundingClientRect();
+  return call("toolbarQuota", { x: left, y: top, width, height }, peek);
+}
+toolbarQuota.onpointerenter = () => { peekTimer = setTimeout(() => openToolbarQuota(true), 250); };
+toolbarQuota.onpointerleave = () => clearTimeout(peekTimer);
+toolbarQuota.onclick = () => { clearTimeout(peekTimer); void openToolbarQuota(false); };
+
+import("../quota-selection.js").then(module => {
+  quotaSelection = module;
+  window.loft.onState((s) => {
+    state = s;
+    render();
+  });
+  window.loft.onShow((what) => {
+    if (what === "add") requestAnimationFrame(() => void openServerDialog(null));
+    if (what === "update") requestAnimationFrame(() => document.getElementById("update-card")?.scrollIntoView({ behavior: "smooth", block: "center" }));
+  });
+  window.loft.state().then((s) => {
+    state = s;
+    render();
+  });
 });

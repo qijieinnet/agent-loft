@@ -8,6 +8,17 @@ export const PERMISSIONS = {
   full: { label: "完全允许", short: "完全允许", desc: "不再询问，可以跑任意命令、改任意文件" },
 };
 
+const AGY_DESCRIPTIONS = {
+  ask: "按 AGY 本机规则询问。已放行的文件操作和命令可直接执行",
+  edit: "使用 AGY 的自动改文件模式，其余操作按本机规则处理",
+  auto: "使用 AGY 的自动判断模式，需要确认的操作仍会询问",
+  full: "自动同意 AGY 发来的工具审批，沙箱和本机拒绝规则仍生效",
+};
+
+export function permissionDescription(agent, level) {
+  return (agent === "agy" && AGY_DESCRIPTIONS[level]) || PERMISSIONS[level].desc;
+}
+
 /** 能设成默认的级别（完全允许只对一次任务说，不能默认） */
 export const DEFAULT_LEVELS = ["ask", "edit", "auto"];
 
@@ -22,9 +33,9 @@ export function minPermission(a, b) {
   return PERMISSION_ORDER[Math.min(PERMISSION_ORDER.indexOf(a), PERMISSION_ORDER.indexOf(b))];
 }
 
-/** 自动判断只有 Claude 有 */
+/** Claude 和 Antigravity 支持自动判断 */
 export function engineSupports(agent, level) {
-  return level !== "auto" || agent === "claude";
+  return level !== "auto" || agent === "claude" || agent === "agy";
 }
 
 /** 不超过 max、这个引擎认的级别。agent 不给就不按引擎筛 */
@@ -47,3 +58,9 @@ export const FULL_WARNING = {
   confirmText: "完全允许",
   danger: true,
 };
+
+
+export function fullWarningFor(agent) {
+  return agent === "agy" ? { ...FULL_WARNING, sub: AGY_DESCRIPTIONS.full,
+    message: "此会话仍会显示问答卡。配置为调用前询问的 MCP 会跳过加载。" } : FULL_WARNING;
+}

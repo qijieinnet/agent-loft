@@ -168,6 +168,7 @@ export type TokenUsage = { input: number; cacheRead: number; cacheWrite: number;
 export type QuotaInfo = {
   plan?: string;
   windows: {
+    id?: string;
     /** 完整名称，如「5 小时」「7 天（Opus）」 */
     label: string;
     /** 紧凑显示用，如「5h」「7d」 */
@@ -310,6 +311,8 @@ export type InterruptOptions = { keepQueue?: boolean; first?: UserInput };
 export interface AgentSession {
   readonly sessionId: string | undefined;
   send(input: UserInput): void;
+  /** 把指令补充到当前轮，不产生独立的结果或队列项。 */
+  steer?(text: string): void;
   /** 仅移除尚未开始的指定输入，不中断当前回复 */
   cancelQueued?(input: UserInput): boolean;
   interrupt(opts?: InterruptOptions): Promise<void>;

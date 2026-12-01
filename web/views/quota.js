@@ -101,30 +101,61 @@ function quotaLevel(p) {
   return p >= 90 ? "danger" : p >= 75 ? "warn" : "";
 }
 
+function availableQuotas() {
+  if (!S.quotaEnabled) return [];
+  return (quotaState.data ?? []).filter(q => q.agent !== "agy" || S.agents.some(a => a.id === "agy" && a.enabled && a.allowed));
+}
+
+const preferenceKey = () => `loft.quota.compact.${S.user?.id ?? ""}`;
+function compactPrefs() {
+  try { return JSON.parse(localStorage.getItem(preferenceKey())) || {}; } catch { return {}; }
+}
+const windowKey = (q, w) => JSON.stringify([q.agent, w.id ?? w.short]);
+const selected = (prefs, q, w, i) => prefs[windowKey(q, w)] ?? (i < 2);
+
+function updatePicker(box, list, prefs) {
+  const signature = JSON.stringify(list.map(q => [q.agent, q.label, q.windows.map(w => [w.id, w.short, w.label])]));
+  if (box.dataset.windows === signature) return;
+  box.dataset.windows = signature;
+  fill(box, list.some(q => q.windows.length) ? list.map(q => q.windows.map((w, i) => {
+    const input = h("input", { type: "checkbox", checked: selected(prefs, q, w, i), onchange: () => {
+      localStorage.setItem(preferenceKey(), JSON.stringify({ ...compactPrefs(), [windowKey(q, w)]: input.checked }));
+      renderQuota();
+    } });
+    return h("label", { class: "check" }, input, `${q.label} · ${w.label}`);
+  })) : h("small", {}, S.quotaEnabled ? "尚未读到可显示的额度" : "服务器已关闭额度查询"));
+}
+
+export function compactQuotaSettings() {
+  const box = h("div", { id: "quota-compact-settings" });
+  updatePicker(box, availableQuotas(), compactPrefs());
+  return h("div", { class: "section" }, h("h4", {}, "侧边栏快捷显示"),
+    h("p", { class: "muted" }, "选择常驻显示的额度。悬停或用键盘聚焦时可查看全部明细。"), box);
+}
+
 export function renderQuota() {
+  const list = availableQuotas();
+  const prefs = compactPrefs();
+  const picker = document.getElementById("quota-compact-settings");
+  if (picker) updatePicker(picker, list, prefs);
   if (!ui.quota) return;
-  const list = S.quotaEnabled ? (quotaState.data ?? []) : [];
   if (ui.sideBottom) ui.sideBottom.hidden = list.length === 0;
   if (list.length === 0) return fill(ui.quota);
-  const rows = list.map((q) =>
-    h(
-      "div",
-      { class: `quota-row${q.reached ? " reached" : ""}` },
-      agentIcon(q.agent, "agent-icon quota-icon"),
-      q.windows.slice(0, 2).map((w) =>
-        h(
-          "span",
-          { class: `quota-cell ${quotaLevel(w.percent)}` },
+  const rows = [];
+  for (const q of list) {
+    const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
+    for (let i = 0; i < windows.length; i += 2) {
+      rows.push(h("div", { class: `quota-row${q.reached ? " reached" : ""}` },
+        agentIcon(q.agent, "agent-icon quota-icon"),
+        windows.slice(i, i + 2).map(w => h("span", { class: `quota-cell ${quotaLevel(w.percent)}` },
           h("span", { class: "q-label" }, w.short),
           h("span", { class: "q-bar" }, h("i", { style: { width: `${Math.max(2, Math.min(100, w.percent))}%` } })),
-          h("span", { class: "q-pct" }, `${Math.round(w.percent)}%`),
-        ),
-      ),
-    ),
-  );
+          h("span", { class: "q-pct" }, `${Math.round(w.percent)}%`)))));
+    }
+  }
   const tip = h(
     "div",
-    { class: "quota-tip" },
+    { class: "quota-tip", id: "quota-detail", role: "tooltip" },
     list.map((q) =>
       h(
         "div",
@@ -145,5 +176,5 @@ export function renderQuota() {
     ),
     h("div", { class: "qt-foot" }, `${relTime(quotaState.at)}更新 · 点击刷新`),
   );
-  fill(ui.quota, h("button", { class: "quota-btn", onclick: () => void loadQuota() }, rows), tip);
+  fill(ui.quota, h("button", { class: "quota-btn", "aria-label": "订阅额度，点击刷新", "aria-describedby": "quota-detail", onclick: () => void loadQuota() }, rows.length ? rows : "额度"), tip);
 }

@@ -36,7 +36,7 @@ export function diagnose(err: unknown): Diagnosis {
   if (text === "interrupted" || text.includes("cancelled") || text.includes("aborted")) {
     return { kind: "turn_aborted", chatMessage: "这一轮已中断。", consoleHint: raw };
   }
-  if (text.includes("dsh 进程退出")) {
+  if (text.includes("acp 进程退出")) {
     return { kind: "unknown", chatMessage: `dsh 进程意外退出了，这一轮没有完成。再发一次会自动重新拉起。\n${raw.slice(0, 300)}`, consoleHint: raw };
   }
   return { kind: "unknown", chatMessage: `dsh 出错了：${raw.slice(0, 300)}`, consoleHint: raw };

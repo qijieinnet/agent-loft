@@ -532,7 +532,9 @@ button.conv-group:hover {
 .quota-tip {
   position: absolute;
   left: 0;
-  bottom: calc(100% + 8px);
+  bottom: 100%;
+  max-height: 72vh;
+  overflow-y: auto;
   width: 310px;
   max-width: calc(100vw - 24px);
   padding: 10px 12px;
@@ -553,7 +555,9 @@ button.conv-group:hover {
   z-index: 20;
 }
 
-.quota:hover .quota-tip {
+.quota:hover .quota-tip,
+.quota:focus-within .quota-tip {
+  pointer-events: auto;
   opacity: 1;
   visibility: visible;
   transform: none;
@@ -833,3 +837,5 @@ button.conv-group:hover {
 .sidebar-edit-grip:active {
   cursor: grabbing;
 }
+
+#quota-compact-settings .check { display: flex; align-items: center; min-height: 44px; }

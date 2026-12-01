@@ -3,7 +3,7 @@
 // 用临时配置目录启动，检查自己的几个界面真的画得出来、没有脚本报错：
 // 首次启动向导 → 点「只连接其他服务器」→ 设置页的各个区块 → 用量汇总 → 菜单栏面板。
 // 这些界面是普通脚本拼的，没有类型检查，改坏了只会表现成「一片空白、点什么都没反应」。
-import { app, BaseWindow, Menu, webContents } from "electron";
+import { app, BaseWindow, BrowserWindow, Menu, webContents } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -185,19 +185,24 @@ export async function runSmoke({ openPopover }) {
     junk = junkIn(await pop.executeJavaScript("document.body.innerText"));
     if (junk) return fail(`菜单栏面板里有渲染残渣：「${junk}」`);
 
-    if (isMac) {
+    {
       const servers = [{ id: "qnap", quotas: [{ agent: "codex", windows: [{ short: "7d", percent: 2 }] }] }];
       const bars = quotaBars(servers, ["qnap:codex"]);
       if (bars.length !== 1 || bars[0].ring !== 98) return fail("只有周额度时应显示剩余 98% 的 Codex 圆环");
-      const image = await renderQuotaImage(bars);
+      const image = await renderQuotaImage([...bars, { agent: "agy", mark: "3P 7d", body: 30 }]);
       if (!image || image.isEmpty()) return fail("只有周额度时 Codex 菜单栏圆环没有画出来");
     }
 
     // 冷启动：页面先连一个还没监听的端口，服务稍后启动，应该自动恢复并挂回窗口。
+    let signedIn = false;
     const delayed = http.createServer((req, res) => {
       if (req.url === "/api/me") {
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ authed: false }));
+        res.end(JSON.stringify({ authed: signedIn }));
+      } else if (req.url.startsWith("/api/")) {
+        res.setHeader("Content-Type", "application/json");
+        const windows = ["G 5h", "G 7d", "3P 5h", "3P 7d"].map((short, i) => ({ short, label: short, id: String(i), percent: i * 10 }));
+        res.end(JSON.stringify({ quotas: [{ agent: "agy", label: "Antigravity", windows }] }));
       } else {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end('<!doctype html><meta charset="utf-8"><title>启动重试测试</title><p>服务端已启动</p>');
@@ -221,6 +226,18 @@ export async function runSmoke({ openPopover }) {
     const loaded = webContents.getAllWebContents().find((wc) => wc.getURL() === `${delayedUrl}/`);
     if (!loaded || !(await loaded.executeJavaScript('document.body.innerText.includes("服务端已启动")'))) return fail("自动重试后没有加载服务端页面");
     if (!BaseWindow.getAllWindows().some((w) => w.contentView.children.some((v) => v.webContents === loaded))) return fail("自动重试成功后页面没有显示在窗口里");
+    signedIn = true;
+    await js('window.loft.call("refresh")');
+    await until(() => js('!document.querySelector("#toolbar-quota").hidden'), "登录后出现工具栏额度");
+    await js('window.loft.call("manage")');
+    await until(() => js('!!document.querySelector(".quota-picks input")'), "快捷额度设置");
+    const pick = '[...document.querySelectorAll(".quota-picks label")].find(el => el.textContent === "Antigravity · 3P 7d").querySelector("input")';
+    await js(pick + ".click()");
+    await until(() => js('document.querySelector("#toolbar-quota").textContent === "3P 7d 30%"'), "工具栏只显示已选窗口");
+    await js(pick + ".click()");
+    await until(() => js('document.querySelector("#toolbar-quota").textContent === "额度"'), "清空后保留工具栏入口");
+    await js('document.querySelector("#toolbar-quota").dispatchEvent(new Event("pointerenter"))');
+    await until(() => BrowserWindow.fromWebContents(pop)?.isVisible() && pop.executeJavaScript('document.querySelectorAll(".quota-row").length === 4'), "悬停显示全部四个窗口");
     delayed.close();
 
     await sleep(500);

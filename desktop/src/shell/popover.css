@@ -13,7 +13,7 @@
 }
 
 body {
-  overflow: hidden;
+  overflow-y: auto;
 }
 /* Windows：没有毛玻璃，窗口不透明，自己铺底色、画一圈细边 */
 html:not(.os-darwin) body {

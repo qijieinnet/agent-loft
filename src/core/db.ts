@@ -139,6 +139,11 @@ CREATE TABLE IF NOT EXISTS history_meta (
   data TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agy_questions (
+  owner TEXT NOT NULL, session_id TEXT NOT NULL, tool_id TEXT NOT NULL, card TEXT NOT NULL,
+  PRIMARY KEY (owner, session_id, tool_id)
+);
+
 CREATE TABLE IF NOT EXISTS footers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,

@@ -1,4 +1,4 @@
-// 一条会话 ↔ 一个常驻的 `dsh --profile acp` 进程（见 acp.ts 开头为什么不共用进程）。
+// 一条会话 ↔ 一个常驻的 `dsh --profile acp` 进程。
 //
 // 消息先在本地排队，上一轮的 session/prompt 返回了才发下一条 —— 停止时排着的能一起丢掉（和 Claude 一样）。
 // 权限级别、计划模式、追加的系统提示都是启动参数：运行中改了，闲下来就关掉进程，下一条消息带着会话 id 重拉（session/resume）。
@@ -8,11 +8,7 @@
 //   - 调用 MCP 前询问：dsh 的授权只管沙箱越界，拦不住 MCP 调用，所以设成「调用前询问」的 MCP 不挂
 //   - 逐字流式：dsh 一条助手消息说完才推过来
 //   - 每轮 token 用量：一轮结束后从会话记录里加出来（history.ts 的 lastTurnUsage）
-import { RICH_REPLY_LINES } from "../../core/expert-prompt.js";
-import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
 import type { PermissionLevel } from "../../core/permission.js";
-import { codexSkillLines } from "../../core/skill-runtime.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import type {
   AgentEvents,
   AgentSession,
@@ -26,70 +22,11 @@ import type {
 import { describeAttachments } from "../../core/uploads.js";
 import { summarize } from "../claude/session.js";
 import { TodoTracker } from "../claude/todos.js";
-import { AcpConnection, initialize, type ConfigOption, type McpServer, type PermissionOutcome, type PermissionRequest, type SessionUpdate } from "./acp.js";
+import { appendPrompt, mcpServersOf } from "../acp/context.js";
+import { AcpConnection, initialize, type ConfigOption, type PermissionOutcome, type PermissionRequest, type SessionUpdate } from "../acp/connection.js";
 import { lastTurnUsage, readEvents, sessionFile } from "./history.js";
 import { launchSpec, modelsOf, modelValueOf, modeOf, runtimeOf } from "./sdk.js";
 import { describeDshStep, todoName } from "./steps.js";
-import { resolveCommand } from "./which.js";
-
-/** 计划模式：dsh 的计划模式 ACP 切不了，用只读沙箱 + 提示词代替 */
-const PLAN_LINES = [
-  "## 计划模式（agent-loft）",
-  "",
-  "现在是计划模式：只读、只出方案。可以读文件、搜索、跑只读命令来摸清情况，但不要改任何文件、不要提交，也不要申请越过沙箱。",
-  "把完整方案（目标、要改哪些地方、步骤、风险、怎么验证）写在回复里，然后停下来等用户批准；用户关掉计划模式后才动手。",
-];
-
-/** 内置专家追加在 dsh 原装提示后面的：回复格式、记忆、技能说明、这里用不了的工具 */
-export function appendPrompt(opts: SessionOptions): string {
-  return [
-    RICH_REPLY_LINES.join("\n"),
-    "ask_user_question 工具在这里用不了（没有提问界面）：需要用户拿主意时，直接在回复里问，然后结束这一轮。",
-    opts.memory?.prompt,
-    opts.memoPrompt,
-    codexSkillLines(opts.skills).join("\n"),
-    opts.plan ? PLAN_LINES.join("\n") : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function pairs(rec: Record<string, string> | undefined): { name: string; value: string }[] {
-  return Object.entries(rec ?? {}).map(([name, value]) => ({ name, value }));
-}
-
-/** 记忆 / 定时任务 / 技能 MCP，加上个人选的 MCP。返回挂上的和没挂的（「调用前询问」、SSE、找不到命令） */
-export function mcpServersOf(opts: SessionOptions): { servers: McpServer[]; skipped: string[] } {
-  const servers: McpServer[] = [];
-  const skipped: string[] = [];
-  const stdio = (name: string, spec: { command: string; args: string[]; env?: Record<string, string> }) =>
-    servers.push({ name, command: spec.command, args: spec.args, env: pairs(spec.env) });
-  if (opts.memory) stdio(MEMORY_MCP_NAME, memoryMcpSpawn(opts.memory.userId, "dsh", { search: !!opts.memory.search, ...(opts.memory.convKey ? { convKey: opts.memory.convKey } : {}) }));
-  if (opts.tasks) {
-    stdio(TASKS_MCP_NAME, tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "dsh"));
-    stdio(SKILLS_MCP_NAME, skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "dsh"));
-    stdio(MEMOS_MCP_NAME, memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "dsh"));
-  }
-  const builtin = opts.builtinMcp;
-  for (const [name, spec] of Object.entries(builtin?.mcp ?? {})) {
-    if (builtin!.askMcp.includes(name) || spec.type === "sse") {
-      skipped.push(name);
-      continue;
-    }
-    if (spec.type === "http") {
-      servers.push({ type: "http", name, url: spec.url, headers: pairs(spec.headers) });
-      continue;
-    }
-    // ACP 要求绝对路径
-    const command = resolveCommand(spec.command, spec.env?.PATH);
-    if (!command) {
-      skipped.push(name);
-      continue;
-    }
-    stdio(name, { command, args: spec.args, env: spec.env });
-  }
-  return { servers, skipped };
-}
 
 function settle(outcome: { settlement: string }): "allow" | "session" | "deny" {
   if (outcome.settlement === "allow-session") return "session";

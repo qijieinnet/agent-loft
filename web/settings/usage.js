@@ -80,7 +80,7 @@ export async function usageTab(panel) {
   let unit = "month";
   let anchor = new Date();
   const box = h("div", { class: "section usage-stats" });
-  fill(panel, box, isAdmin() ? h("button", { class: "btn", onclick: () => ui.settings.selectTab("quota") }, "订阅额度查询") : null);
+  fill(panel, box, h("button", { class: "btn", onclick: () => ui.settings.selectTab("quota") }, "订阅额度查询"));
 
   const render = async () => {
     const period = periodOf(unit, anchor);

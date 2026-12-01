@@ -15,66 +15,9 @@ const SCALE = 2;
 // OpenAI 的 Blossom 标志：https://openai.com/brand/
 const CHATGPT_MARK = new URL("../assets/chatgpt-blossom-black.svg", import.meta.url);
 
-/** @typedef {{ agent: "codex", ring: number } | { agent: string, body: number, week?: number }} QuotaBar */
+/** @typedef {{ agent: "codex", ring: number } | { agent: string, body: number, week?: number, mark?: string }} QuotaBar */
 
-/** 有宠物外形的 agent（形状在 draw 里） */
-const PETS = ["claude", "codex"];
-
-/** 一台服务器上某个 agent 某个窗口（5h / 7d）的已用百分比。Claude 按模型分的窗口叫「7d Opus」之类，只要总的那个 */
-function usedOf(server, agent, short) {
-  let best;
-  for (const q of server.quotas ?? []) {
-    if (q.agent !== agent) continue;
-    const w = q.windows?.find((x) => x.short === short);
-    if (w && Number.isFinite(w.percent)) best = Math.max(best ?? 0, w.percent);
-  }
-  return best;
-}
-
-/** 这些服务器里用得最多的那个（0~100 的整数）；都没查到是 undefined */
-function maxUsed(servers, agent, short) {
-  let best;
-  for (const s of servers) {
-    const p = usedOf(s, agent, short);
-    if (p !== undefined) best = Math.max(best ?? 0, p);
-  }
-  return best === undefined ? undefined : Math.round(Math.max(0, Math.min(100, best)));
-}
-
-/** 「serverId:agent」，serverId 是 * 表示所有服务器合起来 */
-export const ALL_SERVERS = "*";
-
-/**
- * 按设置里选的项（顺序照选的来）挑出要画的额度，body / week / ring 是各条的实心比例（0~100）。
- *   「*:claude」：所有服务器的 Claude 取用得最多的（多半是同一个账号）：宁可提醒早一点。
- *   「<id>:claude」：只看那台服务器。
- * 只有周额度时，Codex 用圆环、Claude 用身子显示；两个窗口都没有时跳过。
- * @param {{ id: string, quotas?: { agent: string, windows?: { short: string, percent: number }[] }[] }[]} servers
- * @param {string[]} items
- * @param {"remaining" | "used"} mode 实心是剩余额度还是已用额度
- * @returns {QuotaBar[]}
- */
-export function quotaBars(servers, items, mode = "remaining") {
-  const fill = (used) => (used === undefined || mode === "used" ? used : 100 - used);
-  const out = [];
-  for (const item of items) {
-    const i = item.lastIndexOf(":");
-    const sid = item.slice(0, i);
-    const agent = item.slice(i + 1);
-    if (!PETS.includes(agent)) continue;
-    const pool = sid === ALL_SERVERS ? servers : servers.filter((s) => s.id === sid);
-    const session = fill(maxUsed(pool, agent, "5h"));
-    const week = fill(maxUsed(pool, agent, "7d"));
-    const body = session ?? week;
-    if (body === undefined) continue;
-    if (agent === "codex" && session === undefined) {
-      out.push({ agent, ring: body });
-      continue;
-    }
-    out.push({ agent, body, ...(session !== undefined && week !== undefined ? { week } : {}) });
-  }
-  return out;
-}
+export { quotaBars } from "./quota-selection.js";
 
 let painter = null;
 
@@ -187,6 +130,14 @@ async function draw(bars, height, scale, logoData) {
     const x0 = PAD + i * (W + GAP);
     if ("ring" in b) {
       drawRing(x0, b.ring);
+      return;
+    }
+    if (b.mark) {
+      ctx.font = `bold ${px(8)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillText(b.mark, px(x0 + W / 2), px(11), px(W));
+      pill(x0, WEEK);
+      dim(x0, WEEK[0], WEEK[0] + WEEK[2], WEEK[1], WEEK[1] + WEEK[3], b.body);
       return;
     }
     const pet = PETS[b.agent];

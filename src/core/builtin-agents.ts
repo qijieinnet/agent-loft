@@ -53,7 +53,7 @@ export function builtinAgentDefaults(owner: string): Defaults {
     mcp: stored?.[engine]?.mcp ?? (admin ? null : []),
     permission: storedPermission(stored?.[engine]?.permission, engine, admin),
   });
-  return { claude: defaults("claude"), codex: defaults("codex"), workbuddy: defaults("workbuddy"), pi: defaults("pi"), dsh: defaults("dsh") };
+  return { claude: defaults("claude"), codex: defaults("codex"), workbuddy: defaults("workbuddy"), pi: defaults("pi"), dsh: defaults("dsh"), agy: defaults("agy") };
 }
 
 function selection(value: unknown, what: string): string[] | null {
@@ -98,7 +98,7 @@ export function setBuiltinAgentDefaults(owner: string, patch: unknown): Defaults
     if (p.permission !== undefined) {
       if (p.permission !== null && !(DEFAULT_PERMISSION_LEVELS as readonly unknown[]).includes(p.permission)) throw new Error("默认权限只能是逐次询问、自动改文件或自动判断");
       const level = p.permission as PermissionLevel | null;
-      if (level && !engineSupports(engine, level)) throw new Error("「自动判断」只有 Claude Code 能用");
+      if (level && !engineSupports(engine, level)) throw new Error("「自动判断」只有 Claude Code 和 Antigravity 能用");
       if (level === "auto" && user.role !== "admin") throw new Error("只有管理员能把「自动判断」设成默认");
       current.permission = level;
     }

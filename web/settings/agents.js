@@ -1,13 +1,14 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { copyText } from "../lib/markdown.js";
-import { desktopQuota, S, ui } from "../state.js";
+import { compactQuotaSettings } from "../views/quota.js";
+import { desktopQuota, isAdmin, S, ui } from "../state.js";
 import { defaultEntryName, usableAgents } from "../views/topbar.js";
 import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
-const ENGINE_LABEL = { claude: "Claude Code", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh（DeepSeek）" };
+const ENGINE_LABEL = { claude: "Claude Code", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", agy: "Antigravity", dsh: "dsh（DeepSeek）" };
 const ENGINES = Object.keys(ENGINE_LABEL);
 const WORKBUDDY_SITES = [
   ["workbuddy", "WorkBuddy（www.workbuddy.cn，用本机的 WorkBuddy 桌面版）"],
@@ -293,6 +294,11 @@ export function agentsTab(cfg, page, section) {
       piCustomSection(),
     );
   }
+  let agyPath;
+  if (engine === "agy") {
+    agyPath = h("input", { value: settings.path || "agy" });
+    config.append(field("agy 可执行文件", agyPath, "先在服务器用 agy acp --login 登录。首次启用会绑定到当前 Loft 账号，飞书需在绑定的私聊中使用。"));
+  }
   let dsh = null;
   if (engine === "dsh") {
     const path = h("input", { value: settings.path ?? "dsh", placeholder: "dsh" });
@@ -321,6 +327,7 @@ export function agentsTab(cfg, page, section) {
     return saveConfig(cfg, { agents: { [engine]: {
       enabled: on.checked, models: selected,
       ...(site ? { environment: site.value, cliPath: cliPath.value.trim() } : {}),
+      ...(agyPath ? { path: agyPath.value.trim() || "agy" } : {}),
       ...(dsh ? { path: dsh.path.value.trim() || "dsh", home: dsh.home.value.trim(), patch: dsh.patch.value.trim() } : {}),
       ...(codex ? { path: codex.path.value.trim() || "codex", home: codex.home.value.trim(), sandbox: codex.sandbox.value } : {}),
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
@@ -626,6 +633,7 @@ function quotaSection(cfg) {
   );
 }
 
-export function quotaTab(cfg, page) {
-  page.append(quotaSection(cfg));
+export async function quotaTab(page) {
+  page.append(compactQuotaSettings());
+  if (isAdmin()) page.append(quotaSection(await api("/api/config")));
 }

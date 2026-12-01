@@ -25,7 +25,7 @@ for (const width of [390, 1280]) {
       t.after(() => assert.deepEqual(errors, []));
       const prefs = () => ({ skills: null, mcp: role === "admin" ? null : [], machineSkills: role === "admin" });
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
-      const cfg = { agents: { claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
+      const cfg = { agents: { agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
       let saves = 0;
       const configPuts = [];
       const catalogReads = [];
@@ -71,6 +71,25 @@ for (const width of [390, 1280]) {
         await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/codex-sandbox"));
         await page.waitForFunction(() => document.activeElement?.dataset.section === "codex-sandbox");
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
+        await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/agy"));
+        const agy = page.locator('[data-agent="agy"]');
+        await agy.getByLabel("agy 可执行文件", { exact: false }).fill("/opt/bin/agy");
+        await agy.getByRole("checkbox", { name: "启用", exact: true }).check();
+        await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
+        await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
+        const effortState = await page.evaluate(async () => {
+          const { modelPicker } = await import("/settings/commands.js");
+          const picker = modelPicker("agy", "large", "high", "默认", Promise.resolve({ models: [
+            { id: "large", efforts: ["low", "high"] }, { id: "small", efforts: [] },
+          ] }));
+          await Promise.resolve();
+          const model = picker.modelEl.querySelector("select");
+          model.value = "small";
+          model.dispatchEvent(new Event("change"));
+          const effort = picker.effortEl.querySelector("select");
+          return [picker.effort(), effort.disabled, Array.from(effort.options, o => o.value)];
+        });
+        assert.deepEqual(effortState, ["", true, [""]]);
         await page.evaluate(async () => (await import("/settings/index.js")).openAssistants());
       } else {
         // 成员没有 Agent 页，「Agent」打开的是专家页
@@ -110,7 +129,7 @@ for (const width of [390, 1280]) {
       assert.deepEqual(data.agents.claude.mcp, ["m_nas"]);
       assert.deepEqual(data.agents.codex, { permission: null, skills: [], mcp: [], machineSkills: false });
       // 只有管理员改了模型：只存改了的那个 agent 的默认模型，不带别的字段
-      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }] : []);
+      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true, path: "/opt/bin/agy", models: [] } } }] : []);
 
       dlg = await openDefaults("Claude Code");
       assert.equal(await dlg.getByRole("checkbox", { name: "nas-portainer", exact: true }).isChecked(), true);

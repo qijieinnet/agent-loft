@@ -8,7 +8,7 @@ import { closeMenu, confirmDialog, modal, placePopover, showPopover } from "../l
 import { newDraft, openConversation, renderEmpty } from "./messages.js";
 import { setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
-import { FULL_WARNING, PERMISSIONS, permissionsUpTo, PLAN_INFO } from "../lib/permission.js";
+import { fullWarningFor, permissionDescription, PERMISSIONS, permissionsUpTo, PLAN_INFO } from "../lib/permission.js";
 
 // ---------- 会话操作 ----------
 
@@ -116,7 +116,7 @@ export function openPermissionPicker(anchor, { current, max, agent, plan }) {
   const choose = async (level) => {
     closeMenu();
     if (level === current) return;
-    if (level === "full" && !(await confirmDialog(FULL_WARNING))) return;
+    if (level === "full" && !(await confirmDialog(fullWarningFor(agent)))) return;
     if (S.current) {
       await doAction("permission", level);
     } else {
@@ -140,7 +140,7 @@ export function openPermissionPicker(anchor, { current, max, agent, plan }) {
       h(
         "button",
         { class: `pop-item${level === current ? " on" : ""}`, "aria-pressed": String(level === current), onclick: () => void choose(level) },
-        h("span", { class: "grow" }, h("span", { class: "t" }, PERMISSIONS[level].label), h("span", { class: "s" }, PERMISSIONS[level].desc)),
+        h("span", { class: "grow" }, h("span", { class: "t" }, PERMISSIONS[level].label), h("span", { class: "s" }, permissionDescription(agent, level))),
         level === current ? h("span", { class: "check", "aria-hidden": "true" }, icon("check")) : null,
       ),
     ),

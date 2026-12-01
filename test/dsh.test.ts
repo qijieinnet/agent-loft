@@ -11,7 +11,8 @@ process.env.DSH_HOME = root;
 
 const { decodeLog, lastTurnUsage, listSessionFiles, readEvents, readHistoryFile, sessionFile, sessionTitleOf, splitFrames } = await import("../src/agents/dsh/history.js");
 const { modeOf, modelIdOf, modelValueOf, modelsOf, runtimeOf } = await import("../src/agents/dsh/sdk.js");
-const { appendPrompt, describePermission, mcpServersOf } = await import("../src/agents/dsh/session.js");
+const { appendPrompt, mcpServersOf } = await import("../src/agents/acp/context.js");
+const { describePermission } = await import("../src/agents/dsh/session.js");
 const { diagnose } = await import("../src/agents/dsh/errors.js");
 
 const ID = "6e593ab4-dcbe-45bc-80ff-2700b139914d";
