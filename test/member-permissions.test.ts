@@ -22,11 +22,13 @@ const { startWeb, stopWeb } = await import("../src/channels/web/server.js");
 const tasks = await import("../src/core/tasks.js");
 const runner = await import("../src/core/task-runner.js");
 const states: { events: AgentEvents; sent: string[] }[] = [];
-for (const id of ["claude", "codex"]) {
+let agyQuotaReads = 0;
+for (const id of ["claude", "codex", "agy"]) {
   const driver: AgentDriver = {
     id, label: id, capabilities: { effort: false, fork: false, cost: false, streaming: true },
     start: async () => {}, stop: async () => {}, listSessions: async () => [], sessionExists: async () => false,
     readHistory: async () => [], listModels: async () => [], catalog: async () => [], defaults: async () => ({}), statusLines: async () => [],
+    ...(id === "agy" ? { quota: async () => { agyQuotaReads++; return { windows: [{ label: "Gemini", short: "G", percent: 4 }] }; } } : {}),
     diagnose: (e) => ({ kind: "test", chatMessage: String(e), consoleHint: "test" }),
     createSession(_opts, events) {
       const state = { events, sent: [] as string[] };
@@ -96,6 +98,28 @@ test("HTTP 与运行时：按成员过滤资源，阻止越权、旧会话和任
   const patchPermissions = async (permissions: unknown) => {
     assert.equal((await call(`/api/users/${member.id}`, "PATCH", { permissions }, adminCookie)).status, 200);
   };
+
+  await t.test("Antigravity 首次启用绑定实际登录账号，其他管理员不能接管", async () => {
+    const other = users.createUser({ name: "agy-other", role: "admin", password: "password-other" });
+    const otherCookie = `aim_session=${auth.createSession(other.id, "127.0.0.1", "test")}`;
+    const patch = { agents: { agy: { enabled: true, owner: member.id } }, web: { quotaEnabled: true } };
+    assert.equal((await call("/api/config", "PUT", patch)).status, 403);
+    assert.equal((await call("/api/config", "PUT", patch, adminCookie)).status, 200);
+    assert.equal(config().agents.agy.owner, admin.id);
+    assert.equal((await call("/api/config", "PUT", patch, otherCookie)).status, 403);
+    assert.equal((await call("/api/conversations", "POST", { expert: "agy" }, otherCookie)).status, 400);
+    const quotaFor = async (session: string) => {
+      const response = await call("/api/quota?agent=agy", "GET", undefined, session);
+      assert.equal(response.status, 200);
+      return (await response.json() as { quotas: { agent: string }[] }).quotas;
+    };
+    for (const session of [cookie, otherCookie]) assert.deepEqual(await quotaFor(session), []);
+    assert.equal(agyQuotaReads, 0);
+    assert.equal((await quotaFor(adminCookie))[0]?.agent, "agy");
+    assert.equal(agyQuotaReads, 1);
+    assert.equal((await call("/api/config", "PUT", { agents: { agy: { enabled: false } }, web: { quotaEnabled: false } }, adminCookie)).status, 200);
+    assert.equal(config().agents.agy.owner, admin.id);
+  });
 
   await t.test("管理员可在新增时配置权限，成员不能自行扩权", async () => {
     const body = { name: "new-member", password: "password-new", remote: true, permissions: { experts: [shared.id], agents: ["codex"], servers: [] } };

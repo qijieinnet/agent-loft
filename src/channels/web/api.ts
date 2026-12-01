@@ -334,7 +334,7 @@ function publicConfig(): unknown {
 }
 
 /** selfOrigin：发起保存的页面的地址（多服务器列表里不能加自己） */
-function applyConfig(input: Partial<AppConfig>, selfOrigin?: string): void {
+function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: string): void {
   const current = config();
   const next = structuredClone(current);
   if (input.servers !== undefined) {
@@ -369,6 +369,17 @@ function applyConfig(input: Partial<AppConfig>, selfOrigin?: string): void {
         throw new HttpError(400, "pi 的思考程度只能是 off / minimal / low / medium / high / xhigh / max");
       }
       if (id === "pi" && "defaultModel" in patch && (typeof patch.defaultModel !== "string" || patch.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
+      if (id === "agy") {
+        const p = patch as Partial<AppConfig["agents"]["agy"]>;
+        const owner = current.agents.agy.owner;
+        if (owner && owner !== userId) throw new HttpError(403, "只有 Antigravity 的绑定账号可以修改此引擎");
+        if (p.enabled !== undefined && typeof p.enabled !== "boolean") throw new HttpError(400, "启用状态不对");
+        if (p.path !== undefined && (typeof p.path !== "string" || p.path.length > 500)) throw new HttpError(400, "agy 路径不对");
+        for (const value of [p.defaultModel, p.defaultEffort]) {
+          if (value !== undefined && (typeof value !== "string" || value.length > 300)) throw new HttpError(400, "模型设置不对");
+        }
+        p.owner = owner || (p.enabled ? userId : "");
+      }
       if (id === "dsh") {
         const p = patch as Record<string, unknown>;
         for (const key of ["path", "home", "patch"] as const) {
@@ -1441,7 +1452,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/config" && method === "PUT") {
     const input = await readJsonBody<Partial<AppConfig>>(req);
     await applyListen(req, input.web);
-    applyConfig(input, typeof req.headers.origin === "string" ? req.headers.origin : undefined);
+    applyConfig(input, user.id, typeof req.headers.origin === "string" ? req.headers.origin : undefined);
     sendJson(res, 200, { ...(publicConfig() as object), network: networkInfo(req) });
     return;
   }
@@ -1624,13 +1635,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const only = url.searchParams.get("agent")?.split(",").filter(Boolean);
     const results = await Promise.all(
       hub.enabledAgents().filter((d) => !only || only.includes(d.id)).map(async (d) => {
-        if (!d.quota) return null;
+        const allowed = () => d.id !== "agy" || canUseExpert(user.id, "agy");
+        if (!d.quota || !allowed()) return null;
         try {
           const quota = await Promise.race([
             d.quota(),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 20_000).unref()),
           ]);
-          return quota ? { agent: d.id, label: d.label, ...quota } : null;
+          return quota && allowed() ? { agent: d.id, label: d.label, ...quota } : null;
         } catch {
           return null;
         }
@@ -1649,6 +1661,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         sendJson(res, 409, { error: "未启用，启用并保存后可下拉选择" });
         return;
       }
+      if (m[1] === "agy" && !canUseExpert(user.id, "agy")) throw new HttpError(403, "Antigravity 仅限绑定的个人账号使用");
       // defaults：没显式选模型 / 思考程度时实际会用的，输入框据此直接显示模型名而不是「默认」
       const defaults = await driver.defaults().catch(() => ({}));
       sendJson(res, 200, { models: await driver.catalog(), defaults });
@@ -1670,6 +1683,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const cwd = conv?.cwd ?? (draftCwd ? resolveWorkspacePath(draftCwd) : undefined);
       if (draftCwd && !cwd) throw new HttpError(404, "工作目录不存在，或不在工作区之内");
       const commands = await hub.commandCatalog(m[1]!, {
+        owner: user.id,
         defaultOrder: admin && url.searchParams.get("defaults") === "1",
         ...(cwd ? { cwd } : {}),
         allowedAgents: hub.enabledAgents().map((d) => d.id),
@@ -2004,7 +2018,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       me: user.id,
       resources: {
         experts: availableExperts(user.id).filter((e) => e.shared).map((e) => ({ id: e.id, name: e.name })),
-        agents: [...AGENT_IDS].map((id) => ({ id, name: hub.label(id) })),
+        agents: AGENT_IDS.filter(id => id !== "agy").map((id) => ({ id, name: hub.label(id) })),
         servers: config().servers.list.map(({ id, name }) => ({ id, name })),
       },
     });

@@ -6,7 +6,7 @@
 import type { AgentDriver, AgentEvents, AgentSession, CompleteRequest, HistoryMessage, InteractionHost, ModelInfo, RuntimeInfo, SessionOptions, SessionSummary } from "../../core/types.js";
 import { config } from "../../core/config.js";
 import { cachedProbe } from "../claude/probe.js";
-import type { ConfigOption } from "./acp.js";
+import type { ConfigOption } from "../acp/connection.js";
 import { diagnose } from "./errors.js";
 import { listSessionFiles, readHistoryFile, SESSION_ID, sessionFile, sessionTitleOf } from "./history.js";
 import { modelsOf, modelValueOf, sweepPatches, withProbe } from "./sdk.js";

@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AgentEvents, InteractionOutcome, InteractionSpec, UserInput } from "../src/core/types.js";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "loft-agy-"));
+process.env.AGENT_LOFT_HOME = root;
+const { config, saveConfig } = await import("../src/core/config.js");
+const { createUser, getUser } = await import("../src/core/users.js");
+const { canUseExpert } = await import("../src/core/experts.js");
+const { AgyDriver } = await import("../src/agents/agy/driver.js");
+const { hub } = await import("../src/core/hub.js");
+const { canSeeConv } = await import("../src/channels/web/access.js");
+const driver = new AgyDriver();
+hub.registerDriver(driver);
+after(async () => { await hub.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
+
+test("Antigravity requires the bound Loft user even for other admins, ownerless chats and native history", async () => {
+  const owner = createUser({ name: "owner", role: "admin", password: "test-password" });
+  const second = createUser({ name: "second", role: "admin", password: "test-password" });
+  const member = createUser({ name: "member", password: "test-password" });
+  assert.equal(config().agents.agy.enabled, false);
+  const cfg = structuredClone(config());
+  Object.assign(cfg.agents.agy, { owner: owner.id, enabled: true });
+  saveConfig(cfg);
+  for (const who of [second.id, member.id, undefined]) {
+    assert.equal(canUseExpert(who, "agy"), false);
+    assert.deepEqual(hub.expertChoices(who, ["agy"]), []);
+    const key = "feishu:" + (who ?? "group");
+    hub.ensure({ key, channel: "feishu", channelId: "test", defaultAgent: "agy", owner: who });
+    assert.throws(() => hub.session(key), /绑定/);
+    await assert.rejects(hub.sessions(key, true), /绑定/);
+  }
+  const conv = hub.ensure({ key: "web:agy-owner", channel: "web", channelId: "web", owner: owner.id, defaultAgent: "agy" });
+  assert.equal(canSeeConv(getUser(second.id)!, conv), false);
+  assert.deepEqual(hub.expertChoices(owner.id, ["agy"]).map(e => e.id), ["agy"]);
+});
+
+test("ACP approval is per turn, streaming joins chunks, and stop settles pending work", { timeout: 15000 }, async () => {
+  const cli = path.join(root, "agy");
+  fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+  fs.chmodSync(cli, 0o700);
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  let result = deferred<string>();
+  let asked = deferred<void>();
+  let answer = deferred<InteractionOutcome>();
+  const deltas: string[] = [];
+  let dropped = 0;
+  const contexts: unknown[] = [];
+  const usages: unknown[] = [];
+  const cards: InteractionSpec[] = [];
+  const events: AgentEvents = {
+    onContext(c) { contexts.push(c); }, onUsage(u) { usages.push(u); },
+    onStep() {}, onSessionId() {}, onText() {}, onTextDelta(text) { deltas.push(text); },
+    onResult(r) { result.resolve(r.text); }, onError(e) { result.resolve(String(e)); }, onDropped(n) { dropped += n; },
+  };
+  const session = driver.createSession({ cwd: root, uploadsDir: root }, events, async spec => { cards.push(spec); asked.resolve(); return answer.promise; });
+  const message = (text: string): UserInput => ({ text, attachments: [] });
+  try {
+    for (const [settlement, expected] of [["allow-once", "yes"], ["deny", "no"]] as const) {
+      asked = deferred<void>();
+      answer = deferred<InteractionOutcome>();
+      result = deferred<string>();
+      session.send(message("tool:"));
+      await Promise.race([asked.promise, result.promise.then(value => { throw new Error("Turn ended before approval: " + value); })]);
+      answer.resolve({ settlement, answers: {} });
+      assert.equal(await result.promise, "tool:" + expected);
+    }
+    assert.deepEqual(deltas, ["tool:", "yes", "tool:", "no"]);
+    const run = async (prompt: string, decision: InteractionOutcome) => {
+      result = deferred<string>();
+      answer = deferred<InteractionOutcome>();
+      answer.resolve(decision);
+      session.send(message(prompt));
+      return result.promise;
+    };
+    const grant = { settlement: "allow-session", answers: {} } as const;
+    assert.equal(await run("grant:", grant), "grant:yes");
+    const before = cards.length;
+    assert.equal(await run("again:", { settlement: "deny", answers: {} }), "again:yes");
+    assert.equal(cards.length, before);
+    for (const [text, content] of [["梨", { q1: "fruit-2" }], ["荔枝", { q1_other: "荔枝" }]] as const) {
+      const out = await run("question:", { settlement: "answered", answers: { "0": [text] } });
+      assert.deepEqual(JSON.parse(out.slice("question:".length)), { action: "accept", content });
+      const spec = cards.at(-1)!;
+      assert.ok(spec.kind === "question" && spec.questions.length === 1 && spec.questions[0]?.allowOther);
+    }
+    assert.equal(await run("question:", { settlement: "skipped", answers: {} }), 'question:{"action":"decline"}');
+    const history = await driver.readHistory(session.sessionId!, root);
+    const answered = history.filter(m => m.role === "question").map(m => m.question!);
+    assert.deepEqual(answered.map(q => [q.selections, q.freeText, q.skipped]), [
+      [[[0]], {}, false], [[[]], { "0": "荔枝" }, false], [[[]], {}, true],
+    ]);
+    const { savedCards } = await import("../src/agents/agy/history.js");
+    assert.equal(savedCards("unrelated-user", session.sessionId!).size, 0);
+    assert.deepEqual(contexts[0], { used: 12, window: 100, percent: 12 });
+    assert.deepEqual(usages[0], { input: 11, output: 7, cacheRead: 5, cacheWrite: 2, reasoning: 3 });
+    assert.deepEqual((await session.listModels()).map(m => m.efforts), [["low", "high"], []]);
+    assert.deepEqual((await driver.commands()).map(c => c.name), ["compact", "steer"]);
+    await session.setModel(undefined, "high");
+    await session.setModel("small");
+    assert.equal(session.peekRuntime().effort, undefined);
+    await assert.rejects(session.setModel(undefined, "high"), /不支持/);
+    await session.setPermission("auto");
+    assert.equal(await run("mode:", { settlement: "deny", answers: {} }), "autono");
+    await session.setPermission("ask");
+    assert.equal(await run("reset:", { settlement: "deny", answers: {} }), "reset:no");
+    await session.setPlan(true);
+    assert.equal(await run("plan:", grant), "plan:no");
+    await session.setPlan(false);
+    asked = deferred<void>();
+    answer = deferred<InteractionOutcome>();
+    result = deferred<string>();
+    session.send(message("stop:"));
+    session.send(message("queued"));
+    await Promise.race([asked.promise, result.promise.then(value => { throw new Error("Turn ended before approval: " + value); })]);
+    await session.interrupt();
+    assert.match(await result.promise, /interrupted/);
+    assert.equal(dropped, 1);
+    answer.resolve({ settlement: "allow-once", answers: {} });
+  } finally { await session.dispose(); }
+});
+
+test("plan approval uses the actual artifact and only a current approval starts execution", { timeout: 10000 }, async () => {
+  const cli = path.join(root, "plan-agy");
+  fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+  fs.chmodSync(cli, 0o700);
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  let card = deferred<InteractionSpec>(), answer = deferred<InteractionOutcome>(), result = deferred<string>();
+  const follow = deferred<string>();
+  const steeringReady = deferred<void>();
+  const usageEvents: unknown[] = [];
+  const modes: boolean[] = [];
+  const session = driver.createSession({ cwd: root, uploadsDir: root, plan: true }, {
+    onSessionId() {}, onText() {}, onTextDelta() {}, onStep(k, text) { if (text === "ready for steering") steeringReady.resolve(); },
+    onUsage(u) { usageEvents.push(u); }, onError(e) { result.resolve(String(e)); },
+    onResult(r) { result.resolve(r.text); }, onPlanMode(on) { modes.push(on); }, onFollowUp: follow.resolve,
+  }, async spec => { card.resolve(spec); return answer.promise; });
+  try {
+    for (const stale of [true, false]) {
+      card = deferred<InteractionSpec>();
+      answer = deferred<InteractionOutcome>();
+      session.send({ text: "draft plan", attachments: [] });
+      const spec = await card.promise;
+      assert.ok(spec.kind === "approval" && spec.detached && spec.detail === "Add two numbers");
+      if (stale) await session.setPlan(false);
+      answer.resolve({ settlement: "allow-once", answers: {} });
+      await new Promise(resolve => setImmediate(resolve));
+      if (stale) { assert.deepEqual(modes, []); await session.setPlan(true); }
+    }
+    assert.deepEqual(modes, [false]);
+    assert.equal(await follow.promise, "按这个方案开始执行。");
+    result = deferred<string>();
+    const file = path.join(root, "attached.txt");
+    fs.writeFileSync(file, "attachment contents");
+    session.send({ text: "read attachment", attachments: [{ name: "attached.txt", path: file, mediaType: "text/plain", kind: "file", size: 19 }] });
+    assert.equal(JSON.parse(await result.promise).text, "attachment contents");
+    assert.throws(() => session.steer("idle"), /没有正在执行/);
+    result = deferred<string>();
+    session.send({ text: "start steering", attachments: [] });
+    await steeringReady.promise;
+    session.steer("supplement");
+    assert.equal(await result.promise, "steered result");
+    assert.equal(usageEvents.length, 1);
+  } finally { await session.dispose(); }
+});
+
+test("状态栏额度区分比例、余额、未启用和未知重置时间", async () => {
+  const { parseQuota } = await import("../src/agents/agy/quota.js");
+  const q = parseQuota({ quota: {
+    "gemini-weekly": { remaining_fraction: 0.25, reset_in_seconds: 30 },
+    "3p-5h": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    credits: { remaining_amount: 23 },
+    hidden: { remaining_fraction: 0, disabled: true },
+  } }, 1000);
+  assert.deepEqual(q?.windows.map(w => [w.id, w.percent, w.resetsAt]), [["gemini-weekly", 75, 31000], ["3p-5h", 0, undefined]]);
+  assert.match(q?.extra ?? "", /23/);
+  assert.equal(parseQuota({}), null);
+});
+
+test("ACP 多题表单回传各个选项原值，取消和超时不开授权", async () => {
+  const { answerForm } = await import("../src/agents/agy/questions.js");
+  const form = { mode: "form", requestedSchema: { type: "object", required: ["models", "note"], properties: {
+    models: { type: "array", title: "模型", items: { anyOf: [{ title: "甲", const: "a" }, { title: "乙", const: "b" }] } },
+    note: { type: "string", title: "备注" },
+  } } };
+  const answer = await answerForm(form, async spec => {
+    assert.ok(spec.kind === "question" && spec.questions[0]?.multiSelect && spec.questions[1]?.allowOther);
+    return { settlement: "answered", answers: { "0": ["乙", "甲"], "1": ["测试"] } };
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(answer)), { action: "accept", content: { models: ["b", "a"], note: "测试" } });
+  for (const settlement of ["timeout", "cancelled", "allow-session"] as const) {
+    assert.deepEqual(await answerForm(form, async () => ({ settlement, answers: {} })), { action: "cancel" });
+  }
+});
+
+test("ACP tool updates retain titles, omit repeated progress and bound the changed lines", async () => {
+  const { ToolProgress, contextOf, todosOf } = await import("../src/agents/agy/updates.js");
+  const progress = new ToolProgress();
+  const base = { toolCallId: "1", sessionUpdate: "tool_call_update" };
+  assert.equal(progress.step({ ...base, sessionUpdate: "tool_call", title: "Edit docs" }), "Edit docs");
+  const done = { ...base, status: "completed", content: [{ type: "diff", path: "README.md", oldText: "same\nold", newText: "same\nnew" }] };
+  assert.equal(progress.step(done), "Edit docs · 完成\nREADME.md\n- old\n+ new");
+  assert.equal(progress.step(done), undefined);
+  assert.deepEqual(todosOf({ sessionUpdate: "plan", entries: [{ content: "Review", status: "completed" }] }), [{ content: "Review", status: "completed" }]);
+  assert.equal(contextOf({ sessionUpdate: "usage_update", used: 8, size: 0 }), undefined);
+});

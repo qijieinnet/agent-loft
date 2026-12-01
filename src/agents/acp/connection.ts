@@ -1,10 +1,4 @@
-// 和 `dsh --profile acp` 的连接：标准 ACP（Agent Client Protocol）v1，stdio 上按行分隔的 JSON-RPC。
-//
-// 为什么不用 SDK profile（--profile sdk）：它没有中断当前回复、也没有关闭会话的方法（官方 README 写明），
-// 停止按钮做不了。ACP 有 session/cancel，模型 / 思考程度、MCP、授权请求、会话列表 / 恢复也都齐。
-//
-// 一个 agent-loft 会话一个 dsh 进程：权限（沙箱档位）、追加的系统提示都只能在启动时给（环境变量和 --patch），
-// 一个进程带多条会话就没法各配各的。代价是拉起要 4~5 秒，所以进程常驻、按需重拉。
+// ACP v1 over newline-delimited JSON-RPC on stdio.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 
@@ -31,6 +25,19 @@ export type PermissionRequest = {
 
 export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
 
+export type FormChoice = { const: string; title: string; description?: string };
+export type FormField = {
+  type: string; title?: string; description?: string;
+  enum?: string[]; oneOf?: FormChoice[];
+  items?: { enum?: string[]; anyOf?: FormChoice[] };
+  minItems?: number; maxItems?: number;
+};
+export type FormRequest = {
+  mode: string; sessionId?: string; toolCallId?: string; message?: string;
+  requestedSchema?: { type: string; properties?: Record<string, FormField>; required?: string[] };
+};
+export type FormResponse = { action: "cancel" | "decline" } | { action: "accept"; content: Record<string, string | string[]> };
+
 export class AcpError extends Error {
   constructor(
     message: string,
@@ -55,8 +62,9 @@ export class AcpConnection {
   private closedWith: Error | null = null;
   /** 会话更新：按会话 id 分发 */
   onUpdate: (sessionId: string, update: SessionUpdate) => void = () => {};
-  /** dsh 要授权：返回选了哪个选项 */
+  /** 引擎要授权：返回选了哪个选项 */
   onPermission: (req: PermissionRequest) => Promise<PermissionOutcome> = async () => ({ outcome: "cancelled" });
+  onForm?: (req: FormRequest) => Promise<FormResponse>;
   /** 进程退了（被杀、崩了、自己退出） */
   onExit: (err: Error) => void = () => {};
 
@@ -71,7 +79,7 @@ export class AcpConnection {
     this.child.on("error", (err) => this.close(err));
     this.child.on("exit", (code, signal) => {
       const tail = this.stderrTail();
-      this.close(new Error(`dsh 进程退出了（${signal ?? `退出码 ${code}`}）${tail ? `：${tail}` : ""}`));
+      this.close(new Error(`ACP 进程退出了（${signal ?? `退出码 ${code}`}）${tail ? `：${tail}` : ""}`));
     });
   }
 
@@ -120,6 +128,7 @@ export class AcpConnection {
     } catch {
       // stdout 只该有协议帧；混进来的别的输出（插件打日志）当 stderr 记下
       this.stderr.push(line);
+      if (this.stderr.length > STDERR_KEEP) this.stderr.shift();
       return;
     }
     if (msg.method && msg.id !== undefined) {
@@ -140,7 +149,7 @@ export class AcpConnection {
     if (msg.error) {
       const details = (msg.error.data as { details?: unknown } | undefined)?.details;
       const text = [msg.error.message, typeof details === "string" ? details : ""].filter(Boolean).join("：");
-      pending.reject(new AcpError(text || "dsh 返回了错误", msg.error.code, msg.error.data));
+      pending.reject(new AcpError(text || "ACP 返回了错误", msg.error.code, msg.error.data));
     } else {
       pending.resolve(msg.result);
     }
@@ -151,6 +160,16 @@ export class AcpConnection {
       if (method === "session/request_permission") {
         const outcome = await this.onPermission(params as PermissionRequest);
         this.write({ jsonrpc: "2.0", id, result: { outcome } });
+        return;
+      }
+      if (method === "elicitation/create" && this.onForm) {
+        const req = params as FormRequest | null;
+        if (req?.mode !== "form") {
+          this.write({ jsonrpc: "2.0", id, error: { code: -32602, message: "Only form elicitation is supported" } });
+        } else {
+          const result = await this.onForm(req);
+          this.write({ jsonrpc: "2.0", id, result });
+        }
         return;
       }
       // 没声明客户端文件系统 / 终端能力，正常不会来
@@ -177,11 +196,11 @@ export class AcpConnection {
   }
 }
 
-/** ACP 的 initialize：只声明最小能力（不接管文件系统和终端，让 dsh 自己的沙箱管） */
-export async function initialize(conn: AcpConnection): Promise<void> {
-  await conn.request("initialize", {
+/** ACP 的 initialize：只声明最小能力（不接管文件系统和终端，让引擎自己的沙箱管） */
+export async function initialize(conn: AcpConnection) {
+  return conn.request<{ protocolVersion: number; agentCapabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean }; sessionCapabilities?: { additionalDirectories?: object } } }>("initialize", {
     protocolVersion: 1,
-    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...(conn.onForm ? { elicitation: { form: {} } } : {}) },
     clientInfo: { name: "agent-loft", version: "1" },
   });
 }

@@ -39,7 +39,7 @@ import {
 import { loadStore, store } from "./store.js";
 import { applyUpdate, checkUpdates, local, loginAgent, refreshLocal, scheduleUpdates, system, systemState } from "./system.js";
 import { runSmoke, prepareSmoke, smoke } from "./smoke.js";
-import { createTray, hidePopover, openPopoverForTest, popoverResize, popoverWebContents, setTrayQuota, setTrayUnread } from "./tray.js";
+import { createTray, hidePopover, openPopoverForTest, popoverResize, popoverWebContents, setTrayQuota, setTrayUnread, showPopover } from "./tray.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const isMac = process.platform === "darwin";
@@ -823,6 +823,11 @@ const calls = {
   checkUpdates: () => checkUpdates({ manual: true }),
   applyUpdate: () => applyUpdate(quit),
 
+  toolbarQuota: (rect, peek) => {
+    if (!win || !rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)) return;
+    const origin = win.getContentBounds();
+    showPopover({ peek: !!peek, anchor: { ...rect, x: origin.x + rect.x, y: origin.y + rect.y } });
+  },
   popoverResize: (height) => popoverResize(Number(height) || 0),
   quit: () => quit(),
 };

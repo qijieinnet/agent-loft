@@ -33,7 +33,8 @@ let peeking = false;
 let peekTimer = null;
 let watchTimer = null;
 /** 面板在图标上方（任务栏在屏幕下边）：内容变高时底边不动 */
-let anchorBottom = false;
+let popoverAnchor;
+let contentHeight = 240;
 /** 上次收起的时间：Windows 上点托盘图标会先让面板失焦收起，紧接着的那次点击不该再把它打开 */
 let hiddenAt = 0;
 
@@ -225,35 +226,31 @@ function ensurePopover() {
   return popover;
 }
 
-function place(win) {
-  const trayBounds = tray.getBounds();
-  const { height } = win.getBounds();
-  // Linux 拿不到图标的位置（全是 0）：放在鼠标所在屏幕的右上角
-  if (!trayBounds.width) {
-    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-    anchorBottom = false;
-    win.setBounds({ x: area.x + area.width - POPOVER_WIDTH - 8, y: area.y + 8, width: POPOVER_WIDTH, height });
-    return;
-  }
-  const area = screen.getDisplayNearestPoint({ x: trayBounds.x, y: trayBounds.y }).workArea;
-  let x = Math.round(trayBounds.x + trayBounds.width / 2 - POPOVER_WIDTH / 2);
-  x = Math.max(area.x + 8, Math.min(x, area.x + area.width - POPOVER_WIDTH - 8));
-  // 图标在屏幕下半边（Windows 的任务栏）：面板放在图标上方
-  anchorBottom = trayBounds.y > area.y + area.height / 2;
-  const y = anchorBottom ? Math.min(trayBounds.y, area.y + area.height) - height - 8 : trayBounds.y + trayBounds.height + 4;
-  win.setBounds({ x, y: Math.round(y), width: POPOVER_WIDTH, height });
+function place(win, trayBounds = tray.getBounds()) {
+  const point = trayBounds.width ? trayBounds : screen.getCursorScreenPoint();
+  const area = screen.getDisplayNearestPoint(point).workArea;
+  const bottom = area.y + area.height;
+  const above = trayBounds.width && trayBounds.y > area.y + area.height / 2;
+  const edge = !trayBounds.width ? area.y + 8 : above ? Math.min(trayBounds.y, bottom) - 8 : Math.max(area.y, trayBounds.y + trayBounds.height) + 4;
+  const room = above ? edge - area.y : bottom - edge;
+  const height = Math.min(contentHeight, Math.max(120, room - 8));
+  const center = trayBounds.width ? trayBounds.x + trayBounds.width / 2 : area.x + area.width;
+  const x = Math.max(area.x + 8, Math.min(Math.round(center - POPOVER_WIDTH / 2), area.x + area.width - POPOVER_WIDTH - 8));
+  win.setBounds({ x, y: Math.round(above ? edge - height : edge), width: POPOVER_WIDTH, height });
 }
 
-/** @param {{ peek: boolean }} opts peek：悬停弹出，不抢焦点 */
-function showPopover({ peek }) {
+export function showPopover({ peek, anchor }) {
   const win = ensurePopover();
   const wasVisible = win.isVisible();
   peeking = peek;
   clearInterval(watchTimer);
-  if (!wasVisible) place(win);
+  if (!wasVisible || anchor) {
+    popoverAnchor = anchor;
+    place(win, anchor);
+  }
   if (peek) {
     win.showInactive();
-    watchLeave();
+    watchLeave(anchor);
   } else {
     win.show();
     win.focus();
@@ -265,12 +262,12 @@ function showPopover({ peek }) {
  * 悬停弹出时盯着鼠标：离开图标和面板（中间那几像素的缝也算在内）一小会儿就收起。
  * 面板没有焦点时页面里的鼠标事件不一定可靠，直接问系统鼠标在哪。
  */
-function watchLeave() {
+function watchLeave(anchor) {
   let outSince = 0;
   watchTimer = setInterval(() => {
     if (!peeking || !popover || popover.isDestroyed() || !popover.isVisible()) return clearInterval(watchTimer);
     const p = screen.getCursorScreenPoint();
-    const t = tray.getBounds();
+    const t = anchor ?? tray.getBounds();
     const b = popover.getBounds();
     const inside = (r, pad) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
     // 图标和面板之间的竖条
@@ -296,11 +293,10 @@ export function hidePopover() {
 /** 面板内容高度变了：窗口跟着变，顶边不动 */
 export function popoverResize(height) {
   if (!popover || popover.isDestroyed()) return;
-  const h = Math.max(120, Math.min(Math.round(height), screen.getPrimaryDisplay().workArea.height - 40));
-  const b = popover.getBounds();
-  if (b.height === h) return;
-  // 在图标上方时底边不动，往上长
-  popover.setBounds({ ...b, y: anchorBottom ? b.y + b.height - h : b.y, height: h });
+  const nextHeight = Math.max(120, Math.ceil(height));
+  if (contentHeight === nextHeight) return;
+  contentHeight = nextHeight;
+  if (popover.isVisible()) place(popover, popoverAnchor);
 }
 
 export function popoverWebContents() {

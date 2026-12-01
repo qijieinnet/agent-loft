@@ -4,7 +4,7 @@ import { expertMemoField } from "../lib/memo-access.js";
 import { modal, confirmDialog } from "../lib/overlay.js";
 import { isAdmin, S } from "../state.js";
 import { renderContext } from "../views/topbar.js";
-import { DEFAULT_LEVELS, engineSupports, PERMISSIONS } from "../lib/permission.js";
+import { DEFAULT_LEVELS, engineSupports, permissionDescription, PERMISSIONS } from "../lib/permission.js";
 import { field, hasDirty, markDirty, saveButton } from "./common.js";
 
 // ---------- 内置 Agent 的默认设置（设置 → 专家 → 内置卡片上的「设置」） ----------
@@ -12,7 +12,7 @@ import { field, hasDirty, markDirty, saveButton } from "./common.js";
 // 默认权限、默认加载的技能和 MCP：每个人自己的（/api/agents/defaults），单独保存，互不覆盖。
 
 /** 设置里的默认权限「跟随」时实际是什么 */
-const FOLLOW_LABEL = { claude: "跟随 Claude Code（逐次询问）", codex: "跟随沙箱设置", workbuddy: "跟随 WorkBuddy（逐次询问）", dsh: "跟随 dsh（工作区可写，越界才问）", pi: "跟随 pi（逐次询问）" };
+const FOLLOW_LABEL = { claude: "跟随 Claude Code（逐次询问）", codex: "跟随沙箱设置", workbuddy: "跟随 WorkBuddy（逐次询问）", agy: "跟随 Antigravity 权限设置", dsh: "跟随 dsh（工作区可写，越界才问）", pi: "跟随 pi（逐次询问）" };
 
 /** 技能 / MCP：「跟随」或者「指定加载」+ 勾选 */
 function loadPicker(label, items, selected, inheritLabel) {
@@ -82,7 +82,7 @@ export function openAgentDefaults(engine, label) {
     const skills = loadPicker(`${label} 技能`, data.skills, prefs.skills, "全部已启用的个人技能（含以后新增）");
     const memos = expertMemoField(data.memoLibraries, engine);
     const machine = (data.machineMcp?.[engine] ?? []).map((name) => ({ id: `${data.machinePrefix}${name}`, name: `${name}（本机）` }));
-    const mcp = loadPicker(`${label} MCP`, [...data.mcp, ...machine], prefs.mcp, data.machineMcp ? "沿用机器上的 MCP 配置" : null);
+    const mcp = loadPicker(`${label} MCP`, [...data.mcp, ...machine], prefs.mcp, data.machineMcp && engine !== "agy" ? "沿用机器上的 MCP 配置" : null);
     const machineSkills = h("input", { type: "checkbox", checked: prefs.machineSkills });
     // 成员最高到自动改文件；自动判断只有 Claude 有
     const levels = DEFAULT_LEVELS.filter((l) => engineSupports(engine, l) && (l !== "auto" || isAdmin()));
@@ -90,7 +90,7 @@ export function openAgentDefaults(engine, label) {
       "select",
       { "aria-label": `${label} 默认权限` },
       h("option", { value: "", selected: !prefs.permission }, FOLLOW_LABEL[engine] ?? "跟随默认"),
-      levels.map((l) => h("option", { value: l, selected: l === prefs.permission }, `${PERMISSIONS[l].label}：${PERMISSIONS[l].desc}`)),
+      levels.map((l) => h("option", { value: l, selected: l === prefs.permission }, `${PERMISSIONS[l].label}：${permissionDescription(engine, l)}`)),
     );
 
     fill(
@@ -104,7 +104,7 @@ export function openAgentDefaults(engine, label) {
       h("h4", {}, "默认加载"),
       h("p", { class: "skill-note" }, "只影响你自己的账号用这个内置 Agent 时，自定义专家用各自的配置。"),
       skills.el,
-      data.machineMcp ? h("label", { class: "check-item" }, machineSkills, "同时加载机器上的技能") : null,
+      data.machineMcp && engine !== "agy" ? h("label", { class: "check-item" }, machineSkills, "同时加载机器上的技能") : null,
       mcp.el,
       memos.el,
       h("small", {}, "技能和 MCP 可分别全部取消。记忆、定时任务、技能管理等系统工具仍按功能设置提供。"),

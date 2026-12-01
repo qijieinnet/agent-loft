@@ -29,7 +29,7 @@ export type AgentFix = {
 };
 
 export type AgentHealth = {
-  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh";
+  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy";
   label: string;
   enabled: boolean;
   installed: boolean;
@@ -247,6 +247,19 @@ async function piHealth(): Promise<AgentHealth> {
   }
 }
 
+async function agyHealth(): Promise<AgentHealth> {
+  const cfg = config().agents.agy;
+  const base = { id: "agy" as const, label: "Antigravity", enabled: cfg.enabled, loggedIn: null };
+  if (!cfg.enabled) return { ...base, installed: true };
+  const result = await run(cfg.path, ["--version"], 5000);
+  if (result.code !== 0) return { ...base, installed: false, problem: "找不到官方 agy CLI，请安装后填写可执行文件路径" };
+  const models = await run(cfg.path, ["models"], 15_000);
+  const loggedIn = models.code === 0 && /^\S+\t.+$/m.test(models.out) ? true
+    : /authentication required|not logged in|please (?:log|sign) in/i.test(models.out) ? false : null;
+  return { ...base, installed: true, version: result.out, loggedIn,
+    ...(loggedIn === false ? { fix: { action: "login", title: "登录 Antigravity", commands: [quote(cfg.path) + " acp --login"] } } : {}) };
+}
+
 let cache: { at: number; value: AgentHealth[] } | null = null;
 // 网页上登录完：下次体检别用缓存
 onLoginDone(() => {
@@ -334,7 +347,7 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
     config().agents.pi.enabled ? piHealth() : Promise.resolve<AgentHealth>({ id: "pi", label: "pi", enabled: false, installed: true, loggedIn: null });
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([claudeHealth(), codexHealth(), workbuddy(), pi(), dsh()])
+  inflight ??= Promise.all([claudeHealth(), codexHealth(), workbuddy(), pi(), dsh(), agyHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

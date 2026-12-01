@@ -161,6 +161,9 @@ function sessionFor(id) {
   const ses = session.fromPartition(partitionOf(id));
   if (configuredSessions.has(ses)) return ses;
   configuredSessions.add(ses);
+  ses.cookies.on("changed", (_event, cookie) => {
+    if (cookie.name === "aim_session" && store.server(id)) clearQuota(id);
+  });
   ses.setUserAgent(plainUserAgent(ses.getUserAgent()));
 
   // Cloudflare Access 的 Service Token：只给本服务器的请求（页面、接口、WebSocket）带上，
@@ -282,7 +285,10 @@ export function viewFor(id) {
       if (isAuthHost(id, new URL(url).hostname) || inAuthFlow) {
         inAuthFlow = true;
         const kind = CF_LOGIN_HOST.test(new URL(url).hostname) ? "cloudflare" : "gateway";
-        if (rt(id).status !== "access") patch(id, { status: "access", access: { kind, url } });
+        if (rt(id).status !== "access") {
+          clearQuota(id);
+          patch(id, { status: "access", access: { kind, url } });
+        }
       }
     } catch {
       // 不管
@@ -539,6 +545,7 @@ export async function upgradeServer(id) {
 function gated(id, gate) {
   const r = rt(id);
   const wasOnline = r.status === "online";
+  clearQuota(id);
   patch(id, { status: "access", access: gate, error: undefined });
   if (!wasOnline) return;
   servers.emit("access-expired", id);
@@ -556,6 +563,7 @@ export async function probe(id) {
     if (gate) return gated(id, gate);
     const status = body?.authed ? "online" : body?.needsSetup ? "setup" : "login";
     const wasOnline = rt(id).status === "online";
+    if (status !== "online" && (rt(id).quotaAt || quotaLoading.has(id))) clearQuota(id);
     patch(id, { status, error: undefined, access: undefined });
     if (status === "online" && (!wasOnline || !rt(id).quotaAt)) void refreshQuota([id]);
     // 服务端版本：上线时、以及每 6 小时看一次有没有新版
@@ -579,7 +587,13 @@ export async function probe(id) {
 /** 服务端对额度缓存 60 秒，这之内再问拿到的还是旧数 */
 const SERVER_CACHE = 60_000;
 const FULL_EVERY = 30 * 60_000;
-const quotaLoading = new Set();
+const quotaLoading = new Map();
+
+function clearQuota(id) {
+  quotaLoading.delete(id);
+  patchQuota(id, { quotas: undefined, quotaAt: 0, quotaFullAt: 0, quotaError: undefined });
+}
+
 const quotaTimers = new Map();
 
 const accountOf = (q) => (q?.agent && q?.account ? `${q.agent}:${q.account}` : null);
@@ -589,7 +603,7 @@ function pushQuota(id) {
   const r = rt(id);
   const wc = r.view?.webContents;
   const server = store.server(id);
-  if (!wc || wc.isDestroyed() || !server || !wc.getURL().startsWith(server.url)) return;
+  if (!wc || wc.isDestroyed() || !server || !wc.getURL().startsWith(server.url + "/")) return;
   wc.send("page:quota-update", { quotas: r.quotas ?? [], at: r.quotaAt ?? 0, error: r.quotaError ?? null });
 }
 
@@ -636,12 +650,17 @@ function shareQuota(from, fresh, at) {
 /** 查一台的额度。agents 给了就只问这几个 agent，不给就全问。 */
 async function fetchQuota(id, agents) {
   if (quotaLoading.has(id) || !store.server(id)) return;
-  quotaLoading.add(id);
+  const request = Symbol();
+  quotaLoading.set(id, request);
   try {
     const query = agents ? `?agent=${agents.map(encodeURIComponent).join(",")}` : "";
     const result = await getJson(id, `/api/quota${query}`, 30_000);
+    if (quotaLoading.get(id) !== request || !store.server(id)) return;
     if (result.gate) return gated(id, result.gate);
-    if (result.unauthorized) return patch(id, { status: "login" });
+    if (result.unauthorized) {
+      clearQuota(id);
+      return patch(id, { status: "login" });
+    }
     const fresh = Array.isArray(result.body?.quotas) ? result.body.quotas.slice(0, 20) : [];
     const now = Date.now();
     // 老版本服务端不认 ?agent，会把全部都返回来：当成全量
@@ -651,9 +670,9 @@ async function fetchQuota(id, agents) {
     patchQuota(id, { quotas, quotaAt: now, quotaError: undefined, ...(full ? { quotaFullAt: now } : {}) });
     shareQuota(id, fresh, now);
   } catch (err) {
-    patchQuota(id, { quotaError: err instanceof Error ? err.message : String(err) });
+    if (quotaLoading.get(id) === request) patchQuota(id, { quotaError: err instanceof Error ? err.message : String(err) });
   } finally {
-    quotaLoading.delete(id);
+    if (quotaLoading.get(id) === request) quotaLoading.delete(id);
   }
 }
 
@@ -702,7 +721,7 @@ function quotaAfterTurn(id) {
 
 /** 页面要额度（刚加载完）：有就直接推，还没有就去查 */
 export function pageWantsQuota(id) {
-  if (rt(id).quotaAt) pushQuota(id);
+  if (rt(id).quotaAt && !rt(id).quotas?.some(q => q.agent === "agy")) pushQuota(id);
   else void refreshQuota([id], { full: true });
 }
 

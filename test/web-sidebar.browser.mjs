@@ -18,7 +18,7 @@ const vendor = {
 };
 const defaults = ["search", "tasks", "library", "memos", "remote", "settings"].map((id) => ({ id, visible: true }));
 
-async function fixture(t, { mobile = false, colorScheme = "light", feishu = false, projects = false, order = null, recentConvs = null, bootstrap = {} } = {}) {
+async function fixture(t, { mobile = false, colorScheme = "light", feishu = false, projects = false, order = null, recentConvs = null, quotas = [], bootstrap = {} } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
@@ -60,6 +60,7 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
     const url = new URL(route.request().url());
     if (url.pathname.startsWith("/api/")) {
       let data = { ok: true };
+      if (url.pathname === "/api/quota") data = { quotas };
       if (url.pathname === "/api/account/feishu") data = { bots: [], links: [] };
       if (url.pathname === "/api/web-sessions") data = [];
       if (url.pathname === "/api/me") data = { authed: true, user: { id: "u1", role: "admin" } };
@@ -1289,4 +1290,50 @@ test("助手中心入口、旧技能链接和设置字段直达在刷新后均�
     await page.waitForFunction(expected => location.hash === expected && !!document.querySelector(".settings-page"), expected);
   }
   await page.waitForFunction(() => document.activeElement?.dataset.section === "port");
+});
+
+test("侧栏只筛选快捷额度，全不选仍可悬停查看所有窗口", async t => {
+  const windows = ["G 5h", "G 7d", "3P 5h", "3P 7d"].map((short, i) => ({ short, label: short, percent: i }));
+  const { page } = await fixture(t, { quotas: [{ agent: "agy", label: "Antigravity", windows }],
+    bootstrap: { quotaEnabled: true, agents: [{ id: "agy", enabled: true, allowed: true }] } });
+  const button = page.locator(".quota-btn");
+  await button.waitFor();
+  assert.equal(await button.locator(".quota-cell").count(), 2);
+  const settings = async () => {
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "quota" })));
+    await page.locator("#quota-compact-settings input").first().waitFor();
+  };
+  const close = () => page.evaluate(() => window.ui.settings.close());
+  await settings();
+  const boxes = page.locator("#quota-compact-settings input");
+  await boxes.nth(0).uncheck();
+  await boxes.nth(1).uncheck();
+  await boxes.nth(3).check();
+  await close();
+  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["3P 7d"]);
+  await page.reload();
+  await button.waitFor();
+  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["3P 7d"]);
+  await settings();
+  await boxes.nth(3).uncheck();
+  await close();
+  assert.equal(await button.innerText(), "额度");
+  await button.hover();
+  await page.locator(".quota-tip").waitFor({ state: "visible" });
+  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.short));
+});
+
+test("AGY 问答卡点选时提交问题和选项序号", async t => {
+  const { page } = await fixture(t);
+  await page.evaluate(async () => {
+    const { upsertInteraction } = await import("/views/interaction.js");
+    const { WS } = await import("/lib/ws.js");
+    WS.request = async body => { window.submittedQuestion = body; };
+    upsertInteraction({ id: "req_agy", convKey: window.S.current, selections: [[]], freeText: {}, createdAt: Date.now(),
+      spec: { kind: "question", title: "Antigravity", questions: [
+        { id: "0", header: "问题 1", question: "选哪种水果？", options: [{ label: "苹果" }, { label: "梨" }], multiSelect: false, allowOther: true },
+      ] } });
+  });
+  await page.getByRole("button", { name: "梨", exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => window.submittedQuestion), { t: "ix", id: "req_agy", op: "select", q: 0, o: 1, v: true });
 });
