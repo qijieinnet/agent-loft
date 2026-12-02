@@ -32,8 +32,7 @@ let actions = null;
 let peeking = false;
 let peekTimer = null;
 let watchTimer = null;
-/** 面板在图标上方（任务栏在屏幕下边）：内容变高时底边不动 */
-let popoverAnchor;
+/** 面板内容高度：窗口高度随内容更新 */
 let contentHeight = 240;
 /** 上次收起的时间：Windows 上点托盘图标会先让面板失焦收起，紧接着的那次点击不该再把它打开 */
 let hiddenAt = 0;
@@ -226,7 +225,8 @@ function ensurePopover() {
   return popover;
 }
 
-function place(win, trayBounds = tray.getBounds()) {
+function place(win) {
+  const trayBounds = tray.getBounds();
   const point = trayBounds.width ? trayBounds : screen.getCursorScreenPoint();
   const area = screen.getDisplayNearestPoint(point).workArea;
   const bottom = area.y + area.height;
@@ -239,18 +239,15 @@ function place(win, trayBounds = tray.getBounds()) {
   win.setBounds({ x, y: Math.round(above ? edge - height : edge), width: POPOVER_WIDTH, height });
 }
 
-export function showPopover({ peek, anchor }) {
+function showPopover({ peek }) {
   const win = ensurePopover();
   const wasVisible = win.isVisible();
   peeking = peek;
   clearInterval(watchTimer);
-  if (!wasVisible || anchor) {
-    popoverAnchor = anchor;
-    place(win, anchor);
-  }
+  if (!wasVisible) place(win);
   if (peek) {
     win.showInactive();
-    watchLeave(anchor);
+    watchLeave();
   } else {
     win.show();
     win.focus();
@@ -262,12 +259,12 @@ export function showPopover({ peek, anchor }) {
  * 悬停弹出时盯着鼠标：离开图标和面板（中间那几像素的缝也算在内）一小会儿就收起。
  * 面板没有焦点时页面里的鼠标事件不一定可靠，直接问系统鼠标在哪。
  */
-function watchLeave(anchor) {
+function watchLeave() {
   let outSince = 0;
   watchTimer = setInterval(() => {
     if (!peeking || !popover || popover.isDestroyed() || !popover.isVisible()) return clearInterval(watchTimer);
     const p = screen.getCursorScreenPoint();
-    const t = anchor ?? tray.getBounds();
+    const t = tray.getBounds();
     const b = popover.getBounds();
     const inside = (r, pad) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
     // 图标和面板之间的竖条
@@ -296,7 +293,7 @@ export function popoverResize(height) {
   const nextHeight = Math.max(120, Math.ceil(height));
   if (contentHeight === nextHeight) return;
   contentHeight = nextHeight;
-  if (popover.isVisible()) place(popover, popoverAnchor);
+  if (popover.isVisible()) place(popover);
 }
 
 export function popoverWebContents() {

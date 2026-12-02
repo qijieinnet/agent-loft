@@ -477,6 +477,8 @@ button.conv-group:hover {
 
 .quota-icon {
   display: inline-grid;
+  width: 13px;
+  height: 13px;
   color: var(--fg-soft);
   flex-shrink: 0;
 }

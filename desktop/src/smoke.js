@@ -186,11 +186,23 @@ export async function runSmoke({ openPopover }) {
     if (junk) return fail(`菜单栏面板里有渲染残渣：「${junk}」`);
 
     {
-      const servers = [{ id: "qnap", quotas: [{ agent: "codex", windows: [{ short: "7d", percent: 2 }] }] }];
-      const bars = quotaBars(servers, ["qnap:codex"]);
-      if (bars.length !== 1 || bars[0].ring !== 98) return fail("只有周额度时应显示剩余 98% 的 Codex 圆环");
-      const image = await renderQuotaImage([...bars, { agent: "agy", mark: "3P 7d", body: 30 }]);
-      if (!image || image.isEmpty()) return fail("只有周额度时 Codex 菜单栏圆环没有画出来");
+      const servers = [{ id: "qnap", quotas: [
+        { agent: "codex", windows: [{ short: "7d", percent: 2 }] },
+        { agent: "claude", windows: [{ short: "5h", percent: 20 }, { short: "7d", percent: 45 }] },
+        { agent: "agy", windows: [
+          { id: "3p-weekly", short: "3P 7d", percent: 30 },
+          { id: "gemini-5h", short: "G 5h", percent: 10 },
+          { id: "gemini-weekly", short: "G 7d", percent: 25 },
+        ] },
+      ] }];
+      const codexOnly = quotaBars(servers, ["qnap:codex"]);
+      if (codexOnly.length !== 1 || codexOnly[0].ring !== 98) return fail("只有周额度时应显示剩余 98% 的 Codex 圆环");
+      const allBars = quotaBars(servers, ["qnap:codex", "qnap:claude", "qnap:agy:3p-weekly", "qnap:agy:gemini-5h", "qnap:agy:gemini-weekly"]);
+      if (allBars.length !== 4 || allBars[1].top !== 80 || allBars[1].bottom !== 55 || allBars[2].top !== 90 || allBars[3].ring !== 70) {
+        return fail(`菜单栏额度圆环分组或顺序不对：${JSON.stringify(allBars)}`);
+      }
+      const image = await renderQuotaImage(allBars);
+      if (!image || image.isEmpty()) return fail("菜单栏圆环和双半圆图标没有画出来");
     }
 
     // 冷启动：页面先连一个还没监听的端口，服务稍后启动，应该自动恢复并挂回窗口。
@@ -228,16 +240,17 @@ export async function runSmoke({ openPopover }) {
     if (!BaseWindow.getAllWindows().some((w) => w.contentView.children.some((v) => v.webContents === loaded))) return fail("自动重试成功后页面没有显示在窗口里");
     signedIn = true;
     await js('window.loft.call("refresh")');
-    await until(() => js('!document.querySelector("#toolbar-quota").hidden'), "登录后出现工具栏额度");
-    await js('window.loft.call("manage")');
-    await until(() => js('!!document.querySelector(".quota-picks input")'), "快捷额度设置");
-    const pick = '[...document.querySelectorAll(".quota-picks label")].find(el => el.textContent === "Antigravity · 3P 7d").querySelector("input")';
-    await js(pick + ".click()");
-    await until(() => js('document.querySelector("#toolbar-quota").textContent === "3P 7d 30%"'), "工具栏只显示已选窗口");
-    await js(pick + ".click()");
-    await until(() => js('document.querySelector("#toolbar-quota").textContent === "额度"'), "清空后保留工具栏入口");
-    await js('document.querySelector("#toolbar-quota").dispatchEvent(new Event("pointerenter"))');
-    await until(() => BrowserWindow.fromWebContents(pop)?.isVisible() && pop.executeJavaScript('document.querySelectorAll(".quota-row").length === 4'), "悬停显示全部四个窗口");
+    await until(() => pop.executeJavaScript('document.querySelectorAll(".quota-row").length === 4'), "菜单栏面板显示全部四个窗口");
+    if (await js('!!document.querySelector("#toolbar-quota")')) return fail("窗口顶栏不应再显示额度按钮");
+    if (isMac) {
+      await js('window.loft.call("manage")');
+      await until(() => js('!!document.querySelector(".quota-picks input")'), "菜单栏快捷额度设置");
+      const pick = '[...document.querySelectorAll(".quota-picks label")].find(el => el.textContent === "Antigravity · 3P 7d").querySelector("input")';
+      await js(pick + ".click()");
+      await until(() => js('window.loft.state().then((s) => s.prefs.trayItems.includes("*:agy:3"))'), "勾选后保存到 trayItems");
+      await js(pick + ".click()");
+      await until(() => js('window.loft.state().then((s) => !s.prefs.trayItems.includes("*:agy:3"))'), "取消勾选后从 trayItems 移除");
+    }
     delayed.close();
 
     await sleep(500);

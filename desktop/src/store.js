@@ -28,7 +28,7 @@ import { defaultWindow, normalizeWindows } from "./awake.js";
  *   trayBarMode: "remaining" | "used",
  *   localWithDesktop: boolean,
  * }} Prefs
- *   trayItems：桌面工具栏和 macOS 菜单栏的快捷额度，每项是「服务器 id:agent:窗口」，
+ *   trayItems：macOS 菜单栏的快捷额度，每项是「服务器 id:agent:窗口」，
  *     服务器 id 是 * 表示所有服务器合起来取最高；空数组就只显示图标。
  *   trayBarMode：额度条的实心部分是剩余额度（remaining，像电池）还是已用额度（used）。
  *   keepAwake：本机服务端有会话在跑（或在等授权 / 回答）时不让这台 Mac 休眠；只管本机，不管远程服务器。

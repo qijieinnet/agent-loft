@@ -1,9 +1,8 @@
-// macOS 菜单栏图标换成额度条：选的每一项一只小宠物，看外形就知道是谁（Claude 是带腿的像素小螃蟹，
-// Codex 是两只方眼睛的胶囊）。宠物的身子默认是 5 小时额度条，下面的胶囊是周额度条。
-// Codex 只有周额度时改用 GPT 图标外的圆环。
+// macOS 菜单栏图标换成圆环额度：中间是引擎图标（Claude / Codex / Antigravity），外圈是额度环。
+// 只有一个额度窗口时外圈画完整一圈；同时有 5 小时和周额度时分成上下两段弧：
+// 顶部半圆显示 5 小时额度（占圆的 40%），底部半圆显示周额度（占 60%）。
 // 默认实心部分是还剩多少（像电池），设置里可以换成实心是用掉多少，另一部分变淡。
-// 图标上不写服务器名：按服务器选的项和「所有服务器」长得一样，顺序照设置里选的来。
-// 画成黑色 + 透明的模板图，系统按菜单栏的深浅色自己着色，淡的部分就是半透明。
+// 图标上不写服务器名，也不做 Gemini / 第三方文字标识；画成黑色 + 透明的模板图，系统按深浅色着色。
 //
 // 主进程没有 canvas：用一个不显示的小窗口画，画好拿 PNG 回来。
 import { BrowserWindow, nativeImage } from "electron";
@@ -15,7 +14,7 @@ const SCALE = 2;
 // OpenAI 的 Blossom 标志：https://openai.com/brand/
 const CHATGPT_MARK = new URL("../assets/chatgpt-blossom-black.svg", import.meta.url);
 
-/** @typedef {{ agent: "codex", ring: number } | { agent: string, body: number, week?: number, mark?: string }} QuotaBar */
+/** @typedef {{ agent: string, ring: number } | { agent: string, top: number, bottom: number }} QuotaBar */
 
 export { quotaBars } from "./quota-selection.js";
 
@@ -34,136 +33,127 @@ function ensurePainter() {
   return painter;
 }
 
-/** 在画图窗口里跑的：每项一栏，返回 PNG 的 data URL 和逻辑宽度。坐标都按 pt 的像素格子来 */
+/** 在画图窗口里跑的：每项一个圆环，返回 PNG 的 data URL 和逻辑宽度。坐标都按 pt 的像素格子来 */
 async function draw(bars, height, scale, logoData) {
   const W = 18;
-  const AGY_MARK_WIDTH = 15;
-  const GAP = 12;
+  const GAP = 6;
   const PAD = 2;
-  /** 用掉的部分留多少不透明度 */
-  const DIM = 0.3;
-  // 每只宠物：body 是身子额度条的形状，holes 是眼睛（挖空），legs 不算进条里、一直是实的。
-  // fill 是百分比按哪段宽度算，span 是整条的左右范围（默认和 fill 一样）。Claude 两侧的耳朵不算进百分比：
-  // 算进去的话剩 10% 时只有左耳是实的，身子全淡，看着像用完了；左耳有剩就实、右耳满了才实
-  const PETS = {
-    claude: {
-      body: [
-        [2, 4, 14, 6],
-        [0, 6, 2, 2],
-        [16, 6, 2, 2],
-      ],
-      holes: [
-        [5, 5, 1, 2],
-        [12, 5, 1, 2],
-      ],
-      legs: [
-        [3, 10, 1, 2],
-        [5, 10, 1, 2],
-        [12, 10, 1, 2],
-        [14, 10, 1, 2],
-      ],
-      fill: [2, 16],
-      span: [0, 18],
-    },
-    codex: {
-      pill: [1, 4, 16, 6],
-      holes: [
-        [5, 6, 2, 2],
-        [11, 6, 2, 2],
-      ],
-      legs: [],
-      fill: [1, 17],
-    },
-  };
-  const BODY_Y = [4, 10];
-  const WEEK = [2, 14, 14, 4];
+  const R = 8;
+  const TRACK = "rgba(0,0,0,0.35)";
+  const GAP_ANGLE = 0.24; // 上下两弧交界处的对称空隙（弧度）
+  const CLAUDE_PATH =
+    "M173 2C168 3 167 4 158 17C146 32 146 32 151 52C155 66 155 66 164 81C188 118 252 233 250 235C248 238 246 237 241 233C238 230 221 218 203 204C185 191 156 169 138 156C94 122 96 123 92 122C90 122 84 121 77 120L66 120 58 129L49 139 51 152C52 159 53 165 53 165C53 168 65 179 74 186C80 190 92 199 101 205C110 211 129 225 144 235C185 262 247 304 252 307C254 310 255 311 254 312C253 315 246 315 212 311C196 309 170 307 153 306C114 304 35 298 24 297L14 296 8 301C2 305 1 305 1 310C0 314 0 314 7 323L14 333 21 334C31 337 103 341 170 342C230 344 251 345 252 347C253 347 253 349 253 351C252 355 251 355 190 390C136 420 124 427 102 442C68 465 69 464 68 477L67 486 74 493C79 498 81 499 83 498C84 498 91 497 98 496L110 495 194 440C240 410 279 386 280 385C281 385 281 386 281 387C281 389 277 394 269 404C262 411 248 429 238 442C227 456 204 486 186 509C143 564 143 563 143 574L142 583 152 588L161 593 167 590C172 588 174 586 196 563C220 536 230 524 295 435C308 416 315 408 316 408C318 408 318 408 316 417C315 421 312 436 310 450C306 475 295 533 284 584L279 608 283 618C287 628 287 628 296 634L304 640 313 636C321 633 323 632 327 628L331 623 340 526C348 445 349 429 351 428C353 427 353 426 369 454C395 498 454 586 459 588C461 588 465 589 469 590C476 591 476 591 484 588C492 586 492 585 494 581L496 576 495 562L493 547 456 492C436 461 419 435 419 434C419 433 420 432 421 432C423 432 460 463 486 486C501 499 553 538 557 539C563 541 564 540 569 534L573 528 571 520C570 514 569 512 566 509C556 500 502 450 478 429C447 401 420 374 420 372C420 370 424 371 443 375C453 378 493 388 533 397L606 414 622 406L638 398 639 392L640 385 634 377C628 369 626 367 617 361L606 354 574 351C553 350 528 349 502 348C464 347 425 344 423 342C422 341 419 342 472 329C496 323 531 316 549 312C568 308 594 302 606 299L629 294 633 283C638 273 638 272 637 267L636 262 625 257L613 251 591 255C548 262 523 267 486 275C439 285 443 284 441 283C440 281 441 278 450 263C463 241 486 209 540 142C547 133 547 132 551 118C553 110 555 103 555 102C555 101 551 94 545 86L536 72 521 72L507 72 499 79C480 94 436 145 396 199C381 219 375 226 371 226C370 226 369 225 369 225C369 223 376 184 386 133C390 114 395 83 398 66L403 35 396 26C390 18 389 17 383 13C379 12 375 10 375 10C374 10 369 13 364 16L354 23 349 35C343 49 344 45 339 105C337 125 335 152 333 167C331 181 329 202 329 212C326 245 326 244 324 244C322 244 321 241 317 229C313 216 311 211 286 162C261 113 248 87 226 35C212 4 212 4 181 1C179 0 175 1 173 2";
+  const AGY_PATH =
+    "M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z";
 
   const canvas = document.createElement("canvas");
-  const agyWidth = bars.filter(b => b.agent === "agy").length * AGY_MARK_WIDTH;
-  canvas.width = (PAD * 2 + W * bars.length + GAP * (bars.length - 1) + agyWidth) * scale;
+  canvas.width = (PAD * 2 + W * bars.length + GAP * Math.max(0, bars.length - 1)) * scale;
   canvas.height = height * scale;
   const ctx = canvas.getContext("2d");
   const px = (v) => v * scale;
-  let logo;
+
+  let codexLogo;
   if (logoData) {
-    logo = new Image();
-    logo.src = `data:image/svg+xml;base64,${logoData}`;
-    await logo.decode();
+    codexLogo = new Image();
+    codexLogo.src = `data:image/svg+xml;base64,${logoData}`;
+    await codexLogo.decode();
   }
-  const drawRing = (x0, filled) => {
-    const x = x0 + W / 2;
-    const y = height / 2;
+  const claudeMark = new Path2D(CLAUDE_PATH);
+  const agyMark = new Path2D(AGY_PATH);
+
+  const drawSingleRing = (cx, cy, filled) => {
     const start = -Math.PI / 2;
     const turn = 2 * Math.PI;
     ctx.lineWidth = px(2);
-    ctx.strokeStyle = "rgba(0,0,0,0.48)";
+    ctx.lineCap = "butt";
+    ctx.strokeStyle = TRACK;
     ctx.beginPath();
-    ctx.arc(px(x), px(y), px(8), start, start + turn);
+    ctx.arc(px(cx), px(cy), px(R), start, start + turn);
     ctx.stroke();
     if (filled > 0) {
       ctx.strokeStyle = "#000";
       ctx.beginPath();
-      ctx.arc(px(x), px(y), px(8), start, start + turn * filled / 100);
+      ctx.arc(px(cx), px(cy), px(R), start, start + (turn * filled) / 100);
       ctx.stroke();
     }
-    // 官方 SVG 四周自带留白，18 pt 的画布中标志本身约 9 pt。
-    ctx.drawImage(logo, px(x - 9), px(y - 9), px(18), px(18));
-  };
-  const rect = (x0, [x, y, w, h]) => ctx.fillRect(px(x0 + x), px(y), px(w), px(h));
-  const pill = (x0, [x, y, w, h]) => {
-    ctx.beginPath();
-    ctx.roundRect(px(x0 + x), px(y), px(w), px(h), px(h / 2));
-    ctx.fill();
-  };
-  // 条的右边（实心以外的部分）擦淡：left / right 是百分比按哪段算，filled 是实心的百分比，
-  // [from, to] 是整条的范围（两头可能比 left / right 宽）：0% 时整条都淡，100% 时整条都实
-  const dim = (x0, left, right, top, bottom, filled, [from, to] = [left, right]) => {
-    if (filled >= 100) return;
-    const cut = filled <= 0 ? px(x0 + from) : px(x0 + left) + Math.round(((right - left) * scale * filled) / 100);
-    ctx.globalCompositeOperation = "destination-out";
-    ctx.fillStyle = `rgba(0,0,0,${1 - DIM})`;
-    ctx.fillRect(cut, px(top), px(x0 + to) - cut, px(bottom - top));
-    ctx.globalCompositeOperation = "source-over";
-    ctx.fillStyle = "#000";
   };
 
-  ctx.fillStyle = "#000";
-  let nextX = PAD;
-  bars.forEach(b => {
-    if (b.agent === "agy") {
-      // 菜单栏模板只使用透明度。轮廓取自 web/antigravity.svg，旁边留给模型和周期。
-      const mark = new Path2D("M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z");
-      ctx.save();
-      ctx.translate(px(nextX), px((height - AGY_MARK_WIDTH) / 2));
-      ctx.scale(px(AGY_MARK_WIDTH) / 180, px(AGY_MARK_WIDTH) / 180);
-      ctx.fill(mark);
-      ctx.restore();
-      nextX += AGY_MARK_WIDTH;
+  const drawSplitRing = (cx, cy, topFilled, bottomFilled) => {
+    const usable = 2 * Math.PI - 2 * GAP_ANGLE;
+    const topSpan = usable * 0.4;
+    const bottomSpan = usable * 0.6;
+    const topStart = -Math.PI / 2 - topSpan / 2;
+    const topEnd = -Math.PI / 2 + topSpan / 2;
+    const bottomStart = Math.PI / 2 + bottomSpan / 2;
+    const bottomEnd = Math.PI / 2 - bottomSpan / 2;
+    ctx.lineWidth = px(2);
+    ctx.lineCap = "butt";
+    // 顶部半圆（5 小时，占 40%）：从左向右顺时针填充
+    ctx.strokeStyle = TRACK;
+    ctx.beginPath();
+    ctx.arc(px(cx), px(cy), px(R), topStart, topEnd);
+    ctx.stroke();
+    if (topFilled > 0) {
+      ctx.strokeStyle = "#000";
+      ctx.beginPath();
+      ctx.arc(px(cx), px(cy), px(R), topStart, topStart + (topSpan * topFilled) / 100);
+      ctx.stroke();
     }
-    const x0 = nextX;
+    // 底部半圆（每周，占 60%）：从左向右逆时针填充
+    ctx.strokeStyle = TRACK;
+    ctx.beginPath();
+    ctx.arc(px(cx), px(cy), px(R), bottomStart, bottomEnd, true);
+    ctx.stroke();
+    if (bottomFilled > 0) {
+      ctx.strokeStyle = "#000";
+      ctx.beginPath();
+      ctx.arc(px(cx), px(cy), px(R), bottomStart, bottomStart - (bottomSpan * bottomFilled) / 100, true);
+      ctx.stroke();
+    }
+  };
+
+  const drawCenterMark = (agent, cx, cy) => {
+    ctx.fillStyle = "#000";
+    if (agent === "codex" && codexLogo) {
+      // 官方 SVG 四周自带留白，18 pt 的画布中标志本身约 9 pt。
+      ctx.drawImage(codexLogo, px(cx - 9), px(cy - 9), px(18), px(18));
+      return;
+    }
+    if (agent === "claude") {
+      const size = 10;
+      ctx.save();
+      ctx.translate(px(cx - size / 2), px(cy - size / 2));
+      ctx.scale(px(size) / 640, px(size) / 640);
+      ctx.fill(claudeMark, "evenodd");
+      ctx.restore();
+      return;
+    }
+    if (agent === "agy") {
+      const size = 11.5;
+      ctx.save();
+      ctx.translate(px(cx - size / 2), px(cy - size / 2));
+      ctx.scale(px(size) / 180, px(size) / 180);
+      ctx.fill(agyMark);
+      ctx.restore();
+      return;
+    }
+    ctx.font = `bold ${px(8)}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(agent || "?").slice(0, 1).toUpperCase(), px(cx), px(cy + 0.5));
+  };
+
+  let nextX = PAD;
+  const cy = height / 2;
+  bars.forEach((b) => {
+    const cx = nextX + W / 2;
     nextX += W + GAP;
     if ("ring" in b) {
-      drawRing(x0, b.ring);
-      return;
+      drawSingleRing(cx, cy, b.ring);
+    } else {
+      drawSplitRing(cx, cy, b.top, b.bottom);
     }
-    if (b.mark) {
-      ctx.font = `bold ${px(8)}px sans-serif`;
-      ctx.textAlign = "center";
-      ctx.fillText(b.mark, px(x0 + W / 2), px(11), px(W));
-      pill(x0, WEEK);
-      dim(x0, WEEK[0], WEEK[0] + WEEK[2], WEEK[1], WEEK[1] + WEEK[3], b.body);
-      return;
-    }
-    const pet = PETS[b.agent];
-    if (pet.pill) pill(x0, pet.pill);
-    for (const r of pet.body ?? []) rect(x0, r);
-    for (const [x, y, w, h] of pet.holes) ctx.clearRect(px(x0 + x), px(y), px(w), px(h));
-    dim(x0, pet.fill[0], pet.fill[1], BODY_Y[0], BODY_Y[1], b.body, pet.span);
-    for (const r of pet.legs) rect(x0, r);
-    if (b.week !== undefined) {
-      pill(x0, WEEK);
-      dim(x0, WEEK[0], WEEK[0] + WEEK[2], WEEK[1], WEEK[1] + WEEK[3], b.week);
-    }
+    drawCenterMark(b.agent, cx, cy);
   });
   return { url: canvas.toDataURL("image/png"), width: canvas.width / scale };
 }
@@ -181,7 +171,7 @@ export function renderQuotaImage(bars) {
     try {
       const win = ensurePainter();
       if (win.webContents.isLoading()) await new Promise((r) => win.webContents.once("did-finish-load", r));
-      const logoData = bars.some((bar) => "ring" in bar) ? await readFile(CHATGPT_MARK, "base64") : null;
+      const logoData = bars.some((bar) => bar.agent === "codex") ? await readFile(CHATGPT_MARK, "base64") : null;
       const { url, width } = await win.webContents.executeJavaScript(`(${draw})(${JSON.stringify(bars)}, ${HEIGHT}, ${SCALE}, ${JSON.stringify(logoData)})`);
       const image = nativeImage.createEmpty();
       image.addRepresentation({ scaleFactor: SCALE, width, height: HEIGHT, dataURL: url });

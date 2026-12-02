@@ -1292,35 +1292,61 @@ test("助手中心入口、旧技能链接和设置字段直达在刷新后均�
   await page.waitForFunction(() => document.activeElement?.dataset.section === "port");
 });
 
-test("侧栏只筛选快捷额度，全不选仍可悬停查看所有窗口", async t => {
-  const windows = ["G 5h", "G 7d", "3P 5h", "3P 7d"].map((short, i) => ({ short, label: short, percent: i }));
+test("侧栏只筛选快捷额度，AGY 不显示来源前缀且三方行缩进对齐，全不选仍可悬停查看所有窗口", async t => {
+  const windows = [
+    { id: "3p-5h", short: "3P 5h", label: "第三方模型 · 5 小时", percent: 20 },
+    { id: "3p-weekly", short: "3P 7d", label: "第三方模型 · 每周", percent: 30 },
+    { id: "gemini-5h", short: "G 5h", label: "Gemini · 5 小时", percent: 1 },
+    { id: "gemini-weekly", short: "G 7d", label: "Gemini · 每周", percent: 4 },
+  ];
   const { page } = await fixture(t, { quotas: [{ agent: "agy", label: "Antigravity", windows }],
     bootstrap: { quotaEnabled: true, agents: [{ id: "agy", enabled: true, allowed: true }] } });
   const button = page.locator(".quota-btn");
   await button.waitFor();
   assert.equal(await button.locator(".quota-cell").count(), 2);
+  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["5h", "7d"]);
   const settings = async () => {
     await page.evaluate(() => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "quota" })));
     await page.locator("#quota-compact-settings input").first().waitFor();
   };
   const close = () => page.evaluate(() => window.ui.settings.close());
+  // 同时勾选 Gemini 和三方：即使服务端返回里三方在前，侧栏也把 Gemini 排在上方，三方不显示 AGY 图标但保持缩进
   await settings();
   const boxes = page.locator("#quota-compact-settings input");
-  await boxes.nth(0).uncheck();
-  await boxes.nth(1).uncheck();
+  await boxes.nth(2).check();
   await boxes.nth(3).check();
   await close();
-  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["3P 7d"]);
+  const rows = button.locator(".quota-row");
+  assert.equal(await rows.count(), 2);
+  assert.deepEqual(await rows.nth(0).locator(".q-label").allTextContents(), ["5h", "7d"]);
+  assert.deepEqual(await rows.nth(0).locator(".q-pct").allTextContents(), ["1%", "4%"]);
+  assert.equal(await rows.nth(0).locator(".quota-icon svg").count(), 1);
+  assert.deepEqual(await rows.nth(1).locator(".q-label").allTextContents(), ["5h", "7d"]);
+  assert.deepEqual(await rows.nth(1).locator(".q-pct").allTextContents(), ["20%", "30%"]);
+  assert.equal(await rows.nth(1).locator(".quota-icon svg").count(), 0);
+  assert.equal(await rows.nth(1).locator(".quota-icon-spacer").count(), 1);
+  const firstLeft = (await rows.nth(0).locator(".quota-cell").first().boundingBox()).x;
+  const secondLeft = (await rows.nth(1).locator(".quota-cell").first().boundingBox()).x;
+  assert.ok(Math.abs(firstLeft - secondLeft) < 1, `三方行未与 Gemini 行对齐：${firstLeft} vs ${secondLeft}`);
+  // 只留三方周额度：仍显示 AGY 图标，且不带 3P 前缀
+  await settings();
+  await boxes.nth(0).uncheck();
+  await boxes.nth(2).uncheck();
+  await boxes.nth(3).uncheck();
+  await close();
+  assert.equal(await rows.count(), 1);
+  assert.equal(await rows.nth(0).locator(".quota-icon svg").count(), 1);
+  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["7d"]);
   await page.reload();
   await button.waitFor();
-  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["3P 7d"]);
+  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["7d"]);
   await settings();
-  await boxes.nth(3).uncheck();
+  await boxes.nth(1).uncheck();
   await close();
   assert.equal(await button.innerText(), "额度");
   await button.hover();
   await page.locator(".quota-tip").waitFor({ state: "visible" });
-  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.short));
+  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.label));
 });
 
 test("AGY 问答卡点选时提交问题和选项序号", async t => {

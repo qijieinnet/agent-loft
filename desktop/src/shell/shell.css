@@ -1046,19 +1046,6 @@ details.advanced .field input {
   opacity: 0.55;
 }
 
-.toolbar-quota {
-  max-width: 42%;
-  flex: 0 1 auto;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  background: transparent;
-  color: var(--fg);
-  border: 0;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
 .tray-line:has(.quota-picks) { align-items: flex-start; flex-direction: column; gap: 2px; }
 .quota-picks { max-width: 100%; flex-wrap: wrap; }
 .quota-picks label { display: inline-flex; align-items: center; min-height: 44px; gap: 4px; }

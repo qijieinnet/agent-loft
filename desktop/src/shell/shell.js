@@ -14,7 +14,6 @@ const call = (method, ...args) => window.loft.call(method, ...args);
 
 function renderBar() {
   document.body.classList.toggle("fullscreen", !!state.fullscreen);
-  renderToolbarQuota();
   $servers.replaceChildren(
     ...state.servers.map((s) => {
       const active = s.id === state.activeId && !state.managing;
@@ -425,8 +424,8 @@ function trayPicker(items) {
   for (const s of state.servers) {
     if (state.servers.length > 1 || selected.some(key => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
   }
-  return h("div", { class: "row" }, h("div", { class: "grow" }, IS_MAC ? "工具栏和菜单栏快捷显示" : "工具栏快捷显示",
-    h("div", { class: "sub" }, "选择常驻显示的额度。悬停可查看全部明细。"),
+  return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示额度",
+    h("div", { class: "sub" }, "选择在菜单栏常驻显示的额度。都不选就只显示图标，悬停可查看全部明细。"),
     h("div", { class: "tray-pick" }, lines.map(([sid, label]) => {
       const pool = sid === "*" ? state.servers : state.servers.filter(s => s.id === sid);
       return h("div", { class: "tray-line" }, h("span", { class: "tray-label" }, label),
@@ -443,18 +442,6 @@ function trayPicker(items) {
             } }), w.label);
         })));
     }))));
-}
-
-function renderToolbarQuota() {
-  const button = document.getElementById("toolbar-quota");
-  button.hidden = !state.servers.some(s => s.quotas?.length);
-  const compact = quotaSelection.compactWindows(state.servers, state.prefs.trayItems);
-  button.textContent = compact.map(w => {
-    const name = w.agent === "agy" ? "" : w.name + " ";
-    const server = w.scope === "*" ? "" : (state.servers.find(s => s.id === w.scope)?.name || w.scope) + " ";
-    return `${server}${name}${w.short} ${Math.round(w.percent)}%`;
-  }).join(" · ") || "额度";
-  button.setAttribute("aria-label", `${button.textContent}，查看全部订阅额度`);
 }
 
 /** 额度条的实心部分表示剩余还是已用 */
@@ -500,7 +487,7 @@ function renderPrefs() {
   if ((manage.quota.contains(editing) || manage.sleep.contains(editing)) && ["number", "time"].includes(editing.type)) return;
   fill(
     manage.quota,
-    trayPicker(p.trayItems),
+    IS_MAC ? trayPicker(p.trayItems) : null,
     IS_MAC ? trayBarMode(p.trayBarMode) : null,
     h("div", { class: "row" }, h("div", { class: "grow" }, "额度刷新间隔（分钟）", h("div", { class: "sub" }, PLATFORM === "linux" ? "跑完一轮时也会刷新。" : `跑完一轮、打开${TRAY_PLACE}面板时也会刷新。`)), interval),
     toggle("openAtLogin", "登录时自动启动", `启动后只在${TRAY_PLACE}，不弹窗口。`),
@@ -528,16 +515,6 @@ function flushRender() {
   renderQueued = false;
   render();
 }
-
-const toolbarQuota = document.getElementById("toolbar-quota");
-let peekTimer;
-function openToolbarQuota(peek) {
-  const { left, top, width, height } = toolbarQuota.getBoundingClientRect();
-  return call("toolbarQuota", { x: left, y: top, width, height }, peek);
-}
-toolbarQuota.onpointerenter = () => { peekTimer = setTimeout(() => openToolbarQuota(true), 250); };
-toolbarQuota.onpointerleave = () => clearTimeout(peekTimer);
-toolbarQuota.onclick = () => { clearTimeout(peekTimer); void openToolbarQuota(false); };
 
 import("../quota-selection.js").then(module => {
   quotaSelection = module;

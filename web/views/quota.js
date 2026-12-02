@@ -113,6 +113,38 @@ function compactPrefs() {
 const windowKey = (q, w) => JSON.stringify([q.agent, w.id ?? w.short]);
 const selected = (prefs, q, w, i) => prefs[windowKey(q, w)] ?? (i < 2);
 
+function agyGroup(w) {
+  const id = String(w.id ?? "").trim();
+  const short = String(w.short ?? "").trim();
+  if (/^gemini(?:[-_\s]|$)/i.test(id) || /^G(?:\s|$)/i.test(short)) return "gemini";
+  if (/^3p(?:[-_\s]|$)/i.test(id) || /^3P(?:\s|$)/i.test(short)) return "3p";
+  return "other";
+}
+
+function compactLabel(agent, w) {
+  if (agent !== "agy") return w.short;
+  return String(w.short ?? "").replace(/^(?:G|3P)\s+/i, "").trim() || w.short;
+}
+
+function compactRows(q, windows) {
+  const chunks = (arr) => {
+    const out = [];
+    for (let i = 0; i < arr.length; i += 2) out.push(arr.slice(i, i + 2));
+    return out;
+  };
+  if (q.agent !== "agy") return chunks(windows);
+  const gemini = [];
+  const thirdParty = [];
+  const other = [];
+  for (const w of windows) {
+    const g = agyGroup(w);
+    if (g === "gemini") gemini.push(w);
+    else if (g === "3p") thirdParty.push(w);
+    else other.push(w);
+  }
+  return [...chunks(gemini), ...chunks(thirdParty), ...chunks(other)];
+}
+
 function updatePicker(box, list, prefs) {
   const signature = JSON.stringify(list.map(q => [q.agent, q.label, q.windows.map(w => [w.id, w.short, w.label])]));
   if (box.dataset.windows === signature) return;
@@ -144,14 +176,14 @@ export function renderQuota() {
   const rows = [];
   for (const q of list) {
     const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
-    for (let i = 0; i < windows.length; i += 2) {
+    compactRows(q, windows).forEach((rowWindows, rowIndex) => {
       rows.push(h("div", { class: `quota-row${q.reached ? " reached" : ""}` },
-        agentIcon(q.agent, "agent-icon quota-icon"),
-        windows.slice(i, i + 2).map(w => h("span", { class: `quota-cell ${quotaLevel(w.percent)}` },
-          h("span", { class: "q-label" }, w.short),
+        rowIndex === 0 ? agentIcon(q.agent, "agent-icon quota-icon") : h("span", { class: "quota-icon quota-icon-spacer", "aria-hidden": "true" }),
+        rowWindows.map(w => h("span", { class: `quota-cell ${quotaLevel(w.percent)}` },
+          h("span", { class: "q-label" }, compactLabel(q.agent, w)),
           h("span", { class: "q-bar" }, h("i", { style: { width: `${Math.max(2, Math.min(100, w.percent))}%` } })),
           h("span", { class: "q-pct" }, `${Math.round(w.percent)}%`)))));
-    }
+    });
   }
   const tip = h(
     "div",
