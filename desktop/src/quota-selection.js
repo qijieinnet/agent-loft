@@ -71,7 +71,7 @@ export function quotaBars(servers, items, mode = "remaining") {
     const key = JSON.stringify([w.scope, w.agent, group]);
     let entry = groups.get(key);
     if (!entry) {
-      entry = { scope: w.scope, agent: w.agent, order };
+      entry = { key, scope: w.scope, agent: w.agent, order };
       groups.set(key, entry);
     }
     if (slot === "5h") entry.top = value;
@@ -94,8 +94,8 @@ export function quotaBars(servers, items, mode = "remaining") {
   }
   return list.map(entry => {
     if (entry.top !== undefined && entry.bottom !== undefined) {
-      return { agent: entry.agent, top: entry.top, bottom: entry.bottom };
+      return { key: entry.key, agent: entry.agent, top: entry.top, bottom: entry.bottom };
     }
-    return { agent: entry.agent, ring: entry.ring ?? entry.bottom ?? entry.top };
+    return { key: entry.key, agent: entry.agent, ring: entry.ring ?? entry.bottom ?? entry.top };
   });
 }

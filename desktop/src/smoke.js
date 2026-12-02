@@ -8,7 +8,8 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { quotaBars, renderQuotaImage } from "./tray-image.js";
+import { quotaBars, renderQuotaImage, renderQuotaImages } from "./tray-image.js";
+import { setTrayQuota, trayStateForTest } from "./tray.js";
 
 export const smoke = process.env.AGENT_LOFT_DESKTOP_SMOKE === "1";
 
@@ -203,6 +204,29 @@ export async function runSmoke({ openPopover }) {
       }
       const image = await renderQuotaImage(allBars);
       if (!image || image.isEmpty()) return fail("菜单栏圆环和双半圆图标没有画出来");
+      const splitImages = await renderQuotaImages(allBars);
+      if (!splitImages || splitImages.length !== allBars.length || splitImages.some((img) => !img || img.isEmpty() || img.getSize().width !== 18 || img.getSize().height !== 22)) {
+        return fail("菜单栏独立额度图标尺寸不对（应为每项 18×22 pt）");
+      }
+      if (isMac) {
+        const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+        await setTrayQuota(servers, ["qnap:codex", "qnap:claude"], "remaining");
+        const two = trayStateForTest();
+        if (two.hasDefault || two.items.length !== 2) return fail(`应渲染 2 个独立菜单栏图标，实际：${JSON.stringify(two)}`);
+        if (new Set(two.items.map((x) => x.guid)).size !== 2 || two.items.some((x) => !uuidRe.test(x.guid || ""))) {
+          return fail(`独立菜单栏图标 GUID 不合法：${JSON.stringify(two.items)}`);
+        }
+        await setTrayQuota(servers, ["qnap:codex"], "remaining");
+        const one = trayStateForTest();
+        if (one.hasDefault || one.items.length !== 1 || one.items[0].key !== '["qnap","codex",""]') {
+          return fail(`减少额度项后应只保留剩余图标，实际：${JSON.stringify(one)}`);
+        }
+        await setTrayQuota(servers, [], "remaining");
+        const back = trayStateForTest();
+        if (!back.hasDefault || back.items.length !== 0 || !uuidRe.test(back.defaultGuid || "")) {
+          return fail(`清空额度项后应恢复默认图标，实际：${JSON.stringify(back)}`);
+        }
+      }
     }
 
     // 冷启动：页面先连一个还没监听的端口，服务稍后启动，应该自动恢复并挂回窗口。

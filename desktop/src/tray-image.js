@@ -14,7 +14,7 @@ const SCALE = 2;
 // OpenAI 的 Blossom 标志：https://openai.com/brand/
 const CHATGPT_MARK = new URL("../assets/chatgpt-blossom-black.svg", import.meta.url);
 
-/** @typedef {{ agent: string, ring: number } | { agent: string, top: number, bottom: number }} QuotaBar */
+/** @typedef {{ key?: string, agent: string, ring: number } | { key?: string, agent: string, top: number, bottom: number }} QuotaBar */
 
 export { quotaBars } from "./quota-selection.js";
 
@@ -33,11 +33,15 @@ function ensurePainter() {
   return painter;
 }
 
-/** 在画图窗口里跑的：每项一个圆环，返回 PNG 的 data URL 和逻辑宽度。坐标都按 pt 的像素格子来 */
-async function draw(bars, height, scale, logoData) {
+/**
+ * 在画图窗口里跑的：每项一个圆环，坐标都按 pt 的像素格子来。
+ * split=true 时每项单独出一张 18×22 pt 图（不带额外左右留白，交由系统菜单栏按原生间距排布）；
+ * split=false 时拼成一张宽图（兼容保留，项间间距也按系统菜单栏标准拉开）。
+ */
+async function draw(bars, height, scale, logoData, split) {
   const W = 18;
-  const GAP = 6;
-  const PAD = 2;
+  const GAP = 16;
+  const PAD = 0;
   const R = 8;
   const TRACK = "rgba(0,0,0,0.35)";
   const GAP_ANGLE = 0.24; // 上下两弧交界处的对称空隙（弧度）
@@ -47,7 +51,7 @@ async function draw(bars, height, scale, logoData) {
     "M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z";
 
   const canvas = document.createElement("canvas");
-  canvas.width = (PAD * 2 + W * bars.length + GAP * Math.max(0, bars.length - 1)) * scale;
+  canvas.width = (split ? W : PAD * 2 + W * bars.length + GAP * Math.max(0, bars.length - 1)) * scale;
   canvas.height = height * scale;
   const ctx = canvas.getContext("2d");
   const px = (v) => v * scale;
@@ -143,40 +147,52 @@ async function draw(bars, height, scale, logoData) {
     ctx.fillText(String(agent || "?").slice(0, 1).toUpperCase(), px(cx), px(cy + 0.5));
   };
 
-  let nextX = PAD;
-  const cy = height / 2;
-  bars.forEach((b) => {
-    const cx = nextX + W / 2;
-    nextX += W + GAP;
+  const drawBar = (b, cx, cy) => {
     if ("ring" in b) {
       drawSingleRing(cx, cy, b.ring);
     } else {
       drawSplitRing(cx, cy, b.top, b.bottom);
     }
     drawCenterMark(b.agent, cx, cy);
+  };
+
+  const cy = height / 2;
+  if (split) {
+    return bars.map((b) => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBar(b, W / 2, cy);
+      return { url: canvas.toDataURL("image/png"), width: W };
+    });
+  }
+
+  let nextX = PAD;
+  bars.forEach((b) => {
+    const cx = nextX + W / 2;
+    nextX += W + GAP;
+    drawBar(b, cx, cy);
   });
   return { url: canvas.toDataURL("image/png"), width: canvas.width / scale };
 }
 
 let queue = Promise.resolve();
 
-/**
- * 画出菜单栏用的模板图。画不出来（窗口还没准备好之类）返回 null，调用方继续用原来的图标。
- * @param {QuotaBar[]} bars
- * @returns {Promise<Electron.NativeImage | null>}
- */
-export function renderQuotaImage(bars) {
-  // 一次只画一张，免得几次状态变化同时往窗口里塞脚本
+function toTemplateImage({ url, width }) {
+  const image = nativeImage.createEmpty();
+  image.addRepresentation({ scaleFactor: SCALE, width, height: HEIGHT, dataURL: url });
+  image.setTemplateImage(true);
+  return image;
+}
+
+function runDraw(bars, split) {
+  // 一次只画一批，免得几次状态变化同时往窗口里塞脚本
   const job = queue.then(async () => {
     try {
       const win = ensurePainter();
       if (win.webContents.isLoading()) await new Promise((r) => win.webContents.once("did-finish-load", r));
       const logoData = bars.some((bar) => bar.agent === "codex") ? await readFile(CHATGPT_MARK, "base64") : null;
-      const { url, width } = await win.webContents.executeJavaScript(`(${draw})(${JSON.stringify(bars)}, ${HEIGHT}, ${SCALE}, ${JSON.stringify(logoData)})`);
-      const image = nativeImage.createEmpty();
-      image.addRepresentation({ scaleFactor: SCALE, width, height: HEIGHT, dataURL: url });
-      image.setTemplateImage(true);
-      return image;
+      return await win.webContents.executeJavaScript(
+        `(${draw})(${JSON.stringify(bars)}, ${HEIGHT}, ${SCALE}, ${JSON.stringify(logoData)}, ${Boolean(split)})`,
+      );
     } catch (err) {
       console.warn("[tray] 画额度图标失败:", err instanceof Error ? err.message : err);
       return null;
@@ -184,4 +200,26 @@ export function renderQuotaImage(bars) {
   });
   queue = job.then(() => undefined);
   return job;
+}
+
+/**
+ * 画出菜单栏用的模板图（合并成一张）。画不出来返回 null，调用方继续用原来的图标。
+ * @param {QuotaBar[]} bars
+ * @returns {Promise<Electron.NativeImage | null>}
+ */
+export async function renderQuotaImage(bars) {
+  if (!bars.length) return null;
+  const result = await runDraw(bars, false);
+  return result ? toTemplateImage(result) : null;
+}
+
+/**
+ * 把每一项额度画成各自独立的 18×22 pt 菜单栏模板图，顺序与 bars 一致。画不出来返回 null。
+ * @param {QuotaBar[]} bars
+ * @returns {Promise<Electron.NativeImage[] | null>}
+ */
+export async function renderQuotaImages(bars) {
+  if (!bars.length) return [];
+  const results = await runDraw(bars, true);
+  return Array.isArray(results) ? results.map(toTemplateImage) : null;
 }

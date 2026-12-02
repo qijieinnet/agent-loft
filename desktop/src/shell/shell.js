@@ -425,7 +425,7 @@ function trayPicker(items) {
     if (state.servers.length > 1 || selected.some(key => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
   }
   return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示额度",
-    h("div", { class: "sub" }, "选择在菜单栏常驻显示的额度。都不选就只显示图标，悬停可查看全部明细。"),
+    h("div", { class: "sub" }, "选择在菜单栏常驻显示的额度，每项独立显示，按住 ⌘ 可拖动位置。都不选就只显示图标，悬停可查看全部明细。"),
     h("div", { class: "tray-pick" }, lines.map(([sid, label]) => {
       const pool = sid === "*" ? state.servers : state.servers.filter(s => s.id === sid);
       return h("div", { class: "tray-line" }, h("span", { class: "tray-label" }, label),

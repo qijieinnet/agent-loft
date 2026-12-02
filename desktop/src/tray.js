@@ -1,5 +1,5 @@
-// 菜单栏（右上角）图标：默认是 App 图标；设置里选了 agent、并且查到了额度时，换成各 agent 的 5 小时 / 周额度条
-// （见 tray-image.js），悬停、点击照旧。
+// 菜单栏（右上角）图标：默认是 App 图标；设置里选了 agent、并且查到了额度时，每一项各自渲染成独立的
+// 菜单栏圆环图标（见 tray-image.js），保持系统原生间距，且支持按住 ⌘ 拖动排序并记住位置。
 //   - 鼠标移上去：弹出面板（不抢焦点），列出各服务器的额度、待处理、运行中；鼠标离开图标和面板就收起；
 //   - 点击：面板固定住（拿到焦点，可以点里面的东西），点别处收起；
 //   - 双击：打开主窗口（面板收起）；右键是菜单（打开主窗口、刷新额度、退出）。
@@ -9,9 +9,10 @@
 // 双击、右键和 macOS 一样。
 // Linux 的托盘（AppIndicator）不给点击事件，只能挂菜单：菜单里「额度和待处理」把面板弹在屏幕右上角。
 import { BrowserWindow, Menu, nativeImage, nativeTheme, screen, Tray } from "electron";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { quotaBars, renderQuotaImage } from "./tray-image.js";
+import { quotaBars, renderQuotaImages } from "./tray-image.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const MAC = process.platform === "darwin";
@@ -23,8 +24,14 @@ const POPOVER_WIDTH = 360;
 const PEEK_DELAY = 150;
 const LEAVE_DELAY = 300;
 
-/** @type {Tray | null} */
-let tray = null;
+/** @type {Tray | null} 默认图标（macOS 无额度图标时兜底；Windows / Linux 唯一的托盘图标） */
+let defaultTray = null;
+/** @type {Map<string, { tray: Tray, signature: string }>} macOS 下每项额度对应的独立菜单栏图标 */
+const quotaTrays = new Map();
+/** @type {Tray | null} 当前弹出面板对齐的菜单栏图标 */
+let activeTray = null;
+/** @type {Tray | null} 正在等待悬停延迟弹出的图标 */
+let peekTray = null;
 /** @type {BrowserWindow | null} */
 let popover = null;
 let actions = null;
@@ -36,6 +43,26 @@ let watchTimer = null;
 let contentHeight = 240;
 /** 上次收起的时间：Windows 上点托盘图标会先让面板失焦收起，紧接着的那次点击不该再把它打开 */
 let hiddenAt = 0;
+
+/** 按稳定标识生成标准 UUID（v5 格式），让 macOS 按 NSStatusItem.autosaveName 记住拖动后的位置 */
+function trayGuid(name) {
+  const bytes = createHash("sha1").update(`agent-loft:tray:${name}`).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function firstLiveTray() {
+  for (const entry of quotaTrays.values()) {
+    if (!entry.tray.isDestroyed()) return entry.tray;
+  }
+  return defaultTray && !defaultTray.isDestroyed() ? defaultTray : null;
+}
+
+function barSignature(bar) {
+  return "ring" in bar ? `r:${bar.agent}:${bar.ring}` : `s:${bar.agent}:${bar.top}:${bar.bottom}`;
+}
 
 /** macOS：黑白模板图（系统按深浅色着色）；其他平台：彩色 App 图标，裁掉四周的留白再缩小 */
 function trayIcon() {
@@ -70,98 +97,234 @@ function contextMenu() {
   ]);
 }
 
+function createMacTray(image, guid) {
+  const t = new Tray(image, guid);
+  t.on("mouse-enter", () => {
+    clearTimeout(peekTimer);
+    peekTray = null;
+    if (popover?.isVisible()) {
+      // 悬停弹出的面板开着时，鼠标划到另一个额度图标上，把面板移过去
+      if (peeking && activeTray !== t) {
+        activeTray = t;
+        place(popover);
+      }
+      return;
+    }
+    peekTray = t;
+    peekTimer = setTimeout(() => {
+      if (t.isDestroyed()) return;
+      peekTray = null;
+      showPopover({ peek: true, anchor: t });
+    }, PEEK_DELAY);
+  });
+  t.on("mouse-leave", () => {
+    if (peekTray === t) {
+      clearTimeout(peekTimer);
+      peekTray = null;
+    }
+  });
+  t.on("mouse-down", (event) => {
+    // 按住 ⌘ 拖动调整菜单栏位置时，收起悬停面板免得挡路
+    if (event?.metaKey) {
+      clearTimeout(peekTimer);
+      peekTray = null;
+      hidePopover();
+    }
+  });
+  t.on("click", (event) => {
+    clearTimeout(peekTimer);
+    peekTray = null;
+    if (event?.metaKey) return;
+    // 悬停弹出来的：点一下就固定住；已经固定在同一图标上的：再点收起
+    if (popover?.isVisible() && !peeking && activeTray === t) return hidePopover();
+    showPopover({ peek: false, anchor: t });
+  });
+  // 双击的第一下已经按单击把面板固定出来了，这里收起面板、打开主窗口
+  t.on("double-click", () => {
+    clearTimeout(peekTimer);
+    peekTray = null;
+    hidePopover();
+    actions.showMain();
+  });
+  t.on("right-click", () => {
+    clearTimeout(peekTimer);
+    peekTray = null;
+    hidePopover();
+    t.popUpContextMenu(contextMenu());
+  });
+  return t;
+}
+
+function ensureDefaultMacTray() {
+  if (!defaultTray || defaultTray.isDestroyed()) {
+    defaultTray = createMacTray(trayIcon(), trayGuid("default"));
+  }
+  return defaultTray;
+}
+
 /**
  * @param {{ showMain: () => void, refresh: () => void, quit: () => void, onPopoverShown: () => void }} handlers
  */
 export function createTray(handlers) {
   actions = handlers;
-  tray = new Tray(trayIcon());
-  if (!MAC) tray.setToolTip("Agent Loft");
+  if (MAC) {
+    defaultTray = ensureDefaultMacTray();
+    activeTray = defaultTray;
+    return defaultTray;
+  }
+  defaultTray = new Tray(trayIcon());
+  activeTray = defaultTray;
+  defaultTray.setToolTip("Agent Loft");
 
   if (LINUX) {
-    tray.setContextMenu(contextMenu());
+    defaultTray.setContextMenu(contextMenu());
     // 少数不走 AppIndicator 的托盘会给点击：直接打开主窗口
-    tray.on("click", () => actions.showMain());
-    return tray;
-  }
-  if (!MAC) {
-    tray.on("click", () => {
-      if (popover?.isVisible()) return hidePopover();
-      if (Date.now() - hiddenAt < 300) return;
-      showPopover({ peek: false });
-    });
-    tray.on("double-click", () => {
-      hidePopover();
-      actions.showMain();
-    });
-    tray.on("right-click", () => {
-      hidePopover();
-      tray.popUpContextMenu(contextMenu());
-    });
-    return tray;
+    defaultTray.on("click", () => actions.showMain());
+    return defaultTray;
   }
 
-  tray.on("mouse-enter", () => {
-    if (popover?.isVisible()) return;
-    clearTimeout(peekTimer);
-    peekTimer = setTimeout(() => showPopover({ peek: true }), PEEK_DELAY);
+  defaultTray.on("click", () => {
+    if (popover?.isVisible()) return hidePopover();
+    if (Date.now() - hiddenAt < 300) return;
+    showPopover({ peek: false, anchor: defaultTray });
   });
-  tray.on("mouse-leave", () => clearTimeout(peekTimer));
-  tray.on("click", () => {
-    clearTimeout(peekTimer);
-    // 悬停弹出来的：点一下就固定住；已经固定的：再点收起
-    if (popover?.isVisible() && !peeking) return hidePopover();
-    showPopover({ peek: false });
-  });
-  // 双击的第一下已经按单击把面板固定出来了，这里收起面板、打开主窗口
-  tray.on("double-click", () => {
-    clearTimeout(peekTimer);
+  defaultTray.on("double-click", () => {
     hidePopover();
     actions.showMain();
   });
-  tray.on("right-click", () => {
+  defaultTray.on("right-click", () => {
     hidePopover();
-    tray.popUpContextMenu(contextMenu());
+    defaultTray.popUpContextMenu(contextMenu());
   });
-  return tray;
+  return defaultTray;
 }
 
-/** 现在图标上画的是什么（JSON），没变就不重画；null 是默认图标 */
-let shownKey = null;
-let wantKey = null;
+/** 最近一次期望展示的额度状态（JSON）；用递增序号丢弃过期的异步渲染结果 */
+let wantState = null;
+let renderSeq = 0;
 
-/**
- * macOS：按各服务器的额度更新菜单栏图标。items 是设置里选的「服务器:agent」（见 tray-image.js），一个都没选、
- * 或者选的都还没查到额度，用默认图标；mode 是实心表示剩余还是已用。其他平台的托盘图标太小放不下，不变。
- */
-export function setTrayQuota(servers, items, mode) {
-  if (!MAC || !tray || tray.isDestroyed()) return;
-  const bars = quotaBars(servers, items, mode);
-  const key = bars.length ? JSON.stringify(bars) : null;
-  if (key === wantKey) return;
-  wantKey = key;
-  if (!key) {
-    shownKey = null;
-    tray.setImage(trayIcon());
+function syncAnchorAfterTrayChange() {
+  if (activeTray && activeTray.isDestroyed()) {
+    activeTray = firstLiveTray();
+    if (popover && !popover.isDestroyed() && popover.isVisible()) place(popover);
+  }
+  if (peekTray && peekTray.isDestroyed()) {
+    clearTimeout(peekTimer);
+    peekTray = null;
+  }
+}
+
+function applyQuotaTrays(bars, renderedByKey) {
+  const wantedKeys = new Set(bars.map((b) => b.key));
+  let readyCount = 0;
+
+  for (const bar of bars) {
+    const existing = quotaTrays.get(bar.key);
+    const image = renderedByKey.get(bar.key) ?? null;
+    if (existing && !existing.tray.isDestroyed()) {
+      if (image) {
+        existing.tray.setImage(image);
+        existing.signature = barSignature(bar);
+      }
+      readyCount++;
+    } else if (image) {
+      readyCount++;
+    }
+  }
+
+  // 一个额度图标都没画出来时保留默认图标，不能让菜单栏里没有任何入口
+  if (readyCount === 0) {
+    ensureDefaultMacTray();
+    for (const entry of quotaTrays.values()) {
+      if (!entry.tray.isDestroyed()) entry.tray.destroy();
+    }
+    quotaTrays.clear();
+    wantState = null;
+    syncAnchorAfterTrayChange();
     return;
   }
-  void renderQuotaImage(bars).then((image) => {
-    // 画的这段时间里又变了：以最新的为准
-    if (wantKey !== key || !tray || tray.isDestroyed()) return;
-    if (!image) {
-      if (shownKey !== null) tray.setImage(trayIcon());
-      shownKey = null;
-      return;
+
+  // 先清理不再展示的额度图标
+  for (const [key, entry] of quotaTrays) {
+    if (!wantedKeys.has(key) || entry.tray.isDestroyed()) {
+      if (!entry.tray.isDestroyed()) entry.tray.destroy();
+      quotaTrays.delete(key);
     }
-    tray.setImage(image);
-    shownKey = key;
+  }
+
+  // macOS 上新建的 NSStatusItem 默认插在最左边；倒序创建让首次出现时按 bars 从左到右排列。
+  // 用户按住 ⌘ 拖动过位置后，macOS 会按固定 guid 自动还原各自的位置。
+  for (let i = bars.length - 1; i >= 0; i--) {
+    const bar = bars[i];
+    if (quotaTrays.has(bar.key)) continue;
+    const image = renderedByKey.get(bar.key);
+    if (!image) continue;
+    const t = createMacTray(image, trayGuid(bar.key));
+    quotaTrays.set(bar.key, { tray: t, signature: barSignature(bar) });
+  }
+
+  // 已有独立额度图标后，收掉默认图标
+  if (defaultTray && !defaultTray.isDestroyed()) defaultTray.destroy();
+  defaultTray = null;
+
+  // 若有某项临时没画出来，清空签名以便下次刷新重试
+  const complete = bars.every((bar) => {
+    const entry = quotaTrays.get(bar.key);
+    return entry && !entry.tray.isDestroyed() && entry.signature === barSignature(bar);
+  });
+  if (!complete) wantState = null;
+
+  syncAnchorAfterTrayChange();
+}
+
+/**
+ * macOS：按各服务器的额度更新菜单栏图标。每一项各自渲染成一个独立的菜单栏图标（带固定 guid，可按住 ⌘
+ * 拖动排序且重启后保持位置）；一个都没选、或者选的都还没查到额度，用默认图标。其他平台的托盘图标太小放不下，不变。
+ */
+export function setTrayQuota(servers, items, mode) {
+  if (!MAC || !actions) return Promise.resolve();
+  const bars = quotaBars(servers, items, mode);
+  const nextState = bars.length ? JSON.stringify(bars) : null;
+  if (nextState === wantState) return Promise.resolve();
+  wantState = nextState;
+  const seq = ++renderSeq;
+
+  if (!bars.length) {
+    ensureDefaultMacTray();
+    for (const entry of quotaTrays.values()) {
+      if (!entry.tray.isDestroyed()) entry.tray.destroy();
+    }
+    quotaTrays.clear();
+    syncAnchorAfterTrayChange();
+    return Promise.resolve();
+  }
+
+  const toRender = bars.filter((bar) => {
+    const entry = quotaTrays.get(bar.key);
+    return !entry || entry.tray.isDestroyed() || entry.signature !== barSignature(bar);
+  });
+  if (!toRender.length) {
+    applyQuotaTrays(bars, new Map());
+    return Promise.resolve();
+  }
+
+  return renderQuotaImages(toRender).then((images) => {
+    // 画的这段时间里又变了：以最新的为准
+    if (seq !== renderSeq) return;
+    const rendered = new Map();
+    if (images) {
+      toRender.forEach((bar, i) => {
+        if (images[i]) rendered.set(bar.key, images[i]);
+      });
+    }
+    applyQuotaTrays(bars, rendered);
   });
 }
 
 /** 未读数：macOS 在 Dock 角标上（main.js），其他平台放进托盘的悬停提示 */
 export function setTrayUnread(n) {
-  if (MAC || !tray || tray.isDestroyed()) return;
-  tray.setToolTip(n ? `Agent Loft · ${n} 条未读` : "Agent Loft");
+  if (MAC || !defaultTray || defaultTray.isDestroyed()) return;
+  defaultTray.setToolTip(n ? `Agent Loft · ${n} 条未读` : "Agent Loft");
 }
 
 function ensurePopover() {
@@ -220,13 +383,14 @@ function ensurePopover() {
     if (input.type === "keyDown" && input.key === "Escape") hidePopover();
   });
   // Linux 的托盘菜单要跟着面板开关换文字
-  if (LINUX) for (const ev of ["show", "hide"]) popover.on(ev, () => tray?.setContextMenu(contextMenu()));
+  if (LINUX) for (const ev of ["show", "hide"]) popover.on(ev, () => defaultTray?.setContextMenu(contextMenu()));
   void popover.loadFile(path.join(here, "shell/popover.html"));
   return popover;
 }
 
 function place(win) {
-  const trayBounds = tray.getBounds();
+  const anchor = activeTray && !activeTray.isDestroyed() ? activeTray : firstLiveTray();
+  const trayBounds = anchor ? anchor.getBounds() : { x: 0, y: 0, width: 0, height: 0 };
   const point = trayBounds.width ? trayBounds : screen.getCursorScreenPoint();
   const area = screen.getDisplayNearestPoint(point).workArea;
   const bottom = area.y + area.height;
@@ -239,12 +403,15 @@ function place(win) {
   win.setBounds({ x, y: Math.round(above ? edge - height : edge), width: POPOVER_WIDTH, height });
 }
 
-function showPopover({ peek }) {
+function showPopover({ peek, anchor } = {}) {
   const win = ensurePopover();
   const wasVisible = win.isVisible();
+  const nextAnchor = anchor && !anchor.isDestroyed() ? anchor : activeTray && !activeTray.isDestroyed() ? activeTray : firstLiveTray();
+  const anchorChanged = nextAnchor !== activeTray;
+  activeTray = nextAnchor;
   peeking = peek;
   clearInterval(watchTimer);
-  if (!wasVisible) place(win);
+  if (!wasVisible || anchorChanged) place(win);
   if (peek) {
     win.showInactive();
     watchLeave();
@@ -263,8 +430,10 @@ function watchLeave() {
   let outSince = 0;
   watchTimer = setInterval(() => {
     if (!peeking || !popover || popover.isDestroyed() || !popover.isVisible()) return clearInterval(watchTimer);
+    const anchor = activeTray && !activeTray.isDestroyed() ? activeTray : firstLiveTray();
+    if (!anchor) return hidePopover();
     const p = screen.getCursorScreenPoint();
-    const t = tray.getBounds();
+    const t = anchor.getBounds();
     const b = popover.getBounds();
     const inside = (r, pad) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
     // 图标和面板之间的竖条
@@ -303,4 +472,15 @@ export function popoverWebContents() {
 /** 冒烟测试用：建好菜单栏面板（不显示），返回它的页面 */
 export function openPopoverForTest() {
   return ensurePopover().webContents;
+}
+
+/** 冒烟测试用：查看当前活着的菜单栏图标（是否默认图标、各自的 key 和 guid） */
+export function trayStateForTest() {
+  return {
+    hasDefault: !!defaultTray && !defaultTray.isDestroyed(),
+    defaultGuid: defaultTray && !defaultTray.isDestroyed() ? defaultTray.getGUID() : null,
+    items: [...quotaTrays.entries()]
+      .filter(([, entry]) => !entry.tray.isDestroyed())
+      .map(([key, entry]) => ({ key, guid: entry.tray.getGUID(), bounds: entry.tray.getBounds() })),
+  };
 }
