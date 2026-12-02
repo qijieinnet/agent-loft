@@ -7,7 +7,7 @@ export function enginePackagesSection(engine, afterInstall) {
   const status = h("p", { class: "muted" });
   const error = h("p", { class: "error-text", role: "alert" });
   const controls = h("div", { class: "row" });
-  const box = h("div", { class: "section" }, h("h4", {}, "引擎安装包"), status, controls, error);
+  const box = h("div", { class: "health-row engine-sdk" }, status, controls, error);
   let installing = false;
   function button(label, click) {
     return h("button", { type: "button", class: "btn small", onclick: click }, label);
@@ -21,7 +21,7 @@ export function enginePackagesSection(engine, afterInstall) {
       });
       if (action === "restart") { fill(status, "服务正在重启，请稍后刷新。"); return; }
       render(state);
-      if (installing && !state.busy) afterInstall();
+      if ((installing || action === "install") && !state.busy) afterInstall();
       installing = state.busy;
       if (state.busy) setTimeout(() => { if (box.isConnected) void request(); }, 2000);
       return true;
@@ -33,7 +33,7 @@ export function enginePackagesSection(engine, afterInstall) {
     }
   }
   function render(state) {
-    const current = state.current ? "当前版本 " + state.current : "尚未安装";
+    const current = state.current ? "SDK 版本 " + state.current : "SDK 尚未安装";
     fill(status, current);
     fill(controls);
     if (state.error) fill(error, state.error);
@@ -66,6 +66,7 @@ export function enginePackagesSection(engine, afterInstall) {
     if (state.current || state.busy) return true;
     const version = state.latest || state.baseline;
     if (!await confirmDialog({ title: "启用时安装 SDK？", message: "将安装 " + version + "。" + state.size, confirmText: "安装并启用" })) return false;
-    return request("install", version);
+    if (!(await request("install", version))) throw new Error(error.textContent);
+    return true;
   } };
 }

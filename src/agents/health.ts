@@ -323,7 +323,7 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
     const version = packageVersion(id);
     if (enabled && version) return check();
     return Promise.resolve<AgentHealth>({ id, label, enabled, installed: !!version, loggedIn: null,
-      ...(version ? { version: "SDK " + version } : { problem: "请在引擎安装包中安装 SDK" }) });
+      ...(version ? { version: "SDK " + version } : { problem: "请在引擎的运行环境中安装 SDK" }) });
   }
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });

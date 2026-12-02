@@ -6,7 +6,7 @@ import { compactQuotaSettings } from "../views/quota.js";
 import { desktopQuota, isAdmin, S, ui } from "../state.js";
 import { defaultEntryName, usableAgents } from "../views/topbar.js";
 import { renderEmpty } from "../views/messages.js";
-import { field, markDirty, saveButton, saveConfig } from "./common.js";
+import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
 const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
@@ -84,17 +84,25 @@ function modelChecklist(modelList, selected) {
 
 /** Agent 运行环境：装没装、登没登录；没好的给出在终端里执行的命令 */
 function agentHealthSection(engine) {
-  const box = h("div", { class: "section" });
+  const details = h("div", { class: "health-row" });
+  const recheck = h("button", { type: "button", class: "btn small", onclick: () => load(true) }, "重新检查");
+  const box = h("section", { class: "section", "aria-label": "运行环境" },
+    h("h4", {}, "运行环境", h("span", { class: "grow" }), recheck), details);
+  let sequence = 0;
   const load = async (refresh) => {
-    const recheck = h("button", { class: "btn small", onclick: () => load(true) }, "重新检查");
-    fill(box, h("h4", {}, "运行环境", h("span", { class: "grow" }), h("span", { class: "spinner" })));
+    const current = ++sequence;
+    recheck.disabled = true;
+    fill(details, h("span", { class: "spinner", "aria-label": "正在检查运行环境" }));
     let data;
     try {
       data = await api(`/api/agents/health${refresh ? "?refresh=1" : ""}`);
     } catch (err) {
-      fill(box, h("h4", {}, "运行环境", h("span", { class: "grow" }), recheck), h("div", { class: "error-text" }, err.message));
+      if (current === sequence) fill(details, h("div", { class: "error-text" }, err.message));
       return;
+    } finally {
+      if (current === sequence) recheck.disabled = false;
     }
+    if (current !== sequence) return;
     // 体检结果顺手同步到新对话的 agent 列表：刚装好 / 登录好的立刻能选，不行的立刻消失
     for (const a of data.agents) {
       const known = S.agents.find((x) => x.id === a.id);
@@ -103,11 +111,11 @@ function agentHealthSection(engine) {
     if (!usableAgents().some((a) => a.id === S.draftAgent)) S.draftAgent = usableAgents()[0]?.id ?? null;
     if (!S.current) renderEmpty();
     fill(
-      box,
-      h("h4", {}, "运行环境", h("span", { class: "grow" }), recheck),
+      details,
       ...data.agents.filter(a => a.id === engine).map((a) => {
         const ok = a.installed && a.loggedIn === true;
         const state = !a.installed ? "未安装" : a.loggedIn === false ? "未登录" : a.loggedIn === null ? "无法确认" : "正常";
+        const version = packages && a.version?.startsWith("SDK ") ? null : a.version;
         return h(
           "div",
           { class: "health-row" },
@@ -119,7 +127,7 @@ function agentHealthSection(engine) {
             h("span", { class: "health-state" }, state),
             a.enabled ? null : h("span", { class: "health-off" }, "（未启用）"),
           ),
-          a.account || a.version ? h("div", { class: "health-meta" }, [a.account, a.version].filter(Boolean).join(" · ")) : null,
+          a.account || version ? h("div", { class: "health-meta" }, [a.account, version].filter(Boolean).join(" · ")) : null,
           a.problem ? h("div", { class: "health-meta" }, a.problem) : null,
           a.fix
             ? h(
@@ -141,8 +149,11 @@ function agentHealthSection(engine) {
       }),
     );
   };
+  const packages = ["claude", "workbuddy", "pi"].includes(engine)
+    ? enginePackagesSection(engine, () => load(true)) : null;
+  if (packages) box.append(packages.box);
   void load(false);
-  return box;
+  return { box, packages, refresh: () => load(true) };
 }
 
 /** 直接在服务端那台机器上装 Codex（Homebrew 或 npm），装完重新检查 */
@@ -260,37 +271,35 @@ export function agentsTab(cfg, page, section) {
   const options = h("div", { class: "settings-stack", id: "engine-options-" + engine });
   const fields = h("div", { class: "agent-config", id: "engine-fields-" + engine });
   const form = h("div", { class: "section", "data-agent": engine, "data-form": "" }, fields);
-  const on = h("input", { type: "checkbox", checked: cfg.agents[engine].enabled,
+  const on = h("input", { type: "checkbox", switch: true, role: "switch", checked: cfg.agents[engine].enabled,
     "aria-controls": options.id + " " + fields.id });
+  const control = "switch" in HTMLInputElement.prototype ? on
+    : h("span", { class: "switch" }, on, h("span", { class: "slider", "aria-hidden": "true" }));
   panel.append(h("div", { class: "section engine-enable" },
-    h("h4", {}, label, h("span", { class: "grow" }), h("label", { class: "check" }, on, "启用"))), options, form);
+    h("label", {}, "启用此引擎", control)), options, form);
 
-  let saveEnabled;
+  let editor;
   function sync() {
-    options.hidden = fields.hidden = !on.checked;
-    form.hidden = !on.checked && !form.hasAttribute("data-dirty");
-    if (on.checked && !saveEnabled) saveEnabled = engineOptions(cfg, engine, options, fields);
+    options.hidden = form.hidden = !on.checked;
+    if (on.checked && !editor) editor = engineOptions(cfg, engine, options, fields);
   }
-  on.addEventListener("change", () => {
-    markDirty(form);
-    sync();
-  });
-  form.append(h("div", { class: "row" }, saveButton(async () => {
+  on.addEventListener("change", async () => {
+    const enabled = on.checked;
     on.disabled = true;
     try {
-      if (on.checked) return await saveEnabled();
-      const saved = await saveConfig(cfg, { agents: { [engine]: { enabled: false } } });
-      if (saved) {
-        options.replaceChildren();
-        fields.replaceChildren();
-        saveEnabled = undefined;
-        form.hidden = true;
-      }
-      return saved;
+      sync();
+      if (enabled && editor.health.packages && !(await editor.health.packages.prepareEnable())) return;
+      await saveConfig(cfg, { agents: { [engine]: { enabled } } });
+      if (enabled && cfg.agents[engine].enabled) void editor.health.refresh();
+    } catch (err) {
+      toast(err.message);
     } finally {
+      on.checked = cfg.agents[engine].enabled;
       on.disabled = false;
+      sync();
     }
-  }, `保存 ${label} 设置`)));
+  });
+  form.append(h("div", { class: "row" }, saveButton(() => editor.save(), `保存 ${label} 设置`)));
   sync();
 }
 
@@ -298,17 +307,8 @@ export function agentsTab(cfg, page, section) {
 function engineOptions(cfg, engine, panel, config) {
   const label = ENGINE_LABEL[engine];
   const settings = cfg.agents[engine];
-  let health = agentHealthSection(engine);
-  let packages;
-  if (["claude", "workbuddy", "pi"].includes(engine)) {
-    packages = enginePackagesSection(engine, () => {
-      const next = agentHealthSection(engine);
-      health.replaceWith(next);
-      health = next;
-    });
-    panel.append(packages.box);
-  }
-  panel.append(health);
+  const health = agentHealthSection(engine);
+  panel.append(health.box);
   const modelList = api(`/api/agents/${engine}/models`);
   const defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
   panel.append(h("div", { class: "section", "data-form": "" },
@@ -349,7 +349,7 @@ function engineOptions(cfg, engine, panel, config) {
     site.addEventListener("change", syncSite);
     syncSite();
     config.append(
-      h("p", { class: "muted" }, "腾讯 WorkBuddy：调用这台服务器上 WorkBuddy 桌面版自带的 CLI；也可以改用 CodeBuddy 的账号（用 SDK 自带的 CLI）。启用并保存后，到上面「运行环境」里登录——桌面版里登录过也要在这里再登一次，同一个账号就行。暂不支持自定义专家和分叉。"),
+      h("p", { class: "muted" }, "腾讯 WorkBuddy：调用这台服务器上 WorkBuddy 桌面版自带的 CLI；也可以改用 CodeBuddy 的账号（用 SDK 自带的 CLI）。启用后，到上面「运行环境」里登录——桌面版里登录过也要在这里再登一次，同一个账号就行。暂不支持自定义专家和分叉。"),
       field("账号站点", site, "登录和对话都走这个站点。换了站点要重新登录"),
       cliField,
     );
@@ -385,22 +385,22 @@ function engineOptions(cfg, engine, panel, config) {
     config.append(h("div", { class: "row title-row" }, h("label", { class: "check" }, titles.on, "自动生成会话名称"), titles.model));
     if (engine === "pi") config.append(h("small", { class: "muted" }, "第一轮回复后在后台生成一次，会额外调用模型；留空跟随会话模型，可另选低成本模型。手动改名不会被覆盖。"));
   }
-  return async () => {
+  function save() {
     const selected = models.value();
     if (!selected) {
       toast(`${label} 至少勾选一个模型`);
       return false;
     }
-    if (packages && !cfg.agents[engine].enabled && !(await packages.prepareEnable())) return false;
     return saveConfig(cfg, { agents: { [engine]: {
-      enabled: true, models: selected,
+      models: selected,
       ...(site ? { environment: site.value, cliPath: cliPath.value.trim() } : {}),
       ...(agyPath ? { path: agyPath.value.trim() || "agy" } : {}),
       ...(dsh ? { path: dsh.path.value.trim() || "dsh", home: dsh.home.value.trim(), patch: dsh.patch.value.trim() } : {}),
       ...(codex ? { path: codex.path.value.trim() || "codex", home: codex.home.value.trim(), sandbox: codex.sandbox.value } : {}),
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
     } } });
-  };
+  }
+  return { health, save };
 }
 
 /** 常用的排前面：国内能直接用的几家、再是 OpenRouter 和海外几家 */

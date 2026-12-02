@@ -29,6 +29,7 @@ for (const width of [390, 1280]) {
       Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
       let sdkVersion;
       let sdkUpdate;
+      let rejectToggle = false;
       let saves = 0;
       const configPuts = [];
       const catalogReads = [];
@@ -42,6 +43,10 @@ for (const width of [390, 1280]) {
         if (url.pathname === "/api/config") {
           if (method === "PUT") {
             const patch = route.request().postDataJSON();
+            if (rejectToggle && patch.agents?.agy?.enabled === false) {
+              rejectToggle = false;
+              return route.fulfill({ status: 403, json: { error: "启停失败" } });
+            }
             configPuts.push(patch);
             for (const [id, v] of Object.entries(patch.agents ?? {})) Object.assign(cfg.agents[id], v);
           }
@@ -77,29 +82,41 @@ for (const width of [390, 1280]) {
         await tabs.getByRole("tab", { name: "pi", selected: true }).press("ArrowRight");
         assert.equal(await tabs.getByRole("tab", { name: "Codex" }).evaluate(el => document.activeElement === el), true);
         assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);
+        await tabs.getByRole("tab", { name: "WorkBuddy" }).click();
+        const wb = page.getByRole("tabpanel", { name: "WorkBuddy" });
+        await wb.getByRole("switch", { name: "启用此引擎" }).click();
+        await page.getByRole("button", { name: "取消", exact: true }).click();
+        await wb.getByRole("region", { name: "运行环境" }).waitFor({ state: "hidden" });
+        assert.equal(await wb.getByRole("switch").isChecked(), false);
+        assert.deepEqual(configPuts, []);
         await tabs.getByRole("tab", { name: "Claude Code" }).click();
         const defaults = page.getByRole("tabpanel", { name: "Claude Code" });
-        await defaults.getByRole("button", { name: "安装 0.3.302" }).click();
-        await defaults.getByRole("button", { name: "检查兼容版本" }).click();
-        await defaults.getByRole("button", { name: "更新到 0.3.303" }).click();
-        await defaults.getByText("当前版本 0.3.303", { exact: false }).waitFor();
+        const env = defaults.getByRole("region", { name: "运行环境" });
+        assert.equal(await defaults.getByRole("heading", { name: "引擎安装包" }).count(), 0);
+        await env.getByRole("button", { name: "安装 0.3.302" }).click();
+        await env.getByRole("button", { name: "检查兼容版本" }).click();
+        await env.getByRole("button", { name: "更新到 0.3.303" }).click();
+        await env.getByText("SDK 版本 0.3.303", { exact: false }).waitFor();
         await defaults.locator(".picker select").first().selectOption("opus");
         await defaults.locator(".picker select").nth(1).selectOption("high");
         await defaults.getByRole("button", { name: "保存默认模型" }).click();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
-        assert.deepEqual(catalogReads, ["/api/agents/pi/models", "/api/agents/claude/models"]);
+        assert.deepEqual(catalogReads, ["/api/agents/pi/models", "/api/agents/workbuddy/models", "/api/agents/claude/models"]);
         await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/codex-sandbox"));
         await page.waitForFunction(() => document.activeElement?.dataset.section === "codex-sandbox");
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
         await tabs.getByRole("tab", { name: "Antigravity" }).press("Enter");
         const agy = page.locator('[data-agent="agy"]');
         const enable = page.getByRole("tabpanel", { name: "Antigravity" }).locator(":scope > :first-child")
-          .getByRole("checkbox", { name: "启用", exact: true });
+          .getByRole("switch", { name: "启用此引擎", exact: true });
         assert.equal(await agy.isVisible(), false);
         assert.ok(!catalogReads.includes("/api/agents/agy/models"));
-        await enable.check();
-        assert.equal(await agy.getByRole("button", { name: "保存 Antigravity 设置" }).isEnabled(), true);
-        assert.equal(configPuts.length, 1, "勾选启用应等到保存才提交");
+        await enable.focus();
+        await enable.press("Space");
+        await page.waitForFunction(() => !document.querySelector('[role="switch"]').disabled);
+        assert.equal(await enable.isChecked(), true);
+        assert.equal(await agy.getByRole("button", { name: "保存 Antigravity 设置" }).isEnabled(), false);
+        assert.deepEqual(configPuts.at(-1), { agents: { agy: { enabled: true } } });
         await agy.getByLabel("agy 可执行文件", { exact: false }).fill("/opt/bin/agy");
         await tabs.getByRole("tab", { name: "Codex" }).click();
         await page.getByRole("button", { name: "取消", exact: true }).click();
@@ -109,15 +126,18 @@ for (const width of [390, 1280]) {
         await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
         const path = agy.getByLabel("agy 可执行文件", { exact: false });
-        await path.fill("/draft/agy");
+        rejectToggle = true;
+        await enable.click();
+        await page.waitForFunction(() => {
+          const input = document.querySelector('[role="switch"]');
+          return input.checked && !input.disabled;
+        });
+        assert.equal(await path.isVisible(), true);
         await enable.uncheck();
+        await agy.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => !document.querySelector('[role="switch"]').disabled);
         assert.equal(await path.isVisible(), false);
         assert.equal(await page.getByRole("heading", { name: "运行环境" }).count(), 0);
-        await enable.check();
-        assert.equal(await path.inputValue(), "/draft/agy");
-        await enable.uncheck();
-        await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
-        await agy.waitFor({ state: "hidden" });
         assert.equal(cfg.agents.agy.path, "/opt/bin/agy");
         assert.equal(await enable.isChecked(), false);
         const effortState = await page.evaluate(async () => {
@@ -172,7 +192,7 @@ for (const width of [390, 1280]) {
       assert.deepEqual(data.agents.claude.mcp, ["m_nas"]);
       assert.deepEqual(data.agents.codex, { permission: null, skills: [], mcp: [], machineSkills: false });
       // 只有管理员改了模型：只存改了的那个 agent 的默认模型，不带别的字段
-      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true, path: "/opt/bin/agy", models: [] } } }, { agents: { agy: { enabled: false } } }] : []);
+      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true } } }, { agents: { agy: { path: "/opt/bin/agy", models: [] } } }, { agents: { agy: { enabled: false } } }] : []);
 
       dlg = await openDefaults("Claude Code");
       assert.equal(await dlg.getByRole("checkbox", { name: "nas-portainer", exact: true }).isChecked(), true);
