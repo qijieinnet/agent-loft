@@ -769,6 +769,9 @@ body:has(.settings) > :is(.overlay, .menu) {
   min-width: 0;
 }
 
+.engine-enable { padding-block: 2px; }
+.engine-enable .check { min-height: 44px; }
+
 /* 内置 Agent 默认设置弹窗：模型 + 思考程度一行 */
 .builtin-agent-defaults .row-fields {
   display: flex;

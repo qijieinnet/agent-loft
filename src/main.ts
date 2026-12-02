@@ -4,7 +4,7 @@ import { startMemoIndexer, stopMemoIndexer } from "./core/memo-index.js";
 // 入口：拉起 agent 驱动、飞书机器人和 Web 服务。
 import { config, loadConfig, onConfigChange } from "./core/config.js";
 import { hub } from "./core/hub.js";
-import { flushStore, getConversation } from "./core/store.js";
+import { flushStore, getConversation, listConversations } from "./core/store.js";
 import { backfillLibrary, startLibraryCapture, tidyLibrary } from "./core/library.js";
 import { ClaudeDriver } from "./agents/claude/driver.js";
 import { CodexDriver } from "./agents/codex/driver.js";
@@ -12,6 +12,7 @@ import { WorkBuddyDriver } from "./agents/workbuddy/driver.js";
 import { PiDriver } from "./agents/pi/driver.js";
 import { AgyDriver } from "./agents/agy/driver.js";
 import { DshDriver } from "./agents/dsh/driver.js";
+import { migrateEnginePackages } from "./agents/engine-migration.js";
 import { agentHealth } from "./agents/health.js";
 import { startFeishu, stopFeishu } from "./channels/feishu/index.js";
 import { startWeixin, stopWeixin } from "./channels/weixin/index.js";
@@ -43,6 +44,16 @@ async function startDriver(id: "claude" | "codex" | "workbuddy" | "pi" | "dsh"):
 async function main(): Promise<void> {
   loadConfig();
   console.log(`[启动] agent-loft，配置目录 ${home}`);
+
+  try {
+    await migrateEnginePackages(id => config().agents[id].enabled, id =>
+      id !== "claude" || listConversations().some(c => c.agent === id || !!c.perAgent?.[id]?.sessionId)
+      || config().feishu.bots.some(bot => bot.enabled && bot.agents.includes(id)));
+  } catch (err) {
+    // 在线升级由旧版监督并回退；手动覆盖安装仍可通过设置页修复引擎。
+    if (process.env.AGENT_LOFT_UPGRADE_TRIAL) throw err;
+    console.error("[引擎迁移]", err);
+  }
 
   hub.registerDriver(new ClaudeDriver());
   hub.registerDriver(new CodexDriver());

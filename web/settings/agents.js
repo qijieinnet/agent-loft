@@ -1,11 +1,12 @@
 import { agentIcon, fill, h, icon, toast } from "../lib/dom.js";
+import { enginePackagesSection } from "./engine-packages.js";
 import { api } from "../lib/api.js";
 import { copyText } from "../lib/markdown.js";
 import { compactQuotaSettings } from "../views/quota.js";
 import { desktopQuota, isAdmin, S, ui } from "../state.js";
 import { defaultEntryName, usableAgents } from "../views/topbar.js";
 import { renderEmpty } from "../views/messages.js";
-import { field, saveButton, saveConfig } from "./common.js";
+import { field, markDirty, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
 const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
@@ -256,8 +257,58 @@ export function agentsTab(cfg, page, section) {
   page.append(tabs, panel);
   tabs.querySelector('[aria-selected="true"]').scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
   const label = ENGINE_LABEL[engine];
+  const options = h("div", { class: "settings-stack", id: "engine-options-" + engine });
+  const fields = h("div", { class: "agent-config", id: "engine-fields-" + engine });
+  const form = h("div", { class: "section", "data-agent": engine, "data-form": "" }, fields);
+  const on = h("input", { type: "checkbox", checked: cfg.agents[engine].enabled,
+    "aria-controls": options.id + " " + fields.id });
+  panel.append(h("div", { class: "section engine-enable" },
+    h("h4", {}, label, h("span", { class: "grow" }), h("label", { class: "check" }, on, "启用"))), options, form);
+
+  let saveEnabled;
+  function sync() {
+    options.hidden = fields.hidden = !on.checked;
+    form.hidden = !on.checked && !form.hasAttribute("data-dirty");
+    if (on.checked && !saveEnabled) saveEnabled = engineOptions(cfg, engine, options, fields);
+  }
+  on.addEventListener("change", () => {
+    markDirty(form);
+    sync();
+  });
+  form.append(h("div", { class: "row" }, saveButton(async () => {
+    on.disabled = true;
+    try {
+      if (on.checked) return await saveEnabled();
+      const saved = await saveConfig(cfg, { agents: { [engine]: { enabled: false } } });
+      if (saved) {
+        options.replaceChildren();
+        fields.replaceChildren();
+        saveEnabled = undefined;
+        form.hidden = true;
+      }
+      return saved;
+    } finally {
+      on.disabled = false;
+    }
+  }, `保存 ${label} 设置`)));
+  sync();
+}
+
+// 首次展开才读取安装包、运行环境和模型；临时收起时保留输入。
+function engineOptions(cfg, engine, panel, config) {
+  const label = ENGINE_LABEL[engine];
   const settings = cfg.agents[engine];
-  panel.append(agentHealthSection(engine));
+  let health = agentHealthSection(engine);
+  let packages;
+  if (["claude", "workbuddy", "pi"].includes(engine)) {
+    packages = enginePackagesSection(engine, () => {
+      const next = agentHealthSection(engine);
+      health.replaceWith(next);
+      health = next;
+    });
+    panel.append(packages.box);
+  }
+  panel.append(health);
   const modelList = api(`/api/agents/${engine}/models`);
   const defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
   panel.append(h("div", { class: "section", "data-form": "" },
@@ -267,10 +318,7 @@ export function agentsTab(cfg, page, section) {
     h("div", { class: "row" }, saveButton(() => saveConfig(cfg, { agents: { [engine]: {
       defaultModel: defaults.model(), defaultEffort: defaults.effort(),
     } } }), "保存默认模型"))));
-  const on = h("input", { type: "checkbox", checked: settings.enabled });
   const models = modelChecklist(modelList, settings.models ?? []);
-  const config = h("div", { class: "agent-config", "data-form": "" },
-    h("h4", {}, label, h("span", { class: "grow" }), h("label", { class: "check" }, on, "启用")));
   let codex = null;
   if (engine === "codex") {
     const path = h("input", { "data-section": "codex-path", value: settings.path });
@@ -301,7 +349,7 @@ export function agentsTab(cfg, page, section) {
     site.addEventListener("change", syncSite);
     syncSite();
     config.append(
-      h("p", { class: "muted" }, "腾讯 WorkBuddy：调用这台服务器上 WorkBuddy 桌面版自带的 CLI；也可以改用 CodeBuddy 的账号（用 agent-loft 自带的 CLI）。启用并保存后，到上面「运行环境」里登录——桌面版里登录过也要在这里再登一次，同一个账号就行。暂不支持自定义专家和分叉。"),
+      h("p", { class: "muted" }, "腾讯 WorkBuddy：调用这台服务器上 WorkBuddy 桌面版自带的 CLI；也可以改用 CodeBuddy 的账号（用 SDK 自带的 CLI）。启用并保存后，到上面「运行环境」里登录——桌面版里登录过也要在这里再登一次，同一个账号就行。暂不支持自定义专家和分叉。"),
       field("账号站点", site, "登录和对话都走这个站点。换了站点要重新登录"),
       cliField,
     );
@@ -337,22 +385,22 @@ export function agentsTab(cfg, page, section) {
     config.append(h("div", { class: "row title-row" }, h("label", { class: "check" }, titles.on, "自动生成会话名称"), titles.model));
     if (engine === "pi") config.append(h("small", { class: "muted" }, "第一轮回复后在后台生成一次，会额外调用模型；留空跟随会话模型，可另选低成本模型。手动改名不会被覆盖。"));
   }
-  config.append(h("div", { class: "row" }, saveButton(() => {
+  return async () => {
     const selected = models.value();
     if (!selected) {
       toast(`${label} 至少勾选一个模型`);
       return false;
     }
+    if (packages && !cfg.agents[engine].enabled && !(await packages.prepareEnable())) return false;
     return saveConfig(cfg, { agents: { [engine]: {
-      enabled: on.checked, models: selected,
+      enabled: true, models: selected,
       ...(site ? { environment: site.value, cliPath: cliPath.value.trim() } : {}),
       ...(agyPath ? { path: agyPath.value.trim() || "agy" } : {}),
       ...(dsh ? { path: dsh.path.value.trim() || "dsh", home: dsh.home.value.trim(), patch: dsh.patch.value.trim() } : {}),
       ...(codex ? { path: codex.path.value.trim() || "codex", home: codex.home.value.trim(), sandbox: codex.sandbox.value } : {}),
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
     } } });
-  }, `保存 ${label} 设置`)));
-  panel.append(h("div", { class: "section", "data-agent": engine }, config));
+  };
 }
 
 /** 常用的排前面：国内能直接用的几家、再是 OpenRouter 和海外几家 */

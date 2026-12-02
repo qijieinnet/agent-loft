@@ -1,3 +1,4 @@
+import { claudeSdk } from "../engine-packages.js";
 import { MEMO_TOOLS } from "../../mcp/memo-tools.js";
 // 一条会话 ↔ 一个常驻的 Claude query。
 //
@@ -6,7 +7,6 @@ import { MEMO_TOOLS } from "../../mcp/memo-tools.js";
 // async iterable。这是架构前提，别改。
 import fs from "node:fs";
 import {
-  query,
   type AgentDefinition,
   type McpServerConfig,
   type McpServerConfigForProcessTransport,
@@ -365,7 +365,7 @@ export class ClaudeSession implements AgentSession {
     // 旧队列上等着；继续共用的话，下一条消息会被那个已经没人处理的旧循环吞掉。
     const input = new AsyncQueue<SDKUserMessage>();
     this.queue = input;
-    this.q = query({
+    this.q = claudeSdk().query({
       prompt: input.stream(),
       options: {
         cwd: this.opts.cwd,

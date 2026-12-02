@@ -16,8 +16,8 @@ export function diagnose(err: unknown): Diagnosis {
   if (text.includes("cannot find package") || text.includes("cli not found") || text.includes("err_module_not_found")) {
     return {
       kind: "cli_missing",
-      chatMessage: "WorkBuddy 的 SDK 没装好，我暂时无法工作。请机器主人在 agent-loft 目录里重新 npm install。",
-      consoleHint: "找不到 @tencent-ai/agent-sdk：在 agent-loft 目录里运行 npm install，再重启服务。",
+      chatMessage: "WorkBuddy 的 SDK 没装好，我暂时无法工作。请机器主人在设置的「引擎与模型」里安装 WorkBuddy SDK。",
+      consoleHint: "找不到 @tencent-ai/agent-sdk：请在「设置 → 引擎与模型 → WorkBuddy」安装 SDK。",
     };
   }
   if (text.includes("rate limit") || text.includes("429") || text.includes("quota") || text.includes("credit") || text.includes("额度") || text.includes("积分")) {

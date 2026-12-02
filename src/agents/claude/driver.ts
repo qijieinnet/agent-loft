@@ -1,14 +1,8 @@
+import { claudeSdk } from "../engine-packages.js";
 // Claude Code 驱动：官方 Claude Agent SDK。
 //
 // 会话列表 / 历史全部走 SDK 自带的 listSessions / getSessionInfo / getSessionMessages，
 // 不再自己去扒 ~/.claude/projects 下的 jsonl —— 那是 CLI 的内部约定，SDK 才是公开接口。
-import {
-  forkSession,
-  getSessionInfo,
-  getSessionMessages,
-  listSessions,
-  query,
-} from "@anthropic-ai/claude-agent-sdk";
 import { agentEnvironment } from "../../core/agent-env.js";
 import os from "node:os";
 import type { AgentCommand } from "../../core/command-catalog.js";
@@ -141,12 +135,13 @@ export class ClaudeDriver implements AgentDriver {
   async stop(): Promise<void> {}
 
   createSession(opts: SessionOptions, events: AgentEvents, host: InteractionHost): AgentSession {
+    claudeSdk(); // 在 Hub 记录活会话前报告未安装或加载失败。
     return new ClaudeSession(opts, events, host);
   }
 
   async listSessions(cwd: string | undefined, limit = 10): Promise<SessionSummary[]> {
     try {
-      const sessions = await listSessions({ ...(cwd ? { dir: cwd } : {}), limit });
+      const sessions = await claudeSdk().listSessions({ ...(cwd ? { dir: cwd } : {}), limit });
       return sessions.map((s) => ({
         id: s.sessionId,
         title: titleOf(s),
@@ -162,7 +157,7 @@ export class ClaudeDriver implements AgentDriver {
   async sessionExists(id: string, cwd: string): Promise<boolean> {
     if (!SESSION_ID.test(id)) return false;
     try {
-      return !!(await getSessionInfo(id, { dir: cwd }));
+      return !!(await claudeSdk().getSessionInfo(id, { dir: cwd }));
     } catch {
       return false;
     }
@@ -171,7 +166,7 @@ export class ClaudeDriver implements AgentDriver {
   async sessionTitle(id: string, cwd: string): Promise<string | undefined> {
     if (!SESSION_ID.test(id)) return undefined;
     // SDK 的 customTitle 已经是「手动改的名 || 自动生成的 aiTitle」，不含首条消息兜底
-    const info = await getSessionInfo(id, { dir: cwd });
+    const info = await claudeSdk().getSessionInfo(id, { dir: cwd });
     return info?.customTitle?.replace(/\s+/g, " ").trim() || undefined;
   }
 
@@ -184,7 +179,7 @@ export class ClaudeDriver implements AgentDriver {
    */
   async readHistory(id: string, cwd: string): Promise<HistoryMessage[]> {
     if (!SESSION_ID.test(id)) return [];
-    const raw = await getSessionMessages(id, { dir: cwd });
+    const raw = await claudeSdk().getSessionMessages(id, { dir: cwd });
     const out: HistoryMessage[] = [];
     let assistant: HistoryMessage | null = null;
     const flush = () => {
@@ -282,21 +277,21 @@ export class ClaudeDriver implements AgentDriver {
     if (!SESSION_ID.test(id)) throw new Error("会话 id 不对");
     if (anchor) {
       // 先确认这条回复在记录里：SDK 遇到不认识的 id 不一定报错，可能整条复制
-      const raw = await getSessionMessages(id, { dir: cwd });
+      const raw = await claudeSdk().getSessionMessages(id, { dir: cwd });
       if (!raw.some((m) => m.uuid === anchor)) throw new Error("在会话记录里找不到这条回复");
     }
-    const res = await forkSession(id, { dir: cwd, ...(anchor ? { upToMessageId: anchor } : {}) });
+    const res = await claudeSdk().forkSession(id, { dir: cwd, ...(anchor ? { upToMessageId: anchor } : {}) });
     return res.sessionId;
   }
 
   async rewindTo(id: string, cwd: string, anchor: string): Promise<string | undefined> {
     if (!SESSION_ID.test(id)) throw new Error("会话 id 不对");
-    const raw = await getSessionMessages(id, { dir: cwd });
+    const raw = await claudeSdk().getSessionMessages(id, { dir: cwd });
     const index = raw.findIndex((m) => m.uuid === anchor && m.type === "user");
     if (index < 0) throw new Error("在会话记录里找不到这条消息，请刷新后重试");
     const previous = raw[index - 1];
     if (!previous) return undefined;
-    return (await forkSession(id, { dir: cwd, upToMessageId: previous.uuid })).sessionId;
+    return (await claudeSdk().forkSession(id, { dir: cwd, upToMessageId: previous.uuid })).sessionId;
   }
 
   async listModels(session: AgentSession): Promise<ModelInfo[]> {
@@ -337,7 +332,7 @@ export class ClaudeDriver implements AgentDriver {
     const cancel = () => abort.abort();
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      const q = query({
+      const q = claudeSdk().query({
         prompt: req.prompt,
         options: {
           cwd: os.tmpdir(),

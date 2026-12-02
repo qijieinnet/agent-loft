@@ -1,3 +1,4 @@
+import { importSdk } from "../engine-packages.js";
 // WorkBuddy（腾讯 CodeBuddy Code）官方 Agent SDK：@tencent-ai/agent-sdk。
 //
 // 两种用法，按「账号站点」选：
@@ -24,7 +25,7 @@ type Sdk = typeof import("@tencent-ai/agent-sdk");
 let sdk: Promise<Sdk> | null = null;
 
 export function loadSdk(): Promise<Sdk> {
-  sdk ??= import("@tencent-ai/agent-sdk").catch((err) => {
+  sdk ??= importSdk<Sdk>("workbuddy").catch((err) => {
     sdk = null;
     throw err;
   });

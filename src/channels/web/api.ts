@@ -73,7 +73,8 @@ import { WORKBUDDY_ENVIRONMENTS } from "../../agents/workbuddy/sdk.js";
 import { listProviders as piProviders, removeCredential as piRemoveCredential, setApiKey as piSetApiKey } from "../../agents/pi/sdk.js";
 import { CUSTOM_APIS as PI_CUSTOM_APIS, deleteCustom as piDeleteCustom, discoverModels as piDiscoverModels, listCustom as piListCustom, saveCustom as piSaveCustom } from "../../agents/pi/custom.js";
 import { answerOAuth as piAnswerOAuth, cancelOAuth as piCancelOAuth, oauthState as piOAuthState, startOAuth as piStartOAuth } from "../../agents/pi/oauth.js";
-import { beginUpgrade, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
+import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage, type PackageEngine } from "../../agents/engine-packages.js";
+import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
 import { feishuBots } from "../feishu/index.js";
 import { weixinStatus } from "../weixin/index.js";
 import { ensureWeixinConversation, weixinExpertChoices } from "../weixin/conversation.js";
@@ -537,6 +538,7 @@ function adminOnly(p: string): boolean {
   return (
     p === "/api/config" ||
     p === "/api/server/upgrade" ||
+    p.startsWith("/api/engine-packages/") ||
     p === "/api/agents/codex/install" ||
     p.startsWith("/api/agents/workbuddy/") ||
     p.startsWith("/api/agents/pi/") ||
@@ -1474,6 +1476,39 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     sendJson(res, 200, await upgrade().catch((err) => {
       throw new HttpError(400, err instanceof Error ? err.message : String(err));
     }));
+    return;
+  }
+  const sdkRoute = /^\/api\/engine-packages\/(claude|pi|workbuddy)(?:\/(check|install|rollback|restart))?$/.exec(p);
+  if (sdkRoute) {
+    const id = sdkRoute[1] as PackageEngine;
+    const action = sdkRoute[2];
+    try {
+      if (!action && method === "GET") {
+        sendJson(res, 200, packageStatus(id));
+      } else if (action === "check" && method === "POST") {
+        sendJson(res, 200, await checkPackages(id));
+      } else if (action === "install" && method === "POST") {
+        const body = await readJsonBody<{ version?: string }>(req);
+        if (typeof body.version !== "string") throw new Error("请选择 SDK 版本");
+        beginPackage(id, body.version, invalidateHealth);
+        sendJson(res, 202, packageStatus(id));
+      } else if (action === "rollback" && method === "POST") {
+        await rollbackPackage(id);
+        sendJson(res, 200, packageStatus(id));
+      } else if (action === "restart" && method === "POST") {
+        if (!packageStatus(id).restart) throw new Error("当前引擎没有等待生效的版本");
+        if (!serviceManager()) throw new Error("请在任务完成后手动重启前台服务");
+        if (upgradeStatus().upgrading || engineIds.some(e => packageStatus(e).busy)
+          || listConversations().some(c => hub.liveInUse(c.key))) {
+          throw new Error("仍有对话、通话或安装在进行，请等结束后重试");
+        }
+        res.once("finish", () => process.kill(process.pid, "SIGTERM"));
+        sendJson(res, 200, { ok: true });
+      } else throw new HttpError(405, "请求方法无效");
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
     return;
   }
   if (p === "/api/agents/codex/install" && method === "POST") {

@@ -1913,7 +1913,7 @@ class Hub extends EventEmitter<{
   private staleLive = new Set<number>();
 
   /** 这条会话有没有正在进行、或排着队要用到进程的事 */
-  private liveInUse(key: string): boolean {
+  liveInUse(key: string): boolean {
     return this.isBusy(key)
       || (this.waitingSends.get(key) ?? 0) > 0
       || (this.pendingOps.get(key) ?? 0) > 0

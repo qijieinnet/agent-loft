@@ -1,9 +1,9 @@
+import { claudeSdk } from "../engine-packages.js";
 // Claude 的任务清单：从工具调用里还原出「列了哪些事、做到哪一步」。
 //
 // 两套工具都认：TodoWrite 每次给整份清单；TaskCreate / TaskUpdate 一条条加、一条条改，
 // 新建的那条编号多少要等工具结果（"Task #3 created successfully: …"）才知道。
 // 实时（session.ts）和翻历史（driver.ts）用的是同一套规则，两边看到的才一样。
-import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
 import type { TodoItem } from "../../core/types.js";
 import { summarize } from "./session.js";
 
@@ -114,7 +114,7 @@ export function feedTodos(tracker: TodoTracker, msg: { type: string; message?: u
 export async function readTodos(sessionId: string, cwd: string): Promise<Tracked[]> {
   try {
     const tracker = new TodoTracker();
-    for (const msg of await getSessionMessages(sessionId, { dir: cwd })) {
+    for (const msg of await claudeSdk().getSessionMessages(sessionId, { dir: cwd })) {
       if (!msg.parent_tool_use_id) feedTodos(tracker, msg as never);
     }
     return tracker.snapshot();

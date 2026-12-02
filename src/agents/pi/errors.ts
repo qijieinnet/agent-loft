@@ -21,7 +21,7 @@ export function diagnose(err: unknown): Diagnosis {
     return {
       kind: "cli_missing",
       chatMessage: `pi 的 SDK 没法加载，我暂时无法工作：${raw.slice(0, 200)}`,
-      consoleHint: "在 agent-loft 目录里运行 npm install（pi 需要 Node 22.19 以上），再重启服务。",
+      consoleHint: "在设置 → 引擎与模型 → pi 安装 SDK（pi 需要 Node 22.19 以上）。",
     };
   }
   if (text.includes("rate limit") || text.includes("429") || text.includes("quota") || text.includes("insufficient") || text.includes("balance") || text.includes("余额") || text.includes("额度")) {

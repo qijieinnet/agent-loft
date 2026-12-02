@@ -1,9 +1,10 @@
+import { claudeSdk } from "../engine-packages.js";
 // 「探针」query：拉一个从不发消息的 CLI 进程，只用来问控制请求（额度、模型列表），问完就关。
 //
 // 这些控制方法挂在 Query 上，正常要借活会话才能问；但 /status、设置页不该依赖
 // 「当前恰好有活会话」。不发消息就不耗 token，代价只是起一次进程（两三秒）。
 import os from "node:os";
-import { query, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { agentEnvironment } from "../../core/agent-env.js";
 
 /** 永远不产出消息的输入流：query 必须是流式输入模式才能发控制请求 */
@@ -13,7 +14,7 @@ async function* silence(): AsyncGenerator<SDKUserMessage> {
 
 /** cwd 会影响项目级的东西（.claude/commands、项目 skills），不关心就用家目录 */
 export async function withProbe<T>(fn: (q: Query) => Promise<T>, cwd = os.homedir()): Promise<T> {
-  const q = query({ prompt: silence(), options: { cwd, env: agentEnvironment() } });
+  const q = claudeSdk().query({ prompt: silence(), options: { cwd, env: agentEnvironment() } });
   try {
     return await fn(q);
   } finally {

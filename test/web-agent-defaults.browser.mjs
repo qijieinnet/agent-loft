@@ -27,6 +27,8 @@ for (const width of [390, 1280]) {
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
       const cfg = { agents: { agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
       Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
+      let sdkVersion;
+      let sdkUpdate;
       let saves = 0;
       const configPuts = [];
       const catalogReads = [];
@@ -47,6 +49,11 @@ for (const width of [390, 1280]) {
         }
         if (url.pathname === "/api/bootstrap") return route.fulfill({ json: { agents: [], bots: [], servers: [] } });
         if (url.pathname === "/api/experts") return route.fulfill({ json: { expertOrder: [], experts: [], builtin: [{ id: "claude", name: "Claude Code", engine: "claude" }, { id: "codex", name: "Codex", engine: "codex" }], engines: ["claude", "codex"], templates: [], access: [], skills: [], mcp: [], limits: {} } });
+        if (url.pathname.startsWith("/api/engine-packages/")) {
+          if (url.pathname.endsWith("/install")) sdkVersion = route.request().postDataJSON().version;
+          if (url.pathname.endsWith("/check")) sdkUpdate = "0.3.303";
+          return route.fulfill({ json: { current: sdkVersion, baseline: "0.3.302", latest: sdkUpdate, size: "测试下载体积" } });
+        }
         if (url.pathname === "/api/agents/health") return route.fulfill({ json: { agents: [] } });
         if (["/api/agents/pi/providers", "/api/agents/pi/custom"].includes(url.pathname)) return route.fulfill({ json: { providers: [] } });
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) catalogReads.push(url.pathname);
@@ -72,6 +79,10 @@ for (const width of [390, 1280]) {
         assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);
         await tabs.getByRole("tab", { name: "Claude Code" }).click();
         const defaults = page.getByRole("tabpanel", { name: "Claude Code" });
+        await defaults.getByRole("button", { name: "安装 0.3.302" }).click();
+        await defaults.getByRole("button", { name: "检查兼容版本" }).click();
+        await defaults.getByRole("button", { name: "更新到 0.3.303" }).click();
+        await defaults.getByText("当前版本 0.3.303", { exact: false }).waitFor();
         await defaults.locator(".picker select").first().selectOption("opus");
         await defaults.locator(".picker select").nth(1).selectOption("high");
         await defaults.getByRole("button", { name: "保存默认模型" }).click();
@@ -82,14 +93,33 @@ for (const width of [390, 1280]) {
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
         await tabs.getByRole("tab", { name: "Antigravity" }).press("Enter");
         const agy = page.locator('[data-agent="agy"]');
+        const enable = page.getByRole("tabpanel", { name: "Antigravity" }).locator(":scope > :first-child")
+          .getByRole("checkbox", { name: "启用", exact: true });
+        assert.equal(await agy.isVisible(), false);
+        assert.ok(!catalogReads.includes("/api/agents/agy/models"));
+        await enable.check();
+        assert.equal(await agy.getByRole("button", { name: "保存 Antigravity 设置" }).isEnabled(), true);
+        assert.equal(configPuts.length, 1, "勾选启用应等到保存才提交");
         await agy.getByLabel("agy 可执行文件", { exact: false }).fill("/opt/bin/agy");
         await tabs.getByRole("tab", { name: "Codex" }).click();
         await page.getByRole("button", { name: "取消", exact: true }).click();
         assert.equal(await tabs.getByRole("tab", { name: "Antigravity", selected: true }).count(), 1);
         assert.equal(await agy.getByLabel("agy 可执行文件", { exact: false }).inputValue(), "/opt/bin/agy");
-        await agy.getByRole("checkbox", { name: "启用", exact: true }).check();
+        assert.equal(await enable.isChecked(), true);
         await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
+        const path = agy.getByLabel("agy 可执行文件", { exact: false });
+        await path.fill("/draft/agy");
+        await enable.uncheck();
+        assert.equal(await path.isVisible(), false);
+        assert.equal(await page.getByRole("heading", { name: "运行环境" }).count(), 0);
+        await enable.check();
+        assert.equal(await path.inputValue(), "/draft/agy");
+        await enable.uncheck();
+        await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
+        await agy.waitFor({ state: "hidden" });
+        assert.equal(cfg.agents.agy.path, "/opt/bin/agy");
+        assert.equal(await enable.isChecked(), false);
         const effortState = await page.evaluate(async () => {
           const { modelPicker } = await import("/settings/commands.js");
           const picker = modelPicker("agy", "large", "high", "默认", Promise.resolve({ models: [
@@ -142,7 +172,7 @@ for (const width of [390, 1280]) {
       assert.deepEqual(data.agents.claude.mcp, ["m_nas"]);
       assert.deepEqual(data.agents.codex, { permission: null, skills: [], mcp: [], machineSkills: false });
       // 只有管理员改了模型：只存改了的那个 agent 的默认模型，不带别的字段
-      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true, path: "/opt/bin/agy", models: [] } } }] : []);
+      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true, path: "/opt/bin/agy", models: [] } } }, { agents: { agy: { enabled: false } } }] : []);
 
       dlg = await openDefaults("Claude Code");
       assert.equal(await dlg.getByRole("checkbox", { name: "nas-portainer", exact: true }).isChecked(), true);

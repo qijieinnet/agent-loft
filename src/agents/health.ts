@@ -5,7 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { packageEntry, packageVersion, type PackageEngine } from "./engine-packages.js";
 import { agentEnvironment } from "../core/agent-env.js";
 import { config } from "../core/config.js";
 import { withProbe } from "./claude/probe.js";
@@ -16,7 +16,7 @@ import { onOAuthDone } from "./pi/oauth.js";
 import { dshHome } from "./dsh/sdk.js";
 import fs from "node:fs";
 
-const require = createRequire(import.meta.url);
+
 
 export type AgentFix = {
   action: "install" | "login";
@@ -75,10 +75,14 @@ function quote(p: string): string {
 
 /** 登录用哪个 claude：系统里装了 Claude Code 就用它，否则用 SDK 自带的那份（同一个程序） */
 export function claudeBinary(): string {
-  if (spawnSync("sh", ["-c", "command -v claude"], { encoding: "utf8" }).stdout.trim()) return "claude";
+  const found = process.platform === "win32" ? spawnSync("where.exe", ["claude"], { stdio: "ignore" })
+    : spawnSync("sh", ["-c", "command -v claude"], { stdio: "ignore" });
+  if (found.status === 0) return "claude";
   try {
-    const pkg = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/package.json`;
-    return path.join(path.dirname(require.resolve(pkg)), "claude");
+    const require = createRequire(packageEntry("claude"));
+    const musl = process.platform === "linux" && !(process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime;
+    const pkg = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}${musl ? "-musl" : ""}/package.json`;
+    return path.join(path.dirname(require.resolve(pkg)), process.platform === "win32" ? "claude.exe" : "claude");
   } catch {
     return "claude";
   }
@@ -152,20 +156,7 @@ async function workbuddyHealth(): Promise<AgentHealth> {
     commands: [],
     note: `点下面的按钮会打开 ${site} 的登录页，在浏览器里登录完回到这里点「重新检查」。也可以给 agent-loft 服务设 CODEBUDDY_API_KEY 环境变量用 API Key。`,
   };
-  let version: string | undefined;
-  try {
-    // package.json 不在包的 exports 里，从入口（lib/index.js）往上找
-    const v = (require(path.join(path.dirname(require.resolve("@tencent-ai/agent-sdk")), "..", "package.json")) as { version?: string }).version;
-    version = v ? `SDK ${v}` : undefined;
-  } catch {
-    return {
-      ...base,
-      installed: false,
-      loggedIn: null,
-      problem: "找不到 @tencent-ai/agent-sdk",
-      fix: { action: "install", title: "安装 WorkBuddy SDK", commands: ["npm install"], note: "在 agent-loft 的目录里运行，装好后重启服务。" },
-    };
-  }
+  let version = "SDK " + packageVersion(base.id);
   if (environment() === "workbuddy") {
     const cli = desktopCli();
     if (!cli) {
@@ -211,20 +202,7 @@ async function piHealth(): Promise<AgentHealth> {
       fix: { action: "install", title: "升级 Node.js", commands: [], note: `把运行 agent-loft 的 Node 升级到 ${MIN_NODE.join(".")} 以上，再重启服务。` },
     };
   }
-  let version: string | undefined;
-  try {
-    // SDK 只有 import 导出，require.resolve 解不到，得走 import.meta.resolve
-    const v = (require(path.join(path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "..", "package.json")) as { version?: string }).version;
-    version = v ? `SDK ${v}` : undefined;
-  } catch {
-    return {
-      ...base,
-      installed: false,
-      loggedIn: null,
-      problem: "找不到 @earendil-works/pi-coding-agent",
-      fix: { action: "install", title: "安装 pi SDK", commands: ["npm install"], note: "在 agent-loft 的目录里运行，装好后重启服务。" },
-    };
-  }
+  const version = "SDK " + packageVersion(base.id);
   const keyFix: AgentFix = {
     action: "login",
     web: true,
@@ -320,6 +298,9 @@ onOAuthDone(() => {
  * 新对话里只列出能用的 agent，没装、没登录的不出现。
  */
 export function agentAvailability(id: AgentHealth["id"]): { available: boolean; reason?: string } | null {
+  if (!cache && (id === "claude" || id === "workbuddy" || id === "pi") && !packageVersion(id)) {
+    return { available: false, reason: "未安装 SDK" };
+  }
   if (!cache || Date.now() - cache.at > 5 * 60_000) void agentHealth().catch(() => {});
   const h = cache?.value.find((a) => a.id === id);
   if (!h) return null;
@@ -337,17 +318,16 @@ let inflight: Promise<AgentHealth[]> | null = null;
 /** 几个 agent 一起查，结果缓存一分钟；refresh 跳过缓存（点了「重新检查」） */
 export function agentHealth(refresh = false): Promise<AgentHealth[]> {
   if (!refresh && cache && Date.now() - cache.at < 60_000) return Promise.resolve(cache.value);
-  // WorkBuddy 没启用就不去起它的 CLI（包很大，拉起要几秒）
-  const workbuddy = () =>
-    config().agents.workbuddy.enabled
-      ? workbuddyHealth()
-      : Promise.resolve<AgentHealth>({ id: "workbuddy", label: "WorkBuddy", enabled: false, installed: true, loggedIn: null });
-  // pi 没启用就不加载它的 SDK
-  const pi = () =>
-    config().agents.pi.enabled ? piHealth() : Promise.resolve<AgentHealth>({ id: "pi", label: "pi", enabled: false, installed: true, loggedIn: null });
+  function managed(id: PackageEngine, label: string, check: () => Promise<AgentHealth>) {
+    const enabled = config().agents[id].enabled;
+    const version = packageVersion(id);
+    if (enabled && version) return check();
+    return Promise.resolve<AgentHealth>({ id, label, enabled, installed: !!version, loggedIn: null,
+      ...(version ? { version: "SDK " + version } : { problem: "请在引擎安装包中安装 SDK" }) });
+  }
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([claudeHealth(), codexHealth(), workbuddy(), pi(), dsh(), agyHealth()])
+  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), agyHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

@@ -1,6 +1,8 @@
 // agent-loft doctor：配置 / agent / 飞书连通性体检。
 import { spawnSync } from "node:child_process";
 import { config, loadConfig } from "../core/config.js";
+import { packageVersion } from "../agents/engine-packages.js";
+import { claudeBinary } from "../agents/health.js";
 import { FeishuClient } from "../channels/feishu/client.js";
 import { configPath } from "../home.js";
 import { hasUsers, listUsers } from "../core/users.js";
@@ -16,8 +18,9 @@ console.log(`工作目录：${cfg.workspaceRoot}`);
 
 console.log("\nAgent");
 if (cfg.agents.claude.enabled) {
-  const r = spawnSync("claude", ["--version"], { encoding: "utf8" });
-  if (r.status === 0) ok(`Claude Code ${r.stdout.trim()}`);
+  const r = spawnSync(claudeBinary(), ["--version"], { encoding: "utf8" });
+  if (!packageVersion("claude")) warn("请在设置 → 引擎与模型 → Claude Code 安装 SDK");
+  else if (r.status === 0) ok(`Claude Code ${r.stdout.trim()}`);
   else warn("没找到 claude 命令（SDK 自带运行时，通常不影响；登录态需要先在终端 claude 里登录过）");
 } else warn("Claude 未启用");
 if (cfg.agents.codex.enabled) {
