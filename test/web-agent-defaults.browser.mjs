@@ -26,6 +26,7 @@ for (const width of [390, 1280]) {
       const prefs = () => ({ skills: null, mcp: role === "admin" ? null : [], machineSkills: role === "admin" });
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
       const cfg = { agents: { agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
+      Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
       let saves = 0;
       const configPuts = [];
       const catalogReads = [];
@@ -47,6 +48,7 @@ for (const width of [390, 1280]) {
         if (url.pathname === "/api/bootstrap") return route.fulfill({ json: { agents: [], bots: [], servers: [] } });
         if (url.pathname === "/api/experts") return route.fulfill({ json: { expertOrder: [], experts: [], builtin: [{ id: "claude", name: "Claude Code", engine: "claude" }, { id: "codex", name: "Codex", engine: "codex" }], engines: ["claude", "codex"], templates: [], access: [], skills: [], mcp: [], limits: {} } });
         if (url.pathname === "/api/agents/health") return route.fulfill({ json: { agents: [] } });
+        if (["/api/agents/pi/providers", "/api/agents/pi/custom"].includes(url.pathname)) return route.fulfill({ json: { providers: [] } });
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) catalogReads.push(url.pathname);
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) return route.fulfill({ json: { models: [{ id: "default", label: "默认", isDefault: true, efforts: ["low", "high"] }, { id: "opus", label: "Opus", efforts: ["low", "high"] }] } });
         if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles}<div id="app"><div class="layout"></div></div><script type="module">
@@ -55,25 +57,36 @@ for (const width of [390, 1280]) {
           ui.layout = document.querySelector(".layout");
           S.user = { id: 'u_test', role: '${role}' }; S.current = 'fixture'; await openSettings('Agent');
         </script>` });
-        try { return route.fulfill({ contentType: url.pathname.endsWith(".css") ? "text/css" : "text/javascript", body: await fs.readFile(new URL(vendor[url.pathname] ?? `web${url.pathname}`, root), "utf8") }); }
+        const contentType = { css: "text/css", svg: "image/svg+xml", png: "image/png" }[url.pathname.split(".").pop()] ?? "text/javascript";
+        try { return route.fulfill({ contentType, body: await fs.readFile(new URL(vendor[url.pathname] ?? `web${url.pathname}`, root)) }); }
         catch { return route.fulfill({ status: 404, body: "" }); }
       });
       await page.goto("https://agent-settings.example.test/");
       const nav = page.locator(".settings-nav");
       if (role === "admin") {
-        const defaults = page.locator('[data-section="claude"]');
+        const tabs = page.getByRole("tablist", { name: "选择引擎" });
+        await tabs.waitFor();
+        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）"]);
+        await tabs.getByRole("tab", { name: "pi", selected: true }).press("ArrowRight");
+        assert.equal(await tabs.getByRole("tab", { name: "Codex" }).evaluate(el => document.activeElement === el), true);
+        assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);
+        await tabs.getByRole("tab", { name: "Claude Code" }).click();
+        const defaults = page.getByRole("tabpanel", { name: "Claude Code" });
         await defaults.locator(".picker select").first().selectOption("opus");
         await defaults.locator(".picker select").nth(1).selectOption("high");
         await defaults.getByRole("button", { name: "保存默认模型" }).click();
-        await defaults.locator(".save-btn").waitFor();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
-        assert.deepEqual(catalogReads, ["/api/agents/claude/models"]);
+        assert.deepEqual(catalogReads, ["/api/agents/pi/models", "/api/agents/claude/models"]);
         await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/codex-sandbox"));
         await page.waitForFunction(() => document.activeElement?.dataset.section === "codex-sandbox");
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
-        await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/agy"));
+        await tabs.getByRole("tab", { name: "Antigravity" }).press("Enter");
         const agy = page.locator('[data-agent="agy"]');
         await agy.getByLabel("agy 可执行文件", { exact: false }).fill("/opt/bin/agy");
+        await tabs.getByRole("tab", { name: "Codex" }).click();
+        await page.getByRole("button", { name: "取消", exact: true }).click();
+        assert.equal(await tabs.getByRole("tab", { name: "Antigravity", selected: true }).count(), 1);
+        assert.equal(await agy.getByLabel("agy 可执行文件", { exact: false }).inputValue(), "/opt/bin/agy");
         await agy.getByRole("checkbox", { name: "启用", exact: true }).check();
         await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));

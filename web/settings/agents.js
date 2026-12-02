@@ -1,4 +1,4 @@
-import { fill, h, icon, toast } from "../lib/dom.js";
+import { agentIcon, fill, h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { copyText } from "../lib/markdown.js";
 import { compactQuotaSettings } from "../views/quota.js";
@@ -8,7 +8,7 @@ import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
-const ENGINE_LABEL = { claude: "Claude Code", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", agy: "Antigravity", dsh: "dsh（DeepSeek）" };
+const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
 const ENGINES = Object.keys(ENGINE_LABEL);
 const WORKBUDDY_SITES = [
   ["workbuddy", "WorkBuddy（www.workbuddy.cn，用本机的 WorkBuddy 桌面版）"],
@@ -220,28 +220,47 @@ function workbuddyLoginButton(after) {
   return h("div", {}, btn, status);
 }
 
+function engineTabs(engines, selected) {
+  const tabs = engines.map((id, index) => h("button", {
+    type: "button", role: "tab", id: "engine-tab-" + id,
+    "aria-selected": String(id === selected), tabindex: id === selected ? 0 : -1,
+    // 只有当前标签暴露章节锚点，其他引擎仍须经过设置路由的未保存检查。
+    "data-section": id === selected ? id : null,
+    onclick: () => { if (id !== selected) void ui.settings.selectTab("engines/" + id); },
+    onkeydown: event => {
+      const next = { ArrowLeft: (index - 1 + tabs.length) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      tabs[next].focus();
+    },
+  }, agentIcon(id), ENGINE_LABEL[id]));
+  return h("div", { class: "engine-tabs", role: "tablist", "aria-label": "选择引擎",
+    onfocusin: event => { for (const tab of tabs) tab.tabIndex = tab === event.target ? 0 : -1; },
+    onfocusout: event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) {
+        for (const tab of tabs) tab.tabIndex = tab.ariaSelected === "true" ? 0 : -1;
+      }
+    },
+  }, tabs);
+}
+
 /** 设置 → Agent（管理员）：运行环境、启用、引擎自己的配置、输入框可选模型。默认权限和工具在内置专家的个人设置 */
 export function agentsTab(cfg, page, section) {
   const engines = ENGINES.filter(id => cfg.agents?.[id]);
   const requested = section?.split("-")[0];
-  const selected = engines.includes(requested) ? requested : engines[0];
-  if (!selected) { page.append(h("p", { class: "muted" }, "没有可配置的引擎")); return; }
-  const picker = h("select", { "aria-label": "选择引擎" },
-    engines.map(id => h("option", { value: id }, ENGINE_LABEL[id])));
-  picker.value = selected;
-  picker.onchange = () => {
-    const target = picker.value;
-    picker.value = selected;
-    void ui.settings.selectTab("engines/" + target);
-  };
-  page.append(field("配置对象", picker));
-  const engine = selected;
+  const engine = engines.includes(requested) ? requested : engines[0];
+  if (!engine) { page.append(h("p", { class: "muted" }, "没有可配置的引擎")); return; }
+  const tabs = engineTabs(engines, engine);
+  const panel = h("div", { class: "settings-stack", role: "tabpanel", "aria-labelledby": "engine-tab-" + engine });
+  page.append(tabs, panel);
+  tabs.querySelector('[aria-selected="true"]').scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
   const label = ENGINE_LABEL[engine];
   const settings = cfg.agents[engine];
-  page.append(agentHealthSection(engine));
+  panel.append(agentHealthSection(engine));
   const modelList = api(`/api/agents/${engine}/models`);
   const defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
-  page.append(h("div", { class: "section", "data-form": "", "data-section": engine },
+  panel.append(h("div", { class: "section", "data-form": "" },
     h("h4", {}, "实例默认模型"),
     h("p", { class: "muted" }, "适用于本实例的所有成员。专家或对话单独选择的模型优先。"),
     h("div", { class: "engine-model-fields" }, field("模型", defaults.modelEl), engine === "workbuddy" ? null : field("思考程度", defaults.effortEl)),
@@ -333,7 +352,7 @@ export function agentsTab(cfg, page, section) {
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
     } } });
   }, `保存 ${label} 设置`)));
-  page.append(h("div", { class: "section", "data-agent": engine }, config));
+  panel.append(h("div", { class: "section", "data-agent": engine }, config));
 }
 
 /** 常用的排前面：国内能直接用的几家、再是 OpenRouter 和海外几家 */

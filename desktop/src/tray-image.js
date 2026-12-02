@@ -37,6 +37,7 @@ function ensurePainter() {
 /** 在画图窗口里跑的：每项一栏，返回 PNG 的 data URL 和逻辑宽度。坐标都按 pt 的像素格子来 */
 async function draw(bars, height, scale, logoData) {
   const W = 18;
+  const AGY_MARK_WIDTH = 15;
   const GAP = 12;
   const PAD = 2;
   /** 用掉的部分留多少不透明度 */
@@ -78,7 +79,8 @@ async function draw(bars, height, scale, logoData) {
   const WEEK = [2, 14, 14, 4];
 
   const canvas = document.createElement("canvas");
-  canvas.width = (PAD * 2 + W * bars.length + GAP * (bars.length - 1)) * scale;
+  const agyWidth = bars.filter(b => b.agent === "agy").length * AGY_MARK_WIDTH;
+  canvas.width = (PAD * 2 + W * bars.length + GAP * (bars.length - 1) + agyWidth) * scale;
   canvas.height = height * scale;
   const ctx = canvas.getContext("2d");
   const px = (v) => v * scale;
@@ -126,8 +128,20 @@ async function draw(bars, height, scale, logoData) {
   };
 
   ctx.fillStyle = "#000";
-  bars.forEach((b, i) => {
-    const x0 = PAD + i * (W + GAP);
+  let nextX = PAD;
+  bars.forEach(b => {
+    if (b.agent === "agy") {
+      // 菜单栏模板只使用透明度。轮廓取自 web/antigravity.svg，旁边留给模型和周期。
+      const mark = new Path2D("M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z");
+      ctx.save();
+      ctx.translate(px(nextX), px((height - AGY_MARK_WIDTH) / 2));
+      ctx.scale(px(AGY_MARK_WIDTH) / 180, px(AGY_MARK_WIDTH) / 180);
+      ctx.fill(mark);
+      ctx.restore();
+      nextX += AGY_MARK_WIDTH;
+    }
+    const x0 = nextX;
+    nextX += W + GAP;
     if ("ring" in b) {
       drawRing(x0, b.ring);
       return;

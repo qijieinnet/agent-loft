@@ -121,6 +121,33 @@ body:has(.settings) > :is(.overlay, .menu) {
 .settings-nav-link svg, .settings-search svg { display: block; width: 17px; height: 17px; }
 .settings-body { flex: 1; min-width: 0; overflow-y: auto; padding: 20px clamp(16px, 3vw, 40px); }
 .settings-page .muted, .settings-page .field > small { color: var(--fg-soft); }
+.engine-tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.engine-tabs button {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 10px;
+  white-space: nowrap;
+  color: var(--fg-soft);
+}
+.engine-tabs button:hover { background: var(--bg-hover); }
+.engine-tabs [aria-selected="true"] { color: var(--fg); }
+.engine-tabs [aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 6px 0;
+  border-block-end: 2px solid currentColor;
+}
+.engine-tabs .agent-icon svg { display: block; width: 18px; height: 18px; }
 .engine-model-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; }
 .engine-advanced summary { cursor: pointer; font-weight: 600; }
 .engine-advanced > .field { margin-top: 12px; }
