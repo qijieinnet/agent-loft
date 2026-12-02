@@ -87,11 +87,22 @@ select {
   color: inherit;
 }
 
+/* 开屏与等待远端首屏共用这个节点，切换时动画接着播放。 */
 .boot {
-  display: grid;
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 37;
+  background: var(--bg);
   place-items: center;
   height: 100%;
+  height: 100dvh;
   color: var(--fg-faint);
+}
+
+#app:empty + .boot,
+body:has(> .server-frames:not([hidden]) > .on.loading) > .boot {
+  display: grid;
 }
 
 /* ---------- 登录 ---------- */

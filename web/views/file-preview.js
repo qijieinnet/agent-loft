@@ -1,13 +1,13 @@
-// agent 回复里提到的文件：路径变成能点的链接，点开在弹层里预览（图片 / PDF / 音视频 / 文本代码），其它的下载。
+// agent 回复里提到的文件：路径变成能点的链接，点开在工作区面板或弹层里预览（图片 / PDF / 音视频 / 文本代码），其它的下载。
 // 能不能看由服务端判断（只认回复里写过的路径、挡掉密钥之类的敏感文件，见 core/reply-files.ts）。
-import hljs from "../vendor/hljs.js";
+import { sourcePreview } from "./code-editor.js";
 import { h, icon, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { S } from "../state.js";
 import { mountAlbums } from "../lib/albums.js";
 import { csvDelimiter, parseCsv } from "../lib/csv.js";
-import { openWorkspaceFile, workspaceRelative } from "./workspace-entry.js";
+import { openWorkspaceFile } from "./workspace-entry.js";
 
 const fileUrl = (key, p, extra = "") =>
   `/api/conversations/${encodeURIComponent(key)}/file?path=${encodeURIComponent(p)}${extra}`;
@@ -73,7 +73,7 @@ function fileLink(key, p, ...children) {
       title: `${p}\n点击预览`,
       onclick: (e) => {
         // 新标签页打开（Ctrl / ⌘ / 中键）照浏览器的来
-        if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
         e.preventDefault();
         openReplyFile(key, p);
       },
@@ -185,7 +185,7 @@ function vizFrame(key, spec) {
         h(
           "div",
           { class: "viz-actions" },
-          h("button", { class: "viz-btn", onclick: () => openReplyFile(key, spec.path) }, "放大"),
+          h("button", { class: "viz-btn", onclick: () => openReplyFile(key, spec.path, { enlarge: true }) }, "放大"),
           h("a", { class: "viz-btn", href: page, target: "_blank", rel: "noopener" }, "新标签页打开"),
         ),
       );
@@ -236,18 +236,34 @@ export function fmtSize(n) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** 文件预览弹层：先拿名字和大小，再按类型画内容。点外面、按 Esc 关闭 */
-export async function openReplyFile(key, p) {
+let latestOpen = 0;
+
+/** 先确认实际文件和面板权限，再决定在哪打开。「放大」始终打开大图层。 */
+export async function openReplyFile(key, p, { enlarge = false } = {}) {
   const url = fileUrl(key, p);
+  const request = ++latestOpen;
+  const cwd = S.convs.get(key)?.cwd;
+  const current = () => request === latestOpen && S.current === key && !S.view && S.convs.get(key)?.cwd === cwd;
+  let info;
+  try {
+    info = await api(`${url}&stat=1`);
+  } catch (err) {
+    if (current()) toast(err.message);
+    return;
+  }
+  if (!current()) return;
+  if (!enlarge && info.workspacePath && S.user?.files) {
+    return openWorkspaceFile(info.workspacePath, current);
+  }
   const body = h("div", { class: "fv-body" }, h("div", { class: "fv-loading" }, starsLoader("lg")));
-  const title = h("div", { class: "fv-title" }, h("div", { class: "fv-name" }, p.split("/").pop() || p), h("div", { class: "fv-sub" }, p));
+  const title = h("div", { class: "fv-title" }, h("div", { class: "fv-name" }, info.name), h("div", { class: "fv-sub" }, [info.path, fmtSize(info.size)].filter(Boolean).join(" · ")));
   const actions = h("div", { class: "fv-actions" });
   const close = () => {
     overlay.remove();
-    document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("keydown", onKey);
   };
   const onKey = (e) => {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.defaultPrevented) return;
     e.preventDefault();
     close();
   };
@@ -262,23 +278,14 @@ export async function openReplyFile(key, p) {
     ),
   );
   document.body.append(overlay);
-  document.addEventListener("keydown", onKey, true);
+  document.addEventListener("keydown", onKey);
 
-  let info;
-  try {
-    info = await api(`${url}&stat=1`);
-  } catch (err) {
-    close();
-    toast(err.message);
-    return;
-  }
-  if (!overlay.isConnected) return;
-  title.lastChild.textContent = [info.path, fmtSize(info.size)].filter(Boolean).join(" · ");
-  title.firstChild.textContent = info.name;
   await renderFileView({ info, url, page: htmlUrl(key, p), body, actions, alive: () => overlay.isConnected });
-  const rel = workspaceRelative(info.path);
-  if (rel && overlay.isConnected) {
-    actions.prepend(h("button", { class: "btn ghost", onclick: () => (close(), openWorkspaceFile(rel)) }, "在工作区打开"));
+  if (enlarge && info.workspacePath && S.user?.files && overlay.isConnected) {
+    actions.prepend(h("button", { class: "btn ghost", onclick: () => {
+      close();
+      if (current()) void openWorkspaceFile(info.workspacePath, current);
+    } }, "在工作区打开"));
   }
 }
 
@@ -286,13 +293,18 @@ export async function openReplyFile(key, p) {
  * 按类型把文件画进 body，操作按钮放进 actions。预览弹层和工作区面板共用。
  * url：文件地址（已经带着 ?path=）；page：网页放进沙箱显示的地址；alive：容器还在不在，异步读完时用
  */
-export async function renderFileView({ info, url, page, body, actions, alive }) {
+export async function renderFileView({ info, url, page, body, actions, alive, hit }) {
   const download = h("a", { class: "btn", href: `${url}&download=1`, download: info.name }, "下载");
   const newTab = h("a", { class: "btn ghost", href: url, target: "_blank", rel: "noopener" }, "新标签页打开");
   const name = info.name;
   const media = IMAGE.test(name) || VIDEO.test(name) || AUDIO.test(name) || /\.pdf$/i.test(name);
   actions.replaceChildren(...(media ? [newTab, download] : [download]));
 
+  if (hit) {
+    const view = await textView(url, info, download, true, hit);
+    if (alive()) body.replaceChildren(...view);
+    return;
+  }
   if (IMAGE.test(name)) {
     const img = h("img", { class: "fv-img", src: url, alt: name });
     img.onerror = () => body.replaceChildren(notPreviewable("图片打不开", download));
@@ -304,9 +316,11 @@ export async function renderFileView({ info, url, page, body, actions, alive }) 
   if (BINARY.test(name)) return body.replaceChildren(notPreviewable("这种文件不能在网页里预览", download));
   if (info.size === 0) return body.replaceChildren(notPreviewable("空文件", null));
 
-  const showText = async () => {
-    const view = await textView(url, info, download);
-    if (alive()) body.replaceChildren(...view);
+  let revision = 0;
+  const showText = async (source = false) => {
+    const current = ++revision;
+    const view = await textView(url, info, download, source);
+    if (current === revision && alive()) body.replaceChildren(...view);
   };
   // 网页：放进沙箱里显示出来，也能切到源码
   if (HTML.test(name) && info.size <= HTML_MAX) {
@@ -318,8 +332,11 @@ export async function renderFileView({ info, url, page, body, actions, alive }) 
         onclick: () => {
           const toSource = toggle.textContent === "源码";
           toggle.textContent = toSource ? "预览" : "源码";
-          if (toSource) void showText();
-          else body.replaceChildren(frame);
+          if (toSource) void showText(true);
+          else {
+            revision++;
+            body.replaceChildren(frame);
+          }
         },
       },
       "源码",
@@ -337,8 +354,7 @@ export async function renderFileView({ info, url, page, body, actions, alive }) 
         onclick: async () => {
           source = !source;
           toggle.textContent = source ? "表格" : "源码";
-          const view = await textView(url, info, download, source);
-          if (alive()) body.replaceChildren(...view);
+          await showText(source);
         },
       },
       "源码",
@@ -385,7 +401,7 @@ function csvTable(name, text, cut) {
 }
 
 /** 当文本显示：太大只读开头，有 NUL 字节的是二进制。返回要放进 body 的节点 */
-async function textView(url, info, download, source = false) {
+async function textView(url, info, download, source = false, hit) {
   let buf;
   try {
     const res = await fetch(url, { credentials: "same-origin", headers: info.size > TEXT_MAX ? { Range: `bytes=0-${TEXT_MAX - 1}` } : {} });
@@ -398,24 +414,8 @@ async function textView(url, info, download, source = false) {
   const text = new TextDecoder("utf-8").decode(buf);
   const truncated = info.size > buf.length;
   const cut = truncated ? h("div", { class: "fv-cut" }, `文件有 ${fmtSize(info.size)}，这里只显示前 ${fmtSize(buf.length)}，完整内容请下载`) : null;
-  const view = (source ? null : textPreview(info.name, text, { cut: truncated })) ?? codeView(text, info.name);
+  const view = (source ? null : textPreview(info.name, text, { cut: truncated })) ?? sourcePreview(text, info.name, hit);
   return cut ? [cut, view] : [view];
-}
-
-function codeView(text, name) {
-  const code = h("code", {});
-  const ext = (/\.([\w+-]+)$/.exec(name)?.[1] ?? "").toLowerCase();
-  const lang = hljs.getLanguage(ext) ? ext : null;
-  // 高亮很慢：太大的就原样显示
-  if (lang && text.length < 300_000) {
-    try {
-      code.innerHTML = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
-      code.classList.add("hljs");
-    } catch {
-      code.textContent = text;
-    }
-  } else code.textContent = text;
-  return h("pre", { class: "fv-code" }, code);
 }
 
 function notPreviewable(message, download) {

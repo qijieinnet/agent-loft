@@ -65,7 +65,7 @@ export function mountSwitcher(name, el) {
 function rerender() {
   for (const el of mounted.values()) renderSwitcher(el);
   // 切换器重绘会更新 hidden；已就绪的 iframe 不能再被加载期间的浮动按钮盖住。
-  for (const f of frames.values()) f.pill.hidden = f.ready;
+  for (const f of frames.values()) f.pill.hidden = f.ready && !f.booting;
   emit("aim:servers");
 }
 
@@ -159,32 +159,30 @@ function stateOf(f) {
 function setFrameState(f) {
   if (f.stale) return;
   f.s.state = stateOf(f);
-  f.overlay.hidden = f.ready || f.dismissed;
-  f.pill.hidden = f.ready;
-  if (!f.ready) {
+  f.wrap.classList.toggle("loading", (!f.ready || f.booting) && !f.down && !f.dismissed);
+  f.overlay.hidden = !f.down || f.dismissed;
+  if (f.down) {
     fill(
       f.overlay,
-      f.down
-        ? h(
-            "div",
-            { class: "srv-card" },
-            h("h3", {}, `${f.s.name} 没有响应`),
-            h(
-              "ul",
-              {},
-              h("li", {}, "那台还没允许这台嵌入：点「打开并授权」，在新页面里确认"),
-              h("li", {}, "前面有登录网关（比如 Cloudflare Access）：在新页面里先验证一次"),
-              h("li", {}, "那台的 agent-loft 版本太旧（要支持多服务器的版本），或者现在连不上"),
-            ),
-            h(
-              "div",
-              { class: "row" },
-              h("button", { class: "btn primary", onclick: () => openForAuth(f.s) }, "打开并授权"),
-              h("button", { class: "btn", onclick: () => reloadFrame(f) }, "重试"),
-              h("button", { class: "btn ghost", onclick: () => ((f.dismissed = true), setFrameState(f)) }, "关掉提示"),
-            ),
-          )
-        : h("div", { class: "srv-loading" }, h("span", { class: "spinner" }), `正在打开 ${f.s.name}…`),
+      h(
+        "div",
+        { class: "srv-card" },
+        h("h3", {}, `${f.s.name} 没有响应`),
+        h(
+          "ul",
+          {},
+          h("li", {}, "那台还没允许这台嵌入：点「打开并授权」，在新页面里确认"),
+          h("li", {}, "前面有登录网关（比如 Cloudflare Access）：在新页面里先验证一次"),
+          h("li", {}, "那台的 agent-loft 版本太旧（要支持多服务器的版本），或者现在连不上"),
+        ),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { class: "btn primary", onclick: () => openForAuth(f.s) }, "打开并授权"),
+          h("button", { class: "btn", onclick: () => reloadFrame(f) }, "重试"),
+          h("button", { class: "btn ghost", onclick: () => ((f.dismissed = true), setFrameState(f)) }, "关掉提示"),
+        ),
+      ),
     );
   }
   rerender();
@@ -414,6 +412,7 @@ function onGuestMessage(f, m) {
   switch (m.t) {
     case "ready":
       f.ready = true;
+      f.booting = m.booting === true;
       f.down = false;
       f.dismissed = false;
       clearTimeout(f.timer);
@@ -421,6 +420,10 @@ function onGuestMessage(f, m) {
       padFrame(f);
       post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: SH.current, push: SH.push });
       for (const msg of f.queue.splice(0)) post(f, msg);
+      setFrameState(f);
+      return;
+    case "rendered":
+      f.booting = false;
       setFrameState(f);
       return;
     case "bye":
@@ -622,7 +625,17 @@ window.addEventListener("message", (e) => {
 
 if (framed) {
   // 报到：外壳收到后回 hello。这条不带任何内容，发给谁都无所谓
-  window.parent.postMessage({ ns: NS, t: "ready", insets: safeInsets() }, "*");
+  const booting = !$app.childElementCount;
+  window.parent.postMessage({ ns: NS, t: "ready", insets: safeInsets(), booting }, "*");
+  if (booting) {
+    // 首屏可能是对话、登录页或错误页。三者都画在 #app，画好后才收起外壳的 Logo。
+    const firstRender = new MutationObserver(() => {
+      if (!$app.childElementCount) return;
+      firstRender.disconnect();
+      window.parent.postMessage({ ns: NS, t: "rendered" }, "*");
+    });
+    firstRender.observe($app, { childList: true });
+  }
   addEventListener("pagehide", () => toHost({ t: "bye" }));
 }
 

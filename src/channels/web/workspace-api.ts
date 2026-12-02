@@ -25,6 +25,7 @@ import {
   gitSwitch,
   gitUnstage,
 } from "../../core/git.js";
+import { resolveRepoSearchFile, searchRepo } from "../../core/repo-search.js";
 import { hub } from "../../core/hub.js";
 import { listRepoWorktrees, mergeWorktree, removeWorktree, worktreeStatus } from "../../core/worktree.js";
 import { revertTurn, turnFileDiff, turnState } from "../../core/turn-changes.js";
@@ -54,6 +55,9 @@ const ROUTES: Record<string, string> = {
   "workspace-html": "GET",
   "workspace-text": "GET",
   "git-status": "GET",
+  "git-search": "GET",
+  "git-search-file": "GET",
+  "git-search-html": "GET",
   "git-diff": "GET",
   "git-branches": "GET",
   "git-turn-diff": "GET",
@@ -249,6 +253,32 @@ export async function handleWorkspaceApi(req: IncomingMessage, res: ServerRespon
   if (!repo.repo) {
     if (sub !== "git-status") throw new HttpError(404, "当前目录不是 git 仓库");
     sendJson(res, 200, repo);
+    return true;
+  }
+  if (sub.startsWith("git-search")) {
+    const prefix = path.relative(repo.root, fs.realpathSync(cwd));
+    if (path.isAbsolute(prefix) || prefix === ".." || prefix.startsWith(".." + path.sep)) throw new HttpError(404, "当前目录不在这个工作树内");
+  }
+  if (sub === "git-search") {
+    const query = url.searchParams.get("q") ?? "";
+    const mode = url.searchParams.get("mode");
+    if (!query.trim() || query.length > 256 || /[\r\n\0]/.test(query) || (mode !== "content" && mode !== "path")) throw new HttpError(400, "请输入 1 至 256 个字符，并选择搜索范围");
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once("close", cancel);
+    try {
+      const result = await searchRepo(repo.root, query, mode, controller.signal);
+      if (!res.destroyed) sendJson(res, 200, result);
+    } finally {
+      res.off("close", cancel);
+    }
+    return true;
+  }
+  if (sub === "git-search-file" || sub === "git-search-html") {
+    const file = await resolveRepoSearchFile(repo.root, requested);
+    if (!file || (sub === "git-search-html" && !/\.html?$/i.test(file))) throw new HttpError(404, "文件不存在，或者不能查看");
+    if (sub === "git-search-html") serveHtmlFile(res, file);
+    else serveReplyFile(req, res, file, { stat: url.searchParams.get("stat") === "1", download: url.searchParams.get("download") === "1" });
     return true;
   }
   if (sub === "git-status") {

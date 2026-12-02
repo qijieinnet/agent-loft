@@ -1,6 +1,6 @@
 {
   "name": "agent-loft",
-  "version": "0.2.156",
+  "version": "0.2.157",
   "type": "module",
   "description": "多个 agent 的工作台：把本机 Claude Code / Codex 放到一处统一管理，用飞书和 Web 页面随时驱动——会话、审批、模型切换都共用",
   "keywords": [
@@ -99,6 +99,7 @@
     "@types/ws": "^8.5.12",
     "codemirror": "^6.0.2",
     "esbuild": "^0.28.2",
+    "monaco-editor": "0.55.1",
     "typescript": "^5.9.3"
   },
   "publishConfig": {

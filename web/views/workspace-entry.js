@@ -115,13 +115,23 @@ export function syncWorkspace() {
   }
 }
 
-/** 从别处打开面板：tab 是 files / changes */
+// VS Code 的仓库搜索快捷键，在当前会话里也能从聊天直接进入。
+window.addEventListener("keydown", event => {
+  if (!(event.ctrlKey || event.metaKey) || !event.shiftKey || event.altKey || event.code !== "KeyF") return;
+  if (!S.current || S.view || !allowed() || !git.status?.repo || document.querySelector(".dialog-overlay, .modal, .file-viewer")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void openWorkspace("search");
+}, true);
+
+/** 从别处打开工作区页签 */
 export async function openWorkspace(tab) {
   (await loadPanel()).showPanel(tab);
 }
 
-export async function openWorkspaceFile(rel) {
-  await (await loadPanel()).openFile(rel);
+export async function openWorkspaceFile(rel, current) {
+  const workspace = await loadPanel();
+  if (current() && allowed()) await workspace.openFile(rel, current);
 }
 
 /** 打开某一轮的改动：path 给了就直接看这个文件的 diff */
@@ -131,14 +141,6 @@ export async function openTurnChanges(changes, path) {
 
 /** 这个账号能不能使用工作区面板 */
 export const canSeeChanges = allowed;
-
-/** 绝对路径换算成相对当前会话工作目录的路径；不在工作目录里、不能用面板：null */
-export function workspaceRelative(abs) {
-  const cwd = S.current ? S.convs.get(S.current)?.cwd : null;
-  if (!allowed() || !cwd || !abs) return null;
-  const dir = cwd.endsWith("/") ? cwd : `${cwd}/`;
-  return abs.startsWith(dir) ? abs.slice(dir.length) : null;
-}
 
 // 一轮结束、切回这个窗口：文件可能变了
 document.addEventListener("aim:turn-done", () => void refreshGit());

@@ -135,7 +135,7 @@ async function fixture(t) {
     await context.addCookies([{ name: "aim_session", value: sessions[who], url: base }]);
     const page = await context.newPage();
     const errors = [];
-    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("pageerror", (e) => errors.push(e.stack || e.message));
     t.after(() => assert.deepEqual(errors, []));
     await page.goto(`${base}/#${encodeURIComponent(hash)}`);
     return page;
@@ -213,8 +213,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     // 展开目录，打开代码文件
     await panel.getByRole("button", { name: /^src/ }).click();
     await panel.getByRole("button", { name: /a\.ts/ }).click();
-    await panel.locator(".fv-code").waitFor();
-    assert.match(await panel.locator(".fv-code").textContent(), /const b = 20;/);
+    await panel.locator("loft-source-preview .view-lines").waitFor();
+    assert.match((await panel.locator("loft-source-preview .view-lines").textContent()).replaceAll("\u00a0", " "), /const b = 20;/);
     if (shots) await page.screenshot({ path: path.join(shots, "2-code.png") });
     await panel.getByRole("button", { name: "返回" }).click();
     // 展开状态还在；Markdown 渲染出来
@@ -225,6 +225,35 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     // 面板开着的状态记住了，刷新后接着开
     await page.reload();
     await panel.waitFor();
+    await page.context().close();
+  });
+
+  await t.test("仓库搜索：定位代码行，返回结果，按文件路径打开", async () => {
+    const page = await open("admin", "web:repo");
+    await page.locator(".top-git").waitFor();
+    await page.keyboard.press("Control+Shift+f");
+    const panel = page.locator(".ws-panel");
+    const input = panel.getByRole("searchbox", { name: "搜索当前仓库" });
+    await input.fill("B = 20");
+    await input.press("Enter");
+    const hit = panel.locator(".ws-search-hit", { hasText: "b = 20" });
+    await hit.click();
+    await panel.locator("loft-source-preview .view-lines").waitFor();
+    const selection = await page.evaluate(async () => {
+      const url = new URL("./vendor-built/monaco/monaco.js", document.querySelector('script[src*="app.js"]').src);
+      const { editor } = await import(url.href);
+      const view = editor.getEditors()[0];
+      return [view.getSelection().startLineNumber, view.getModel().getValueInRange(view.getSelection())];
+    });
+    assert.deepEqual(selection, [2, "b = 20"]);
+    await panel.getByRole("button", { name: "返回" }).click();
+    assert.equal(await input.inputValue(), "B = 20");
+    await hit.waitFor();
+    await panel.getByRole("combobox", { name: "搜索范围" }).selectOption("path");
+    await input.fill("README");
+    await input.press("Enter");
+    await panel.getByRole("button", { name: "README.md", exact: true }).click();
+    await panel.locator(".fv-doc h1").waitFor();
     await page.context().close();
   });
 
@@ -252,8 +281,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
       }
       await ignoredRow("build").click();
       await ignoredRow("build/result.txt").click();
-      await panel.locator(".fv-code").waitFor();
-      assert.match(await panel.locator(".fv-code").textContent(), /build result/);
+      await panel.locator("loft-source-preview .view-lines").waitFor();
+      assert.match((await panel.locator("loft-source-preview .view-lines").textContent()).replaceAll("\u00a0", " "), /build result/);
       await panel.getByRole("button", { name: "返回" }).click();
       fs.writeFileSync(path.join(project, ".gitignore"), "build/\n");
       await panel.getByRole("button", { name: "刷新", exact: true }).click();
@@ -302,7 +331,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
 
     // 从 diff 看文件，再返回 diff
     await panel.getByRole("button", { name: "看文件" }).click();
-    await panel.locator(".fv-code").waitFor();
+    await panel.locator("loft-source-preview .view-lines").waitFor();
     await panel.getByRole("button", { name: "返回" }).click();
     await panel.locator(".d-row.d-add").first().waitFor();
     await panel.getByRole("button", { name: "返回" }).click();
@@ -370,7 +399,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
   };
   /** 把光标放到文档末尾再打字 */
   const typeAtEnd = async (page, panel, text) => {
-    await panel.locator(".cm-content").click();
+    await panel.locator(".ws-editor .view-lines").click();
     await page.keyboard.press("Control+End");
     await page.keyboard.type(text);
   };
@@ -386,7 +415,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await panel.getByRole("button", { name: /note\.md/ }).click();
     await panel.locator(".fv-doc h1").waitFor();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     const save = panel.getByRole("button", { name: "保存", exact: true });
     assert.equal(await save.isDisabled(), true, "没改动不能保存");
     await typeAtEnd(page, panel, "\n## 新小节");
@@ -399,8 +428,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     assert.equal(fs.readFileSync(path.join(plain, "note.md"), "utf8"), "# 标题\n\n正文\n");
     if (shots) await page.screenshot({ path: path.join(shots, "8-md-preview.png") });
     await panel.getByRole("button", { name: "继续编辑" }).click();
-    assert.match(await panel.locator(".cm-content").innerText(), /新小节/, "切回来内容还在");
-    await panel.locator(".cm-content").click();
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /新小节/, "切回来内容还在");
+    await panel.locator(".ws-editor .view-lines").click();
     await page.keyboard.press("Control+s");
     await page.getByText("已保存").waitFor();
     assert.match(fs.readFileSync(path.join(plain, "note.md"), "utf8"), /^# 标题\n\n正文\n\n## 新小节/);
@@ -412,14 +441,36 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await page.context().close();
   });
 
-  await t.test("代码文件有高亮；图片不给编辑", async () => {
+  await t.test("代码预览可查找，编辑沿用主题，图片不给编辑", async () => {
     const { page, panel } = await openPlain();
     await panel.getByRole("button", { name: /code\.ts/ }).click();
+    const theme = panel.getByRole("combobox", { name: "代码主题" });
+    const preview = panel.locator("loft-source-preview .view-lines");
+    await preview.click();
+    await page.keyboard.insertText("readOnlyProbe");
+    assert.doesNotMatch(await preview.innerText(), /readOnlyProbe/);
+    await theme.selectOption("midnight");
+    assert.equal(await panel.locator(".monaco-editor-background").first().evaluate(el => getComputedStyle(el).backgroundColor), "rgb(21, 35, 54)");
+    await panel.getByRole("button", { name: "查找", exact: true }).click();
+    const find = panel.locator(".find-widget .find-part textarea");
+    await find.fill("const");
+    await page.keyboard.press("Escape");
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
-    await panel.locator(".cm-content .cm-line span").first().waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
+    await panel.locator(".ws-editor .view-line span[class^=mtk]").first().waitFor();
+    assert.equal(await theme.inputValue(), "midnight");
+    await typeAtEnd(page, panel, "unsaved");
+    await theme.selectOption("hc-light");
+    assert.equal(await panel.locator(".ws-dirty").isVisible(), true);
+    await panel.locator(".view-lines").click();
+    await page.keyboard.press("Control+z");
+    assert.equal(await panel.getByRole("button", { name: "保存", exact: true }).isDisabled(), true, "切换主题后应能撤销编辑");
     if (shots) await page.screenshot({ path: path.join(shots, "9-editor.png") });
     await panel.getByRole("button", { name: "返回" }).click();
+    await panel.getByRole("button", { name: "返回" }).click();
+    await page.reload();
+    await panel.getByRole("button", { name: /code\.ts/ }).click();
+    assert.equal(await theme.inputValue(), "hc-light");
     await panel.getByRole("button", { name: "返回" }).click();
     await panel.getByRole("button", { name: /photo\.png/ }).click();
     await panel.locator(".fv-actions .btn").first().waitFor();
@@ -431,8 +482,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     const { page, panel } = await openPlain();
     await panel.getByRole("button", { name: /crlf\.txt/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
-    await panel.locator(".cm-content").click();
+    await panel.locator(".ws-editor .view-lines").waitFor();
+    await panel.locator(".ws-editor .view-lines").click();
     await page.keyboard.press("Control+End");
     await page.keyboard.type("第三行");
     await page.keyboard.press("Enter");
@@ -442,12 +493,29 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await page.context().close();
   });
 
+  await t.test("混合换行文件编辑后保留原始字节", async () => {
+    const file = path.join(plain, "mixed.txt");
+    const original = "a\r\nb\nc\r";
+    fs.writeFileSync(file, original);
+    const { page, panel } = await openPlain();
+    await panel.getByRole("button", { name: /mixed\.txt/ }).click();
+    await panel.getByRole("button", { name: "编辑" }).click();
+    const content = panel.locator(".ws-editor .cm-content");
+    await content.click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.insertText("d");
+    await page.keyboard.press("Control+s");
+    await page.getByText("已保存").waitFor();
+    assert.equal(fs.readFileSync(file, "utf8"), original + "d");
+    await page.context().close();
+  });
+
   await t.test("冲突：文件被改过不覆盖，可以重新加载或覆盖", async () => {
     const file = path.join(plain, "code.ts");
     const { page, panel } = await openPlain();
     await panel.getByRole("button", { name: /code\.ts/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await typeAtEnd(page, panel, "// 我的修改");
     fs.writeFileSync(file, "const agent = true;\n");
     await page.keyboard.press("Control+s");
@@ -457,12 +525,12 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     if (shots) await page.screenshot({ path: path.join(shots, "10-conflict.png") });
     // 取消：还在编辑，修改还在
     await cancelDialog(page);
-    assert.match(await panel.locator(".cm-content").innerText(), /我的修改/);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /我的修改/);
     // 重新加载：用文件现在的内容
     await page.keyboard.press("Control+s");
     await dialog(page).getByRole("button", { name: "重新加载" }).click();
     await page.getByText("已重新加载").waitFor();
-    assert.match(await panel.locator(".cm-content").innerText(), /const agent = true;/);
+    assert.match((await panel.locator(".ws-editor .view-lines").innerText()).replaceAll("\u00a0", " "), /const agent = true;/);
     assert.equal(await panel.locator(".ws-dirty").isVisible(), false);
     // 再改、再冲突，这次覆盖
     await typeAtEnd(page, panel, "// 第二次");
@@ -480,13 +548,13 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     const { page, panel } = await openPlain();
     await panel.getByRole("button", { name: /code\.ts/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await typeAtEnd(page, panel, "// 草稿内容");
     // 返回：问一下，取消就留下
     await panel.getByRole("button", { name: "返回" }).click();
     await dialog(page).getByText("还有没保存的修改").waitFor();
     await cancelDialog(page);
-    assert.match(await panel.locator(".cm-content").innerText(), /草稿内容/);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /草稿内容/);
     // 切页签也问
     await panel.getByRole("tab", { name: "改动" }).click();
     await dialog(page).getByText("还有没保存的修改").waitFor();
@@ -495,22 +563,22 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     // 收起再打开：编辑器还在，内容还在
     await panel.getByRole("button", { name: "关闭工作区" }).click();
     await toggleWorkspace(page);
-    await panel.locator(".cm-content").waitFor();
-    assert.match(await panel.locator(".cm-content").innerText(), /草稿内容/);
+    await panel.locator(".ws-editor .view-lines").waitFor();
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /草稿内容/);
     // 刷新页面：草稿还在，再打开时恢复
     await page.reload();
     await panel.getByRole("button", { name: /code\.ts/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
     await page.getByText("已恢复上次没保存的修改").waitFor();
-    assert.match(await panel.locator(".cm-content").innerText(), /草稿内容/);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /草稿内容/);
     assert.equal(await panel.locator(".ws-dirty").isVisible(), true);
     assert.equal(fs.readFileSync(file, "utf8"), "const a = 1;\n");
     // 选「不保存」：丢掉草稿，下次打开是文件的内容
     await panel.getByRole("button", { name: "返回" }).click();
     await dialog(page).getByRole("button", { name: "不保存" }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
-    assert.doesNotMatch(await panel.locator(".cm-content").innerText(), /草稿内容/);
+    await panel.locator(".ws-editor .view-lines").waitFor();
+    assert.doesNotMatch(await panel.locator(".ws-editor .view-lines").innerText(), /草稿内容/);
     await page.context().close();
   });
 
@@ -520,7 +588,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await panel.getByRole("button", { name: "新建文件", exact: true }).click();
     await page.locator(".modal input").fill("hello.py");
     await page.keyboard.press("Enter");
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     assert.equal(fs.readFileSync(path.join(plain, "hello.py"), "utf8"), "");
     await page.keyboard.type("print(1)");
     await page.keyboard.press("Control+s");
@@ -545,7 +613,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await page.locator(".menu").getByRole("button", { name: "新建文件", exact: true }).click();
     await page.locator(".modal input").fill("inner.txt");
     await page.keyboard.press("Enter");
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await panel.getByRole("button", { name: "返回" }).click();
     assert.equal(fs.existsSync(path.join(plain, "子目录", "inner.txt")), true);
     await panel.getByRole("button", { name: /inner\.txt/ }).waitFor();
@@ -607,8 +675,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     // 表头固定
     assert.equal(await table.locator("thead th").first().evaluate((el) => getComputedStyle(el).position), "sticky");
     await panel.getByRole("button", { name: "源码" }).click();
-    await panel.locator(".fv-code").waitFor();
-    assert.match(await panel.locator(".fv-code").textContent(), /苹果,3/);
+    await panel.locator("loft-source-preview .view-lines").waitFor();
+    assert.match((await panel.locator("loft-source-preview .view-lines").textContent()).replaceAll("\u00a0", " "), /苹果,3/);
     await panel.getByRole("button", { name: "表格" }).click();
     await table.waitFor();
     // 按钮的字要看得见（文字和背景不能同色）
@@ -619,7 +687,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     assert.notEqual(colors[0], colors[1]);
     // 编辑里能预览成表格，保存后 BOM 还在
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await typeAtEnd(page, panel, "新行,9,x\n");
     await panel.getByRole("button", { name: "预览" }).click();
     await panel.locator(".fv-csv tbody tr", { hasText: "新行" }).waitFor();
@@ -703,13 +771,13 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await panel.getByRole("tab", { name: "文件" }).click();
     await panel.getByRole("button", { name: /README\.md/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await typeAtEnd(page, panel, "\n没保存");
     await page.locator(".top-git").click();
     await dialog(page).getByText("还有没保存的修改").waitFor();
     await cancelDialog(page);
     assert.equal(await panel.locator(".ws-tab.on").textContent(), "文件");
-    assert.match(await panel.locator(".cm-content").innerText(), /没保存/);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /没保存/);
     await page.locator(".top-git").click();
     await dialog(page).getByRole("button", { name: "不保存" }).click();
     await panel.locator(".ws-branch").waitFor();
@@ -910,20 +978,47 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await page.context().close();
   });
 
-  await t.test("回复里的文件能在工作区打开", async () => {
+  await t.test("聊天文件按工作目录直接打开，离开草稿前仍可取消", async () => {
     const page = await open("admin", "web:plain");
-    await page.locator("textarea").first().waitFor();
-    await page.locator("textarea").first().fill("看 `note.md`");
-    await page.keyboard.press("Enter");
-    await page.locator(".msg-ai .file-link, .file-link").first().waitFor();
-    await page.locator(".file-link").last().click();
-    await page.locator(".file-viewer .fv-doc").waitFor();
-    await page.locator(".file-viewer").getByRole("button", { name: "在工作区打开" }).click();
+    const composer = page.locator(".composer textarea").first();
+    await composer.fill("看 `./code.ts`、`note.md` 和 `../project/src/a.ts`");
+    await composer.press("Enter");
+    const link = text => page.locator(".file-link").getByText(text, { exact: true }).last();
     const panel = page.locator(".ws-panel");
-    await panel.locator(".fv-doc").waitFor();
-    assert.equal(await page.locator(".file-viewer").count(), 0);
-    assert.equal(await panel.locator(".ws-detail-name").textContent(), "note.md");
+    const overlay = page.locator(".file-viewer");
+
+    await link("./code.ts").click();
+    await panel.locator(".view-lines").waitFor();
+    assert.equal(await panel.locator(".ws-detail-name").textContent(), "code.ts");
     assert.equal(await panel.locator(".ws-tab.on").textContent(), "文件");
+    assert.equal(await overlay.count(), 0);
+
+    await panel.getByRole("button", { name: "编辑" }).click();
+    await typeAtEnd(page, panel, "// draft");
+    await link("note.md").click();
+    await dialog(page).getByText("还有没保存的修改").waitFor();
+    await cancelDialog(page);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /draft/);
+
+    await link("../project/src/a.ts").click();
+    await overlay.locator(".view-lines").waitFor();
+    await overlay.getByRole("button", { name: "查找", exact: true }).click();
+    await overlay.locator(".find-part textarea").fill("const");
+    await page.keyboard.press("Escape");
+    assert.equal(await overlay.isVisible(), true, "Escape 先关闭查找框");
+    await overlay.getByRole("button", { name: "关闭", exact: true }).click();
+    assert.equal(await panel.locator(".ws-dirty").isVisible(), true);
+    await page.context().close();
+  });
+
+  await t.test("无工作区权限时仍能预览回复里提到的工作区文件", async () => {
+    const page = await open("member", "web:member");
+    const composer = page.locator(".composer textarea").first();
+    await composer.fill("看 `README.md`");
+    await composer.press("Enter");
+    await page.locator(".file-link").last().click();
+    await page.locator(".file-viewer .fv-doc h1").waitFor();
+    assert.equal(await page.locator(".ws-panel:visible").count(), 0);
     await page.context().close();
   });
 
@@ -931,7 +1026,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     const { page, panel } = await openPlain();
     await panel.getByRole("button", { name: /code\.ts/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
+    await panel.locator(".ws-editor .view-lines").waitFor();
     await typeAtEnd(page, panel, "// 切会话前写的");
     // 走页面内的切换：编辑器还开着，草稿要在这时存下来
     const go = (key) => page.evaluate(async (k) => {
@@ -949,7 +1044,7 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await panel.getByRole("button", { name: /code\.ts/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
     await page.getByText("已恢复上次没保存的修改").waitFor();
-    assert.match(await panel.locator(".cm-content").innerText(), /切会话前写的/);
+    assert.match(await panel.locator(".ws-editor .view-lines").innerText(), /切会话前写的/);
     // 这条会话不是仓库，切回 repo 时说明应该已经清了
     await panel.getByRole("button", { name: "返回" }).click();
     await dialog(page).getByRole("button", { name: "不保存" }).click();
@@ -1081,8 +1176,8 @@ test("工作区面板", { timeout: 120000 }, async (t) => {
     await panel.getByRole("tab", { name: "文件" }).click();
     await panel.getByRole("button", { name: /old\.txt/ }).click();
     await panel.getByRole("button", { name: "编辑" }).click();
-    await panel.locator(".cm-content").waitFor();
-    const colors = await panel.locator(".cm-editor").evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]);
+    await panel.locator(".ws-editor .view-lines").waitFor();
+    const colors = await panel.locator(".ws-editor .monaco-editor").evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]);
     assert.notEqual(colors[0], "rgb(255, 255, 255)", "编辑器背景是深色的");
     if (shots) await page.screenshot({ path: path.join(shots, "21-dark-editor.png") });
     await page.context().close();

@@ -9,11 +9,11 @@ import { ownFrameAncestors } from "../../core/servers.js";
 import { HTML_CSP, HTML_MAX, htmlDocument } from "../../core/visualize.js";
 import { HttpError, SECURITY_HEADERS, sendJson } from "./http.js";
 
-export function serveReplyFile(req: IncomingMessage, res: ServerResponse, file: string, opts: { stat: boolean; download: boolean }): void {
+export function serveReplyFile(req: IncomingMessage, res: ServerResponse, file: string, opts: { stat: boolean; download: boolean; workspacePath?: string }): void {
   const st = fs.statSync(file);
   const name = path.basename(file);
   if (opts.stat) {
-    sendJson(res, 200, { name, path: file, size: st.size, mtime: st.mtimeMs });
+    sendJson(res, 200, { name, path: file, size: st.size, mtime: st.mtimeMs, workspacePath: opts.workspacePath });
     return;
   }
   const type = replyFileType(file);

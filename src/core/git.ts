@@ -184,6 +184,17 @@ export async function findRepo(cwd: string): Promise<GitRepo> {
   return { repo: true, root };
 }
 
+/** 工作树里的跟踪文件和未忽略的新文件。只列路径，不运行过滤器。 */
+export async function repoSearchPaths(root: string, file?: string) {
+  const args = [...SAFE_CONFIG.flatMap(c => ["-c", c]), "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"];
+  if (file !== undefined) args.push(file);
+  const out = await run(root, args, STATUS_MAX_BYTES);
+  if (out.code !== 0) throw new GitError(500, "读取仓库文件列表失败");
+  const paths = out.stdout.split("\0");
+  paths.pop(); // Drop the trailing empty field, or a partially buffered final path.
+  return { paths: new Set(paths), truncated: out.truncated };
+}
+
 /** 批量检查目录中的路径；非仓库、Git 不可用时不影响文件树。跟踪中的文件不会标成忽略。 */
 export async function gitIgnoredPaths(cwd: string, paths: string[]): Promise<Set<string>> {
   if (!paths.length) return new Set();

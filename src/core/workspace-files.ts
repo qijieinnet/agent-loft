@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { config, resolveWorkspacePath } from "./config.js";
-import { isSensitivePath } from "./reply-files.js";
+import { expandPath, isSensitivePath } from "./reply-files.js";
 
 /** 一个目录最多列这么多项：node_modules 这种没人会一项项翻 */
 const LIST_MAX = 2000;
@@ -75,6 +75,19 @@ function resolveEntry(cwd: string, rel: string): { abs: string; real: string; st
 export function resolveWorkspaceFile(cwd: string, rel: string): string | undefined {
   const entry = rel ? resolveEntry(cwd, rel) : undefined;
   return entry?.stat.isFile() ? entry.real : undefined;
+}
+
+/** 回复链接能用工作区面板打开时，返回文件树使用的路径（包括树里可访问的符号链接）。 */
+export function workspaceReplyPath(cwd: string, requested: string, file: string): string | undefined {
+  const dir = workspaceDir(cwd);
+  if (!dir) return undefined;
+  const rel = toPosix(path.relative(cwd, expandPath(requested, cwd)));
+  if (resolveWorkspaceFile(dir, rel) === file) return rel;
+  // 回复也可能给出真实路径，而工作目录或工作区根目录本身是符号链接。
+  try {
+    const realRel = toPosix(path.relative(fs.realpathSync(dir), file));
+    if (realRel !== rel && resolveWorkspaceFile(dir, realRel) === file) return realRel;
+  } catch { /* 目录刚被移动，仍可走回复文件预览。 */ }
 }
 
 /** 列一层目录：目录在前，按名字自然排序。不能看的（敏感文件、跳出工作区的链接）直接不出现 */

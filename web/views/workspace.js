@@ -1,6 +1,6 @@
 // 工作区面板：对话右边的一栏（手机上全屏），看和改工作目录里的文件，看 Git 改动。
 //
-// 三个页签：「文件」是一棵按需展开的树，「改动」是 git status 的结果（能暂存、丢弃、提交、切分支），
+// 仓库可跨文件搜索。「文件」是一棵按需展开的树，「改动」是 git status 的结果（能暂存、丢弃、提交、切分支），
 // 「历史」是提交记录。点进去都是详情页（预览 / 编辑 / diff），有返回键：面板不宽，树和内容放不下并排。
 //
 // 编辑：保存时带着读出来时的 hash，文件被 agent 或别人改过就不覆盖，让用户选（见 saveEdit）。
@@ -13,7 +13,8 @@ import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { editableName, fmtSize, renderFileView, textPreview } from "./file-preview.js";
 import { renderDiff } from "./diff-view.js";
-import { createEditor } from "./file-editor.js";
+import { createRepoSearch } from "./workspace-search.js";
+import { createCodeEditor } from "./code-editor.js";
 import { git, refreshGit, rememberOpen } from "./workspace-entry.js";
 import { renderTopbar } from "./topbar.js";
 import { renderSidebar } from "./sidebar.js";
@@ -27,6 +28,7 @@ const SPLIT_MIN_WIDTH = 640;
 const P = {
   open: false,
   tab: "files",
+  search: null,
   /** 这份状态是哪条会话、哪个目录的；换了就清空 */
   id: null,
   /** 相对路径 → 目录内容（已经加载的） */
@@ -117,11 +119,12 @@ export async function showPanel(tab) {
   rememberOpen(true);
   const fresh = syncPanel();
   // 换页签会离开编辑页，没保存的要问一下。留下的话页签就不换了
-  if (tab && tab !== P.tab && (await leaveEdit())) {
+  if (tab && (tab !== P.tab || (tab === "search" && P.detail)) && (await leaveEdit())) {
     P.tab = tab;
     P.detail = null;
   }
   render();
+  if (tab === "search" && P.tab === tab && !P.detail) P.search?.focus();
   if (!fresh && !P.tree.has("")) void loadTree("");
 }
 
@@ -137,9 +140,14 @@ export function togglePanel() {
 }
 
 /** 打开工作目录里的一个文件（相对路径） */
-export async function openFile(rel) {
+export async function openFile(rel, current) {
   await showPanel();
-  if (!(await leaveEdit())) return;
+  if (!current()) return;
+  if (P.detail?.kind === "edit" && P.edit?.path === rel) {
+    P.edit.editor?.focus();
+    return;
+  }
+  if (!(await leaveEdit()) || !current()) return;
   P.tab = "files";
   renderTabs();
   openDetail({ kind: "file", path: rel, from: null });
@@ -170,6 +178,9 @@ export function syncPanel() {
       dropEditor();
     }
     P.id = id;
+    P.search?.destroy();
+    P.search = null;
+    if (P.tab === "search") P.tab = "files";
     P.tree = new Map();
     P.expanded = new Set([""]);
     P.treeError = null;
@@ -207,6 +218,7 @@ document.addEventListener("aim:git", () => {
   if (S.convs.get(S.current)?.worktree) void loadWorktree();
   else P.wt = null;
   if (P.tab === "log" && !git.status?.repo) P.tab = "changes";
+  if (P.tab === "search" && !git.status?.repo) P.tab = "files";
   renderTabs();
   // 某一轮、某个提交的 diff 是定死的，不用重新拿
   if (P.detail?.kind === "diff" && !P.detail.turn && !P.detail.commit) void loadDiff();
@@ -220,7 +232,7 @@ document.addEventListener("aim:git", () => {
 
 function renderTabs() {
   const count = git.status?.repo ? git.status.files.length : 0;
-  fill(ui.wsTabs, tabButton("files", "文件"), tabButton("changes", "改动", count), git.status?.repo ? tabButton("log", "历史") : null);
+  fill(ui.wsTabs, tabButton("files", "文件"), git.status?.repo ? tabButton("search", "搜索") : null, tabButton("changes", "改动", count), git.status?.repo ? tabButton("log", "历史") : null);
 }
 
 function render() {
@@ -251,6 +263,17 @@ function tabButton(id, label, count = 0) {
 function renderBody() {
   if (P.detail) return renderDetail();
   if (P.tab === "files") return renderTree();
+  if (P.tab === "search") {
+    P.search ??= createRepoSearch(base() + "/git-search", hit => {
+      const rel = repoToWorkspace(hit.path);
+      openDetail({ kind: "file", path: rel ?? hit.path, repoOnly: rel === null, hit: hit.line ? hit : null });
+    });
+    if (ui.wsBody.firstChild !== P.search.element) {
+      fill(ui.wsBody, P.search.element);
+      P.search.focus();
+    }
+    return;
+  }
   if (P.tab === "log") return renderLog();
   renderChanges();
 }
@@ -1240,7 +1263,8 @@ async function renderFileDetail() {
   const head = detailHead(rel.split("/").pop(), rel, actions);
   const sub = head.querySelector(".ws-detail-sub");
   fill(ui.wsBody, head, body);
-  const url = fileUrl(rel);
+  const url = detail.repoOnly ? base() + "/git-search-file?path=" + encodeURIComponent(rel) : fileUrl(rel);
+  const page = detail.repoOnly ? base() + "/git-search-html?path=" + encodeURIComponent(rel) : pageUrl(rel);
   const alive = () => P.detail === detail && body.isConnected;
   let info;
   try {
@@ -1251,8 +1275,8 @@ async function renderFileDetail() {
   }
   if (!alive()) return;
   sub.textContent = `${rel} · ${fmtSize(info.size)}`;
-  await renderFileView({ info, url, page: pageUrl(rel), body, actions, alive });
-  if (alive() && editableName(info.name) && info.size <= EDIT_MAX) {
+  await renderFileView({ info, url, page, body, actions, alive, hit: detail.hit });
+  if (alive() && !detail.repoOnly && editableName(info.name) && info.size <= EDIT_MAX) {
     actions.prepend(h("button", { class: "btn", onclick: () => openEditor(rel, detail) }, "编辑"));
   }
 }
@@ -1266,6 +1290,8 @@ const editDirty = () => !!P.edit?.editor && P.edit.editor.text() !== P.edit.save
 const editBase = (e) => `/api/conversations/${encodeURIComponent(e.key)}`;
 
 function dropEditor() {
+  if (P.edit?.editor && !editDirty()) clearDraft(P.edit);
+  else clearTimeout(draftTimer);
   P.edit?.editor?.destroy();
   P.edit = null;
 }
@@ -1291,7 +1317,7 @@ async function leaveEdit() {
   return true;
 }
 
-async function openEditor(rel, from) {
+async function openEditor(rel, from, loadedFile) {
   P.detail = { kind: "edit", path: rel, from };
   const detail = P.detail;
   dropEditor();
@@ -1300,7 +1326,7 @@ async function openEditor(rel, from) {
   renderEditDetail();
   const alive = () => P.edit === edit && P.detail === detail;
   try {
-    const file = await api(`${editBase(edit)}/workspace-text?path=${encodeURIComponent(rel)}`);
+    const file = loadedFile ?? await api(`${editBase(edit)}/workspace-text?path=${encodeURIComponent(rel)}`);
     if (!alive()) return;
     edit.hash = file.hash;
     edit.saved = file.content;
@@ -1309,10 +1335,11 @@ async function openEditor(rel, from) {
     const restored = draft && draft.text !== file.content;
     if (restored) edit.hash = draft.hash;
     else if (draft) clearDraft(edit);
-    const editor = await createEditor({
+    const editor = await createCodeEditor({
       parent: edit.host,
       text: restored ? draft.text : file.content,
       name: edit.name,
+      hit: from?.hit,
       onChange: () => {
         updateEditHead();
         scheduleDraft(edit);
@@ -1435,11 +1462,9 @@ async function reloadEditor(edit) {
   try {
     const file = await api(`${editBase(edit)}/workspace-text?path=${encodeURIComponent(edit.path)}`);
     if (P.edit !== edit) return;
-    edit.hash = file.hash;
-    edit.saved = file.content;
-    edit.editor.setText(file.content);
     clearDraft(edit);
-    updateEditHead();
+    await openEditor(edit.path, P.detail.from, file);
+    if (P.edit?.loadError) return;
     toast("已重新加载");
   } catch (err) {
     toast(err.message);

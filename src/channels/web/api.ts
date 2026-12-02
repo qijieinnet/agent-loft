@@ -14,6 +14,7 @@ import { GitError } from "../../core/git.js";
 import { createWorktree, probeWorktree, removeWorktree, type CreateWorktreeOptions } from "../../core/worktree.js";
 import { addScheduled, clearScheduled, removeScheduled } from "../../core/scheduled.js";
 import { resolveUploadFile, saveBuffer, sniff, uploadKeyOf } from "../../core/uploads.js";
+import { workspaceReplyPath } from "../../core/workspace-files.js";
 import { mentions, resolveReplyFile } from "../../core/reply-files.js";
 import { cleanServers, shellInfo } from "../../core/servers.js";
 import {
@@ -1264,7 +1265,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const requested = url.searchParams.get("path") ?? "";
       const file = resolveReplyFile(requested, conv.cwd);
       if (!file || !(await replyMentions(key, requested))) throw new HttpError(404, "文件不存在，或者不能查看");
-      serveReplyFile(req, res, file, { stat: url.searchParams.get("stat") === "1", download: url.searchParams.get("download") === "1" });
+      const stat = url.searchParams.get("stat") === "1";
+      const workspacePath = stat && canUseFiles(user) ? workspaceReplyPath(conv.cwd, requested, file) : undefined;
+      serveReplyFile(req, res, file, { stat, download: url.searchParams.get("download") === "1", workspacePath });
       return;
     }
     // 回复里的 HTML（Codex visualize 画的图表、agent 写的网页）：套好外壳放进沙箱显示，规矩和上面一样

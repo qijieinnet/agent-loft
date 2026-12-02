@@ -20,7 +20,7 @@ const vendor = {
   "/vendor/hljs-light.css": "node_modules/@highlightjs/cdn-assets/styles/github.min.css",
   "/vendor/hljs-dark.css": "node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css",
 };
-const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
+const index = await fs.readFile(new URL("web/index.html", root), "utf8");
 
 async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = true, guestDown = false } = {}) {
   const browser = await chromium.launch({
@@ -62,12 +62,11 @@ async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = 
       return route.fulfill({ json: data });
     }
     if (url.origin === guest && url.pathname === "/" && guestDown) return route.fulfill({ status: 503, body: "Offline" });
-    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
-      ${styles}<div id="app"></div><script type="module">
+    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: index.replace('<script type="module" src="/app.js"></script>', `<script type="module">
         import * as shell from '/lib/shell.js'; import { S } from '/state.js'; window.shell = shell; window.S = S;
         import { boot } from '/views/layout.js'; await boot();
         window.booted = true;
-      </script>` });
+      </script>`) });
     if (url.origin === host && url.pathname === "/lib/push.js") return route.fulfill({
       contentType: "text/javascript",
       body: "export async function currentPushSub() { return window.mockSub; } export async function releaseForeignPushSub() {}",
@@ -148,6 +147,7 @@ test("修改尚未保存的服务器地址后禁止授权，恢复原地址后�
     document.body.append(panel);
     serversTab({ servers: { selfName: "Host", selfIcon: "", list: info.list, embedders: [] } }, panel);
   }, info);
+  await page.locator("#test-servers .srv-edit > summary").click();
   const authorize = page.locator("#test-servers .srv-edit-actions button").filter({ hasText: "授权" });
   assert.equal(await authorize.isDisabled(), false);
   const url = page.locator("#test-servers .srv-edit-fields input:nth-child(3)");
@@ -209,6 +209,51 @@ test("删除最后一台时保留 iframe，等慢退订完成并确认后再移�
   assert.equal(subscriptions.has(endpoint), false);
   assert.equal(page.frames().length, 1);
   assert.equal(calls.filter((c) => c.path === "/api/push/unsubscribe").length, 1);
+});
+
+test("跨设备通知从开屏到远端首屏沿用同一个 Logo 动画", async (t) => {
+  const { context } = await fixture(t);
+  const page = await context.newPage();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const hostBoot = Promise.withResolvers();
+  const guestModule = Promise.withResolvers();
+  const guestBoot = Promise.withResolvers();
+  for (const [url, gate] of [
+    [`${host}/api/bootstrap*`, hostBoot],
+    [`${guest}/lib/shell.js`, guestModule],
+    [`${guest}/api/me`, guestBoot],
+  ]) {
+    await page.route(url, async (route) => { await gate.promise; await route.fallback(); });
+  }
+  await page.goto(`${host}/?srv=${serverId}#web%3A2`, { waitUntil: "domcontentloaded" });
+  const logo = page.locator(".boot .loft-loader");
+  await logo.waitFor();
+  const arm = logo.locator(".lc-arm-0");
+  const animation = await arm.evaluateHandle((el) => el.getAnimations()[0]);
+  const bounds = await logo.boundingBox();
+  hostBoot.resolve();
+  await page.locator(".server-frame.on.loading").waitFor({ state: "attached" });
+  await page.locator(".srv-pill .server-switch").waitFor();
+  const checkLogo = async () => {
+    assert.deepEqual(await logo.boundingBox(), bounds);
+    assert.equal(await arm.evaluate((el, first) => !!first && el.getAnimations()[0] === first, animation), true);
+    assert.equal(await logo.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }), true);
+  };
+  await checkLogo();
+  guestModule.resolve();
+  await page.waitForFunction(() => window.shell.SH.servers[1].state === "ready");
+  await checkLogo();
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(await arm.evaluate((el) => getComputedStyle(el).animationName), "none");
+  assert.deepEqual(await logo.boundingBox(), bounds);
+  guestBoot.resolve();
+  await logo.waitFor({ state: "hidden" });
+  const frame = page.frames().find((f) => f.url().startsWith(guest));
+  await frame.waitForFunction(() => window.opened.includes("web:2") && window.S.current === "web:2");
+  await frame.locator(".layout").waitFor();
 });
 
 test("刷新恢复所选服务器，新开的本机会话链接与通知链接仍优先定位", async (t) => {

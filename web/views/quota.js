@@ -83,7 +83,7 @@ document.addEventListener("visibilitychange", () => {
   if (Date.now() - quotaState.at >= quotaInterval()) void loadQuota();
 });
 
-/** 什么时候重置（和桌面端一样）：今天的只写时间（13:02 重置），明天的带「明天」，再往后带日期（11月3日 13:02 重置） */
+/** 重置时间：今天只写时分，明天带「明天」，再往后带日期。 */
 function resetText(at) {
   if (at <= Date.now()) return "即将重置";
   const d = new Date(at);
@@ -91,10 +91,10 @@ function resetText(at) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - today.getTime()) / 86400_000);
-  if (days <= 0) return `${time} 重置`;
-  if (days === 1) return `明天 ${time} 重置`;
+  if (days <= 0) return time;
+  if (days === 1) return `明天 ${time}`;
   const year = d.getFullYear() === today.getFullYear() ? "" : `${d.getFullYear()}年`;
-  return `${year}${d.getMonth() + 1}月${d.getDate()}日 ${time} 重置`;
+  return `${year}${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
 }
 
 function quotaLevel(p) {

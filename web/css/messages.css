@@ -1780,3 +1780,51 @@ a.att-file:hover {
   .diagram-viewer[open], .diagram-stage[data-loading="true"]::after { animation: none; }
   .diagram-viewer .viewer-button { transition: none; }
 }
+
+loft-source-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+loft-source-preview > pre {
+  overflow: auto;
+}
+.code-canvas {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--vscode-editor-background, Canvas);
+  color: var(--vscode-editor-foreground, CanvasText);
+}
+.code-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px 3px 12px;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 12px;
+}
+.code-lang {
+  flex: 1;
+  font-family: var(--mono);
+}
+.code-toolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.code-toolbar select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 4px;
+}

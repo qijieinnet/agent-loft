@@ -141,6 +141,33 @@ test("工作区面板接口", { timeout: 60000 }, async (t) => {
     assert.equal((await get("web:admin", "git-status", {}, otherCookie)).status, 404);
   });
 
+  await t.test("仓库搜索：工作树内容、忽略规则、行号和读取范围", async () => {
+    const search = async (q: string, mode = "content") => json(await get("web:sub", "git-search", { q, mode }));
+    const ignored = path.join(project, "ignored-search.txt");
+    const ignoreFile = path.join(project, ".gitignore");
+    fs.writeFileSync(ignoreFile, "ignored-search.txt\n");
+    fs.writeFileSync(ignored, "const b = 3;");
+    try {
+      const { hits } = await search("B = 3;");
+      assert.deepEqual(hits, [{ path: "src/a.ts", line: 2, column: 7, before: "const ", match: "b = 3;", after: "" }]);
+      assert.deepEqual((await search("你好")).hits.map((hit: { path: string }) => hit.path), ["新 文件.txt"]);
+      assert.deepEqual((await search("新 文件", "path")).hits, [{ path: "新 文件.txt" }]);
+      assert.deepEqual((await search(".*")).hits, [], "按字面匹配");
+      for (const term of ["new-token", "outside-secret", "PRIVATE"]) assert.deepEqual((await search(term)).hits, []);
+      for (const rel of [".env", ".git/config", "ignored-search.txt", "escape-file", "../sibling.txt"]) {
+        assert.deepEqual((await search(rel, "path")).hits, []);
+        assert.equal((await get("web:sub", "git-search-file", { path: rel })).status, 404);
+      }
+      assert.equal(await (await get("web:sub", "git-search-file", { path: "新 文件.txt" })).text(), "你好\n");
+      assert.equal((await get("web:member", "git-search", { q: "const", mode: "content" }, memberCookie)).status, 403);
+      assert.equal((await get("web:admin", "git-search", { q: "", mode: "content" })).status, 400);
+      assert.equal((await get("web:plain", "git-search", { q: "x", mode: "path" })).status, 404);
+    } finally {
+      fs.unlinkSync(ignored);
+      fs.unlinkSync(ignoreFile);
+    }
+  });
+
   await t.test("文件树：目录在前，挡掉敏感文件、.git 和跳出工作区的链接", async () => {
     const names = await tree();
     assert.ok(names.includes("src"));

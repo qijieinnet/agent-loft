@@ -130,7 +130,7 @@
   position: absolute;
   inset: 0;
   z-index: 38;
-  background: var(--bg);
+  visibility: hidden;
 }
 
 .server-frames[hidden] {
@@ -146,7 +146,8 @@
   background: var(--bg);
 }
 
-.server-frame.on {
+.server-frame.on:not(.loading),
+.server-frame.on.loading > .srv-pill {
   visibility: visible;
 }
 
@@ -169,13 +170,6 @@
 
 .srv-overlay[hidden] {
   display: none;
-}
-
-.srv-loading {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--fg-soft);
 }
 
 .srv-card {
