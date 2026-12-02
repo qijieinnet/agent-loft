@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import readline from "node:readline";
+import { appendFileSync } from "node:fs";
 
 const sid = "test-session";
 const permissions = [
@@ -24,6 +25,9 @@ let turn;
 let forms = false;
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params, result } = JSON.parse(line);
+  if (process.env.AGY_TEST_TRACE && ["session/new", "session/resume", "session/prompt", "session/cancel", "session/close"].includes(method)) {
+    appendFileSync(process.env.AGY_TEST_TRACE, JSON.stringify([process.pid, method, params.sessionId, params.prompt?.[0]?.text]) + "\n");
+  }
   switch (method) {
     case "initialize":
       forms = !!params.clientCapabilities?.elicitation?.form;
@@ -96,6 +100,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       break;
     case "session/cancel":
       reply(turn, { stopReason: "cancelled" });
+      update("agent_message_chunk", "late old output");
       turn = undefined;
       break;
     case undefined:

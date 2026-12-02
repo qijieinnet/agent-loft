@@ -947,7 +947,7 @@ test("回复脚注：重新加载历史后按正文结尾对回去，同样的�
 test("hub：排队的消息标出来，轮到了 / 被丢了都告诉页面；打断并发送把它挪到最前面", async () => {
   const { hub } = await import("../src/core/hub.js");
   type Input = { text: string; attachments: never[] };
-  let events!: { onResult: (r: { text: string; durationMs: number }) => void; onDropped?: (n: number) => void };
+  let events!: { onResult: (r: { text: string; durationMs: number }) => void; onError: (err: Error) => void; onDropped?: (n: number) => void };
   const pending: Input[] = [];
   const delivered: string[] = [];
   let busy = false;
@@ -957,8 +957,9 @@ test("hub：排队的消息标出来，轮到了 / 被丢了都告诉页面；�
     busy = true;
     delivered.push(input.text);
   };
-  const finish = () => {
-    events.onResult({ text: "ok", durationMs: 1 });
+  const finish = (err?: Error) => {
+    if (err) events.onError(err);
+    else events.onResult({ text: "ok", durationMs: 1 });
     busy = false;
     const next = pending.shift();
     if (next) deliver(next);
@@ -1029,16 +1030,23 @@ test("hub：排队的消息标出来，轮到了 / 被丢了都告诉页面；�
   assert.equal(interrupted?.keepQueue, true);
   assert.equal(interrupted?.first?.text, "D");
   assert.equal(hub.isBusy(key), true);
-  finish(); // 被打断的 B 报结果
+  finish(new Error("interrupted"));
   assert.deepEqual(delivered, ["A", "B", "D"]);
+  assert.deepEqual(seen.findLast(e => e.type === "notice"), { type: "notice", text: "已中断。", interrupted: true });
+  assert.deepEqual(hub.liveTurn(key).filter(({ ev }) => ev.type === "user").map(({ ev }) => ev.type === "user" && [ev.text, ev.queued]), [["C", true], ["D", false]]);
   assert.deepEqual(queueEvents().slice(-1), [`started:${idOf("D")}`]);
   assert.equal(await hub.jump(key, idOf("D")), "这条已经在处理了。");
 
-  // 停止：还排着的 C 没发出
+  finish(new Error("genuine failure"));
+  assert.equal(seen.filter(e => e.type === "error").length, 1);
+  hub.send(key, { text: "E", attachments: [] }, origin);
+  await waitUntil(() => pending.length === 1);
+
+  // 停止：还排着的 E 没发出
   await hub.stop(key);
-  assert.deepEqual(queueEvents().slice(-1), [`dropped:${idOf("C")}`]);
+  assert.deepEqual(queueEvents().slice(-1), [`dropped:${idOf("E")}`]);
   assert.equal(hub.isBusy(key), false);
-  assert.equal(await hub.jump(key, idOf("C")), "这条消息已经不在排队了。");
+  assert.equal(await hub.jump(key, idOf("E")), "这条消息已经不在排队了。");
 });
 
 test("闲置太久的会话进程被关掉，忙着的不关；之后再发消息重新拉起", async () => {

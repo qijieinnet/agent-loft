@@ -116,7 +116,7 @@ export type ConvEvent =
    */
   | { type: "result"; text: string; footer: string; at: number; anchor?: string; task?: { id: string; title: string }; silent?: true }
   | { type: "error"; message: string }
-  | { type: "notice"; text: string }
+  | { type: "notice"; text: string; interrupted?: true }
   | { type: "state"; busy: boolean }
   | { type: "meta" };
 
@@ -325,7 +325,7 @@ class Hub extends EventEmitter<{
    * 已经交给 agent 会话、还没出结果的消息，和 inflight、turnTags 一一对应：第一条在跑，后面的在排队。
    * 用来告诉页面哪条消息轮到了 / 被丢了，以及「打断并发送」时把哪条挪到前面
    */
-  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean }[]>();
+  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; interrupted?: boolean }[]>();
   private pendingInputs = new Map<string, Map<string, { input: UserInput; cancelled: boolean }>>();
   private rewinding = new Set<string>();
   /** 收到了、还在串行队列里没交给 agent 的消息数：这时再来的消息也算排队 */
@@ -650,7 +650,7 @@ class Hub extends EventEmitter<{
   liveTurn(key: string): EventEnvelope[] {
     if (!this.isBusy(key)) return [];
     const buf = this.buffers.get(key) ?? [];
-    const start = buf.findLastIndex(({ ev }) => ev.type === "result" || ev.type === "error") + 1;
+    const start = buf.findLastIndex(({ ev }) => ev.type === "result" || ev.type === "error" || (ev.type === "notice" && ev.interrupted)) + 1;
     const fifo = this.turnFifo.get(key) ?? [];
     const active = fifo[0]?.id;
     const inputs = new Set(fifo.map((entry) => entry.id));
@@ -937,14 +937,15 @@ class Hub extends EventEmitter<{
           console.error(`[${agent}] ${key} 出错:`, err instanceof Error ? err.message : err);
           // 这一轮已经结束了，挂着的审批没人会再等它
           interactions.cancelAll(key, "本轮出错结束");
-          const stopped = Date.now() - (this.stoppedAt.get(key) ?? 0) < 15_000;
+          const active = this.turnFifo.get(key)?.[0];
+          const stopped = active ? active.interrupted : this.recentlyStopped(key);
           const tag = this.takeTurnTag(key);
           if (tag) {
             this.emit("task", { ...tag, key, status: stopped ? "interrupted" : "error", text: stopped ? "被停止了" : diagnosis.chatMessage });
           }
           if (stopped) {
             // 用户自己点的停止：中断导致的「没能正常收尾」不是故障
-            this.emitEvent(key, { type: "notice", text: "已中断。" });
+            this.emitEvent(key, { type: "notice", text: "已中断。", interrupted: true });
           } else {
             this.emitEvent(key, { type: "error", message: diagnosis.chatMessage });
           }
@@ -1434,7 +1435,7 @@ class Hub extends EventEmitter<{
   /** 打断临时会话里的那次运行。排着的聊天消息不动，换回聊天的会话后照常发 */
   private async abortIsolatedRun(key: string, note: string): Promise<void> {
     if (!this.isolatedRuns.has(key)) return;
-    this.stoppedAt.set(key, Date.now());
+    this.markStopped(key);
     interactions.cancelAll(key, note);
     await this.live
       .get(key)
@@ -1478,6 +1479,12 @@ class Hub extends EventEmitter<{
   /** 刚点过停止（被打断的那一轮还可能晚到一个出错，见 onError 里的 stopped） */
   recentlyStopped(key: string): boolean {
     return Date.now() - (this.stoppedAt.get(key) ?? 0) < 15_000;
+  }
+
+  private markStopped(key: string): void {
+    this.stoppedAt.set(key, Date.now());
+    const active = this.turnFifo.get(key)?.[0];
+    if (active) active.interrupted = true;
   }
 
   /** 这条会话里正在跑的那一轮是不是定时任务发起的 */
@@ -2189,7 +2196,7 @@ class Hub extends EventEmitter<{
   async stop(key: string): Promise<string> {
     // 不进串行队列：停止要立刻生效。排队中还没送出的消息靠代次作废
     this.stopGen.set(key, (this.stopGen.get(key) ?? 0) + 1);
-    this.stoppedAt.set(key, Date.now());
+    this.markStopped(key);
     interactions.cancelAll(key, "本轮已中断");
     await this.live.get(key)?.session.interrupt();
     // 和 inflight 一起清零：被打断的那一轮不一定还会报结果，留着的话下一轮的结果会被当成定时任务的
@@ -2220,7 +2227,7 @@ class Hub extends EventEmitter<{
     // turnTags 和 fifo 一一对应，一起挪
     const tags = this.turnTags.get(key);
     if (tags && tags.length === fifo.length) tags.splice(1, 0, ...tags.splice(idx, 1));
-    this.stoppedAt.set(key, Date.now());
+    this.markStopped(key);
     interactions.cancelAll(key, "本轮已中断");
     await live.session.interrupt({ keepQueue: true, first: entry!.input });
     return "已打断，马上处理这条。";

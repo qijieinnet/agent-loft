@@ -132,6 +132,45 @@ test("ACP approval is per turn, streaming joins chunks, and stop settles pending
   } finally { await session.dispose(); }
 });
 
+test("打断并发送先关闭原 agy worker，再恢复同一会话，按选择的顺序处理队列", { timeout: 10000 }, async () => {
+  const cli = path.join(root, "jump-agy");
+  fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);
+  fs.chmodSync(cli, 0o700);
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  const trace = path.join(root, "jump.jsonl");
+  const started = deferred<void>(), done = deferred<void>();
+  const ended: string[] = [], chunks: string[] = [];
+  const session = driver.createSession({
+    cwd: root, uploadsDir: root, permission: "full",
+    skills: { userId: "test", admin: false, list: [], env: { AGY_TEST_TRACE: trace } },
+  }, {
+    onSessionId() {}, onText() {},
+    onStep(_, text) { if (text === "ready for steering") started.resolve(); },
+    onTextDelta(text) { chunks.push(text); },
+    onError(err) { ended.push(String(err)); },
+    onResult(r) { ended.push(r.text); if (r.text === "waiting:yes") done.resolve(); },
+  }, async () => ({ settlement: "deny", answers: {} }));
+  try {
+    session.send({ text: "start steering", attachments: [] });
+    await started.promise;
+    session.send({ text: "waiting:", attachments: [] });
+    const first = { text: "selected:", attachments: [] };
+    session.send(first);
+    await session.interrupt({ keepQueue: true, first });
+    await done.promise;
+    assert.deepEqual(ended, ["Error: interrupted", "selected:yes", "waiting:yes"]);
+    assert.deepEqual(chunks, ["selected:", "yes", "waiting:", "yes"]);
+    const calls = fs.readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(([, method]) => method), [
+      "session/new", "session/prompt", "session/cancel", "session/close", "session/resume", "session/prompt", "session/prompt",
+    ]);
+    assert.notEqual(calls[1][0], calls[4][0]);
+    assert.ok(calls.slice(1).every(([, , id]) => id === "test-session"));
+  } finally { await session.dispose(); }
+});
+
 test("plan approval uses the actual artifact and only a current approval starts execution", { timeout: 10000 }, async () => {
   const cli = path.join(root, "plan-agy");
   fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);

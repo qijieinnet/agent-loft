@@ -15,7 +15,7 @@ import { answerForm } from "./questions.js";
 import { chunkText, connect, modelsOf, type SessionReply } from "./protocol.js";
 
 type PromptReply = { stopReason: string; usage?: Record<string, unknown> };
-type Turn = { result?: Promise<PromptReply>; tokens?: number; cancelled: boolean; prompting: boolean; text: string; tools: ToolProgress };
+type Turn = { result?: Promise<PromptReply>; stopping?: Promise<void>; tokens?: number; cancelled: boolean; prompting: boolean; text: string; tools: ToolProgress };
 
 export class AgySession implements AgentSession {
   sessionId: string | undefined;
@@ -29,7 +29,6 @@ export class AgySession implements AgentSession {
   private disposed = false;
   private queue: UserInput[] = [];
   private active?: Turn;
-  private cancelTimer?: NodeJS.Timeout;
   private grantSession = false;
   private permissionRevision = 0;
   private readonly owner = config().agents.agy.owner;
@@ -234,9 +233,9 @@ export class AgySession implements AgentSession {
         void this.reviewPlan(turn.tools.completedPlan);
       }
     } catch (err) {
+      await turn.stopping;
       if (!this.disposed) this.events.onError(turn.cancelled ? new Error("interrupted") : err);
     } finally {
-      clearTimeout(this.cancelTimer);
       this.active = undefined;
       if (this.queue.length && !this.disposed) void this.next();
     }
@@ -294,12 +293,31 @@ export class AgySession implements AgentSession {
       const count = this.queue.splice(0).length;
       if (count) this.events.onDropped?.(count);
     } else if (opts.first && this.cancelQueued(opts.first)) this.queue.unshift(opts.first);
-    if (!this.active) return;
-    this.active.cancelled = true;
+    const turn = this.active;
+    if (!turn || turn.cancelled) return;
+    turn.cancelled = true;
     const conn = this.conn;
-    if (this.active.prompting) conn?.notify("session/cancel", { sessionId: this.sessionId });
-    clearTimeout(this.cancelTimer);
-    this.cancelTimer = setTimeout(() => void conn?.shutdown(100), 3000);
+    if (!conn) return;
+    turn.stopping = this.stopWorker(conn, turn.prompting);
+  }
+
+  private async stopWorker(conn: AcpConnection, prompting: boolean) {
+    if (prompting) {
+      // cancel ends the prompt RPC. Closing the session also retires its worker and background jobs.
+      conn.notify("session/cancel", { sessionId: this.sessionId });
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          conn.request("session/close", { sessionId: this.sessionId }),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); }),
+        ]);
+      } catch {
+        // An older or unresponsive worker is stopped by shutting down its ACP process.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    await conn.shutdown(1500);
   }
 
   private efforts() { return flatOptions(this.options.find(o => o.id === "thought_level")).map(o => o.value); }
@@ -337,6 +355,6 @@ export class AgySession implements AgentSession {
   async dispose() {
     this.disposed = true;
     await this.interrupt();
-    await this.conn?.shutdown(500);
+    await (this.active?.stopping ?? this.conn?.shutdown(500));
   }
 }

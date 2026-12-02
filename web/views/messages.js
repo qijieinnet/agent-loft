@@ -482,13 +482,17 @@ function markLatestAi() {
 /** 正在批量加历史：addItem 先不排版，加完由 openConversation 统一做 */
 let bulk = false;
 
+function firstQueuedIndex() {
+  const activeUser = S.items.findLastIndex((it) => it.type === "user" && !it.queued);
+  return S.items.findIndex((it, i) => i > activeUser && it.type === "user" && it.queued);
+}
+
 export function addItem(item) {
   ui.msgInner.querySelector(".empty")?.remove();
   item.el = renderItem(item);
   // 当前回复拆成多段或恢复排队消息时，回复和交互卡仍在后续排队输入之前。
-  const activeUser = S.items.findLastIndex((it) => it.type === "user" && !it.queued);
-  const queued = item.type === "ai" || item.type === "ix"
-    ? S.items.findIndex((it, i) => i > activeUser && it.type === "user" && it.queued)
+  const queued = item.type === "ai" || item.type === "ix" || (item.type === "user" && !item.queued)
+    ? firstQueuedIndex()
     : -1;
   if (queued >= 0) {
     S.items[queued].el.before(item.el);
@@ -815,7 +819,8 @@ function patchAi(item) {
   if (!item.error) v.error = null;
   else if (v.error?.textContent !== item.error) v.error = h("div", { class: "error-box" }, item.error);
 
-  placeChildren(item.el, [v.steps, v.body, v.thinking, v.error, renderAiActions(item, body)]);
+  if (item.interrupted && !v.interrupted) v.interrupted = h("div", { class: "footer-note" }, item.interrupted);
+  placeChildren(item.el, [v.steps, v.body, v.thinking, v.error, v.interrupted, renderAiActions(item, body)]);
 }
 
 function setText(el, text) {
@@ -927,6 +932,18 @@ export function applyEvent(env) {
         afterLayout();
         return;
       }
+      if (it?.queued && ev.state === "started") {
+        const first = firstQueuedIndex();
+        const index = S.items.indexOf(it);
+        if (first >= 0 && first < index) {
+          const before = S.items[first].el;
+          if (ui.msgInner.moveBefore) ui.msgInner.moveBefore(it.el, before);
+          else ui.msgInner.insertBefore(it.el, before);
+          S.items.splice(index, 1);
+          S.items.splice(first, 0, it);
+          scheduleNav();
+        }
+      }
       if (it) setQueueState(it, ev.state === "dropped" ? "dropped" : null);
       if (it?.pinOnStart && ev.state === "started") {
         it.pinOnStart = false;
@@ -1001,6 +1018,15 @@ export function applyEvent(env) {
       return;
     }
     case "notice":
+      if (ev.interrupted) {
+        const ai = currentAi(env.ts);
+        ai.interrupted = ev.text;
+        ai.done = true;
+        updateItem(ai);
+        S.turnAi = null;
+        turnStartAt = null;
+        return;
+      }
       addItem({ type: "notice", text: ev.text });
       return;
     case "state":

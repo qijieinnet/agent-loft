@@ -79,6 +79,26 @@ async function fixture(t, viewport) {
   return page;
 }
 
+test("打断并发送保留旧回复和中断提示，选中的消息单独开一轮", async (t) => {
+  const page = await fixture(t, { width: 390, height: 844 });
+  await page.evaluate(() => {
+    window.emit({ type: "delta", text: "打断前的片段" });
+    window.send("稍后处理", true);
+    window.send("优先处理", true);
+    window.emit({ type: "notice", text: "已中断。", interrupted: true });
+    window.emit({ type: "queue", id: "优先处理", state: "started" });
+    window.emit({ type: "delta", text: "新的回复" });
+  });
+  await page.getByText("新的回复", { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.S.items.slice(-5).map(it =>
+    [it.id ?? it.type, it.done ?? it.queued, it.partial ?? "", it.interrupted ?? ""])), [
+    ["active", false, "", ""], ["ai", true, "打断前的片段", "已中断。"],
+    ["优先处理", false, "", ""], ["ai", false, "新的回复", ""], ["稍后处理", true, "", ""],
+  ]);
+  assert.equal(await page.evaluate(() => window.S.items.every((it, i) => window.ui.msgInner.children[i] === it.el)), true);
+  assert.equal(await page.locator(".msg-ai").filter({ hasText: "打断前的片段" }).getByText("已中断。", { exact: true }).isVisible(), true);
+});
+
 for (const width of [1280, 390]) for (const queued of [false, true]) test(`消息${queued ? "撤销" : "回退"}：确认后才提交，取消保留对话和草稿（${width}px）`, async (t) => {
   const page = await fixture(t, { width, height: 800 });
   const requests = [];
