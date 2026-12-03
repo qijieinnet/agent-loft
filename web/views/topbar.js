@@ -424,6 +424,37 @@ export const effortLabel = (value) => effortLabels.get(value) ?? value;
 export const composerModelLabel = (agent, name) => agent === "codex"
   ? name.replace(/^(gpt-[\d.]+)-(sol|astra|terra|luna)$/i, "$1 $2") : name;
 
+// 名称负责切换目录，清除按钮与文件夹图标共用同一个位置。
+function directoryControl(cwd, draft) {
+  const selected = draft && !!S.draftCwd;
+  const choose = h("button", {
+    type: "button", class: "ctx-item ctx-dir",
+    title: `${draft && !selected ? "自动使用专家目录" : "工作目录"}：${cwd}\n更改此聊天的项目`,
+    onclick: () => changeCwd(),
+  }, icon("folder"), h("span", { class: "label" }, baseName(cwd) || "选择目录"));
+  if (!selected) return choose;
+
+  const label = "不在项目中工作";
+  const hint = h("span", { class: "ctx-dir-tip", "aria-hidden": "true" }, label);
+  const clear = h("button", {
+    type: "button", class: "ctx-dir-clear", "aria-label": label,
+    onclick: () => {
+      setDraftDirectory(null);
+      ui.ctxBar.querySelector(".ctx-dir")?.focus();
+    },
+    onpointerenter: () => { hint.hidden = false; },
+    onfocus: () => { hint.hidden = false; },
+  }, icon("x"));
+  return h("span", { class: "ctx-project" }, choose, clear, hint);
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    const hint = ui.ctxBar?.querySelector(".ctx-dir-tip");
+    if (hint) hint.hidden = true;
+  }
+});
+
 /** 输入框上方的上下文条（目录 / agent）和输入框里的模型按钮 */
 export function renderContext() {
   if (!ui.ctxBar) return;
@@ -443,14 +474,7 @@ export function renderContext() {
   fill(
     ui.ctxBar,
     // 只能联网的专家不碰文件，不显示工作目录
-    expert?.access === "web" ? null : h("button", { class: "ctx-item ctx-dir", title: `${!c && !S.draftCwd ? "自动使用专家目录" : "工作目录"}：${cwd}\n点击切换`, onclick: () => changeCwd() }, icon("folder"), h("span", { class: "label" }, baseName(cwd) || "选择目录")),
-    !c && S.draftCwd && expert?.access !== "web" ? h("button", {
-      type: "button", class: "ctx-item ctx-dir-clear", title: "清除工作目录，改用专家目录", "aria-label": "清除工作目录",
-      onclick: () => {
-        setDraftDirectory(null);
-        ui.ctxBar.querySelector(".ctx-dir")?.focus();
-      },
-    }, icon("x")) : null,
+    expert?.access === "web" ? null : directoryControl(cwd, !c),
     agentEl,
     draftGitButton(!S.current && !S.view && S.user?.files && S.draftAgent && expert?.access !== "web" ? cwd : null),
   );

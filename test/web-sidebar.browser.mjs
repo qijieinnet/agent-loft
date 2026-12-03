@@ -571,10 +571,31 @@ for (const mobile of [false, true]) {
     assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace", "#new"]);
     assert.equal(await page.locator(".hero-dir").textContent(), "workspace");
     if (mobile) {
-      await page.locator(".hero-dir").click();
-      await page.getByRole("button", { name: "改用专家目录", exact: true }).click();
+      await page.locator(".ctx-dir svg").tap();
+      await page.getByRole("button", { name: "改用专家目录", exact: true }).tap();
     } else {
-      await page.getByRole("button", { name: "清除工作目录", exact: true }).click();
+      const dir = page.locator(".ctx-dir");
+      const clear = page.getByRole("button", { name: "不在项目中工作", exact: true });
+      const hint = page.locator(".ctx-dir-tip");
+      const original = await dir.boundingBox();
+      await dir.locator("svg").waitFor({ state: "visible" });
+      await dir.locator(".label").hover();
+      assert.equal(await dir.locator("svg").isVisible(), false);
+      assert.deepEqual(await dir.boundingBox(), original, "图标替换时名称和按钮宽度稳定");
+      assert.equal(await hint.isVisible(), false);
+      await clear.hover();
+      await hint.waitFor({ state: "visible" });
+      assert.equal(await hint.textContent(), "不在项目中工作");
+      await page.keyboard.press("Escape");
+      await hint.waitFor({ state: "hidden" });
+      await page.mouse.move(0, 0);
+      await dir.focus();
+      await page.keyboard.press("Tab");
+      assert.equal(await clear.evaluate(el => el === document.activeElement), true);
+      await hint.waitFor({ state: "visible" });
+      await page.keyboard.press("Enter");
+      assert.equal(await dir.evaluate(el => el === document.activeElement), true);
+      assert.equal(await clear.count(), 0);
     }
     assert.equal(await page.locator(".hero-dir").textContent(), "助手");
 
@@ -626,6 +647,29 @@ for (const mobile of [false, true]) {
     const panel = page.getByRole("dialog", { name: "更多设置" });
     const toggle = panel.getByRole("switch", { name: "新建工作树" });
     const select = panel.getByRole("combobox", { name: "分支", exact: true });
+    await select.waitFor();
+    const bottom = () => panel.evaluate(el => el.getBoundingClientRect().bottom);
+    const anchor = await more.boundingBox();
+    assert.equal(await bottom(), anchor.y - 6);
+    await page.keyboard.press("Escape");
+
+    // 让已探测的分支信息过期，卡住第二次请求，分别测量加载中和加载后的底边。
+    await page.clock.setFixedTime(new Date(Date.now() + 60_000));
+    let releaseProbe;
+    const delayProbe = new Promise(resolve => { releaseProbe = resolve; });
+    await page.route("**/api/dirs/git?*", async route => {
+      await delayProbe;
+      await route.fallback();
+    }, { times: 1 });
+    await more.click();
+    try {
+      await panel.getByText("正在读取分支…").waitFor();
+      assert.equal(await bottom(), anchor.y - 6);
+    } finally {
+      releaseProbe();
+    }
+    await select.waitFor();
+    assert.equal(await bottom(), anchor.y - 6);
     await select.selectOption("topic");
     await page.waitForFunction(() => document.querySelector(".draft-git-branch select")?.value === "topic" && !document.querySelector(".draft-git-branch select")?.disabled);
     assert.deepEqual(switches, [{ path: "/workspace/repo", branch: "topic" }]);

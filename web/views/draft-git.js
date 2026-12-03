@@ -29,11 +29,12 @@ export function draftGitButton(cwd) {
   let panel = null;
   let generation = 0;
   let data;
+  let checkedAt = 0;
 
   function position() {
     if (!panel) return;
-    const r = button.getBoundingClientRect();
-    panel.dataset.place = r.bottom + panel.offsetHeight + 14 > innerHeight && r.top > innerHeight - r.bottom ? "above" : "below";
+    panel.dataset.place = "above";
+    panel.style.setProperty("--room-above", `${Math.max(0, button.getBoundingClientRect().top - 14)}px`);
     placePopover(panel, button);
   }
 
@@ -109,6 +110,7 @@ export function draftGitButton(cwd) {
       const fresh = await probe();
       if (!panel || seq !== generation) return;
       data = fresh;
+      checkedAt = Date.now();
       current.repoRoot = data.repoRoot;
       if (!data.eligible) S.draftWorktree = false;
       if (!data.repoRoot) {
@@ -136,16 +138,24 @@ export function draftGitButton(cwd) {
     pop.setAttribute("role", "dialog");
     pop.setAttribute("aria-label", "更多设置");
     pop.tabIndex = -1;
-    fill(pop, h("div", { class: "pop-head" }, "正在读取分支…"));
+    const recent = data && Date.now() - checkedAt < 15_000;
+    if (recent) {
+      render();
+    } else {
+      fill(pop, h("div", { class: "pop-head" }, "正在读取分支…"));
+      position();
+    }
     button.setAttribute("aria-expanded", "true");
-    position();
-    pop.focus({ preventScroll: true });
+    (pop.querySelector("button:enabled, select:enabled") ?? pop).focus({ preventScroll: true });
     window.addEventListener("resize", position);
-    void loadPanel();
+    if (!recent) void loadPanel();
   }
 
   if (native) {
     document.body.append(target);
+    target.addEventListener("beforetoggle", e => {
+      if (e.newState === "open") delete target.dataset.place;
+    });
     target.addEventListener("toggle", e => {
       if (e.newState === "open") opened(target);
       else closed();
@@ -161,9 +171,11 @@ export function draftGitButton(cwd) {
       opened(pop);
     };
   }
-  current = { cwd, button, dispose, refresh: () => { if (panel) void loadPanel(); } };
+  current = { cwd, button, dispose, refresh: () => { checkedAt = 0; if (panel) void loadPanel(); } };
   void probe().then(result => {
     if (current?.button !== button) return;
+    data = result;
+    checkedAt = Date.now();
     current.repoRoot = result.repoRoot;
     button.hidden = !result.repoRoot;
   }).catch(() => {});

@@ -69,14 +69,72 @@ button.ctx-item:hover {
   background: var(--bg-hover);
 }
 
-.ctx-dir-clear {
-  margin-inline-start: -6px;
-  padding-inline: 5px;
-  color: var(--fg-soft);
+.ctx-project {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  border-radius: 999px;
 }
 
+.ctx-dir-clear {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 33px; /* 和目录按钮的前导图标同心 */
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  opacity: 0;
+  pointer-events: none;
+}
+.ctx-dir-clear > span:first-child {
+  border-radius: 50%;
+  padding: 2px;
+  background: var(--fg-faint);
+  color: var(--bg);
+}
+.ctx-dir-clear svg {
+  width: 10px;
+  height: 10px;
+}
+.ctx-dir-clear:is(:hover, :focus-visible) > span:first-child {
+  background: var(--fg);
+}
 .ctx-dir-clear:focus-visible {
   outline: 2px solid var(--fg);
+}
+.ctx-dir-tip {
+  display: none;
+  position: absolute;
+  bottom: 100%;
+  left: 16.5px;
+  transform: translateX(-50%);
+  background: #1c1d1f;
+  color: white;
+  border-radius: 999px;
+  padding: 4px 12px;
+  box-shadow: var(--shadow);
+  white-space: nowrap;
+  font-size: 13px;
+}
+.ctx-project:focus-within .ctx-dir svg {
+  visibility: hidden;
+}
+.ctx-project:focus-within .ctx-dir-clear {
+  opacity: 1;
+}
+.ctx-dir-clear:focus-visible + .ctx-dir-tip:not([hidden]) {
+  display: block;
+}
+@media (hover: hover) {
+  .ctx-project:hover { background: var(--bg-hover); }
+  .ctx-project:hover .ctx-dir svg { visibility: hidden; }
+  .ctx-project:hover .ctx-dir-clear { opacity: 1; pointer-events: auto; }
+  .ctx-dir-clear:hover + .ctx-dir-tip:not([hidden]),
+  .ctx-dir-tip:not([hidden]):hover { display: block; }
+}
+@media (max-width: 700px) {
+  .ctx-dir-tip { left: 0; transform: none; }
 }
 
 .ctx-item.static {
@@ -608,8 +666,12 @@ textarea.sending {
   inset: auto;
   margin: 0;
   width: min(280px, calc(100vw - 16px));
+  max-height: min(70vh, 520px, var(--room-above, 70vh));
   min-width: 0;
   color: var(--fg);
+}
+.draft-git-pop[popover]:not([data-place]) {
+  visibility: hidden;
 }
 .draft-git-pop .grow {
   flex: 1;
