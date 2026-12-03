@@ -10,7 +10,58 @@ process.env.AGENT_LOFT_HOME = home;
 const { loadConfig, config, saveConfig } = await import("../src/core/config.js");
 loadConfig();
 const users = await import("../src/core/users.js");
+const pty = await import("../src/core/pty.js");
 const terms = await import("../src/core/terminals.js");
+
+test("node-pty spawn-helper：macOS 缺少执行权限时自动补 +x，无权限修改时给出明确提示", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aim-pty-helper-"));
+  const prebuildDir = path.join(root, "prebuilds", "darwin-arm64");
+  fs.mkdirSync(prebuildDir, { recursive: true });
+  fs.writeFileSync(path.join(prebuildDir, "pty.node"), "");
+  const helper = path.join(prebuildDir, "spawn-helper");
+  fs.writeFileSync(helper, "");
+  fs.chmodSync(helper, 0o644);
+
+  // 非 macOS 不处理
+  const linuxRes = pty.ensureSpawnHelperExecutable(root, { platform: "linux", arch: "arm64" });
+  assert.deepEqual(linuxRes, { ok: true, fixed: false });
+  assert.equal(fs.statSync(helper).mode & 0o777, 0o644);
+
+  // 自动修复失败（如 sudo 安装后普通用户运行）：给出 sudo chmod 提示
+  const failRes = pty.ensureSpawnHelperExecutable(root, {
+    platform: "darwin",
+    arch: "arm64",
+    chmod: () => {
+      throw new Error("EPERM: operation not permitted");
+    },
+  });
+  assert.equal(failRes.ok, false);
+  if (!failRes.ok) {
+    assert.equal(failRes.path, helper);
+    assert.match(failRes.reason, /sudo chmod \+x/);
+    assert.ok(failRes.reason.includes(helper));
+  }
+
+  // 有写权限时自动补 +x，再次检查不再重复修改
+  const fixedRes = pty.ensureSpawnHelperExecutable(root, { platform: "darwin", arch: "arm64" });
+  assert.deepEqual(fixedRes, { ok: true, fixed: true, path: helper });
+  assert.equal(fs.statSync(helper).mode & 0o111, 0o111);
+  const againRes = pty.ensureSpawnHelperExecutable(root, { platform: "darwin", arch: "arm64" });
+  assert.deepEqual(againRes, { ok: true, fixed: false, path: helper });
+
+  // build/Release 存在 pty.node 时优先检查 build/Release/spawn-helper
+  const releaseDir = path.join(root, "build", "Release");
+  fs.mkdirSync(releaseDir, { recursive: true });
+  fs.writeFileSync(path.join(releaseDir, "pty.node"), "");
+  const relHelper = path.join(releaseDir, "spawn-helper");
+  fs.writeFileSync(relHelper, "");
+  fs.chmodSync(relHelper, 0o644);
+  const relRes = pty.ensureSpawnHelperExecutable(root, { platform: "darwin", arch: "arm64" });
+  assert.deepEqual(relRes, { ok: true, fixed: true, path: relHelper });
+  assert.equal(fs.statSync(relHelper).mode & 0o111, 0o111);
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 test("输出记录：重连时只补 since 之后的，早于记录开头的整屏重画", () => {
   const log = new terms.OutputLog(100);

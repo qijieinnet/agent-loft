@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { agentEnvironment } from "../../core/agent-env.js";
+import { loadNodePty } from "../../core/pty.js";
 import type { QuotaInfo } from "../../core/types.js";
 
 const names: Record<string, [string, string]> = {
@@ -39,7 +39,8 @@ export function parseQuota(data: { quota?: Record<string, Bucket>; plan_tier?: s
 }
 
 export async function probeQuota(command: string): Promise<QuotaInfo | null> {
-  const pty: typeof import("node-pty") = createRequire(import.meta.url)("node-pty");
+  const { pty, error } = loadNodePty();
+  if (!pty) throw new Error(error);
   const dir = await mkdtemp(path.join(os.tmpdir(), "loft-agy-quota-"));
   const result = path.join(dir, "quota.json");
   let term: import("node-pty").IPty | undefined;

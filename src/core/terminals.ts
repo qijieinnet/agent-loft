@@ -10,36 +10,19 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 import type { IPty } from "node-pty";
 import { agentEnvironment } from "./agent-env.js";
 import { config, onConfigChange } from "./config.js";
+import { loadNodePty } from "./pty.js";
 import { canUseRemote, getUser, userEvents, type User } from "./users.js";
 
 // ---------- node-pty ----------
 
-type PtyModule = typeof import("node-pty");
-
-/** node-pty 是原生模块、可选依赖：装不上（没有编译工具）时终端整个不可用，其他功能照常 */
-let ptyModule: PtyModule | null | undefined;
-let ptyError = "";
-
-function loadPty(): PtyModule | null {
-  if (ptyModule !== undefined) return ptyModule;
-  try {
-    ptyModule = createRequire(import.meta.url)("node-pty") as PtyModule;
-  } catch (err) {
-    ptyModule = null;
-    ptyError = err instanceof Error ? err.message.split("\n")[0]! : String(err);
-  }
-  return ptyModule;
-}
-
 /** 终端能不能用；不能用时 reason 写给管理员看 */
 export function terminalAvailability(): { available: boolean; reason?: string } {
-  if (loadPty()) return { available: true };
-  return { available: false, reason: `没装好 node-pty（${ptyError}）。在 agent-loft 的安装目录里运行 npm install node-pty 后重启` };
+  const { pty, error } = loadNodePty();
+  return pty ? { available: true } : { available: false, reason: error };
 }
 
 /** 这个人现在能不能用终端 */
@@ -154,8 +137,8 @@ function clampSize(n: unknown, fallback: number, max: number): number {
 
 export function createTerminal(user: User, opts: { cwd?: unknown; cols?: unknown; rows?: unknown }): TermInfo {
   if (!canUseTerminal(user)) throw new Error("你没有使用终端的权限");
-  const pty = loadPty();
-  if (!pty) throw new Error(terminalAvailability().reason);
+  const { pty, error } = loadNodePty();
+  if (!pty) throw new Error(error);
   if (listTerminals(user.id).length >= PER_USER) throw new Error(`最多同时开 ${PER_USER} 个终端，先关掉几个`);
   if (terms.size >= TOTAL) throw new Error("服务器上开着的终端太多了");
   const cwd = usableDir(opts.cwd) ?? usableDir(config().workspaceRoot) ?? os.homedir();
