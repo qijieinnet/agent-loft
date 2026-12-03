@@ -12,6 +12,7 @@ import {
   idPattern,
   randomId,
   receive,
+  removeSyncAccount,
   preparePush,
   syncConflicts,
   type Change,
@@ -60,6 +61,12 @@ export function authenticate(token: string) {
 
 export function revoke(u: string, device: string) {
   sql("DELETE FROM sync_peer WHERE user_id=? AND device=?").run(u, device);
+}
+
+export function reset(u: string) {
+  if (joining.has(u)) throw new Error("正在连接中转，请稍后再试");
+  removeSyncAccount(u);
+  running.delete(u);
 }
 
 function endpoint(raw: string) {
@@ -183,47 +190,49 @@ async function exchange(u: string) {
   const a = account(u);
   if (!a || !active(u)) return;
   const current = () => active(u) && account(u)?.device === a.device;
-  if (!a.url || !a.token) {
-    while (current() && flushRelay(u)) await new Promise((r) => setImmediate(r));
-    return;
-  }
-  let cursor = a.cursor;
-  do {
-    const access = savedAccess(u);
-    const batch = preparePush(u);
-    if (batch.length) {
-      const ack = await post(a.url, "push", { changes: batch }, access, a.token);
+  try {
+    if (!a.url || !a.token) {
+      while (current() && flushRelay(u)) await new Promise((r) => setImmediate(r));
+      return;
+    }
+    let cursor = a.cursor;
+    do {
+      const access = savedAccess(u);
+      const batch = preparePush(u);
+      if (batch.length) {
+        const ack = await post(a.url, "push", { changes: batch }, access, a.token);
+        if (!current()) return;
+        if (ack.ok !== true) throw new Error("中转未确认写入");
+        acknowledge(u, batch);
+      }
+      const page = await post(a.url, "pull", { cursor }, access, a.token);
       if (!current()) return;
-      if (ack.ok !== true) throw new Error("中转未确认写入");
-      acknowledge(u, batch);
-    }
-    const page = await post(a.url, "pull", { cursor }, access, a.token);
-    if (!current()) return;
-    if (
-      !Array.isArray(page.docs) ||
-      page.docs.length > 48 ||
-      typeof page.cursor !== "number" ||
-      !Number.isSafeInteger(page.cursor) ||
-      (page.docs.length ? page.cursor <= cursor : page.cursor !== cursor)
-    )
-      throw new Error("中转游标无效");
-    if (receive(u, page.docs as Document[], page.cursor)) {
-      cursor = page.cursor;
-      if ((page.docs as Document[]).some((d) => d.kind === "about" || d.kind === "item")) changed(u);
-    }
-    if (!batch.length && !page.docs.length) break;
-  } while (current());
-  sql("UPDATE sync_account SET last_sync=?,error=NULL WHERE user_id=? AND device=?").run(Date.now(), u, a.device);
+      if (
+        !Array.isArray(page.docs) ||
+        page.docs.length > 48 ||
+        typeof page.cursor !== "number" ||
+        !Number.isSafeInteger(page.cursor) ||
+        (page.docs.length ? page.cursor <= cursor : page.cursor !== cursor)
+      )
+        throw new Error("中转游标无效");
+      if (receive(u, page.docs as Document[], page.cursor)) {
+        cursor = page.cursor;
+        if ((page.docs as Document[]).some((d) => d.kind === "about" || d.kind === "item")) changed(u);
+      }
+      if (!batch.length && !page.docs.length) break;
+    } while (current());
+    sql("UPDATE sync_account SET last_sync=?,error=NULL WHERE user_id=? AND device=?").run(Date.now(), u, a.device);
+  } catch (err) {
+    sql("UPDATE sync_account SET error=? WHERE user_id=? AND device=?").run(err instanceof Error ? err.message : "同步失败", u, a.device);
+    throw err;
+  }
 }
 export function syncNow(u: string) {
   const ongoing = running.get(u);
   if (ongoing) return ongoing;
-  const work = exchange(u)
-    .catch((err) => {
-      sql("UPDATE sync_account SET error=? WHERE user_id=?").run(err instanceof Error ? err.message : "同步失败", u);
-      throw err;
-    })
-    .finally(() => running.delete(u));
+  const work = exchange(u).finally(() => {
+    if (running.get(u) === work) running.delete(u);
+  });
   running.set(u, work);
   return work;
 }

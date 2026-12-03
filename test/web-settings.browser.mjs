@@ -362,6 +362,33 @@ test("跨实例配对码仅在签发后显示，生成后展示中转状态", as
   assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 0);
 });
 
+test("重置同步模式需要二次确认，确认后恢复为未配置状态", async (t) => {
+  const { page } = await fixture(t, 390, "light");
+  const state = { mode: "relay", pending: 0, conflicts: [], peers: [], accessConfigured: false };
+  let resets = 0;
+  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: state }));
+  await page.route("**/api/account/memory/sync/reset", (route) => {
+    resets++;
+    state.mode = "off";
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.getByText("跨实例同步", { exact: true }).click();
+  await page.getByText("本实例作为中转", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 0);
+  await page.getByRole("button", { name: "重置同步模式", exact: true }).click();
+  const dialog = page.locator(".confirm-dialog");
+  await dialog.getByText("重置同步模式？", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(resets, 0);
+  assert.equal(await page.getByText("本实例作为中转", { exact: true }).count(), 1);
+  await page.getByRole("button", { name: "重置同步模式", exact: true }).click();
+  await dialog.getByRole("button", { name: "重置", exact: true }).click();
+  await page.getByText("连接到中转实例", { exact: true }).waitFor();
+  assert.equal(resets, 1);
+  assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 1);
+  assert.equal(await page.getByRole("button", { name: "重置同步模式" }).count(), 0);
+});
+
 test("在窄屏上配对 Cloudflare 中转、更新和移除服务令牌", async (t) => {
   const { page } = await fixture(t, 390, "dark");
   const url = "https://relay.example.test";

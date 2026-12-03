@@ -56,7 +56,8 @@ export function activate(u: string, device = randomId(), url: string | null = nu
     sql("INSERT INTO sync_account(user_id,device,url,token) VALUES(?,?,?,?)").run(u, device, url, token);
     for (const kind of syncKinds) {
       const col = kind === "about" ? "data" : "id";
-      sql(`UPDATE ${tables[kind]} SET ${col}=${col} WHERE user_id=?`).run(u);
+      const ownOnly = kind === "message" ? " AND conv_key NOT LIKE 'sync/%'" : kind === "summary" ? " AND scope NOT LIKE 'sync/%'" : "";
+      sql(`UPDATE ${tables[kind]} SET ${col}=${col} WHERE user_id=?${ownOnly}`).run(u);
     }
   });
 }

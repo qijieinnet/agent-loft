@@ -219,3 +219,73 @@ test("client sends Access credentials on the three relay paths and rotates them 
   sync.removeSyncAccount(owner);
   assert.equal(status(owner).accessConfigured, false);
 });
+
+test("reset clears relay/client mode, invalidates invites and peers, preserves local data and allows re-pairing cleanly", async (t) => {
+  const { join, reset, status, syncNow } = await import("../src/core/memory-sync.js");
+  const relayA = users.createUser({ name: "reset-relay-a", password: "password-1" }).id;
+  const relayB = users.createUser({ name: "reset-relay-b", password: "password-2" }).id;
+  const node = users.createUser({ name: "reset-node", password: "password-3" }).id;
+
+  // 1) Accidental relay activation -> reset -> returns to off and invalidates invite & peer
+  const invite1 = issueInvite(node);
+  const { token: oldPeerToken } = redeem(invite1.code, sync.randomId());
+  const invite2 = issueInvite(node);
+  assert.equal(status(node).mode, "relay");
+  assert.ok(authenticate(oldPeerToken));
+  reset(node);
+  assert.equal(status(node).mode, "off");
+  assert.equal(authenticate(oldPeerToken), undefined);
+  assert.throws(() => redeem(invite2.code, sync.randomId()));
+
+  // 2) Join relayA, pull remote message & summary, then reset and join relayB without hitting origin validation errors
+  const urlA = "https://relay-a.example.test";
+  const urlB = "https://relay-b.example.test";
+  const relays = new Map([
+    [urlA, relayA],
+    [urlB, relayB],
+  ]);
+  t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
+    const match = [...relays.entries()].find(([prefix]) => target.startsWith(prefix + "/api/services/memory-sync/v1/"));
+    assert.ok(match, "unexpected fetch url: " + target);
+    const [prefix, relayUser] = match;
+    const action = target.slice((prefix + "/api/services/memory-sync/v1/").length);
+    const body = JSON.parse(String(init.body));
+    if (action === "pair") return Response.json(redeem(body.code, body.device));
+    const headers = new Headers(init.headers);
+    const peer = authenticate(headers.get("authorization")!.slice(7))!;
+    assert.equal(peer.user_id, relayUser);
+    if (action === "pull") return Response.json(sync.feed(relayUser, body.cursor));
+    sync.acceptPush(relayUser, peer.device, body.changes);
+    return Response.json({ ok: true });
+  });
+
+  mem.addMemoryItem(relayA, "from relay A", "user");
+  chats.appendRecords(relayA, [{ k: "web:from-a", a: "claude", r: "a", t: "remotechatfromA", ts: 10 }]);
+  sums.upsertSummary(relayA, { kind: "conv", scope: "web:from-a", title: "A", text: "summary from A", fromTs: 1, toTs: 10 });
+  mem.addMemoryItem(node, "local on node", "user");
+  chats.appendRecords(node, [{ k: "web:local-node", a: "claude", r: "u", t: "localchatonnode", ts: 20 }]);
+
+  await join(node, urlA, issueInvite(relayA).code, { clientId: "id-a", clientSecret: "sec-a" });
+  await syncNow(node);
+  assert.equal(status(node).mode, "client");
+  assert.equal(status(node).accessConfigured, true);
+  assert.equal(chats.searchHistory(node, "remotechatfromA").length, 1);
+
+  reset(node);
+  assert.equal(status(node).mode, "off");
+  assert.equal(status(node).url, undefined);
+  assert.equal(status(node).accessConfigured, false);
+  // Local data and previously synced copies are preserved locally.
+  assert.equal(mem.readMemory(node).items.length, 2);
+  assert.equal(chats.searchHistory(node, "remotechatfromA").length, 1);
+  assert.equal(chats.searchHistory(node, "localchatonnode").length, 1);
+
+  // Re-joining a different relay succeeds and syncs local history without failing on foreign sync/* rows.
+  await join(node, urlB, issueInvite(relayB).code);
+  await syncNow(node);
+  assert.equal(status(node).mode, "client");
+  assert.equal(status(node).url, urlB);
+  assert.equal(status(node).error, null);
+  assert.equal(chats.searchHistory(relayB, "localchatonnode").length, 1);
+  assert.equal(mem.readMemory(relayB).items.length, 2);
+});

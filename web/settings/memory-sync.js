@@ -1,5 +1,6 @@
 import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
+import { confirmDialog } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { field } from "./common.js";
 
@@ -71,9 +72,25 @@ export async function showMemorySync(body, inviteCode = "") {
         state.url ? h("div", {}, state.url) : null,
         hint(`最近同步 ${state.lastSync ? relTime(state.lastSync) : "尚未完成"} · 待发送 ${state.pending} · 冲突 ${state.conflicts.length}`),
         state.error ? h("div", { class: "error-text", role: "alert" }, state.error) : null,
-        row(button("立即同步", async () => {
-          try { await post("now"); } finally { await refresh(); }
-        })),
+        row(
+          button("立即同步", async () => {
+            try { await post("now"); } finally { await refresh(); }
+          }),
+          button("重置同步模式", async () => {
+            const sure = await confirmDialog({
+              title: "重置同步模式？",
+              message: state.mode === "client"
+                ? "将断开与当前中转的连接，清除同步进度和已保存的服务令牌，本机已有的记忆和聊天记录不会删除。重置后可重新选择作为中转或连接其他中转。"
+                : "将退出中转模式，当前配对码和所有已配对实例的凭据都会失效，本机已有的记忆和聊天记录不会删除。重置后可重新作为中转或连接到其他中转。",
+              confirmText: "重置",
+              danger: true,
+            });
+            if (!sure) return;
+            await post("reset");
+            toast("已重置同步模式");
+            await refresh();
+          }, "danger"),
+        ),
       );
     }
     if (state.mode !== "client") {

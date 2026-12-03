@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { authenticate, issueInvite, join, redeem, revoke, servePull, servePush, status, syncNow, updateAccess } from "../../core/memory-sync.js";
+import { authenticate, issueInvite, join, redeem, reset, revoke, servePull, servePush, status, syncNow, updateAccess } from "../../core/memory-sync.js";
 import { resolveConflict, type Change } from "../../core/memory-sync-store.js";
 import { hub } from "../../core/hub.js";
 import { readJsonBody, sendJson, HttpError } from "./http.js";
@@ -33,9 +33,10 @@ export async function syncApi(req: IncomingMessage, res: ServerResponse, path: s
       else if (action === "access") updateAccess(user, b.access);
       else if (action === "revoke") revoke(user, String(b.device));
       else if (action === "resolve") resolveConflict(user, String(b.gid), b.choices as string[], String(b.text));
+      else if (action === "reset") reset(user);
       else if (action !== "now") throw new HttpError(404, "同步操作不存在");
       if (action === "now") await syncNow(user);
-      else void syncNow(user).catch(() => {});
+      else if (action !== "reset") void syncNow(user).catch(() => {});
     }
     sendJson(res, 200, { ok: true });
   } catch (err) {
