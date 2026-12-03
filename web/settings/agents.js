@@ -9,7 +9,7 @@ import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
-const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
+const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", trae: "TRAE 企业版", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
 const ENGINES = Object.keys(ENGINE_LABEL);
 const WORKBUDDY_SITES = [
   ["workbuddy", "WorkBuddy（www.workbuddy.cn，用本机的 WorkBuddy 桌面版）"],
@@ -287,10 +287,13 @@ export function agentsTab(cfg, page, section) {
     const enabled = on.checked;
     on.disabled = true;
     try {
-      sync();
-      if (enabled && editor.health.packages && !(await editor.health.packages.prepareEnable())) return;
+      if (engine !== "trae") sync();
+      if (enabled && editor?.health.packages && !(await editor.health.packages.prepareEnable())) return;
       await saveConfig(cfg, { agents: { [engine]: { enabled } } });
-      if (enabled && cfg.agents[engine].enabled) void editor.health.refresh();
+      if (enabled && cfg.agents[engine].enabled) {
+        sync();
+        void editor.health.refresh();
+      }
     } catch (err) {
       toast(err.message);
     } finally {
@@ -310,7 +313,7 @@ function engineOptions(cfg, engine, panel, config) {
   const health = agentHealthSection(engine);
   panel.append(health.box);
   const modelList = api(`/api/agents/${engine}/models`);
-  const defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
+  let defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
   panel.append(h("div", { class: "section", "data-form": "" },
     h("h4", {}, "实例默认模型"),
     h("p", { class: "muted" }, "适用于本实例的所有成员。专家或对话单独选择的模型优先。"),
@@ -318,7 +321,7 @@ function engineOptions(cfg, engine, panel, config) {
     h("div", { class: "row" }, saveButton(() => saveConfig(cfg, { agents: { [engine]: {
       defaultModel: defaults.model(), defaultEffort: defaults.effort(),
     } } }), "保存默认模型"))));
-  const models = modelChecklist(modelList, settings.models ?? []);
+  let models = modelChecklist(modelList, settings.models ?? []);
   let codex = null;
   if (engine === "codex") {
     const path = h("input", { "data-section": "codex-path", value: settings.path });
@@ -361,6 +364,11 @@ function engineOptions(cfg, engine, panel, config) {
       piCustomSection(),
     );
   }
+  let traePath;
+  if (engine === "trae") {
+    traePath = h("input", { value: settings.path || "traecli" });
+    config.append(field("traecli 可执行文件", traePath, "在服务账号下运行 traecli login，或用 traecli login --from-app 复用桌面端登录。首次启用绑定当前 Loft 账号。"));
+  }
   let agyPath;
   if (engine === "agy") {
     agyPath = h("input", { value: settings.path || "agy" });
@@ -385,20 +393,34 @@ function engineOptions(cfg, engine, panel, config) {
     config.append(h("div", { class: "row title-row" }, h("label", { class: "check" }, titles.on, "自动生成会话名称"), titles.model));
     if (engine === "pi") config.append(h("small", { class: "muted" }, "第一轮回复后在后台生成一次，会额外调用模型；留空跟随会话模型，可另选低成本模型。手动改名不会被覆盖。"));
   }
-  function save() {
+  async function save() {
     const selected = models.value();
     if (!selected) {
       toast(`${label} 至少勾选一个模型`);
       return false;
     }
-    return saveConfig(cfg, { agents: { [engine]: {
+    const previousPath = cfg.agents[engine].path;
+    const saved = await saveConfig(cfg, { agents: { [engine]: {
       models: selected,
       ...(site ? { environment: site.value, cliPath: cliPath.value.trim() } : {}),
+      ...(traePath ? { path: traePath.value.trim() || "traecli" } : {}),
       ...(agyPath ? { path: agyPath.value.trim() || "agy" } : {}),
       ...(dsh ? { path: dsh.path.value.trim() || "dsh", home: dsh.home.value.trim(), patch: dsh.patch.value.trim() } : {}),
       ...(codex ? { path: codex.path.value.trim() || "codex", home: codex.home.value.trim(), sandbox: codex.sandbox.value } : {}),
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
     } } });
+    if (saved && traePath && previousPath !== cfg.agents[engine].path) {
+      const fresh = api(`/api/agents/${engine}/models`);
+      const picker = modelPicker(engine, defaults.model(), defaults.effort(), "跟随引擎默认", fresh);
+      defaults.modelEl.replaceWith(picker.modelEl);
+      defaults.effortEl.replaceWith(picker.effortEl);
+      defaults = picker;
+      const checklist = modelChecklist(fresh, selected);
+      models.el.replaceWith(checklist.el);
+      models = checklist;
+      void health.refresh();
+    }
+    return saved;
   }
   return { health, save };
 }

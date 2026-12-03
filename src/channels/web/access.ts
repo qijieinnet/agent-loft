@@ -1,10 +1,11 @@
 // Web 上「这个用户能碰哪些东西」。规则本身在 core/users.ts 的 ownedBy。
+import { accountBoundEngine } from "../../core/config.js";
 import { assistantSessionOwner, getConversation, sessionOwner, type Conversation } from "../../core/store.js";
 import { legacyOwnerId, listUsers, ownedBy, type User } from "../../core/users.js";
 import type { OwnerFilter } from "./push.js";
 
 export function canSeeConv(user: User, conv: Conversation | undefined): conv is Conversation {
-  return !!conv && ((conv.assistant || conv.agent === "agy") ? conv.owner === user.id : ownedBy(user, conv.owner));
+  return !!conv && ((conv.assistant || accountBoundEngine(conv.agent)) ? conv.owner === user.id : ownedBy(user, conv.owner));
 }
 
 export function canSeeKey(user: User, key: string): boolean {

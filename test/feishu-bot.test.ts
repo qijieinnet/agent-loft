@@ -620,6 +620,37 @@ test("旧版私人会话和已有任务可继续使用，解绑后停止续聊�
   assert.deepEqual(bot.chatsOf(key), []);
 });
 
+test("飞书绑定私聊可用 /trae 切换企业版，群聊不能接管其 Web 对话", async () => {
+  const { config, saveConfig } = await import("../src/core/config.js");
+  const { createUser } = await import("../src/core/users.js");
+  const { createLinkCode } = await import("../src/core/feishu-links.js");
+  const original = structuredClone(config());
+  const experts = bot.cfg.experts;
+  const owner = createUser({ name: "trae-owner", role: "admin", password: "test-password" });
+  hub.registerDriver(fakeDriver("trae"));
+  const cfg = structuredClone(original);
+  Object.assign(cfg.agents.trae, { enabled: true, owner: owner.id });
+  saveConfig(cfg);
+  try {
+    bot.cfg.experts = ["codex", "trae"];
+    const dm = "oc_trae_private";
+    await message("ou_owner", "/bind " + createLinkCode(owner.id).code, dm);
+    await message("ou_owner", "/trae", dm);
+    await message("ou_owner", "TRAE 接入测试", dm);
+    await tick();
+    assert.equal(hub.conversation(bot.keyOf(dm))?.agent, "trae");
+    const reply = sent.find(e => cardText(e.body).includes("trae 收到：TRAE 接入测试"));
+    assert.ok(reply, JSON.stringify(sent.slice(-5)));
+    assert.equal(reply.chatId ?? sent.find(e => e.kind === "card" && e.messageId === reply.messageId)?.chatId, dm);
+    const web = "web:trae-private";
+    hub.ensure({ key: web, channel: "web", channelId: "web", defaultAgent: "trae", owner: owner.id });
+    await assert.rejects(bot.attachTo(bot.keyOf("oc_trae_group"), web));
+  } finally {
+    bot.cfg.experts = experts;
+    saveConfig(original);
+  }
+});
+
 test("收尾", () => {
   bot.stop();
   fs.rmSync(home, { recursive: true, force: true });

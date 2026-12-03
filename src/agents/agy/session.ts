@@ -10,7 +10,7 @@ import { config } from "../../core/config.js";
 import { saveAnswer } from "./history.js";
 import { readCatalog } from "./catalog.js";
 import { flatOptions } from "../acp/connection.js";
-import { contextOf, ToolProgress, todosOf, turnUsage } from "./updates.js";
+import { contextOf, ToolProgress, todosOf, turnUsage } from "../acp/updates.js";
 import { answerForm } from "./questions.js";
 import { chunkText, connect, modelsOf, type SessionReply } from "./protocol.js";
 

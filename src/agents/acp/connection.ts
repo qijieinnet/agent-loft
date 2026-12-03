@@ -182,7 +182,8 @@ export class AcpConnection {
   /** 先关 stdin 让它自己收尾（会 flush 会话记录），几秒不退再杀 */
   async shutdown(graceMs = 5000): Promise<void> {
     if (this.closedWith) return;
-    const exited = new Promise<void>((resolve) => this.child.once("exit", () => resolve()));
+    // A failed spawn emits "close" without "exit", possibly after shutdown has started.
+    const exited = new Promise<void>((resolve) => this.child.once("close", () => resolve()));
     try {
       this.child.stdin.end();
     } catch {

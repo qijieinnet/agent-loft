@@ -1,5 +1,5 @@
 import type { TodoItem, TokenUsage } from "../../core/types.js";
-import type { SessionUpdate } from "../acp/connection.js";
+import type { SessionUpdate } from "./connection.js";
 
 const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 

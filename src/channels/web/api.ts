@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { AGENT_IDS, config, listWorkspaceDirs, resolveWorkspacePath, saveConfig, type AppConfig } from "../../core/config.js";
+import { AGENT_IDS, accountBoundEngine, config, listWorkspaceDirs, resolveWorkspacePath, saveConfig, type AppConfig } from "../../core/config.js";
 import { expandHomePath } from "../../core/paths.js";
 import { cleanCustomCommands } from "../../core/command-catalog.js";
 import { hub } from "../../core/hub.js";
@@ -372,12 +372,12 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
         throw new HttpError(400, "pi 的思考程度只能是 off / minimal / low / medium / high / xhigh / max");
       }
       if (id === "pi" && "defaultModel" in patch && (typeof patch.defaultModel !== "string" || patch.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
-      if (id === "agy") {
-        const p = patch as Partial<AppConfig["agents"]["agy"]>;
-        const owner = current.agents.agy.owner;
-        if (owner && owner !== userId) throw new HttpError(403, "只有 Antigravity 的绑定账号可以修改此引擎");
+      if (accountBoundEngine(id)) {
+        const p = patch as Partial<AppConfig["agents"][typeof id]>;
+        const owner = current.agents[id].owner;
+        if (owner && owner !== userId) throw new HttpError(403, "只有绑定账号可以修改此引擎");
         if (p.enabled !== undefined && typeof p.enabled !== "boolean") throw new HttpError(400, "启用状态不对");
-        if (p.path !== undefined && (typeof p.path !== "string" || p.path.length > 500)) throw new HttpError(400, "agy 路径不对");
+        if (p.path !== undefined && (typeof p.path !== "string" || p.path.length > 500)) throw new HttpError(400, "CLI 路径不对");
         for (const value of [p.defaultModel, p.defaultEffort]) {
           if (value !== undefined && (typeof value !== "string" || value.length > 300)) throw new HttpError(400, "模型设置不对");
         }
@@ -1713,7 +1713,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         sendJson(res, 409, { error: "未启用，启用并保存后可下拉选择" });
         return;
       }
-      if (m[1] === "agy" && !canUseExpert(user.id, "agy")) throw new HttpError(403, "Antigravity 仅限绑定的个人账号使用");
+      if (accountBoundEngine(m[1]) && !canUseExpert(user.id, m[1])) throw new HttpError(403, "此引擎仅限绑定账号使用");
       // defaults：没显式选模型 / 思考程度时实际会用的，输入框据此直接显示模型名而不是「默认」
       const defaults = await driver.defaults().catch(() => ({}));
       sendJson(res, 200, { models: await driver.catalog(), defaults });
@@ -2071,7 +2071,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       me: user.id,
       resources: {
         experts: availableExperts(user.id).filter((e) => e.shared).map((e) => ({ id: e.id, name: e.name })),
-        agents: AGENT_IDS.filter(id => id !== "agy").map((id) => ({ id, name: hub.label(id) })),
+        agents: AGENT_IDS.filter(id => !accountBoundEngine(id)).map((id) => ({ id, name: hub.label(id) })),
         servers: config().servers.list.map(({ id, name }) => ({ id, name })),
       },
     });

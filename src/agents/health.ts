@@ -29,7 +29,7 @@ export type AgentFix = {
 };
 
 export type AgentHealth = {
-  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy";
+  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy" | "trae";
   label: string;
   enabled: boolean;
   installed: boolean;
@@ -225,6 +225,18 @@ async function piHealth(): Promise<AgentHealth> {
   }
 }
 
+async function traeHealth(): Promise<AgentHealth> {
+  const cfg = config().agents.trae;
+  const base = { id: "trae" as const, label: "TRAE 企业版", enabled: cfg.enabled, loggedIn: null };
+  if (!cfg.enabled) return { ...base, installed: true };
+  const version = await run(cfg.path, ["--version"], 5000);
+  if (version.code !== 0) return { ...base, installed: false, problem: "找不到企业版 traecli，请填写可执行文件路径" };
+  const status = await run(cfg.path, ["login", "status"], 15000);
+  const loggedIn = status.code === 0 ? true : /not logged in/i.test(status.out) ? false : null;
+  return { ...base, installed: true, version: version.out.trim().split("\n")[0], loggedIn,
+    ...(loggedIn === false ? { fix: { action: "login", title: "登录 TRAE 企业版", commands: [quote(cfg.path) + " login"] } } : {}) };
+}
+
 async function agyHealth(): Promise<AgentHealth> {
   const cfg = config().agents.agy;
   const base = { id: "agy" as const, label: "Antigravity", enabled: cfg.enabled, loggedIn: null };
@@ -327,7 +339,7 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
   }
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), agyHealth()])
+  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), agyHealth(), traeHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

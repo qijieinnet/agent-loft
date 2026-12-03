@@ -12,7 +12,7 @@ import { field, hasDirty, markDirty, saveButton } from "./common.js";
 // 默认权限、默认加载的技能和 MCP：每个人自己的（/api/agents/defaults），单独保存，互不覆盖。
 
 /** 设置里的默认权限「跟随」时实际是什么 */
-const FOLLOW_LABEL = { claude: "跟随 Claude Code（逐次询问）", codex: "跟随沙箱设置", workbuddy: "跟随 WorkBuddy（逐次询问）", agy: "跟随 Antigravity 权限设置", dsh: "跟随 dsh（工作区可写，越界才问）", pi: "跟随 pi（逐次询问）" };
+const FOLLOW_LABEL = { claude: "跟随 Claude Code（逐次询问）", codex: "跟随沙箱设置", workbuddy: "跟随 WorkBuddy（逐次询问）", trae: "跟随 TRAE（只读，写入需审批）", agy: "跟随 Antigravity 权限设置", dsh: "跟随 dsh（工作区可写，越界才问）", pi: "跟随 pi（逐次询问）" };
 
 /** 技能 / MCP：「跟随」或者「指定加载」+ 勾选 */
 function loadPicker(label, items, selected, inheritLabel) {
@@ -82,7 +82,7 @@ export function openAgentDefaults(engine, label) {
     const skills = loadPicker(`${label} 技能`, data.skills, prefs.skills, "全部已启用的个人技能（含以后新增）");
     const memos = expertMemoField(data.memoLibraries, engine);
     const machine = (data.machineMcp?.[engine] ?? []).map((name) => ({ id: `${data.machinePrefix}${name}`, name: `${name}（本机）` }));
-    const mcp = loadPicker(`${label} MCP`, [...data.mcp, ...machine], prefs.mcp, data.machineMcp && engine !== "agy" ? "沿用机器上的 MCP 配置" : null);
+    const mcp = loadPicker(`${label} MCP`, [...data.mcp, ...machine], prefs.mcp, data.machineMcp && engine !== "agy" && engine !== "trae" ? "沿用机器上的 MCP 配置" : null);
     const machineSkills = h("input", { type: "checkbox", checked: prefs.machineSkills });
     // 成员最高到自动改文件；自动判断只有 Claude 有
     const levels = DEFAULT_LEVELS.filter((l) => engineSupports(engine, l) && (l !== "auto" || isAdmin()));
@@ -104,17 +104,17 @@ export function openAgentDefaults(engine, label) {
       h("h4", {}, "默认加载"),
       h("p", { class: "skill-note" }, "只影响你自己的账号用这个内置 Agent 时，自定义专家用各自的配置。"),
       skills.el,
-      data.machineMcp && engine !== "agy" ? h("label", { class: "check-item" }, machineSkills, "同时加载机器上的技能") : null,
-      mcp.el,
-      memos.el,
-      h("small", {}, "技能和 MCP 可分别全部取消。记忆、定时任务、技能管理等系统工具仍按功能设置提供。"),
+      data.machineMcp && engine !== "agy" && engine !== "trae" ? h("label", { class: "check-item" }, machineSkills, "同时加载机器上的技能") : null,
+      engine === "trae" ? null : mcp.el,
+      engine === "trae" ? null : memos.el,
+      h("small", {}, engine === "trae" ? "TRAE 使用原生工具，此驱动未挂载 Loft MCP。" : "技能和 MCP 可分别全部取消。记忆、定时任务、技能管理等系统工具仍按功能设置提供。"),
     );
     fill(
       foot,
       saveButton(async () => {
         const res = await api("/api/agents/defaults", {
           method: "PUT",
-          body: { agents: { [engine]: { permission: permission.value || null, skills: skills.value(), machineSkills: machineSkills.checked, mcp: mcp.value(), memoAccess: memos.changes() } } },
+          body: { agents: { [engine]: { permission: permission.value || null, skills: skills.value(), machineSkills: machineSkills.checked, ...(engine === "trae" ? {} : { mcp: mcp.value(), memoAccess: memos.changes() }) } } },
         });
         S.defaultPermission = { ...S.defaultPermission, [engine]: res.agents?.[engine]?.permission ?? null };
         renderContext();

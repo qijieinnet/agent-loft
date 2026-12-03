@@ -23,7 +23,7 @@ const tasks = await import("../src/core/tasks.js");
 const runner = await import("../src/core/task-runner.js");
 const states: { events: AgentEvents; sent: string[] }[] = [];
 let agyQuotaReads = 0;
-for (const id of ["claude", "codex", "agy"]) {
+for (const id of ["claude", "codex", "agy", "trae"]) {
   const driver: AgentDriver = {
     id, label: id, capabilities: { effort: false, fork: false, cost: false, streaming: true },
     start: async () => {}, stop: async () => {}, listSessions: async () => [], sessionExists: async () => false,
@@ -119,6 +119,18 @@ test("HTTP 与运行时：按成员过滤资源，阻止越权、旧会话和任
     assert.equal(agyQuotaReads, 1);
     assert.equal((await call("/api/config", "PUT", { agents: { agy: { enabled: false } }, web: { quotaEnabled: false } }, adminCookie)).status, 200);
     assert.equal(config().agents.agy.owner, admin.id);
+  });
+
+  await t.test("TRAE 企业版在 Web 启用后绑定当前管理员，其他账号不能查看模型或创建对话", async () => {
+    const patch = { agents: { trae: { enabled: true, owner: member.id } } };
+    assert.equal((await call("/api/config", "PUT", patch, adminCookie)).status, 200);
+    assert.equal(config().agents.trae.owner, admin.id);
+    assert.equal((await call("/api/agents/trae/models")).status, 403);
+    assert.equal((await call("/api/conversations", "POST", { expert: "trae" })).status, 400);
+    assert.equal((await call("/api/agents/trae/models", "GET", undefined, adminCookie)).status, 200);
+    const conversation = await call("/api/conversations", "POST", { expert: "trae" }, adminCookie);
+    assert.ok(conversation.ok, await conversation.text());
+    assert.equal((await call("/api/config", "PUT", { agents: { trae: { enabled: false } } }, adminCookie)).status, 200);
   });
 
   await t.test("管理员可在新增时配置权限，成员不能自行扩权", async () => {

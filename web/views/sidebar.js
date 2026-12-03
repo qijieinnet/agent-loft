@@ -244,7 +244,7 @@ function convExpertMark(c) {
 }
 
 function agentShort(id) {
-  return id === "claude" ? "Claude" : id === "codex" ? "Codex" : id === "workbuddy" ? "WorkBuddy" : id === "pi" ? "pi" : id === "agy" ? "Antigravity" : id === "dsh" ? "dsh" : id;
+  return id === "claude" ? "Claude" : id === "codex" ? "Codex" : id === "workbuddy" ? "WorkBuddy" : id === "pi" ? "pi" : id === "trae" ? "TRAE 企业版" : id === "agy" ? "Antigravity" : id === "dsh" ? "dsh" : id;
 }
 
 /** 侧栏状态：order 混排目录路径和渠道分组，兼容原有的顺序。 */

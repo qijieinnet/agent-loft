@@ -247,7 +247,7 @@ test("ACP 多题表单回传各个选项原值，取消和超时不开授权", a
 });
 
 test("ACP tool updates retain titles, omit repeated progress and bound the changed lines", async () => {
-  const { ToolProgress, contextOf, todosOf } = await import("../src/agents/agy/updates.js");
+  const { ToolProgress, contextOf, todosOf } = await import("../src/agents/acp/updates.js");
   const progress = new ToolProgress();
   const base = { toolCallId: "1", sessionUpdate: "tool_call_update" };
   assert.equal(progress.step({ ...base, sessionUpdate: "tool_call", title: "Edit docs" }), "Edit docs");

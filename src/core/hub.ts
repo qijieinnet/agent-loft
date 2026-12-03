@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { config, onConfigChange, resolveWorkspacePath } from "./config.js";
+import { accountBoundEngine, config, onConfigChange, resolveWorkspacePath } from "./config.js";
 import { attachFooters, copyFooters, formatDuration, recordFooter, setFooterChanges } from "./footers.js";
 import { buildHandoffContext, handoffMessage, readHandoffGit, type UnfinishedTurn } from "./handoff.js";
 import { beginTurnSnapshot, finishTurnSnapshot } from "./turn-changes.js";
@@ -514,7 +514,7 @@ class Hub extends EventEmitter<{
     const fallback = this.defaultsCache.get(conv.agent);
     if (!fallback) this.loadDefaults(conv.agent);
     const model = peek.model ?? binding.model ?? lastRt.model ?? (defaults?.defaultModel || undefined) ?? fallback?.model;
-    const effort = conv.agent === "agy" && peek.model ? peek.effort : peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
+    const effort = (conv.agent === "agy" || conv.agent === "trae") && peek.model ? peek.effort : peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
@@ -592,7 +592,7 @@ class Hub extends EventEmitter<{
 
   private requireDriver({ agent, owner }: Pick<Conversation, "agent" | "owner">): AgentDriver {
     const driver = this.drivers.get(agent);
-    if (agent === "agy" && !canUseExpert(owner, agent)) throw new Error("Antigravity 仅限绑定的个人账号使用");
+    if (accountBoundEngine(agent) && !canUseExpert(owner, agent)) throw new Error(`${this.label(agent)} 仅限绑定的个人账号使用`);
     const enabled = (config().agents as Record<string, { enabled: boolean }>)[agent]?.enabled !== false;
     if (!driver || !enabled) throw new Error(`agent「${agent}」不可用（未启用或未安装）`);
     return driver;
@@ -780,7 +780,7 @@ class Hub extends EventEmitter<{
       const { agent, cwd } = conv;
       const sessionId = agentBinding(conv).sessionId;
       const driver = this.enabledAgents().find((d) => d.id === agent);
-      if (!sessionId || !driver || (agent === "agy" && !canUseExpert(conv.owner, agent))) return info;
+      if (!sessionId || !driver || (accountBoundEngine(agent) && !canUseExpert(conv.owner, agent))) return info;
       try {
         const messages = await withTimeout(driver.readHistory(sessionId, cwd), "读取会话标题", 3000);
         const first = messages.find((m) => m.role === "user" && m.text.trim());
@@ -1602,7 +1602,7 @@ class Hub extends EventEmitter<{
         ? {}
         : await withTimeout(driver.defaults(), "读取默认配置").catch(() => ({}) as RuntimeInfo);
     const model = runtime.model ?? binding.model ?? (defaults?.defaultModel || undefined) ?? fallback.model;
-    const effort = conv.agent === "agy" && runtime.model ? runtime.effort : runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
+    const effort = (conv.agent === "agy" || conv.agent === "trae") && runtime.model ? runtime.effort : runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
     if (runtime.model || runtime.effort) this.lastRuntime.set(key, { agent: conv.agent, runtime });
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
@@ -1731,7 +1731,7 @@ class Hub extends EventEmitter<{
     const fastModel = agentBinding(conv).fastModel === model ? model : undefined;
     session.setFastModel?.(fastModel);
     const previousEffort = agentBinding(conv).effort;
-    const clearEffort = conv.agent === "agy" && previousEffort && session.peekRuntime?.().effort !== previousEffort;
+    const clearEffort = (conv.agent === "agy" || conv.agent === "trae") && previousEffort && session.peekRuntime?.().effort !== previousEffort;
     updateAgentBinding(key, conv.agent, { model, fastModel, ...(clearEffort ? { effort: undefined } : {}) });
     this.emitEvent(key, { type: "meta" });
     return `模型已切换为 ${model}。`;
@@ -1848,8 +1848,9 @@ class Hub extends EventEmitter<{
   }
 
   private permissionDone(conv: Conversation, level: PermissionLevel | undefined): string {
-    const nextTurn = conv.agent === "codex" ? "下一轮起生效。" : "";
+    const nextTurn = conv.agent === "codex" || conv.agent === "trae" ? "下一轮起生效。" : "";
     if (!level) return `已恢复默认：${PERMISSION_LABEL[this.permissionOf(conv)]}。${nextTurn}`;
+    if (conv.agent === "trae") return `已选择「${PERMISSION_LABEL[level]}」，下一轮按新的 TRAE 沙箱设置执行。`;
     if (conv.agent === "agy") {
       if (level === "full") return "已切换为「完全允许」：本会话自动同意 AGY 发来的工具审批。沙箱、本机拒绝规则和问答卡继续生效。";
       if (level === "ask") return "已切换为「逐次询问」：按 AGY 本机规则逐次转交审批，已放行的操作可直接执行。";
@@ -1897,7 +1898,7 @@ class Hub extends EventEmitter<{
       this.dropIfStale(key);
     });
     this.emitEvent(key, { type: "meta" });
-    const nextTurn = conv.agent === "codex" ? "下一轮起生效。" : "";
+    const nextTurn = conv.agent === "codex" || conv.agent === "trae" ? "下一轮起生效。" : "";
     return next
       ? `已打开计划模式：先只读、出方案，你批准了再按「${PERMISSION_LABEL[this.permissionOf(conv)]}」动手。${nextTurn}`
       : `已关闭计划模式。${nextTurn}`;
@@ -2572,7 +2573,7 @@ class Hub extends EventEmitter<{
           ...(channel ? { channel } : {}),
           ...(owner && getUser(owner)?.role !== "admin" ? { member: true } : {}),
         });
-        return { type: "commands", agent: conv.agent, commands: all.filter((c) => !c.hidden && (!["claude", "codex", "workbuddy", "pi", "dsh", "agy"].includes(c.name) || ctx.allowedExperts === undefined || ctx.allowedExperts.includes(c.name))) };
+        return { type: "commands", agent: conv.agent, commands: all.filter((c) => !c.hidden && (!isBuiltin(c.name) || ctx.allowedExperts === undefined || ctx.allowedExperts.includes(c.name))) };
       }
       case "pwd":
         return text(getConversation(key)!.cwd);

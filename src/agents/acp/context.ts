@@ -15,10 +15,10 @@ const PLAN_LINES = [
 ];
 
 /** 两个 ACP 客户端共用的 Loft 回复格式、个人记忆和技能说明。 */
-export function appendPrompt(opts: SessionOptions, engine: "dsh" | "agy" = "dsh"): string {
+export function appendPrompt(opts: SessionOptions, engine: "dsh" | "agy" | "trae" = "dsh"): string {
   return [
     RICH_REPLY_LINES.join("\n"),
-    engine === "agy" ? "需要用户在几个选项中选择时，使用 ask_question 工具，等待用户作答。" : "ask_user_question 工具在这里用不了（没有提问界面）：需要用户拿主意时，直接在回复里问，然后结束这一轮。",
+    engine === "agy" ? "需要用户在几个选项中选择时，使用 ask_question 工具，等待用户作答。" : engine === "trae" ? "需要用户选择时，在回复中提问并等待下一条消息。" : "ask_user_question 工具在这里用不了（没有提问界面）：需要用户拿主意时，直接在回复里问，然后结束这一轮。",
     opts.memory?.prompt,
     opts.memoPrompt,
     codexSkillLines(opts.skills).join("\n"),

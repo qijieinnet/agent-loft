@@ -7,7 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import { config, type FeishuBotConfig } from "../../core/config.js";
+import { accountBoundEngine, config, type FeishuBotConfig } from "../../core/config.js";
+import { isBuiltin } from "../../core/experts.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
@@ -102,7 +103,7 @@ export class FeishuBot {
     const out: CommandEntry[] = [];
     for (const agent of agents) {
       if (!hub.driver(agent)) continue;
-      out.push(...(await hub.commandCatalog(agent, { allowedAgents: allowed, channel: "feishu" })).filter((c) => !["claude", "codex", "workbuddy", "pi", "dsh", "agy"].includes(c.name) || this.cfg.experts === undefined || this.cfg.experts.includes(c.name)));
+      out.push(...(await hub.commandCatalog(agent, { allowedAgents: allowed, channel: "feishu" })).filter((c) => !isBuiltin(c.name) || this.cfg.experts === undefined || this.cfg.experts.includes(c.name)));
     }
     return out;
   }
@@ -152,7 +153,7 @@ export class FeishuBot {
     const selected = this.expertsFor(key);
     const conv = getConversation(key);
     if (conv?.assistant && !this.controls(key, args[2].chatId)) return;
-    if (conv?.agent === "agy" && (!conv.owner || !this.controls(key, args[2].chatId)
+    if (conv && accountBoundEngine(conv.agent) && (!conv.owner || !this.controls(key, args[2].chatId)
       || linkedUser(this.id, this.operators.get(pairKey(key, args[2].chatId ?? "")))?.id !== conv.owner)) return;
     if (selected !== undefined && (!conv || !selected.includes(conv.expert ?? conv.agent))) {
       hub.notice(key, "这个聊天的专家已不在机器人的可用列表中，请重新发消息以选择默认专家。");
@@ -177,7 +178,7 @@ export class FeishuBot {
   private canSee(feishuKey: string, conv: Conversation | undefined): boolean {
     if (!conv) return false;
     const viewer = this.viewerOf(feishuKey);
-    if (conv.assistant || conv.agent === "agy") {
+    if (conv.assistant || accountBoundEngine(conv.agent)) {
       const openId = getConversation(feishuKey)?.boundOpenId;
       return !!viewer && viewer.id === conv.owner && linkedUser(this.cfg.id, openId)?.id === viewer.id;
     }
@@ -950,7 +951,7 @@ export class FeishuBot {
     const request = "r" in envelope ? interactions.get(envelope.r) : undefined;
     const targetKey = "k" in envelope ? envelope.k : request?.convKey;
     const target = targetKey ? getConversation(targetKey) : undefined;
-    if ((target?.assistant || target?.agent === "agy") && (!this.controls(target.key, chatId) || linkedUser(this.id, operatorOpenId)?.id !== target.owner)) return denied;
+    if (target && (target.assistant || accountBoundEngine(target.agent)) && (!this.controls(target.key, chatId) || linkedUser(this.id, operatorOpenId)?.id !== target.owner)) return denied;
 
     if (target?.assistant && envelope.a === "approval" && envelope.d === "allow-always"
       && request?.spec.kind === "approval" && request.spec.alwaysGlobal && getUser(target.owner)?.role !== "admin") {

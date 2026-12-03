@@ -25,7 +25,7 @@ for (const width of [390, 1280]) {
       t.after(() => assert.deepEqual(errors, []));
       const prefs = () => ({ skills: null, mcp: role === "admin" ? null : [], machineSkills: role === "admin" });
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
-      const cfg = { agents: { agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
+      const cfg = { agents: { trae: { enabled: false, path: "traecli", models: [] }, agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
       Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
       let sdkVersion;
       let sdkUpdate;
@@ -62,6 +62,10 @@ for (const width of [390, 1280]) {
         if (url.pathname === "/api/agents/health") return route.fulfill({ json: { agents: [] } });
         if (["/api/agents/pi/providers", "/api/agents/pi/custom"].includes(url.pathname)) return route.fulfill({ json: { providers: [] } });
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) catalogReads.push(url.pathname);
+        if (url.pathname === "/api/agents/trae/models") {
+          if (cfg.agents.trae.path === "traecli") return route.fulfill({ status: 409, json: { error: "找不到可执行文件" } });
+          return route.fulfill({ json: { models: [{ id: "large", isDefault: true, efforts: ["high"] }, { id: "small", efforts: [] }] } });
+        }
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) return route.fulfill({ json: { models: [{ id: "default", label: "默认", isDefault: true, efforts: ["low", "high"] }, { id: "opus", label: "Opus", efforts: ["low", "high"] }] } });
         if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles}<div id="app"><div class="layout"></div></div><script type="module">
           import { S, ui } from '/state.js'; import { openSettings } from '/settings/index.js';
@@ -78,7 +82,7 @@ for (const width of [390, 1280]) {
       if (role === "admin") {
         const tabs = page.getByRole("tablist", { name: "选择引擎" });
         await tabs.waitFor();
-        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）"]);
+        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "TRAE 企业版", "Claude Code", "WorkBuddy", "dsh（DeepSeek）"]);
         await tabs.getByRole("tab", { name: "pi", selected: true }).press("ArrowRight");
         assert.equal(await tabs.getByRole("tab", { name: "Codex" }).evaluate(el => document.activeElement === el), true);
         assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);
@@ -140,6 +144,21 @@ for (const width of [390, 1280]) {
         assert.equal(await page.getByRole("heading", { name: "运行环境" }).count(), 0);
         assert.equal(cfg.agents.agy.path, "/opt/bin/agy");
         assert.equal(await enable.isChecked(), false);
+        await tabs.getByRole("tab", { name: "TRAE 企业版" }).click();
+        await page.getByRole("switch").check();
+        const traePanel = page.locator('[data-agent="trae"]');
+        await traePanel.getByLabel("traecli 可执行文件").fill("/opt/bin/traecli");
+        await traePanel.getByRole("button", { name: "保存 TRAE 企业版 设置" }).click();
+        await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
+        assert.equal(cfg.agents.trae.path, "/opt/bin/traecli");
+        const trae = page.getByRole("tabpanel", { name: "TRAE 企业版" });
+        await trae.locator(".picker select").first().selectOption("large");
+        await trae.locator(".picker select").nth(1).selectOption("high");
+        await trae.locator(".picker select").first().selectOption("small");
+        assert.equal(await trae.locator(".picker select").nth(1).isDisabled(), true);
+        assert.equal(await trae.locator(".picker select").nth(1).inputValue(), "");
+        await trae.getByRole("button", { name: "保存默认模型" }).click();
+        await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
         const effortState = await page.evaluate(async () => {
           const { modelPicker } = await import("/settings/commands.js");
           const picker = modelPicker("agy", "large", "high", "默认", Promise.resolve({ models: [
@@ -192,7 +211,7 @@ for (const width of [390, 1280]) {
       assert.deepEqual(data.agents.claude.mcp, ["m_nas"]);
       assert.deepEqual(data.agents.codex, { permission: null, skills: [], mcp: [], machineSkills: false });
       // 只有管理员改了模型：只存改了的那个 agent 的默认模型，不带别的字段
-      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true } } }, { agents: { agy: { path: "/opt/bin/agy", models: [] } } }, { agents: { agy: { enabled: false } } }] : []);
+      assert.deepEqual(configPuts, role === "admin" ? [{ agents: { claude: { defaultModel: "opus", defaultEffort: "high" } } }, { agents: { agy: { enabled: true } } }, { agents: { agy: { path: "/opt/bin/agy", models: [] } } }, { agents: { agy: { enabled: false } } }, { agents: { trae: { enabled: true } } }, { agents: { trae: { models: [], path: "/opt/bin/traecli" } } }, { agents: { trae: { defaultModel: "small", defaultEffort: "" } } }] : []);
 
       dlg = await openDefaults("Claude Code");
       assert.equal(await dlg.getByRole("checkbox", { name: "nas-portainer", exact: true }).isChecked(), true);

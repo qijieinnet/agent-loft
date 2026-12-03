@@ -16,6 +16,7 @@ const AGY_DESCRIPTIONS = {
 };
 
 export function permissionDescription(agent, level) {
+  if (agent === "trae" && level === "ask") return "使用只读沙箱，TRAE 请求写入等权限时在 Loft 确认";
   return (agent === "agy" && AGY_DESCRIPTIONS[level]) || PERMISSIONS[level].desc;
 }
 

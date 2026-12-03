@@ -11,7 +11,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
-import { config, resolveWorkspacePath } from "./config.js";
+import { AGENT_IDS, accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
 import { canUseMcp, claudeMachineMcp, getMcp, isMachineId, machineName, specOf, type McpSpec } from "./mcp.js";
 import { activeSkills, canSee, getSkill } from "./skills.js";
 import { canUseResource, getUser } from "./users.js";
@@ -24,8 +24,8 @@ export function expertWorkspacePath(id: string, name: string): string {
   return path.join(config().workspaceRoot, reserved ? id : segment);
 }
 
-export type Engine = "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy";
-export const ENGINES: readonly Engine[] = ["claude", "codex", "workbuddy", "pi", "dsh", "agy"];
+export type Engine = typeof AGENT_IDS[number];
+export const ENGINES: readonly Engine[] = AGENT_IDS;
 /** 能建自定义专家的引擎。WorkBuddy 目前只有内置专家（工具名、子智能体还没对齐） */
 export const EXPERT_ENGINES: readonly Engine[] = ["claude", "codex", "pi"];
 
@@ -221,7 +221,7 @@ export function getExpert(id: string): Expert | undefined {
 
 /** 共享只开放使用权，不转移专家、工具或会话的所有权。无身份的飞书聊天不能用。 */
 export function canUseExpert(owner: string | undefined, id: string): boolean {
-  if (id === "agy") return !!owner && owner === config().agents.agy.owner && canUseResource(getUser(owner), "agents", id);
+  if (accountBoundEngine(id)) return !!owner && owner === config().agents[id].owner && canUseResource(getUser(owner), "agents", id);
   if (isBuiltin(id)) return !owner || canUseResource(getUser(owner), "agents", id);
   const e = getExpert(id);
   if (!e || !owner) return false;
