@@ -69,6 +69,16 @@ button.ctx-item:hover {
   background: var(--bg-hover);
 }
 
+.ctx-dir-clear {
+  margin-inline-start: -6px;
+  padding-inline: 5px;
+  color: var(--fg-soft);
+}
+
+.ctx-dir-clear:focus-visible {
+  outline: 2px solid var(--fg);
+}
+
 .ctx-item.static {
   flex-shrink: 0;
 }
@@ -577,4 +587,61 @@ textarea.sending {
 /* 通话中输入框收起来，通话条顶上 */
 .composer.in-call {
   display: none;
+}
+
+.ctx-git-more {
+  flex: none;
+  width: 30px;
+  justify-content: center;
+  color: var(--fg-soft);
+}
+.ctx-git-more[hidden] {
+  display: none;
+}
+.draft-git-pop[popover]:not(:popover-open) {
+  display: none;
+}
+.ctx-git-more[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+.menu.draft-git-pop {
+  inset: auto;
+  margin: 0;
+  width: min(280px, calc(100vw - 16px));
+  min-width: 0;
+  color: var(--fg);
+}
+.draft-git-pop .grow {
+  flex: 1;
+}
+.draft-git-pop svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.draft-git-branch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+.draft-git-branch select {
+  flex: 1;
+  min-width: 0;
+  text-align: end;
+  text-overflow: ellipsis;
+  background: var(--bg);
+  color: var(--fg-soft);
+  font: inherit;
+  border: 0;
+}
+.draft-git-name {
+  margin: 4px 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
 }

@@ -494,6 +494,7 @@ test("运行：发到专用对话，agent 判断不用提醒时标成 silent，�
     assert.equal(conv.expert, undefined, "内置专家");
     assert.match(received[0]!, /^看看有没有新版本\n\n<agent-loft-context>/);
     assert.equal(first.silent, true);
+    assert.equal(hub.info(key)?.resultAt, undefined, "静默任务不会产生未读结果");
     assert.equal(tasks.getTask(owner.id, task.id)!.runs[0]!.status, "silent");
     assert.equal(tasks.getTask(owner.id, task.id)!.runs[0]!.preview, "当前 0.2.30，没有更新");
 
@@ -501,12 +502,15 @@ test("运行：发到专用对话，agent 判断不用提醒时标成 silent，�
     const second = await run(task);
     assert.equal(task.target.key, key);
     assert.equal(second.silent, undefined);
+    assert.equal(hub.info(key)?.resultAt, second.at);
     assert.deepEqual(second.task, { id: task.id, title: "查更新" });
     assert.equal(tasks.getTask(owner.id, task.id)!.runs[0]!.status, "notified");
 
     // 普通消息的结果不带任务标记
     const chat = await resultAfter(task, () => hub.send(key, { text: "谢谢", attachments: [] }, { channel: "web", channelId: "web" }));
     assert.equal(chat.task, undefined);
+    assert.ok(chat.at > second.at);
+    assert.equal(hub.info(key)?.resultAt, chat.at);
 
     // 专家被删：已有专用对话、尚未开对话、发回原对话三条路都暂停，不能继续送进 hub。
     const experts = await import("../src/core/experts.js");

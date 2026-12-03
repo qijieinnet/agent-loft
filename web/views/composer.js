@@ -1,3 +1,4 @@
+import { assertDraftBranchReady } from "./draft-git.js";
 import { openModelPicker } from "./composer-models.js";
 import { fill, h, icon, ICON, isTouch, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
@@ -217,6 +218,7 @@ export function renderChips() {
 
 export async function ensureConversation() {
   if (S.current) return S.current;
+  assertDraftBranchReady();
   if (!S.draftAgent) throw new Error("没有可用的 agent");
   let info;
   const worktree = S.draftWorktree
@@ -233,14 +235,13 @@ export async function ensureConversation() {
       body: { expert: S.draftExpert ?? S.draftAgent, cwd: S.draftCwd ?? undefined, ...(worktree ? { worktree } : {}) },
     });
   } catch (err) {
-    // 选的目录没了（被删、或工作区改了）：退回根目录，让用户重新确认
+    // 选的目录没了（被删、或工作区改了）：恢复自动目录，让用户重新确认
     if (err.status === 400 && S.draftCwd && !worktree) {
       S.draftCwd = null;
       renderEmpty();
     }
     throw err;
   }
-  S.draftCwdPicked = false;
   S.draftWorktree = false;
   S.draftWorktreeBranch = "";
   S.draftWorktreeBase = "";

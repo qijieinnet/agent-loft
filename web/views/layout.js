@@ -136,6 +136,9 @@ export async function boot() {
   WS.epoch = null;
   WS.hellos = 0;
   const data = await api(`/api/bootstrap${bootstrapQuery()}`);
+  WS.pendingReads.clear();
+  S.resultReads.clear();
+  S.displayedResult = null;
   S.user = data.user ?? me.user ?? null;
   S.agents = data.agents;
   S.bots = data.bots;

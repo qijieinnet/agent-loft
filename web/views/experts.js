@@ -25,7 +25,9 @@ export function sortExperts(experts, order = S.expertOrder) {
 export function expertChoices() {
   const engines = usableEngines();
   return sortExperts([
-    ...engines.filter((id) => S.agents.find((a) => a.id === id)?.allowed !== false).map((id) => ({ id, name: agentLabel(id), engine: id, builtin: true })),
+    ...S.agents.filter((a) => engines.includes(a.id) && a.allowed !== false).map((a) => ({
+      id: a.id, name: a.label ?? a.id, engine: a.id, autoCwd: a.autoCwd, builtin: true,
+    })),
     ...S.experts.filter((e) => engines.includes(e.engine)),
   ]);
 }
@@ -47,13 +49,18 @@ export function syncDraftExpert() {
 }
 
 export function setDraftExpert(id) {
-  if (S.draftExpert !== id) S.draftFastModel = null;
+  if (S.draftExpert !== id) {
+    S.draftFastModel = null;
+    if (!S.draftCwd || findExpert(id)?.access === "web") {
+      S.draftWorktree = false;
+      S.draftWorktreeBranch = "";
+      S.draftWorktreeBase = "";
+    }
+  }
   S.draftExpert = id;
   localStorage.setItem("aim.expert", id);
   const e = syncDraftExpert();
   if (e) localStorage.setItem("aim.agent", e.engine);
-  // 换了专家：默认工作目录跟着专家走（没设就是工作区根目录）；自己选过目录的就不动
-  if (!S.draftCwdPicked) S.draftCwd = e?.cwd || null;
 }
 
 /** 专家的图标：自定义专家上传了头像用头像，以前设过 emoji 的用 emoji，否则用引擎的图标 */

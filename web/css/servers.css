@@ -36,18 +36,15 @@
 
 .srv-name,
 .srv-item-name {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.srv-name {
-  flex: 0 1 auto;
-}
-
 .srv-item-name {
-  flex: 1;
+  margin-inline-end: auto;
 }
 
 .server-switcher > .srv-badge {
@@ -78,28 +75,18 @@
   text-align: center;
 }
 
-.srv-busy {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: srv-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes srv-pulse {
-  50% {
-    opacity: 0.35;
-  }
-}
-
 .srv-down {
   font-size: 12px;
   color: var(--fg-faint);
 }
 
-.srv-check {
-  color: var(--accent);
-  font-weight: 600;
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .srv-item-name.shimmer {
+    animation: none;
+    background: none;
+    color: var(--accent);
+    text-decoration: underline dotted;
+  }
 }
 
 .menu .srv-item {
@@ -107,7 +94,7 @@
   padding: 7px 10px;
 }
 
-.menu .srv-item.on {
+.menu .srv-item[aria-current="true"] {
   font-weight: 600;
 }
 

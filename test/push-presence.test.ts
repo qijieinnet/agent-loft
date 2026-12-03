@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -15,14 +15,56 @@ const { createSession } = await import("../src/channels/web/auth.js");
 const { startWeb, stopWeb } = await import("../src/channels/web/server.js");
 const { addSubscription } = await import("../src/channels/web/push.js");
 const { hub } = await import("../src/core/hub.js");
+const { updateConversation, getConversation } = await import("../src/core/store.js");
 loadConfig();
 
-test("前台推送按设备暂停，切到后台恢复；跨账号、过期和断开的状态不拦截", { timeout: 15000 }, async (t) => {
+async function serverFixture(t: TestContext) {
   const probe = net.createServer();
   await new Promise<void>((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = (probe.address() as net.AddressInfo).port;
   await new Promise<void>((resolve, reject) => probe.close((err) => err ? reject(err) : resolve()));
   saveConfig({ ...structuredClone(config()), web: { ...config().web, host: "127.0.0.1", port, quotaEnabled: false } });
+  await startWeb();
+  t.after(() => stopWeb());
+  const base = `http://127.0.0.1:${port}`;
+  const cookie = (userId: string) => `aim_session=${createSession(userId, "127.0.0.1", "test")}`;
+  async function connect(userId: string) {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: base, headers: { Cookie: cookie(userId) } });
+    t.after(() => ws.terminate());
+    await once(ws, "message"); // hello
+    return ws;
+  }
+  return { base, connect, cookie };
+}
+
+test("回复已读同步到同账号的设备，旧回执不能清除更新的结果", { timeout: 15000 }, async (t) => {
+  const alice = createUser({ name: "reader", password: "password-1" });
+  const bob = createUser({ name: "another-reader", password: "password-2" });
+  const key = "web:read-result";
+  hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
+  updateConversation(key, { resultAt: 102 });
+  const { base, connect, cookie } = await serverFixture(t);
+  const first = await connect(alice.id);
+  const second = await connect(alice.id);
+  const other = await connect(bob.id);
+  other.send(JSON.stringify({ t: "read-result", key, at: 102 }));
+  other.send(JSON.stringify({ t: "ping" }));
+  await once(other, "message");
+  assert.equal(getConversation(key)?.resultReadAt, undefined);
+  for (const at of [101, 102]) {
+    const received = once(second, "message");
+    first.send(JSON.stringify({ t: "read-result", key, at }));
+    assert.deepEqual(JSON.parse(String((await received)[0])), { t: "result-read", key, at });
+    assert.equal(getConversation(key)?.resultReadAt?.[alice.id], at);
+    assert.equal(hub.info(key)?.resultAt, 102);
+  }
+  first.send(JSON.stringify({ t: "read-result", key, at: 101 }));
+  const response = await fetch(`${base}/api/bootstrap`, { headers: { Cookie: cookie(alice.id) } });
+  assert.equal((await response.json() as { resultReads: Record<string, number> }).resultReads[key], 102);
+});
+
+test("前台推送按设备暂停，切到后台恢复；跨账号、过期和断开的状态不拦截", { timeout: 15000 }, async (t) => {
+  const { connect } = await serverFixture(t);
   const alice = createUser({ name: "alice", password: "password-1" });
   const bob = createUser({ name: "bob", password: "password-2" });
   const phone = "https://web.push.apple.com/phone";
@@ -40,17 +82,6 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
   });
   const key = "web:push-presence";
   hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
-  await startWeb();
-  t.after(() => stopWeb());
-  async function connect(userId: string) {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
-      origin: `http://127.0.0.1:${port}`,
-      headers: { Cookie: `aim_session=${createSession(userId, "127.0.0.1", "test")}` },
-    });
-    t.after(() => ws.terminate());
-    await once(ws, "message"); // hello
-    return ws;
-  }
   const ws = await connect(alice.id);
   const other = await connect(bob.id);
   async function presence(socket: WebSocket, foreground: boolean, pushEndpoint = phone, viewing = "") {

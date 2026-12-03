@@ -384,7 +384,7 @@ function openEditor(data, e, reload, preset) {
     cwdField.hidden = perms.access() === "web";
     syncSections(body);
   };
-  const cwdField = field("默认工作目录", cwdBtn, "新建对话、定时任务时默认在这个目录里（可以再改）。点击选择目录，默认使用工作区根目录");
+  const cwdField = field("定时任务默认工作目录", cwdBtn, "定时任务未指定目录时使用。");
   const baseField = field("基础提示词", basePrompt);
   const subField = field("子智能体", subBox, "主专家可以把子任务派给它们（Agent 工具）。子智能体的权限不能超过主专家，只支持 Claude 专家");
   const codexField = field(

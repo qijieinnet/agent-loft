@@ -160,6 +160,27 @@ test("HTTP 与运行时：按成员过滤资源，阻止越权、旧会话和任
     assert.deepEqual(hub.expertChoices(member.id, ["claude", "codex"]).map((e) => e.id), ["codex", shared.id, lead.id, own.id]);
   });
 
+  await t.test("未选目录时新建并复用专家同名目录，显式目录优先", async () => {
+    const name = "排版 助手";
+    const expert = experts.createExpert(admin.id, { name, engine: "codex", access: "exec" });
+    const create = (body: object) => call("/api/conversations", "POST", { expert: expert.id, ...body }, adminCookie);
+    const dir = path.join(home, name);
+    assert.equal(fs.existsSync(dir), false);
+    for (const response of await Promise.all([create({}), create({ cwd: "" })])) {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json() as ConversationInfo).cwd, dir);
+    }
+    assert.ok(fs.statSync(dir).isDirectory());
+    assert.equal((await (await create({ cwd: home })).json() as ConversationInfo).cwd, home);
+    const collision = experts.createExpert(admin.id, { name: "existing-file", engine: "codex", access: "exec" });
+    fs.writeFileSync(path.join(home, collision.name), "keep");
+    assert.equal((await create({ expert: collision.id })).status, 400);
+    assert.equal(fs.readFileSync(path.join(home, collision.name), "utf8"), "keep");
+    const linked = experts.createExpert(admin.id, { name: "external-link", engine: "codex", access: "exec" });
+    fs.symlinkSync(os.tmpdir(), path.join(home, linked.name), "dir");
+    assert.equal((await create({ expert: linked.id })).status, 400);
+  });
+
   await t.test("沿用当前会话配置新建：权限照常校验，Agent 上下文独立", async () => {
     const expert = experts.createExpert(admin.id, { name: "项目专家", engine: "codex", access: "exec" });
     const cwd = fs.mkdtempSync(path.join(home, "project-"));

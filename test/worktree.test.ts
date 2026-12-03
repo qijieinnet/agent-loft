@@ -288,6 +288,23 @@ test("Web API：创建隔离会话、按原项目归组、合并、删除与删�
   const pProbe = await req(adminCookie, `/api/dirs/git?path=${encodeURIComponent(plain)}`);
   assert.equal(pProbe.data.eligible, false);
 
+  git(project, "branch", "topic");
+  const switchBranch = (cookie: string, dir: string, branch: string) =>
+    req(cookie, "/api/dirs/git-switch", { method: "POST", body: { path: dir, branch } });
+  assert.equal((await switchBranch(memberCookie, project, "topic")).status, 403);
+  assert.equal((await switchBranch(adminCookie, path.dirname(root), "topic")).status, 400);
+  assert.equal((await switchBranch(adminCookie, plain, "topic")).status, 404);
+  assert.equal((await switchBranch(adminCookie, project, "missing")).status, 404);
+  assert.equal((await switchBranch(adminCookie, path.join(project, "src"), "topic")).status, 200);
+  assert.equal(git(project, "branch", "--show-current").trim(), "topic");
+  fs.writeFileSync(path.join(project, "README.md"), "topic commit");
+  git(project, "commit", "-am", "topic");
+  fs.writeFileSync(path.join(project, "README.md"), "unsaved work");
+  assert.notEqual((await switchBranch(adminCookie, project, "main")).status, 200);
+  assert.equal(fs.readFileSync(path.join(project, "README.md"), "utf8"), "unsaved work");
+  git(project, "restore", "README.md");
+  assert.equal((await switchBranch(adminCookie, project, "main")).status, 200);
+
   // 2) 未开通工作区的成员不能创建隔离工作树会话
   const mCreate = await req(memberCookie, "/api/conversations", { method: "POST", body: { agent: "claude", cwd: project, worktree: true } });
   assert.equal(mCreate.status, 403);

@@ -6,6 +6,7 @@ import { newDraft, openConversation } from "./messages.js";
 import { convExpert, expertIcon, setDraftExpert } from "./experts.js";
 import { leaveRemote } from "./remote.js";
 import { reportShellState } from "../lib/shell.js";
+import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
@@ -98,6 +99,7 @@ export function openSide() {
 export function closeSide() {
   if (!ui.layout?.classList.contains("side-open")) return;
   ui.layout.classList.remove("side-open");
+  requestAnimationFrame(() => WS.presence());
   nudgeStatusBar();
 }
 
@@ -415,7 +417,6 @@ export function forgetProject(dir, keys) {
   const resetDraft = within(S.draftCwd);
   if (resetDraft) {
     S.draftCwd = null;
-    S.draftCwdPicked = false;
   }
   if (removed.has(S.current) || (!S.current && resetDraft)) {
     S.loadToken++;
@@ -452,6 +453,9 @@ export function bootstrapQuery() {
 }
 
 export function applyBootstrap(data) {
+  for (const [key, at] of Object.entries(data.resultReads ?? {})) {
+    S.resultReads.set(key, Math.max(at, S.resultReads.get(key) ?? 0));
+  }
   S.sidebarNav = data.sidebarNav ?? null;
   S.defaultPermission = data.defaultPermission ?? null;
   S.convs = new Map(data.conversations.map((c) => [c.key, c]));
@@ -556,12 +560,14 @@ export function renderSidebar() {
   const askKeys = new Set([...S.pending.values()].filter((i) => !i.settled).map((i) => i.convKey));
   const visible = [...S.convs.values()].filter((c) => !c.hidden).sort((a, b) => b.activeAt - a.activeAt);
   const cur = S.current ? S.convs.get(S.current) : null;
-  const status = (keys) =>
-    keys.some((k) => askKeys.has(k))
-      ? h("span", { class: "dot ask", title: "等你处理" })
-      : keys.some((k) => S.convs.get(k)?.busy)
-        ? h("span", { class: "conv-spin", title: "进行中" })
-        : null;
+  const status = (keys, conversation) => {
+    if (keys.some((k) => askKeys.has(k))) return h("span", { class: "dot ask", title: "等你处理" });
+    if (keys.some((k) => S.convs.get(k)?.busy)) return h("span", { class: "conv-spin", title: "进行中" });
+    if (conversation && conversation.resultAt > (S.resultReads.get(conversation.key) ?? 0)) {
+      return h("span", { class: "dot unread", role: "img", "aria-label": "有未读回复", title: "有未读回复" });
+    }
+    return null;
+  };
   const open = async (key) => {
     if (ui.settings && !(await ui.settings.close())) return;
     closeSide();
@@ -586,7 +592,7 @@ export function renderSidebar() {
       fold ? caret(fold.folded, fold.toggle) : null,
       convExpertMark(c),
       c.taskId || c.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
-      status(fold?.folded ? fold.keys : [c.key]),
+      status(fold?.folded ? fold.keys : [c.key], c),
     );
 
   // 切到 IM 会话时展开所属分组一次，之后仍可手动收起。
@@ -741,9 +747,9 @@ export function renderSidebar() {
           { class: "proj-row", "data-dir": dir, ...groupDragAttrs(dir) },
           h(
             "button",
-            { class: "conv-item proj", title: `${dir}\n拖动可调整顺序，右键更多操作`, onclick: () => toggleSide("open", dir) },
+            { class: "conv-item proj", title: `${dir}\n拖动可调整顺序，右键更多操作`, "aria-expanded": String(expanded), onclick: () => toggleSide("open", dir) },
+            h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
             h("span", { class: "title" }, baseName(dir)),
-            caret(!expanded),
             expanded ? null : status(convs.map((c) => c.key)),
           ),
           h(
@@ -766,10 +772,8 @@ export function renderSidebar() {
                       .filter((c) => !c.hidden && c.channel === "web" && projectDirOf(c) === dir)
                       .sort((a, b) => b.activeAt - a.activeAt)[0];
                   }
-                  S.draftCwd = dir === S.workspaceRoot ? null : dir;
-                  S.draftCwdPicked = true;
                   if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);
-                  newDraft();
+                  newDraft({ cwd: dir });
                   closeSide();
                 } catch (err) {
                   toast(`新对话创建失败：${err.message}`);
@@ -794,6 +798,7 @@ export function renderSidebar() {
       }
       const btn = moreButton(st, forest.length, PROJECT_LIMIT, load);
       if (btn) rows.push(h("div", { class: "sub-more" }, btn));
+      for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
   }
   const nodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);

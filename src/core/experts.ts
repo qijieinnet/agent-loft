@@ -17,6 +17,13 @@ import { activeSkills, canSee, getSkill } from "./skills.js";
 import { canUseResource, getUser } from "./users.js";
 import { purgeExpertMemoAccess } from "./memo-index.js";
 
+/** 专家名只占一个目录层级；点开头及系统保留的名字用专家 id。 */
+export function expertWorkspacePath(id: string, name: string): string {
+  const segment = name.trim().replace(/[\\/<>:"|?*\x00-\x1f\x7f]/g, "_").replace(/[. ]+$/, "");
+  const reserved = !segment || segment.startsWith(".") || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment);
+  return path.join(config().workspaceRoot, reserved ? id : segment);
+}
+
 export type Engine = "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy";
 export const ENGINES: readonly Engine[] = ["claude", "codex", "workbuddy", "pi", "dsh", "agy"];
 /** 能建自定义专家的引擎。WorkBuddy 目前只有内置专家（工具名、子智能体还没对齐） */
@@ -55,7 +62,7 @@ export type Expert = {
   /** 只对 Claude：lean = 只用专家自己的提示词（省 token）；claude_code = Claude Code 原装提示词后面追加 */
   basePrompt: "lean" | "claude_code";
   access: ExpertAccess;
-  /** 新建对话、任务时默认的工作目录（能读文件时才有意义）。空 = 工作区根目录 */
+  /** 定时任务默认的工作目录（能读文件时才有意义）。空 = 工作区根目录 */
   cwd?: string;
   webSearch: boolean;
   webFetch: boolean;

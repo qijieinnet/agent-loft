@@ -109,13 +109,13 @@ import { handleLibraryApi } from "./library-api.js";
 import { attachToConversation, canSeeFile, deleteConversationFiles, getLibraryFile } from "../../core/library.js";
 import { handleSkillsApi } from "./skills-api.js";
 import { handleExpertsApi } from "./experts-api.js";
-import { availableExperts, canUseExpert, getExpert, isBuiltin } from "../../core/experts.js";
+import { availableExperts, canUseExpert, expertWorkspacePath, getExpert, isBuiltin } from "../../core/experts.js";
 import { botExpertSelection } from "../../core/feishu-experts.js";
 import { expertBrief } from "./experts-api.js";
 import { handleTerminalApi } from "./terminal.js";
 import { handleDesktopApi, remoteStatus } from "./desktop.js";
 import { serveHtmlFile, serveReplyFile } from "./file-serve.js";
-import { handleWorkspaceApi } from "./workspace-api.js";
+import { handleWorkspaceApi, switchDraftBranch } from "./workspace-api.js";
 import {
   addRelaySubscription,
   addSubscription,
@@ -769,6 +769,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return {
           id,
           label: d?.label ?? id,
+          autoCwd: expertWorkspacePath(id, d?.label ?? id),
           enabled: hub.enabledAgents().some((e) => e.id === id),
           allowed: canUseExpert(user.id, id),
           capabilities: d?.capabilities ?? {},
@@ -787,6 +788,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       quotaRefreshMin: config().web.quotaRefreshMin,
       quotaEnabled: config().web.quotaEnabled,
       conversations,
+      resultReads: Object.fromEntries(all.flatMap(({ key }) => {
+        const at = getConversation(key)?.resultReadAt?.[user.id];
+        return at ? [[key, at]] : [];
+      })),
       sidebar: {
         recent: { next: recent.next },
         // 展开着的目录带上翻页游标（没带 next 的目录前端还没拉过）
@@ -898,6 +903,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if ((p === "/api/remote" || p.startsWith("/api/desktop/")) && (await handleDesktopApi(req, res, p, user))) return;
 
   // ----- 工作区目录 -----
+  if (p === "/api/dirs/git-switch" && method === "POST") return switchDraftBranch(req, res, user);
   if (p === "/api/dirs/git" && method === "GET") {
     if (!canUseFiles(user)) {
       sendJson(res, 200, { eligible: false });
@@ -1063,17 +1069,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const agent = custom ? custom.engine : expertId;
     if (!enabled.includes(agent)) throw new HttpError(400, `${hub.label(agent)} 没有启用，用不了这个专家`);
     if (source && source.agent !== agent) throw new HttpError(400, "专家已更换引擎，无法沿用原会话配置");
-    // 沿用原会话或新对话页选的工作目录，没选就用专家默认的。和 /cd 一样只能在工作区之内。
-    let cwd: string | undefined;
-    const rawCwd = (source ? projectDirOf(source) : undefined) ?? (typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : custom?.cwd);
-    if (rawCwd) {
-      const resolved = resolveWorkspacePath(rawCwd);
-      if (!resolved) throw new HttpError(400, `目录必须存在，且在 ${config().workspaceRoot} 之内`);
-      cwd = resolved;
+    if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 管理 → 成员 里开通");
+    if (body.cwd != null && typeof body.cwd !== "string") throw new HttpError(400, "工作目录必须是路径");
+    const selected = source ? projectDirOf(source) : body.cwd?.trim();
+    const target = selected || expertWorkspacePath(expertId, custom?.name ?? hub.label(agent));
+    if (!selected) {
+      try {
+        fs.mkdirSync(target, { recursive: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new HttpError(400, `专家目录名称已被文件占用：${target}`);
+        throw new HttpError(400, `无法创建专家目录：${target}`);
+      }
     }
+    let cwd = resolveWorkspacePath(target);
+    if (!cwd) throw new HttpError(400, `目录必须存在，且在 ${config().workspaceRoot} 之内：${target}`);
     let worktree;
     if (body.worktree) {
-      if (!canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 管理 → 成员 里开通");
       const wtOpts: CreateWorktreeOptions =
         typeof body.worktree === "object" && body.worktree !== null
           ? {
@@ -1082,7 +1093,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
             }
           : {};
       try {
-        const created = await createWorktree(cwd ?? config().workspaceRoot, wtOpts);
+        const created = await createWorktree(cwd, wtOpts);
         cwd = created.cwd;
         worktree = created.worktree;
       } catch (err) {
@@ -1719,7 +1730,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const conv = found && visible(found) ? found : undefined;
       const draftCwd = !conv && url.searchParams.get("cwd");
       const cwd = conv?.cwd ?? (draftCwd ? resolveWorkspacePath(draftCwd) : undefined);
-      if (draftCwd && !cwd) throw new HttpError(404, "工作目录不存在，或不在工作区之内");
+      // 草稿的专家目录可能要到首次发送时才创建，此时先列通用命令。
+      if (draftCwd && !cwd && url.searchParams.get("autoCwd") !== "1") throw new HttpError(404, "工作目录不存在，或不在工作区之内");
       const commands = await hub.commandCatalog(m[1]!, {
         owner: user.id,
         defaultOrder: admin && url.searchParams.get("defaults") === "1",

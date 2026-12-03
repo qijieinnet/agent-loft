@@ -77,6 +77,9 @@ export type Conversation = {
   perAgent: Record<string, AgentBinding>;
   /** 最后一次有人说话的时间，用于闲置过期 */
   activeAt: number;
+  /** 最近一次非静默回复完成的时间，以及各账号已经查看到的回复。 */
+  resultAt?: number;
+  resultReadAt?: Record<string, number>;
   createdAt: number;
   /** Web 列表里隐藏（Web 上删除的会话只是隐藏，agent 侧的历史还在） */
   hidden?: boolean;

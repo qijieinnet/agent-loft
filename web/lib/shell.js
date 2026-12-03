@@ -73,8 +73,12 @@ const currentId = () => (SH.role === "guest" ? SH.self : SH.current);
 
 function renderSwitcher(el) {
   const cur = SH.servers.find((s) => s.id === currentId());
+  const menu = ui.menu?.anchor?.parentElement === el ? ui.menu : null;
   el.hidden = !!desktop || !SH.role || SH.servers.length < 2 || !cur;
-  if (el.hidden) return fill(el);
+  if (el.hidden) {
+    if (menu) closeMenu();
+    return fill(el);
+  }
   // 别的服务器上有等你处理的：在按钮旁标出来，不用点开才知道
   const ask = SH.servers.filter((s) => s !== cur).reduce((n, s) => n + (s.pending || 0), 0);
   const btn = h(
@@ -88,29 +92,45 @@ function renderSwitcher(el) {
     openSwitchMenu(btn);
   };
   fill(el, btn, ask ? h("span", { class: "srv-badge", title: `别的服务器上有 ${ask} 项等你处理` }, ask) : null);
+  if (menu) {
+    menu.anchor = btn;
+    updateSwitchMenu(menu);
+  }
 }
 
 function openSwitchMenu(btn) {
-  const cur = currentId();
   const items = SH.servers.map((s) => ({
-    class: `srv-item${s.id === cur ? " on" : ""}`,
+    class: "srv-item",
     label: [
-      h("span", { class: "srv-item-name" }, s.name),
-      s.pending
-        ? h("span", { class: "srv-badge", title: `${s.pending} 项等你处理` }, s.pending)
-        : s.busy
-          ? h("span", { class: "srv-busy", title: `${s.busy} 个对话正在运行` })
-          : s.state === "down"
-            ? h("span", { class: "srv-down" }, "没连上")
-            : null,
-      s.id === cur ? h("span", { class: "srv-check" }, "✓") : null,
+      h("span", { class: "srv-item-name", "data-server": s.id }, s.name),
+      h("span", { hidden: true }),
     ],
     onclick: () => pickServer(s.id),
   }));
   // 服务器在外壳那台的设置里管：被嵌着的页面里不放入口（那是另一台的设置）
   if (SH.role === "host" && isAdmin()) items.push("sep", { class: "srv-manage", label: "管理服务器…", onclick: () => emit("aim:open-settings", "服务器") });
   showMenu(btn, items);
-  if (ui.menu) ui.menu.anchor = btn;
+  ui.menu.anchor = btn;
+  updateSwitchMenu(ui.menu);
+}
+
+function updateSwitchMenu(menu) {
+  for (const name of menu.querySelectorAll(".srv-item-name")) {
+    const s = SH.servers.find((server) => server.id === name.dataset.server);
+    if (!s) return closeMenu();
+    const row = name.parentElement;
+    row.setAttribute("aria-current", String(s.id === currentId()));
+    if (name.textContent !== s.name) name.textContent = s.name;
+    name.classList.toggle("shimmer", !!s.busy);
+    if (s.busy) row.title = `${s.busy} 个对话正在运行`;
+    else row.removeAttribute("title");
+    const status = name.nextElementSibling;
+    status.hidden = !s.pending && s.state !== "down";
+    status.className = s.pending ? "srv-badge" : "srv-down";
+    status.textContent = s.pending || (s.state === "down" ? "没连上" : "");
+    if (s.pending) status.title = `${s.pending} 项等你处理`;
+    else status.removeAttribute("title");
+  }
 }
 
 function pickServer(id) {

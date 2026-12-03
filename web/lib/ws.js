@@ -28,6 +28,7 @@ export const WS = {
   stopped: false,
   epoch: null,
   hellos: 0,
+  pendingReads: new Map(),
 
   connect() {
     if (this.stopped) return;
@@ -107,6 +108,14 @@ export const WS = {
   presence() {
     // 多服务器：外壳切到了别的服务器、或者这台被嵌着但没在显示，也算没在看
     const visible = document.visibilityState === "visible" && document.hasFocus() && Date.now() - lastInput < IDLE_MS && shownHere();
+    const result = S.displayedResult;
+    if (visible && !S.view && !ui.settings && !ui.layout?.classList.contains("side-open") &&
+        result && result.key === S.current && result.at > (S.resultReads.get(result.key) ?? 0)) {
+      S.resultReads.set(result.key, result.at);
+      this.pendingReads.set(result.key, result.at);
+      this.raw({ t: "read-result", ...result });
+      scheduleSidebar();
+    }
     // 在定时任务、远程控制页上：没在看哪条对话（远程控制页不清 S.current，回来时对话还在）
     this.raw({
       t: "presence", visible, key: S.view || ui.settings ? "" : (S.current ?? ""),
@@ -222,6 +231,7 @@ function onWsMessage(msg) {
       const restarted = WS.epoch && WS.epoch !== msg.epoch;
       WS.epoch = msg.epoch;
       WS.hellos += 1;
+      for (const [key, at] of WS.pendingReads) WS.raw({ t: "read-result", key, at });
       WS.presence();
       void WS.refreshPushPresence();
       if (restarted) {
@@ -266,6 +276,11 @@ function onWsMessage(msg) {
       return;
     case "project-deleted":
       forgetProject(msg.path, msg.keys);
+      return;
+    case "result-read":
+      S.resultReads.set(msg.key, Math.max(msg.at, S.resultReads.get(msg.key) ?? 0));
+      if (msg.at >= WS.pendingReads.get(msg.key)) WS.pendingReads.delete(msg.key);
+      scheduleSidebar();
       return;
     case "conv":
       if (S.convs.get(msg.info.key)?.busy && !msg.info.busy) scheduleQuota();

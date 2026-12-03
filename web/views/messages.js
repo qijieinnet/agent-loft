@@ -4,8 +4,8 @@ import { clockTime, liveDuration, serverNow, setServerTime, tidyFooter } from ".
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
-import { agentLabel, convTitle, renderSidebar } from "./sidebar.js";
-import { baseName, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
+import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
+import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
 import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
 import { renderChips, setBusy, updateSendBtn } from "./composer.js";
 import { renderScheduled } from "./schedule.js";
@@ -69,18 +69,18 @@ export function latestConversation(channel) {
   return [...S.convs.values()].filter((c) => !c.hidden && (!channel || c.channel === channel)).sort((a, b) => b.activeAt - a.activeAt)[0];
 }
 
-export function newDraft({ inheritLatest = false } = {}) {
+export function newDraft({ inheritLatest = false, cwd = null } = {}) {
   historyLoadedKey = null;
+  S.displayedResult = null;
   S.draftFastModel = null;
+  S.draftCwd = cwd;
   S.draftWorktree = false;
   S.draftWorktreeBranch = "";
   S.draftWorktreeBase = "";
   if (inheritLatest) {
     const latest = latestConversation();
     if (latest) {
-      // 目录和专家一起继承，根目录也显式保留，避免创建时退回专家的默认目录；隔离工作树会话继承原项目目录。
-      S.draftCwd = latest.worktree?.projectCwd || latest.cwd || S.workspaceRoot || null;
-      S.draftCwdPicked = true;
+      S.draftCwd = projectDirOf(latest) || null;
       setDraftExpert(latest.expert?.id ?? latest.agent);
     }
   }
@@ -108,72 +108,9 @@ export function newDraft({ inheritLatest = false } = {}) {
   preloadCommands();
 }
 
-/** 探测新对话当前选中的目录是否支持开启隔离工作树（按目录缓存，避免重复请求） */
-let wtProbeSeq = 0;
-const wtProbeCache = new Map();
-
-function buildWorktreeControls(cwd, probe) {
-  if (!probe?.eligible) {
-    S.draftWorktree = false;
-    return null;
-  }
-  const active = !!S.draftWorktree;
-  const toggle = h(
-    "button",
-    {
-      type: "button",
-      class: `hero-wt-toggle${active ? " on" : ""}`,
-      "aria-pressed": String(active),
-      title: active ? "将在独立的 Git Worktree 和新分支中运行，避免并发会话互相覆盖文件" : "开启后将在独立的 Git Worktree 和新分支中运行，互不干扰",
-      onclick: () => {
-        S.draftWorktree = !S.draftWorktree;
-        if (!S.draftWorktree) {
-          S.draftWorktreeBranch = "";
-          S.draftWorktreeBase = "";
-        }
-        renderEmpty();
-      },
-    },
-    icon("fork"),
-    h("span", {}, active ? "隔离工作树 · 已开启" : "使用隔离工作树"),
-  );
-  if (!active) return h("div", { class: "hero-wt" }, toggle);
-
-  const branches = probe.branches ?? [];
-  const baseSelect = branches.length
-    ? h(
-        "select",
-        {
-          class: "hero-wt-select",
-          "aria-label": "基线分支",
-          title: "基于哪个分支创建隔离工作树",
-          onchange: (e) => {
-            S.draftWorktreeBase = e.target.value;
-          },
-        },
-        h("option", { value: "", selected: !S.draftWorktreeBase }, `基于当前（${probe.branch ?? probe.head ?? "HEAD"}）`),
-        ...branches.map((b) => h("option", { value: b, selected: S.draftWorktreeBase === b }, b)),
-      )
-    : null;
-  const branchInput = h("input", {
-    class: "hero-wt-input",
-    type: "text",
-    value: S.draftWorktreeBranch,
-    placeholder: "分支名（留空自动生成）",
-    "aria-label": "隔离工作树分支名",
-    maxlength: "80",
-    spellcheck: "false",
-    autocomplete: "off",
-    oninput: (e) => {
-      S.draftWorktreeBranch = e.target.value;
-    },
-  });
-  return h("div", { class: "hero-wt on" }, toggle, h("div", { class: "hero-wt-opts" }, baseSelect, branchInput));
-}
-
 export function renderEmpty() {
   const enabled = usableAgents();
-  const cwd = S.draftCwd ?? S.workspaceRoot ?? "";
+  const cwd = currentCwd();
   const expert = findExpert(S.draftExpert);
   // 自定义专家：有欢迎语就用它；只能联网的专家不碰目录，不问「在哪个目录里」
   const custom = expert && !expert.builtin;
@@ -193,8 +130,6 @@ export function renderEmpty() {
     const blank = text.indexOf("___");
     if (blank >= 0) ui.input.setSelectionRange(blank, blank + 3);
   };
-  const allowWt = !!enabled.length && !!S.user?.files && (!custom || expert.access !== "web") && !!cwd;
-  const wtSlot = allowWt ? h("div", { class: "hero-wt-slot" }) : null;
   fill(ui.msgInner,
     h(
       "div",
@@ -206,7 +141,6 @@ export function renderEmpty() {
           ? [
               expert.welcome ? h("h2", {}, expert.welcome) : expert.access === "web" ? h("h2", {}, `我是${expert.name}，有什么可以帮你？`) : dirTitle,
               expert.welcome && expert.access !== "web" ? h("div", { class: "hero-sub" }, "工作目录：", h("button", { class: "hero-dir", title: `${cwd}\n点击切换工作目录`, onclick: () => changeCwd() }, baseName(cwd) || "工作区")) : null,
-              wtSlot,
               expert.quickPrompts?.length
                 ? h(
                     "div",
@@ -215,24 +149,9 @@ export function renderEmpty() {
                   )
                 : null,
             ]
-          : [dirTitle, wtSlot],
+          : [dirTitle],
     ),
   );
-  if (wtSlot) {
-    const cached = wtProbeCache.get(cwd);
-    if (cached && Date.now() - cached.at < 15_000) {
-      fill(wtSlot, buildWorktreeControls(cwd, cached.data));
-    } else {
-      const seq = ++wtProbeSeq;
-      void api(`/api/dirs/git?path=${encodeURIComponent(cwd)}`)
-        .then((data) => {
-          wtProbeCache.set(cwd, { data, at: Date.now() });
-          if (seq !== wtProbeSeq || S.current || !wtSlot.isConnected) return;
-          fill(wtSlot, buildWorktreeControls(cwd, data));
-        })
-        .catch(() => {});
-    }
-  }
   renderContext();
 }
 
@@ -245,6 +164,7 @@ document.addEventListener("aim:experts", () => {
 
 export async function openConversation(key) {
   historyLoadedKey = null;
+  S.displayedResult = null;
   leaveTasksView();
   const token = ++S.loadToken;
   if (S.current && S.current !== key) WS.raw({ t: "unsub", key: S.current });
@@ -343,6 +263,10 @@ export async function openConversation(key) {
   WS.subscribe(key, S.seq.get(key));
   renderScheduled();
   scrollToBottom();
+  if (data.info.resultAt && S.items.some((item) => item.type === "ai" && item.done)) {
+    S.displayedResult = { key, at: data.info.resultAt };
+    requestAnimationFrame(() => WS.presence());
+  }
 }
 
 /** 打开会话、重放进行中这一轮时，ix 事件对应的卡片内容（见 openConversation） */
@@ -992,6 +916,10 @@ export function applyEvent(env) {
       ai.at = ev.at;
       ai.anchor = ev.anchor;
       updateItem(ai);
+      if (!ev.silent) {
+        S.displayedResult = { key: env.key, at: ev.at };
+        if (!bulk) WS.presence();
+      }
       S.turnAi = null;
       turnStartAt = null;
       // 这一轮可能改了文件：工作区面板和分支标记刷新一下

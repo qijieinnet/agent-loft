@@ -158,6 +158,45 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
 
 const groupOrder = (page) => page.locator(".conv-list .proj-row").evaluateAll((rows) => rows.map((row) => row.dataset.group));
 
+test("未读回复：后台完成显示灰点，授权优先，查看正文或同账号回执后清除", async (t) => {
+  const { page } = await fixture(t, { mobile: true });
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    window.receive = (msg) => WS.sock.onmessage({ data: JSON.stringify(msg) });
+    window.receipts = [];
+    WS.sock.readyState = 1;
+    WS.sock.send = (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.t === "read-result") window.receipts.push(msg);
+    };
+    const key = S.current;
+    receive({ t: "ev", key, seq: 1, ts: 101, ev: { type: "result", text: "处理完成", footer: "", at: 101 } });
+    receive({ t: "conv", info: { ...S.convs.get(key), resultAt: 101 } });
+  });
+  const row = page.locator('.recent[data-key="web:1"]');
+  await row.locator(".dot.unread").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.receipts), [], "手机侧栏盖住正文时仍未读");
+  await page.evaluate(() => {
+    S.pending.set("ask", { convKey: S.current });
+    window.renderSidebar();
+  });
+  assert.equal(await row.locator(".dot.ask").count(), 1);
+  assert.equal(await row.locator(".dot.unread").count(), 0);
+  await page.evaluate(() => { S.pending.clear(); window.renderSidebar(); });
+  await row.tap();
+  await page.waitForFunction(() => window.receipts.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.receipts[0]), { t: "read-result", key: "web:1", at: 101 });
+  await page.locator(".topbar .menu-btn").tap();
+  assert.equal(await row.locator(".dot.unread").count(), 0);
+  await page.evaluate(() => {
+    receive({ t: "conv", info: { ...S.convs.get(S.current), resultAt: 102 } });
+    receive({ t: "result-read", key: S.current, at: 101 });
+  });
+  await row.locator(".dot.unread").waitFor();
+  await page.evaluate(() => receive({ t: "result-read", key: S.current, at: 102 }));
+  await row.locator(".dot.unread").waitFor({ state: "detached" });
+});
+
 test("触屏头像单击查看信息，双击沿用当前配置打开新会话", async (t) => {
   const source = {
     key: "web:1", channel: "web", channelId: "web", agent: "codex", title: "项目会话", cwd: "/workspace/project", activeAt: 1, busy: false,
@@ -216,7 +255,7 @@ for (const colorScheme of ["light", "dark"]) {
     const header = group.locator(".conv-item.proj");
     const checkLayout = async (selector) => {
       await group.evaluate(async (el) => { await Promise.all(el.closest(".sidebar").getAnimations().map((a) => a.finished)); });
-      assert.equal(await header.locator(".caret.folded").count(), 1);
+      assert.equal(await header.getAttribute("aria-expanded"), "false");
       assert.equal(await header.evaluate((el) => el.matches(":hover")), false, "首次打开不依赖项目的 hover 状态");
       const { right, left, clickable } = await group.evaluate((el, selector) => {
         const indicator = el.querySelector(selector).getBoundingClientRect();
@@ -233,7 +272,17 @@ for (const colorScheme of ["light", "dark"]) {
     await page.locator(".scrim").tap({ position: { x: 310, y: 200 } });
     await page.locator(".topbar .menu-btn").tap();
     await checkLayout(".conv-spin");
+    const folderIcon = header.locator(".proj-folder svg");
+    const closedIcon = await folderIcon.innerHTML();
     await header.tap();
+    assert.equal(await header.getAttribute("aria-expanded"), "true");
+    assert.notEqual(await folderIcon.innerHTML(), closedIcon);
+    await page.waitForFunction((dir) => {
+      const folder = document.querySelector(`[data-dir="${dir}"] .title`);
+      const chat = document.querySelector('.proj-child[data-key="web:busy"] .title');
+      return folder && chat && chat.getBoundingClientRect().width > 0 &&
+        chat.getBoundingClientRect().left === folder.getBoundingClientRect().left;
+    }, busy.cwd);
     assert.equal(await header.locator(".conv-spin").count(), 0, "展开后状态回到会话行");
     await header.tap();
     await page.locator(".side-top").tap({ position: { x: 1, y: 1 } });
@@ -491,8 +540,8 @@ for (const mobile of [false, true]) {
     assert.equal(await chats.count(), 0);
   });
 
-  test(`${mobile ? "触屏" : "桌面"}：顶部新建与刷新沿用最近活跃会话的专家和目录`, async (t) => {
-    const expert = { id: "e_helper", name: "助手", engine: "codex", cwd: "/workspace/expert-default" };
+  test(`${mobile ? "触屏" : "桌面"}：新建会话预选最近目录，清除后使用专家同名目录`, async (t) => {
+    const expert = { id: "e_helper", name: "助手", engine: "codex", cwd: "/workspace/expert-default", autoCwd: "/workspace/助手" };
     const latest = { key: "web:latest", channel: "web", channelId: "web", agent: "codex", expert, cwd: "/workspace/recent", activeAt: 100, title: "最近会话", busy: false };
     const bootstrap = { experts: [expert], conversations: [
       latest,
@@ -504,11 +553,10 @@ for (const mobile of [false, true]) {
       S.draftExpert = "claude";
       S.draftAgent = "claude";
       S.draftCwd = "/workspace/stale";
-      S.draftCwdPicked = true;
     });
     await page.locator(".side-top .new-chat").click();
-    const selection = () => page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, S.draftCwdPicked, location.hash]);
-    assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace/recent", true, "#new"]);
+    const selection = () => page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, location.hash]);
+    assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace/recent", "#new"]);
     assert.equal(await page.locator(".hero-dir").textContent(), "recent");
 
     // 刷新重新读取服务端最近会话，放弃未发送草稿里临时改过的选择。
@@ -520,14 +568,25 @@ for (const mobile of [false, true]) {
     });
     await page.reload();
     await page.waitForFunction(() => window.booted);
-    assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace", true, "#new"]);
+    assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace", "#new"]);
     assert.equal(await page.locator(".hero-dir").textContent(), "workspace");
+    if (mobile) {
+      await page.locator(".hero-dir").click();
+      await page.getByRole("button", { name: "改用专家目录", exact: true }).click();
+    } else {
+      await page.getByRole("button", { name: "清除工作目录", exact: true }).click();
+    }
+    assert.equal(await page.locator(".hero-dir").textContent(), "助手");
 
-    // 根目录必须明确提交，不能落到这个专家的默认目录。
+    // 自动目录由服务器确定，显式选中的根目录始终按原路径提交。
+    if (!mobile) {
+      await page.locator(".hero-dir").click();
+      await page.getByRole("button", { name: "使用此目录", exact: true }).click();
+    }
     let created;
     await page.route("**/api/conversations", async (route) => {
       created = route.request().postDataJSON();
-      const info = { ...latest, key: "web:created", cwd: created.cwd };
+      const info = { ...latest, key: "web:created", cwd: created.cwd ?? expert.autoCwd };
       bootstrap.conversations.push(info);
       await route.fulfill({ json: info });
     });
@@ -535,10 +594,68 @@ for (const mobile of [false, true]) {
       const { ensureConversation } = await import("/views/composer.js");
       await ensureConversation();
     });
-    assert.deepEqual(created, { expert: "e_helper", cwd: "/workspace" });
+    assert.deepEqual(created, mobile ? { expert: "e_helper" } : { expert: "e_helper", cwd: "/workspace" });
     await page.reload();
     await page.waitForFunction(() => window.booted);
     assert.equal(await page.evaluate(() => S.current), "web:created", "创建后刷新仍打开该会话");
+  });
+}
+
+for (const mobile of [false, true]) {
+  test(`${mobile ? "触屏" : "桌面"}：仓库草稿的更多设置可切换分支和创建工作树`, async t => {
+    const { page } = await fixture(t, { mobile, feishu: true, bootstrap: { user: { id: "u1", role: "admin", files: true } } });
+    let branch = "main";
+    const switches = [];
+    await page.route("**/api/dirs/git?*", route => {
+      const dir = new URL(route.request().url()).searchParams.get("path");
+      return route.fulfill({ json: dir === "/workspace/repo"
+        ? { eligible: true, repoRoot: dir, branch, branches: ["main", "topic"] }
+        : { eligible: false } });
+    });
+    await page.route("**/api/dirs/git-switch", route => {
+      const body = route.request().postDataJSON();
+      switches.push(body);
+      branch = body.branch;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.locator(".side-top .new-chat").click();
+    const pick = dir => page.evaluate(async dir => (await import("/views/conv-actions.js")).setDraftDirectory(dir), dir);
+    const more = page.locator(".ctx-bar").getByRole("button", { name: "更多设置" });
+    await pick("/workspace/repo");
+    await more.click();
+    const panel = page.getByRole("dialog", { name: "更多设置" });
+    const toggle = panel.getByRole("switch", { name: "新建工作树" });
+    const select = panel.getByRole("combobox", { name: "分支", exact: true });
+    await select.selectOption("topic");
+    await page.waitForFunction(() => document.querySelector(".draft-git-branch select")?.value === "topic" && !document.querySelector(".draft-git-branch select")?.disabled);
+    assert.deepEqual(switches, [{ path: "/workspace/repo", branch: "topic" }]);
+    await toggle.click();
+    await panel.getByRole("combobox", { name: "基线分支" }).selectOption("main");
+    await panel.getByRole("textbox").fill("feat/isolated");
+    assert.equal(switches.length, 1);
+    const rect = await panel.boundingBox();
+    assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= page.viewportSize().width && rect.y + rect.height <= page.viewportSize().height);
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    assert.equal(await more.evaluate(el => el === document.activeElement), true);
+    await more.click();
+    assert.equal(await panel.getByRole("textbox").inputValue(), "feat/isolated");
+    assert.equal(await panel.getByRole("combobox").inputValue(), "main");
+    await page.keyboard.press("Escape");
+    if (mobile) {
+      await pick("/workspace/plain");
+      await more.waitFor({ state: "hidden" });
+    } else {
+      let created;
+      await page.route("**/api/conversations", route => {
+        created = route.request().postDataJSON();
+        return route.fulfill({ json: { key: "web:created", agent: "codex", cwd: "/workspace/wt" } });
+      });
+      await page.evaluate(async () => (await import("/views/composer.js")).ensureConversation());
+      assert.equal(created.cwd, "/workspace/repo");
+      assert.deepEqual(created.worktree, { baseBranch: "main", branch: "feat/isolated" });
+      assert.equal(await more.count(), 0);
+    }
   });
 }
 
@@ -630,12 +747,12 @@ for (const mobile of [false, true]) {
     assert.equal(await project.isVisible(), true);
     await page.locator(".confirm-dialog").waitFor({ state: "detached" });
     failDelete(false);
-    await page.evaluate(() => { S.draftCwd = "/workspace/project-a/nested"; S.draftCwdPicked = true; });
+    await page.evaluate(() => { S.draftCwd = "/workspace/project-a/nested"; });
     await openDelete();
     await page.locator(".confirm-dialog").getByRole("button", { name: "删除项目", exact: true }).click();
     await project.waitFor({ state: "detached" });
     assert.equal(getDeletes(), 2);
-    assert.deepEqual(await page.evaluate(() => [S.current, S.draftCwd, S.draftCwdPicked]), [null, null, false]);
+    assert.deepEqual(await page.evaluate(() => [S.current, S.draftCwd]), [null, null]);
     assert.equal(await page.locator('[data-key="web:a"]').count(), 0);
     assert.equal(await page.locator('[data-dir="/workspace/project-b"]').isVisible(), true);
     assert.equal(await page.locator('[data-dir="/workspace"]').isVisible(), true);
@@ -720,9 +837,9 @@ for (const mobile of [false, true]) {
       window.renderSidebar();
     });
     assert.equal(await header.locator(".dot.ask").count(), 1, "待处理状态汇总到分组标题");
-    const beforeIcon = await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, S.draftCwdPicked]);
+    const beforeIcon = await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd]);
     await group.locator(".bot-channel").click();
-    assert.deepEqual(await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, S.draftCwdPicked]), beforeIcon, "点击渠道标识不创建草稿");
+    assert.deepEqual(await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd]), beforeIcon, "点击渠道标识不创建草稿");
     assert.equal(await header.getAttribute("aria-expanded"), "false", "点击渠道标识不展开分组");
     await page.reload();
     await page.waitForFunction(() => window.booted);
@@ -793,9 +910,9 @@ for (const mobile of [false, true]) {
     assert.equal(await chats.nth(2).evaluate((el) => el.classList.contains("active")), true);
     await header.click();
     assert.equal(await chats.count(), 0, "当前会话所在分组也能折叠");
-    const beforeIcon = await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, S.draftCwdPicked]);
+    const beforeIcon = await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd]);
     await bot.locator(".bot-channel").click();
-    assert.deepEqual(await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, S.draftCwdPicked]), beforeIcon, "点击渠道标识不创建草稿");
+    assert.deepEqual(await page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd]), beforeIcon, "点击渠道标识不创建草稿");
     assert.equal(await header.getAttribute("aria-expanded"), "false");
     assert.equal(await page.locator(".modal").count(), 0);
     await page.locator('[data-bot="empty"] .conv-item.proj').click();

@@ -81,26 +81,21 @@ export async function probeWorktree(cwd: string): Promise<WorktreeProbe> {
   if (!resolved) return { eligible: false, reason: "目录不存在或不在工作区之内" };
   const repo = await findMainRepo(resolved);
   if (!repo.repo) return { eligible: false, ...(repo.reason ? { reason: repo.reason } : {}) };
-  try {
-    if (fs.realpathSync(repo.mainRoot) === fs.realpathSync(config().workspaceRoot)) {
-      return { eligible: false, reason: "工作区根目录本身就是 Git 仓库，请把项目放到子目录里再使用隔离工作树" };
-    }
-  } catch {
-    return { eligible: false, reason: "无法访问仓库目录" };
-  }
-  const head = await run(repo.mainRoot, ["rev-parse", "--verify", "-q", "HEAD"], 1024);
-  if (head.code !== 0) return { eligible: false, repoRoot: repo.mainRoot, reason: "这个仓库还没有提交，先提交一次再创建隔离工作树" };
-  const [status, listed] = await Promise.all([
-    gitStatus(repo.root).catch(() => null),
-    gitBranches(repo.mainRoot).catch(() => ({ branches: [], truncated: false })),
+  const [head, branch, listed] = await Promise.all([
+    run(repo.root, ["rev-parse", "--verify", "-q", "HEAD"], 1024),
+    run(repo.root, ["symbolic-ref", "--quiet", "--short", "HEAD"], 1024),
+    gitBranches(repo.root),
   ]);
-  const localBranches = listed.branches.filter((b) => !b.remote).slice(0, 30).map((b) => b.name);
+  const reason = repo.mainRoot === config().workspaceRoot
+    ? "工作区根目录本身就是 Git 仓库，请把项目放到子目录里再使用隔离工作树"
+    : head.code !== 0 ? "这个仓库还没有提交，先提交一次再创建隔离工作树" : undefined;
   return {
-    eligible: true,
+    eligible: !reason,
+    reason,
     repoRoot: repo.mainRoot,
-    branch: status?.branch ?? null,
-    head: status?.head ?? head.stdout.trim().slice(0, 7),
-    branches: localBranches,
+    branch: branch.code === 0 ? branch.stdout.trim() : null,
+    head: head.code === 0 ? head.stdout.trim().slice(0, 7) : null,
+    branches: listed.branches.map((b) => b.name),
   };
 }
 

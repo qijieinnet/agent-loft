@@ -210,7 +210,15 @@ export async function openSessions(all) {
   }
 }
 
-/** 目录选择器：一层层点进去选，也能手动输入。只能在 workspaceRoot 之内 */
+export function setDraftDirectory(dir) {
+  S.draftCwd = dir;
+  S.draftWorktree = false;
+  S.draftWorktreeBranch = "";
+  S.draftWorktreeBase = "";
+  preloadCommands();
+  renderEmpty();
+}
+
 /**
  * 选工作目录。pick 给了就是别处借用（定时任务的表单）：从 pick.current 开始，选好交给 pick.onPick，
  * 不动当前对话。
@@ -219,7 +227,7 @@ export async function changeCwd(pick) {
   // 还没发消息的新对话：只记下选择，创建会话时带过去
   const draft = !pick && !S.current;
   const conv = draft || pick ? null : S.convs.get(S.current);
-  const current = pick ? pick.current : draft ? (S.draftCwd ?? S.workspaceRoot ?? "") : (conv?.cwd ?? "");
+  const current = pick ? pick.current : draft ? (S.draftCwd ?? "") : (conv?.cwd ?? "");
   const goLabel = pick || draft ? "使用此目录" : "切换到此目录";
   let showHidden = localStorage.getItem("aim.cwdHidden") === "1";
   let listing = null;
@@ -287,11 +295,17 @@ export async function changeCwd(pick) {
   );
   const go = h("button", { class: "btn primary", disabled: true }, goLabel);
   const note = h("span", { class: "muted grow" }, pick ? "" : draft ? "发送第一条消息时在这个目录开会话" : "切换后开新会话");
+  const clear = draft && S.draftCwd ? h("button", {
+    type: "button", class: "btn", onclick: () => {
+      close();
+      if (!S.current) setDraftDirectory(null);
+    },
+  }, "改用专家目录") : null;
   const close = modal({
     title: pick || draft ? "选择工作目录" : "切换工作目录",
     className: "dir-picker",
     body,
-    foot: h("div", { class: "modal-foot", style: { alignItems: "center" } }, note, go),
+    foot: h("div", { class: "modal-foot", style: { alignItems: "center" } }, clear ?? note, go),
   });
 
   go.onclick = async () => {
@@ -301,17 +315,15 @@ export async function changeCwd(pick) {
       pick.onPick(listing.path);
       return;
     }
-    if (draft || !S.current) {
-      S.draftCwd = listing.path === listing.root ? null : listing.path;
-      S.draftCwdPicked = true;
-      preloadCommands();
-      if (!S.current) renderEmpty();
+    if (draft) {
+      if (!S.current) setDraftDirectory(listing.path);
       return;
     }
     await doAction("cd", listing.path);
   };
 
   function syncActions() {
+    if (clear) clear.disabled = creating || deleting;
     go.disabled = loading || creating || deleting || !listing || listing.path === current;
     newFolder.disabled = loading || creating || deleting || !listing;
     removeFolder.hidden = !listing?.rel;

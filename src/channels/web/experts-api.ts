@@ -13,6 +13,7 @@ import {
   EXPERT_ENGINES,
   EXPERT_LIMITS,
   EXPERT_TEMPLATES,
+  expertWorkspacePath,
   getExpert,
   expertTools,
   updateExpert,
@@ -75,6 +76,7 @@ function expertView(e: Expert, viewer: string) {
 /** 选专家时要的那点信息（bootstrap 里给，/api/experts/brief 刷新） */
 export function expertBrief(e: Expert) {
   return {
+    autoCwd: expertWorkspacePath(e.id, e.name),
     shared: e.shared === true,
     id: e.id,
     name: e.name,

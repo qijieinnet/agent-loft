@@ -4,6 +4,8 @@ export const S = {
   agents: [],
   bots: [],
   convs: new Map(),
+  resultReads: new Map(),
+  displayedResult: null,
   pending: new Map(),
   /** 侧栏菜单的显示和顺序，随账号保存；null 使用默认配置。 */
   sidebarNav: null,
@@ -21,10 +23,8 @@ export const S = {
   experts: [],
   /** 内置、自建和共享专家的展示顺序，随账号保存。 */
   expertOrder: [],
-  /** 新对话（还没发消息）选的工作目录，null 表示工作区根目录。顶部新建时继承最近会话的目录 */
+  /** 草稿显式选择的目录；null 在创建时使用当前专家的同名目录。 */
   draftCwd: null,
-  /** 这个新对话的目录是自己选的：换专家时不再改成专家的默认目录。建好会话后清掉 */
-  draftCwdPicked: false,
   /** 新对话是否开启 Git Worktree 并发隔离（建好会话后自动重置） */
   draftWorktree: false,
   draftWorktreeBranch: "",

@@ -2,7 +2,7 @@ import { fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { S, ui } from "../state.js";
 import { agentLabel } from "./sidebar.js";
-import { usableAgents } from "./topbar.js";
+import { currentCwd, usableAgents } from "./topbar.js";
 import { autosize, hideKeyboardForMenu, sendMessage, updateSendBtn } from "./composer.js";
 
 // ---------- 斜杠命令补全 ----------
@@ -29,10 +29,13 @@ export function currentAgentId() {
 
 function commandContext(agent = currentAgentId()) {
   const conv = S.current ? S.convs.get(S.current) : null;
-  const cwd = conv?.cwd ?? S.draftCwd ?? S.workspaceRoot ?? "";
+  const cwd = currentCwd();
   const query = new URLSearchParams({ channel: "web" });
   if (conv) query.set("key", conv.key);
-  else if (cwd) query.set("cwd", cwd);
+  else if (cwd) {
+    query.set("cwd", cwd);
+    if (!S.draftCwd) query.set("autoCwd", "1");
+  }
   return { cacheKey: JSON.stringify([agent, cwd]), url: `/api/agents/${agent}/commands?${query}` };
 }
 

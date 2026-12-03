@@ -13,7 +13,7 @@ import { parseCommand } from "../../core/commands.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type EventEnvelope } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
 import { weixinEvents } from "../weixin/events.js";
-import { getConversation } from "../../core/store.js";
+import { getConversation, updateConversation } from "../../core/store.js";
 import { findTask, taskEvents, taskPush } from "../../core/tasks.js";
 import { skillEvents } from "../../core/skills.js";
 import { expertEvents } from "../../core/experts.js";
@@ -555,6 +555,18 @@ function handleClientMessage(client: Client, raw: string): void {
         client.foreground = msg.foreground === true;
         client.pushEndpoint = typeof msg.pushEndpoint === "string" && msg.pushEndpoint.length <= 4096 ? msg.pushEndpoint : null;
         return;
+
+      case "read-result": {
+        const conv = getConversation(key);
+        const at = msg.at;
+        if (!conv?.resultAt || !canSeeKey(user, key) || typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0 || at > conv.resultAt) return;
+        const previous = conv.resultReadAt?.[user.id] ?? 0;
+        const receipt = { t: "result-read", key, at: Math.max(previous, at) };
+        if (at <= previous) return send(client, receipt);
+        updateConversation(key, { resultReadAt: { ...conv.resultReadAt, [user.id]: at } });
+        for (const peer of clients) if (peer.user.id === user.id) send(peer, receipt);
+        return;
+      }
 
       case "unsub":
         client.subs.delete(key);

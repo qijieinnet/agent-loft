@@ -158,6 +158,13 @@ button.conv-group:hover {
   color: var(--fg);
 }
 
+/* 子会话与文件夹名称对齐，分叉树和分页按钮也跟着缩进。 */
+.conv-list > .proj-child {
+  --project-indent: 26px;
+  margin-inline-start: var(--project-indent);
+  width: calc(100% - var(--project-indent));
+}
+
 /* 标题后面的小三角：朝下 = 展开，朝右 = 折叠 */
 .conv-item .caret {
   display: inline-grid;
@@ -349,6 +356,10 @@ button.conv-group:hover {
 
 .dot.ask {
   background: #f59f00;
+}
+
+.dot.unread {
+  background: var(--fg-faint);
 }
 
 @keyframes pulse {

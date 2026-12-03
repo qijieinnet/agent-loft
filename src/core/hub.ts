@@ -207,6 +207,7 @@ export type ConversationInfo = {
   usage?: UsageTotals;
   busy: boolean;
   activeAt: number;
+  resultAt?: number;
   /** 当前上下文已闲置过期；直接发消息会自动换新，打开历史本身不会续期。 */
   idleExpired: boolean;
   createdAt: number;
@@ -736,6 +737,7 @@ class Hub extends EventEmitter<{
       })(),
       busy: this.isBusy(key),
       activeAt: conv.activeAt,
+      ...(conv.resultAt ? { resultAt: conv.resultAt } : {}),
       idleExpired: !!(binding.sessionId || binding.forkFrom) && isExpired(conv),
       createdAt: conv.createdAt,
       ...(conv.worktree ? { worktree: conv.worktree } : {}),
@@ -907,7 +909,8 @@ class Hub extends EventEmitter<{
           const footer = parts.join("　");
           const tag = this.takeTurnTag(key);
           const silent = !!tag?.smart && isSilentReply(result.text);
-          const at = Date.now();
+          const at = Math.max(Date.now(), (getConversation(key)?.resultAt ?? 0) + 1);
+          if (!silent) updateConversation(key, { resultAt: at });
           this.emitEvent(key, {
             type: "result",
             text: result.text,
@@ -1629,6 +1632,7 @@ class Hub extends EventEmitter<{
     const next = this.nextWeixinConversation(conv);
     this.clearFullPermission(next.key);
     updateAgentBinding(next.key, next.agent, { sessionId: undefined, forkFrom: undefined, pastSessions: undefined, taskResults: undefined, model: model || undefined, effort: undefined, fastModel: undefined });
+    if (next.resultAt) updateConversation(next.key, { resultAt: undefined, resultReadAt: undefined });
     this.emitEvent(next.key, { type: "meta" });
     const runtime = await this.runtimeNow(next.key);
     return `已开新会话（${this.label(conv.agent)}，模型 ${runtime.model ?? "默认"}${

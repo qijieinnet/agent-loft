@@ -1,6 +1,6 @@
 // 工作区面板的接口：/api/conversations/<key>/<workspace-… | git-…>。都不经过授权卡：是用户自己点的操作。
 //
-// 一律按会话定位，不接受前端传的目录：调用方（api.ts）已经核对过能看这条会话，这里再看账号开没开通面板。
+// 会话接口一律按会话定位，不接受前端传的目录：调用方（api.ts）已经核对过能看这条会话，这里再看账号开没开通面板。
 // 路径都是相对路径：workspace-* 相对会话的工作目录，git-* 相对仓库根目录。
 import fs from "node:fs";
 import path from "node:path";
@@ -27,7 +27,7 @@ import {
 } from "../../core/git.js";
 import { resolveRepoSearchFile, searchRepo } from "../../core/repo-search.js";
 import { hub } from "../../core/hub.js";
-import { listRepoWorktrees, mergeWorktree, removeWorktree, worktreeStatus } from "../../core/worktree.js";
+import { findMainRepo, listRepoWorktrees, mergeWorktree, removeWorktree, worktreeStatus } from "../../core/worktree.js";
 import { revertTurn, turnFileDiff, turnState } from "../../core/turn-changes.js";
 import { listConversations, type Conversation } from "../../core/store.js";
 import { canUseFiles, canUseGitRemote, type User } from "../../core/users.js";
@@ -137,6 +137,20 @@ async function gitAction(res: ServerResponse, op: () => Promise<unknown>): Promi
     if (err instanceof GitError) sendJson(res, err.status, { error: err.message, ...err.extra });
     else throw err;
   }
+}
+
+/** 新会话草稿还没有会话 ID，按已选工作区目录执行。 */
+export async function switchDraftBranch(req: IncomingMessage, res: ServerResponse, user: User): Promise<void> {
+  if (!canUseFiles(user)) throw new HttpError(403, "没有使用工作区的权限");
+  const { path: dir, branch } = await readJsonBody<{ path?: unknown; branch?: unknown }>(req);
+  const cwd = typeof dir === "string" && dir && workspaceDir(dir);
+  if (!cwd) throw new HttpError(400, "请选择工作区内的目录");
+  const repo = await findMainRepo(cwd);
+  if (!repo.repo) throw new HttpError(404, repo.reason ?? "当前目录不是 Git 仓库");
+  await gitAction(res, async () => {
+    assertIdle(repo.root);
+    await gitSwitch(repo.root, branch);
+  });
 }
 
 export async function handleWorkspaceApi(req: IncomingMessage, res: ServerResponse, url: URL, sub: string, conv: Conversation, user: User): Promise<boolean> {

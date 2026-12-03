@@ -1,3 +1,4 @@
+import { draftGitButton } from "./draft-git.js";
 import { openModelPicker } from "./composer-models.js";
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
@@ -8,7 +9,7 @@ import { convExpert, expertChoices, expertIcon, findExpert } from "./experts.js"
 import { closeMenu, modal, placePopover, showMenu, showPopover, submenuButton } from "../lib/overlay.js";
 import { openConversation } from "./messages.js";
 import { openSchedule } from "./schedule.js";
-import { changeCwd, deleteConv, doAction, forkConversation, handoffConversation, newConversationFrom, openPermissionPicker, renameConv, switchAgent } from "./conv-actions.js";
+import { changeCwd, setDraftDirectory, deleteConv, doAction, forkConversation, handoffConversation, newConversationFrom, openPermissionPicker, renameConv, switchAgent } from "./conv-actions.js";
 import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERMISSIONS } from "../lib/permission.js";
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
@@ -316,7 +317,7 @@ export function baseName(p) {
 
 export function currentCwd() {
   const c = S.current ? S.convs.get(S.current) : null;
-  return c ? c.cwd : (S.draftCwd ?? S.workspaceRoot ?? "");
+  return c ? c.cwd : (S.draftCwd ?? findExpert(S.draftExpert)?.autoCwd ?? S.workspaceRoot ?? "");
 }
 
 /**
@@ -442,8 +443,16 @@ export function renderContext() {
   fill(
     ui.ctxBar,
     // 只能联网的专家不碰文件，不显示工作目录
-    expert?.access === "web" ? null : h("button", { class: "ctx-item", title: `工作目录：${cwd}\n点击切换`, onclick: () => changeCwd() }, icon("folder"), h("span", { class: "label" }, baseName(cwd) || "选择目录")),
+    expert?.access === "web" ? null : h("button", { class: "ctx-item ctx-dir", title: `${!c && !S.draftCwd ? "自动使用专家目录" : "工作目录"}：${cwd}\n点击切换`, onclick: () => changeCwd() }, icon("folder"), h("span", { class: "label" }, baseName(cwd) || "选择目录")),
+    !c && S.draftCwd && expert?.access !== "web" ? h("button", {
+      type: "button", class: "ctx-item ctx-dir-clear", title: "清除工作目录，改用专家目录", "aria-label": "清除工作目录",
+      onclick: () => {
+        setDraftDirectory(null);
+        ui.ctxBar.querySelector(".ctx-dir")?.focus();
+      },
+    }, icon("x")) : null,
     agentEl,
+    draftGitButton(!S.current && !S.view && S.user?.files && S.draftAgent && expert?.access !== "web" ? cwd : null),
   );
   updateCtxVisibility();
   syncCall();
