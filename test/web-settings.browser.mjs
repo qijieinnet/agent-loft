@@ -362,6 +362,45 @@ test("跨实例配对码仅在签发后显示，生成后展示中转状态", as
   assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 0);
 });
 
+test("在窄屏上配对 Cloudflare 中转、更新和移除服务令牌", async (t) => {
+  const { page } = await fixture(t, 390, "dark");
+  const url = "https://relay.example.test";
+  const state = { mode: "off", pending: 0, conflicts: [], peers: [], accessConfigured: false };
+  const writes = [];
+  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: state }));
+  await page.route("**/api/account/memory/sync/*", (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    Object.assign(state, { url, mode: "client", accessConfigured: !!body.access });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.getByText("跨实例同步", { exact: true }).click();
+  await page.getByLabel("中转地址").fill(url);
+  await page.getByLabel("中转实例配对码").fill("test-code");
+  const accessToggle = page.locator("summary").filter({ hasText: "Cloudflare Access" });
+  await accessToggle.click();
+  await page.getByLabel("Client ID").fill("first");
+  await page.getByRole("button", { name: "连接中转" }).click();
+  assert.equal(writes.length, 0);
+  assert.equal(await page.getByLabel("Client Secret").getAttribute("type"), "password");
+  await page.getByLabel("Client Secret").fill("first-secret");
+  await page.getByLabel("Client Secret").press("Enter");
+  await page.getByText("已连接中转", { exact: true }).waitFor();
+  assert.deepEqual(writes[0], { url, code: "test-code", access: { clientId: "first", clientSecret: "first-secret" } });
+  await accessToggle.click();
+  assert.equal(await page.getByLabel("Client Secret").inputValue(), "");
+  await page.getByLabel("Client ID").fill("second");
+  await page.getByLabel("Client Secret").fill("second-secret");
+  await page.getByRole("button", { name: "保存服务令牌" }).click();
+  await page.getByRole("button", { name: "保存服务令牌" }).waitFor({ state: "hidden" });
+  assert.deepEqual(writes[1], { access: { clientId: "second", clientSecret: "second-secret" } });
+  await accessToggle.click();
+  assert.equal(await page.locator(".settings-body").evaluate((el) => el.scrollWidth > el.clientWidth + 1), false);
+  await page.getByRole("button", { name: "移除服务令牌" }).click();
+  await page.getByText("Cloudflare Access 服务令牌（未配置）", { exact: true }).waitFor();
+  assert.deepEqual(writes[2], { access: null });
+});
+
 test("系统升级在重启期间收到 502，重连确认运行版本后显示成功", async (t) => {
   const { page } = await fixture(t, 1280, "light", "admin");
   let posts = 0;

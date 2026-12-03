@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { authenticate, issueInvite, join, redeem, revoke, servePull, servePush, status, syncNow } from "../../core/memory-sync.js";
+import { authenticate, issueInvite, join, redeem, revoke, servePull, servePush, status, syncNow, updateAccess } from "../../core/memory-sync.js";
 import { resolveConflict, type Change } from "../../core/memory-sync-store.js";
 import { hub } from "../../core/hub.js";
 import { readJsonBody, sendJson, HttpError } from "./http.js";
@@ -29,7 +29,8 @@ export async function syncApi(req: IncomingMessage, res: ServerResponse, path: s
     } else {
       const b = await readJsonBody(req);
       if (action === "invite") return sendJson(res, 200, issueInvite(user));
-      if (action === "join") await join(user, String(b.url), String(b.code));
+      if (action === "join") await join(user, String(b.url), String(b.code), b.access);
+      else if (action === "access") updateAccess(user, b.access);
       else if (action === "revoke") revoke(user, String(b.device));
       else if (action === "resolve") resolveConflict(user, String(b.gid), b.choices as string[], String(b.text));
       else if (action !== "now") throw new HttpError(404, "同步操作不存在");

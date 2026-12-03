@@ -156,3 +156,66 @@ test("a stale offline edit cannot change the text a user restores from trash", (
   assert.equal(mem.listMemoryItems(relay, "trash")[0]!.text, "kept in trash");
   assert.equal(mem.restoreMemoryItem(relay, before.id).text, "kept in trash");
 });
+
+test("client sends Access credentials on the three relay paths and rotates them without re-pairing", async (t) => {
+  const { join, status, syncNow, updateAccess } = await import("../src/core/memory-sync.js");
+  const owner = users.createUser({ name: "access-client", password: "password-1" }).id;
+  const relay = users.createUser({ name: "access-relay", password: "password-2" }).id;
+  const url = "https://relay.example.test/prefix";
+  const first = { clientId: "client-id.access", clientSecret: "test-secret" };
+  const next = { clientId: "second-id.access", clientSecret: "rotated-secret" };
+  let expected: typeof first | null = first;
+  let redirect = false;
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
+    const action = target.slice((url + "/api/services/memory-sync/v1/").length);
+    assert.equal(target, url + "/api/services/memory-sync/v1/" + action);
+    assert.equal(init.redirect, "manual");
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("CF-Access-Client-Id"), expected?.clientId ?? null);
+    assert.equal(headers.get("CF-Access-Client-Secret"), expected?.clientSecret ?? null);
+    requests.push(action);
+    if (redirect) return new Response(null, { status: 302, headers: { location: "https://login.example.test/" } });
+    const body = JSON.parse(String(init.body));
+    if (action === "pair") {
+      assert.equal(headers.has("authorization"), false);
+      return Response.json(redeem(body.code, body.device));
+    }
+    const peer = authenticate(headers.get("authorization")!.slice(7))!;
+    assert.equal(peer.user_id, relay);
+    if (action === "pull") return Response.json(sync.feed(relay, body.cursor));
+    assert.equal(action, "push");
+    sync.acceptPush(relay, peer.device, body.changes);
+    return Response.json({ ok: true });
+  });
+
+  const { code } = issueInvite(relay);
+  await assert.rejects(join(owner, url, code, { clientId: first.clientId }), /Client Secret/);
+  assert.deepEqual(requests, []);
+  redirect = true;
+  await assert.rejects(join(owner, url, code, first), /Cloudflare Access/);
+  assert.equal(status(owner).accessConfigured, false);
+  redirect = false;
+  mem.addMemoryItem(owner, "through Access", "user");
+  await join(owner, url, code, first);
+  await syncNow(owner);
+  assert.deepEqual(new Set(requests), new Set(["pair", "push", "pull"]));
+  assert.ok(status(owner).accessConfigured);
+  assert.ok(!JSON.stringify(status(owner)).includes(first.clientSecret));
+  assert.equal(mem.readMemory(relay).items[0]?.text, "through Access");
+  assert.throws(() => updateAccess(relay, next));
+  assert.throws(() => updateAccess(owner, undefined));
+  await assert.rejects(join(owner, "https://another.test", code), /已经配置/);
+  updateAccess(owner, next);
+  expected = next;
+  await syncNow(owner);
+  await join(owner, url, issueInvite(relay).code); // retry with saved credentials
+  expected = null;
+  updateAccess(owner, null);
+  await syncNow(owner);
+  assert.equal(status(owner).accessConfigured, false);
+  assert.equal(requests.at(-1), "pull");
+  updateAccess(owner, first);
+  sync.removeSyncAccount(owner);
+  assert.equal(status(owner).accessConfigured, false);
+});

@@ -428,7 +428,7 @@ function validateDocument(d: Document) {
 
 export function removeSyncAccount(u: string) {
   transaction(() => {
-    for (const t of ["sync_account", "sync_invite", "sync_peer", "sync_dirty", "sync_flight", "sync_map", "sync_doc", "sync_receipt"])
+    for (const t of ["sync_account", "sync_access", "sync_invite", "sync_peer", "sync_dirty", "sync_flight", "sync_map", "sync_doc", "sync_receipt"])
       sql(`DELETE FROM ${t} WHERE user_id=?`).run(u);
   });
 }

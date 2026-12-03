@@ -101,6 +101,7 @@ import {
 import { canSeeConv, pushOwnedBy, sessionVisibleTo } from "./access.js";
 import { clampLimit, dirsOf, inDir, pageOf, parseCursor, recentPageOf, searchConvs } from "./conv-pages.js";
 import { clientIp, cookies, HttpError, isHttps, readBody, readJsonBody, SECURITY_HEADERS, sendJson, setServerTiming } from "./http.js";
+import { MEMORY_SYNC_V1, SERVICE_API_ROOT } from "../../core/service-paths.js";
 import { syncApi } from "./memory-sync-api.js";
 import { pushSessionId } from "./auth.js";
 import { handleTasksApi } from "./tasks-api.js";
@@ -645,9 +646,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const p = url.pathname;
   const ip = clientIp(req);
   if (/^\/api\/(?:bots(?:\/|$)|bot-)/.test(p)) throw new HttpError(404, "接口已移除");
+  if (p === SERVICE_API_ROOT || p.startsWith(SERVICE_API_ROOT + "/")) {
+    if (p === MEMORY_SYNC_V1 + "/pair" || p === MEMORY_SYNC_V1 + "/push" || p === MEMORY_SYNC_V1 + "/pull") return syncApi(req, res, p);
+    throw new HttpError(404, "服务接口不存在");
+  }
   const user = currentUser(req);
-
-  if (p.startsWith("/api/memory-sync/v1/")) return syncApi(req,res,p);
 
   // ----- 无需登录 -----
   if (p === "/api/me" && method === "GET") {

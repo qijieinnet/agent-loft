@@ -816,6 +816,19 @@ body:has(.settings) > :is(.overlay, .menu) {
   gap: 8px;
   margin-top: 8px;
 }
+.sync-group {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sync-group + .sync-group {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.sync-access > summary { cursor: pointer; font-weight: 600; }
+.sync-access[open] > * + * { margin-top: 10px; }
 .memory-item > .grow {
   flex: 1;
   min-width: 0;

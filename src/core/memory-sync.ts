@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { sql, transaction } from "./db.js";
+import { MEMORY_SYNC_V1 } from "./service-paths.js";
 import { getUser } from "./users.js";
 import {
   acceptPush,
@@ -67,17 +68,49 @@ function endpoint(raw: string) {
   return url.origin + url.pathname.replace(/\/$/, "");
 }
 
+type AccessToken = { clientId: string; clientSecret: string };
+
+function parseAccess(value: unknown): AccessToken | null {
+  if (value === null) return null;
+  const token = value as Partial<AccessToken> | undefined;
+  const valid = (s: unknown): s is string => typeof s === "string" && /^[!-~]{1,1024}$/.test(s) && s.trim() === s;
+  if (!valid(token?.clientId) || !valid(token?.clientSecret)) throw new Error("请填写有效的 Client ID 和 Client Secret");
+  return { clientId: token.clientId, clientSecret: token.clientSecret };
+}
+
+function savedAccess(u: string) {
+  return sql("SELECT client_id AS clientId, client_secret AS clientSecret FROM sync_access WHERE user_id=?").get(u) as AccessToken | undefined;
+}
+
+function storeAccess(u: string, access: AccessToken | null) {
+  if (access) sql("INSERT OR REPLACE INTO sync_access(user_id,client_id,client_secret) VALUES(?,?,?)").run(u, access.clientId, access.clientSecret);
+  else sql("DELETE FROM sync_access WHERE user_id=?").run(u);
+}
+
+export function updateAccess(u: string, value: unknown) {
+  if (!account(u)?.url || joining.has(u)) throw new Error("请在中转配对完成后修改服务令牌");
+  storeAccess(u, parseAccess(value));
+}
+
 const maxBytes = 64 * 1024 * 1024;
-async function post(url: string, path: string, body: unknown, token?: string) {
-  const response = await fetch(url + "/api/memory-sync/v1/" + path, {
+async function post(url: string, path: string, body: unknown, access?: AccessToken | null, token?: string) {
+  const response = await fetch(url + MEMORY_SYNC_V1 + "/" + path, {
     method: "POST",
-    redirect: "error",
-    headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+    redirect: "manual",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...(access ? { "CF-Access-Client-Id": access.clientId, "CF-Access-Client-Secret": access.clientSecret } : {}),
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(45_000),
   });
-  if (!response.ok) {
+  const redirected = response.status >= 300 && response.status < 400;
+  const html = response.headers.get("content-type")?.toLowerCase().includes("text/html");
+  if (!response.ok || html) {
     await response.body?.cancel();
+    if (redirected || html)
+      throw new Error(`中转返回跳转或网页（HTTP ${response.status}），请检查中转地址及同步路径的 Cloudflare Access 服务策略和令牌`);
     throw new Error(`中转返回 HTTP ${response.status}`);
   }
   const data: Buffer[] = [];
@@ -91,20 +124,22 @@ async function post(url: string, path: string, body: unknown, token?: string) {
 }
 
 const joining = new Set<string>();
-export async function join(u: string, address: string, code: string) {
+export async function join(u: string, address: string, code: string, accessValue?: unknown) {
   const url = endpoint(address);
   const old = account(u);
   if ((old && old.url !== url) || joining.has(u)) throw new Error("此账号已经配置同步");
+  const access = accessValue === undefined ? savedAccess(u) : parseAccess(accessValue);
   const device = old?.device ?? randomId();
   joining.add(u);
   try {
-    const result = await post(url, "pair", { code: code.trim(), device });
+    const result = await post(url, "pair", { code: code.trim(), device }, access);
     if (result.version !== 1 || typeof result.token !== "string" || !/^[a-f0-9]{64}$/.test(result.token)) throw new Error("配对响应无效");
     if (!active(u)) throw new Error("账号不可用");
     if (typeof result.relay !== "string" || !idPattern.test(result.relay)) throw new Error("无效中转标识");
     if (old && old.relay !== result.relay) throw new Error("配对码属于其他账号或中转实例");
     transaction(() => {
       if (!old) activate(u, device, url, result.token as string);
+      if (accessValue !== undefined) storeAccess(u, access ?? null);
       sql("UPDATE sync_account SET relay=?,token=?,error=NULL WHERE user_id=?").run(result.relay as string, result.token as string, u);
     });
   } finally {
@@ -118,6 +153,7 @@ export function status(u: string) {
     device: a?.device,
     mode: a ? (a.url ? "client" : "relay") : "off",
     url: a?.url,
+    accessConfigured: !!sql("SELECT 1 FROM sync_access WHERE user_id=?").get(u),
     lastSync: a?.last_sync,
     error: a?.error,
     pending: Number(sql("SELECT count(*) AS n FROM sync_dirty WHERE user_id=?").get(u)?.n),
@@ -153,14 +189,15 @@ async function exchange(u: string) {
   }
   let cursor = a.cursor;
   do {
+    const access = savedAccess(u);
     const batch = preparePush(u);
     if (batch.length) {
-      const ack = await post(a.url, "push", { changes: batch }, a.token);
+      const ack = await post(a.url, "push", { changes: batch }, access, a.token);
       if (!current()) return;
       if (ack.ok !== true) throw new Error("中转未确认写入");
       acknowledge(u, batch);
     }
-    const page = await post(a.url, "pull", { cursor }, a.token);
+    const page = await post(a.url, "pull", { cursor }, access, a.token);
     if (!current()) return;
     if (
       !Array.isArray(page.docs) ||

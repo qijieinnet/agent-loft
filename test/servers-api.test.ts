@@ -51,6 +51,25 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     assert.equal((await put(admin, { servers: { list: [{ url: base }] } })).status, 400);
   });
 
+  await t.test("统一服务路径只接受同步操作，独立校验配对和实例凭据", async () => {
+    const root = "/api/services/memory-sync/v1";
+    const invite = await json<{ code: string }>(call("/api/account/memory/sync/invite", alice, {}));
+    const pair = { code: invite.code, device: crypto.randomBytes(16).toString("hex") };
+    assert.equal((await call("/api/services/account/memory/sync/invite", alice, {})).status, 404);
+    assert.equal((await call(root + "/other/pair", alice, pair)).status, 404);
+    assert.equal((await call("/api/memory-sync/v1/pair", alice, pair)).status, 404);
+    assert.equal((await call(root + "/pull", alice, { cursor: 0 })).status, 401);
+    const paired = await call(root + "/pair", "", pair);
+    assert.equal(paired.status, 200);
+    const { token } = (await paired.json()) as { token: string };
+    for (const [action, body] of [["push", { changes: [] }], ["pull", { cursor: 0 }]] as const) {
+      const res = await fetch(base + root + "/" + action, {
+        method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200, action);
+    }
+  });
+
   await t.test("HTML 随嵌入授权更新 CSP，禁嵌时带 DENY，HTML 不使用旧的 304", async () => {
     const before = await fetch(base);
     assert.equal(before.headers.get("x-frame-options"), "DENY");
