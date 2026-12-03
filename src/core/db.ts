@@ -333,6 +333,23 @@ export function closeDatabaseForTest(): void {
   db = null;
 }
 
+/** 以只读模式打开外部 SQLite 库（用于直读引擎本地会话库，不打 ExperimentalWarning，不改动原库）。 */
+export function openReadOnlyDatabase(file: string): DatabaseSync | undefined {
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    const { DatabaseSync } = loadSqlite();
+    const opened = new DatabaseSync(file, { readOnly: true });
+    try {
+      opened.exec("PRAGMA busy_timeout = 1000");
+    } catch {
+      // 只读连接在部分环境下可能拒绝执行 pragma，忽略即可
+    }
+    return opened;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---------- 导入升级前的 JSON ----------
 //
 // 每个文件导入一次：导入和「导入过了」的标记在同一个事务里，中途崩了下次重来不会重复。

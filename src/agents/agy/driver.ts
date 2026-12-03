@@ -1,5 +1,6 @@
 import { listAcpSessions, readAcpHistory } from "../acp/history.js";
-import { savedCards } from "./history.js";
+import { flushAcpShutdowns } from "../acp/protocol.js";
+import { listLocalSessions, localSessionExists, localSessionTitle, readLocalHistory, savedCards } from "./history.js";
 import { readCatalog } from "./catalog.js";
 import { config } from "../../core/config.js";
 import type { AgentDriver, AgentEvents, AgentSession, InteractionHost, SessionOptions } from "../../core/types.js";
@@ -19,14 +20,21 @@ export class AgyDriver implements AgentDriver {
   readonly capabilities = { effort: true, fork: false, cost: false, streaming: true };
 
   async start() {}
-  async stop() {}
+  async stop() { await flushAcpShutdowns(); }
   createSession(opts: SessionOptions, events: AgentEvents, host: InteractionHost) {
     return new AgySession(opts, events, host);
   }
-  listSessions(cwd?: string, limit = 10) { return sessions(cwd, limit); }
-  async sessionExists(id: string) { return (await sessions(undefined, 1, id)).length > 0; }
+  async listSessions(cwd?: string, limit = 10) {
+    return listLocalSessions(cwd, limit) ?? sessions(cwd, limit);
+  }
+  async sessionExists(id: string) {
+    if (localSessionExists(id)) return true;
+    return (await sessions(undefined, 1, id)).length > 0;
+  }
   async readHistory(id: string, cwd: string) {
     const cards = savedCards(config().agents.agy.owner, id);
+    const local = readLocalHistory(id, cards);
+    if (local !== undefined) return local;
     return withConnection(cwd, conn => readAcpHistory(conn, id, cwd, cards));
   }
   listModels(session: AgentSession) { return (session as AgySession).listModels(); }
@@ -35,6 +43,8 @@ export class AgyDriver implements AgentDriver {
     return [...(await readCatalog()).commands, { name: "steer", args: "<补充内容>", description: "向正在运行的 AGY 补充指令", builtin: true }];
   }
   async sessionTitle(id: string, cwd: string) {
+    const local = localSessionTitle(id);
+    if (local.found) return local.title;
     const title = (await sessions(cwd, 1, id))[0]?.title;
     return title && title !== "未命名会话" ? title : undefined;
   }

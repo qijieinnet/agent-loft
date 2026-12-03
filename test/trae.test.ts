@@ -148,3 +148,89 @@ test("TRAE 启动失败会结束当前轮，立即关闭也能收尾", { timeout
     await session.dispose();
   }
 });
+
+test("TRAE 直读本地 state_5.sqlite 与 thread_history_1.sqlite，不启动 CLI 进程", async () => {
+  const traeDir = path.join(root, "trae-cli");
+  const proj = path.join(root, "proj-trae");
+  const sid = "01a23b5a-4975-7990-a812-83ec5ac23916";
+  fs.mkdirSync(traeDir, { recursive: true });
+  fs.mkdirSync(proj, { recursive: true });
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+
+  const stateDb = new DatabaseSync(path.join(traeDir, "state_5.sqlite"));
+  stateDb.exec(`CREATE TABLE threads (
+    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, name TEXT,
+    preview TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL, updated_at_ms INTEGER
+  )`);
+  stateDb.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    sid, proj, "修一下加载慢<agent-loft-context>\n隐藏\n</agent-loft-context>", null, "", 0, 1796292377, 1796292377418,
+  );
+  stateDb.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    "archived-thread-1", proj, "已归档", null, "", 1, 1796292378, 1796292378000,
+  );
+  stateDb.close();
+
+  const histDb = new DatabaseSync(path.join(traeDir, "thread_history_1.sqlite"));
+  histDb.exec(`
+    CREATE TABLE thread_turns (
+      thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
+      started_at INTEGER, completed_at INTEGER
+    );
+    CREATE TABLE thread_items (
+      thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
+      rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+      completed_at_ms INTEGER, item_type TEXT NOT NULL, item_json TEXT NOT NULL
+    );
+  `);
+  histDb.prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)").run(sid, "turn-1", 1, 1796292300, 1796292377);
+  const addItem = histDb.prepare("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+  addItem.run(sid, "turn-1", "i1", 10, 1796292301000, 1796292301000, "userMessage", JSON.stringify({
+    type: "userMessage", content: [{ type: "text", text: "修一下加载慢" }, { type: "text", text: "<agent-loft-context>\n隐藏\n</agent-loft-context>" }, { type: "localImage", path: "/tmp/a.png" }],
+  }));
+  addItem.run(sid, "turn-1", "i2", 20, 1796292302000, 1796292302000, "reasoning", JSON.stringify({
+    type: "reasoning", summary: [], content: ["Check sqlite storage first"],
+  }));
+  addItem.run(sid, "turn-1", "i3", 30, 1796292303000, 1796292303000, "commandExecution", JSON.stringify({
+    type: "commandExecution", command: "npm test",
+  }));
+  addItem.run(sid, "turn-1", "i4", 40, 1796292304000, 1796292304000, "fileChange", JSON.stringify({
+    type: "fileChange", changes: [{ path: "src/agents/trae/history.ts" }],
+  }));
+  addItem.run(sid, "turn-1", "i5", 50, 1796292305000, 1796292305000, "agentMessage", JSON.stringify({
+    type: "agentMessage", text: "已经改成直读 SQLite。", phase: null,
+  }));
+  histDb.close();
+
+  const prevDir = process.env.TRAE_CLI_HOME;
+  const prevPath = config().agents.trae.path;
+  process.env.TRAE_CLI_HOME = traeDir;
+  const cfg = structuredClone(config());
+  cfg.agents.trae.path = path.join(root, "must-not-spawn-trae");
+  saveConfig(cfg);
+  const driver = new TraeDriver();
+  try {
+    const listed = await driver.listSessions(proj, 10);
+    assert.deepEqual(listed, [{ id: sid, title: "修一下加载慢", cwd: proj, updatedAt: 1796292377418 }]);
+    assert.equal(await driver.sessionExists(sid, proj), true);
+
+    const history = await driver.readHistory(sid, proj);
+    assert.equal(history.length, 2);
+    assert.equal(history[0]?.role, "user");
+    assert.equal(history[0]?.text, "修一下加载慢\n📎 图片");
+    assert.equal(history[1]?.role, "assistant");
+    assert.equal(history[1]?.text, "已经改成直读 SQLite。");
+    assert.deepEqual(history[1]?.steps, [
+      "💭 Check sqlite storage first",
+      "🔧 npm test",
+      "📝 src/agents/trae/history.ts",
+    ]);
+  } finally {
+    await driver.stop();
+    if (prevDir === undefined) delete process.env.TRAE_CLI_HOME;
+    else process.env.TRAE_CLI_HOME = prevDir;
+    const restore = structuredClone(config());
+    restore.agents.trae.path = prevPath;
+    saveConfig(restore);
+  }
+});

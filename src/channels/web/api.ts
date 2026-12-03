@@ -239,9 +239,9 @@ function serveUpload(res: ServerResponse, user: User, requested: string, downloa
 
 /** 每条会话 agent 回复的全文（从 agent 记录里读，比较慢）：缓存一会儿，一屏好几张图不用每张都读一遍 */
 const replyTextCache = new Map<string, { at: number; text: string }>();
+const replyTextInflight = new Map<string, Promise<string>>();
 
-async function historyReplyText(key: string): Promise<string> {
-  const messages = await hub.history(key);
+function cacheReplyText(key: string, messages: { role: string; text: string }[]): string {
   const text = messages.filter((m) => m.role === "assistant").map((m) => m.text).join("\n");
   replyTextCache.delete(key);
   replyTextCache.set(key, { at: Date.now(), text });
@@ -251,6 +251,19 @@ async function historyReplyText(key: string): Promise<string> {
     replyTextCache.delete(k);
   }
   return text;
+}
+
+function historyReplyText(key: string): Promise<string> {
+  const existing = replyTextInflight.get(key);
+  if (existing) return existing;
+  const job = hub
+    .history(key)
+    .then((messages) => cacheReplyText(key, messages))
+    .finally(() => {
+      if (replyTextInflight.get(key) === job) replyTextInflight.delete(key);
+    });
+  replyTextInflight.set(key, job);
+  return job;
 }
 
 /** 这条会话的 agent 回复里写没写过这个路径。缓存里没有、缓存又不是刚读的，就重读一次再说 */
@@ -1260,6 +1273,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           messages = messages.slice(0, lastUser);
         }
       }
+      cacheReplyText(key, messages);
       setServerTiming(res, { read: readMs, total: performance.now() - startedAt });
       sendJson(res, 200, {
         info: hub.info(key),

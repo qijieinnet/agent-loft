@@ -3,7 +3,7 @@ import { after, test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AgentEvents, InteractionOutcome, InteractionSpec, UserInput } from "../src/core/types.js";
 
 function deferred<T>() {
@@ -256,4 +256,80 @@ test("ACP tool updates retain titles, omit repeated progress and bound the chang
   assert.equal(progress.step(done), undefined);
   assert.deepEqual(todosOf({ sessionUpdate: "plan", entries: [{ content: "Review", status: "completed" }] }), [{ content: "Review", status: "completed" }]);
   assert.equal(contextOf({ sessionUpdate: "usage_update", used: 8, size: 0 }), undefined);
+});
+
+test("AGY 直读本地 transcript_full.jsonl 与 conversation_summaries.db，不启动 CLI 进程", async () => {
+  const agyDir = path.join(root, "agy-data");
+  const sid = "3fb6c965-d443-4a05-872d-89560decdf40";
+  const proj = path.join(root, "proj-agy");
+  fs.mkdirSync(proj, { recursive: true });
+  const logsDir = path.join(agyDir, "brain", sid, ".system_generated", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const db = new DatabaseSync(path.join(agyDir, "conversation_summaries.db"));
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+    last_modified_time TEXT NOT NULL, workspace_uris TEXT NOT NULL,
+    parent_conversation_id TEXT NOT NULL DEFAULT ''
+  )`);
+  const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)");
+  insert.run(sid, "加速历史加载", "2026-12-03T12:30:00Z", JSON.stringify([pathToFileURL(proj).href, pathToFileURL(path.join(root, ".agent-loft/data/uploads/web%3A1")).href]), "");
+  insert.run("subagent-11111111", "子任务", "2026-12-03T12:31:00Z", JSON.stringify([pathToFileURL(proj).href]), sid);
+  db.close();
+
+  const lines = [
+    JSON.stringify({
+      step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-03T12:27:39Z",
+      content: "<USER_REQUEST>\n看一下代码<agent-loft-context>\n隐藏上下文\n</agent-loft-context>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>",
+    }),
+    JSON.stringify({
+      step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-03T12:27:45Z",
+      thinking: "Inspecting local storage",
+      tool_calls: [
+        { name: "update_steps", args: { steps: [{ title: "读代码", status: "done" }, { title: "写测试", status: "in_progress" }] } },
+        { name: "run_command", args: { CommandLine: "\"git status\"", toolSummary: "\"Git status\"" } },
+        { name: "ask_question", args: { questions: [{ question: "怎么改？", options: ["(Recommended) 直读本地", "只加缓存"], is_multi_select: false }] } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, source: "MODEL", type: "GENERIC", content: "OK" }),
+    JSON.stringify({ step_index: 3, source: "MODEL", type: "GENERIC", content: "clean" }),
+    JSON.stringify({ step_index: 4, source: "MODEL", type: "GENERIC", content: "Created At: 2026-12-03T20:27:50+08:00\nCompleted At: 2026-12-03T20:27:55+08:00\nA1: (Recommended) 直读本地" }),
+    JSON.stringify({ step_index: 5, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-03T12:28:00Z", content: "已完成优化。" }),
+    "{broken-trailing-line",
+  ];
+  fs.writeFileSync(path.join(logsDir, "transcript_full.jsonl"), lines.join("\n"));
+
+  const prevDir = process.env.AGY_APP_DATA_DIR;
+  const prevPath = config().agents.agy.path;
+  process.env.AGY_APP_DATA_DIR = agyDir;
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = path.join(root, "must-not-spawn-agy");
+  saveConfig(cfg);
+  try {
+    const listed = await driver.listSessions(proj, 10);
+    assert.deepEqual(listed.map(s => [s.id, s.title, s.cwd]), [[sid, "加速历史加载", proj]]);
+    assert.equal(await driver.sessionExists(sid), true);
+    assert.equal(await driver.sessionTitle(sid, proj), "加速历史加载");
+
+    const history = await driver.readHistory(sid, proj);
+    assert.equal(history.length, 4);
+    assert.equal(history[0]?.role, "user");
+    assert.equal(history[0]?.text, "看一下代码");
+    assert.equal(history[1]?.role, "assistant");
+    assert.equal(history[1]?.segment, true);
+    assert.deepEqual(history[1]?.todos, [{ content: "读代码", status: "completed" }, { content: "写测试", status: "in_progress" }]);
+    assert.ok(history[1]?.steps?.some(s => s.includes("Inspecting local storage")));
+    assert.ok(history[1]?.steps?.some(s => s.includes("Git status")));
+    assert.equal(history[2]?.role, "question");
+    assert.deepEqual(history[2]?.question?.selections, [[0]]);
+    assert.equal(history[2]?.question?.skipped, false);
+    assert.equal(history[3]?.role, "assistant");
+    assert.equal(history[3]?.text, "已完成优化。");
+  } finally {
+    if (prevDir === undefined) delete process.env.AGY_APP_DATA_DIR;
+    else process.env.AGY_APP_DATA_DIR = prevDir;
+    const restore = structuredClone(config());
+    restore.agents.agy.path = prevPath;
+    saveConfig(restore);
+  }
 });

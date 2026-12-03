@@ -1531,16 +1531,19 @@ class Hub extends EventEmitter<{
 
   /** 旧会话的记录，一个会话一段。不带 anchor：它们已经不是当前会话，不能从这里回退或分叉 */
   private async pastHistory(conv: Conversation, ids: string[] = agentBinding(conv).pastSessions ?? []): Promise<HistoryMessage[][]> {
+    if (ids.length === 0) return [];
     const driver = this.requireDriver(conv);
-    const out: HistoryMessage[][] = [];
-    for (const id of ids) {
-      try {
-        out.push(attachFooters(id, await driver.readHistory(id, conv.cwd)).map(({ anchor: _anchor, ...m }) => m));
-      } catch (err) {
-        console.error(`[历史] 读取旧会话 ${id} 失败:`, err);
-      }
-    }
-    return out;
+    const segments = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          return attachFooters(id, await driver.readHistory(id, conv.cwd)).map(({ anchor: _anchor, ...m }) => m);
+        } catch (err) {
+          console.error(`[历史] 读取旧会话 ${id} 失败:`, err);
+          return null;
+        }
+      }),
+    );
+    return segments.filter((s): s is HistoryMessage[] => s !== null);
   }
 
   /** msg：页面上那条消息的编号和收到时是否排队（见 send 里的 shown） */
@@ -2332,14 +2335,16 @@ class Hub extends EventEmitter<{
     const others = parked && sessionId ? [...pastSessions, sessionId] : pastSessions;
     if (!main && !others.length) return [];
     const driver = this.requireDriver(conv);
-    const past = await this.pastHistory(conv, others);
-    if (!main) return past.flat();
-    try {
-      return mergeSessionHistory(past, attachFooters(main, await driver.readHistory(main, conv.cwd)));
-    } catch (err) {
-      console.error(`[历史] 读取 ${key} 失败:`, err);
-      return past.flat();
-    }
+    if (!main) return (await this.pastHistory(conv, others)).flat();
+    const [past, mainMessages] = await Promise.all([
+      this.pastHistory(conv, others),
+      driver.readHistory(main, conv.cwd).catch((err) => {
+        console.error(`[历史] 读取 ${key} 失败:`, err);
+        return null;
+      }),
+    ]);
+    if (!mainMessages) return past.flat();
+    return mergeSessionHistory(past, attachFooters(main, mainMessages));
   }
 
   // ---------- 对外的操作：都经过 serial() ----------
