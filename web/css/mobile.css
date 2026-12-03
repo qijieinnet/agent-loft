@@ -211,4 +211,16 @@
   .settings-body {
     padding: 12px;
   }
+  .engine-tabs {
+    flex-wrap: nowrap;
+    width: auto;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .engine-tabs::-webkit-scrollbar { display: none; }
+  .engine-tabs button {
+    min-height: 36px;
+    padding: 0 12px;
+  }
 }

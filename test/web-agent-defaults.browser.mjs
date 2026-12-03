@@ -82,7 +82,7 @@ for (const width of [390, 1280]) {
       if (role === "admin") {
         const tabs = page.getByRole("tablist", { name: "选择引擎" });
         await tabs.waitFor();
-        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "TRAE 企业版", "Claude Code", "WorkBuddy", "dsh（DeepSeek）"]);
+        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
         await tabs.getByRole("tab", { name: "pi", selected: true }).press("ArrowRight");
         assert.equal(await tabs.getByRole("tab", { name: "Codex" }).evaluate(el => document.activeElement === el), true);
         assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);

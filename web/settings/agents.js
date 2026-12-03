@@ -9,7 +9,7 @@ import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
 
-const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", trae: "TRAE 企业版", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）" };
+const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）", trae: "TRAE 企业版" };
 const ENGINES = Object.keys(ENGINE_LABEL);
 const WORKBUDDY_SITES = [
   ["workbuddy", "WorkBuddy（www.workbuddy.cn，用本机的 WorkBuddy 桌面版）"],

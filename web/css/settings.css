@@ -123,31 +123,79 @@ body:has(.settings) > :is(.overlay, .menu) {
 .settings-page .muted, .settings-page .field > small { color: var(--fg-soft); }
 .engine-tabs {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
-  overflow-x: auto;
+  width: fit-content;
+  max-width: 100%;
   padding: 4px;
-  border-bottom: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
 }
 .engine-tabs button {
   position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  min-height: 40px;
-  padding: 0 10px;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   color: var(--fg-soft);
+  transition:
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-.engine-tabs button:hover { background: var(--bg-hover); }
-.engine-tabs [aria-selected="true"] { color: var(--fg); }
-.engine-tabs [aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 6px 0;
-  border-block-end: 2px solid currentColor;
+.engine-tabs button:active { transform: scale(0.98); }
+@media (hover: hover) {
+  .engine-tabs button:hover:not([aria-selected="true"]) {
+    color: var(--fg);
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+  }
 }
-.engine-tabs .agent-icon svg { display: block; width: 18px; height: 18px; }
+.engine-tabs [aria-selected="true"] {
+  color: var(--fg);
+  font-weight: 600;
+  background: var(--bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
+}
+.engine-tabs .agent-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  opacity: 0.82;
+  transition: opacity 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.engine-tabs button:hover .agent-icon,
+.engine-tabs [aria-selected="true"] .agent-icon { opacity: 1; }
+.engine-tabs .agent-icon svg { display: block; width: 16px; height: 16px; }
+@media (prefers-color-scheme: dark) {
+  .engine-tabs {
+    background: var(--bg-side);
+    border-color: var(--border);
+  }
+  .engine-tabs [aria-selected="true"] {
+    background: var(--bg-input);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+}
+@media (prefers-color-scheme: dark) and (hover: hover) {
+  .engine-tabs button:hover:not([aria-selected="true"]) {
+    background: color-mix(in srgb, var(--bg-input) 55%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .engine-tabs button,
+  .engine-tabs .agent-icon { transition: none; }
+  .engine-tabs button:active { transform: none; }
+}
 .engine-model-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; }
 .engine-advanced summary { cursor: pointer; font-weight: 600; }
 .engine-advanced > .field { margin-top: 12px; }
@@ -156,7 +204,8 @@ body:has(.settings) > :is(.overlay, .menu) {
 .settings-sr { position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden; }
 .settings-header button:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 @media (forced-colors: active) {
-  .settings-nav-link[aria-current="page"] { outline: 2px solid Highlight; }
+  .settings-nav-link[aria-current="page"],
+  .engine-tabs [aria-selected="true"] { outline: 2px solid Highlight; }
 }
 
 /* 一页的内容，和一组一起保存的几节（Agent 页的 Claude Code + Codex） */
