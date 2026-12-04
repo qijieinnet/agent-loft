@@ -15,6 +15,7 @@ const pages = [
   ["weixin", "微信", "连接", "plug", "微信 扫码 重连 微信专家", () => import("./security.js"), "weixinTab"],
   ["bindings", "飞书", "连接", "plug", "生成绑定码 绑定飞书 配对个人账号", () => import("./security.js"), "bindingsTab"],
   ["feishu", "机器人管理", "连接", "feishu", "飞书机器人 Lark 机器人 配对请求 已配对 指令面板", () => import("./feishu.js"), "feishuTab", true],
+  ["links", "实例互联", "连接", "plug", "跨服务器 通道 实例通道 配对码 Cloudflare Access 中转 实例通信", () => import("./links.js"), "linksTab"],
   ["remote", "终端与桌面", "连接", "monitor", "网页终端 桌面 VNC Mac 屏幕共享", () => import("./general.js"), "remoteTab", true],
   ["servers", "服务器切换", "连接", "monitor", "切换服务器 允许被嵌入 iframe", () => import("./servers.js"), "serversTab", true],
   ["network", "网络访问", "连接", "plug", "局域网 监听地址 改端口", () => import("./general.js"), "networkTab", true],
@@ -54,8 +55,12 @@ export const sections = {
   skills: [["shared", "安装共享技能", "安装技能"], ["upload", "上传技能包", "导入技能"]],
   network: [["port", "监听端口", "改端口 端口号"], ["lan", "局域网访问", "允许局域网"]],
   servers: [["embed", "允许被嵌入", "嵌入授权"]],
+  links: [
+    ["outbound", "已连接的实例", "添加实例 连接通道 Cloudflare Access 服务令牌 测试连通"],
+    ["inbound", "允许其他实例连入", "配对码 生成配对码 已配对实例 能力授权"],
+  ],
   feishu: [["pair", "配对请求", "批准配对"], ["slash", "指令面板", "同步指令"]],
-  memory: [["sync", "跨实例同步", "配对码"], ["archive", "归档", "恢复归档"], ["trash", "回收站", "恢复删除"], ["data", "个人数据导入导出", "导入记忆 导出记忆"]],
+  memory: [["sync", "跨实例同步", "中转 通道"], ["archive", "归档", "恢复归档"], ["trash", "回收站", "恢复删除"], ["data", "个人数据导入导出", "导入记忆 导出记忆"]],
 };
 
 export function searchDirectory(pages, query) {

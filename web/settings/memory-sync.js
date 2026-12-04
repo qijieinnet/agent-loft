@@ -2,6 +2,7 @@ import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { confirmDialog } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
+import { ui } from "../state.js";
 import { field } from "./common.js";
 
 const path = "/api/account/memory/sync";
@@ -43,45 +44,38 @@ function form(title, fields, label, task, extraAction) {
   }, ...fields, error, row(submit, extraAction));
 }
 
-function accessFields(required) {
-  const attrs = { required, autocomplete: "off", spellcheck: "false", maxlength: 1024 };
-  const id = h("input", { ...attrs, type: "text", autocapitalize: "none" });
-  const secret = h("input", { ...attrs, type: "password" });
-  if (!required) {
-    const checkPair = () => { id.required = secret.required = !!(id.value || secret.value); };
-    id.oninput = secret.oninput = checkPair;
-  }
-  return {
-    fields: [
-      hint("中转域名开启 Cloudflare Access 时，给统一服务路径 /api/services/* 配置 Service Auth 策略，并选择对应的服务令牌。"),
-      field("Client ID", id), field("Client Secret", secret),
-    ],
-    value: () => id.value || secret.value ? { clientId: id.value.trim(), clientSecret: secret.value.trim() } : undefined,
-  };
+function goLinks(section = "") {
+  void ui.settings?.selectTab(section ? `links/${section}` : "links");
 }
 
-export async function showMemorySync(body, inviteCode = "") {
+export async function showMemorySync(body) {
   const refresh = () => showMemorySync(body);
   try {
     const state = await api(path);
     const parts = [];
     const group = (...children) => parts.push(h("div", { class: "sync-group" }, ...children));
+
     if (state.mode !== "off") {
+      const isClient = state.mode === "client";
       group(
-        h("h4", {}, state.url ? "已连接中转" : "本实例作为中转"),
-        state.url ? h("div", {}, state.url) : null,
-        hint(`最近同步 ${state.lastSync ? relTime(state.lastSync) : "尚未完成"} · 待发送 ${state.pending} · 冲突 ${state.conflicts.length}`),
+        h("h4", {}, isClient ? `已通过通道同步${state.linkName ? `（${state.linkName}）` : ""}` : "本实例作为中转"),
+        isClient && state.url ? h("div", {}, state.url) : null,
+        hint(
+          `最近同步 ${state.lastSync ? relTime(state.lastSync) : "尚未完成"} · 待发送 ${state.pending} · 冲突 ${state.conflicts.length}` +
+          (isClient ? "" : ` · 已接入实例 ${state.peers.length}`),
+        ),
         state.error ? h("div", { class: "error-text", role: "alert" }, state.error) : null,
         row(
           button("立即同步", async () => {
             try { await post("now"); } finally { await refresh(); }
           }),
+          button(isClient ? "管理实例通道" : "管理配对码与接入实例", () => goLinks(isClient ? "outbound" : "inbound")),
           button("重置同步模式", async () => {
             const sure = await confirmDialog({
               title: "重置同步模式？",
-              message: state.mode === "client"
-                ? "将断开与当前中转的连接，清除同步进度和已保存的服务令牌，本机已有的记忆和聊天记录不会删除。重置后可重新选择作为中转或连接其他中转。"
-                : "将退出中转模式，当前配对码和所有已配对实例的凭据都会失效，本机已有的记忆和聊天记录不会删除。重置后可重新作为中转或连接到其他中转。",
+              message: isClient
+                ? "将停止记忆同步并清除本地同步进度，本机记忆和聊天记录不会删除，「实例互联」里的通道与服务令牌也会保留。"
+                : "将退出记忆中转模式并清除同步进度，本机记忆和聊天记录不会删除，「实例互联」里已配对的实例通道会保留。",
               confirmText: "重置",
               danger: true,
             });
@@ -92,54 +86,54 @@ export async function showMemorySync(body, inviteCode = "") {
           }, "danger"),
         ),
       );
-    }
-    if (state.mode !== "client") {
-      const code = h("input", { readonly: true, value: inviteCode });
+      if (!isClient && state.peers.length) {
+        group(
+          h("h4", {}, "已授权记忆同步的连入实例"),
+          ...state.peers.map((peer) => h("div", { class: "list-item memory-item" },
+            h("div", { class: "grow" },
+              h("div", { class: "t" }, peer.name ? `${peer.name}（${peer.device.slice(0, 8)}）` : "实例 " + peer.device.slice(0, 8)),
+              h("div", { class: "s" }, peer.last_sync ? relTime(peer.last_sync) : "等待首次同步")))),
+        );
+      }
+    } else {
+      const links = state.availableLinks || [];
+      if (links.length) {
+        const select = h(
+          "select",
+          { "aria-label": "选择实例通道" },
+          ...links.map((l) => h("option", { value: l.id }, `${l.name}（${l.url}）`)),
+        );
+        group(
+          h("h4", {}, "通过实例通道同步"),
+          hint("选择一条已在「实例互联」配对好的通道作为记忆同步中转。"),
+          form("选择记忆同步通道", [field("中转通道", select)], "开始同步", async () => {
+            await post("connect", { linkId: select.value });
+            toast("已开始跨实例同步");
+            await refresh();
+          }, button("管理实例通道", () => goLinks("outbound"))),
+        );
+      } else {
+        group(
+          h("h4", {}, "通过实例通道同步"),
+          hint("还没有配置支持「记忆同步」的远端实例通道。先到「设置 → 连接 → 实例互联」配对中转实例，配置后可被多个跨实例功能复用。"),
+          row(button("前往配置实例通道", () => goLinks("outbound"), "primary")),
+        );
+      }
+
       group(
-        h("h4", {}, "邀请其他实例"),
-        hint("在另一台自己的实例上输入本机的 HTTPS 地址和配对码。配对后会交换双方已有和新增的个人档案、记忆、摘要及问答正文。"),
-        inviteCode ? field("一次性配对码", code) : null,
-        row(button("生成配对码", async () => {
-          const invite = await post("invite");
-          await showMemorySync(body, invite.code);
-        }), hint("配对码 10 分钟内有效")),
+        h("h4", {}, "将本实例作为中转"),
+        hint("如果其他实例要连到本机同步记忆，先启用中转模式，再到「实例互联」生成配对码给其他实例连接。"),
+        row(
+          button("设为记忆中转", async () => {
+            await post("relay");
+            toast("已设为记忆同步中转");
+            await refresh();
+          }),
+          button("前往生成配对码", () => goLinks("inbound")),
+        ),
       );
     }
-    if (state.mode === "off" || (state.mode === "client" && state.error)) {
-      const title = state.mode === "client" ? "重新配对" : "连接到中转实例";
-      const url = h("input", { type: "url", required: true, readonly: state.mode === "client", placeholder: "https://loft.example.com", value: state.url ?? "" });
-      const code = h("input", { required: true, autocomplete: "off", spellcheck: "false", autocapitalize: "none" });
-      const access = state.mode === "off" ? accessFields(false) : null;
-      group(h("h4", {}, title), form(title, [
-        field("中转地址", url),
-        field("中转实例配对码", code),
-        access && h("details", { class: "sync-access" }, h("summary", {}, "Cloudflare Access 服务令牌（可选）"), ...access.fields),
-      ], "连接中转", async () => {
-        await post("join", { url: url.value, code: code.value, access: access?.value() });
-        await refresh();
-      }));
-    }
-    if (state.mode === "client") {
-      const access = accessFields(true);
-      const title = "Cloudflare Access 服务令牌";
-      const save = async (value) => {
-        await post("access", { access: value });
-        toast(value ? "服务令牌已保存" : "服务令牌已移除");
-        await refresh();
-      };
-      group(h("details", { class: "sync-access" },
-        h("summary", {}, title + (state.accessConfigured ? "（已配置）" : "（未配置）")),
-        form(title, access.fields, "保存服务令牌", () => save(access.value()),
-          state.accessConfigured ? button("移除服务令牌", () => save(null)) : null),
-      ));
-    }
-    if (state.peers.length) {
-      group(h("h4", {}, "已配对实例"), ...state.peers.map((peer) => h("div", { class: "list-item memory-item" },
-        h("div", { class: "grow" }, h("div", { class: "t" }, "实例 " + peer.device.slice(0, 8)),
-          h("div", { class: "s" }, peer.last_sync ? relTime(peer.last_sync) : "等待首次同步")),
-        button("撤销凭据", async () => { await post("revoke", { device: peer.device }); await refresh(); }, "small danger"),
-      )));
-    }
+
     for (const conflict of state.conflicts) {
       const title = conflict.kind === "about" ? "「关于我」有并发修改" : "记忆有并发修改";
       const draft = h("textarea", { rows: 3 });
@@ -153,8 +147,8 @@ export async function showMemorySync(body, inviteCode = "") {
         await refresh();
       }));
     }
+
     fill(body, ...parts);
-    if (inviteCode) body.querySelector("input[readonly]")?.select();
   } catch (err) {
     fill(body, h("div", { class: "error-text", role: "alert" }, err.message));
   }

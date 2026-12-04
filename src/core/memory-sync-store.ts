@@ -24,6 +24,7 @@ export type Account = {
   user_id: string;
   device: string;
   relay: string | null;
+  link_id: string | null;
   url: string | null;
   token: string | null;
   cursor: number;
@@ -49,11 +50,11 @@ const columns = {
   summary: ["kind", "scope", "title", "text", "project", "from_ts", "to_ts", "updated_at"],
 };
 
-export function activate(u: string, device = randomId(), url: string | null = null, token: string | null = null) {
+export function activate(u: string, device = randomId(), linkId: string | null = null, relay: string | null = null) {
   transaction(() => {
     if (account(u)) throw new Error("该账号已配置同步");
     readMemory(u); // finish any legacy item migration before taking the initial inventory
-    sql("INSERT INTO sync_account(user_id,device,url,token) VALUES(?,?,?,?)").run(u, device, url, token);
+    sql("INSERT INTO sync_account(user_id,device,relay,link_id) VALUES(?,?,?,?)").run(u, device, relay, linkId);
     for (const kind of syncKinds) {
       const col = kind === "about" ? "data" : "id";
       const ownOnly = kind === "message" ? " AND conv_key NOT LIKE 'sync/%'" : kind === "summary" ? " AND scope NOT LIKE 'sync/%'" : "";
@@ -429,7 +430,7 @@ function validateDocument(d: Document) {
 
 export function removeSyncAccount(u: string) {
   transaction(() => {
-    for (const t of ["sync_account", "sync_access", "sync_invite", "sync_peer", "sync_dirty", "sync_flight", "sync_map", "sync_doc", "sync_receipt"])
+    for (const t of ["sync_account", "sync_dirty", "sync_flight", "sync_map", "sync_doc", "sync_receipt"])
       sql(`DELETE FROM ${t} WHERE user_id=?`).run(u);
   });
 }

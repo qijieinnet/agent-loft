@@ -347,85 +347,140 @@ for (const width of [390, 1280]) {
   });
 }
 
-test("跨实例配对码仅在签发后显示，生成后展示中转状态", async (t) => {
+test("实例互联配对码仅在签发后显示，记忆同步可直接启用中转并二次确认重置", async (t) => {
   const { page } = await fixture(t, 390, "light");
-  let mode = "off";
-  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: { mode, pending: 0, conflicts: [], peers: [] } }));
-  await page.route("**/api/account/memory/sync/invite", (route) => {
-    mode = "relay";
-    return route.fulfill({ json: { code: "local-test-pairing-code" } });
-  });
-  await page.getByText("跨实例同步", { exact: true }).click();
+  const linksState = {
+    selfName: "home-ubuntu",
+    availableScopes: [{ id: "memory-sync", label: "记忆同步", description: "同步记忆与聊天正文" }],
+    suggestedServers: [],
+    outbound: [],
+    inbound: [],
+  };
+  await page.route("**/api/account/links", (route) => route.fulfill({ json: linksState }));
+  await page.route("**/api/account/links/invite", (route) =>
+    route.fulfill({ json: { code: "local-test-pairing-code", scopes: ["memory-sync"] } }),
+  );
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("links"));
   await page.getByRole("button", { name: "生成配对码" }).click();
-  await page.getByText("本实例作为中转", { exact: true }).waitFor();
   assert.equal(await page.getByLabel("一次性配对码", { exact: true }).inputValue(), "local-test-pairing-code");
-  assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 0);
-});
 
-test("重置同步模式需要二次确认，确认后恢复为未配置状态", async (t) => {
-  const { page } = await fixture(t, 390, "light");
-  const state = { mode: "relay", pending: 0, conflicts: [], peers: [], accessConfigured: false };
+  const syncState = { mode: "off", pending: 0, conflicts: [], peers: [], availableLinks: [] };
   let resets = 0;
-  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: state }));
-  await page.route("**/api/account/memory/sync/reset", (route) => {
-    resets++;
-    state.mode = "off";
+  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: syncState }));
+  await page.route("**/api/account/memory/sync/relay", (route) => {
+    syncState.mode = "relay";
     return route.fulfill({ json: { ok: true } });
   });
-  await page.getByText("跨实例同步", { exact: true }).click();
+  await page.route("**/api/account/memory/sync/reset", (route) => {
+    resets++;
+    syncState.mode = "off";
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("memory/sync"));
+  await page.getByRole("button", { name: "设为记忆中转", exact: true }).click();
   await page.getByText("本实例作为中转", { exact: true }).waitFor();
-  assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 0);
   await page.getByRole("button", { name: "重置同步模式", exact: true }).click();
   const dialog = page.locator(".confirm-dialog");
   await dialog.getByText("重置同步模式？", { exact: true }).waitFor();
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(resets, 0);
-  assert.equal(await page.getByText("本实例作为中转", { exact: true }).count(), 1);
   await page.getByRole("button", { name: "重置同步模式", exact: true }).click();
   await dialog.getByRole("button", { name: "重置", exact: true }).click();
-  await page.getByText("连接到中转实例", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "设为记忆中转", exact: true }).waitFor();
   assert.equal(resets, 1);
-  assert.equal(await page.getByRole("button", { name: "连接中转" }).count(), 1);
-  assert.equal(await page.getByRole("button", { name: "重置同步模式" }).count(), 0);
 });
 
-test("在窄屏上配对 Cloudflare 中转、更新和移除服务令牌", async (t) => {
+test("在窄屏上通过实例互联配对 Cloudflare 通道、更新与移除服务令牌，并在记忆同步中选用该通道", async (t) => {
   const { page } = await fixture(t, 390, "dark");
   const url = "https://relay.example.test";
-  const state = { mode: "off", pending: 0, conflicts: [], peers: [], accessConfigured: false };
+  const linkId = "lnk_abcdef012345";
+  const linksState = {
+    selfName: "home-ubuntu",
+    availableScopes: [{ id: "memory-sync", label: "记忆同步", description: "同步记忆与聊天正文" }],
+    suggestedServers: [],
+    outbound: [],
+    inbound: [],
+  };
   const writes = [];
-  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: state }));
-  await page.route("**/api/account/memory/sync/*", (route) => {
+  await page.route("**/api/account/links", (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: linksState });
     const body = route.request().postDataJSON();
     writes.push(body);
-    Object.assign(state, { url, mode: "client", accessConfigured: !!body.access });
-    return route.fulfill({ json: { ok: true } });
+    linksState.outbound = [
+      {
+        id: linkId,
+        name: body.name || "relay.example.test",
+        url: body.url,
+        remoteDevice: "11".repeat(16),
+        scopes: ["memory-sync"],
+        accessConfigured: !!body.access,
+        createdAt: Date.now(),
+        lastUsed: Date.now(),
+        lastError: null,
+        usedBy: [],
+      },
+    ];
+    return route.fulfill({ json: { ok: true, link: linksState.outbound[0] } });
   });
-  await page.getByText("跨实例同步", { exact: true }).click();
-  await page.getByLabel("中转地址").fill(url);
-  await page.getByLabel("中转实例配对码").fill("test-code");
+  await page.route(`**/api/account/links/${linkId}`, (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    if ("access" in body) linksState.outbound[0].accessConfigured = !!body.access;
+    if (body.name) linksState.outbound[0].name = body.name;
+    return route.fulfill({ json: { ok: true, link: linksState.outbound[0] } });
+  });
+
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("links"));
+  await page.getByLabel("实例地址").fill(url);
+  await page.getByLabel("对方实例配对码").fill("test-code");
   const accessToggle = page.locator("summary").filter({ hasText: "Cloudflare Access" });
   await accessToggle.click();
   await page.getByLabel("Client ID").fill("first");
-  await page.getByRole("button", { name: "连接中转" }).click();
+  await page.getByRole("button", { name: "连接实例" }).click();
   assert.equal(writes.length, 0);
   assert.equal(await page.getByLabel("Client Secret").getAttribute("type"), "password");
   await page.getByLabel("Client Secret").fill("first-secret");
   await page.getByLabel("Client Secret").press("Enter");
-  await page.getByText("已连接中转", { exact: true }).waitFor();
+  await page.getByText("relay.example.test", { exact: true }).waitFor();
   assert.deepEqual(writes[0], { url, code: "test-code", access: { clientId: "first", clientSecret: "first-secret" } });
-  await accessToggle.click();
-  assert.equal(await page.getByLabel("Client Secret").inputValue(), "");
-  await page.getByLabel("Client ID").fill("second");
-  await page.getByLabel("Client Secret").fill("second-secret");
+
+  await page.locator("summary").filter({ hasText: "管理通道" }).click();
+  const cardAccessToggle = page.locator("summary").filter({ hasText: "Cloudflare Access 服务令牌（已配置）" });
+  await cardAccessToggle.click();
+  assert.equal(await page.getByLabel("Client Secret").first().inputValue(), "");
+  await page.getByLabel("Client ID").first().fill("second");
+  await page.getByLabel("Client Secret").first().fill("second-secret");
   await page.getByRole("button", { name: "保存服务令牌" }).click();
   await page.getByRole("button", { name: "保存服务令牌" }).waitFor({ state: "hidden" });
   assert.deepEqual(writes[1], { access: { clientId: "second", clientSecret: "second-secret" } });
-  await accessToggle.click();
+
+  await page.locator("summary").filter({ hasText: "管理通道" }).click();
+  await page.locator("summary").filter({ hasText: "Cloudflare Access 服务令牌（已配置）" }).click();
   assert.equal(await page.locator(".settings-body").evaluate((el) => el.scrollWidth > el.clientWidth + 1), false);
   await page.getByRole("button", { name: "移除服务令牌" }).click();
+  await page.locator("summary").filter({ hasText: "管理通道" }).click();
   await page.getByText("Cloudflare Access 服务令牌（未配置）", { exact: true }).waitFor();
   assert.deepEqual(writes[2], { access: null });
+
+  // Verify Memory Sync picks up the configured channel
+  const syncState = {
+    mode: "off",
+    pending: 0,
+    conflicts: [],
+    peers: [],
+    availableLinks: [{ id: linkId, name: "relay.example.test", url, accessConfigured: false }],
+  };
+  let connectedLinkId = null;
+  await page.route("**/api/account/memory/sync", (route) => route.fulfill({ json: syncState }));
+  await page.route("**/api/account/memory/sync/connect", (route) => {
+    connectedLinkId = route.request().postDataJSON().linkId;
+    Object.assign(syncState, { mode: "client", linkId, linkName: "relay.example.test", url });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("memory/sync"));
+  await page.getByRole("button", { name: "开始同步" }).click();
+  await page.getByText("已通过通道同步（relay.example.test）", { exact: true }).waitFor();
+  assert.equal(connectedLinkId, linkId);
 });
 
 test("系统升级在重启期间收到 502，重连确认运行版本后显示成功", async (t) => {

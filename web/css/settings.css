@@ -878,6 +878,41 @@ body:has(.settings) > :is(.overlay, .menu) {
 }
 .sync-access > summary { cursor: pointer; font-weight: 600; }
 .sync-access[open] > * + * { margin-top: 10px; }
+.link-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.link-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.14));
+  color: var(--muted);
+}
+.link-badge.active {
+  color: var(--fg);
+  border: 1px solid var(--border);
+}
+.link-scopes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.link-scope-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.link-suggestions {
+  display: grid;
+  gap: 6px;
+}
 .memory-item > .grow {
   flex: 1;
   min-width: 0;

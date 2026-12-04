@@ -639,6 +639,8 @@ function renderItem(item) {
   switch (item.type) {
     case "user": {
       const origin = item.origin && item.origin.channel !== "web" && item.origin.channel !== "voice" ? `来自${item.origin.name ?? item.origin.channel}` : "";
+      const canRewind = !!(S.convs.get(S.current)?.canRewind && (item.anchor || item.id));
+      const hasActions = !!(item.text || canRewind);
       return h(
         "div",
         { class: "msg-user-group" },
@@ -647,10 +649,12 @@ function renderItem(item) {
         renderUserFiles(item.files),
         item.text ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, item.text)) : null,
         (item.queueEl = item.queued ? queueNote(item, "queued") : null),
-        h("div", { class: "user-actions", hidden: item.queued },
-          item.text ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(item.text) }, icon("copy")) : null,
-          editButton(item),
-        ),
+        hasActions
+          ? h("div", { class: "user-actions", hidden: item.queued },
+              item.text ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(item.text) }, icon("copy")) : null,
+              canRewind ? editButton(item) : null,
+            )
+          : null,
       );
     }
     case "ai":

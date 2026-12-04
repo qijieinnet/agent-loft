@@ -10,7 +10,8 @@ const mem = await import("../src/core/memory.js");
 const chats = await import("../src/core/chat-history.js");
 const sums = await import("../src/core/memory-summaries.js");
 const sync = await import("../src/core/memory-sync-store.js");
-const { issueInvite, redeem, authenticate, revoke } = await import("../src/core/memory-sync.js");
+const { connectLink, enableRelay, reset, servePull, servePush, status, syncNow } = await import("../src/core/memory-sync.js");
+const links = await import("../src/core/instance-links.js");
 const users = await import("../src/core/users.js");
 
 test("offline replicas merge, replay, redact deletions and search full source-owned chats", () => {
@@ -100,13 +101,14 @@ test("offline replicas merge, replay, redact deletions and search full source-ow
 
 test("one-time pairing binds an account, revocation stops a credential", () => {
   const u = users.createUser({ name: "sync-owner", password: "password-1" });
-  const { code } = issueInvite(u.id);
+  const { code } = links.issueLinkInvite(u.id);
   const device = sync.randomId();
-  const { token } = redeem(code, device);
-  assert.deepEqual({ ...authenticate(token) }, { user_id: u.id, device });
-  assert.throws(() => redeem(code, sync.randomId()));
-  revoke(u.id, device);
-  assert.equal(authenticate(token), undefined);
+  const { token } = links.redeemLinkInvite(code, device, "home-box");
+  const authed = links.authenticatePeer(token, "memory-sync");
+  assert.deepEqual(authed, { user_id: u.id, device, name: "home-box", scopes: ["memory-sync"] });
+  assert.throws(() => links.redeemLinkInvite(code, sync.randomId()));
+  links.revokeInboundPeer(u.id, device);
+  assert.equal(links.authenticatePeer(token, "memory-sync"), undefined);
 });
 
 test("loss of an acknowledgement followed by a second offline edit replays exactly the first operation", () => {
@@ -157,8 +159,7 @@ test("a stale offline edit cannot change the text a user restores from trash", (
   assert.equal(mem.restoreMemoryItem(relay, before.id).text, "kept in trash");
 });
 
-test("client sends Access credentials on the three relay paths and rotates them without re-pairing", async (t) => {
-  const { join, status, syncNow, updateAccess } = await import("../src/core/memory-sync.js");
+test("memory-sync uses instance-link channel with Cloudflare Access and rotates credentials without re-pairing", async (t) => {
   const owner = users.createUser({ name: "access-client", password: "password-1" }).id;
   const relay = users.createUser({ name: "access-relay", password: "password-2" }).id;
   const url = "https://relay.example.test/prefix";
@@ -168,94 +169,97 @@ test("client sends Access credentials on the three relay paths and rotates them 
   let redirect = false;
   const requests: string[] = [];
   t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
-    const action = target.slice((url + "/api/services/memory-sync/v1/").length);
-    assert.equal(target, url + "/api/services/memory-sync/v1/" + action);
+    assert.ok(target.startsWith(url + "/api/services/"));
+    const sub = target.slice((url + "/api/services/").length);
     assert.equal(init.redirect, "manual");
     const headers = new Headers(init.headers);
     assert.equal(headers.get("CF-Access-Client-Id"), expected?.clientId ?? null);
     assert.equal(headers.get("CF-Access-Client-Secret"), expected?.clientSecret ?? null);
-    requests.push(action);
+    requests.push(sub);
     if (redirect) return new Response(null, { status: 302, headers: { location: "https://login.example.test/" } });
     const body = JSON.parse(String(init.body));
-    if (action === "pair") {
+    if (sub === "link/v1/pair") {
       assert.equal(headers.has("authorization"), false);
-      return Response.json(redeem(body.code, body.device));
+      return Response.json(links.redeemLinkInvite(body.code, body.device, body.name));
     }
-    const peer = authenticate(headers.get("authorization")!.slice(7))!;
+    const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
     assert.equal(peer.user_id, relay);
-    if (action === "pull") return Response.json(sync.feed(relay, body.cursor));
-    assert.equal(action, "push");
-    sync.acceptPush(relay, peer.device, body.changes);
+    if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
+    assert.equal(sub, "memory-sync/v1/push");
+    servePush(peer, body.changes);
     return Response.json({ ok: true });
   });
 
-  const { code } = issueInvite(relay);
-  await assert.rejects(join(owner, url, code, { clientId: first.clientId }), /Client Secret/);
+  enableRelay(relay);
+  const { code } = links.issueLinkInvite(relay);
+  await assert.rejects(links.createOutboundLink(owner, { url, code, access: { clientId: first.clientId } }), /Client Secret/);
   assert.deepEqual(requests, []);
   redirect = true;
-  await assert.rejects(join(owner, url, code, first), /Cloudflare Access/);
-  assert.equal(status(owner).accessConfigured, false);
+  await assert.rejects(links.createOutboundLink(owner, { url, code, access: first }), /Cloudflare Access/);
+  assert.equal(links.listOutboundLinks(owner).length, 0);
   redirect = false;
+
   mem.addMemoryItem(owner, "through Access", "user");
-  await join(owner, url, code, first);
+  const link = await links.createOutboundLink(owner, { url, code, access: first });
+  connectLink(owner, link.id);
   await syncNow(owner);
-  assert.deepEqual(new Set(requests), new Set(["pair", "push", "pull"]));
+  assert.deepEqual(new Set(requests), new Set(["link/v1/pair", "memory-sync/v1/push", "memory-sync/v1/pull"]));
   assert.ok(status(owner).accessConfigured);
   assert.ok(!JSON.stringify(status(owner)).includes(first.clientSecret));
   assert.equal(mem.readMemory(relay).items[0]?.text, "through Access");
-  assert.throws(() => updateAccess(relay, next));
-  assert.throws(() => updateAccess(owner, undefined));
-  await assert.rejects(join(owner, "https://another.test", code), /已经配置/);
-  updateAccess(owner, next);
+
+  links.updateOutboundLink(owner, link.id, { access: next });
   expected = next;
   await syncNow(owner);
-  await join(owner, url, issueInvite(relay).code); // retry with saved credentials
+  await links.repairOutboundLink(owner, link.id, { code: links.issueLinkInvite(relay).code });
   expected = null;
-  updateAccess(owner, null);
+  links.updateOutboundLink(owner, link.id, { access: null });
   await syncNow(owner);
   assert.equal(status(owner).accessConfigured, false);
-  assert.equal(requests.at(-1), "pull");
-  updateAccess(owner, first);
-  sync.removeSyncAccount(owner);
-  assert.equal(status(owner).accessConfigured, false);
+  assert.equal(requests.at(-1), "memory-sync/v1/pull");
 });
 
-test("reset clears relay/client mode, invalidates invites and peers, preserves local data and allows re-pairing cleanly", async (t) => {
-  const { join, reset, status, syncNow } = await import("../src/core/memory-sync.js");
+test("reset clears memory-sync mode while preserving channels and local data, and switching channels works cleanly", async (t) => {
   const relayA = users.createUser({ name: "reset-relay-a", password: "password-1" }).id;
   const relayB = users.createUser({ name: "reset-relay-b", password: "password-2" }).id;
   const node = users.createUser({ name: "reset-node", password: "password-3" }).id;
 
-  // 1) Accidental relay activation -> reset -> returns to off and invalidates invite & peer
-  const invite1 = issueInvite(node);
-  const { token: oldPeerToken } = redeem(invite1.code, sync.randomId());
-  const invite2 = issueInvite(node);
+  // Relay guard: paired peer cannot push/pull until relay mode is enabled.
+  const preInvite = links.issueLinkInvite(node);
+  const preRedeem = links.redeemLinkInvite(preInvite.code, sync.randomId());
+  const prePeer = links.authenticatePeer(preRedeem.token, "memory-sync")!;
+  assert.throws(() => servePull(prePeer, 0), /未启用记忆同步中转模式/);
+
+  enableRelay(node);
   assert.equal(status(node).mode, "relay");
-  assert.ok(authenticate(oldPeerToken));
+  assert.deepEqual(servePull(prePeer, 0), { docs: [], cursor: 0 });
   reset(node);
   assert.equal(status(node).mode, "off");
-  assert.equal(authenticate(oldPeerToken), undefined);
-  assert.throws(() => redeem(invite2.code, sync.randomId()));
+  // Underlying channel peer stays intact after resetting memory-sync mode.
+  assert.ok(links.authenticatePeer(preRedeem.token, "memory-sync"));
+  assert.throws(() => servePull(prePeer, 0), /未启用记忆同步中转模式/);
 
-  // 2) Join relayA, pull remote message & summary, then reset and join relayB without hitting origin validation errors
   const urlA = "https://relay-a.example.test";
   const urlB = "https://relay-b.example.test";
   const relays = new Map([
     [urlA, relayA],
     [urlB, relayB],
   ]);
+  enableRelay(relayA);
+  enableRelay(relayB);
+
   t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
-    const match = [...relays.entries()].find(([prefix]) => target.startsWith(prefix + "/api/services/memory-sync/v1/"));
+    const match = [...relays.entries()].find(([prefix]) => target.startsWith(prefix + "/api/services/"));
     assert.ok(match, "unexpected fetch url: " + target);
     const [prefix, relayUser] = match;
-    const action = target.slice((prefix + "/api/services/memory-sync/v1/").length);
+    const sub = target.slice((prefix + "/api/services/").length);
     const body = JSON.parse(String(init.body));
-    if (action === "pair") return Response.json(redeem(body.code, body.device));
+    if (sub === "link/v1/pair") return Response.json(links.redeemLinkInvite(body.code, body.device, body.name));
     const headers = new Headers(init.headers);
-    const peer = authenticate(headers.get("authorization")!.slice(7))!;
+    const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
     assert.equal(peer.user_id, relayUser);
-    if (action === "pull") return Response.json(sync.feed(relayUser, body.cursor));
-    sync.acceptPush(relayUser, peer.device, body.changes);
+    if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
+    servePush(peer, body.changes);
     return Response.json({ ok: true });
   });
 
@@ -265,7 +269,17 @@ test("reset clears relay/client mode, invalidates invites and peers, preserves l
   mem.addMemoryItem(node, "local on node", "user");
   chats.appendRecords(node, [{ k: "web:local-node", a: "claude", r: "u", t: "localchatonnode", ts: 20 }]);
 
-  await join(node, urlA, issueInvite(relayA).code, { clientId: "id-a", clientSecret: "sec-a" });
+  const linkA = await links.createOutboundLink(node, {
+    url: urlA,
+    code: links.issueLinkInvite(relayA).code,
+    access: { clientId: "id-a", clientSecret: "sec-a" },
+  });
+  const linkB = await links.createOutboundLink(node, {
+    url: urlB,
+    code: links.issueLinkInvite(relayB).code,
+  });
+
+  connectLink(node, linkA.id);
   await syncNow(node);
   assert.equal(status(node).mode, "client");
   assert.equal(status(node).accessConfigured, true);
@@ -274,14 +288,16 @@ test("reset clears relay/client mode, invalidates invites and peers, preserves l
   reset(node);
   assert.equal(status(node).mode, "off");
   assert.equal(status(node).url, undefined);
-  assert.equal(status(node).accessConfigured, false);
+  // Both channels remain configured in instance-links!
+  assert.equal(links.listOutboundLinks(node).length, 2);
+  assert.equal(links.getOutboundLink(node, linkA.id)!.accessConfigured, true);
   // Local data and previously synced copies are preserved locally.
   assert.equal(mem.readMemory(node).items.length, 2);
   assert.equal(chats.searchHistory(node, "remotechatfromA").length, 1);
   assert.equal(chats.searchHistory(node, "localchatonnode").length, 1);
 
-  // Re-joining a different relay succeeds and syncs local history without failing on foreign sync/* rows.
-  await join(node, urlB, issueInvite(relayB).code);
+  // Switching to linkB works cleanly without hitting origin validation errors.
+  connectLink(node, linkB.id);
   await syncNow(node);
   assert.equal(status(node).mode, "client");
   assert.equal(status(node).url, urlB);

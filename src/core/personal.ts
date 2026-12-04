@@ -1,5 +1,6 @@
 // 「这条对话是谁的」在个人数据（记忆、飞书绑定）上的落点。
 import { removeSyncAccount } from "./memory-sync-store.js";
+import { removeUserLinks } from "./instance-links.js";
 import { deleteMemory, memoryPrompt, readMemory } from "./memory.js";
 import { purgeConversationHistory, purgeHistory } from "./chat-history.js";
 import { deleteConvSummary } from "./memory-summaries.js";
@@ -80,6 +81,7 @@ export function purgeHiddenConversationsOnce(): number {
 export function purgeUserData(userId: string): void {
   sql("DELETE FROM agy_questions WHERE owner = ?").run(userId);
   removeSyncAccount(userId);
+  removeUserLinks(userId);
   deleteMemory(userId);
   purgeHistory(userId);
   unlinkUser(userId);

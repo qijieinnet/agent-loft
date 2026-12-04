@@ -10,11 +10,13 @@
 // 写和写之间由 busy_timeout 排队。
 //
 // 升级前的 JSON 第一次打开时导入（见 importLegacy），导入的那个文件改名成 .imported 留作备份。
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { dataDir, readJson } from "../home.js";
 
+import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
 
 export const dbPath = path.join(dataDir, "agent-loft.db");
@@ -272,7 +274,17 @@ export function database(): DatabaseSync {
     }
   }
   opened.exec("CREATE INDEX IF NOT EXISTS history_source_order ON history(user_id,conv_key,coalesce(source_order,id))");
+  opened.exec(linksSchema);
   opened.exec(syncSchema);
+  const syncAccountColumns = opened.prepare("PRAGMA table_info(sync_account)").all() as { name: string }[];
+  if (!syncAccountColumns.some((c) => c.name === "link_id")) {
+    try {
+      opened.exec("ALTER TABLE sync_account ADD COLUMN link_id TEXT");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  migrateLegacySyncToLinks(opened);
   // 旧库的 footers 表还没有这一列（列表里每轮改动的摘要，JSON）。老版本读写时不看它，降级也没事
   const footerColumns = opened.prepare("PRAGMA table_info(footers)").all() as { name: string }[];
   if (!footerColumns.some((c) => c.name === "changes")) {
@@ -540,5 +552,94 @@ function importLegacy(d: DatabaseSync): void {
       }
       if (count >= 0) console.log(`[数据库] 已导入 ${path.relative(dataDir, file)}（${count} 条），原文件改名为 .imported 留作备份`);
     }
+  }
+}
+
+const INSTANCE_LINKS_MIGRATION = "instance-links-v1";
+
+/**
+ * 将旧版跨实例记忆同步的连接配置（sync_account.url/token、sync_access、sync_peer、sync_invite）
+ * 平滑迁移到通用的实例互联通道表（link_identity、link_outbound、link_inbound、link_invite），
+ * 保留原有 device ID、配对凭据、CF Access 令牌与同步游标。
+ */
+function migrateLegacySyncToLinks(d: DatabaseSync): void {
+  if (d.prepare("SELECT 1 FROM migrations WHERE name = ?").get(INSTANCE_LINKS_MIGRATION)) return;
+  const tableExists = (name: string) => !!d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    if (d.prepare("SELECT 1 FROM migrations WHERE name = ?").get(INSTANCE_LINKS_MIGRATION)) {
+      d.exec("COMMIT");
+      return;
+    }
+    const now = Date.now();
+    const hasAccess = tableExists("sync_access");
+    const accounts = d
+      .prepare("SELECT user_id, device, relay, link_id, url, token, last_sync, error FROM sync_account")
+      .all() as {
+      user_id: string;
+      device: string;
+      relay: string | null;
+      link_id: string | null;
+      url: string | null;
+      token: string | null;
+      last_sync: number | null;
+      error: string | null;
+    }[];
+    const insertIdentity = d.prepare("INSERT OR IGNORE INTO link_identity(user_id, device) VALUES (?, ?)");
+    const getAccess = hasAccess ? d.prepare("SELECT client_id, client_secret FROM sync_access WHERE user_id = ?") : null;
+    const insertOutbound = d.prepare(
+      `INSERT OR IGNORE INTO link_outbound(user_id, id, name, url, remote_device, token, scopes, access_client_id, access_client_secret, created_at, last_used, last_error)
+       VALUES (?, ?, ?, ?, ?, ?, '["memory-sync"]', ?, ?, ?, ?, ?)`,
+    );
+    const findOutboundByUrl = d.prepare("SELECT id FROM link_outbound WHERE user_id = ? AND url = ?");
+    const setSyncLinkId = d.prepare("UPDATE sync_account SET link_id = ? WHERE user_id = ?");
+
+    for (const row of accounts) {
+      insertIdentity.run(row.user_id, row.device);
+      if (!row.link_id && row.url && row.token) {
+        const access = getAccess?.get(row.user_id) as { client_id: string; client_secret: string } | undefined;
+        let name = "已迁移通道";
+        try {
+          name = new URL(row.url).hostname || name;
+        } catch {
+          // Keep fallback name
+        }
+        const newId = "lnk_" + crypto.randomBytes(6).toString("hex");
+        insertOutbound.run(
+          row.user_id,
+          newId,
+          name,
+          row.url,
+          row.relay ?? "",
+          row.token,
+          access?.client_id ?? null,
+          access?.client_secret ?? null,
+          row.last_sync ?? now,
+          row.last_sync ?? null,
+          row.error ?? null,
+        );
+        const stored = findOutboundByUrl.get(row.user_id, row.url) as { id: string } | undefined;
+        if (stored) setSyncLinkId.run(stored.id, row.user_id);
+      }
+    }
+
+    if (tableExists("sync_peer")) {
+      d.prepare(
+        `INSERT OR IGNORE INTO link_inbound(user_id, device, name, hash, scopes, created_at, last_seen)
+         SELECT user_id, device, '', hash, '["memory-sync"]', COALESCE(last_sync, ?), last_sync FROM sync_peer`,
+      ).run(now);
+    }
+    if (tableExists("sync_invite")) {
+      d.prepare(
+        `INSERT OR IGNORE INTO link_invite(user_id, hash, scopes, expires)
+         SELECT user_id, hash, '["memory-sync"]', expires FROM sync_invite WHERE expires > ?`,
+      ).run(now);
+    }
+
+    d.prepare("INSERT INTO migrations (name, at) VALUES (?, ?)").run(INSTANCE_LINKS_MIGRATION, now);
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
   }
 }

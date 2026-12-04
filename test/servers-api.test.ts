@@ -51,23 +51,52 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     assert.equal((await put(admin, { servers: { list: [{ url: base }] } })).status, 400);
   });
 
-  await t.test("统一服务路径只接受同步操作，独立校验配对和实例凭据", async () => {
-    const root = "/api/services/memory-sync/v1";
-    const invite = await json<{ code: string }>(call("/api/account/memory/sync/invite", alice, {}));
-    const pair = { code: invite.code, device: crypto.randomBytes(16).toString("hex") };
-    assert.equal((await call("/api/services/account/memory/sync/invite", alice, {})).status, 404);
-    assert.equal((await call(root + "/other/pair", alice, pair)).status, 404);
+  await t.test("统一服务路径承载实例通道与记忆同步，独立校验配对、权限和实例凭据", async () => {
+    const linkRoot = "/api/services/link/v1";
+    const syncRoot = "/api/services/memory-sync/v1";
+    const invite = await json<{ code: string }>(call("/api/account/links/invite", alice, {}));
+    const pair = { code: invite.code, device: crypto.randomBytes(16).toString("hex"), name: "peer-box" };
+    assert.equal((await call("/api/services/account/links/invite", alice, {})).status, 404);
+    assert.equal((await call(syncRoot + "/other/pair", alice, pair)).status, 404);
     assert.equal((await call("/api/memory-sync/v1/pair", alice, pair)).status, 404);
-    assert.equal((await call(root + "/pull", alice, { cursor: 0 })).status, 401);
-    const paired = await call(root + "/pair", "", pair);
+    assert.equal((await call(syncRoot + "/pull", alice, { cursor: 0 })).status, 401);
+    assert.equal((await call(linkRoot + "/ping", alice, {})).status, 401);
+
+    const paired = await call(linkRoot + "/pair", "", pair);
     assert.equal(paired.status, 200);
-    const { token } = (await paired.json()) as { token: string };
+    const { token, scopes } = (await paired.json()) as { token: string; scopes: string[] };
+    assert.deepEqual(scopes, ["memory-sync"]);
+
+    // Ping succeeds over the channel even before memory-sync relay is enabled.
+    const pingRes = await fetch(base + linkRoot + "/ping", {
+      method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: "{}",
+    });
+    assert.equal(pingRes.status, 200);
+
+    // Memory sync endpoints require relay mode enabled on target instance.
+    const beforeRelay = await fetch(base + syncRoot + "/pull", {
+      method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ cursor: 0 }),
+    });
+    assert.equal(beforeRelay.status, 400);
+
+    // Enable memory-sync relay mode, then push & pull succeed.
+    assert.equal((await call("/api/account/memory/sync/relay", alice, {})).status, 200);
     for (const [action, body] of [["push", { changes: [] }], ["pull", { cursor: 0 }]] as const) {
-      const res = await fetch(base + root + "/" + action, {
+      const res = await fetch(base + syncRoot + "/" + action, {
         method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
       assert.equal(res.status, 200, action);
     }
+
+    // Revoking the inbound peer immediately invalidates both channel ping and memory-sync.
+    const rev = await fetch(`${base}/api/account/links/inbound/${pair.device}`, {
+      method: "DELETE", headers: { Cookie: alice, Origin: base },
+    });
+    assert.equal(rev.status, 200);
+    const afterRevoke = await fetch(base + linkRoot + "/ping", {
+      method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: "{}",
+    });
+    assert.equal(afterRevoke.status, 401);
   });
 
   await t.test("HTML 随嵌入授权更新 CSP，禁嵌时带 DENY，HTML 不使用旧的 304", async () => {

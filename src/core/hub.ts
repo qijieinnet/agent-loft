@@ -222,6 +222,8 @@ export type ConversationInfo = {
   canHandoff?: boolean;
   /** 当前 agent 能不能从某条回复处分叉成新对话 */
   canFork?: boolean;
+  /** 当前 agent 能不能回退到某条用户消息 */
+  canRewind?: boolean;
   /** 这条对话实际的权限级别（没选过就是引擎默认对应的那一级） */
   permission: PermissionLevel;
   /** 这条对话最高能选到哪一级 */
@@ -744,6 +746,7 @@ class Hub extends EventEmitter<{
       ...(conv.hidden ? { hidden: true } : {}),
       ...(conv.forkOf ? { forkOf: conv.forkOf } : {}),
       ...(this.drivers.get(conv.agent)?.forkAt ? { canFork: true } : {}),
+      ...(this.drivers.get(conv.agent)?.rewindTo ? { canRewind: true } : {}),
       ...(conv.handoff ? { handoff: true } : {}),
       ...(binding.sessionId || binding.forkFrom || binding.parked || binding.pastSessions?.length ? { canHandoff: true } : {}),
       permission: this.permissionOf(conv),
@@ -2110,6 +2113,10 @@ class Hub extends EventEmitter<{
       }
       return { ...draft, queued: true };
     }
+    const initialConv = getConversation(key);
+    if (!initialConv) throw new Error("会话不存在");
+    const initialDriver = this.requireDriver(initialConv);
+    if (!initialDriver.rewindTo) throw new Error(`${initialDriver.label} 暂不支持回退`);
     this.rewinding.add(key);
     try {
       return await this.switchOp(key, async (op) => {

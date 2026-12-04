@@ -101,7 +101,8 @@ import {
 import { canSeeConv, pushOwnedBy, sessionVisibleTo } from "./access.js";
 import { clampLimit, dirsOf, inDir, pageOf, parseCursor, recentPageOf, searchConvs } from "./conv-pages.js";
 import { clientIp, cookies, HttpError, isHttps, readBody, readJsonBody, SECURITY_HEADERS, sendJson, setServerTiming } from "./http.js";
-import { MEMORY_SYNC_V1, SERVICE_API_ROOT } from "../../core/service-paths.js";
+import { INSTANCE_LINK_V1, MEMORY_SYNC_V1, SERVICE_API_ROOT } from "../../core/service-paths.js";
+import { linksAccountApi, linksServiceApi } from "./links-api.js";
 import { syncApi } from "./memory-sync-api.js";
 import { pushSessionId } from "./auth.js";
 import { handleTasksApi } from "./tasks-api.js";
@@ -660,7 +661,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const ip = clientIp(req);
   if (/^\/api\/(?:bots(?:\/|$)|bot-)/.test(p)) throw new HttpError(404, "接口已移除");
   if (p === SERVICE_API_ROOT || p.startsWith(SERVICE_API_ROOT + "/")) {
-    if (p === MEMORY_SYNC_V1 + "/pair" || p === MEMORY_SYNC_V1 + "/push" || p === MEMORY_SYNC_V1 + "/pull") return syncApi(req, res, p);
+    if (p === INSTANCE_LINK_V1 + "/pair" || p === INSTANCE_LINK_V1 + "/ping" || p === MEMORY_SYNC_V1 + "/pair")
+      return linksServiceApi(req, res, p);
+    if (p === MEMORY_SYNC_V1 + "/push" || p === MEMORY_SYNC_V1 + "/pull") return syncApi(req, res, p);
     throw new HttpError(404, "服务接口不存在");
   }
   const user = currentUser(req);
@@ -717,6 +720,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
 
   if (!user) throw new HttpError(401, "请先登录");
   if (adminOnly(p) && !isAdmin(user)) throw new HttpError(403, "只有管理员能做这个操作");
+  if (p === "/api/account/links" || p.startsWith("/api/account/links/")) return linksAccountApi(req, res, p, user);
   if (p === "/api/account/memory/sync" || p.startsWith("/api/account/memory/sync/")) return syncApi(req,res,p,user.id);
   const admin = isAdmin(user);
   const visible = (c: Parameters<typeof canSeeConv>[1]) => canSeeConv(user, c);
@@ -1164,7 +1168,17 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const id = typeof body.id === "string" ? body.id : undefined;
       const anchor = typeof body.anchor === "string" ? body.anchor : undefined;
       const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
-      if (!(sub === "cancel-queued" ? id : id || anchor)) throw new HttpError(400, "缺少消息位置");
+      if (sub === "cancel-queued" && !id) throw new HttpError(400, "缺少消息位置");
+      if (sub === "rewind" && !(id || anchor)) {
+        if (!hub.info(key)?.canRewind) {
+          try {
+            await hub.rewind(key, { sessionId });
+          } catch (err) {
+            throw new HttpError(409, err instanceof Error ? err.message : String(err));
+          }
+        }
+        throw new HttpError(400, "缺少消息位置");
+      }
       try {
         const message = sub === "cancel-queued" ? hub.cancelQueued(key, id!) : await hub.rewind(key, { id, anchor, sessionId });
         sendJson(res, 200, { draft: editableDraft(key, user, message), queued: "queued" in message && message.queued, info: hub.info(key) });

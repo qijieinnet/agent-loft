@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 
 const { chromium } = await import(process.env.AGENT_LOFT_PLAYWRIGHT || "playwright-core");
 const root = new URL("../", import.meta.url);
-const conv = { key: "web:1", channel: "web", channelId: "1", agent: "claude", title: "Test", cwd: "/tmp", activeAt: 1, busy: false };
+const conv = { key: "web:1", channel: "web", channelId: "1", agent: "claude", title: "Test", cwd: "/tmp", activeAt: 1, busy: false, canRewind: true };
 const vendor = {
   "/vendor/marked.js": "node_modules/marked/lib/marked.esm.js",
   "/vendor/purify.js": "node_modules/dompurify/dist/purify.es.mjs",
@@ -142,6 +142,31 @@ for (const width of [1280, 390]) for (const queued of [false, true]) test(`消�
   await dialog.getByRole("button", { name: queued ? "撤销并编辑" : "确认回退", exact: true }).click();
   await page.waitForFunction(() => !window.S.editingMessage && window.ui.input.value === "待编辑的问题");
   assert.deepEqual(requests, [{ id: queued ? "queued" : "active", sessionId: "original-session" }]);
+});
+
+test("不支持回退的引擎或无锚点历史消息不显示回退按钮，排队撤销仍保留", async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 });
+  // 无 anchor/id 的更早消息不显示回退，有 id 的 active 消息显示回退
+  const earlier = page.locator(".msg-user-group").filter({ hasText: "更早的消息" });
+  const active = page.locator(".msg-user-group").filter({ hasText: "active" });
+  assert.equal(await earlier.getByRole("button", { name: "回退到此处", exact: true }).count(), 0);
+  assert.equal(await earlier.getByRole("button", { name: "复制", exact: true }).count(), 1);
+  assert.equal(await active.getByRole("button", { name: "回退到此处", exact: true }).count(), 1);
+
+  // 切换到不支持回退的引擎（如 AGY）：已发消息不显示回退，排队消息保留撤销并编辑
+  await page.evaluate(() => {
+    window.S.convs.set(window.S.current, { ...window.S.convs.get(window.S.current), agent: "agy", canRewind: undefined });
+    window.messages.addItem({ type: "user", text: "agy 历史", anchor: "a1" });
+    window.send("agy-live", false);
+    window.send("agy-queued", true);
+  });
+  for (const text of ["agy 历史", "agy-live"]) {
+    const row = page.locator(".msg-user-group").filter({ hasText: text });
+    assert.equal(await row.getByRole("button", { name: "回退到此处", exact: true }).count(), 0);
+    assert.equal(await row.getByRole("button", { name: "复制", exact: true }).count(), 1);
+  }
+  const queuedRow = page.locator(".msg-user-group").filter({ hasText: "agy-queued" });
+  assert.equal(await queuedRow.getByRole("button", { name: "撤销并编辑", exact: true }).count(), 1);
 });
 
 for (const width of [1280, 390]) for (const scheme of ["light", "dark"]) test(`预览布局：图片、Mermaid 和 chart 的悬浮控件不遮挡画面（${width}px ${scheme}）`, async (t) => {

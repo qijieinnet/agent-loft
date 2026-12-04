@@ -70,7 +70,16 @@ const driver: AgentDriver = {
   listSessions: async () => [], sessionExists: async () => true, listModels: async () => [], catalog: async () => [], defaults: async () => ({}), statusLines: async () => [],
   diagnose: () => ({ kind: "test", chatMessage: "test", consoleHint: "" }),
 };
+const noRewindDriver: AgentDriver = {
+  id: "agy", label: "Antigravity", capabilities: { effort: true, fork: false, cost: false, streaming: true },
+  start: async () => {}, stop: async () => {},
+  createSession: () => { throw new Error("unexpected"); },
+  readHistory: async () => [], listSessions: async () => [], sessionExists: async () => false,
+  listModels: async () => [], catalog: async () => [], defaults: async () => ({}), statusLines: async () => [],
+  diagnose: () => ({ kind: "test", chatMessage: "test", consoleHint: "" }),
+};
 hub.registerDriver(driver);
+hub.registerDriver(noRewindDriver);
 
 test("消息编辑：队列撤销、回退、附件回填和账号隔离", { timeout: 20000 }, async (t) => {
   const probe = net.createServer();
@@ -225,6 +234,24 @@ test("消息编辑：队列撤销、回退、附件回填和账号隔离", { tim
     assert.equal((await post(deleteKey, "attach", { ids: [indexed.id] })).status, 404);
     assert.equal(fs.existsSync(uploadsDirFor(deleteKey)), false, "删除后不能通过迟到的上传重新创建文件");
     assert.equal((await remove(aliceCookie)).status, 200);
+  });
+  await t.test("不支持回退的引擎标记 canRewind 为假，调用回退接口优先提示暂不支持", async () => {
+    assert.equal(hub.info(key)?.canRewind, true);
+    const missing = await post(key, "rewind", {});
+    assert.equal(missing.status, 400);
+    assert.match(((await missing.json()) as { error: string }).error, /缺少消息位置/);
+
+    const agyKey = "web:no-rewind";
+    const nextCfg = structuredClone(config());
+    Object.assign(nextCfg.agents.agy, { enabled: true, owner: alice.id });
+    saveConfig(nextCfg);
+    hub.ensure({ key: agyKey, channel: "web", channelId: "web", defaultAgent: "agy", owner: alice.id });
+    assert.equal(hub.info(agyKey)?.canRewind, undefined);
+    for (const payload of [{}, { id: "msg-1" }]) {
+      const res = await post(agyKey, "rewind", payload);
+      assert.equal(res.status, 409);
+      assert.match(((await res.json()) as { error: string }).error, /Antigravity 暂不支持回退/);
+    }
   });
   await hub.drop(key, "test complete");
 });
