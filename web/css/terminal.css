@@ -211,6 +211,20 @@ body.resizing-v {
   display: none;
 }
 
+.term-side .term-resizer,
+.term-side .term-new,
+.term-side .term-tab:not(.on) {
+  display: none;
+}
+
+.term-dock.term-side {
+  border-top: none;
+}
+
+.term-side .term-head {
+  padding-top: calc(6px + env(safe-area-inset-top));
+}
+
 /* 手机上长按选了字：上面一条「复制 / 全选 / 取消」（views/terminal-touch.js） */
 .term-selbar {
   position: absolute;

@@ -1,5 +1,6 @@
 import { $app, fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
+import { S } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { boot } from "./layout.js";
 import { mountSwitcher } from "../lib/shell.js";
@@ -41,7 +42,9 @@ export async function showAuth() {
           } else {
             await api("/api/login", { method: "POST", body: { ...(askName ? { name: name.value.trim() } : {}), password: pw.value } });
           }
-          await boot();
+          // 登录失效后可能换了账号；用新页面丢弃旧终端缓冲、连接和在途请求。
+          if (S.user) location.reload();
+          else await boot();
         } catch (e2) {
           err.textContent = e2.message;
         } finally {

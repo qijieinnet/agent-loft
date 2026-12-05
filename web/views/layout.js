@@ -19,7 +19,8 @@ import {
   stopMarquee,
 } from "./sidebar.js";
 import { applyDesktopQuota, loadQuota, renderQuota } from "./quota.js";
-import { openConvContextMenu, runDesktopMenu } from "./topbar.js";
+import { openConvContextMenu, runDesktopMenu, syncDesktopMenu } from "./topbar.js";
+import { selectRightPanel } from "./workspace-entry.js";
 import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
@@ -72,6 +73,14 @@ function toggleTerminalDock() {
   if (S.remote?.terminal?.allowed) void lazy("terminal", () => import("./terminal.js")).then((m) => m.toggleDock());
 }
 
+export async function openConversationTerminal(key, cwd) {
+  const current = selectRightPanel();
+  const terminal = await lazy("terminal", () => import("./terminal.js")).catch(() => null);
+  if (terminal && current() && S.current === key && S.convs.get(key)?.cwd === cwd && S.remote?.terminal?.allowed) {
+    await terminal.openConversationSide(key, cwd, current);
+  }
+}
+
 // 终端开了 / 关了、权限或设置变了：更新入口，已经加载了的让它们对一下
 document.addEventListener("aim:remote", async () => {
   try {
@@ -80,6 +89,7 @@ document.addEventListener("aim:remote", async () => {
     return;
   }
   renderSidebar();
+  syncDesktopMenu();
   void loaded.terminal?.then((m) => m.syncTerminals());
   void loaded.remote?.then((m) => m.syncRemote());
 });

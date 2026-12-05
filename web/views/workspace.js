@@ -114,6 +114,7 @@ function startResize(e) {
 }
 
 export async function showPanel(tab) {
+  document.dispatchEvent(new Event("aim:workspace-open"));
   ensurePanel();
   P.open = true;
   rememberOpen(true);
@@ -133,6 +134,10 @@ function hidePanel() {
   rememberOpen(false);
   syncPanel();
 }
+
+document.addEventListener("aim:terminal-side-open", () => {
+  if (P.open) hidePanel();
+});
 
 export function togglePanel() {
   if (P.open && usable()) hidePanel();

@@ -75,6 +75,7 @@ export type TermPeer = {
 type Term = {
   id: string;
   owner: string;
+  conversationKey?: string;
   cwd: string;
   shell: string;
   createdAt: number;
@@ -135,13 +136,20 @@ function clampSize(n: unknown, fallback: number, max: number): number {
   return Number.isFinite(v) && v >= 2 ? Math.min(v, max) : fallback;
 }
 
-export function createTerminal(user: User, opts: { cwd?: unknown; cols?: unknown; rows?: unknown }): TermInfo {
+export function createTerminal(user: User, opts: { cwd?: unknown; cols?: unknown; rows?: unknown }, conversationKey?: string): TermInfo {
   if (!canUseTerminal(user)) throw new Error("你没有使用终端的权限");
+  const requestedDir = usableDir(opts.cwd);
+  if (conversationKey !== undefined) {
+    if (!requestedDir) throw new Error("当前会话目录已不存在或无法访问");
+    for (const t of terms.values()) {
+      if (t.owner === user.id && t.conversationKey === conversationKey && t.cwd === requestedDir) return info(t);
+    }
+  }
   const { pty, error } = loadNodePty();
   if (!pty) throw new Error(error);
   if (listTerminals(user.id).length >= PER_USER) throw new Error(`最多同时开 ${PER_USER} 个终端，先关掉几个`);
   if (terms.size >= TOTAL) throw new Error("服务器上开着的终端太多了");
-  const cwd = usableDir(opts.cwd) ?? usableDir(config().workspaceRoot) ?? os.homedir();
+  const cwd = requestedDir ?? usableDir(config().workspaceRoot) ?? os.homedir();
   const cols = clampSize(opts.cols, 80, 500);
   const rows = clampSize(opts.rows, 24, 200);
   const shell = defaultShell();
@@ -154,6 +162,7 @@ export function createTerminal(user: User, opts: { cwd?: unknown; cols?: unknown
   const t: Term = {
     id: `t_${crypto.randomBytes(6).toString("hex")}`,
     owner: user.id,
+    conversationKey,
     cwd,
     shell: shell.file,
     createdAt: Date.now(),

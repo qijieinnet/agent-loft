@@ -2,7 +2,7 @@
 // 面板本身（views/workspace.js）第一次打开时才加载。
 import { h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { S } from "../state.js";
+import { S, ui } from "../state.js";
 
 /** 当前会话的 Git 状态：null = 还不知道；{ repo: false } = 不是仓库；出错时带 error */
 export const git = { status: null };
@@ -12,6 +12,16 @@ const allowed = () => !!S.user?.files;
 const OPEN_KEY = "aim.wsOpen";
 
 let panel = null;
+let panelSelection = 0;
+
+/** 文件和终端共用右侧空间。异步加载结束时，只执行当前对话的最后一次选择。 */
+export function selectRightPanel() {
+  const selection = ++panelSelection;
+  const key = S.current;
+  const token = S.loadToken;
+  return () => selection === panelSelection && key === S.current && token === S.loadToken && !S.view && !ui.settings;
+}
+
 function loadPanel() {
   panel ??= import("./workspace.js").catch((err) => {
     panel = null;
@@ -19,6 +29,12 @@ function loadPanel() {
     throw err;
   });
   return panel;
+}
+
+async function withWorkspace(open) {
+  const current = selectRightPanel();
+  const workspace = await loadPanel();
+  if (current() && allowed()) return open(workspace);
 }
 
 /** 面板开着的话记下来，下次进来接着开（手机上不记：全屏挡住对话） */
@@ -69,7 +85,7 @@ export function workspaceButtons() {
 
 /** 更多菜单里的「文件」：展开或折叠工作区面板。 */
 export async function toggleWorkspace() {
-  (await loadPanel()).togglePanel();
+  return withWorkspace((workspace) => workspace.togglePanel());
 }
 
 // ---------- 状态 ----------
@@ -111,7 +127,7 @@ export function syncWorkspace() {
   }
   if (id && !restored) {
     restored = true;
-    if (!narrow() && localStorage.getItem(OPEN_KEY) === "1") void loadPanel().then((m) => m.showPanel());
+    if (!narrow() && localStorage.getItem(OPEN_KEY) === "1") void openWorkspace();
   }
 }
 
@@ -126,17 +142,16 @@ window.addEventListener("keydown", event => {
 
 /** 从别处打开工作区页签 */
 export async function openWorkspace(tab) {
-  (await loadPanel()).showPanel(tab);
+  return withWorkspace((workspace) => workspace.showPanel(tab));
 }
 
 export async function openWorkspaceFile(rel, current) {
-  const workspace = await loadPanel();
-  if (current() && allowed()) await workspace.openFile(rel, current);
+  return withWorkspace((workspace) => current() && workspace.openFile(rel, current));
 }
 
 /** 打开某一轮的改动：path 给了就直接看这个文件的 diff */
 export async function openTurnChanges(changes, path) {
-  await (await loadPanel()).openTurn(changes, path);
+  return withWorkspace((workspace) => workspace.openTurn(changes, path));
 }
 
 /** 这个账号能不能使用工作区面板 */

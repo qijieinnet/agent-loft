@@ -115,6 +115,7 @@ import { availableExperts, canUseExpert, expertWorkspacePath, getExpert, isBuilt
 import { botExpertSelection } from "../../core/feishu-experts.js";
 import { expertBrief } from "./experts-api.js";
 import { handleTerminalApi } from "./terminal.js";
+import { canUseTerminal, createTerminal } from "../../core/terminals.js";
 import { handleDesktopApi, remoteStatus } from "./desktop.js";
 import { serveHtmlFile, serveReplyFile } from "./file-serve.js";
 import { handleWorkspaceApi, switchDraftBranch } from "./workspace-api.js";
@@ -1144,6 +1145,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (convMatch) {
     const key = decodeURIComponent(convMatch[1]!);
     const sub = convMatch[2];
+    if (sub === "terminal" && method === "POST") {
+      const body = await readJsonBody<{ expectedCwd?: unknown }>(req);
+      const caller = currentUser(req);
+      if (!caller || !canUseTerminal(caller)) throw new HttpError(403, "你没有使用终端的权限");
+      // 工作树被清理时，store 会把会话切回主目录。旧页面不能在回退目录中意外启动 shell。
+      const conv = conversationOr404(key);
+      if (conv.hidden || !canSeeConv(caller, conv)) throw new HttpError(404, "会话不存在");
+      if (conv.cwd !== body?.expectedCwd) throw new HttpError(409, "当前会话目录已变化或已不存在，请刷新对话后重试");
+      try {
+        sendJson(res, 200, createTerminal(caller, { cwd: conv.cwd }, key));
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
     const conv = conversationOr404(key);
     // 别人的会话：当它不存在
     if (!visible(conv)) throw new HttpError(404, "会话不存在");

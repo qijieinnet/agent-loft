@@ -1,6 +1,6 @@
 /* ---------- 设置 ---------- */
 
-.layout:has(> .settings-view) > :is(.main, .ws-panel) {
+.layout:has(> .settings-view) > :is(.main, .ws-panel, .term-side) {
   display: none;
 }
 

@@ -11,13 +11,13 @@ import { attachTermTouch } from "./terminal-touch.js";
 
 // ---------- 网页终端 ----------
 // shell 跑在服务端（core/terminals.ts），这里每个标签一条 /ws/term 连接。
-// 两种摆法：放在远程控制页里（embed），或者对话下面的底部面板（dock，Ctrl+`）。是同一块面板，挪个地方而已。
-// 进来时不自动连接，点「连接终端」后按服务端列表接上，没有现成的才新建。
+// 同一块面板可以放在远程控制页、聊天底部或当前对话右侧。右侧只显示本次对话的终端。
 // 离开远程控制页、关掉面板、刷新页面都不结束 shell；刷新后仍需手动连接，点标签上的 × 才结束。
 
 const T = {
-  /** closed：藏起来（shell 照常跑）/ dock：底部面板 / embed：在远程控制页里 */
+  /** closed：收起 / dock：底部 / embed：远程控制页 / side：对话右侧 */
   mode: "closed",
+  side: null,
   tabs: [],
   active: null,
   /** 手机上的 Ctrl / Alt 键：按一下，下一个字符变成 Ctrl+字符 / Alt+字符 */
@@ -103,7 +103,7 @@ function ensureDock() {
       "div",
       { class: "term-head" },
       ui.termTabs,
-      h("button", { class: "icon-btn term-act", title: "新建终端", onclick: () => void newTab() }, icon("plus")),
+      h("button", { class: "icon-btn term-act term-new", title: "新建终端", onclick: () => void newTab() }, icon("plus")),
       h("span", { class: "grow" }),
       (ui.termMax = h("button", { class: "icon-btn term-act", onclick: () => (T.mode === "embed" ? toDock() : void openRemote("terminal")) })),
       (ui.termHide = h("button", { class: "icon-btn term-act", title: "收起（终端在后台继续运行）", onclick: () => hide() }, icon("down"))),
@@ -168,6 +168,7 @@ function renderHead() {
   // 手机上没有底部面板
   ui.termMax.hidden = embed && narrow();
   ui.termHide.hidden = embed;
+  fill(ui.termHide, icon(T.mode === "side" ? "x" : "down"));
   S.remoteLive.terminals = T.tabs.filter((t) => !t.ended).length;
   renderSidebar();
 }
@@ -192,13 +193,18 @@ function renderEmptyPane() {
   );
 }
 
-/** 换摆法：dock / embed / closed。embed 时 host 是远程控制页里放终端的那块 */
+/** embed 的 host 由远程控制页提供，side 与聊天主栏并排。 */
 function setMode(mode, host) {
   ensureDock();
   T.mode = mode;
+  if (mode !== "side") T.side = null;
+  // 从已连接的对话终端进入完整终端视图后，再同步此用户的其他标签。
+  if ((mode === "dock" || mode === "embed") && T.tabs.length) T.want = true;
+  if (mode === "side" && ui.termDock.parentNode !== ui.layout) ui.layout.append(ui.termDock);
   if (mode === "embed" && host && ui.termDock.parentNode !== host) host.append(ui.termDock);
   if (mode === "dock" && ui.termDock.parentNode !== ui.main) ui.main.append(ui.termDock);
   ui.termDock.classList.toggle("embedded", mode === "embed");
+  ui.termDock.classList.toggle("term-side", mode === "side");
   ui.termDock.hidden = mode === "closed";
   renderHead();
   if (mode !== "closed") {
@@ -206,6 +212,43 @@ function setMode(mode, host) {
     T.active?.term.focus();
   }
 }
+
+/** 每次由服务端确认目录并接回该对话的 shell。请求返回时，用户可能已切到别处。 */
+export async function openConversationSide(key, cwd, current) {
+  const request = { key, cwd };
+  T.side = request;
+  try {
+    const info = await api(`/api/conversations/${encodeURIComponent(key)}/terminal`, { method: "POST", body: { expectedCwd: cwd } });
+    if (T.side !== request || !current()) return;
+    ensureDock();
+    document.dispatchEvent(new Event("aim:terminal-side-open"));
+    const tab = T.tabs.find((t) => t.id === info.id) ?? addTab(info, false);
+    T.loaded = true;
+    select(tab);
+    setMode("side");
+  } catch (err) {
+    if (T.side === request && current()) {
+      closeConversationSide();
+      toast(err.message);
+    }
+  }
+}
+
+function closeConversationSide() {
+  T.side = null;
+  if (T.mode === "side") hide();
+}
+
+function syncConversationSide() {
+  const side = T.side;
+  const c = S.convs.get(S.current);
+  if (side && (S.view || S.current !== side.key || c?.cwd !== side.cwd || c?.hidden || !S.remote?.terminal?.allowed)) {
+    closeConversationSide();
+  }
+}
+
+document.addEventListener("aim:conversation-view", syncConversationSide);
+document.addEventListener("aim:workspace-open", closeConversationSide);
 
 /** 远程控制页切到「终端」 */
 export async function embedIn(host) {
@@ -229,9 +272,9 @@ export async function toggleDock() {
   await loadTabs();
 }
 
-/** 收起底部面板，shell 留着 */
+/** 收起对话里的面板，shell 留着 */
 export function hide() {
-  if (T.mode === "dock") setMode("closed");
+  if (T.mode === "dock" || T.mode === "side") setMode("closed");
 }
 
 // ---------- 标签 ----------
@@ -251,6 +294,7 @@ async function connectTerminals() {
 
 /** 按服务端的列表对一下：别的设备开的接上，已经结束的标出来 */
 async function loadTabs({ create = false } = {}) {
+  const existing = [...T.tabs];
   let data;
   try {
     data = await api("/api/terminals");
@@ -261,10 +305,13 @@ async function loadTabs({ create = false } = {}) {
   if (S.remote) S.remote.terminal = { enabled: data.enabled, allowed: data.allowed, available: data.available, reason: data.reason, keepAliveMin: data.keepAliveMin };
   if (!data.allowed) return revoked();
   T.loaded = true;
-  if (!T.want) return renderEmptyPane();
+  if (!T.want && !T.tabs.length) return renderEmptyPane();
   const ids = new Set(data.terminals.map((t) => t.id));
-  for (const tab of T.tabs) if (!ids.has(tab.id) && !tab.ended) ended(tab, "已经结束了");
-  for (const t of data.terminals) if (!T.tabs.some((tab) => tab.id === t.id)) addTab(t, false);
+  // 请求发出后可能刚好创建了新终端；旧列表只能用来判断请求前已有的标签。
+  for (const tab of existing) if (!ids.has(tab.id) && !tab.ended) ended(tab, "已经结束了");
+  if (T.want && T.mode !== "side") {
+    for (const t of data.terminals) if (!T.tabs.some((tab) => tab.id === t.id)) addTab(t, false);
+  }
   // 用户手动连接、一个都没有：开一个；打开页面和同步列表不新建。
   if (create && T.tabs.length === 0 && data.available) {
     await newTab();
@@ -288,6 +335,7 @@ async function newTab() {
     return;
   }
   T.loaded = true;
+  if (T.mode === "side") return;
   if (T.mode === "closed") {
     if (narrow()) return void openRemote("terminal");
     setMode("dock");
@@ -364,6 +412,7 @@ function removeTab(tab) {
   if (i >= 0) T.tabs.splice(i, 1);
   if (T.active === tab) {
     T.active = null;
+    if (T.mode === "side") hide();
     const next = T.tabs[Math.min(i, T.tabs.length - 1)];
     if (next) select(next);
   }
@@ -490,7 +539,8 @@ window.addEventListener("online", reconnectAll);
 
 /** 服务端说终端列表变了（别的设备开了 / 关了、权限变了） */
 export function syncTerminals() {
-  if (T.loaded) void loadTabs();
+  syncConversationSide();
+  if (T.loaded) return loadTabs();
 }
 
 // ---------- 手机上的快捷键 ----------

@@ -59,7 +59,8 @@
 
 /* ---------- 面板 ---------- */
 
-.ws-panel {
+.ws-panel,
+.term-side {
   --ws-w: 480px;
   position: relative;
   display: flex;
@@ -923,7 +924,8 @@ button.ws-row:hover {
     display: none;
   }
 
-  .ws-panel {
+  .ws-panel,
+  .term-side {
     position: fixed;
     inset: 0;
     width: 100%;

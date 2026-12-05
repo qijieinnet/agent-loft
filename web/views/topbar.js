@@ -13,6 +13,7 @@ import { changeCwd, setDraftDirectory, deleteConv, doAction, forkConversation, h
 import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERMISSIONS } from "../lib/permission.js";
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
+import { openConversationTerminal } from "./layout.js";
 
 // ---------- 顶栏 ----------
 
@@ -45,6 +46,7 @@ export function renderTopbar() {
   renderContext();
   syncDesktopMenu();
   syncWorkspace();
+  document.dispatchEvent(new Event("aim:conversation-view"));
 }
 
 // ---------- 顶栏的专家头像和信息卡 ----------
@@ -193,6 +195,10 @@ function topMenuItems() {
   const items = [];
   if (!S.view) {
     if (S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
+    const c = S.convs.get(S.current);
+    if (c?.cwd && !c.hidden && S.remote?.terminal?.allowed) {
+      items.push({ id: "terminal", label: "打开终端", icon: "terminal", onclick: () => void openConversationTerminal(c.key, c.cwd) });
+    }
     items.push({ id: "schedule", label: "定时发送", icon: "clock", onclick: () => openSchedule() });
     const actions = convMenuItems(S.current);
     if (actions.length) items.push("sep", ...actions);

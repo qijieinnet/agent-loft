@@ -207,12 +207,14 @@ async function resync() {
   try {
     const data = await api(`/api/bootstrap${bootstrapQuery()}`);
     applyBootstrap(data);
+    S.remote = data.remote ?? null;
     const live = new Set(data.pending.map((i) => i.id));
     for (const ix of S.pending.values()) {
       // 快照生成之后才出现的授权，快照里当然没有，不能当成「已在别处处理」
       if (!ix.settled && !live.has(ix.id) && ix.createdAt <= data.serverTime) markGone(ix);
     }
     for (const ix of data.pending) upsertInteraction(ix);
+    renderTopbar();
     renderSidebar();
   } catch {
     // 下次重连再说

@@ -148,6 +148,151 @@ async function toggleWorkspace(page) {
   await page.locator(".top-menu").getByRole("button", { name: "文件", exact: true }).click();
 }
 
+test("对话右侧终端：会话目录、重连、权限和窄屏", { timeout: 90000 }, async (t) => {
+  const { open, plain } = await fixture(t);
+  const page = await open("admin", "web:plain");
+  const member = await open("member", "web:member");
+  await member.locator(".top-more").click();
+  assert.equal(await member.getByRole("button", { name: "打开终端" }).count(), 0);
+  const denied = await member.request.post(new URL("/api/conversations/web%3Amember/terminal", member.url()).href);
+  assert.equal(denied.status(), 403);
+  const foreign = await page.request.post(new URL("/api/conversations/web%3Amember/terminal", page.url()).href, { data: { expectedCwd: plain } });
+  assert.equal(foreign.status(), 404);
+  const status = await page.request.get(new URL("/api/terminals", page.url()).href);
+  if (!(await status.json()).available) return t.skip("此环境未安装可用的 node-pty");
+  const stale = await page.request.post(new URL("/api/conversations/web%3Aplain/terminal", page.url()).href, { data: { expectedCwd: plain + "-old" } });
+  assert.equal(stale.status(), 409);
+
+  const panel = page.locator(".term-side");
+  const openTerm = async () => {
+    await page.locator(".top-more").click();
+    const response = page.waitForResponse((res) => res.url().endsWith("/terminal") && res.request().method() === "POST");
+    await page.getByRole("button", { name: "打开终端", exact: true }).click();
+    const res = await response;
+    assert.equal(res.status(), 200);
+    await panel.locator(".term-tab.on:not(:has(.conv-spin))").waitFor();
+    return res.json();
+  };
+  // 第一次导入 xterm 可能很慢。期间改选「文件」要以最后一次操作为准。
+  const loading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  await page.route("**/views/terminal.js", async route => {
+    loading.resolve();
+    await resume.promise;
+    await route.continue();
+  }, { times: 1 });
+  const beginOpen = () => page.evaluate(async () => {
+    const entry = document.querySelector('script[type="module"][src]').src;
+    const { openConversationTerminal } = await import(new URL("./views/layout.js", entry));
+    const { S } = await import(new URL("./state.js", entry));
+    window.openingTerminal = openConversationTerminal(S.current, S.convs.get(S.current).cwd);
+  });
+  await beginOpen();
+  await loading.promise;
+  await toggleWorkspace(page);
+  await page.locator(".ws-panel:visible").waitFor();
+  resume.resolve();
+  await page.evaluate(() => window.openingTerminal);
+  assert.equal(await panel.isVisible(), false, "迟到的终端加载不能盖住文件面板");
+  const first = await openTerm();
+  assert.equal(first.cwd, plain);
+  await page.evaluate(() => document.dispatchEvent(new Event("aim:open-settings")));
+  await page.locator(".settings-view").waitFor();
+  assert.equal(await panel.isVisible(), false, "设置页应占用整个内容区");
+  await page.goBack();
+  await panel.waitFor();
+  assert.equal(await page.locator(".ws-panel:visible").count(), 0);
+  const chat = await page.locator(".main").boundingBox();
+  const right = await panel.boundingBox();
+  assert.ok(right.x >= chat.x + chat.width - 1);
+  await panel.locator("textarea").pressSequentially("pwd > terminal-cwd.txt");
+  await panel.locator("textarea").press("Enter");
+  await t.waitFor(() => fs.existsSync(path.join(plain, "terminal-cwd.txt")));
+  assert.equal(fs.readFileSync(path.join(plain, "terminal-cwd.txt"), "utf8").trim(), plain);
+  await panel.getByTitle("收起（终端在后台继续运行）").click();
+  const terminalsUrl = new URL("/api/terminals", page.url()).href;
+  const other = await (await page.request.post(terminalsUrl, { data: { cwd: plain } })).json();
+  await page.evaluate(async () => {
+    const entry = document.querySelector('script[type="module"][src]').src;
+    await (await import(new URL("./views/terminal.js", entry))).syncTerminals();
+  });
+  assert.equal(await page.locator(".term-tab").count(), 1, "收起后不能自动接入其他终端");
+  const list = await (await page.request.get(terminalsUrl)).json();
+  assert.equal(list.terminals.find(t => t.id === other.id).attached, 0);
+  await page.request.delete(terminalsUrl + "/" + other.id);
+  assert.equal((await openTerm()).id, first.id);
+  await page.keyboard.press("Control+Backquote");
+  await page.locator(".main > .term-dock:visible").waitFor();
+  await page.keyboard.press("Control+Backquote");
+  assert.equal((await openTerm()).id, first.id);
+  await toggleWorkspace(page);
+  await page.locator(".ws-panel:visible").waitFor();
+  await panel.waitFor({ state: "hidden" });
+
+  const go = (key) => page.evaluate(async (key) => {
+    const entry = document.querySelector('script[type="module"][src]').src;
+    await (await import(new URL("./views/messages.js", entry))).openConversation(key);
+  }, key);
+  // A 的 shell 已在服务端就绪，响应到达前用户切到 B。
+  const pending = Promise.withResolvers();
+  await page.route("**/api/conversations/*/terminal", async route => {
+    const response = await route.fetch();
+    pending.resolve(() => route.fulfill({ response }));
+  }, { times: 1 });
+  await beginOpen();
+  const deliver = await pending.promise;
+  await go("web:repo");
+  await deliver();
+  await page.evaluate(() => window.openingTerminal);
+  assert.equal(await panel.isVisible(), false, "切换对话后不应显示之前的终端");
+  assert.notEqual((await openTerm()).id, first.id);
+  await go("web:plain");
+  await panel.waitFor({ state: "hidden" });
+  await page.reload();
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal((await openTerm()).id, first.id);
+  assert.equal(Math.round((await panel.boundingBox()).width), 390);
+  const swipedOpen = await panel.locator(".term-head").evaluate(el => {
+    for (const [type, x] of [["touchstart", 5], ["touchmove", 100], ["touchend", 100]]) {
+      const touch = new Touch({ identifier: 1, target: el, clientX: x, clientY: 16 });
+      el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === "touchend" ? [] : [touch], changedTouches: [touch] }));
+    }
+    return document.querySelector(".layout").classList.contains("side-open");
+  });
+  assert.equal(swipedOpen, false, "全屏终端的横滑不能打开背后的会话列表");
+  await panel.getByTitle("收起（终端在后台继续运行）").click();
+  await page.locator(".top-more").waitFor();
+
+  // 成员只开远程控制也可以使用自己的终端。收回后已打开的面板应随之关闭。
+  const memberInfo = await (await member.request.get(new URL("/api/me", member.url()).href)).json();
+  const account = new URL("/api/users/" + memberInfo.user.id, page.url()).href;
+  assert.equal((await page.request.patch(account, { data: { remote: true } })).status(), 200);
+  await member.waitForFunction(async () => {
+    const entry = document.querySelector('script[type="module"][src]').src;
+    return (await import(new URL("./state.js", entry))).S.remote?.terminal?.allowed;
+  });
+  await member.keyboard.press("Escape");
+  await member.locator(".top-more").click();
+  await member.getByRole("button", { name: "打开终端", exact: true }).click();
+  await member.locator(".term-side .term-tab.on:not(:has(.conv-spin))").waitFor();
+  assert.equal((await page.request.patch(account, { data: { remote: false } })).status(), 200);
+  await member.locator(".term-side").waitFor({ state: "hidden" });
+  assert.equal((await member.request.post(new URL("/api/conversations/web%3Amember/terminal", member.url()).href)).status(), 403);
+
+  // 当前登录态结束后，在同一个页面重新登录应创建新的页面上下文。
+  await page.request.post(new URL("/api/logout", page.url()).href);
+  await page.evaluate(async () => {
+    const entry = document.querySelector('script[type="module"][src]').src;
+    const { api } = await import(new URL("./lib/api.js", entry));
+    await api("/api/remote").catch(() => {});
+  });
+  await page.getByPlaceholder("用户名").fill("member");
+  await page.getByPlaceholder("密码", { exact: true }).fill("password-1");
+  await Promise.all([page.waitForEvent("domcontentloaded"), page.getByRole("button", { name: "登录", exact: true }).click()]);
+  await page.locator(".top-more").waitFor();
+  assert.equal(await page.locator(".term-dock").count(), 0);
+});
+
 async function refreshWorkspaceGit(page) {
   await page.evaluate(async () => {
     const entry = document.querySelector('script[type="module"][src]').src;

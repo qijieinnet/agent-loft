@@ -149,6 +149,25 @@ test("开终端、收发、按 since 接上；成员不能开；权限收回时 
   terms.killAllTerminals();
 });
 
+test("对话终端按用户、会话和启动目录复用；目录失效时拒绝打开", { skip: !terms.terminalAvailability().available }, (t) => {
+  const admin = users.findUserByName("boss")!;
+  const member = users.createUser({ name: "remote-member", password: "password-3", remote: true });
+  t.after(() => terms.killAllTerminals());
+  const cwd = fs.mkdtempSync(path.join(home, "project-"));
+  const open = () => terms.createTerminal(admin, { cwd }, "web:a");
+  const first = open();
+  assert.equal(first.cwd, cwd);
+  assert.equal(open().id, first.id);
+  assert.notEqual(terms.createTerminal(admin, { cwd }, "web:b").id, first.id);
+  assert.notEqual(terms.createTerminal(users.getUser(member.id)!, { cwd }, "web:a").id, first.id);
+  assert.notEqual(terms.createTerminal(admin, { cwd: home }, "web:a").id, first.id);
+  assert.notEqual(terms.createTerminal(admin, { cwd }).id, first.id);
+  terms.killTerminal(first.id);
+  assert.notEqual(open().id, first.id);
+  fs.rmdirSync(cwd);
+  assert.throws(open, /当前会话目录/);
+});
+
 test("远程桌面：权限跟着远程控制走，总开关关了谁都不能用；用已有的 VNC 服务时直接给配置里的地址", async () => {
   const desktop = await import("../src/core/desktop.js");
   const admin = users.findUserByName("boss")!;
