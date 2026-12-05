@@ -41,6 +41,26 @@ export type CurationLog = {
   summaries?: number;
 };
 
+export type ConsolidateLog = {
+  at: number;
+  /** 整顿前后的活跃+核心条目数 */
+  before: number;
+  after: number;
+  /** 合并了几组（把同主题或语义重复的多条合成一条） */
+  merged: number;
+  /** 精简、修正或调层了几条 */
+  updated: number;
+  /** 归档了几条过时条目 */
+  archived: number;
+  /** 移入回收站几条（含合并移除的冗余条目和删除的重复/琐事） */
+  removed: number;
+  /** 用的哪个 agent / 模型 */
+  by?: string;
+  error?: string;
+  /** 未调用模型时的跳过原因 */
+  skipped?: string;
+};
+
 export type Meta = {
   /** 已有对话回填过了 */
   backfilled?: boolean;
@@ -57,6 +77,12 @@ export type Meta = {
   curateAttempts?: Record<string, number>;
   /** 月度摘要上次检查的日期（本地日期 YYYY-MM-DD），一天查一次 */
   lastRollup?: string;
+  /** 上次全局整顿的结果，设置页显示 */
+  lastConsolidation?: ConsolidateLog;
+  /** 上次自动整顿尝试的本地日期（YYYY-MM-DD），同一天不反复试 */
+  lastConsolidateDay?: string;
+  /** 上次成功整顿的时间戳，用于按周期触发以及判断之后有没有新变动 */
+  lastConsolidateAt?: number;
 };
 
 /** 旧版录入上限。只用于识别、修复以前被截短的记录。 */

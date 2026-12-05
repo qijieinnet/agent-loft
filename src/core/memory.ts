@@ -95,6 +95,9 @@ export type CurateWhen = "idle" | "daily" | "manual" | "off";
 /** 整理哪些对话：全部 / 只整理选中专家的（experts 里的专家 id，内置的就是 claude、codex） */
 export type CurateScope = "all" | "experts";
 
+/** 定期全局整顿存量记忆（合并碎片、清理重复/过时、调层）的频率 */
+export type ConsolidateWhen = "weekly" | "monthly" | "manual" | "off";
+
 export type CurateSettings = {
   when: CurateWhen;
   scope: CurateScope;
@@ -105,9 +108,23 @@ export type CurateSettings = {
   agent: "auto" | "claude" | "codex" | "workbuddy" | "pi" | "dsh";
   /** 空 = 这个 agent 最省的默认（Claude 用 Haiku，Codex 用默认模型、思考程度 low） */
   model: string;
+  /** 定期全局整顿存量记忆的频率：每周 / 每月 / 仅手动 / 不整顿 */
+  consolidateWhen: ConsolidateWhen;
+  /** 全局整顿单独指定的模型（空 = 沿用上面的整理模型；自动选 agent 时不能指定） */
+  consolidateModel: string;
 };
 
-export const DEFAULT_CURATE: CurateSettings = { when: "daily", scope: "all", experts: [], idleMinutes: 30, dailyHour: 2, agent: "auto", model: "" };
+export const DEFAULT_CURATE: CurateSettings = {
+  when: "daily",
+  scope: "all",
+  experts: [],
+  idleMinutes: 30,
+  dailyHour: 2,
+  agent: "auto",
+  model: "",
+  consolidateWhen: "weekly",
+  consolidateModel: "",
+};
 
 function cleanCurate(raw: Partial<CurateSettings> | undefined, base: CurateSettings): CurateSettings {
   const r = raw ?? {};
@@ -122,6 +139,8 @@ function cleanCurate(raw: Partial<CurateSettings> | undefined, base: CurateSetti
   const hour = Math.round(Number(r.dailyHour ?? base.dailyHour));
   const agent = (["auto", "claude", "codex", "workbuddy", "pi", "dsh"] as const).find((a) => a === r.agent) ?? base.agent;
   const model = typeof r.model === "string" ? r.model.trim().slice(0, 100) : base.model;
+  const consolidateWhen = (["weekly", "monthly", "manual", "off"] as const).find((w) => w === r.consolidateWhen) ?? base.consolidateWhen;
+  const consolidateModel = typeof r.consolidateModel === "string" ? r.consolidateModel.trim().slice(0, 100) : base.consolidateModel;
   return {
     when,
     scope,
@@ -131,6 +150,8 @@ function cleanCurate(raw: Partial<CurateSettings> | undefined, base: CurateSetti
     agent,
     // 自动选 agent 时模型跟着 agent 走，不能指定
     model: agent === "auto" ? "" : model,
+    consolidateWhen,
+    consolidateModel: agent === "auto" ? "" : consolidateModel,
   };
 }
 
@@ -477,6 +498,7 @@ export type UpdateOptions = {
   tier?: "core" | "active" | undefined;
   validUntil?: number | undefined;
   observedAt?: number | undefined;
+  note?: string | undefined;
 };
 
 export function updateMemoryItem(userId: string, id: string, text: string, opts: UpdateOptions = {}): MemoryItem {
@@ -488,10 +510,10 @@ export function updateMemoryItem(userId: string, id: string, text: string, opts:
     const item = getItem(userId, id);
     if (!item || item.deletedAt) throw new Error("这条记忆不存在");
     const now = Date.now();
-    if (t !== item.text) log(userId, id, "update", actor, { oldText: item.text, newText: t, convKey: opts.conv });
+    if (t !== item.text) log(userId, id, "update", actor, { oldText: item.text, newText: t, convKey: opts.conv, note: opts.note });
     let tier = item.tier;
     if (opts.tier && opts.tier !== item.tier && (opts.tier !== "core" || actor === "user" || coreHasRoom(userId))) {
-      log(userId, id, "tier", actor, { oldTier: item.tier, newTier: opts.tier, convKey: opts.conv });
+      log(userId, id, "tier", actor, { oldTier: item.tier, newTier: opts.tier, convKey: opts.conv, note: opts.note });
       tier = opts.tier;
     }
     sql("UPDATE memory_items SET text = ?, tier = ?, updated_at = ?, valid_until = ?, observed_at = ? WHERE user_id = ? AND id = ?").run(
@@ -529,12 +551,12 @@ export function setMemoryTier(userId: string, id: string, tier: MemoryTier, opts
 }
 
 /** 删一条：进回收站。返回删掉的那条，没有（或者已经在回收站里）就返回 undefined */
-export function removeMemoryItem(userId: string, id: string, opts: { actor?: MemoryActor; conv?: string | undefined } = {}): MemoryItem | undefined {
+export function removeMemoryItem(userId: string, id: string, opts: { actor?: MemoryActor; conv?: string | undefined; note?: string | undefined } = {}): MemoryItem | undefined {
   return locked(userId, () => {
     const item = getItem(userId, id);
     if (!item || item.deletedAt) return undefined;
     sql("UPDATE memory_items SET deleted_at = ? WHERE user_id = ? AND id = ?").run(Date.now(), userId, id);
-    log(userId, id, "delete", opts.actor ?? "user", { oldText: item.text, convKey: opts.conv });
+    log(userId, id, "delete", opts.actor ?? "user", { oldText: item.text, convKey: opts.conv, note: opts.note });
     return item;
   });
 }

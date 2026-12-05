@@ -79,13 +79,14 @@ const ACTORS = { user: "你", agent: "agent", auto: "自动整理", system: "系
 
 function describeChange(e) {
   const text = e.newText ?? e.oldText ?? "";
+  const note = e.note ? `（${e.note}）` : "";
   if (e.action === "about") return "改了「关于我」";
-  if (e.action === "add") return `记下：${text}`;
-  if (e.action === "update") return `改成：${text}（原来是：${e.oldText ?? ""}）`;
-  if (e.action === "delete") return `删掉：${text}`;
-  if (e.action === "restore") return `恢复：${text}`;
+  if (e.action === "add") return `记下：${text}${note}`;
+  if (e.action === "update") return `改成：${text}（原来是：${e.oldText ?? ""}）${note}`;
+  if (e.action === "delete") return `删掉：${text}${note}`;
+  if (e.action === "restore") return `恢复：${text}${note}`;
   const tiers = { core: "长期", active: "活跃", archive: "归档" };
-  return `把一条从「${tiers[e.oldTier] ?? e.oldTier}」挪到「${tiers[e.newTier] ?? e.newTier}」${e.note ? `（${e.note}）` : ""}`;
+  return `把一条从「${tiers[e.oldTier] ?? e.oldTier}」挪到「${tiers[e.newTier] ?? e.newTier}」${note}`;
 }
 
 /** 改动记录：谁在什么时候改了什么，可以撤销 */
@@ -448,7 +449,10 @@ function curateSection(mem, reload) {
     try {
       await api("/api/account/memory", { method: "PUT", body: { curate: patch } });
       Object.assign(c, patch);
-      if (patch.agent === "auto") c.model = "";
+      if (patch.agent === "auto") {
+        c.model = "";
+        c.consolidateModel = "";
+      }
       render();
       toast("已保存");
     } catch (err) {
@@ -515,7 +519,7 @@ function curateSection(mem, reload) {
         ["pi", "pi"],
         ["dsh", "dsh"],
       ],
-      (v) => save({ agent: v, model: "" }),
+      (v) => save({ agent: v, model: "", consolidateModel: "" }),
     );
     const model =
       c.agent === "auto"
@@ -562,6 +566,62 @@ function curateSection(mem, reload) {
         : `上次整理：${relTime(last.at)}，${last.conversations} 段对话${last.by ? `，用 ${last.by}` : ""}，新增 ${last.added.length}、更新 ${last.updated.length}、移走 ${last.removed}${last.summaries ? `、写了 ${last.summaries} 份摘要` : ""}`
       : "还没整理过";
 
+    const consolidateWhen = select(
+      c.consolidateWhen || "weekly",
+      [
+        ["weekly", "每周一次（推荐）"],
+        ["monthly", "每月一次"],
+        ["manual", "只在我点「现在整顿」时"],
+        ["off", "不整顿"],
+      ],
+      (v) => save({ consolidateWhen: v }),
+    );
+    const consolidateModel =
+      c.agent === "auto" || (c.consolidateWhen || "weekly") === "off"
+        ? null
+        : (() => {
+            const sel = h("select", { onchange: (e) => save({ consolidateModel: e.target.value }) }, h("option", { value: "" }, "沿用上面的整理模型"));
+            if (c.consolidateModel) sel.append(h("option", { value: c.consolidateModel, selected: true }, c.consolidateModel));
+            agentCatalog(c.agent)
+              .then((models) => {
+                for (const m of models) {
+                  if (m.id === "default" || m.id === c.consolidateModel) continue;
+                  sel.append(h("option", { value: m.id }, m.label || m.id));
+                }
+              })
+              .catch(() => sel.append(h("option", { value: "", disabled: true }, "（这个 agent 没启用，读不到模型列表）")));
+            return field("整顿用模型", sel, "整顿频率低，需要跨条目发现重复和矛盾，可以单独选更强一点的模型");
+          })();
+    const consolidateBtn = h("button", { class: "btn small", disabled: !mem.enabled }, "现在整顿");
+    consolidateBtn.onclick = async () => {
+      consolidateBtn.disabled = true;
+      consolidateBtn.textContent = "整顿中…";
+      try {
+        const r = await api("/api/account/memory/consolidate", { method: "POST" });
+        const changes = (r.merged ?? 0) + (r.updated ?? 0) + (r.archived ?? 0) + (r.removed ?? 0);
+        toast(
+          r.error
+            ? `整顿失败：${r.error}`
+            : r.skipped
+              ? r.skipped
+              : changes
+                ? `整顿完成（${r.before} → ${r.after} 条）：合并 ${r.merged} 组、更新 ${r.updated}、归档 ${r.archived}、移除 ${r.removed}`
+                : `整顿完成：现有 ${r.before} 条记忆已经很干净，没有需要调整的`,
+        );
+        reload();
+      } catch (err) {
+        toast(err.message);
+        consolidateBtn.disabled = false;
+        consolidateBtn.textContent = "现在整顿";
+      }
+    };
+    const lastCons = mem.lastConsolidation;
+    const lastConsText = lastCons
+      ? lastCons.error
+        ? `上次整顿（${relTime(lastCons.at)}）没成功：${lastCons.error}`
+        : `上次整顿：${relTime(lastCons.at)}${lastCons.by ? `，用 ${lastCons.by}` : ""}，${lastCons.before} → ${lastCons.after} 条（合并 ${lastCons.merged}、更新 ${lastCons.updated}、归档 ${lastCons.archived}、移除 ${lastCons.removed}）`
+      : "还没整顿过";
+
     fill(
       box,
       field("整理记忆", when),
@@ -581,6 +641,15 @@ function curateSection(mem, reload) {
       c.when === "off" ? null : model,
       h("div", { class: "row", style: { alignItems: "center", gap: "10px" } }, nowBtn, h("span", { class: "muted" }, `${mem.pending ? `有 ${mem.pending} 段对话等着整理。` : ""}${lastText}`)),
       h("div", { class: "muted" }, "整理时会对照现有记忆补充、更新、归档过时的条目，顺带给每段对话写摘要。你加的、你让记的、置顶的它不会动；改错了可以在下面的「改动记录」里撤销。"),
+      field("定期整顿存量记忆", consolidateWhen),
+      h(
+        "div",
+        { class: "muted" },
+        "定期通读已有记忆，把同主题的碎片合并精简、归档过时事项、清理重复或误记条目，降低每轮对话占用的字数。条数太少或上次整顿后没有变动时不会调用模型。"
+          + (c.when === "manual" || c.when === "off" ? "（当前自动整理未开启，仅在点「现在整顿」时运行）" : ""),
+      ),
+      consolidateModel,
+      h("div", { class: "row", style: { alignItems: "center", gap: "10px" } }, consolidateBtn, h("span", { class: "muted" }, lastConsText)),
     );
   };
   render();

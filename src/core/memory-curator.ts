@@ -28,6 +28,7 @@ import {
   readRecords,
   syncHistoryIndex,
   writeMeta,
+  type ConsolidateLog,
   type CurationLog,
   type HistoryRecord,
 } from "./chat-history.js";
@@ -50,10 +51,12 @@ import {
 import { parseDay } from "./memory-dates.js";
 import {
   convSummariesOfMonth,
+  listSummaries,
   monthsToRollup,
   readSummary,
   SUMMARY_LIMITS,
   upsertSummary,
+  type MemorySummary,
 } from "./memory-summaries.js";
 import { memoryOwnerOf } from "./personal.js";
 import { expertIdOf, listConversations, type Conversation } from "./store.js";
@@ -79,6 +82,14 @@ const RETRY_BASE = 15 * 60_000;
 const RETRY_MAX = 6 * 3600_000;
 /** 一次检查最多合成几个月的摘要，老数据一次补不完就明天接着补 */
 const ROLLUP_PER_RUN = 2;
+/** 自动全局整顿至少要有这么多条可整顿（未受保护）记忆才调模型 */
+const CONSOLIDATE_MIN_AUTO = 6;
+/** 手动全局整顿至少要有这么多条可整顿记忆 */
+const CONSOLIDATE_MIN_MANUAL = 2;
+/** 单次全局整顿最多执行这么多操作，防止误删整份记忆 */
+const CONSOLIDATE_MAX_OPS = 20;
+/** 全局整顿交给模型的提示上限 */
+const CONSOLIDATE_INPUT_MAX = 24_000;
 
 // ---------- 录入 ----------
 
@@ -715,6 +726,349 @@ async function maybeRollup(userId: string, now: number, force = false): Promise<
   await rollupMonths(userId, driver, now);
 }
 
+// ---------- 全局整顿存量记忆（定期大扫除） ----------
+
+export const CONSOLIDATE_SYSTEM = [
+  "你在定期整顿一个 AI 助手对用户的长期记忆库。不读新对话，只审视现有的记忆条目，让记忆库保持紧凑、准确、无重复、无过时噪音，降低每轮对话占用的字数。",
+  "",
+  "规则：",
+  "- 只对现有条目做治理（merge / update / archive / remove），不要凭空编造或补充记忆里没有的新事实。",
+  "- 标着「受保护」的条目绝不能修改、删除、归档，也不能作为 merge 的 keep_id 或出现在 drop_ids 中。如果某条普通条目完全被「关于我」或某条受保护条目覆盖，把那条普通条目放入 remove。",
+  "- merge（合并）：把同主题的碎片条目或语义重复的多条合并成一条紧凑的中文句子（以「用户」开头，保留所有仍有效的关键事实、配置细节和时间背景，不超过 500 字）。keep_id 是保留并更新的主条目，drop_ids 是被合入后要移除的其余条目（至少 1 条）。不要把毫无关联的话题硬凑在一起。",
+  "- update（精简/纠偏/调层）：用于单条改写精简、补全缺失的时间或期限（valid_until，YYYY-MM-DD 或 null），或调整层级（长期不变的身份/家人/固定偏好/设备用 core，阶段性或近期状态用 active；仅当 core 条目明显是短期状态时才降回 active）。没有实质改动的不要放进 update。",
+  "- archive（归档）：曾经为真，但按今天日期或更新条目来看已经结束、过时或被替代的事项（旧计划、已结束项目、旧方案）。归档后会保留历史供搜索。",
+  "- remove（移入回收站）：明显记错、与更新条目矛盾且无历史价值、一次性琐事误记、或完全被「关于我」/受保护条目覆盖的冗余条目。",
+  "- 同一条 id 不要同时出现在多个操作里（不要既 merge 又 update/archive/remove）。",
+  "- 每项 reason 用简短中文写清原因（15 字以内，如「同主题合并」「与受保护条目重复」「项目已结束」），会记入改动记录方便用户审核与撤销。",
+  "- 宁缺毋滥：如果现有记忆已经很干净紧凑，全部返回空数组。",
+].join("\n");
+
+export const CONSOLIDATE_SCHEMA = {
+  type: "object",
+  properties: {
+    merge: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          keep_id: { type: "string" },
+          drop_ids: { type: "array", items: { type: "string" } },
+          text: { type: "string" },
+          kind: { type: "string", enum: ["core", "active"] },
+          valid_until: NULLABLE_STRING,
+          reason: { type: "string" },
+        },
+        required: ["keep_id", "drop_ids", "text", "kind", "valid_until", "reason"],
+        additionalProperties: false,
+      },
+    },
+    update: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          text: { type: "string" },
+          kind: { type: "string", enum: ["core", "active"] },
+          valid_until: NULLABLE_STRING,
+          reason: { type: "string" },
+        },
+        required: ["id", "text", "kind", "valid_until", "reason"],
+        additionalProperties: false,
+      },
+    },
+    archive: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { id: { type: "string" }, reason: { type: "string" } },
+        required: ["id", "reason"],
+        additionalProperties: false,
+      },
+    },
+    remove: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { id: { type: "string" }, reason: { type: "string" } },
+        required: ["id", "reason"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["merge", "update", "archive", "remove"],
+  additionalProperties: false,
+};
+
+type ConsolidateMerge = { keepId: string; dropIds: string[]; text: string; kind?: "core" | "active" | undefined; validUntil?: number | undefined; reason: string };
+type ConsolidateUpdate = { id: string; text: string; kind?: "core" | "active" | undefined; validUntil?: number | undefined; reason: string };
+type ConsolidateIdOp = { id: string; reason: string };
+type ConsolidationProposal = { merge: ConsolidateMerge[]; update: ConsolidateUpdate[]; archive: ConsolidateIdOp[]; remove: ConsolidateIdOp[] };
+
+function consolidateItemLine(i: MemoryItem): string {
+  const tags = [isProtected(i) ? "受保护" : "", i.tier === "core" ? "core" : "active"].filter(Boolean).join("，");
+  const used = i.lastUsedAt ? `，上次用到 ${localDate(i.lastUsedAt)}` : "";
+  const until = i.validUntil ? `，到 ${localDate(i.validUntil)}` : "";
+  return `- [${i.id}]（${tags}）${localDate(i.observedAt ?? i.createdAt)}${used}${until}：${i.text}`;
+}
+
+/** 交给模型的存量记忆整顿提示：关于我 + 近期月度摘要参考 + 全部核心与活跃条目 */
+export function consolidatePrompt(memory: UserMemory, recentMonths: MemorySummary[] = [], now = Date.now()): string {
+  const ordered = [
+    ...memory.items.filter((i) => i.tier === "core"),
+    ...memory.items.filter((i) => i.tier === "active"),
+  ];
+  const lines: string[] = [
+    `今天是 ${localDate(now)}。`,
+    "",
+    "## 关于我",
+    memory.about.trim() || "（没写）",
+  ];
+  if (recentMonths.length > 0) {
+    lines.push("", "## 近期月度背景（仅作判断过时/冲突的参考，不要据此新增记忆）");
+    for (const m of recentMonths.slice(0, 2)) {
+      lines.push(`- ${m.scope}「${m.title}」：${m.text.slice(0, 400)}`);
+    }
+  }
+  lines.push("", `## 现有记忆（共 ${ordered.length} 条）`);
+  let used = lines.reduce((n, l) => n + l.length + 1, 0);
+  for (const item of ordered) {
+    const line = consolidateItemLine(item);
+    if (used + line.length + 1 > CONSOLIDATE_INPUT_MAX) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.join("\n");
+}
+
+function parseConsolidation(raw: unknown): ConsolidationProposal {
+  const o = (raw ?? {}) as Partial<Record<keyof ConsolidationProposal, unknown>>;
+  const objects = (v: unknown) => (Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Record<string, unknown>[]) : []);
+  const reasonOf = (v: unknown) => (typeof v === "string" ? v.trim().slice(0, 40) : "");
+  const merge: ConsolidateMerge[] = objects(o.merge)
+    .filter((m) => typeof m.keep_id === "string" && Array.isArray(m.drop_ids) && typeof m.text === "string" && !!m.text.trim())
+    .map((m) => ({
+      keepId: (m.keep_id as string).trim(),
+      dropIds: (m.drop_ids as unknown[]).filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim()),
+      text: m.text as string,
+      kind: parseKind(m.kind),
+      validUntil: parseDay(m.valid_until),
+      reason: reasonOf(m.reason),
+    }));
+  const update: ConsolidateUpdate[] = objects(o.update)
+    .filter((u) => typeof u.id === "string" && typeof u.text === "string" && !!u.text.trim())
+    .map((u) => ({
+      id: (u.id as string).trim(),
+      text: u.text as string,
+      kind: parseKind(u.kind),
+      validUntil: parseDay(u.valid_until),
+      reason: reasonOf(u.reason),
+    }));
+  const idOps = (v: unknown): ConsolidateIdOp[] =>
+    Array.isArray(v)
+      ? v
+          .map((x) =>
+            typeof x === "string"
+              ? { id: x.trim(), reason: "" }
+              : x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string"
+                ? { id: ((x as Record<string, unknown>).id as string).trim(), reason: reasonOf((x as Record<string, unknown>).reason) }
+                : undefined,
+          )
+          .filter((x): x is ConsolidateIdOp => !!x && !!x.id)
+      : [];
+  return { merge, update, archive: idOps(o.archive), remove: idOps(o.remove) };
+}
+
+function formatNote(prefix: string, reason: string): string {
+  return reason ? `${prefix}：${reason}` : prefix;
+}
+
+export type ConsolidationResult = { merged: number; updated: number; archived: number; removed: number };
+
+/**
+ * 落实全局整顿提议：
+ * - 受保护条目绝不动；
+ * - 若传入 snapshot（模型调用前各条目的 updatedAt），期间被用户或别处改过的条目跳过，不覆盖新改动；
+ * - 同一条 id 本轮只处理一次；操作总数有上限；合并先更新主条目成功后再移除冗余条目，绝不丢内容。
+ */
+export function applyConsolidation(userId: string, raw: unknown, snapshot?: Map<string, number>): ConsolidationResult {
+  const proposal = parseConsolidation(raw);
+  const result: ConsolidationResult = { merged: 0, updated: 0, archived: 0, removed: 0 };
+  const touched = new Set<string>();
+  let budget = CONSOLIDATE_MAX_OPS;
+
+  const editable = (id: string): MemoryItem | undefined => {
+    if (touched.has(id)) return undefined;
+    const item = readMemory(userId).items.find((i) => i.id === id);
+    if (!item || isProtected(item)) return undefined;
+    if (snapshot && snapshot.get(id) !== item.updatedAt) return undefined;
+    return item;
+  };
+
+  for (const m of proposal.merge) {
+    if (budget <= 0) break;
+    const keep = editable(m.keepId);
+    if (!keep) continue;
+    const drops = [...new Set(m.dropIds)].filter((id) => id !== m.keepId && !!editable(id));
+    if (drops.length === 0) continue;
+    const text = m.text.trim().slice(0, MEMORY_LIMITS.item);
+    if (!text || looksSecret(text)) continue;
+    try {
+      updateMemoryItem(userId, keep.id, text, {
+        actor: "auto",
+        tier: m.kind ?? (keep.tier === "core" ? "core" : "active"),
+        validUntil: m.validUntil,
+        note: formatNote("整顿合并", m.reason),
+      });
+    } catch {
+      continue;
+    }
+    touched.add(keep.id);
+    let dropped = 0;
+    for (const dropId of drops) {
+      if (removeMemoryItem(userId, dropId, { actor: "auto", note: formatNote(`整顿合并入 ${keep.id}`, m.reason) })) {
+        touched.add(dropId);
+        dropped++;
+      }
+    }
+    result.merged++;
+    result.removed += dropped;
+    budget--;
+  }
+
+  for (const u of proposal.update) {
+    if (budget <= 0) break;
+    const item = editable(u.id);
+    if (!item) continue;
+    const text = u.text.trim().slice(0, MEMORY_LIMITS.item);
+    if (!text) continue;
+    const targetTier = u.kind ?? (item.tier === "core" ? "core" : "active");
+    const tierChanged = targetTier !== item.tier;
+    const validChanged = u.validUntil !== undefined && u.validUntil !== item.validUntil;
+    if (text === item.text && !tierChanged && !validChanged) continue;
+    try {
+      updateMemoryItem(userId, item.id, text, {
+        actor: "auto",
+        tier: targetTier,
+        validUntil: u.validUntil,
+        note: formatNote("整顿", u.reason),
+      });
+      touched.add(item.id);
+      result.updated++;
+      budget--;
+    } catch {
+      // 内容不合规（空、太长、像密钥）：跳过
+    }
+  }
+
+  for (const a of proposal.archive) {
+    if (budget <= 0) break;
+    const item = editable(a.id);
+    if (!item) continue;
+    setMemoryTier(userId, item.id, "archive", { actor: "auto", note: formatNote("整顿归档", a.reason) });
+    touched.add(item.id);
+    result.archived++;
+    budget--;
+  }
+
+  for (const r of proposal.remove) {
+    if (budget <= 0) break;
+    const item = editable(r.id);
+    if (!item) continue;
+    if (removeMemoryItem(userId, item.id, { actor: "auto", note: formatNote("整顿清理", r.reason) })) {
+      touched.add(item.id);
+      result.removed++;
+      budget--;
+    }
+  }
+
+  return result;
+}
+
+/** 对某个用户的存量记忆执行一次全局整顿。force=true 表示用户手动触发 */
+export async function consolidateMemory(
+  userId: string,
+  opts: { driver?: AgentDriver; now?: number; force?: boolean } = {},
+): Promise<ConsolidateLog> {
+  const now = opts.now ?? Date.now();
+  const memory = readMemory(userId);
+  const before = memory.items.length;
+  const emptyLog: ConsolidateLog = { at: now, before, after: before, merged: 0, updated: 0, archived: 0, removed: 0 };
+  if (!memory.enabled) return { ...emptyLog, error: "记忆已关闭" };
+  const editable = memory.items.filter((i) => !isProtected(i));
+  const min = opts.force ? CONSOLIDATE_MIN_MANUAL : CONSOLIDATE_MIN_AUTO;
+  if (editable.length < min) {
+    return { ...emptyLog, skipped: `可整顿的记忆不足 ${min} 条，暂时不需要整顿` };
+  }
+  const driver = opts.driver ?? pickDriver(memory.curate);
+  if (!driver) {
+    const error =
+      memory.curate.agent === "auto"
+        ? "没有能用的 agent"
+        : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
+    const log: ConsolidateLog = { ...emptyLog, error };
+    patchMeta(userId, { lastConsolidation: log });
+    return log;
+  }
+  const model = memory.curate.consolidateModel || memory.curate.model;
+  const by = modelLabel(driver, model);
+  const snapshot = new Map(memory.items.map((i) => [i.id, i.updatedAt]));
+  const recentMonths = listSummaries(userId, { kind: "month", limit: 2 });
+  let raw: unknown;
+  try {
+    raw = await driver.complete!({
+      system: CONSOLIDATE_SYSTEM,
+      prompt: consolidatePrompt(memory, recentMonths, now),
+      schema: CONSOLIDATE_SCHEMA,
+      ...(model ? { model } : {}),
+      timeoutMs: 180_000,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const log: ConsolidateLog = { ...emptyLog, by, error };
+    patchMeta(userId, { lastConsolidation: log });
+    console.warn(`[记忆] 整顿 ${userId} 的存量记忆失败:`, error);
+    return log;
+  }
+  const res = applyConsolidation(userId, raw, snapshot);
+  const after = readMemory(userId).items.length;
+  const changed = res.merged + res.updated + res.archived + res.removed > 0;
+  if (changed) hub.memoryChanged(userId);
+  const finishedAt = Math.max(now, Date.now());
+  const log: ConsolidateLog = { at: now, before, after, ...res, by };
+  patchMeta(userId, { lastConsolidation: log, lastConsolidateAt: finishedAt, lastConsolidateDay: localDate(now) });
+  console.log(`[记忆] ${userId}：全局整顿完成（${by}），${before} → ${after} 条（合并 ${res.merged}、更新 ${res.updated}、归档 ${res.archived}、移除 ${res.removed}）`);
+  return log;
+}
+
+/** 定时自动全局整顿：按周/月间隔，复用 dailyHour 窗口，条数够且上次整顿后有变动才调模型 */
+async function maybeConsolidate(userId: string, now: number, driver?: AgentDriver): Promise<void> {
+  const memory = readMemory(userId);
+  const c = memory.curate;
+  if (!memory.enabled || c.when === "off" || c.when === "manual") return;
+  if (c.consolidateWhen !== "weekly" && c.consolidateWhen !== "monthly") return;
+  if (new Date(now).getHours() < c.dailyHour) return;
+  const today = localDate(now);
+  const meta = readMeta(userId);
+  if (meta.lastConsolidateDay === today) return;
+  const intervalMs = (c.consolidateWhen === "monthly" ? 30 : 7) * 86400_000;
+  if (meta.lastConsolidateAt && now - meta.lastConsolidateAt < intervalMs) return;
+  const editable = memory.items.filter((i) => !isProtected(i));
+  if (editable.length < CONSOLIDATE_MIN_AUTO) return;
+  if (meta.lastConsolidateAt) {
+    const newestEdit = Math.max(0, ...editable.map((i) => i.updatedAt));
+    if (newestEdit <= meta.lastConsolidateAt) return;
+  }
+  // 先记当天已尝试，避免模型不可用时每 5 分钟重试浪费资源
+  patchMeta(userId, { lastConsolidateDay: today });
+  await consolidateMemory(userId, { now, ...(driver ? { driver } : {}) });
+}
+
+/** 用户点了「现在整顿」：立刻对存量记忆跑一次全局整顿 */
+export function consolidateNow(userId: string, opts: { driver?: AgentDriver; now?: number } = {}): Promise<ConsolidateLog> {
+  return exclusive(() => consolidateMemory(userId, { ...opts, force: true }));
+}
+
 /** 这段对话在不在用户选的整理范围里（按对话的专家算） */
 function inScope(conv: Pick<Conversation, "agent" | "expert">, curate: Pick<CurateSettings, "scope" | "experts">): boolean {
   return curate.scope === "all" || curate.experts.includes(expertIdOf(conv));
@@ -759,7 +1113,7 @@ function exclusive<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** 看一遍所有人：该回填的回填，该维护的维护，按各自的设置该整理的整理 */
-export function sweepOnce(opts: { now?: number } = {}): Promise<void> {
+export function sweepOnce(opts: { now?: number; driver?: AgentDriver } = {}): Promise<void> {
   return exclusive(async () => {
     const now = opts.now ?? Date.now();
     try {
@@ -787,8 +1141,9 @@ export function sweepOnce(opts: { now?: number } = {}): Promise<void> {
         const backingOff = !!retry && now < retry.nextAt;
         if (c.when === "idle") {
           if (backingOff) continue;
-          await curateBatch(user.id, collect(user.id, c.idleMinutes * 60_000, now), { notify: true, separately: true, now });
+          await curateBatch(user.id, collect(user.id, c.idleMinutes * 60_000, now), { notify: true, separately: true, now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
+          await maybeConsolidate(user.id, now, opts.driver);
         } else if (c.when === "daily") {
           const today = localDate(now);
           if (new Date(now).getHours() < c.dailyHour) continue;
@@ -796,8 +1151,9 @@ export function sweepOnce(opts: { now?: number } = {}): Promise<void> {
           const due = readMeta(user.id).lastDaily !== today || (!!retry && !backingOff);
           if (!due) continue;
           patchMeta(user.id, { lastDaily: today });
-          await curateBatch(user.id, collect(user.id, SETTLE_MS, now), { now });
+          await curateBatch(user.id, collect(user.id, SETTLE_MS, now), { now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
+          await maybeConsolidate(user.id, now, opts.driver);
         }
       } catch (err) {
         console.error(`[记忆] 整理 ${user.id} 出错:`, err);

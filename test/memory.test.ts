@@ -255,7 +255,7 @@ test("聊完了的对话才算待整理；整理过的不再算", () => {
 test("整理设置：默认每天一次；不合规的值收拢；自动选 agent 时不能指定模型；老版本关掉的「自动整理」= 不整理", () => {
   assert.equal(memory.readMemory(alice.id).curate.when, "daily");
   const c = memory.setMemoryOptions(alice.id, { curate: { when: "bogus" as never, idleMinutes: 1, dailyHour: 30, agent: "auto", model: "opus" } }).curate;
-  assert.deepEqual(c, { when: "daily", scope: "all", experts: [], idleMinutes: 5, dailyHour: 23, agent: "auto", model: "" });
+  assert.deepEqual(c, { when: "daily", scope: "all", experts: [], idleMinutes: 5, dailyHour: 23, agent: "auto", model: "", consolidateWhen: "weekly", consolidateModel: "" });
   assert.equal(memory.setMemoryOptions(alice.id, { curate: { agent: "codex", model: "gpt-x" } }).curate.model, "gpt-x");
   memory.setMemoryOptions(alice.id, { curate: { agent: "auto" } });
   putRawMemory("u_legacy", { enabled: true, autoExtract: false, items: [] });

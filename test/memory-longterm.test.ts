@@ -35,13 +35,15 @@ const newUser = (enabled = true) => {
 };
 
 const prompts: string[] = [];
+const reqModels: (string | undefined)[] = [];
 const engineHistory = new Map<string, import("../src/core/types.js").HistoryMessage[]>();
 let answer: (prompt: string, call: number) => unknown = () => ({ add: [], update: [], remove: [] });
 const driver = {
   id: "claude",
   label: "Claude Code",
-  complete: async (req: { prompt: string }) => {
+  complete: async (req: { prompt: string; model?: string }) => {
     prompts.push(req.prompt);
+    reqModels.push(req.model);
     return answer(req.prompt, prompts.length);
   },
 } as never;
@@ -1124,4 +1126,196 @@ test("升级后从已结束的引擎会话补回旧长消息", async () => {
   await curator.sweepOnce();
   assert.equal(history.readConversationRecords(u.id,key).rows[0]!.t,full);
   assert.equal(history.searchHistory(u.id,"forgottenchunk")[0]?.key,key);
+});
+
+// ---------- 全局存量记忆整顿 ----------
+
+test("全局整顿设置：默认值、非法值收拢、自动 agent 清空整顿模型、指定 agent 可单独选更强模型", () => {
+  const u = newUser();
+  assert.equal(memory.readMemory(u.id).curate.consolidateWhen, "weekly");
+  assert.equal(memory.readMemory(u.id).curate.consolidateModel, "");
+  let c = memory.setMemoryOptions(u.id, { curate: { agent: "claude", model: "haiku", consolidateWhen: "monthly", consolidateModel: "sonnet" } }).curate;
+  assert.equal(c.consolidateWhen, "monthly");
+  assert.equal(c.consolidateModel, "sonnet");
+  c = memory.setMemoryOptions(u.id, { curate: { consolidateWhen: "invalid" as never } }).curate;
+  assert.equal(c.consolidateWhen, "monthly", "不合法的整顿频率保持原样");
+  c = memory.setMemoryOptions(u.id, { curate: { agent: "auto", consolidateModel: "opus" } }).curate;
+  assert.equal(c.consolidateModel, "", "自动选 agent 时不能指定整顿模型");
+});
+
+test("全局整顿落地：合并碎片、调层、归档、清理、受保护条目不动、密钥拒绝且不误删、支持一键撤销", () => {
+  const u = newUser();
+  const kept = memory.addMemoryItem(u.id, "用户在家使用 iStoreOS 软路由", "auto");
+  const dup = memory.addMemoryItem(u.id, "用户在家部署了 OpenClash 代理", "agent");
+  const userProtected = memory.addMemoryItem(u.id, "用户叫启杰，1992 年生", "user");
+  const askedProtected = memory.addMemoryItem(u.id, "用户要求回复尽量简洁", "asked");
+  const toUpdate = memory.addMemoryItem(u.id, "用户长期使用 Obsidian 记笔记", "agent");
+  const toArchive = memory.addMemoryItem(u.id, "用户计划 2025 年底迁移服务器", "auto");
+  const toRemove = memory.addMemoryItem(u.id, "用户昨天问过一个报错", "auto");
+  const secretKeep = memory.addMemoryItem(u.id, "用户用某项云服务", "auto");
+  const secretDrop = memory.addMemoryItem(u.id, "用户另一项云服务配置", "auto");
+
+  const res = curator.applyConsolidation(u.id, {
+    merge: [
+      {
+        keep_id: kept.id,
+        drop_ids: [dup.id, userProtected.id, kept.id],
+        text: "用户在家使用 iStoreOS 软路由和 OpenClash 代理",
+        kind: "core",
+        valid_until: null,
+        reason: "同主题合并",
+      },
+      {
+        // 主条目受保护：整组跳过
+        keep_id: askedProtected.id,
+        drop_ids: [toRemove.id],
+        text: "试图篡改受保护条目",
+        kind: "core",
+        valid_until: null,
+        reason: "违规合并",
+      },
+      {
+        // 合并文本含密钥：主条目更新失败，绝不能把 drop_ids 删掉
+        keep_id: secretKeep.id,
+        drop_ids: [secretDrop.id],
+        text: "用户云服务密钥是 sk-1234567890abcdefghijklmnop",
+        kind: "active",
+        valid_until: null,
+        reason: "含密钥",
+      },
+    ],
+    update: [
+      { id: toUpdate.id, text: "用户长期使用 Obsidian 记笔记", kind: "core", valid_until: null, reason: "晋升长期偏好" },
+      // 同一条 id 已参与 merge，不再重复处理
+      { id: kept.id, text: "不该再改一遍", kind: "active", valid_until: null, reason: "重复操作" },
+    ],
+    archive: [
+      { id: toArchive.id, reason: "计划已过期" },
+      { id: userProtected.id, reason: "受保护不能归档" },
+    ],
+    remove: [
+      { id: toRemove.id, reason: "一次性琐事" },
+      { id: askedProtected.id, reason: "受保护不能删" },
+    ],
+  });
+
+  assert.deepEqual(res, { merged: 1, updated: 1, archived: 1, removed: 2 });
+  const live = memory.readMemory(u.id).items;
+  const byId = new Map(live.map((i) => [i.id, i]));
+  assert.equal(byId.get(kept.id)?.text, "用户在家使用 iStoreOS 软路由和 OpenClash 代理");
+  assert.equal(byId.get(kept.id)?.tier, "core");
+  assert.equal(byId.has(dup.id), false, "合并掉的碎片移入回收站");
+  assert.equal(byId.get(userProtected.id)?.text, "用户叫启杰，1992 年生", "用户条目丝毫未动");
+  assert.equal(byId.get(askedProtected.id)?.text, "用户要求回复尽量简洁", "明确要求记的条目丝毫未动");
+  assert.equal(byId.get(toUpdate.id)?.tier, "core");
+  assert.equal(byId.has(toArchive.id), false);
+  assert.equal(memory.listMemoryItems(u.id, "archive").some((i) => i.id === toArchive.id), true);
+  assert.equal(byId.has(toRemove.id), false);
+  assert.equal(byId.has(secretKeep.id), true, "含密钥的合并被拦截");
+  assert.equal(byId.has(secretDrop.id), true, "主条目失败时绝不误删被合并项");
+
+  // 改动记录里带整顿原因，且合并移除的条目能一键撤销恢复
+  const logs = memory.readMemoryLog(u.id, { limit: 30 });
+  const dropLog = logs.find((l) => l.itemId === dup.id && l.action === "delete");
+  assert.ok(dropLog);
+  assert.match(dropLog.note ?? "", new RegExp(`整顿合并入 ${kept.id}`));
+  memory.undoMemoryChange(u.id, dropLog.id);
+  assert.equal(memory.readMemory(u.id).items.some((i) => i.id === dup.id), true, "撤销后被合并的旧条目恢复");
+});
+
+test("全局整顿乐观锁：等待模型期间被用户修改的条目跳过，不覆盖新内容", () => {
+  const u = newUser();
+  const a = memory.addMemoryItem(u.id, "用户旧描述 A", "auto");
+  const b = memory.addMemoryItem(u.id, "用户旧描述 B", "auto");
+  const snapshot = new Map(memory.readMemory(u.id).items.map((i) => [i.id, i.updatedAt]));
+  // 模拟模型运行期间用户手动改了 a（时间推进 1ms）
+  sql("UPDATE memory_items SET text = ?, updated_at = ? WHERE user_id = ? AND id = ?").run("用户刚刚手改的内容", a.updatedAt + 1000, u.id, a.id);
+
+  const res = curator.applyConsolidation(
+    u.id,
+    {
+      merge: [],
+      update: [
+        { id: a.id, text: "模型基于旧内容改的", kind: "active", valid_until: null, reason: "精简" },
+        { id: b.id, text: "用户精简后的 B", kind: "active", valid_until: null, reason: "精简" },
+      ],
+      archive: [],
+      remove: [],
+    },
+    snapshot,
+  );
+  assert.equal(res.updated, 1);
+  assert.equal(memory.getMemoryItem(u.id, a.id)?.text, "用户刚刚手改的内容", "不覆盖用户刚改的内容");
+  assert.equal(memory.getMemoryItem(u.id, b.id)?.text, "用户精简后的 B");
+});
+
+test("手动整顿：记忆关闭或条目太少不调模型；单独指定整顿模型生效并附带近期月度背景", async () => {
+  const offUser = newUser(false);
+  const offLog = await curator.consolidateNow(offUser.id, { driver });
+  assert.match(offLog.error ?? "", /已关闭/);
+
+  const u = newUser();
+  memory.setMemoryOptions(u.id, { curate: { agent: "claude", model: "haiku", consolidateModel: "sonnet" } });
+  memory.addMemoryItem(u.id, "用户只有一条普通记忆", "auto");
+  prompts.length = 0;
+  const skipLog = await curator.consolidateNow(u.id, { driver });
+  assert.equal(prompts.length, 0, "不足 2 条可整顿记忆不调模型");
+  assert.match(skipLog.skipped ?? "", /不足 2 条/);
+
+  const m2 = memory.addMemoryItem(u.id, "用户第二条普通记忆", "auto");
+  summaries.upsertSummary(u.id, { kind: "month", scope: "2026-11", title: "折腾 NAS", text: "完成了 NAS 网络重构", fromTs: 1, toTs: 2 });
+  prompts.length = 0;
+  reqModels.length = 0;
+  answer = () => ({ merge: [], update: [], archive: [{ id: m2.id, reason: "已结束" }], remove: [] });
+  const log = await curator.consolidateNow(u.id, { driver });
+  assert.equal(prompts.length, 1);
+  assert.equal(reqModels[0], "sonnet", "优先使用单独配置的整顿模型");
+  assert.ok(prompts[0]!.includes("折腾 NAS"), "带上近期月度摘要供参考");
+  assert.equal(log.before, 2);
+  assert.equal(log.after, 1);
+  assert.equal(log.archived, 1);
+  assert.match(log.by ?? "", /sonnet/);
+  assert.equal(history.readMeta(u.id).lastConsolidation?.archived, 1);
+});
+
+test("自动定期整顿：条数不足不跑；按周触发且无新变动时跳过省额度；有新变动满周期再跑", async () => {
+  const u = newUser();
+  memory.setMemoryOptions(u.id, { curate: { when: "daily", dailyHour: 2, agent: "claude", consolidateWhen: "weekly" } });
+  history.writeMeta(u.id, { backfilled: true, extracted: {} });
+  // 先加 5 条（低于自动阈值 6）
+  for (let i = 0; i < 5; i++) memory.addMemoryItem(u.id, `用户习惯条目 ${i}`, "auto");
+  const day1 = new Date(2026, 11, 10, 3, 0, 0).getTime();
+  prompts.length = 0;
+  answer = () => ({ merge: [], update: [], archive: [], remove: [] });
+  await curator.sweepOnce({ now: day1, driver });
+  assert.equal(prompts.length, 0, "不足 6 条不自动整顿");
+
+  // 补到 6 条：次日 3 点触发首次整顿
+  memory.addMemoryItem(u.id, "用户习惯条目 5", "auto");
+  const day2 = day1 + 86400_000;
+  prompts.length = 0;
+  await curator.sweepOnce({ now: day2, driver });
+  assert.equal(prompts.length, 1, "满 6 条触发首次自动整顿");
+  assert.equal(history.readMeta(u.id).lastConsolidation?.before, 6);
+
+  // 3 天后即使加了新条也不触发（未满 7 天）
+  memory.addMemoryItem(u.id, "用户习惯条目 6", "auto");
+  const day5 = day2 + 3 * 86400_000;
+  prompts.length = 0;
+  await curator.sweepOnce({ now: day5, driver });
+  assert.equal(prompts.length, 0, "未满 7 天不重复整顿");
+
+  // 满 7 天后：若上次整顿后没变动，不调模型
+  const day10 = day2 + 8 * 86400_000;
+  sql("UPDATE memory_items SET updated_at = ? WHERE user_id = ?").run(day2 - 1000, u.id);
+  prompts.length = 0;
+  await curator.sweepOnce({ now: day10, driver });
+  assert.equal(prompts.length, 0, "上次整顿后没有新变动，跳过省额度");
+
+  // 模拟之后有一条新变动：次日触发新一轮整顿
+  const day11 = day10 + 86400_000;
+  sql("UPDATE memory_items SET updated_at = ? WHERE user_id = ? AND text = ?").run(day10 + 1000, u.id, "用户习惯条目 6");
+  prompts.length = 0;
+  await curator.sweepOnce({ now: day11, driver });
+  assert.equal(prompts.length, 1, "有新变动且满周期后触发新一轮整顿");
 });

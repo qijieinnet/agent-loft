@@ -65,7 +65,7 @@ import { purgeConversationData, purgeUserData } from "../../core/personal.js";
 import { countRecords, iterateRecords, purgeHistory, readMeta, searchHistory, searchStats, writeMeta } from "../../core/chat-history.js";
 import { backupNow, backupStatus } from "../../core/backup.js";
 import { countSummaries, deleteSummary, exportSummaries, listSummaries, purgeSummaries, readSummary, upsertSummary, type MemorySummary } from "../../core/memory-summaries.js";
-import { curateNow, pendingCount } from "../../core/memory-curator.js";
+import { consolidateNow, curateNow, pendingCount } from "../../core/memory-curator.js";
 import { listAllowlist, setAllowlist } from "../../agents/claude/permissions.js";
 import { isPermissionLevel, type PermissionLevel } from "../../core/permission.js";
 import { agentAvailability, agentHealth, invalidateHealth } from "../../agents/health.js";
@@ -1808,10 +1808,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       limits: MEMORY_LIMITS,
       counts: countMemoryItems(user.id),
       summaries: countSummaries(user.id),
-      // 等着整理的对话有几段、上次整理的结果（设置页显示）
+      // 等着整理的对话有几段、上次整理和全局整顿的结果（设置页显示）
       pending: pendingCount(user.id),
       ...(meta.lastCuration ? { lastCuration: meta.lastCuration } : {}),
       ...(meta.curateRetry ? { curateRetry: meta.curateRetry } : {}),
+      ...(meta.lastConsolidation ? { lastConsolidation: meta.lastConsolidation } : {}),
       // 近 30 天 agent 搜聊天记录的次数和没搜到的次数：判断关键词搜索够不够用
       searchStats: searchStats(user.id, localDate(Date.now() - 30 * 86400_000)),
       // 备份是整个数据库的，只给管理员看
@@ -1927,6 +1928,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/account/memory/curate" && method === "POST") {
     // 「现在整理」：聊完了的对话合起来整理一次。要等模型回来，可能要几十秒
     const log = await curateNow(user.id);
+    sendJson(res, 200, log);
+    return;
+  }
+  if (p === "/api/account/memory/consolidate" && method === "POST") {
+    // 「现在整顿」：通读现有存量记忆，合并碎片、清理重复和过时条目
+    const log = await consolidateNow(user.id);
     sendJson(res, 200, log);
     return;
   }
