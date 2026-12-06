@@ -74,6 +74,10 @@ export type Task = {
   assistantKey?: string;
   /** 归属的 Bot id（见 core/bots.ts） */
   botId?: string;
+  /** 归属的 Bot 频道 id（见 core/bot-channels.ts）；填了之后到点自动发入该频道 */
+  channelId?: string;
+  /** 频道定时任务指定执行的成员 Bot id（空则由频道负责人执行） */
+  channelBotId?: string;
   /** 目标型任务（Goal）：达成此验收条件后自动完成并停止后续调度 */
   goalCondition?: string;
   goalStatus?: "active" | "completed";
@@ -150,6 +154,12 @@ export function listBotTasks(botId: string, convKeys: readonly string[] = []): T
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
+export function listChannelScheduledTasks(channelId: string): Task[] {
+  return load()
+    .filter((t) => t.channelId === channelId)
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
 /** 只认主人：别人的任务一律当不存在 */
 export function getTask(owner: string, id: string): Task | undefined {
   return load().find((t) => t.id === id && t.owner === owner);
@@ -180,6 +190,8 @@ export type TaskInput = {
   freshContext?: unknown;
   enabled?: unknown;
   botId?: unknown;
+  channelId?: unknown;
+  channelBotId?: unknown;
   goalCondition?: unknown;
   goalProgress?: unknown;
 };
@@ -279,6 +291,8 @@ export function createTask(owner: string, input: TaskInput, by: "user" | "agent"
     updatedAt: now,
     createdBy: by,
     ...(str(input.botId) ? { botId: str(input.botId) } : {}),
+    ...(str(input.channelId) ? { channelId: str(input.channelId) } : {}),
+    ...(str(input.channelBotId) ? { channelBotId: str(input.channelBotId) } : {}),
     ...(str(input.goalCondition) ? { goalCondition: str(input.goalCondition).slice(0, 400), goalStatus: "active" as const } : {}),
     ...(str(input.goalProgress) ? { goalProgress: str(input.goalProgress).slice(0, 400) } : {}),
     runs: [],

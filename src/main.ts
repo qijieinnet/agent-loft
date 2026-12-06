@@ -30,6 +30,7 @@ import { startScheduler, stopScheduler } from "./core/scheduled.js";
 import { startTaskRunner, stopTaskRunner } from "./core/task-runner.js";
 import { startTasksBridge, stopTasksBridge } from "./core/tasks-bridge.js";
 import { startBotRunner, stopBotRunner } from "./core/bot-runner.js";
+import { startBotChannelOrchestrator, stopBotChannelOrchestrator } from "./core/bot-channel-orchestrator.js";
 import { startBotAutomationSync, stopBotAutomationServer } from "./core/bot-automation.js";
 import { listening } from "./channels/web/listen.js";
 
@@ -126,6 +127,7 @@ async function main(): Promise<void> {
   startMemoIndexer();
   startTaskRunner();
   startBotRunner();
+  startBotChannelOrchestrator();
   startBotAutomationSync();
   // 先查一遍 agent 装没装、登没登录，网页打开时新对话里就只列出能用的
   void agentHealth().catch(() => {});
@@ -148,6 +150,7 @@ async function main(): Promise<void> {
     const force = setTimeout(() => process.exit(0), 8000);
     force.unref();
     stopMemoIndexer();
+    stopBotChannelOrchestrator();
     stopBotRunner();
     await stopBotAutomationServer();
     stopScheduler();

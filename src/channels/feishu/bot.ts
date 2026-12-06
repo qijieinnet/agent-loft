@@ -10,6 +10,8 @@ import * as Lark from "@larksuiteoapi/node-sdk";
 import { accountBoundEngine, config, type FeishuBotConfig } from "../../core/config.js";
 import { isBuiltin } from "../../core/experts.js";
 import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBot, getBotForUser, listBotsForUser } from "../../core/bots.js";
+import { canAccessBotChannel, findChannelByFeishuChat } from "../../core/bot-channels.js";
+import { registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
@@ -479,6 +481,18 @@ export class FeishuBot {
       interactions.off("updated", onUpdated);
       interactions.off("settled", onSettled);
     });
+    // 飞书群聊 ↔ Bot 频道双向镜像：频道内 Bot 回复完成后自动镜像到绑定的飞书群
+    const offMirror = registerChannelMirror(async (ch, msg) => {
+      if (!ch.feishuChatId) return;
+      if (ch.feishuBotId && ch.feishuBotId !== this.cfg.id) return;
+      if (msg.authorKind !== "bot" || msg.status !== "completed" || !msg.text.trim()) return;
+      try {
+        await this.client.sendCard(ch.feishuChatId, replyCard(`**${msg.authorName}**（#${ch.name}）\n\n${msg.text}`));
+      } catch (err) {
+        console.error(`${this.tag} 镜像频道消息到飞书群失败:`, err instanceof Error ? err.message : err);
+      }
+    });
+    this.offs.push(offMirror);
 
     this.connect();
     this.startWatchdog();
@@ -785,6 +799,31 @@ export class FeishuBot {
     if (feishuCmd) {
       await this.runFeishuCommand(feishuCmd, ownKey, chatId, { openId: operator, p2p });
       return;
+    }
+
+    // 飞书群聊绑定到 Bot 频道：自动将群消息送入对应频道，由频道内 Bot 处理并镜像回复
+    if (!p2p) {
+      const boundChannel = findChannelByFeishuChat(this.cfg.id, chatId);
+      if (boundChannel) {
+        const linked = linkedUser(this.cfg.id, operator);
+        const actorUserId = linked && canAccessBotChannel(linked, boundChannel.id) ? linked.id : boundChannel.owner;
+        const senderDisplay = linked?.name ? `${linked.name}（飞书群）` : "飞书群成员";
+        try {
+          const savedAttachments = attachments.length
+            ? (await this.download(`channel:${boundChannel.id}`, message.message_id, attachments)).saved
+            : [];
+          await sendChannelMessage({
+            channelId: boundChannel.id,
+            userId: actorUserId,
+            text,
+            attachments: savedAttachments,
+            authorNameOverride: senderDisplay,
+          });
+        } catch (err) {
+          await this.client.sendText(chatId, `频道「${boundChannel.name}」处理失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
     }
 
     // 挂着 Web 会话：说的话、命令都送进那条会话

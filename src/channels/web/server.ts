@@ -19,6 +19,13 @@ import { approvalPolicyEvents } from "../../core/approval-policy.js";
 import { activityEvents } from "../../core/bot-activity.js";
 import { requestEvents } from "../../core/bot-requests.js";
 import { botEvents, botMemberUserIds } from "../../core/bots.js";
+import {
+  botChannelEvents,
+  canAccessBotChannel,
+  channelUserIds,
+  type BotChannelMessage,
+  type BotChannelTask,
+} from "../../core/bot-channels.js";
 import { triggerEvents } from "../../core/bot-triggers.js";
 import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { skillEvents } from "../../core/skills.js";
@@ -275,6 +282,7 @@ function servePath(req: http.IncomingMessage, res: http.ServerResponse, pathname
 type Client = {
   ws: WebSocket;
   subs: Set<string>;
+  channelSubs: Set<string>;
   alive: boolean;
   token: string;
   /** 登录的用户。每次复查登录态时刷新（角色可能被改了） */
@@ -585,6 +593,20 @@ function handleClientMessage(client: Client, raw: string): void {
         client.subs.delete(key);
         return ack(true);
 
+      case "ch-sub": {
+        const channelId = typeof msg.channelId === "string" ? msg.channelId : "";
+        if (!channelId || !canAccessBotChannel(user, channelId)) return ack(false, { error: "频道不存在或无权访问" });
+        client.channelSubs.add(channelId);
+        return ack(true);
+      }
+
+      case "ch-unsub": {
+        const channelId = typeof msg.channelId === "string" ? msg.channelId : "";
+        if (channelId) client.channelSubs.delete(channelId);
+        else client.channelSubs.clear();
+        return ack(true);
+      }
+
       case "send": {
         if (!getConversation(key) || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
         const text = typeof msg.text === "string" ? msg.text : "";
@@ -766,7 +788,7 @@ export async function startWeb(): Promise<void> {
       if (url.pathname === "/ws/term") return upgradeTerminal(wss!, req, socket, head, user, token, url);
       if (url.pathname === "/ws/desktop") return upgradeDesktop(wss!, req, socket, head, user, token, url);
       wss!.handleUpgrade(req, socket, head, (ws) => {
-        const client: Client = { ws, subs: new Set(), alive: true, token, user, visible: false, viewing: null, foreground: false, pushEndpoint: null, seen: Date.now() };
+        const client: Client = { ws, subs: new Set(), channelSubs: new Set(), alive: true, token, user, visible: false, viewing: null, foreground: false, pushEndpoint: null, seen: Date.now() };
         clients.add(client);
         ws.on("pong", () => (client.alive = true));
         ws.on("message", (data, isBinary) => {
@@ -832,6 +854,65 @@ export async function startWeb(): Promise<void> {
   const broadcastBotTriggers = (botId: string) => broadcastBots(botMemberUserIds(botId), botId);
   const broadcastSessionAllows = (convKey: string) => hub.emitEvent(convKey, { type: "meta" });
   botEvents.on("changed", broadcastBots);
+  const broadcastChannels = (users: string[], channelId?: string) => {
+    const set = new Set(users);
+    for (const client of clients) if (set.has(client.user.id)) send(client, { t: "channels", ...(channelId ? { channelId } : {}) });
+  };
+  const broadcastChannelMsg = (channelId: string, message: BotChannelMessage) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (!allowed.has(client.user.id)) continue;
+      if (client.channelSubs.has(channelId)) send(client, { t: "ch-msg", channelId, message });
+      else send(client, { t: "channels", channelId });
+    }
+  };
+  const broadcastChannelDelta = (channelId: string, messageId: string, botId: string, delta: string) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+        send(client, { t: "ch-delta", channelId, messageId, botId, delta });
+      }
+    }
+  };
+  const broadcastChannelStep = (channelId: string, messageId: string, botId: string, kind: string, text: string) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+        send(client, { t: "ch-step", channelId, messageId, botId, kind, text });
+      }
+    }
+  };
+  const broadcastChannelTask = (channelId: string, task: BotChannelTask) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+        send(client, { t: "ch-task", channelId, task });
+      }
+    }
+  };
+  const broadcastChannelInteraction = (channelId: string, interaction: unknown) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (!allowed.has(client.user.id)) continue;
+      if (client.channelSubs.has(channelId)) send(client, { t: "ch-ix", channelId, interaction });
+      send(client, { t: "channels", channelId });
+    }
+  };
+  const broadcastChannelMsgDeleted = (channelId: string, messageId: string) => {
+    const allowed = new Set(channelUserIds(channelId));
+    for (const client of clients) {
+      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+        send(client, { t: "ch-msg-del", channelId, messageId });
+      }
+    }
+  };
+  botChannelEvents.on("changed", broadcastChannels);
+  botChannelEvents.on("message", broadcastChannelMsg);
+  botChannelEvents.on("delta", broadcastChannelDelta);
+  botChannelEvents.on("step", broadcastChannelStep);
+  botChannelEvents.on("task", broadcastChannelTask);
+  botChannelEvents.on("interaction", broadcastChannelInteraction);
+  botChannelEvents.on("messageDeleted", broadcastChannelMsgDeleted);
   triggerEvents.on("changed", broadcastBotTriggers);
   requestEvents.on("changed", broadcastBotTriggers);
   activityEvents.on("changed", broadcastBotTriggers);
@@ -859,6 +940,13 @@ export async function startWeb(): Promise<void> {
   });
   (stopWeb as unknown as { _offBots?: () => void })._offBots = () => {
     botEvents.off("changed", broadcastBots);
+    botChannelEvents.off("changed", broadcastChannels);
+    botChannelEvents.off("message", broadcastChannelMsg);
+    botChannelEvents.off("delta", broadcastChannelDelta);
+    botChannelEvents.off("step", broadcastChannelStep);
+    botChannelEvents.off("task", broadcastChannelTask);
+    botChannelEvents.off("interaction", broadcastChannelInteraction);
+    botChannelEvents.off("messageDeleted", broadcastChannelMsgDeleted);
     triggerEvents.off("changed", broadcastBotTriggers);
     requestEvents.off("changed", broadcastBotTriggers);
     activityEvents.off("changed", broadcastBotTriggers);

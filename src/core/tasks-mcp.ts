@@ -54,7 +54,7 @@ export function skillsMcpSpawn(userId: string, convKey: string, via: string): St
   return { ...base, env: { ...base.env, AGENT_LOFT_TOOLSET: "skills" } };
 }
 
-export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts: { botId?: string } = {}): StdioSpawn {
+export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts: { botId?: string; channelId?: string } = {}): StdioSpawn {
   return {
     command: process.execPath,
     args: ["--import", tsxLoader, serverPath],
@@ -66,6 +66,7 @@ export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts
       AGENT_LOFT_TASKS_VIA: via,
       AGENT_LOFT_TZ: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
       ...(opts.botId ? { AGENT_LOFT_BOT_ID: opts.botId } : {}),
+      ...(opts.channelId ? { AGENT_LOFT_CHANNEL_ID: opts.channelId } : {}),
     },
   };
 }

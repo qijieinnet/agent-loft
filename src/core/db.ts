@@ -19,6 +19,7 @@ import { dataDir, readJson } from "../home.js";
 import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
 import { botsSchema, LEGACY_BOT_CLEANUP_MIGRATION, LEGACY_BOT_DROP_SQL } from "./bots-schema.js";
+import { botChannelsSchema } from "./bot-channels-schema.js";
 
 export const dbPath = path.join(dataDir, "agent-loft.db");
 
@@ -246,6 +247,7 @@ export function database(): DatabaseSync {
   opened.exec(linksSchema);
   opened.exec(syncSchema);
   opened.exec(botsSchema);
+  opened.exec(botChannelsSchema);
   // 升级旧库 bots 表：补充自动上下文滚存与本地脚本自动化配置列
   const botColumns = opened.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
   for (const col of ["auto_rollover_cfg", "automation_cfg"] as const) {

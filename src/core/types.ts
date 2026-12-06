@@ -294,7 +294,7 @@ export type SessionOptions = {
    * 给 agent 定时任务工具（core/tasks-mcp.ts）：替谁、在哪条对话里管理。只有有主人的对话才给。
    * 技能工具（让 agent 帮用户建、改技能）也跟着它一起给。
    */
-  tasks?: { userId: string; convKey: string; botId?: string };
+  tasks?: { userId: string; convKey: string; botId?: string; channelId?: string };
   /** 这条对话主人的技能（core/skill-runtime.ts）。没主人的对话不给：机器上的技能照旧，没有 agent-loft 的技能 */
   skills?: SessionSkills;
   /** 内置 Agent 的个人 MCP 选择；不给时沿用 CLI 原配置。 */

@@ -9,6 +9,7 @@ import { reportShellState } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
+import { renderChannelSidebarSection } from "./channels.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
 
@@ -460,6 +461,7 @@ export function applyBootstrap(data) {
   S.sidebarNav = data.sidebarNav ?? null;
   S.defaultPermission = data.defaultPermission ?? null;
   S.personalBots = data.personalBots ?? [];
+  S.botChannels = data.botChannels ?? [];
   S.convs = new Map(data.conversations.map((c) => [c.key, c]));
   pages.full = !data.sidebar;
   // bootstrap 只带 IM 分组最近/当前的一条；展开的列表需要重新补齐。
@@ -804,8 +806,9 @@ export function renderSidebar() {
     }
   }
   const botNodes = renderBotSidebarSection({ open, status });
+  const channelNodes = renderChannelSidebarSection();
   const groupNodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
-  const nodes = [...botNodes, ...groupNodes];
+  const nodes = [...botNodes, ...channelNodes, ...groupNodes];
   if (!groupNodes.length) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
   paintList(nodes, askKeys.size);
 }

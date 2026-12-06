@@ -530,7 +530,7 @@ export function buildAutoRolloverHandoffNote(convKey: string): string {
 export async function maybeAutoRolloverBotConv(convKey: string): Promise<boolean> {
   if (autoRolloverInFlight.has(convKey)) return false;
   const conv = getConversation(convKey);
-  if (!conv || !conv.botId || conv.botRole === "analysis" || conv.botRole === "delegation") return false;
+  if (!conv || !conv.botId || conv.botRole === "analysis" || conv.botRole === "delegation" || conv.botRole === "channel") return false;
   const bot = getBot(conv.botId);
   if (!bot || bot.archivedAt || !bot.autoRollover.enabled) return false;
   const ctx = hub.info(convKey)?.context;

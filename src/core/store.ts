@@ -76,8 +76,10 @@ export type Conversation = {
   assistant?: "active" | "removed" | "related";
   /** 归属的 Bot 实体 id（见 core/bots.ts） */
   botId?: string;
-  /** 在 Bot 里的角色：main 个人主对话 / shared 多人共享对话 / dm 共享 Bot 成员私聊 / analysis 后台事件派生分析 / delegation 跨 Bot 协助会话 */
-  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation";
+  /** 在 Bot 里的角色：main 个人主对话 / shared 多人共享对话 / dm 共享 Bot 成员私聊 / analysis 后台事件派生分析 / delegation 跨 Bot 协助会话 / channel 频道成员独立上下文 */
+  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation" | "channel";
+  /** 归属的 Bot 频道 id（仅 botRole === "channel" 时存在，见 core/bot-channels.ts） */
+  botChannelId?: string;
   perAgent: Record<string, AgentBinding>;
   /** 最后一次有人说话的时间，用于闲置过期 */
   activeAt: number;

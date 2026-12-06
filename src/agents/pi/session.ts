@@ -179,7 +179,14 @@ export function mcpServers(opts: SessionOptions): McpEntry[] {
   const memory = opts.memory;
   if (memory) add(MEMORY_MCP_NAME, { type: "stdio", ...memoryMcpSpawn(memory.userId, "pi", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) });
   if (opts.tasks) {
-    add(TASKS_MCP_NAME, { type: "stdio", ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi", opts.tasks.botId ? { botId: opts.tasks.botId } : {}), timeout: TASK_TOOL_TIMEOUT_SEC });
+    add(TASKS_MCP_NAME, {
+      type: "stdio",
+      ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi", {
+        ...(opts.tasks.botId ? { botId: opts.tasks.botId } : {}),
+        ...(opts.tasks.channelId ? { channelId: opts.tasks.channelId } : {}),
+      }),
+      timeout: TASK_TOOL_TIMEOUT_SEC,
+    });
     add(SKILLS_MCP_NAME, { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
     add(MEMOS_MCP_NAME, { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
   }

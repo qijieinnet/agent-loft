@@ -115,6 +115,8 @@ import { pushSessionId } from "./auth.js";
 import { handleTasksApi } from "./tasks-api.js";
 import { clearConversationToolAllows, listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { handleBotsApi, handleBotWebhook, listBotSummariesForUser } from "./bots-api.js";
+import { handleBotChannelsApi, listChannelSummariesForUser } from "./bot-channels-api.js";
+import { canAccessBotChannel } from "../../core/bot-channels.js";
 import { getBot } from "../../core/bots.js";
 import { handleMemosApi } from "./memos-api.js";
 import { handleLibraryApi } from "./library-api.js";
@@ -224,7 +226,11 @@ function serveUpload(res: ServerResponse, user: User, requested: string, downloa
   // 只能看自己会话里的附件。会话已经没了的，只有管理员能看
   const key = file ? uploadKeyOf(file) : undefined;
   const conv = key ? getConversation(key) : undefined;
-  const allowed = conv ? canSeeConv(user, conv) : isAdmin(user);
+  const allowed = key?.startsWith("channel:")
+    ? canAccessBotChannel(user, key.slice("channel:".length))
+    : conv
+      ? canSeeConv(user, conv)
+      : isAdmin(user);
   if (!file || !allowed) throw new HttpError(404, "文件不存在（可能会话重置时已清理）");
   const head = Buffer.alloc(12);
   const fd = fs.openSync(file, "r");
@@ -753,6 +759,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/account/links" || p.startsWith("/api/account/links/")) return linksAccountApi(req, res, p, user);
   if (p === "/api/account/memory/sync" || p.startsWith("/api/account/memory/sync/")) return syncApi(req,res,p,user.id);
   if (p === "/api/bots" || p.startsWith("/api/bots/")) return handleBotsApi(req, res, url, user);
+  if (p === "/api/channels" || p.startsWith("/api/channels/")) return handleBotChannelsApi(req, res, url, user);
   const admin = isAdmin(user);
   const visible = (c: Parameters<typeof canSeeConv>[1]) => canSeeConv(user, c);
 
@@ -812,6 +819,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       if (parent) keep.set(parent.key, parent);
     }
     const personalBots = listBotSummariesForUser(user.id);
+    const botChannels = listChannelSummariesForUser(user.id);
     for (const pb of personalBots) {
       for (const k of [pb.mainConvKey, pb.sharedConvKey, pb.dmConvKey]) {
         if (k && byKey.has(k)) keep.set(k, byKey.get(k)!);
@@ -840,6 +848,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       bots: admin ? config().feishu.bots.map((b) => ({ id: b.id, name: b.name, agents: b.agents, enabled: b.enabled })) : [],
       // 个人与共享常驻 Bot（侧栏「Bot」固定分区）
       personalBots,
+      // Bot 频道（侧栏「频道」固定分区）
+      botChannels,
       // 自己的和共享的专家（新对话、定时任务里选）。内置的 Claude Code / Codex 就是上面的 agents
       experts: availableExperts(user.id).map(expertBrief),
       expertOrder: getExpertOrder(user.id),

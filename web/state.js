@@ -4,6 +4,7 @@ export const S = {
   agents: [],
   bots: [],
   personalBots: [],
+  botChannels: [],
   convs: new Map(),
   resultReads: new Map(),
   displayedResult: null,

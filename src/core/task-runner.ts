@@ -18,6 +18,7 @@ import { stripSilentMark, taskMessage } from "./task-prompt.js";
 import { advance, allTasks, finishRun, pauseTask, persistTask, pushRun, runId, type Task, type TaskRun } from "./tasks.js";
 import { RUNNING_VERSION } from "./upgrade.js";
 import { getUser } from "./users.js";
+import { fireChannelScheduledTask } from "./bot-channel-orchestrator.js";
 
 const TICK_MS = 30_000;
 /** 服务停着的时候错过的：错过不到这么久的，启动后补跑一次；更早的记一笔「错过了」 */
@@ -113,6 +114,41 @@ function fire(task: Task, manual: boolean, now = Date.now()): string | undefined
     record(task, "skipped", "账号已停用", now);
     return "账号已停用";
   }
+  // 频道定时任务：直接通过频道编排引擎发入频道统一消息流
+  if (task.channelId) {
+    waiting.delete(task.id);
+    const run = pushRun(task, { id: runId(), at: now, status: "running", ...(manual ? { note: "手动运行" } : {}) });
+    const channelId = task.channelId;
+    const channelKey = `channel:${channelId}`;
+    running.set(task.id, { runId: run.id, key: channelKey, at: now });
+    console.log(`[定时任务] ${task.id}「${task.title}」${manual ? "手动运行" : "到点运行"}，发到频道 ${channelId}`);
+    void fireChannelScheduledTask({
+      channelId,
+      ...(task.channelBotId ? { botId: task.channelBotId } : {}),
+      taskTitle: task.title,
+      promptText: taskMessage(task, { now, manual, version: RUNNING_VERSION, fresh: !!task.freshContext }),
+      smart: task.notify === "smart",
+    })
+      .then((res) => {
+        const cur = running.get(task.id);
+        if (cur?.runId === run.id) running.delete(task.id);
+        finishRun(task.id, run.id, {
+          status: res.status,
+          endedAt: Date.now(),
+          ...(res.status !== "error" ? { preview: preview(res.text) } : { note: preview(res.text) }),
+        });
+      })
+      .catch((err) => {
+        const cur = running.get(task.id);
+        if (cur?.runId === run.id) running.delete(task.id);
+        finishRun(task.id, run.id, {
+          status: "error",
+          endedAt: Date.now(),
+          note: preview(err instanceof Error ? err.message : String(err)),
+        });
+      });
+    return undefined;
+  }
   const where = resolveConv(task);
   if ("pause" in where) {
     waiting.delete(task.id);
@@ -181,6 +217,7 @@ function onTurnEnd(e: TaskTurnEnd): void {
 function tick(): void {
   const now = Date.now();
   for (const [taskId, cur] of running) {
+    if (cur.key.startsWith("channel:")) continue;
     // 送出去了，对话早就不忙了，却没等到结果：被吞掉了（比如期间切了会话），别让它永远「运行中」
     if (now - cur.at > LOST_MS && !hub.isBusy(cur.key) && hub.currentTaskTurn(cur.key)?.runId !== cur.runId) {
       running.delete(taskId);

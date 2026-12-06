@@ -17,6 +17,7 @@ import { deleteBuiltinAgentDefaults } from "./builtin-agents.js";
 import { deleteMemoSources } from "./memo-sources.js";
 import { deleteUiPrefs } from "./ui-prefs.js";
 import { getBot, purgeUserBots } from "./bots.js";
+import { getBotChannel, isSharedBotChannel, purgeUserBotChannels } from "./bot-channels.js";
 
 /**
  * 这条对话该用谁的记忆。比会话列表的归属规则（users.ts 的 ownedBy）更严：
@@ -35,8 +36,15 @@ export function memoryOwnerOf(conv: Pick<Conversation, "owner" | "channel">): st
 
 /** 开会话时交给 agent 的记忆（SessionOptions.memory）。没主人或者主人关了记忆就是 undefined */
 export function sessionMemory(
-  conv: Pick<Conversation, "owner" | "channel" | "botId" | "botRole"> & { key?: string },
+  conv: Pick<Conversation, "owner" | "channel" | "botId" | "botRole" | "botChannelId"> & { key?: string },
 ): { userId: string; prompt: string; search?: boolean; convKey?: string; botId?: string; sharedBot?: boolean } | undefined {
+  // Bot 频道会话：开启记忆隔离或多人共享频道时，严禁加载个人私有记忆（频道专属记忆由 channelPromptBlock 注入）
+  if (conv.botRole === "channel" && conv.botChannelId) {
+    const ch = getBotChannel(conv.botChannelId);
+    if (!ch || ch.archivedAt || ch.isolated || isSharedBotChannel(ch.id)) {
+      return undefined;
+    }
+  }
   // 多人共享 Bot 房间，或非所有者成员委托到共享 Bot 的隔离会话：严禁加载所有者的个人记忆或个人聊天搜索
   if (conv.botId && (conv.botRole === "shared" || conv.botRole === "delegation")) {
     const bot = getBot(conv.botId);
@@ -112,4 +120,5 @@ export function purgeUserData(userId: string): void {
   deleteUiPrefs(userId);
   deleteBuiltinAgentDefaults(userId);
   purgeUserBots(userId);
+  purgeUserBotChannels(userId);
 }

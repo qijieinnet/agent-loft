@@ -28,6 +28,7 @@ import {
 import { listBotTasks, PUSH_CHANNELS, type PushChannel, type Task } from "./tasks.js";
 import { formatDateTime, serverTimeZone } from "./task-schedule.js";
 import { getUser, isAdmin, listUsers, type User } from "./users.js";
+import { canAccessChannelConv, purgeBotFromAllChannels } from "./bot-channels.js";
 
 export type QuietHours = {
   enabled: boolean;
@@ -442,6 +443,9 @@ export function canAccessBotConv(user: User, conv: Conversation): boolean {
   if (accountBoundEngine(conv.agent)) return conv.owner === user.id;
   const bot = getBot(conv.botId);
   if (!bot) return conv.owner === user.id;
+  if (conv.botRole === "channel") {
+    return canAccessChannelConv(user, conv);
+  }
   if (conv.botRole === "shared") {
     return !bot.archivedAt && isBotMember(bot.id, user.id);
   }
@@ -759,6 +763,7 @@ export function deleteBot(actorId: string, botId: string): boolean {
     sql("UPDATE bots SET archived_at = ?, is_primary = 0, updated_at = ? WHERE id = ?").run(now, now, botId);
   });
   botEvents.emit("changed", affected, botId);
+  purgeBotFromAllChannels(botId);
   return true;
 }
 
@@ -1045,13 +1050,15 @@ export function botPromptBlock(
   const lines: string[] = [
     `## 当前身份：常驻 Bot「${bot.name}」`,
     "",
-    conv.botRole === "shared"
-      ? "- 这是一个**多人共享 Bot 对话**。消息可能来自不同成员，请尊重每位成员；**绝不要假设或泄露任何单个成员的私人隐私记忆**。"
-      : conv.botRole === "analysis"
-        ? "- 这是后台事件触发的自动分析会话。只基于给定事实与安全只读手段排查，给出清晰结论和排查建议；未获用户明确授权前不要修改系统。"
-        : conv.botRole === "delegation"
-          ? delegationIntro
-          : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
+    conv.botRole === "channel"
+      ? "- 你正在一个多 Bot 频道中工作。请结合下方频道专属指令、共享目录与频道成员信息协作完成任务。"
+      : conv.botRole === "shared"
+        ? "- 这是一个**多人共享 Bot 对话**。消息可能来自不同成员，请尊重每位成员；**绝不要假设或泄露任何单个成员的私人隐私记忆**。"
+        : conv.botRole === "analysis"
+          ? "- 这是后台事件触发的自动分析会话。只基于给定事实与安全只读手段排查，给出清晰结论和排查建议；未获用户明确授权前不要修改系统。"
+          : conv.botRole === "delegation"
+            ? delegationIntro
+            : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
     ...(conv.botRole === "delegation"
       ? [`- 当前服务端时间：${formatDateTime(grant?.approvedAt ?? Date.now())}（${serverTimeZone()}），涉及「今天 / 本月 / 近期 / 历史区间」等时间判断一律以此为准。`]
       : []),
@@ -1062,10 +1069,11 @@ export function botPromptBlock(
   if (nb.content) {
     lines.push("", `### 工作状态本（Notebook · rev ${nb.rev}）`, nb.content);
   }
-  if (conv.botRole !== "analysis") {
+  if (conv.botRole !== "analysis" && conv.botRole !== "channel") {
     lines.push(
       "",
       "- **跨 Bot 协作**：当你缺少某项权限、资料库或专业能力（例如需要查询另一位 Bot 才拥有访问权的账本、笔记或系统）时，可先不带参数调用 `bot_delegate` 查看用户有哪些其他 Bot 及其能力，再经用户审批后向目标 Bot 发起委托并同步取回结果。",
+      "- **跨频道投递**：用户要求把某项专门工作交给某个频道处理时，可先调用 `list_channels` 查看频道，再用 `send_to_channel` 将完整任务简报发往目标频道。",
       "- **非阻塞请求收件箱**：如遇到需要用户稍后确认的问题、外部链接步骤（仅限 https）或凭据配置，可调用 `bot_raise_request` 记入请求收件箱（不阻塞当前轮次，用户事后回应会自动续传）。",
     );
   }

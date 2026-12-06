@@ -78,6 +78,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock } from "./bots.js";
+import { channelPromptBlock } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -245,7 +246,8 @@ export type ConversationInfo = {
   tasks?: { id: string; title: string }[];
   /** 归属的 Bot 实体 id 与角色 */
   botId?: string;
-  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation";
+  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation" | "channel";
+  botChannelId?: string;
 };
 
 /** 顶栏、列表里显示的专家 */
@@ -880,10 +882,11 @@ class Hub extends EventEmitter<{
     const permission = this.effectivePermission(conv);
     const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
     const botBlock = botPromptBlock(conv, delegationGrant);
+    const channelBlock = channelPromptBlock(conv);
     const memoGuide = taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined;
     // 一次性跨 Bot 协助隔离会话：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色，避免被严格模型当成不可信用户文本
     const developerPrompt = conv.botRole === "delegation" && conv.agent === "codex" ? botBlock : undefined;
-    const extraPrompt = [developerPrompt ? undefined : botBlock, memoGuide].filter(Boolean).join("\n\n");
+    const extraPrompt = [developerPrompt ? undefined : botBlock, channelBlock, memoGuide].filter(Boolean).join("\n\n");
     const session = driver.createSession(
       {
         cwd: conv.cwd,
@@ -900,7 +903,16 @@ class Hub extends EventEmitter<{
         ...(memory ? { memory } : {}),
         ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),
         ...(developerPrompt ? { developerPrompt } : {}),
-        ...(taskOwner ? { tasks: { userId: taskOwner, convKey: key, ...(conv.botId ? { botId: conv.botId } : {}) } } : {}),
+        ...(taskOwner
+          ? {
+              tasks: {
+                userId: taskOwner,
+                convKey: key,
+                ...(conv.botId ? { botId: conv.botId } : {}),
+                ...(conv.botChannelId ? { channelId: conv.botChannelId } : {}),
+              },
+            }
+          : {}),
         ...(skills ? { skills } : {}),
         ...(builtin.builtinMcp ? { builtinMcp: builtin.builtinMcp } : {}),
       },

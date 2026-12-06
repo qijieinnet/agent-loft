@@ -14,6 +14,7 @@ import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
 import { reloadPersonalBots } from "../views/bots.js";
+import { onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
 
 // ---------- WebSocket ----------
 
@@ -244,6 +245,7 @@ function onWsMessage(msg) {
       } else if (S.current) {
         WS.subscribe(S.current, S.seq.get(S.current) ?? 0);
       }
+      resubscribeActiveChannel();
       if (WS.hellos > 1 || restarted) void resync();
       return;
     }
@@ -312,6 +314,15 @@ function onWsMessage(msg) {
       return;
     case "bots":
       void reloadPersonalBots();
+      return;
+    case "channels":
+    case "ch-msg":
+    case "ch-delta":
+    case "ch-step":
+    case "ch-msg-del":
+    case "ch-task":
+    case "ch-ix":
+      onChannelWsEvent(msg);
       return;
     case "skills":
       // 技能变了：设置里的技能页开着就重新拉，@ 补全的缓存作废

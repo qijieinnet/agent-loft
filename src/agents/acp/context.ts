@@ -41,7 +41,13 @@ export function mcpServersOf(opts: SessionOptions, engine: "agy" | "dsh" = "dsh"
     servers.push({ name, command: spec.command, args: spec.args, env: pairs(spec.env) });
   if (opts.memory) stdio(MEMORY_MCP_NAME, memoryMcpSpawn(opts.memory.userId, engine, { search: !!opts.memory.search, ...(opts.memory.convKey ? { convKey: opts.memory.convKey } : {}), ...(opts.memory.botId ? { botId: opts.memory.botId } : {}), ...(opts.memory.sharedBot ? { sharedBot: true } : {}) }));
   if (opts.tasks) {
-    stdio(TASKS_MCP_NAME, tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine, opts.tasks.botId ? { botId: opts.tasks.botId } : {}));
+    stdio(
+      TASKS_MCP_NAME,
+      tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine, {
+        ...(opts.tasks.botId ? { botId: opts.tasks.botId } : {}),
+        ...(opts.tasks.channelId ? { channelId: opts.tasks.channelId } : {}),
+      }),
+    );
     stdio(SKILLS_MCP_NAME, skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine));
     stdio(MEMOS_MCP_NAME, memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine));
   }

@@ -138,6 +138,10 @@ export function openMemosView() {
   return import("./memos.js").then(m => m.openMemos(), err => toast(`备忘录加载失败：${err.message}`));
 }
 
+export function openChannelView(channelId) {
+  return import("./channels.js").then((m) => m.openChannel(channelId), (err) => toast(`频道加载失败：${err.message}`));
+}
+
 export async function boot() {
   const me = await api("/api/me");
   if (!me.authed) return showAuth();
@@ -183,6 +187,7 @@ export async function boot() {
   if (fromHash === "tasks") openTasksView();
   else if (fromHash === "memos") await openMemosView();
   else if (fromHash === "library") openLibraryView();
+  else if (fromHash.startsWith("channel/")) await openChannelView(decodeURIComponent(fromHash.slice("channel/".length)));
   else if (fromHash === "new") newDraft({ inheritLatest: true });
   else if (fromHash.startsWith("remote") && remoteTabs().length) {
     // 刷新前在远程控制里：底下先放上最近的对话，切回对话时就是它

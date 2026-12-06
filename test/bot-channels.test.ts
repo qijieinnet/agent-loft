@@ -1,0 +1,427 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-bot-channels-"));
+process.env.AGENT_LOFT_HOME = home;
+
+const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
+const { database } = await import("../src/core/db.js");
+const { createUser, getUser } = await import("../src/core/users.js");
+const { getConversation, isExpired, updateAgentBinding } = await import("../src/core/store.js");
+const { canSeeConv } = await import("../src/channels/web/access.js");
+const { addMemoryEntry, setMemoryOptions } = await import("../src/core/memory.js");
+const { sessionMemory } = await import("../src/core/personal.js");
+const { createBot, deleteBot } = await import("../src/core/bots.js");
+const { hub } = await import("../src/core/hub.js");
+const {
+  addBotToChannel,
+  addChannelMemory,
+  addChannelUser,
+  appendChannelMessage,
+  archiveBotChannel,
+  canAccessBotChannel,
+  channelPromptBlock,
+  clearChannelHistory,
+  createBotChannel,
+  deleteBotChannel,
+  deleteChannelMemory,
+  findChannelByFeishuChat,
+  getBotChannel,
+  getChannelBot,
+  listBotChannelsForUser,
+  listChannelBots,
+  listChannelMemories,
+  listChannelMessages,
+  readChannelNotebook,
+  removeBotFromChannel,
+  removeChannelUser,
+  resetChannelContext,
+  restoreBotChannel,
+  updateBotChannel,
+  updateChannelBot,
+  updateChannelNotebook,
+} = await import("../src/core/bot-channels.js");
+const {
+  buildChannelTurnPrompt,
+  compactChannelContext,
+  executeChannelAssign,
+  executeChannelReply,
+  executeChannelTransfer,
+  executeSendToChannel,
+  fireChannelScheduledTask,
+  parseChannelMentions,
+  resolveChannelRecipients,
+  sendChannelMessage,
+  startBotChannelOrchestrator,
+  stopBotChannelOrchestrator,
+} = await import("../src/core/bot-channel-orchestrator.js");
+
+loadConfig();
+const wsRoot = path.join(home, "workspace");
+const projDir = path.join(wsRoot, "demo-repo");
+const sharedDir = path.join(wsRoot, "shared-docs");
+fs.mkdirSync(projDir, { recursive: true });
+fs.mkdirSync(sharedDir, { recursive: true });
+saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot, sessionTtlMs: 1000 });
+
+// 注册可控的 Fake Claude 驱动，支持同步记录提示词并立即回包
+const capturedPrompts: Array<{ cwd: string; text: string; extra?: string }> = [];
+hub.registerDriver({
+  id: "claude",
+  label: "FakeClaude",
+  capabilities: { effort: false, fork: false, cost: false, streaming: true },
+  start: async () => {},
+  stop: async () => {},
+  createSession: (opts, events) => {
+    const sid = `fake-sid-${Math.random().toString(36).slice(2, 8)}`;
+    return {
+      get sessionId() {
+        return sid;
+      },
+      send(input) {
+        capturedPrompts.push({ cwd: opts.cwd, text: input.text, ...(opts.memoPrompt ? { extra: opts.memoPrompt } : {}) });
+        setTimeout(() => {
+          events.onSessionId(sid);
+          events.onTurnStart?.();
+          events.onStep("thinking", "正在分析频道上下文");
+          const reply = `已收到并处理：${input.text.slice(-80)}`;
+          events.onTextDelta(reply);
+          events.onResult({ text: reply, durationMs: 12 });
+        }, 15);
+      },
+      async interrupt() {},
+      async setModel() {},
+      describeRuntime: async () => ({}),
+      dispose: async () => {},
+    };
+  },
+  listSessions: async () => [],
+  sessionExists: async () => true,
+  readHistory: async () => [],
+  listModels: async () => [],
+  catalog: async () => [],
+  defaults: async () => ({}),
+  statusLines: async () => [],
+  diagnose: () => ({ kind: "x", chatMessage: "x", consoleHint: "" }),
+});
+
+startBotChannelOrchestrator();
+
+const alice = getUser(createUser({ name: "ch-alice", password: "password-1", role: "admin" }).id)!;
+const bob = getUser(createUser({ name: "ch-bob", password: "password-1", role: "member" }).id)!;
+
+const feBot = createBot(alice.id, { expertId: "claude", name: "前端专家", soul: "精通 Web 前端 UI 与 CSS" }, ["claude"]);
+const beBot = createBot(alice.id, { expertId: "claude", name: "后端专家", soul: "精通 Node.js 与 SQLite" }, ["claude"]);
+
+test("Bot 频道数据库表正确初始化", () => {
+  const db = database();
+  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name);
+  for (const tbl of [
+    "bot_channels",
+    "bot_channel_bots",
+    "bot_channel_users",
+    "bot_channel_messages",
+    "bot_channel_tasks",
+    "bot_channel_memories",
+    "bot_channel_notebooks",
+  ]) {
+    assert.ok(tables.includes(tbl), `表 ${tbl} 应该存在`);
+  }
+});
+
+test("频道 CRUD、成员 Bot 管理、共享目录、飞书绑定与底层隐藏会话豁免过期", () => {
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "Agent Loft 开发",
+      title: "专职仓库开发与维护",
+      instructions: "提到本项目默认指 demo-repo。",
+      icon: "🛠️",
+      color: "#10b981",
+      cwd: projDir,
+      folders: [sharedDir],
+      botIds: [feBot.id, beBot.id],
+      leadBotId: beBot.id,
+      isolated: true,
+      autoRoute: true,
+      feishuBotId: "fs_1",
+      feishuChatId: "oc_group_123",
+    },
+    ["claude"],
+  );
+
+  assert.equal(ch.leadBotId, beBot.id);
+  assert.equal(ch.cwd, projDir);
+  assert.deepEqual(ch.folders, [sharedDir]);
+  assert.equal(findChannelByFeishuChat("fs_1", "oc_group_123")?.id, ch.id);
+
+  const bots = listChannelBots(ch.id);
+  assert.equal(bots.length, 2);
+  const feConv = getConversation(bots[0]!.convKey)!;
+  assert.equal(feConv.botRole, "channel");
+  assert.equal(feConv.botChannelId, ch.id);
+  assert.equal(feConv.hidden, true);
+  assert.equal(feConv.cwd, projDir);
+  assert.equal(isExpired(feConv, Date.now() + 999_999), false);
+  assert.equal(canSeeConv(alice, feConv), true);
+  assert.equal(canSeeConv(bob, feConv), false);
+
+  // 更新职责备注与负责人
+  updateChannelBot(alice.id, ch.id, feBot.id, { roleNote: "负责前端页面", isLead: true });
+  assert.equal(getBotChannel(ch.id)?.leadBotId, feBot.id);
+  assert.equal(getChannelBot(ch.id, feBot.id)?.roleNote, "负责前端页面");
+
+  // 归档与恢复
+  archiveBotChannel(alice.id, ch.id);
+  assert.equal(listBotChannelsForUser(alice.id).some((x) => x.channel.id === ch.id), false);
+  assert.equal(listBotChannelsForUser(alice.id, { includeArchived: true }).some((x) => x.channel.id === ch.id), true);
+  restoreBotChannel(alice.id, ch.id);
+  assert.equal(listBotChannelsForUser(alice.id).some((x) => x.channel.id === ch.id), true);
+
+  // 移除 Bot 自动重选负责人
+  removeBotFromChannel(alice.id, ch.id, feBot.id);
+  assert.equal(getBotChannel(ch.id)?.leadBotId, beBot.id);
+  addBotToChannel(alice.id, ch.id, feBot.id, "负责前端页面", ["claude"]);
+
+  // 清理
+  assert.equal(deleteBotChannel(alice.id, ch.id), true);
+  assert.equal(getBotChannel(ch.id), undefined);
+});
+
+test("频道记忆隔离、多人共享隐私边界与系统提示拼装", () => {
+  setMemoryOptions(alice.id, { enabled: true });
+  addMemoryEntry(alice.id, "Alice 的私人密码提示绝不能泄露", "user", { tier: "core" });
+
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "隐私隔离测试频道",
+      instructions: "只讨论公开项目",
+      cwd: projDir,
+      botIds: [feBot.id],
+      isolated: true,
+    },
+    ["claude"],
+  );
+  addChannelMemory(ch.id, "本项目测试命令为 npm test", "manual", alice.id);
+  updateChannelNotebook(ch.id, "## 当前进度\n已完成数据库表设计", alice.id);
+
+  const cb = getChannelBot(ch.id, feBot.id)!;
+  const conv = getConversation(cb.convKey)!;
+
+  // 开启隔离时 sessionMemory 严格返回 undefined（不注入个人私有记忆）
+  assert.equal(sessionMemory(conv), undefined);
+
+  // channelPromptBlock 注入频道指令、目录、成员、Notebook 和频道专属记忆
+  const block = channelPromptBlock(conv)!;
+  assert.match(block, /隐私隔离测试频道/);
+  assert.match(block, /只讨论公开项目/);
+  assert.match(block, /已完成数据库表设计/);
+  assert.match(block, /本项目测试命令为 npm test/);
+
+  // 关闭隔离且为个人私有频道时，可访问个人/Bot 记忆；但一旦邀请 Bob 成为多人共享频道，立即强制禁止个人记忆
+  updateBotChannel(alice.id, ch.id, { isolated: false });
+  assert.ok(sessionMemory(conv));
+
+  addChannelUser(alice.id, ch.id, bob.id);
+  assert.equal(canAccessBotChannel(bob, ch.id), true);
+  assert.equal(canSeeConv(bob, conv), true);
+  assert.equal(sessionMemory(conv), undefined, "多人共享频道绝不能注入创建者个人私有记忆");
+  assert.match(channelPromptBlock(conv)!, /多人共享频道安全边界/);
+
+  // 移除 Bob
+  removeChannelUser(alice.id, ch.id, bob.id);
+  assert.equal(canAccessBotChannel(bob, ch.id), false);
+
+  // 频道记忆删除
+  const mems = listChannelMemories(ch.id);
+  assert.equal(mems.length, 1);
+  assert.equal(deleteChannelMemory(ch.id, mems[0]!.id), true);
+  assert.equal(listChannelMemories(ch.id).length, 0);
+  assert.equal(readChannelNotebook(ch.id).rev, 2);
+
+  deleteBotChannel(alice.id, ch.id);
+});
+
+test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文重置与压缩", async () => {
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "研发协作频道",
+      instructions: "前后端协同开发",
+      cwd: projDir,
+      botIds: [feBot.id, beBot.id],
+      leadBotId: beBot.id,
+      autoRoute: true,
+    },
+    ["claude"],
+  );
+  const bots = listChannelBots(ch.id);
+
+  // @提及解析
+  assert.deepEqual(parseChannelMentions("请 @前端专家 改一下样式", bots).botIds, [feBot.id]);
+  assert.deepEqual(parseChannelMentions("@全体 同步一下今日进度", bots).botIds.sort(), [feBot.id, beBot.id].sort());
+
+  // 未点名走负责人
+  const rLead = resolveChannelRecipients({ channel: ch, channelBots: bots, text: "帮我看一下接口报错" });
+  assert.deepEqual(rLead.botIds, [beBot.id]);
+  assert.equal(rLead.reason, "lead");
+
+  // 发送一条消息给前端专家，并验证流式完成与增量同步
+  const sent = await sendChannelMessage({
+    channelId: ch.id,
+    userId: alice.id,
+    text: "@前端专家 帮我加上导航栏",
+  });
+  assert.deepEqual(sent.dispatchedBotIds, [feBot.id]);
+
+  // 等待 FakeClaude 完成回复
+  await new Promise((r) => setTimeout(r, 80));
+  const msgsAfter = listChannelMessages(ch.id);
+  assert.ok(msgsAfter.some((m) => m.authorKind === "bot" && m.authorId === feBot.id && m.status === "completed"));
+
+  // 此时后端专家的 through_seq 还是 0，构建它的下一轮输入应该自动包含前端专家刚说的话！
+  const beCb = getChannelBot(ch.id, beBot.id)!;
+  const latestSeq = msgsAfter[msgsAfter.length - 1]!.seq;
+  const deltaPrompt = buildChannelTurnPrompt({
+    channel: getBotChannel(ch.id)!,
+    cb: beCb,
+    upToSeq: latestSeq,
+    directInstruction: "请接手写对应 API",
+    senderLabel: "用户「ch-alice」",
+    isLeadRouting: false,
+  });
+  assert.match(deltaPrompt, /<channel-recent-messages>/);
+  assert.match(deltaPrompt, /前端专家/);
+
+  // 压缩上下文：写入摘要并滚存会话
+  updateAgentBinding(beCb.convKey, "claude", { sessionId: "old-session-1" });
+  const compacted = compactChannelContext(alice.id, ch.id);
+  assert.ok(compacted.compactedCount >= 2);
+  assert.ok(compacted.channel.summaryText.includes("压缩时段"));
+  assert.equal(getConversation(beCb.convKey)?.perAgent.claude?.sessionId, undefined);
+
+  // 开启新对话：插入分隔线并推进 reset_seq
+  const divider = resetChannelContext(alice.id, ch.id);
+  assert.equal(divider.status, "divider");
+  assert.equal(getBotChannel(ch.id)?.resetSeq, divider.seq);
+
+  // 清空历史：消息清空但频道配置和记忆保留
+  addChannelMemory(ch.id, "保留这条记忆", "manual", alice.id);
+  clearChannelHistory(alice.id, ch.id);
+  assert.equal(listChannelMessages(ch.id).length, 0);
+  assert.equal(listChannelMemories(ch.id).length, 1);
+
+  deleteBotChannel(alice.id, ch.id);
+});
+
+test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send_to_channel 与定时任务", async () => {
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "协作验证频道",
+      cwd: projDir,
+      botIds: [feBot.id, beBot.id],
+      leadBotId: beBot.id,
+    },
+    ["claude"],
+  );
+  const beCb = getChannelBot(ch.id, beBot.id)!;
+
+  // 1. channel_assign（同步等待返回结果，并在频道中公开记录）
+  const assigned = await executeChannelAssign({
+    channelId: ch.id,
+    fromBotId: beBot.id,
+    fromConvKey: beCb.convKey,
+    targetBotId: feBot.id,
+    task: "实现频道卡片组件",
+    expectedResult: "返回组件路径",
+    resources: [`workspace:${projDir}`],
+    wait: true,
+  });
+  assert.equal(assigned.ok, true);
+  assert.match(assigned.text, /已收到并处理/);
+
+  // 2. 禁止派单给自己
+  await assert.rejects(
+    () => executeChannelAssign({ channelId: ch.id, fromBotId: beBot.id, fromConvKey: beCb.convKey, targetBotId: beBot.id, task: "self" }),
+    /不能将子任务分配给自己/,
+  );
+
+  // 3. channel_transfer（异步转交）
+  const transferred = await executeChannelTransfer({
+    channelId: ch.id,
+    fromBotId: beBot.id,
+    fromConvKey: beCb.convKey,
+    targetBotId: feBot.id,
+    task: "接手排查样式问题",
+  });
+  assert.ok(transferred.taskId.startsWith("ctask_"));
+  await new Promise((r) => setTimeout(r, 60));
+
+  // 4. channel_reply（同一根请求上限 2 次，第 3 次被拒绝防死循环）
+  const r1 = await executeChannelReply({
+    channelId: ch.id,
+    fromBotId: beBot.id,
+    fromConvKey: beCb.convKey,
+    targetBotId: feBot.id,
+    text: "接口字段名确认是 channelId 吗？",
+  });
+  assert.equal(r1.ok, true);
+  const r2 = await executeChannelReply({
+    channelId: ch.id,
+    fromBotId: beBot.id,
+    fromConvKey: beCb.convKey,
+    targetBotId: feBot.id,
+    text: "再确认一下分页参数名",
+  });
+  assert.equal(r2.ok, true);
+  await assert.rejects(
+    () =>
+      executeChannelReply({
+        channelId: ch.id,
+        fromBotId: beBot.id,
+        fromConvKey: beCb.convKey,
+        targetBotId: feBot.id,
+        text: "第三次追问应该被拦截",
+      }),
+    /上限/,
+  );
+
+  // 5. send_to_channel（从私聊 Bot 把任务投递进频道并等待结果）
+  const forwarded = await executeSendToChannel({
+    userId: alice.id,
+    fromBotName: "私人助理",
+    channelId: ch.id,
+    text: "请统计本周代码提交情况",
+    wait: true,
+  });
+  assert.equal(forwarded.channelName, "协作验证频道");
+  assert.equal(forwarded.results?.length, 1);
+  assert.equal(forwarded.results?.[0]?.ok, true);
+
+  // 6. 频道定时任务执行
+  const taskRes = await fireChannelScheduledTask({
+    channelId: ch.id,
+    taskTitle: "每日巡检",
+    promptText: "检查仓库状态",
+    smart: true,
+  });
+  assert.equal(taskRes.ok, true);
+  assert.equal(taskRes.status, "notified");
+
+  // 7. 删除某个 Bot 时自动从频道移除并重选负责人
+  const tempBot = createBot(alice.id, { expertId: "claude", name: "临时测试Bot" }, ["claude"]);
+  addBotToChannel(alice.id, ch.id, tempBot.id, "", ["claude"]);
+  updateChannelBot(alice.id, ch.id, tempBot.id, { isLead: true });
+  assert.equal(getBotChannel(ch.id)?.leadBotId, tempBot.id);
+  deleteBot(alice.id, tempBot.id);
+  assert.equal(getChannelBot(ch.id, tempBot.id), undefined);
+  assert.notEqual(getBotChannel(ch.id)?.leadBotId, tempBot.id);
+
+  deleteBotChannel(alice.id, ch.id);
+  stopBotChannelOrchestrator();
+});

@@ -1,0 +1,619 @@
+// Bot 频道 Web REST API（/api/channels/*）。
+import crypto from "node:crypto";
+import fs from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  addBotToChannel,
+  addChannelMemory,
+  addChannelUser,
+  archiveBotChannel,
+  canAccessBotChannel,
+  canManageBotChannel,
+  channelUnreadCount,
+  clearChannelHistory,
+  clearChannelMemories,
+  createBotChannel,
+  deleteBotChannel,
+  deleteChannelMemory,
+  deleteChannelMessage,
+  getBotChannel,
+  getBotChannelForUser,
+  isChannelSharingBlocked,
+  isSharedBotChannel,
+  latestChannelSeq,
+  listBotChannelsForUser,
+  listChannelBots,
+  listChannelMemories,
+  listChannelMessages,
+  listChannelTasks,
+  listChannelUsers,
+  markChannelRead,
+  readChannelNotebook,
+  removeBotFromChannel,
+  removeChannelUser,
+  resetChannelContext,
+  restoreBotChannel,
+  shareableUsersForChannel,
+  updateBotChannel,
+  updateChannelBot,
+  updateChannelNotebook,
+  type BotChannel,
+  type BotChannelBot,
+  type BotChannelUser,
+} from "../../core/bot-channels.js";
+import {
+  channelBusyBotIds,
+  channelPendingInteractions,
+  compactChannelContext,
+  sendChannelMessage,
+  stopChannelRuns,
+} from "../../core/bot-channel-orchestrator.js";
+import { botUnavailableReason, getBot, listBotsForUser } from "../../core/bots.js";
+import { config } from "../../core/config.js";
+import { hub } from "../../core/hub.js";
+import { getConversation } from "../../core/store.js";
+import { createTask, listChannelScheduledTasks } from "../../core/tasks.js";
+import type { SavedAttachment } from "../../core/types.js";
+import { saveBuffer } from "../../core/uploads.js";
+import { getUser, isAdmin, type User } from "../../core/users.js";
+import { HttpError, readBody, readJsonBody, sendJson } from "./http.js";
+
+function mapErr(err: unknown): never {
+  if (err instanceof HttpError) throw err;
+  throw new HttpError(400, err instanceof Error ? err.message : String(err));
+}
+
+/** 频道内暂存的上传附件：uploadId -> { channelId, attachment } */
+const channelUploads = new Map<string, { channelId: string; attachment: SavedAttachment; at: number }>();
+
+function takeChannelUploads(channelId: string, ids: unknown): SavedAttachment[] {
+  if (!Array.isArray(ids) || !ids.length) return [];
+  const entries = ids.map((id) => (typeof id === "string" ? channelUploads.get(id) : undefined));
+  const bad = entries.filter((e) => !e || e.channelId !== channelId || !fs.existsSync(e.attachment.path)).length;
+  if (bad > 0) throw new HttpError(410, `有 ${bad} 个附件已失效，请重新上传`);
+  for (const id of ids) channelUploads.delete(id as string);
+  return entries.map((e) => e!.attachment);
+}
+
+function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: readonly string[]) {
+  const bot = getBot(cb.botId);
+  const conv = getConversation(cb.convKey);
+  const expert = conv ? hub.expertBadge(conv) : undefined;
+  return {
+    botId: cb.botId,
+    name: bot?.name ?? "（已删除的 Bot）",
+    ...(bot?.avatar ? { avatar: bot.avatar } : {}),
+    soul: bot?.soul ?? "",
+    expertId: bot?.expertId ?? "",
+    expert,
+    convKey: cb.convKey,
+    isLead: channel.leadBotId === cb.botId,
+    roleNote: cb.roleNote,
+    throughSeq: cb.throughSeq,
+    summaryVersion: cb.summaryVersion,
+    busy: hub.isBusy(cb.convKey),
+    unavailableReason: bot ? botUnavailableReason(bot, enabled) : "该 Bot 已被删除",
+    addedAt: cb.addedAt,
+  };
+}
+
+export function buildChannelSummary(
+  userId: string,
+  channel: BotChannel,
+  membership: BotChannelUser,
+  bots: BotChannelBot[],
+  users: BotChannelUser[],
+) {
+  const enabled = hub.enabledAgents().map((d) => d.id);
+  const busyBots = channelBusyBotIds(channel.id);
+  const pending = channelPendingInteractions(channel.id);
+  const unread = channelUnreadCount(userId, channel.id);
+  const latestMsgs = listChannelMessages(channel.id, { limit: 1 });
+  const lastMsg = latestMsgs[0];
+  return {
+    id: channel.id,
+    owner: channel.owner,
+    name: channel.name,
+    title: channel.title,
+    instructions: channel.instructions,
+    icon: channel.icon,
+    color: channel.color,
+    ...(channel.avatar ? { avatar: channel.avatar } : {}),
+    ...(channel.cwd ? { cwd: channel.cwd } : {}),
+    folders: channel.folders,
+    ...(channel.leadBotId ? { leadBotId: channel.leadBotId } : {}),
+    isolated: channel.isolated,
+    autoRoute: channel.autoRoute,
+    ...(channel.feishuChatId ? { feishuChatId: channel.feishuChatId } : {}),
+    ...(channel.feishuBotId ? { feishuBotId: channel.feishuBotId } : {}),
+    ...(channel.archivedAt ? { archivedAt: channel.archivedAt } : {}),
+    isOwner: membership.role === "owner",
+    isShared: users.length > 1,
+    sharingBlocked: isChannelSharingBlocked(channel.id),
+    botCount: bots.length,
+    userCount: users.length,
+    bots: bots.map((cb) => buildChannelBotItem(channel, cb, enabled)),
+    busy: busyBots.length > 0,
+    busyBotIds: busyBots,
+    pendingCount: pending.length,
+    unreadCount: unread,
+    latestSeq: latestChannelSeq(channel.id),
+    resetSeq: channel.resetSeq,
+    summaryVersion: channel.summaryVersion,
+    ...(lastMsg
+      ? {
+          lastMessage: {
+            seq: lastMsg.seq,
+            authorName: lastMsg.authorName,
+            authorKind: lastMsg.authorKind,
+            text: lastMsg.text.slice(0, 120),
+            createdAt: lastMsg.createdAt,
+          },
+        }
+      : {}),
+    createdAt: channel.createdAt,
+    updatedAt: channel.updatedAt,
+  };
+}
+
+export function listChannelSummariesForUser(userId: string, includeArchived = false) {
+  return listBotChannelsForUser(userId, { includeArchived }).map(({ channel, membership, bots, users }) =>
+    buildChannelSummary(userId, channel, membership, bots, users),
+  );
+}
+
+function buildChannelDetail(user: User, channelId: string) {
+  const found = getBotChannelForUser(user.id, channelId);
+  if (!found) throw new HttpError(404, "频道不存在或无权访问");
+  const { channel, membership, bots, users } = found;
+  const enabled = hub.enabledAgents().map((d) => d.id);
+  const summary = buildChannelSummary(user.id, channel, membership, bots, users);
+  const messages = listChannelMessages(channel.id, { limit: 80 });
+  const notebook = readChannelNotebook(channel.id);
+  const memories = listChannelMemories(channel.id);
+  const tasks = listChannelTasks(channel.id, 40);
+  const scheduledTasks = listChannelScheduledTasks(channel.id);
+  const pending = channelPendingInteractions(channel.id);
+  const members = users.map((u) => {
+    const info = getUser(u.userId);
+    return {
+      userId: u.userId,
+      name: info?.name ?? u.userId,
+      role: u.role,
+      userRole: info?.role ?? "member",
+      readSeq: u.readSeq,
+      joinedAt: u.joinedAt,
+    };
+  });
+  const memberBotIds = new Set(bots.map((b) => b.botId));
+  const availableBots =
+    membership.role === "owner"
+      ? listBotsForUser(user.id)
+          .filter(({ bot }) => !memberBotIds.has(bot.id) && !botUnavailableReason(bot, enabled))
+          .map(({ bot }) => ({ id: bot.id, name: bot.name, avatar: bot.avatar, soul: bot.soul.slice(0, 120) }))
+      : [];
+  const shareableUsers = membership.role === "owner" ? shareableUsersForChannel(user.id, channel.id) : [];
+  const feishuBots = isAdmin(user)
+    ? config().feishu.bots.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.name }))
+    : [];
+
+  return {
+    channel: summary,
+    summaryText: channel.summaryText,
+    summaryThroughSeq: channel.summaryThroughSeq,
+    messages,
+    hasMore: messages.length > 0 && listChannelMessages(channel.id, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0,
+    notebook,
+    memories,
+    tasks,
+    scheduledTasks,
+    pending,
+    members,
+    availableBots,
+    shareableUsers,
+    feishuBots,
+  };
+}
+
+export async function handleBotChannelsApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  user: User,
+): Promise<void> {
+  const p = url.pathname;
+  const method = req.method ?? "GET";
+
+  // GET /api/channels
+  if (p === "/api/channels" && method === "GET") {
+    const includeArchived = url.searchParams.get("archived") === "1";
+    sendJson(res, 200, { channels: listChannelSummariesForUser(user.id, includeArchived) });
+    return;
+  }
+
+  // POST /api/channels
+  if (p === "/api/channels" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const enabled = hub.enabledAgents().map((d) => d.id);
+      const created = createBotChannel(
+        user.id,
+        {
+          name: String(body.name ?? ""),
+          ...(body.title !== undefined ? { title: String(body.title) } : {}),
+          ...(body.instructions !== undefined ? { instructions: String(body.instructions) } : {}),
+          ...(body.icon !== undefined ? { icon: String(body.icon) } : {}),
+          ...(body.color !== undefined ? { color: String(body.color) } : {}),
+          ...(body.avatar !== undefined ? { avatar: String(body.avatar) } : {}),
+          ...(body.cwd !== undefined ? { cwd: String(body.cwd) } : {}),
+          ...(Array.isArray(body.folders) ? { folders: body.folders.map(String) } : {}),
+          ...(Array.isArray(body.botIds) ? { botIds: body.botIds.map(String) } : {}),
+          ...(body.leadBotId !== undefined ? { leadBotId: String(body.leadBotId) } : {}),
+          ...(body.isolated !== undefined ? { isolated: body.isolated !== false } : {}),
+          ...(body.autoRoute !== undefined ? { autoRoute: body.autoRoute !== false } : {}),
+          ...(body.feishuChatId !== undefined ? { feishuChatId: String(body.feishuChatId) } : {}),
+          ...(body.feishuBotId !== undefined ? { feishuBotId: String(body.feishuBotId) } : {}),
+        },
+        enabled,
+      );
+      const found = getBotChannelForUser(user.id, created.id)!;
+      sendJson(res, 201, {
+        channel: buildChannelSummary(user.id, found.channel, found.membership, found.bots, found.users),
+      });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  const m = /^\/api\/channels\/([^/]+)(?:\/(.*))?$/.exec(p);
+  if (!m) throw new HttpError(404, "未找到接口");
+  const channelId = decodeURIComponent(m[1]!);
+  const sub = m[2] ?? "";
+
+  // GET /api/channels/:id
+  if (!sub && method === "GET") {
+    sendJson(res, 200, buildChannelDetail(user, channelId));
+    return;
+  }
+
+  // PATCH /api/channels/:id
+  if (!sub && method === "PATCH") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      updateBotChannel(user.id, channelId, {
+        ...(body.name !== undefined ? { name: String(body.name) } : {}),
+        ...(body.title !== undefined ? { title: String(body.title) } : {}),
+        ...(body.instructions !== undefined ? { instructions: String(body.instructions) } : {}),
+        ...(body.icon !== undefined ? { icon: String(body.icon) } : {}),
+        ...(body.color !== undefined ? { color: String(body.color) } : {}),
+        ...(body.avatar !== undefined ? { avatar: body.avatar === null ? null : String(body.avatar) } : {}),
+        ...(body.cwd !== undefined ? { cwd: body.cwd === null ? null : String(body.cwd) } : {}),
+        ...(Array.isArray(body.folders) ? { folders: body.folders.map(String) } : {}),
+        ...(body.leadBotId !== undefined ? { leadBotId: body.leadBotId === null ? null : String(body.leadBotId) } : {}),
+        ...(body.isolated !== undefined ? { isolated: body.isolated === true } : {}),
+        ...(body.autoRoute !== undefined ? { autoRoute: body.autoRoute === true } : {}),
+        ...(body.feishuChatId !== undefined ? { feishuChatId: body.feishuChatId === null ? null : String(body.feishuChatId) } : {}),
+        ...(body.feishuBotId !== undefined ? { feishuBotId: body.feishuBotId === null ? null : String(body.feishuBotId) } : {}),
+      });
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // DELETE /api/channels/:id
+  if (!sub && method === "DELETE") {
+    try {
+      const ok = deleteBotChannel(user.id, channelId);
+      if (!ok) throw new HttpError(404, "频道不存在");
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/archive | /restore
+  if (sub === "archive" && method === "POST") {
+    try {
+      archiveBotChannel(user.id, channelId);
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  if (sub === "restore" && method === "POST") {
+    try {
+      restoreBotChannel(user.id, channelId);
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // GET /api/channels/:id/messages
+  if (sub === "messages" && method === "GET") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const beforeSeq = url.searchParams.get("beforeSeq") ? Number(url.searchParams.get("beforeSeq")) : undefined;
+    const afterSeq = url.searchParams.get("afterSeq") ? Number(url.searchParams.get("afterSeq")) : undefined;
+    const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 60;
+    const messages = listChannelMessages(channelId, {
+      ...(beforeSeq && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
+      ...(afterSeq && Number.isFinite(afterSeq) ? { afterSeq } : {}),
+      ...(Number.isFinite(limit) ? { limit } : {}),
+    });
+    const hasMore = messages.length > 0 && listChannelMessages(channelId, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0;
+    sendJson(res, 200, { messages, hasMore });
+    return;
+  }
+
+  // POST /api/channels/:id/messages
+  if (sub === "messages" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const attachments = takeChannelUploads(channelId, body.uploads);
+      const targetBotIds = Array.isArray(body.targetBotIds) ? body.targetBotIds.map(String).filter(Boolean) : undefined;
+      const replyToId = typeof body.replyToId === "string" && body.replyToId.trim() ? body.replyToId.trim() : undefined;
+      const resData = await sendChannelMessage({
+        channelId,
+        userId: user.id,
+        text: String(body.text ?? ""),
+        attachments,
+        ...(targetBotIds?.length ? { targetBotIds } : {}),
+        ...(replyToId ? { replyToId } : {}),
+      });
+      sendJson(res, 200, resData);
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // DELETE /api/channels/:id/messages/:msgId
+  const msgMatch = /^messages\/([^/]+)$/.exec(sub);
+  if (msgMatch && method === "DELETE") {
+    try {
+      const ok = deleteChannelMessage(user.id, channelId, decodeURIComponent(msgMatch[1]!));
+      if (!ok) throw new HttpError(404, "消息不存在");
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/upload
+  if (sub === "upload" && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const name = decodeURIComponent(url.searchParams.get("name") || "file");
+    const mediaType = req.headers["content-type"]?.split(";")[0]?.trim() || undefined;
+    const raw = await readBody(req, 50 * 1024 * 1024);
+    const id = `cu_${crypto.randomBytes(6).toString("hex")}`;
+    const attachment = saveBuffer({
+      key: `channel:${channelId}`,
+      data: raw,
+      name,
+      ...(mediaType ? { mediaType } : {}),
+      subdir: id,
+    });
+    channelUploads.set(id, { channelId, attachment, at: Date.now() });
+    // 顺手清理超过 6 小时的孤儿上传记录
+    const cutoff = Date.now() - 6 * 3600_000;
+    for (const [k, v] of channelUploads) if (v.at < cutoff) channelUploads.delete(k);
+    sendJson(res, 200, {
+      id,
+      kind: attachment.kind,
+      name: attachment.name,
+      path: attachment.path,
+      size: attachment.size,
+    });
+    return;
+  }
+
+  // POST /api/channels/:id/stop
+  if (sub === "stop" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
+    try {
+      const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+      const stopped = stopChannelRuns(user.id, channelId, botId);
+      sendJson(res, 200, { stopped });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/read
+  if (sub === "read" && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
+    const seq = typeof body.seq === "number" && Number.isFinite(body.seq) ? body.seq : undefined;
+    const readSeq = markChannelRead(user.id, channelId, seq);
+    sendJson(res, 200, { readSeq });
+    return;
+  }
+
+  // POST /api/channels/:id/bots
+  if (sub === "bots" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const botId = String(body.botId ?? "").trim();
+      if (!botId) throw new Error("请选择要加入频道的 Bot");
+      const roleNote = typeof body.roleNote === "string" ? body.roleNote : "";
+      const enabled = hub.enabledAgents().map((d) => d.id);
+      addBotToChannel(user.id, channelId, botId, roleNote, enabled);
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  const botMatch = /^bots\/([^/]+)$/.exec(sub);
+  if (botMatch && method === "PATCH") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      updateChannelBot(user.id, channelId, decodeURIComponent(botMatch[1]!), {
+        ...(body.roleNote !== undefined ? { roleNote: String(body.roleNote) } : {}),
+        ...(body.isLead !== undefined ? { isLead: body.isLead === true } : {}),
+      });
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  if (botMatch && method === "DELETE") {
+    try {
+      removeBotFromChannel(user.id, channelId, decodeURIComponent(botMatch[1]!));
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/members | DELETE /api/channels/:id/members/:userId
+  if (sub === "members" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const targetUserId = String(body.userId ?? "").trim();
+      if (!targetUserId) throw new Error("请选择要邀请的成员");
+      addChannelUser(user.id, channelId, targetUserId);
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  const memberMatch = /^members\/([^/]+)$/.exec(sub);
+  if (memberMatch && method === "DELETE") {
+    try {
+      const targetUserId = decodeURIComponent(memberMatch[1]!);
+      removeChannelUser(user.id, channelId, targetUserId);
+      if (targetUserId === user.id) {
+        sendJson(res, 200, { ok: true, left: true });
+      } else {
+        sendJson(res, 200, buildChannelDetail(user, channelId));
+      }
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // PUT /api/channels/:id/notebook
+  if (sub === "notebook" && method === "PUT") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const notebook = updateChannelNotebook(channelId, String(body.content ?? ""), user.id);
+      sendJson(res, 200, { notebook });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/memories | DELETE /api/channels/:id/memories/:memId | DELETE /api/channels/:id/memories
+  if (sub === "memories" && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const memory = addChannelMemory(channelId, String(body.text ?? ""), "manual", user.id);
+      sendJson(res, 201, { memory, memories: listChannelMemories(channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  if (sub === "memories" && method === "DELETE") {
+    const ch = getBotChannel(channelId);
+    if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有频道创建者可以清空频道记忆");
+    clearChannelMemories(channelId);
+    sendJson(res, 200, { ok: true, memories: [] });
+    return;
+  }
+  const memMatch = /^memories\/([^/]+)$/.exec(sub);
+  if (memMatch && method === "DELETE") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const ok = deleteChannelMemory(channelId, decodeURIComponent(memMatch[1]!));
+    if (!ok) throw new HttpError(404, "记忆不存在");
+    sendJson(res, 200, { ok: true, memories: listChannelMemories(channelId) });
+    return;
+  }
+
+  // POST /api/channels/:id/tasks — 在频道中新建定时任务
+  if (sub === "tasks" && method === "POST") {
+    const ch = getBotChannel(channelId);
+    if (!ch || !canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const bots = listChannelBots(channelId);
+      const chosenBotId =
+        typeof body.botId === "string" && bots.some((b) => b.botId === body.botId)
+          ? body.botId
+          : ch.leadBotId ?? bots[0]?.botId;
+      const chosenBot = chosenBotId ? getBot(chosenBotId) : undefined;
+      const task = createTask(
+        user.id,
+        {
+          title: body.title,
+          prompt: body.prompt,
+          schedule: body.schedule,
+          notify: body.notify,
+          push: body.push,
+          expert: chosenBot?.expertId ?? "claude",
+          ...(ch.cwd ? { cwd: ch.cwd } : {}),
+          channelId,
+          ...(chosenBotId ? { channelBotId: chosenBotId } : {}),
+          ...(body.goalCondition ? { goalCondition: body.goalCondition } : {}),
+        },
+        "user",
+      );
+      sendJson(res, 201, { task, scheduledTasks: listChannelScheduledTasks(channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/reset — 开始新对话（插入分隔线）
+  if (sub === "reset" && method === "POST") {
+    try {
+      const divider = resetChannelContext(user.id, channelId);
+      sendJson(res, 200, { divider, ...buildChannelDetail(user, channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/compact — 压缩频道上下文
+  if (sub === "compact" && method === "POST") {
+    try {
+      const resData = compactChannelContext(user.id, channelId);
+      sendJson(res, 200, { compactedCount: resData.compactedCount, ...buildChannelDetail(user, channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/clear-history — 清空频道聊天历史（保留配置、记忆与任务）
+  if (sub === "clear-history" && method === "POST") {
+    try {
+      clearChannelHistory(user.id, channelId);
+      sendJson(res, 200, buildChannelDetail(user, channelId));
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  throw new HttpError(404, "未找到接口");
+}

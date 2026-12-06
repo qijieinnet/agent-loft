@@ -15,34 +15,40 @@ import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, worksp
 import { syncCall } from "./voice-call.js";
 import { openConversationTerminal } from "./layout.js";
 import { botMenuItems, findPersonalBot, renderBotAvatar, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
+import { renderChannelTopActions, renderChannelTopbar } from "./channels.js";
 
 // ---------- 顶栏 ----------
 
 export function renderTopbar() {
   const c = S.current ? S.convs.get(S.current) : null;
   const viewTitle = { tasks: "定时任务", remote: "远程控制", library: "资料库", memos: "备忘录" }[S.view];
+  const isChannel = S.view === "channel";
   ui.topbar.classList.toggle("memo-topbar", S.view === "memos");
-  const showExpert = c && !viewTitle;
+  const showExpert = c && !viewTitle && !isChannel;
   // 老版本桌面端把菜单放在窗口顶栏；菜单没有内容时也不放。
-  const showMore = !desktopMenu && topMenuItems().length > 0;
+  const showMore = !isChannel && !desktopMenu && topMenuItems().length > 0;
   fill(ui.topbar,
     h("button", { class: "icon-btn menu-btn", onclick: openSide, title: "会话列表" }, icon("menu")),
     h(
       "div",
       { class: "top-title" },
-      viewTitle
-        ? h("span", { class: "conv-name" }, viewTitle)
-        : c
-          ? h("span", { class: "conv-name", title: convTitle(c) }, convTitle(c))
-          : null,
+      isChannel
+        ? renderChannelTopbar()
+        : viewTitle
+          ? h("span", { class: "conv-name" }, viewTitle)
+          : c
+            ? h("span", { class: "conv-name", title: convTitle(c) }, convTitle(c))
+            : null,
     ),
-    showExpert || showMore
-      ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
-          showExpert ? expertAvatarButton(c) : null,
-          showExpert && !c.botId ? workspaceButtons() : null,
-          showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
-        )
-      : null,
+    isChannel
+      ? renderChannelTopActions()
+      : showExpert || showMore
+        ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
+            showExpert ? expertAvatarButton(c) : null,
+            showExpert && !c.botId ? workspaceButtons() : null,
+            showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
+          )
+        : null,
   );
   renderContext();
   syncDesktopMenu();
