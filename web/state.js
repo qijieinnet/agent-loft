@@ -3,6 +3,7 @@
 export const S = {
   agents: [],
   bots: [],
+  personalBots: [],
   convs: new Map(),
   resultReads: new Map(),
   displayedResult: null,

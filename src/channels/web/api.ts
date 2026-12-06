@@ -106,6 +106,8 @@ import { linksAccountApi, linksServiceApi } from "./links-api.js";
 import { syncApi } from "./memory-sync-api.js";
 import { pushSessionId } from "./auth.js";
 import { handleTasksApi } from "./tasks-api.js";
+import { handleBotsApi, handleBotWebhook, listBotSummariesForUser } from "./bots-api.js";
+import { getBot } from "../../core/bots.js";
 import { handleMemosApi } from "./memos-api.js";
 import { handleLibraryApi } from "./library-api.js";
 import { attachToConversation, canSeeFile, deleteConversationFiles, getLibraryFile } from "../../core/library.js";
@@ -292,7 +294,7 @@ type Registration = {
 };
 const registrations = new Map<string, Registration>();
 
-async function startRegistration(name: string, agents: string[], selection?: ReturnType<typeof botExpertSelection>): Promise<{ id: string } & Registration> {
+async function startRegistration(name: string, agents: string[], selection?: ReturnType<typeof botExpertSelection>, boundBotId?: string): Promise<{ id: string } & Registration> {
   await initRegistration("feishu");
   const begin = await beginRegistration("feishu");
   const id = crypto.randomBytes(8).toString("hex");
@@ -319,6 +321,7 @@ async function startRegistration(name: string, agents: string[], selection?: Ret
         agents: list.length ? list : ["claude"],
         defaultAgent: list[0] ?? "claude",
         ...selection,
+        ...(boundBotId ? { boundBotId } : {}),
       });
       saveConfig(cfg);
       reg.status = "success";
@@ -474,11 +477,16 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
         const old = current.feishu.bots.find((o) => o.id === b.id);
         // 前端拿到的是打码后的密钥，原样传回来表示「没改」
         const secret = !b.appSecret || b.appSecret.startsWith(MASK) ? (old?.appSecret ?? "") : b.appSecret;
+        const boundBotId = typeof b.boundBotId === "string" && b.boundBotId.trim() ? b.boundBotId.trim() : undefined;
+        if (boundBotId) {
+          const targetBot = getBot(boundBotId);
+          if (!targetBot || targetBot.archivedAt) throw new HttpError(400, "专属绑定的 Bot 不存在或已删除");
+        }
         try {
           if (old?.experts && JSON.stringify([b.experts, b.defaultExpert]) === JSON.stringify([old.experts, old.defaultExpert])) {
-            return { ...b, appSecret: secret, agents: old.agents, defaultAgent: old.defaultAgent };
+            return { ...b, appSecret: secret, agents: old.agents, defaultAgent: old.defaultAgent, ...(boundBotId ? { boundBotId } : { boundBotId: undefined }) };
           }
-          return { ...b, appSecret: secret, ...(b.experts === undefined ? {} : botExpertSelection(b.experts, b.defaultExpert)) };
+          return { ...b, appSecret: secret, ...(b.experts === undefined ? {} : botExpertSelection(b.experts, b.defaultExpert)), ...(boundBotId ? { boundBotId } : { boundBotId: undefined }) };
         } catch (err) {
           throw new HttpError(400, err instanceof Error ? err.message : String(err));
         }
@@ -660,7 +668,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const method = req.method ?? "GET";
   const p = url.pathname;
   const ip = clientIp(req);
-  if (/^\/api\/(?:bots(?:\/|$)|bot-)/.test(p)) throw new HttpError(404, "接口已移除");
+  if (/^\/api\/bot-(?:inbox|reminders|followups|delegations|profile)(?:\/|$)/.test(p)) throw new HttpError(404, "接口已移除");
+  const hookMatch = /^\/api\/bot-hooks\/([^/]+)$/.exec(p);
+  if (hookMatch && method === "POST") return handleBotWebhook(req, res, decodeURIComponent(hookMatch[1]!));
   if (p === SERVICE_API_ROOT || p.startsWith(SERVICE_API_ROOT + "/")) {
     if (p === INSTANCE_LINK_V1 + "/pair" || p === INSTANCE_LINK_V1 + "/ping" || p === MEMORY_SYNC_V1 + "/pair")
       return linksServiceApi(req, res, p);
@@ -723,6 +733,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (adminOnly(p) && !isAdmin(user)) throw new HttpError(403, "只有管理员能做这个操作");
   if (p === "/api/account/links" || p.startsWith("/api/account/links/")) return linksAccountApi(req, res, p, user);
   if (p === "/api/account/memory/sync" || p.startsWith("/api/account/memory/sync/")) return syncApi(req,res,p,user.id);
+  if (p === "/api/bots" || p.startsWith("/api/bots/")) return handleBotsApi(req, res, url, user);
   const admin = isAdmin(user);
   const visible = (c: Parameters<typeof canSeeConv>[1]) => canSeeConv(user, c);
 
@@ -781,6 +792,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const parent = c.forkOf ? byKey.get(c.forkOf) : undefined;
       if (parent) keep.set(parent.key, parent);
     }
+    const personalBots = listBotSummariesForUser(user.id);
+    for (const pb of personalBots) {
+      for (const k of [pb.mainConvKey, pb.sharedConvKey, pb.dmConvKey]) {
+        if (k && byKey.has(k)) keep.set(k, byKey.get(k)!);
+      }
+    }
     const titlesAt = performance.now();
     const conversations = await hub.backfillFeishuTitles([...keep.values()]);
     setServerTiming(res, { titles: performance.now() - titlesAt, total: performance.now() - startedAt });
@@ -802,6 +819,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }),
       // 飞书机器人是管理员配的，飞书会话也只给管理员看
       bots: admin ? config().feishu.bots.map((b) => ({ id: b.id, name: b.name, agents: b.agents, enabled: b.enabled })) : [],
+      // 个人与共享常驻 Bot（侧栏「Bot」固定分区）
+      personalBots,
       // 自己的和共享的专家（新对话、定时任务里选）。内置的 Claude Code / Codex 就是上面的 agents
       experts: availableExperts(user.id).map(expertBrief),
       expertOrder: getExpertOrder(user.id),
@@ -2257,14 +2276,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     return;
   }
   if (p === "/api/feishu/register" && method === "POST") {
-    const body = await readJsonBody<{ name?: string; agents?: string[]; experts?: unknown; defaultExpert?: unknown }>(req);
+    const body = await readJsonBody<{ name?: string; agents?: string[]; experts?: unknown; defaultExpert?: unknown; boundBotId?: unknown }>(req);
     let selection: ReturnType<typeof botExpertSelection> | undefined;
+    const boundBotId = typeof body.boundBotId === "string" && body.boundBotId.trim() ? body.boundBotId.trim() : undefined;
+    if (boundBotId) {
+      const targetBot = getBot(boundBotId);
+      if (!targetBot || targetBot.archivedAt) throw new HttpError(400, "专属绑定的 Bot 不存在或已删除");
+    }
     try {
       if (body.experts !== undefined) selection = botExpertSelection(body.experts, body.defaultExpert);
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err));
     }
-    sendJson(res, 200, await startRegistration(String(body.name ?? ""), Array.isArray(body.agents) ? body.agents : [], selection));
+    sendJson(res, 200, await startRegistration(String(body.name ?? ""), Array.isArray(body.agents) ? body.agents : [], selection, boundBotId));
     return;
   }
   const regMatch = /^\/api\/feishu\/register\/([a-f0-9]+)$/.exec(p);

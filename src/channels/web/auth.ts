@@ -38,10 +38,6 @@ let loadedStamp = "";
 
 function forgetSession(store: Record<string, WebSession>, id: string): void {
   if (!store[id]) return;
-  transaction(() => {
-    sql("DELETE FROM bot_device_reads WHERE sessionId=?").run(id);
-    sql("DELETE FROM bot_notice_devices WHERE sessionId=?").run(id);
-  });
   delete store[id];
 }
 

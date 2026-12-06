@@ -11,10 +11,12 @@ import { field, markDirty, saveButton, saveConfig } from "./common.js";
  */
 export async function feishuTab(cfg, page) {
   let shared;
+  let personalBots = [];
   try {
     shared = (await api("/api/experts/brief")).experts.filter((e) => e.shared);
+    personalBots = (await api("/api/bots")).bots ?? [];
   } catch (err) {
-    page.append(h("div", { class: "error-text" }, `无法加载共享专家：${err.message}`));
+    page.append(h("div", { class: "error-text" }, `无法加载共享专家或 Bot 列表：${err.message}`));
     return;
   }
   const choices = [...S.agents.map((a) => ({ id: a.id, label: a.label, engine: a.id })), ...shared.map((e) => ({ id: e.id, label: `${e.name}（共享）`, engine: e.engine }))];
@@ -96,6 +98,15 @@ export async function feishuTab(cfg, page) {
       return { id: e.id, box, el: h("label", { class: "check" }, box, e.label) };
     });
     const def = h("select", { "aria-label": "默认专家" });
+    const boundBot = h(
+      "select",
+      { "aria-label": "1:1 专属绑定 Bot" },
+      h("option", { value: "", selected: !b.boundBotId }, "不绑定（普通机器人，私聊可发 /bot 选任意 Bot）"),
+      ...personalBots.map((pb) => h("option", { value: pb.id, selected: pb.id === b.boundBotId }, `${pb.name}${pb.isShared ? `（共享·${pb.members.length}人）` : "（个人）"}`)),
+      ...(b.boundBotId && !personalBots.some((pb) => pb.id === b.boundBotId)
+        ? [h("option", { value: b.boundBotId, selected: true }, `${b.boundBotId}（已删除或不可见，请重新选择）`)]
+        : []),
+    );
     const syncDefault = () => {
       const preferred = def.value || b.defaultExpert || b.defaultAgent;
       const enabled = choices.filter((e) => expertChecks.some((c) => c.id === e.id && c.box.checked));
@@ -120,6 +131,7 @@ export async function feishuTab(cfg, page) {
         defaultExpert: def.value,
         agents: [...new Set(choices.filter((e) => expertChecks.some((c) => c.id === e.id && c.box.checked)).map((e) => e.engine))],
         defaultAgent: choices.find((e) => e.id === def.value)?.engine ?? b.defaultAgent,
+        ...(boundBot.value ? { boundBotId: boundBot.value } : { boundBotId: undefined }),
       };
     };
     const save = async () => {
@@ -149,6 +161,7 @@ export async function feishuTab(cfg, page) {
       field("域名", domain),
       expertField(h("div", { class: "row" }, expertChecks.map((c) => c.el)), "只勾一个共享专家即可专用；无需再勾选底层 Agent。勾多个可用 /expert 切换。保存后按这里的名单限制可选专家"),
       field("默认专家", def, "新聊天和绑定账号后使用；已有聊天在当前专家仍可用时继续使用原专家"),
+      field("1:1 专属绑定 Bot（可选）", boundBot, "绑定后，已关联账号的人在该机器人私聊发消息会直接进入对应 Bot 对话（无需发 /bot）；私人 Bot 仅本人可用，共享 Bot 对所有成员可用"),
       field("Owner 白名单（open_id）", allow, "陌生人发消息会拿到配对码，在下面「配对请求」里批准即可，不必手填"),
       h(
         "div",
@@ -197,11 +210,22 @@ export async function feishuTab(cfg, page) {
   const registerBot = async () => {
     const nameInput = h("input", { value: "Agent 助手" });
     const checks = choices.map((e) => ({ id: e.id, box: h("input", { type: "checkbox", checked: false }), label: e.label }));
+    const regBoundBot = h(
+      "select",
+      { "aria-label": "1:1 专属绑定 Bot" },
+      h("option", { value: "" }, "不绑定（普通机器人）"),
+      ...personalBots.map((pb) => h("option", { value: pb.id }, `${pb.name}${pb.isShared ? `（共享·${pb.members.length}人）` : "（个人）"}`)),
+    );
+    regBoundBot.onchange = () => {
+      const picked = personalBots.find((pb) => pb.id === regBoundBot.value);
+      if (picked && nameInput.value === "Agent 助手") nameInput.value = picked.name;
+    };
     const body = h(
       "div",
       { class: "modal-body" },
       h("div", { class: "muted" }, "用飞书扫码，会自动创建一个飞书应用（机器人），并把扫码的你设为 owner。"),
       field("机器人名称", nameInput),
+      field("1:1 专属绑定 Bot（可选）", regBoundBot, "选定后，这个飞书机器人会作为该 Bot 的专属直连入口"),
       expertField(h("div", { class: "row" }, checks.map((c) => h("label", { class: "check" }, c.box, c.label))), "可直接选择共享专家；选多个时默认使用第一个，创建后可以再调整默认专家"),
     );
     const go = h("button", { class: "btn primary" }, "生成二维码");
@@ -213,7 +237,7 @@ export async function feishuTab(cfg, page) {
       try {
         const reg = await api("/api/feishu/register", {
           method: "POST",
-          body: { name: nameInput.value, experts: selected, defaultExpert: selected[0] },
+          body: { name: nameInput.value, experts: selected, defaultExpert: selected[0], ...(regBoundBot.value ? { boundBotId: regBoundBot.value } : {}) },
         });
         const state = h("div", { class: "muted", style: { textAlign: "center" } }, "等待扫码确认…");
         fill(

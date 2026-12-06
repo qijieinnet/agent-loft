@@ -14,8 +14,10 @@ const OPEN_KEY = "aim.wsOpen";
 let panel = null;
 let panelSelection = 0;
 
-/** 文件和终端共用右侧空间。异步加载结束时，只执行当前对话的最后一次选择。 */
+/** 文件、终端与 Bot 抽屉共用右侧空间。异步加载结束时，只执行当前对话的最后一次选择。 */
 export function selectRightPanel() {
+  if (ui.botDrawer) ui.botDrawer.hidden = true;
+  document.querySelector(".top-bot-btn")?.classList.remove("active");
   const selection = ++panelSelection;
   const key = S.current;
   const token = S.loadToken;

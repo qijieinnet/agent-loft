@@ -575,6 +575,14 @@ export class WeixinBot {
     }
   }
 
+  /** 供 BotNotifier 调用的主动通知发送；返回 true 表示实际送达，false 触发降级链 */
+  async pushBotNotice(title: string, body: string): Promise<boolean> {
+    if (this.status.state !== "connected" || this.remaining() <= 0) return false;
+    const text = splitText(toWeixinText(`🤖 ${title}\n\n${body}`))[0] ?? "";
+    if (!text) return false;
+    return this.sendOne(text);
+  }
+
   private async stopTyping(): Promise<void> {
     this.typingWanted = false;
     const typing = this.typing;

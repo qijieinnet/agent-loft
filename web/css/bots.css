@@ -1,0 +1,451 @@
+/* 侧栏「Bot」固定分区 + 顶栏 Bot 控件 + 右侧 Bot 抽屉 */
+
+.bot-section {
+  padding: 2px 0 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.bot-section-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.bot-section-title {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  text-align: left;
+}
+.bot-section-title:hover { background: var(--hover); color: var(--text); }
+
+.bot-section-count {
+  font-weight: 500;
+  opacity: 0.7;
+}
+
+.bot-section-add {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.bot-section-add:hover { background: var(--hover); color: var(--text); }
+
+.bot-contact-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.bot-contact-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+}
+.bot-contact-row:hover .bot-contact-gear { opacity: 1; }
+
+.bot-contact-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.bot-contact-btn:hover { background: var(--hover); }
+.bot-contact-btn.active { background: var(--active); font-weight: 500; }
+
+.bot-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 14px;
+  overflow: hidden;
+  background: var(--bg-2);
+}
+.bot-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+.bot-contact-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: var(--bg-2);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.bot-tag.primary { color: var(--accent); }
+.bot-tag.warn { color: #e5534b; background: color-mix(in srgb, #e5534b 12%, transparent); }
+
+.bot-contact-gear {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s;
+  flex-shrink: 0;
+}
+.bot-contact-gear:hover, .bot-contact-gear:focus-visible { opacity: 1; background: var(--hover); color: var(--text); }
+
+.bot-sub-links {
+  display: flex;
+  gap: 4px;
+  padding: 0 8px 4px 36px;
+}
+
+.bot-sub-pill {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+.bot-sub-pill:hover { background: var(--hover); color: var(--text); }
+.bot-sub-pill.active {
+  background: var(--active);
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.bot-empty {
+  padding: 6px 10px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* 顶栏 Bot 快捷切换与面板按钮 */
+.top-bot-switch {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 2px;
+  gap: 2px;
+}
+.top-bot-switch button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+.top-bot-switch button.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.top-bot-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.top-bot-btn:hover { background: var(--hover); }
+.top-bot-btn.active { border-color: var(--accent); color: var(--accent); }
+.top-bot-btn.warn { border-color: #e5534b; color: #e5534b; }
+
+.top-bot-privacy {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.bot-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bot-preset-chip {
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text);
+  border-radius: 99px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bot-preset-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+.bot-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.bot-stats-pill {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 2px 8px;
+}
+
+/* 上下文占用 >= 80% 时自动滚存轻提示 */
+.bot-rollover-banner {
+  max-width: 780px;
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.bot-rollover-banner .grow { flex: 1; min-width: 0; }
+
+.bot-avatar-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bot-avatar-preview {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 20px;
+}
+
+/* 右侧 Bot 抽屉（沿用 ws-panel 布局骨架） */
+.bot-drawer {
+  width: min(400px, 42vw);
+  min-width: 310px;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.bot-drawer[hidden] { display: none; }
+
+.bot-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.bot-drawer-title {
+  font-weight: 600;
+  font-size: 14px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-drawer-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.bot-drawer-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bot-drawer-tab:hover { background: var(--hover); color: var(--text); }
+.bot-drawer-tab.active { background: var(--active); color: var(--text); font-weight: 500; }
+
+.bot-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bot-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-2);
+}
+.bot-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bot-card-title { font-size: 13px; font-weight: 600; }
+.bot-card small { color: var(--muted); font-size: 12px; line-height: 1.45; }
+
+.bot-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.bot-field > span { color: var(--muted); font-size: 12px; }
+.bot-field input[type="text"],
+.bot-field input[type="number"],
+.bot-field input[type="time"],
+.bot-field input[type="url"],
+.bot-field select,
+.bot-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-family: inherit;
+}
+.bot-field textarea { resize: vertical; line-height: 1.5; }
+
+.bot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bot-row .grow { flex: 1; min-width: 0; }
+
+.bot-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.bot-list-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bot-status-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-2);
+  color: var(--muted);
+}
+.bot-status-pill.ok { color: #2da44e; background: color-mix(in srgb, #2da44e 12%, transparent); }
+.bot-status-pill.bad { color: #e5534b; background: color-mix(in srgb, #e5534b 12%, transparent); }
+.bot-status-pill.run { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+
+.bot-alert {
+  border: 1px solid color-mix(in srgb, #e5534b 40%, var(--border));
+  background: color-mix(in srgb, #e5534b 10%, var(--bg));
+  color: var(--text);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+
+.bot-secret-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 768px) {
+  .bot-drawer {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    min-width: 0;
+    z-index: 45;
+  }
+  .bot-contact-gear { opacity: 1; }
+}

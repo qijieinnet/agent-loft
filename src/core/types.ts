@@ -274,12 +274,16 @@ export type SessionOptions = {
     search?: boolean;
     /** 当前对话，搜索时跳过 */
     convKey?: string;
+    /** Bot 作用域记忆：非空时该会话的记住/搜索按 Bot 隔离 */
+    botId?: string;
+    /** 多人共享 Bot 房间：严格禁止读写任何个人记忆与个人聊天记录 */
+    sharedBot?: boolean;
   };
   /**
    * 给 agent 定时任务工具（core/tasks-mcp.ts）：替谁、在哪条对话里管理。只有有主人的对话才给。
    * 技能工具（让 agent 帮用户建、改技能）也跟着它一起给。
    */
-  tasks?: { userId: string; convKey: string };
+  tasks?: { userId: string; convKey: string; botId?: string };
   /** 这条对话主人的技能（core/skill-runtime.ts）。没主人的对话不给：机器上的技能照旧，没有 agent-loft 的技能 */
   skills?: SessionSkills;
   /** 内置 Agent 的个人 MCP 选择；不给时沿用 CLI 原配置。 */

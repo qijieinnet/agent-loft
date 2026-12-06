@@ -74,6 +74,10 @@ export type Conversation = {
   cwdExplicit?: boolean;
   /** 0.2.122 的个人 bot 及派生会话沿用仅主人可见的权限。 */
   assistant?: "active" | "removed" | "related";
+  /** 归属的 Bot 实体 id（见 core/bots.ts） */
+  botId?: string;
+  /** 在 Bot 里的角色：main 个人主对话 / shared 多人共享对话 / dm 共享 Bot 成员私聊 / analysis 后台事件派生分析 / delegation 跨 Bot 协助会话 */
+  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation";
   perAgent: Record<string, AgentBinding>;
   /** 最后一次有人说话的时间，用于闲置过期 */
   activeAt: number;
@@ -248,6 +252,8 @@ export function ensureConversation(params: {
   cwd?: string;
   worktree?: WorktreeInfo;
   assistant?: Conversation["assistant"];
+  botId?: string;
+  botRole?: Conversation["botRole"];
   settings?: Pick<AgentBinding, "model" | "effort" | "fastModel"> & Pick<Conversation, "permission" | "plan">;
 }): Conversation {
   const existing = getConversation(params.key);
@@ -264,6 +270,8 @@ export function ensureConversation(params: {
     ...(params.cwd && params.cwd !== config().workspaceRoot ? { cwdExplicit: true } : {}),
     ...(params.worktree ? { worktree: params.worktree } : {}),
     ...(params.assistant ? { assistant: params.assistant } : {}),
+    ...(params.botId ? { botId: params.botId } : {}),
+    ...(params.botRole ? { botRole: params.botRole } : {}),
     perAgent: params.settings ? { [params.agent]: binding } : {},
     ...(permission ? { permission } : {}),
     ...(plan ? { plan } : {}),
@@ -311,6 +319,8 @@ export function touchConversation(key: string): void {
 }
 
 export function isExpired(conv: Conversation, now = Date.now()): boolean {
+  // Bot 固定主/共享/私聊对话不因闲置过期（空闲仍照常释放引擎进程，上下文通过滚存控制）
+  if (conv.botId && conv.botRole !== "analysis" && conv.botRole !== "delegation") return false;
   const ttl = config().sessionTtlMs;
   return ttl > 0 && now - conv.activeAt > ttl;
 }

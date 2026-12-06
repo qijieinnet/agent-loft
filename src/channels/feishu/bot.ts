@@ -9,6 +9,7 @@ import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { accountBoundEngine, config, type FeishuBotConfig } from "../../core/config.js";
 import { isBuiltin } from "../../core/experts.js";
+import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBot, getBotForUser, listBotsForUser } from "../../core/bots.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
@@ -28,6 +29,7 @@ import {
   agentPickerCard,
   approvalCard,
   attachedCard,
+  botNoticeCard,
   commandListCard,
   modelPickerCard,
   progressCard,
@@ -49,13 +51,14 @@ type CardResponse = {
 
 export type BotStatus = { state: string; since: number; error?: string };
 
-type FeishuCommand = { kind: "web" } | { kind: "detach" } | { kind: "bind"; code: string };
+type FeishuCommand = { kind: "web" } | { kind: "bot" } | { kind: "detach" } | { kind: "bind"; code: string };
 
-/** 只在飞书里认的命令：挂到 Web 会话上 / 退回来 / 绑定账号。整条消息只有命令才算 */
+/** 只在飞书里认的命令：挂到 Web 会话上 / 选 Bot / 退回来 / 绑定账号。整条消息只有命令才算 */
 function feishuCommandOf(text: string): FeishuCommand | null {
   const t = text.trim().replace(/^／/, "/");
   const lower = t.toLowerCase();
   if (lower === "/web") return { kind: "web" };
+  if (lower === "/bot") return { kind: "bot" };
   if (lower === "/detach") return { kind: "detach" };
   const bind = /^\/bind\s+([A-Za-z0-9]{4,16})$/i.exec(t);
   if (bind) return { kind: "bind", code: bind[1]! };
@@ -152,7 +155,7 @@ export class FeishuBot {
     const [key] = args;
     const selected = this.expertsFor(key);
     const conv = getConversation(key);
-    if (conv?.assistant && !this.controls(key, args[2].chatId)) return;
+    if ((conv?.assistant || conv?.botId) && !this.controls(key, args[2].chatId)) return;
     if (conv && accountBoundEngine(conv.agent) && (!conv.owner || !this.controls(key, args[2].chatId)
       || linkedUser(this.id, this.operators.get(pairKey(key, args[2].chatId ?? "")))?.id !== conv.owner)) return;
     if (selected !== undefined && (!conv || !selected.includes(conv.expert ?? conv.agent))) {
@@ -174,10 +177,14 @@ export class FeishuBot {
     return user && !user.disabled ? user : undefined;
   }
 
-  /** feishuKey 这个聊天能不能碰主人是 owner 的东西（Web 会话、agent 会话） */
+  /** feishuKey 这个聊天能不能碰主人是 owner 的东西（Web 会话、agent 会话、个人/共享 Bot 会话） */
   private canSee(feishuKey: string, conv: Conversation | undefined): boolean {
     if (!conv) return false;
     const viewer = this.viewerOf(feishuKey);
+    if (conv.botId) {
+      const openId = getConversation(feishuKey)?.boundOpenId;
+      return !!viewer && linkedUser(this.cfg.id, openId)?.id === viewer.id && canAccessBotConv(viewer, conv);
+    }
     if (conv.assistant || accountBoundEngine(conv.agent)) {
       const openId = getConversation(feishuKey)?.boundOpenId;
       return !!viewer && viewer.id === conv.owner && linkedUser(this.cfg.id, openId)?.id === viewer.id;
@@ -216,10 +223,35 @@ export class FeishuBot {
     return watchersOf(key, this.prefix).filter((k) => this.canSee(k, conv));
   }
 
-  /** 绑定私聊已经通过续聊收到这次回复时，免去第二条任务推送。 */
+  /** 绑定私聊已经通过续聊收到这次回复时，免去第二条任务/Bot 推送。 */
   deliversAssistantReply(key: string, openId: string): boolean {
-    return !!getConversation(key)?.assistant && this.watchers(key).some((k) =>
+    const conv = getConversation(key);
+    return !!(conv?.assistant || conv?.botId) && this.watchers(key).some((k) =>
       getConversation(k)?.boundOpenId?.trim().toLowerCase() === openId.trim().toLowerCase());
+  }
+
+  /** 向已绑定用户发送 Bot 主动通知卡片：若已有私聊会话，附带一键「接上此 Bot 追问」交互按钮 */
+  async sendBotNotice(openId: string, params: { title: string; body: string; convKey: string }): Promise<boolean> {
+    if (this.deliversAssistantReply(params.convKey, openId)) return true;
+    const norm = openId.trim().toLowerCase();
+    const p2pConv = listConversations()
+      .filter((c) => c.channel === "feishu" && c.channelId === this.cfg.id && c.boundOpenId?.trim().toLowerCase() === norm)
+      .sort((a, b) => b.activeAt - a.activeAt)[0];
+    if (p2pConv) {
+      const chatId = this.chatIdOf(p2pConv.key);
+      return !!(await this.client.sendCard(
+        chatId,
+        botNoticeCard({
+          title: params.title,
+          body: params.body,
+          sessionKey: p2pConv.key,
+          webKey: params.convKey,
+          ctx: this.cardCtx(p2pConv.key, chatId),
+        }),
+      ));
+    }
+    const text = `🤖 **${params.title}**\n\n${params.body}\n\n发送 \`/bot\` 可在飞书直接追问此 Bot。`;
+    return !!(await this.client.sendCard(openId, replyCard(text), "open_id"));
   }
 
   /** 这条会话的事件该画到哪些飞书聊天里：自己的那个聊天，加上挂着它的聊天 */
@@ -287,6 +319,11 @@ export class FeishuBot {
     const conv = getConversation(webKey);
     // 只能接上这个聊天的主人自己的 Web 会话（没主人的聊天：管理员能看的）
     if (!conv || conv.channel !== "web" || conv.hidden || !this.canSee(feishuKey, conv)) throw new Error("这条 Web 会话已不存在");
+    if (conv.botId) {
+      const bot = getBot(conv.botId);
+      const issue = bot ? botUnavailableReason(bot, hub.enabledAgents().map((d) => d.id)) : "Bot 已不存在";
+      if (issue) throw new Error(issue);
+    }
     if (conv.assistant) {
       const issue = hub.assistantUnavailable(conv);
       if (issue) throw new Error(issue);
@@ -309,7 +346,7 @@ export class FeishuBot {
     console.log(`${this.tag} ${feishuKey} 接上 Web 会话 ${webKey}`);
     // 最近几句：读历史可能要一会儿，读不到也不影响接上
     const history = await hub.history(webKey).catch(() => []);
-    if (conv.assistant && this.attachedWeb(feishuKey) !== webKey) throw new Error("会话绑定已变化");
+    if ((conv.assistant || conv.botId) && this.attachedWeb(feishuKey) !== webKey) throw new Error("会话绑定已变化");
     const recent = history
       .filter((m) => m.role !== "question" && m.text.trim())
       .slice(-4)
@@ -354,14 +391,57 @@ export class FeishuBot {
     );
   }
 
+  /** 发 /bot：列当前已绑定用户的个人与共享 Bot，点击直接挂接 */
+  private async sendBotList(feishuKey: string, chatId: string, sender?: { openId: string; p2p: boolean }): Promise<void> {
+    if (!sender?.p2p) {
+      await this.client.sendCard(chatId, replyCard("请在与机器人的私聊里发送 `/bot` 选择你的个人或共享 Bot。"));
+      return;
+    }
+    const viewer = this.viewerOf(feishuKey);
+    if (!viewer || linkedUser(this.cfg.id, sender.openId)?.id !== viewer.id) {
+      await this.client.sendCard(chatId, replyCard("请先在 Web「设置 → 连接 → 飞书」生成绑定码，并在本私聊发送 `/bind 绑定码` 完成账号绑定。"));
+      return;
+    }
+    const list = listBotsForUser(viewer.id);
+    if (!list.length) {
+      await this.client.sendCard(chatId, replyCard("你还没有添加任何 Bot。请先在 Web 侧栏的「Bot」分区里添加一个。"));
+      return;
+    }
+    const current = this.attachedWeb(feishuKey);
+    const convs: WebConvEntry[] = [];
+    for (const { bot, membership } of list) {
+      const primaryKey = defaultConvKeyForMember(bot, membership);
+      const e1 = this.webEntry(primaryKey);
+      if (e1) convs.push(e1);
+      if (bot.sharedConvKey && bot.sharedConvKey !== primaryKey) {
+        const e2 = this.webEntry(bot.sharedConvKey);
+        if (e2) convs.push(e2);
+      }
+      if (membership.dmConvKey && membership.dmConvKey !== primaryKey && membership.dmConvKey !== bot.sharedConvKey) {
+        const e3 = this.webEntry(membership.dmConvKey);
+        if (e3) convs.push(e3);
+      }
+    }
+    await this.client.sendCard(
+      chatId,
+      webListCard({
+        convs: convs.slice(0, 10),
+        ...(current ? { current } : {}),
+        sessionKey: feishuKey,
+        ctx: this.cardCtx(feishuKey, chatId),
+      }),
+    );
+  }
+
   /** 挂着的 Web 会话被删了 / 没了：自动退回来，告诉一声 */
   private dropStale(feishuKey: string): boolean {
     const target = attachedTarget(feishuKey);
     if (!target || this.attachedWeb(feishuKey)) return false;
     detach(feishuKey);
+    const c = getConversation(target);
     void this.client.sendCard(
       this.chatIdOf(feishuKey),
-      replyCard(getConversation(target)?.assistant ? "之前接着的私人会话已不可用，已回到这个聊天自己的会话。" : "之前接着的 Web 会话已经被删除，已回到这个聊天自己的会话。"),
+      replyCard(c?.botId || c?.assistant ? "之前接着的 Bot 会话已不可用或账号绑定已变化，已回到这个聊天自己的会话。" : "之前接着的 Web 会话已经被删除，已回到这个聊天自己的会话。"),
     );
     return true;
   }
@@ -709,6 +789,25 @@ export class FeishuBot {
 
     // 挂着 Web 会话：说的话、命令都送进那条会话
     this.dropStale(ownKey);
+    // 1:1 专属飞书机器人模式：若配置了 boundBotId 且当前私聊尚未挂接其他会话，则自动挂接到对应 Bot
+    if (p2p && this.cfg.boundBotId && !this.attachedWeb(ownKey)) {
+      const viewer = this.viewerOf(ownKey);
+      if (!viewer || linkedUser(this.cfg.id, operator)?.id !== viewer.id) {
+        await this.client.sendCard(chatId, replyCard("这个飞书机器人已设为专属 Bot 入口，请先在 Web「设置 → 连接 → 飞书」生成绑定码，并在本私聊发送 `/bind 绑定码` 绑定你的账号。"));
+        return;
+      }
+      const bound = getBotForUser(viewer.id, this.cfg.boundBotId);
+      if (!bound) {
+        await this.client.sendCard(chatId, replyCard("这个专属飞书机器人绑定的 Bot 仅对所属成员开放，如需使用请联系所有者将该 Bot 共享给你。"));
+        return;
+      }
+      const issue = botUnavailableReason(bound.bot, hub.enabledAgents().map((d) => d.id));
+      if (issue) {
+        await this.client.sendCard(chatId, replyCard(`绑定的专属 Bot「${bound.bot.name}」当前不可用：${issue}`));
+        return;
+      }
+      attach(ownKey, defaultConvKeyForMember(bound.bot, bound.membership));
+    }
     const key = this.attachedWeb(ownKey) ?? ownKey;
     this.operators.set(pairKey(key, chatId), operator);
 
@@ -754,7 +853,10 @@ export class FeishuBot {
     const gen = hub.generation(key);
     this.enqueue(key, async () => {
       if (attachments.length === 0) {
-        this.send(key, { text: command.text, attachments: [] }, origin, gen);
+        const targetConv = getConversation(key);
+        const viewer = this.viewerOf(ownKey);
+        const sendText = targetConv?.botRole === "shared" && viewer ? `【${viewer.name}】${command.text}` : command.text;
+        this.send(key, { text: sendText, attachments: [] }, { ...origin, ...(viewer ? { name: viewer.name } : {}) }, gen);
         return;
       }
       const { saved, failed } = await this.download(key, message.message_id, attachments);
@@ -768,7 +870,10 @@ export class FeishuBot {
         this.clearTyping(key);
         return;
       }
-      this.send(key, { text: command.text, attachments: saved }, origin, gen);
+      const targetConv = getConversation(key);
+      const viewer = this.viewerOf(ownKey);
+      const sendText = targetConv?.botRole === "shared" && viewer && command.text.trim() ? `【${viewer.name}】${command.text}` : command.text;
+      this.send(key, { text: sendText, attachments: saved }, { ...origin, ...(viewer ? { name: viewer.name } : {}) }, gen);
     });
   }
 
@@ -809,6 +914,7 @@ export class FeishuBot {
   ): Promise<void> {
     try {
       if (cmd.kind === "web") await this.sendWebList(ownKey, chatId);
+      else if (cmd.kind === "bot") await this.sendBotList(ownKey, chatId, sender);
       else if (cmd.kind === "detach") await this.client.sendCard(chatId, replyCard(this.detachFrom(ownKey)));
       else await this.client.sendCard(chatId, replyCard(await this.bind(cmd.code, ownKey, sender)));
     } catch (err) {

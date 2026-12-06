@@ -23,6 +23,8 @@ import { TASK_TOOL_TIMEOUT_SEC, tasksSocketPath, verifyTaskCaller } from "./task
 import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS, taskPush, TASKS_PER_USER, updateTask, type PushChannel, type Task, type TaskInput } from "./tasks.js";
 import { getUser } from "./users.js";
 import { SKILL_TOOL_NAMES, skillToolCall } from "./skills-bridge.js";
+import { readNotebook, updateNotebook } from "./bots.js";
+import { executeBotDelegation, listDelegatableBots, validateDelegation } from "./bot-delegation.js";
 
 type Reply = { text: string; isError?: boolean };
 const fail = (text: string): Reply => ({ text, isError: true });
@@ -133,6 +135,98 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
   if (SKILL_TOOL_NAMES.includes(tool)) return skillToolCall(user.id, convKey, tool, args);
   const now = Date.now();
   const inTaskTurn = !!hub.currentTaskTurn(convKey);
+  const inEventTurn = conv.botRole === "analysis";
+  const inDelegationTurn = conv.botRole === "delegation";
+
+  // ---------- Bot Notebook 与跨 Bot 双向委托工具 ----------
+  if (tool === "bot_read_notebook") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const nb = readNotebook(conv.botId);
+    return { text: nb.content ? `工作状态本（rev ${nb.rev}）：\n\n${nb.content}` : `工作状态本目前为空（rev ${nb.rev}）。` };
+  }
+  if (tool === "bot_update_notebook") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const content = String(args.content ?? "");
+    if (inEventTurn || inDelegationTurn) {
+      const ok = await confirm(convKey, "更新 Bot 工作状态本", `后台分析/协助轮次请求更新工作状态本：\n\n${content.slice(0, 800)}`);
+      if (!ok) return fail("用户没有同意更新工作状态本。");
+    }
+    try {
+      const nb = updateNotebook(conv.botId, content, "bot");
+      return { text: `已更新工作状态本（rev ${nb.rev}，共 ${nb.content.length} 字）。` };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (tool === "bot_delegate") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    if (inTaskTurn || inEventTurn) return fail("后台定时任务或事件分析轮次不能发起跨 Bot 委托。");
+    const targetId = typeof args.target_bot_id === "string" ? args.target_bot_id.trim() : "";
+    const instruction = typeof args.instruction === "string" ? args.instruction.trim() : "";
+    if (!targetId) {
+      const others = listDelegatableBots(user.id, conv.botId);
+      if (!others.length) return { text: "当前没有其他可委托的可用 Bot。" };
+      return {
+        text: `可委托的 Bot（共 ${others.length} 个）：\n${others
+          .map((b) => {
+            const memos = [
+              ...(b.writableMemos.length ? [`可读写笔记库：${b.writableMemos.join("、")}`] : []),
+              ...(b.readableMemos.length ? [`可读笔记库：${b.readableMemos.join("、")}`] : []),
+            ].join("；");
+            return `- [${b.id}] **${b.name}**（专家：${b.expertName} · 权限：${b.accessLabel}${b.isShared ? " · 共享" : ""}${memos ? ` · ${memos}` : ""}）${b.soul ? `\n  职责：${b.soul.slice(0, 100)}` : ""}`;
+          })
+          .join("\n")}`,
+      };
+    }
+    if (!instruction) return fail("请提供要委托的查询或任务说明（instruction）。");
+    const wait = args.wait !== false;
+    const mode = args.mode === "main" ? "main" : "isolated";
+    let checked;
+    try {
+      checked = validateDelegation({ userId: user.id, fromConvKey: convKey, fromBotId: conv.botId, targetBotId: targetId });
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+    const { targetInfo } = checked;
+    const memoLine = [
+      ...(targetInfo.writableMemos.length ? [`可读写：${targetInfo.writableMemos.join("、")}`] : []),
+      ...(targetInfo.readableMemos.length ? [`只读：${targetInfo.readableMemos.join("、")}`] : []),
+    ].join("；");
+    const detail = [
+      `**目标 Bot**：${targetInfo.name}（专家：${targetInfo.expertName} · 权限：${targetInfo.accessLabel}）`,
+      ...(memoLine ? [`**目标可用笔记/资料库**：${memoLine}`] : []),
+      `**执行方式**：${mode === "isolated" ? "独立隔离会话（不打断对方主聊）" : "发往目标 Bot 主对话"} · ${wait ? "同步等待结果回传" : "异步派发（不等待回传）"}`,
+      "**隐私边界**：只转发下方任务文字，不转发当前对话的私人记忆；目标 Bot 遇到高危操作仍会按其自身权限弹授权卡。",
+      "",
+      "**委托内容**：",
+      ...instruction.split("\n").map((l) => `> ${l}`),
+    ].join("\n");
+    const ok = await confirm(convKey, `跨 Bot 协助：请求「${targetInfo.name}」`, detail);
+    if (!ok) return fail("用户没有同意本次跨 Bot 委托。");
+
+    try {
+      const res = await executeBotDelegation({
+        userId: user.id,
+        fromConvKey: convKey,
+        fromBotId: conv.botId,
+        targetBotId: targetId,
+        instruction,
+        wait,
+        mode,
+      });
+      if (!res.waited) {
+        return { text: `已将任务异步派发给 Bot「${res.targetBotName}」（会话 ${res.targetConvKey}），对方正在处理。` };
+      }
+      if (!res.ok) {
+        return fail(`Bot「${res.targetBotName}」未能完成协助：${res.error ?? "未知错误"}（会话 ${res.targetConvKey}）`);
+      }
+      return {
+        text: `【来自 Bot「${res.targetBotName}」的回复（会话 ${res.targetConvKey}）】\n\n${res.reply}`,
+      };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   if (tool === "list_tasks") {
     const tasks = listTasks(user.id);
@@ -141,7 +235,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     return { text: `${head}用户有 ${tasks.length} 个定时任务（最多 ${TASKS_PER_USER} 个）：\n\n${tasks.map((t) => describeTask(t, convKey)).join("\n")}` };
   }
 
-  if (inTaskTurn) return fail("这一轮是定时任务自己在运行，不能在这里新建、修改或删除定时任务。需要的话告诉用户，让他来操作。");
+  if (inTaskTurn || inEventTurn || inDelegationTurn) return fail("这一轮是后台自动任务、事件分析或跨 Bot 协助在运行，不能新建、修改或删除定时任务。需要的话告诉用户，让他来操作。");
 
   if (tool === "create_task") {
     if (listTasks(user.id).length >= TASKS_PER_USER) return fail(`用户已经有 ${TASKS_PER_USER} 个定时任务了，到上限了，请他先删掉几个。`);
@@ -165,6 +259,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       target: dedicated ? { kind: "dedicated" } : { kind: "conv", key: convKey },
       expert: expertIdOf(conv),
       cwd: conv.cwd,
+      ...(conv.botId ? { botId: conv.botId } : {}),
       ...(args.fresh_context === true ? { freshContext: true } : {}),
     };
     const title = String(args.title ?? "").trim() || prompt.replace(/\s+/g, " ").slice(0, 60);

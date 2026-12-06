@@ -8,6 +8,7 @@ import { leaveRemote } from "./remote.js";
 import { reportShellState } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
+import { renderBotSidebarSection } from "./bots.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
 
@@ -458,6 +459,7 @@ export function applyBootstrap(data) {
   }
   S.sidebarNav = data.sidebarNav ?? null;
   S.defaultPermission = data.defaultPermission ?? null;
+  S.personalBots = data.personalBots ?? [];
   S.convs = new Map(data.conversations.map((c) => [c.key, c]));
   pages.full = !data.sidebar;
   // bootstrap 只带 IM 分组最近/当前的一条；展开的列表需要重新补齐。
@@ -691,8 +693,8 @@ export function renderSidebar() {
     botRows.push({ id, at: convs[0].activeAt, rows });
   }
 
-  // 「最近」逐条按活跃时间排序，分叉也独立占一条；项目中仍按分叉树展示。
-  const webConvs = visible.filter((c) => c.channel === "web").sort((a, b) => b.activeAt - a.activeAt || (a.key < b.key ? 1 : -1));
+  // 「最近」逐条按活跃时间排序，分叉也独立占一条；项目中仍按分叉树展示。Bot 会话归口顶部「Bot」固定分区。
+  const webConvs = visible.filter((c) => c.channel === "web" && !c.botId).sort((a, b) => b.activeAt - a.activeAt || (a.key < b.key ? 1 : -1));
   const recentExpanded = !sideState.folded.includes("recent");
   const recentRows = [h("div", { class: "proj-row recent-row", ...groupDragAttrs("recent") },
     h("button", {
@@ -801,8 +803,9 @@ export function renderSidebar() {
       for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
   }
-  const nodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
-  if (!nodes.length) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
+  const botSection = renderBotSidebarSection({ open, status });
+  const nodes = [botSection, ...sidebarGroups.flatMap((id) => groupRows.get(id) ?? [])];
+  if (nodes.length === 1) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
   paintList(nodes, askKeys.size);
 }
 

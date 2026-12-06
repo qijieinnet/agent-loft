@@ -651,6 +651,74 @@ test("飞书绑定私聊可用 /trae 切换企业版，群聊不能接管其 Web
   }
 });
 
+test("飞书 /bot 选 Bot 与 1:1 专属绑定（boundBotId）权限隔离", { timeout: 10_000 }, async () => {
+  const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
+  const { createUser } = await import("../src/core/users.js");
+  const { createLinkCode } = await import("../src/core/feishu-links.js");
+  const { createBot } = await import("../src/core/bots.js");
+  const original = structuredClone(config());
+  const prevBound = bot.cfg.boundBotId;
+  const owner = createUser({ name: "feishu-1to1-owner", role: "admin", password: "test-password" });
+  const outsider = createUser({ name: "feishu-1to1-outsider", role: "member", password: "test-password" });
+  const personalBot = createBot(owner.id, { expertId: "codex", name: "专属账本 Bot" }, ["claude", "codex"]);
+
+  // 配置保存与重新加载保留 boundBotId
+  const nextCfg = structuredClone(original);
+  nextCfg.feishu.bots = [{ ...bot.cfg, boundBotId: personalBot.id }];
+  saveConfig(nextCfg);
+  assert.equal(loadConfig().feishu.bots[0]?.boundBotId, personalBot.id);
+
+  try {
+    bot.cfg.boundBotId = personalBot.id;
+    const ownerDm = "oc_bot_1to1_owner";
+    const outsiderDm = "oc_bot_1to1_outsider";
+
+    // 1. 绑定所有者私聊后直接发消息（无需 /bot），自动挂接到专属 Bot 主对话
+    await message("ou_owner", "/bind " + createLinkCode(owner.id).code, ownerDm);
+    sent.length = 0;
+    await message("ou_owner", "查本月账单", ownerDm);
+    await tick();
+    assert.equal(bot.attachedWeb(bot.keyOf(ownerDm)), personalBot.mainConvKey);
+    assert.ok(sent.some((e) => cardText(e.body).includes("codex 收到：查本月账单")));
+
+    // 2. /bot 命令也能列出自己的 Bot
+    sent.length = 0;
+    await message("ou_owner", "/bot", ownerDm);
+    assert.ok(sent.some((e) => cardText(e.body).includes("专属账本 Bot")));
+
+    // 3. 未被共享的其他成员私聊这个 1:1 专属机器人时，明确拒绝且绝不挂接到所有者的私人 Bot
+    const prevAllow = [...bot.cfg.allowFrom];
+    bot.cfg.allowFrom.push("ou_outsider");
+    try {
+      await message("ou_outsider", "/bind " + createLinkCode(outsider.id).code, outsiderDm);
+      sent.length = 0;
+      await message("ou_outsider", "偷看账本", outsiderDm);
+      await tick();
+      assert.equal(bot.attachedWeb(bot.keyOf(outsiderDm)), undefined);
+      assert.ok(sent.some((e) => cardText(e.body).includes("仅对所属成员开放")));
+    } finally {
+      bot.cfg.allowFrom = prevAllow;
+    }
+
+    // 4. Bot 主动通知卡片自带「接上此 Bot 追问」一键按钮（先解除当前挂接以免被去重跳过）
+    await message("ou_owner", "/detach", ownerDm);
+    sent.length = 0;
+    const noticeOk = await bot.sendBotNotice("ou_owner", {
+      title: "专属账本 Bot · 月末异常",
+      body: "检测到本月餐饮支出超预算 20%",
+      convKey: personalBot.mainConvKey,
+    });
+    assert.equal(noticeOk, true);
+    const noticeCard = sent.find((e) => e.chatId === ownerDm && e.kind === "card" && cardText(e.body).includes("月末异常"));
+    assert.ok(noticeCard, "应向已有私聊会话发送带交互按钮的通知卡片");
+    const noticeJson = JSON.stringify(noticeCard.body);
+    assert.ok(noticeJson.includes("接上此 Bot 追问"), "卡片应包含一键接上追问按钮");
+  } finally {
+    bot.cfg.boundBotId = prevBound;
+    saveConfig(original);
+  }
+});
+
 test("收尾", () => {
   bot.stop();
   fs.rmSync(home, { recursive: true, force: true });

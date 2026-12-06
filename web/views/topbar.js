@@ -14,6 +14,7 @@ import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERM
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
 import { openConversationTerminal } from "./layout.js";
+import { botTopbarControls, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
 
 // ---------- 顶栏 ----------
 
@@ -38,7 +39,8 @@ export function renderTopbar() {
     showExpert || showMore
       ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
           showExpert ? expertAvatarButton(c) : null,
-          showExpert ? workspaceButtons() : null,
+          showExpert ? botTopbarControls(c) : null,
+          showExpert && !c.botId ? workspaceButtons() : null,
           showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
         )
       : null,
@@ -46,6 +48,7 @@ export function renderTopbar() {
   renderContext();
   syncDesktopMenu();
   syncWorkspace();
+  syncBotDrawer();
   document.dispatchEvent(new Event("aim:conversation-view"));
 }
 
@@ -574,6 +577,7 @@ function fmtTokens(n) {
 function renderCtxRing() {
   if (!ui.ctxRing) return;
   const c = S.current ? S.convs.get(S.current) : null;
+  syncBotRolloverHint(c);
   const ctx = c?.context;
   if (!ctx) return fill(ui.ctxRing);
   const pct = Math.max(0, Math.min(100, ctx.percent));

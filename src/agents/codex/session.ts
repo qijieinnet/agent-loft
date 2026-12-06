@@ -491,11 +491,11 @@ export class CodexSession implements AgentSession {
     const memory = this.opts.memory;
     const tasks = this.opts.tasks;
     const mcp = {
-      ...(memory ? { [`mcp_servers.${MEMORY_MCP_NAME}`]: memoryMcpSpawn(memory.userId, "codex", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}) }) } : {}),
+      ...(memory ? { [`mcp_servers.${MEMORY_MCP_NAME}`]: memoryMcpSpawn(memory.userId, "codex", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) } : {}),
       // 新建 / 修改任务要等用户点授权卡，Codex 默认 60 秒就算工具超时
       ...(tasks
         ? {
-            [`mcp_servers.${TASKS_MCP_NAME}`]: { ...tasksMcpSpawn(tasks.userId, tasks.convKey, "codex"), tool_timeout_sec: TASK_TOOL_TIMEOUT_SEC },
+            [`mcp_servers.${TASKS_MCP_NAME}`]: { ...tasksMcpSpawn(tasks.userId, tasks.convKey, "codex", tasks.botId ? { botId: tasks.botId } : {}), tool_timeout_sec: TASK_TOOL_TIMEOUT_SEC },
             [`mcp_servers.${SKILLS_MCP_NAME}`]: { ...skillsMcpSpawn(tasks.userId, tasks.convKey, "codex"), tool_timeout_sec: TASK_TOOL_TIMEOUT_SEC },
             [`mcp_servers.${MEMOS_MCP_NAME}`]: { ...memosMcpSpawn(tasks.userId, tasks.convKey, "codex"), tool_timeout_sec: TASK_TOOL_TIMEOUT_SEC },
           }

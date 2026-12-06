@@ -1,35 +1,56 @@
-# 让已有专家成为个人 bot
+# 个人与共享 Bot 实现方案（已落地）
 
-建议把现有专家直接放进用户的「bot」联系人列表。每个用户可以添加多个 bot，同一专家在这个用户名下对应一个固定聊天。用户可以在 Web 找到它、在已绑定的飞书私聊继续交谈，也可以从 bot 入口查看交给它的定时任务和最近结果。引擎仍由专家配置决定，服务端在收到消息或任务到期时唤起执行器。增加一个联系人无需常驻一个进程。
+agent-loft 的 Bot 功能将任意已有专家包装为**永远在线、拥有持续身份、支持事件驱动主动触达与跨 Bot 协助**的联系人，固定置顶在 Web 侧栏的「Bot」分区，与现有会话、专家、权限审批、多端推送深度复用，不额外常驻进程，也不复制独立前端应用。
 
-## 把身份放在用户与专家的关系上
+## 核心架构与数据模型
 
-Grok Bot 的主 bot 可以主动联系用户，跨对话保留职责和工作摘要。OpenBot 可以让 Pi 与其他执行引擎共处同一工作区。对 agent-loft 更有价值的借鉴，是让用户能从同一个名字找回工作。现有专家已经定义提示词、模型、技能、MCP 和访问级别；共享专家的使用者还可以有自己的工具选择。（[Grok Bot 身份与记忆](https://docs.x.ai/grok-bot/bots) · [OpenBot 的 Pi 接入](https://openbot.run/providers/pi) · [专家访问规则](../src/core/experts.ts)）
+- **数据层**（[bots-schema.ts](../src/core/bots-schema.ts)、[db.ts](../src/core/db.ts)）：
+  - `bots`：Bot 实体（`owner`、`expert_id`、`name`、`avatar`、`bio`、`shared`、`main_conv_key`、心跳巡检配置与默认通知策略）。
+  - `bot_members`：多人成员关系，保存每位成员的角色（`owner`/`member`）、独立私聊分身会话 `dm_conv_key`、以及各自的 `notify_policy`（推送渠道、安静时段、自动降级）。
+  - `bot_notebooks`：每个 Bot 一份 Markdown 工作状态本，带乐观锁版本号 `rev`（防止并发覆盖）。
+  - `bot_triggers` & `bot_events`：外部 Webhook、定时 HTTP 轮询、系统内部事件触发器配置，以及带 SQLite 租约（`lease_until`）和幂等去重的事件收件箱。
+  - `bot_deferred_notices`：安静时段积压队列，走出安静时段后合并推送为一条晨报汇总。
+  - `memory_items.bot_id`：复用现有记忆系统，支持按 Bot 归属标记和筛选专属记忆。
+- **领域与核心逻辑**（[bots.ts](../src/core/bots.ts)）：
+  - Bot 永久主对话不走普通会话 TTL 过期；当上下文占用 ≥ 80% 时，Web 端自动在输入框上方提示一键滚存（`rolloverBotConversation`），旧会话只读归档，Notebook 与记忆无缝延续。
+  - 每次发消息或派发任务前检查专家、引擎及共享权限可用性（`botUnavailableReason`），撤权或停用引擎时明确提示原因，严禁静默切换底层引擎。
 
-首版按**使用者和专家**保存联系人，关联到该使用者拥有的一条 Web 会话。同一人从两台设备打开同一 bot，应得到相同会话；两个人添加同一共享专家，应各自得到私人会话、记忆和任务。每次启用或接续时检查账号、专家和引擎的可用性。失去权限时说明原因，由用户重新选择。移除 bot 会撤销事件监听并清除对应的事件记录。已有聊天和定时任务保留，可分别管理。（[会话归属](../src/core/personal.ts) · [Web 会话创建](../src/channels/web/api.ts)）
+## 多人模式与安全隔离
 
-## 通过现有调度和推送交付第一版
+- **形态 A（个人私有 Bot）**：严格按 `owner` 隔离，同站其他成员甚至管理员均无法查看或操作他人的私有 Bot、状态本、触发器与聊天记录。
+- **形态 B（多人共享 Bot）**：
+  - 所有受邀成员共享同一个 `main_conv_key`（`botRole="shared"`），消息自动记录并展示发言者（Web 与飞书均标注 `【发言人】`）。
+  - **零个人记忆泄露**：共享群对话强制剥离所有成员的个人记忆与个人档案，只注入 Bot 职责、Notebook 及共享上下文。
+  - **个人私聊分身**：每位成员可在共享 Bot 下按需开启独立的私聊分身（`dm_conv_key`），私聊中可使用各自的个人记忆，互不可见。
+  - **成员清理与所有权移交**：支持移除成员、移交 Bot 所有权；删除账号时自动清理其私有 Bot、成员关系及待投递通知。
 
-用户在 Web 侧栏添加「NAS 管家」，也可以在已绑定的飞书私聊发送 `/bot`，选择同一联系人。之后两端都进入该 bot 已有的聊天。在选择、挂接、处理审批和投递后续事件时核验当期绑定，避免解绑后仍然向原聊天发送私人内容。任务结果的推送目的地仍由任务本身决定，和用户当前在哪个渠道聊天分别处理。（[飞书路由](../src/channels/feishu/bot.ts) · [任务推送](../src/channels/feishu/index.ts)）
+## 事件驱动、Zero-LLM 预检与主动推送
 
-比如用户对「NAS 管家」说“每周一早上检查备份，把异常发到飞书”。现有任务工具生成确认卡，用户确认时间、目标和推送设置后，由现有调度器运行。固定聊天可以承接结果；若用户选择让任务在专用会话执行，则记录该任务来自哪个 bot。bot 页面按用户及明确的关联列出任务，显示启停情况和最近运行状态。此前在其他项目中使用同名专家的任务，继续留在原来的项目里。（[任务工具](../src/core/tasks-bridge.ts) · [调度执行与中断处理](../src/core/task-runner.ts) · [任务数据](../src/core/tasks.ts)）
+- **触发器引擎**（[bot-triggers.ts](../src/core/bot-triggers.ts)、[bot-runner.ts](../src/core/bot-runner.ts)）：
+  - **Webhook**（`POST /api/bot-hooks/:triggerId`）：独立 256-bit Bearer Token（SHA-256 哈希存储、支持轮换），先由服务端做字段规则匹配、冷却与幂等去重，未命中零 token 短路。
+  - **HTTP 轮询**：支持自定义请求头（敏感头如 `Authorization`/`X-API-Key` 返回时自动脱敏为 `••••`，更新时保留原值），强制 `ipaddr.js` SSRF 校验（普通成员禁止私网/内网/HTTP）；通过 ETag、Last-Modified、Body Hash 与 JSONPath 游标在零模型调用下检测变化。
+  - **系统内部事件**：管理员可订阅本机数据库备份结果等内部事件。
+  - **例行巡检（Heartbeat）**：按设定周期由服务端先做条件预检，可选轻量 Scout 模型做二次研判，无异常静默。
+  - **安全分析沙箱**：`analyze_and_notify` 模式在独立 `botRole="analysis"` 会话中运行，权限强制封顶在 `ask`，外部负载包裹 `<untrusted-event-data>` 防提示词注入。
+- **跨渠道投递与安静时段晨报**（[bot-notifier.ts](../src/core/bot-notifier.ts)）：
+  - 支持 Web Push、飞书、微信多渠道投递；微信因 24h 窗口等失败时自动降级到 Web / 飞书。
+  - 支持跨午夜安静时段：普通通知暂存至 `bot_deferred_notices`，走出安静时段后由 `flushDueMorningDigests` 合并推送一条「🌅 安静时段汇总」；紧急级别（`urgent`）穿透安静时段。
 
-## 第二阶段：监听备份结果
+## 跨 Bot 双向协助（Delegation）
 
-当前「智能通知」在模型完成一轮后决定是否静默。若 NAS 一天检查很多次，过滤通知可以减少打扰，每次交给模型的检查仍会产生调用。OpenMausBot 提供了另一种做法：程序先读增量，按数据源的 ID 去重；有内容需要理解时，才合并为一轮模型调用。普通规则即可判断的会议提醒由服务直接生成。其每日简报在同一聊天中更新，新增待用户处理的事项才触发通知。（[现有静默判断](../src/core/hub.ts) · [OpenMausBot 主动例行任务](https://github.com/milind-soni/OpenMausBot/blob/main/docs/proactive-routines.md)）
+- **同步 Request-Reply 与异步派发**（[bot-delegation.ts](../src/core/bot-delegation.ts)）：
+  - 所有支持 Loft MCP 的引擎均挂载 `bot_read_notebook`、`bot_update_notebook`、`bot_delegate` 工具（通过 [memory-server.ts](../src/mcp/memory-server.ts) 与 [tasks-server.ts](../src/mcp/tasks-server.ts) 暴露）。
+  - 例如无账本权限的个人助理 Bot A，可调用 `bot_delegate` 向有账本 MCP 权限的财务 Bot B 发起同步查询：
+    1. 校验调用者对目标 Bot 的访问权限，拦截循环调用（`A→B→A`）并限制最大调用深度 ≤ 2；
+    2. 在发起方会话弹出明确授权确认卡，经用户批准后才执行；
+    3. 在隔离的 `botRole="delegation"` 会话中以目标 Bot B 自身的专家、权限、技能与 MCP 运行，并将结果直接回传给 Bot A。
 
-已接入两种明确给出终态的来源。本机数据库每次实际备份发布一个带运行编号的结果，管理员可订阅。外部备份作业使用各监听独立的 Bearer 令牌提交结果；作业端负责在断线时保留未确认记录，恢复后携原运行编号重投。页面显示最后收到的上报时间，来源静默时没有新结论。接入示例见 [README](../README.md)。
+## 跨端入口（Web / 飞书 / 微信）
 
-程序按监听和运行编号识别重复失败，首次失败和最后上报状态在同一个 SQLite 事务中保存。用户可以只记入事件记录，也可以选择系统推送或本人绑定的飞书私聊。启用分析后，bot 在单独的私人聊天里给出排查建议。通知重试只处理投递，分析一旦派发就不自动重放。若在记录派发后突然断电，可打开该聊天继续。服务重启会接着处理待投递记录；网络在平台收件后、应答前中断时，仍可能收到重复通知。删除监听会撤销凭据并清理该监听的数据。（[事件存储](../src/core/bot-events.ts) · [投递与分析](../src/bot-event-runner.ts)）
-
-## 用同一件交办验收跨端流程
-
-| 场景 | 可观察的验收结果 |
-|---|---|
-| 同一用户双击、跨标签打开、刷新或重启后再打开 | 同一 bot 只对应一条有效固定会话 |
-| 两名用户添加同一共享专家 | 每人只看见自己交办的任务、对话和结果 |
-| 在 bot 里创建回到当前聊天的任务，再创建独立执行的任务 | 两项任务都能从该联系人找到，各自的执行和投递设置可查 |
-| 在绑定私聊中使用 `/bot`，随后解除绑定 | 绑定时沿用 Web 对话；解绑后旧入口不能获得新的私聊内容 |
-| 移除联系人、撤销专家共享、停用引擎 | 移除联系人保留历史与任务；撤权或引擎停用时应说明原因，禁止静默换用其他引擎 |
-
-开发验证应覆盖 API 与持久化、前端入口、任务归属和飞书路由。发布前再用测试账号从真机完成一次创建任务、确认、收信、追问和解绑；模拟测试能证明服务端选对了目标，实际到达手机还取决于账号绑定、平台投递和设备权限。（[飞书处理](../src/channels/feishu/bot.ts) · [任务测试](../test/tasks.test.ts)）
+- **Web 工作台**（[bots.js](../web/views/bots.js)、[bots.css](../web/css/bots.css)、[bots-api.ts](../src/channels/web/bots-api.ts)）：
+  - 侧栏顶部固定「Bot」分区，支持新建/编辑（含 128×128 头像图片裁剪上传）、直接进入主对话或私聊分身、未读/异常角标，以及右侧 5 页签抽屉（概览 / 状态本 / 触发与事件 / 定时任务 / 记忆与成员）。
+- **飞书通道**（[feishu/bot.ts](../src/channels/feishu/bot.ts)、[feishu/cards.ts](../src/channels/feishu/cards.ts)）：
+  - `/bot` 命令列出当前绑定账号可访问的所有 Bot 并一键接上主对话或私聊分身。
+  - Bot 主动推往飞书的通知卡片自带「接上此 Bot 追问」主按钮，点击即可把当前飞书私聊挂接到该 Bot 会话。
+  - 飞书机器人支持配置 `boundBotId` 实现 **1:1 专属绑定**，私聊发消息直达对应 Bot，并对非成员严格鉴权拒绝。
+- **微信通道**（[weixin/bot.ts](../src/channels/weixin/bot.ts)）：支持 `/bot` 切换聊天对象与接收 Bot 主动提醒。

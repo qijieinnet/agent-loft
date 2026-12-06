@@ -15,6 +15,9 @@ import { interactions, type Interaction } from "../../core/interactions.js";
 import { weixinEvents } from "../weixin/events.js";
 import { getConversation, updateConversation } from "../../core/store.js";
 import { findTask, taskEvents, taskPush } from "../../core/tasks.js";
+import { botEvents, botMemberUserIds } from "../../core/bots.js";
+import { triggerEvents } from "../../core/bot-triggers.js";
+import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { skillEvents } from "../../core/skills.js";
 import { expertEvents } from "../../core/experts.js";
 import { enforceTerminalAccess, killAllTerminals, terminalEvents, watchTerminalAccess } from "../../core/terminals.js";
@@ -598,7 +601,10 @@ function handleClientMessage(client: Client, raw: string): void {
             .catch((err) => ack(false, { error: err instanceof Error ? err.message : String(err) }));
           return;
         }
-        hub.send(key, { text, attachments }, { channel: "web", channelId: "web", name: "Web" });
+        const curConv = getConversation(key);
+        const isSharedBot = curConv?.botRole === "shared";
+        const sendText = isSharedBot && text.trim() ? `【${user.name}】${text}` : text;
+        hub.send(key, { text: sendText, attachments }, { channel: "web", channelId: "web", name: isSharedBot ? user.name : "Web" });
         return ack(true);
       }
 
@@ -809,6 +815,39 @@ export async function startWeb(): Promise<void> {
   interactions.on("created", pushInteraction);
   interactions.on("updated", broadcastInteraction);
   interactions.on("settled", broadcastInteraction);
+  const broadcastBots = (users: string[], botId?: string) => {
+    const set = new Set(users);
+    for (const client of clients) if (set.has(client.user.id)) send(client, { t: "bots", ...(botId ? { botId } : {}) });
+  };
+  const broadcastBotTriggers = (botId: string) => broadcastBots(botMemberUserIds(botId), botId);
+  botEvents.on("changed", broadcastBots);
+  triggerEvents.on("changed", broadcastBotTriggers);
+  registerBotNotifiers({
+    web: async (userId, payload) => {
+      let delivered = false;
+      for (const client of clients) {
+        if (client.user.id === userId) {
+          send(client, { t: "notice", key: payload.key, title: payload.title, body: payload.body, tag: payload.tag });
+          delivered = true;
+        }
+      }
+      if (hasSubscriptions() && !watching(payload.key)) {
+        const legacy = legacyOwnerId();
+        const pushed = await pushToAll(
+          { title: payload.title, body: payload.body, tag: payload.tag, url: `/#${encodeURIComponent(payload.key)}` },
+          (owner) => (owner ?? legacy) === userId,
+          (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy),
+        );
+        if (pushed) delivered = true;
+      }
+      return delivered;
+    },
+  });
+  (stopWeb as unknown as { _offBots?: () => void })._offBots = () => {
+    botEvents.off("changed", broadcastBots);
+    triggerEvents.off("changed", broadcastBotTriggers);
+    registerBotNotifiers({ web: null });
+  };
   taskEvents.on("changed", broadcastTasks);
   skillEvents.on("changed", broadcastSkills);
   expertEvents.on("changed", broadcastExperts);
@@ -867,6 +906,7 @@ export async function stopWeb(): Promise<void> {
   interactions.off("created", pushInteraction);
   interactions.off("updated", broadcastInteraction);
   interactions.off("settled", broadcastInteraction);
+  (stopWeb as unknown as { _offBots?: () => void })._offBots?.();
   taskEvents.off("changed", broadcastTasks);
   skillEvents.off("changed", broadcastSkills);
   expertEvents.off("changed", broadcastExperts);

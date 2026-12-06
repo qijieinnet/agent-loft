@@ -8,6 +8,7 @@
 //
 // 恢复：停掉服务 → gunzip 备份文件 → 覆盖 data/agent-loft.db → 删掉 agent-loft.db-wal 和 -shm → 启动。
 // 只备份数据库。配置和专家这些是 JSON 文件，不在这里面。
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -91,6 +92,8 @@ function snapshot(target: string): Promise<void> {
 }
 
 export type BackupInfo = { name: string; at: number; size: number };
+export type BackupFinishedEvent = { run: string; ok: boolean; name: string; at: number; size?: number; error?: string };
+export const backupEvents = new EventEmitter<{ finished: [BackupFinishedEvent] }>();
 
 /** 现有的每日备份，新的在前 */
 export function listBackups(): BackupInfo[] {
@@ -170,13 +173,17 @@ export function backupNow(now = Date.now()): Promise<BackupInfo> {
       await snapshot(target);
       prune(now);
       lastError = undefined;
+      const at = Date.now();
       const size = fs.statSync(target).size;
       console.log(`[备份] 数据库已备份到 ${target}（${(size / 1048576).toFixed(1)} MB）`);
-      return { name, at: Date.now(), size };
+      backupEvents.emit("finished", { run: `${dayName(now)}-${at}`, ok: true, name, at, size });
+      return { name, at, size };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      lastError = { at: Date.now(), message };
+      const at = Date.now();
+      lastError = { at, message };
       console.error("[备份] 备份失败:", message);
+      backupEvents.emit("finished", { run: `${dayName(now)}-${at}`, ok: false, name, at, error: message });
       throw err;
     }
   })().finally(() => {

@@ -15,6 +15,7 @@ const caller = {
   sig: process.env.AGENT_LOFT_TASKS_SIG ?? "",
 };
 const tz = process.env.AGENT_LOFT_TZ || "服务端本地时区";
+const botId = process.env.AGENT_LOFT_BOT_ID || "";
 
 type Request = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
@@ -228,8 +229,59 @@ const SKILL_TOOLS = [
   },
 ];
 
+const BOT_TOOLS = [
+  {
+    name: "bot_read_notebook",
+    description: "读取当前 Bot 的工作状态本（Notebook），了解进行中的待办、上次巡检结论与未闭环事项。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { title: "读取 Bot 工作状态本", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_update_notebook",
+    description: "更新当前 Bot 的工作状态本（Notebook，Markdown 纯文本，最多 4000 字），用于持续跟踪待办、巡检进度和关键上下文。写入时会整段替换，请先读取再合并。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "新的工作状态本全文（Markdown）" },
+      },
+      required: ["content"],
+      additionalProperties: false,
+    },
+    annotations: { title: "更新 Bot 工作状态本", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_delegate",
+    description:
+      "跨 Bot 协助通信：不传 target_bot_id 时返回当前用户有权使用的其他 Bot 清单（含各自权限、职责与可访问的笔记/账本库）；" +
+      "传入 target_bot_id 和 instruction 后，会弹授权卡由用户确认，让目标 Bot 用它自己的权限/工具执行并默认同步等待结果回传给你（wait=true），" +
+      "只转发明确的 instruction 文字，不转发当前对话的私人记忆。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target_bot_id: { type: "string", description: "目标 Bot id（不填则列出可委托的其他 Bot 及能力）" },
+        instruction: { type: "string", description: "交给目标 Bot 处理的完整查询或任务说明" },
+        wait: { type: "boolean", description: "true（默认）：同步等待目标 Bot 完成并直接返回它的答复；false：仅派发给对方处理，不等待结果" },
+        mode: {
+          type: "string",
+          enum: ["isolated", "main"],
+          description: "isolated（默认）：在临时隔离会话中执行，不打断目标 Bot 主聊；main：直接发往目标 Bot 的主/共享对话",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: "跨 Bot 协作委托", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+];
+
 const toolset = process.env.AGENT_LOFT_TOOLSET;
-const ACTIVE = toolset === "memos" ? MEMO_TOOLS : toolset === "skills" ? SKILL_TOOLS : TOOLS;
+const ACTIVE =
+  toolset === "memos"
+    ? MEMO_TOOLS
+    : toolset === "skills"
+      ? SKILL_TOOLS
+      : botId
+        ? [...TOOLS, ...BOT_TOOLS]
+        : TOOLS;
 
 function text(t: string, isError = false) {
   return { content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) };

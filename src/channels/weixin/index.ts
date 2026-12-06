@@ -3,6 +3,7 @@ import { hub, type TaskTurnEnd } from "../../core/hub.js";
 import { findTask, taskPush } from "../../core/tasks.js";
 import { getUser, userEvents } from "../../core/users.js";
 import { listWeixinAccounts, weixinAccountEvents, type WeixinAccount } from "../../core/weixin-accounts.js";
+import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { WeixinBot, type WeixinStatus } from "./bot.js";
 import { stopWeixinLogins } from "./login.js";
 
@@ -51,6 +52,13 @@ export function startWeixin(): void {
   if (started) return;
   started = true;
   hub.on("task", onTaskResult);
+  registerBotNotifiers({
+    weixin: async (userId, payload) => {
+      const bot = bots.get(userId);
+      if (!bot) return false;
+      return bot.pushBotNotice(payload.title, payload.body);
+    },
+  });
   reconcile();
   weixinAccountEvents.on("changed", reconcile);
   userEvents.on("changed", reconcile);
@@ -59,6 +67,7 @@ export function startWeixin(): void {
 export function stopWeixin(): void {
   started = false;
   hub.off("task", onTaskResult);
+  registerBotNotifiers({ weixin: null });
   weixinAccountEvents.off("changed", reconcile);
   userEvents.off("changed", reconcile);
   stopWeixinLogins();

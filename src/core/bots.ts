@@ -1,0 +1,920 @@
+// Bot 一等实体与多人共享模型（支持个人私有 Bot + 站内成员共享 Bot）。
+//
+// 核心分层：
+//   - Expert（专家）：无状态能力蓝图（引擎、基础提示词、权限上限、Skills、MCP）；
+//   - Bot（本模块）：有状态数字联系人（身份、soul 人设、Notebook 工作状态本、固定主对话、可选共享对话与成员私聊、
+//     Scout 低成本模型、Heartbeat 配置、通知策略与安静时段）；
+//   - Conversation（store.ts）：底层消息流，通过 botId / botRole 归属到 Bot，复用全部 Hub/引擎/审批/前端渲染。
+//
+// 多人模式边界：
+//   - 私有 Bot：仅 owner 可见（比普通会话更严，管理员也不能越权查看他人私人 Bot）；
+//   - 共享 Bot：owner 添加站内成员后自动创建 1 条共享对话（botRole="shared"），成员共同查看与跟进，
+//     但共享对话绝不注入任何人的个人记忆（仅用 Bot 人设 + 共享 Notebook + Bot 共享记忆）；
+//     每位成员也可按需开 1 条仅本人可见的私聊对话（botRole="dm"），并各自独立配置推送渠道与安静时段。
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import { config, resolveWorkspacePath } from "./config.js";
+import { sql, transaction } from "./db.js";
+import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin } from "./experts.js";
+import {
+  agentBinding,
+  ensureConversation,
+  flushStore,
+  getConversation,
+  updateAgentBinding,
+  updateConversation,
+  type Conversation,
+} from "./store.js";
+import { listBotTasks, PUSH_CHANNELS, type PushChannel, type Task } from "./tasks.js";
+import { getUser, isAdmin, listUsers, type User } from "./users.js";
+
+export type QuietHours = {
+  enabled: boolean;
+  /** 本地时间 HH:MM，如 "23:00" */
+  start: string;
+  /** 本地时间 HH:MM，如 "08:00" */
+  end: string;
+};
+
+export type BotNotifyPolicy = {
+  channels: PushChannel[];
+  feishuBot?: string;
+  quietHours: QuietHours;
+  /** 渠道失败（如微信 24h 窗口过期）时是否自动降级到 Web / 飞书 */
+  fallback: boolean;
+};
+
+export type BotHeartbeatConfig = {
+  enabled: boolean;
+  /** 检查间隔（分钟，最小 15，最大 1440） */
+  intervalMin: number;
+  /** 巡检附加指令（可选） */
+  prompt: string;
+  /** 最近一次巡检时间戳（毫秒） */
+  lastRunAt?: number;
+};
+
+export type Bot = {
+  id: string;
+  owner: string;
+  expertId: string;
+  name: string;
+  avatar?: string;
+  soul: string;
+  mainConvKey: string;
+  sharedConvKey?: string;
+  isPrimary: boolean;
+  scoutAgent?: string;
+  scoutModel?: string;
+  notifyPolicy: BotNotifyPolicy;
+  heartbeat: BotHeartbeatConfig;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type BotMemberRole = "owner" | "member";
+
+export type BotMember = {
+  botId: string;
+  userId: string;
+  role: BotMemberRole;
+  dmConvKey?: string;
+  notifyPolicy: BotNotifyPolicy;
+  joinedAt: number;
+};
+
+export type BotNotebook = {
+  botId: string;
+  content: string;
+  rev: number;
+  updatedAt: number;
+  updatedBy: string;
+};
+
+export const BOT_LIMITS = {
+  perUser: 30,
+  membersPerBot: 20,
+  name: 40,
+  soul: 4000,
+  notebook: 4000,
+  heartbeatPrompt: 1000,
+  avatar: 300_000,
+};
+
+export const DEFAULT_NOTIFY_POLICY: BotNotifyPolicy = {
+  channels: ["web"],
+  quietHours: { enabled: false, start: "23:00", end: "08:00" },
+  fallback: true,
+};
+
+export const DEFAULT_HEARTBEAT: BotHeartbeatConfig = {
+  enabled: false,
+  intervalMin: 60,
+  prompt: "",
+};
+
+export const botEvents = new EventEmitter<{
+  changed: [userIds: string[], botId?: string];
+  notebookChanged: [botId: string, userIds: string[]];
+}>();
+
+// ---------- 序列化与校验 ----------
+
+type BotRow = {
+  id: string;
+  owner: string;
+  expert_id: string;
+  name: string;
+  avatar: string | null;
+  soul: string;
+  main_conv_key: string;
+  shared_conv_key: string | null;
+  is_primary: number;
+  scout_agent: string | null;
+  scout_model: string | null;
+  notify_policy: string;
+  heartbeat_cfg: string;
+  archived_at: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type MemberRow = {
+  bot_id: string;
+  user_id: string;
+  role: string;
+  dm_conv_key: string | null;
+  notify_policy: string;
+  joined_at: number;
+};
+
+type NotebookRow = {
+  bot_id: string;
+  content: string;
+  rev: number;
+  updated_at: number;
+  updated_by: string;
+};
+
+const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+function safeJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function normalizeNotifyPolicy(input: unknown, prev: BotNotifyPolicy = DEFAULT_NOTIFY_POLICY): BotNotifyPolicy {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ...prev, quietHours: { ...prev.quietHours }, channels: [...prev.channels] };
+  const r = input as Record<string, unknown>;
+  const channels = Array.isArray(r.channels)
+    ? PUSH_CHANNELS.filter((c) => r.channels && (r.channels as unknown[]).includes(c))
+    : [...prev.channels];
+  const qIn = (r.quietHours && typeof r.quietHours === "object" ? r.quietHours : {}) as Record<string, unknown>;
+  const start = typeof qIn.start === "string" && HHMM_RE.test(qIn.start.trim()) ? qIn.start.trim() : prev.quietHours.start;
+  const end = typeof qIn.end === "string" && HHMM_RE.test(qIn.end.trim()) ? qIn.end.trim() : prev.quietHours.end;
+  const feishuBot = r.feishuBot === undefined ? prev.feishuBot : typeof r.feishuBot === "string" && r.feishuBot.trim() ? r.feishuBot.trim() : undefined;
+  return {
+    channels,
+    ...(feishuBot ? { feishuBot } : {}),
+    quietHours: {
+      enabled: qIn.enabled !== undefined ? qIn.enabled === true : prev.quietHours.enabled,
+      start,
+      end,
+    },
+    fallback: r.fallback !== undefined ? r.fallback === true : prev.fallback,
+  };
+}
+
+export function normalizeHeartbeat(input: unknown, prev: BotHeartbeatConfig = DEFAULT_HEARTBEAT): BotHeartbeatConfig {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ...prev };
+  const r = input as Record<string, unknown>;
+  const intervalRaw = r.intervalMin !== undefined ? Number(r.intervalMin) : prev.intervalMin;
+  const intervalMin = Number.isFinite(intervalRaw) ? Math.max(15, Math.min(1440, Math.round(intervalRaw))) : prev.intervalMin;
+  const prompt = r.prompt !== undefined ? String(r.prompt ?? "").trim().slice(0, BOT_LIMITS.heartbeatPrompt) : prev.prompt;
+  const lastRunAt = typeof r.lastRunAt === "number" && Number.isFinite(r.lastRunAt) ? r.lastRunAt : prev.lastRunAt;
+  return {
+    enabled: r.enabled !== undefined ? r.enabled === true : prev.enabled,
+    intervalMin,
+    prompt,
+    ...(lastRunAt ? { lastRunAt } : {}),
+  };
+}
+
+function rowToBot(row: BotRow): Bot {
+  return {
+    id: row.id,
+    owner: row.owner,
+    expertId: row.expert_id,
+    name: row.name,
+    ...(row.avatar ? { avatar: row.avatar } : {}),
+    soul: row.soul ?? "",
+    mainConvKey: row.main_conv_key,
+    ...(row.shared_conv_key ? { sharedConvKey: row.shared_conv_key } : {}),
+    isPrimary: row.is_primary === 1,
+    ...(row.scout_agent ? { scoutAgent: row.scout_agent } : {}),
+    ...(row.scout_model ? { scoutModel: row.scout_model } : {}),
+    notifyPolicy: normalizeNotifyPolicy(safeJson(row.notify_policy, DEFAULT_NOTIFY_POLICY)),
+    heartbeat: normalizeHeartbeat(safeJson(row.heartbeat_cfg, DEFAULT_HEARTBEAT)),
+    ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToMember(row: MemberRow): BotMember {
+  return {
+    botId: row.bot_id,
+    userId: row.user_id,
+    role: row.role === "owner" ? "owner" : "member",
+    ...(row.dm_conv_key ? { dmConvKey: row.dm_conv_key } : {}),
+    notifyPolicy: normalizeNotifyPolicy(safeJson(row.notify_policy, DEFAULT_NOTIFY_POLICY)),
+    joinedAt: row.joined_at,
+  };
+}
+
+function cleanName(raw: unknown, fallback = "个人 Bot"): string {
+  const s = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ") : "";
+  return (s || fallback).slice(0, BOT_LIMITS.name);
+}
+
+function cleanSoul(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().slice(0, BOT_LIMITS.soul) : "";
+}
+
+function cleanAvatar(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const s = raw.trim();
+  if (s.length > BOT_LIMITS.avatar) throw new Error("头像数据过大");
+  if (/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+  // 也允许简短 emoji（<= 16 字符）
+  if (s.length <= 16 && !/[<>]/.test(s)) return s;
+  throw new Error("头像格式不支持");
+}
+
+function resolveExpertEngine(userId: string, expertId: string): { engine: string; expert?: string; defaultName: string; cwd?: string } {
+  if (!canUseExpert(userId, expertId)) throw new Error("该专家不存在或没有使用权限");
+  if (isBuiltin(expertId)) {
+    const names: Record<string, string> = {
+      claude: "Claude 助手",
+      codex: "Codex 助手",
+      workbuddy: "WorkBuddy 助手",
+      pi: "Pi 助手",
+      dsh: "DeepSeek 助手",
+      agy: "Antigravity 助手",
+      trae: "TRAE 助手",
+    };
+    return { engine: expertId, defaultName: names[expertId] ?? expertId };
+  }
+  const ex = getExpert(expertId)!;
+  const cwd = ex.cwd ? resolveWorkspacePath(ex.cwd) ?? undefined : expertWorkspacePath(ex.id, ex.name);
+  return { engine: ex.engine, expert: ex.id, defaultName: ex.name, ...(cwd ? { cwd } : {}) };
+}
+
+/** 检测 Bot 当前是否因账号停用、专家撤权或引擎停用而不可用（绝不静默换引擎） */
+export function botUnavailableReason(bot: Bot, enabledAgents?: readonly string[]): string | undefined {
+  const owner = getUser(bot.owner);
+  if (!owner || owner.disabled) return "Bot 所有者账号已停用";
+  if (!canUseExpert(bot.owner, bot.expertId)) return "所绑定的专家已删除、取消共享或失去使用权限，请重新选择专家";
+  const engine = isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine;
+  if (!engine) return "所绑定的专家配置已失效";
+  const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
+  if (!enabled.includes(engine)) return `所绑定的引擎（${engine}）已被停用，请先启用引擎或在 Bot 设置中更换专家`;
+  return undefined;
+}
+
+// ---------- 查询 ----------
+
+export function getBot(id: string): Bot | undefined {
+  const row = sql("SELECT * FROM bots WHERE id = ?").get(id) as BotRow | undefined;
+  return row ? rowToBot(row) : undefined;
+}
+
+export function listAllActiveBots(): Bot[] {
+  const rows = sql("SELECT * FROM bots WHERE archived_at IS NULL ORDER BY is_primary DESC, updated_at DESC").all() as BotRow[];
+  return rows.map(rowToBot);
+}
+
+export function listBotMembers(botId: string): BotMember[] {
+  const rows = sql("SELECT * FROM bot_members WHERE bot_id = ? ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, joined_at ASC").all(botId) as MemberRow[];
+  return rows.map(rowToMember);
+}
+
+export function getBotMember(botId: string, userId: string): BotMember | undefined {
+  const row = sql("SELECT * FROM bot_members WHERE bot_id = ? AND user_id = ?").get(botId, userId) as MemberRow | undefined;
+  return row ? rowToMember(row) : undefined;
+}
+
+export function isBotMember(botId: string, userId: string): boolean {
+  return !!getBotMember(botId, userId);
+}
+
+export function isBotOwner(botId: string, userId: string): boolean {
+  const bot = getBot(botId);
+  return !!bot && !bot.archivedAt && bot.owner === userId;
+}
+
+export function botMemberUserIds(botId: string): string[] {
+  return listBotMembers(botId).map((m) => m.userId);
+}
+
+/** 列出该用户可见的所有 Bot（自建 + 被邀请加入的共享 Bot） */
+export function listBotsForUser(userId: string): Array<{ bot: Bot; membership: BotMember; members: BotMember[] }> {
+  const rows = sql(`
+    SELECT b.*
+    FROM bots b
+    INNER JOIN bot_members m ON m.bot_id = b.id
+    WHERE m.user_id = ? AND b.archived_at IS NULL
+    ORDER BY b.is_primary DESC, CASE WHEN b.owner = ? THEN 0 ELSE 1 END, b.updated_at DESC
+  `).all(userId, userId) as BotRow[];
+  return rows.map((row) => {
+    const bot = rowToBot(row);
+    const members = listBotMembers(bot.id);
+    const membership = members.find((m) => m.userId === userId)!;
+    return { bot, membership, members };
+  });
+}
+
+export function getBotForUser(userId: string, botId: string): { bot: Bot; membership: BotMember; members: BotMember[] } | undefined {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) return undefined;
+  const members = listBotMembers(botId);
+  const membership = members.find((m) => m.userId === userId);
+  if (!membership) return undefined;
+  return { bot, membership, members };
+}
+
+export function findBotByConvKey(convKey: string): Bot | undefined {
+  const conv = getConversation(convKey);
+  if (conv?.botId) return getBot(conv.botId);
+  const row = sql("SELECT * FROM bots WHERE main_conv_key = ? OR shared_conv_key = ? LIMIT 1").get(convKey, convKey) as BotRow | undefined;
+  if (row) return rowToBot(row);
+  const m = sql("SELECT bot_id FROM bot_members WHERE dm_conv_key = ? LIMIT 1").get(convKey) as { bot_id: string } | undefined;
+  return m ? getBot(m.bot_id) : undefined;
+}
+
+/** 严格校验用户对 Bot 关联会话的访问权限（不走 adminVisible 回退） */
+export function canAccessBotConv(user: User, conv: Conversation): boolean {
+  if (!conv.botId) return false;
+  const bot = getBot(conv.botId);
+  if (!bot) return conv.owner === user.id;
+  if (conv.botRole === "shared") {
+    return !bot.archivedAt && isBotMember(bot.id, user.id);
+  }
+  if (conv.botRole === "analysis") {
+    // 共享 Bot 的后台分析会话所有成员可见；私有 Bot 的仅 owner 可见
+    return bot.sharedConvKey ? !bot.archivedAt && isBotMember(bot.id, user.id) : conv.owner === user.id;
+  }
+  // main（owner 主对话）、dm（成员私聊）与 delegation（跨 Bot 协助隔离会话）严格仅本人可见
+  return conv.owner === user.id;
+}
+
+export function botConvKeysForUser(bot: Bot, membership: BotMember): string[] {
+  const keys = new Set<string>();
+  if (membership.role === "owner") keys.add(bot.mainConvKey);
+  if (bot.sharedConvKey) keys.add(bot.sharedConvKey);
+  if (membership.dmConvKey) keys.add(membership.dmConvKey);
+  return [...keys];
+}
+
+export function tasksOfBotForUser(bot: Bot, membership: BotMember, userId: string): Task[] {
+  const keys = botConvKeysForUser(bot, membership);
+  const all = listBotTasks(bot.id, keys);
+  // 共享 Bot 下：成员可以看到 owner 建在共享对话 / Bot 上的例行任务，以及自己建的任务
+  return all.filter((t) => t.owner === userId || (!!bot.sharedConvKey && t.owner === bot.owner && (t.botId === bot.id || t.target.key === bot.sharedConvKey)));
+}
+
+/** 用户默认进入该 Bot 时应打开的会话 key */
+export function defaultConvKeyForMember(bot: Bot, membership: BotMember): string {
+  if (membership.role === "owner") return bot.mainConvKey;
+  if (bot.sharedConvKey) return bot.sharedConvKey;
+  return membership.dmConvKey ?? bot.mainConvKey;
+}
+
+// ---------- 创建、更新、删除 ----------
+
+export type CreateBotInput = {
+  expertId: string;
+  name?: string;
+  avatar?: string;
+  soul?: string;
+  cwd?: string;
+  isPrimary?: boolean;
+  scoutAgent?: string;
+  scoutModel?: string;
+  notifyPolicy?: unknown;
+  heartbeat?: unknown;
+};
+
+export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?: readonly string[]): Bot {
+  const owner = getUser(ownerId);
+  if (!owner || owner.disabled) throw new Error("账号不可用");
+  const ownedCount = (sql("SELECT COUNT(*) AS n FROM bots WHERE owner = ? AND archived_at IS NULL").get(ownerId) as { n: number }).n;
+  if (ownedCount >= BOT_LIMITS.perUser) throw new Error(`每人最多创建 ${BOT_LIMITS.perUser} 个 Bot`);
+
+  const resolved = resolveExpertEngine(ownerId, input.expertId);
+  const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
+  if (!enabled.includes(resolved.engine)) throw new Error(`引擎 ${resolved.engine} 未启用，无法创建 Bot`);
+
+  let cwd = resolved.cwd;
+  if (input.cwd?.trim()) {
+    const valid = resolveWorkspacePath(input.cwd.trim());
+    if (!valid) throw new Error("工作目录无效或不在工作区范围内");
+    cwd = valid;
+  }
+
+  const now = Date.now();
+  const id = `bot_${crypto.randomBytes(6).toString("hex")}`;
+  const mainConvKey = `web:bot-${crypto.randomBytes(6).toString("hex")}`;
+  const name = cleanName(input.name, resolved.defaultName);
+  const avatar = cleanAvatar(input.avatar);
+  const soul = cleanSoul(input.soul);
+  const notifyPolicy = normalizeNotifyPolicy(input.notifyPolicy);
+  const heartbeat = normalizeHeartbeat(input.heartbeat);
+  const scoutAgent = typeof input.scoutAgent === "string" && input.scoutAgent.trim() ? input.scoutAgent.trim() : undefined;
+  const scoutModel = typeof input.scoutModel === "string" && input.scoutModel.trim() ? input.scoutModel.trim() : undefined;
+  const isPrimary = input.isPrimary === true;
+
+  transaction(() => {
+    if (isPrimary) {
+      sql("UPDATE bots SET is_primary = 0 WHERE owner = ?").run(ownerId);
+    }
+    ensureConversation({
+      key: mainConvKey,
+      channel: "web",
+      channelId: "web",
+      agent: resolved.engine,
+      ...(resolved.expert ? { expert: resolved.expert } : {}),
+      ...(cwd ? { cwd } : {}),
+      owner: ownerId,
+      title: name,
+      botId: id,
+      botRole: "main",
+    });
+    updateConversation(mainConvKey, { titleAuto: false });
+    flushStore();
+
+    sql(`
+      INSERT INTO bots (
+        id, owner, expert_id, name, avatar, soul, main_conv_key, shared_conv_key,
+        is_primary, scout_agent, scout_model, notify_policy, heartbeat_cfg, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      ownerId,
+      input.expertId,
+      name,
+      avatar ?? null,
+      soul,
+      mainConvKey,
+      isPrimary ? 1 : 0,
+      scoutAgent ?? null,
+      scoutModel ?? null,
+      JSON.stringify(notifyPolicy),
+      JSON.stringify(heartbeat),
+      now,
+      now,
+    );
+
+    sql(`
+      INSERT INTO bot_members (bot_id, user_id, role, dm_conv_key, notify_policy, joined_at)
+      VALUES (?, ?, 'owner', ?, ?, ?)
+    `).run(id, ownerId, mainConvKey, JSON.stringify(notifyPolicy), now);
+
+    sql(`
+      INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
+      VALUES (?, '', 1, ?, ?)
+    `).run(id, now, ownerId);
+  });
+
+  const bot = getBot(id)!;
+  botEvents.emit("changed", [ownerId], id);
+  return bot;
+}
+
+export type UpdateBotInput = {
+  name?: string;
+  avatar?: string | null;
+  soul?: string;
+  expertId?: string;
+  isPrimary?: boolean;
+  scoutAgent?: string | null;
+  scoutModel?: string | null;
+  notifyPolicy?: unknown;
+  heartbeat?: unknown;
+};
+
+export function updateBot(actorId: string, botId: string, patch: UpdateBotInput, enabledAgents?: readonly string[]): Bot {
+  const found = getBotForUser(actorId, botId);
+  if (!found) throw new Error("找不到这个 Bot");
+  const { bot, membership, members } = found;
+  const now = Date.now();
+
+  // 普通成员只能改自己的个人通知与安静时段策略
+  if (membership.role !== "owner") {
+    if (patch.notifyPolicy === undefined) throw new Error("只有 Bot 所有者可以修改该设置");
+    const nextPolicy = normalizeNotifyPolicy(patch.notifyPolicy, membership.notifyPolicy);
+    sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
+    botEvents.emit("changed", [actorId], botId);
+    return bot;
+  }
+
+  let nextExpertId = bot.expertId;
+  let nextEngine: string | undefined;
+  let nextCustomExpert: string | undefined;
+  if (patch.expertId !== undefined && patch.expertId !== bot.expertId) {
+    const resolved = resolveExpertEngine(actorId, patch.expertId);
+    const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
+    if (!enabled.includes(resolved.engine)) throw new Error(`引擎 ${resolved.engine} 未启用`);
+    nextExpertId = patch.expertId;
+    nextEngine = resolved.engine;
+    nextCustomExpert = resolved.expert;
+  }
+
+  const nextName = patch.name !== undefined ? cleanName(patch.name, bot.name) : bot.name;
+  const nextAvatar = patch.avatar === null ? undefined : patch.avatar !== undefined ? cleanAvatar(patch.avatar) : bot.avatar;
+  const nextSoul = patch.soul !== undefined ? cleanSoul(patch.soul) : bot.soul;
+  const nextPrimary = patch.isPrimary !== undefined ? patch.isPrimary === true : bot.isPrimary;
+  const nextScoutAgent =
+    patch.scoutAgent === null
+      ? undefined
+      : patch.scoutAgent !== undefined
+        ? patch.scoutAgent.trim() || undefined
+        : bot.scoutAgent;
+  const nextScoutModel =
+    patch.scoutModel === null
+      ? undefined
+      : patch.scoutModel !== undefined
+        ? patch.scoutModel.trim() || undefined
+        : bot.scoutModel;
+  const nextPolicy = patch.notifyPolicy !== undefined ? normalizeNotifyPolicy(patch.notifyPolicy, bot.notifyPolicy) : bot.notifyPolicy;
+  const nextHeartbeat = patch.heartbeat !== undefined ? normalizeHeartbeat(patch.heartbeat, bot.heartbeat) : bot.heartbeat;
+
+  transaction(() => {
+    if (nextPrimary && !bot.isPrimary) {
+      sql("UPDATE bots SET is_primary = 0 WHERE owner = ?").run(bot.owner);
+    }
+    sql(`
+      UPDATE bots
+      SET expert_id = ?, name = ?, avatar = ?, soul = ?, is_primary = ?,
+          scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextExpertId,
+      nextName,
+      nextAvatar ?? null,
+      nextSoul,
+      nextPrimary ? 1 : 0,
+      nextScoutAgent ?? null,
+      nextScoutModel ?? null,
+      JSON.stringify(nextPolicy),
+      JSON.stringify(nextHeartbeat),
+      now,
+      botId,
+    );
+    if (patch.notifyPolicy !== undefined) {
+      sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
+    }
+    // 同步主对话 / 共享对话的标题与（如有更换）专家绑定
+    const syncConv = (key: string | undefined, suffix = "") => {
+      if (!key) return;
+      const c = getConversation(key);
+      if (!c) return;
+      const convPatch: Partial<Conversation> = { title: suffix ? `${nextName} · ${suffix}` : nextName, titleAuto: false };
+      if (nextEngine) {
+        convPatch.agent = nextEngine;
+        convPatch.expert = nextCustomExpert;
+      }
+      updateConversation(key, convPatch);
+    };
+    syncConv(bot.mainConvKey);
+    syncConv(bot.sharedConvKey, "共享");
+    for (const m of members) {
+      if (m.role === "member" && m.dmConvKey) syncConv(m.dmConvKey, "私聊");
+    }
+    flushStore();
+  });
+
+  const updated = getBot(botId)!;
+  botEvents.emit("changed", members.map((m) => m.userId), botId);
+  return updated;
+}
+
+export function touchBotHeartbeatRun(botId: string, at = Date.now()): void {
+  const bot = getBot(botId);
+  if (!bot) return;
+  const next = { ...bot.heartbeat, lastRunAt: at };
+  sql("UPDATE bots SET heartbeat_cfg = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(next), at, botId);
+}
+
+/** 删除 Bot：吊销所有触发器凭据与事件记录，断开成员共享；已有聊天历史和定时任务保留供单独管理 */
+export function deleteBot(actorId: string, botId: string): boolean {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) return false;
+  if (bot.owner !== actorId) throw new Error("只有 Bot 所有者可以删除");
+  const affected = botMemberUserIds(botId);
+  const now = Date.now();
+  transaction(() => {
+    sql("DELETE FROM bot_deferred_notices WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_events WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_triggers WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_notebooks WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_members WHERE bot_id = ?").run(botId);
+    sql("UPDATE bots SET archived_at = ?, is_primary = 0, updated_at = ? WHERE id = ?").run(now, now, botId);
+  });
+  botEvents.emit("changed", affected, botId);
+  return true;
+}
+
+// ---------- 形态 B：站内成员共享 ----------
+
+/** 邀请站内成员共享同一个 Bot：首次共享时自动创建 1 条共享对话（所有成员共见，不注入个人隐私记忆） */
+export function addBotMember(ownerId: string, botId: string, targetUserId: string): { bot: Bot; member: BotMember } {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
+  if (bot.owner !== ownerId) throw new Error("只有 Bot 所有者可以添加成员");
+  if (targetUserId === ownerId) throw new Error("你已经是该 Bot 的所有者");
+
+  const target = getUser(targetUserId);
+  if (!target || target.disabled || target.botOnly) throw new Error("目标用户不存在或已停用");
+
+  const existingMembers = listBotMembers(botId);
+  if (existingMembers.some((m) => m.userId === targetUserId)) {
+    throw new Error("该成员已经在共享列表里了");
+  }
+  if (existingMembers.length >= BOT_LIMITS.membersPerBot) {
+    throw new Error(`单个 Bot 最多共享给 ${BOT_LIMITS.membersPerBot} 名成员`);
+  }
+
+  const now = Date.now();
+  let sharedKey = bot.sharedConvKey;
+
+  transaction(() => {
+    if (!sharedKey) {
+      sharedKey = `web:bot-shared-${crypto.randomBytes(6).toString("hex")}`;
+      const mainConv = getConversation(bot.mainConvKey);
+      const resolved = resolveExpertEngine(ownerId, bot.expertId);
+      ensureConversation({
+        key: sharedKey,
+        channel: "web",
+        channelId: "web",
+        agent: mainConv?.agent ?? resolved.engine,
+        ...(mainConv?.expert ? { expert: mainConv.expert } : resolved.expert ? { expert: resolved.expert } : {}),
+        ...(mainConv?.cwd ? { cwd: mainConv.cwd } : resolved.cwd ? { cwd: resolved.cwd } : {}),
+        owner: ownerId,
+        title: `${bot.name} · 共享`,
+        botId: bot.id,
+        botRole: "shared",
+      });
+      updateConversation(sharedKey, { titleAuto: false });
+      flushStore();
+      sql("UPDATE bots SET shared_conv_key = ?, updated_at = ? WHERE id = ?").run(sharedKey, now, botId);
+    }
+
+    sql(`
+      INSERT INTO bot_members (bot_id, user_id, role, dm_conv_key, notify_policy, joined_at)
+      VALUES (?, ?, 'member', NULL, ?, ?)
+    `).run(botId, targetUserId, JSON.stringify(DEFAULT_NOTIFY_POLICY), now);
+  });
+
+  const updated = getBot(botId)!;
+  const member = getBotMember(botId, targetUserId)!;
+  botEvents.emit("changed", [...existingMembers.map((m) => m.userId), targetUserId], botId);
+  return { bot: updated, member };
+}
+
+/** Owner 移除成员，或成员自行退出共享 */
+export function removeBotMember(actorId: string, botId: string, targetUserId: string): boolean {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
+  if (targetUserId === bot.owner) throw new Error("不能移除 Bot 所有者，请先转让或删除 Bot");
+  if (actorId !== bot.owner && actorId !== targetUserId) throw new Error("没有权限移除该成员");
+
+  const members = listBotMembers(botId);
+  if (!members.some((m) => m.userId === targetUserId)) return false;
+
+  sql("DELETE FROM bot_deferred_notices WHERE bot_id = ? AND user_id = ?").run(botId, targetUserId);
+  sql("DELETE FROM bot_members WHERE bot_id = ? AND user_id = ?").run(botId, targetUserId);
+  botEvents.emit("changed", members.map((m) => m.userId), botId);
+  return true;
+}
+
+/** 为共享 Bot 的成员按需创建仅本人可见的私聊对话（botRole="dm"） */
+export function ensureMemberDmConv(botId: string, userId: string): string {
+  const found = getBotForUser(userId, botId);
+  if (!found) throw new Error("找不到这个 Bot");
+  const { bot, membership } = found;
+  if (membership.role === "owner") return bot.mainConvKey;
+  if (membership.dmConvKey && getConversation(membership.dmConvKey) && !getConversation(membership.dmConvKey)!.hidden) {
+    return membership.dmConvKey;
+  }
+
+  const mainConv = getConversation(bot.mainConvKey);
+  const engine = mainConv?.agent ?? (isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine ?? "claude");
+  const dmKey = `web:bot-dm-${crypto.randomBytes(6).toString("hex")}`;
+  transaction(() => {
+    ensureConversation({
+      key: dmKey,
+      channel: "web",
+      channelId: "web",
+      agent: engine,
+      ...(mainConv?.expert ? { expert: mainConv.expert } : !isBuiltin(bot.expertId) ? { expert: bot.expertId } : {}),
+      ...(mainConv?.cwd ? { cwd: mainConv.cwd } : {}),
+      owner: userId,
+      title: `${bot.name} · 私聊`,
+      botId: bot.id,
+      botRole: "dm",
+    });
+    updateConversation(dmKey, { titleAuto: false });
+    flushStore();
+    sql("UPDATE bot_members SET dm_conv_key = ? WHERE bot_id = ? AND user_id = ?").run(dmKey, botId, userId);
+  });
+  botEvents.emit("changed", [userId], botId);
+  return dmKey;
+}
+
+/** 转让共享 Bot 所有权给另一名活跃成员 */
+export function transferBotOwnership(ownerId: string, botId: string, newOwnerId: string): Bot {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
+  if (bot.owner !== ownerId) throw new Error("只有所有者可以转让 Bot");
+  const member = getBotMember(botId, newOwnerId);
+  const target = getUser(newOwnerId);
+  if (!member || !target || target.disabled) throw new Error("目标成员不在共享列表或已停用");
+
+  const now = Date.now();
+  const nextMain = member.dmConvKey || ensureMemberDmConv(botId, newOwnerId);
+  transaction(() => {
+    sql("UPDATE bots SET owner = ?, main_conv_key = ?, is_primary = 0, updated_at = ? WHERE id = ?").run(newOwnerId, nextMain, now, botId);
+    sql("UPDATE bot_members SET role = 'member' WHERE bot_id = ? AND user_id = ?").run(botId, ownerId);
+    sql("UPDATE bot_members SET role = 'owner', dm_conv_key = ? WHERE bot_id = ? AND user_id = ?").run(nextMain, botId, newOwnerId);
+    sql("UPDATE bot_triggers SET owner = ? WHERE bot_id = ?").run(newOwnerId, botId);
+    if (getConversation(nextMain)) updateConversation(nextMain, { botRole: "main", title: bot.name });
+    if (getConversation(bot.mainConvKey)) updateConversation(bot.mainConvKey, { botRole: "dm", title: `${bot.name} · 私聊` });
+    if (bot.sharedConvKey && getConversation(bot.sharedConvKey)) updateConversation(bot.sharedConvKey, { owner: newOwnerId });
+    flushStore();
+  });
+  const members = botMemberUserIds(botId);
+  botEvents.emit("changed", members, botId);
+  return getBot(botId)!;
+}
+
+/** 删用户时联动清理其 Bot：私人 Bot 删除，共享 Bot 优先转让给最早加入的活跃成员 */
+export function purgeUserBots(userId: string): void {
+  const owned = sql("SELECT * FROM bots WHERE owner = ? AND archived_at IS NULL").all(userId) as BotRow[];
+  for (const row of owned) {
+    const bot = rowToBot(row);
+    const other = listBotMembers(bot.id).find((m) => m.userId !== userId && (() => {
+      const u = getUser(m.userId);
+      return !!u && !u.disabled;
+    })());
+    if (other) {
+      try {
+        transferBotOwnership(userId, bot.id, other.userId);
+        sql("DELETE FROM bot_members WHERE bot_id = ? AND user_id = ?").run(bot.id, userId);
+        continue;
+      } catch {
+        // 转让失败则直接清理
+      }
+    }
+    deleteBot(userId, bot.id);
+  }
+  sql("DELETE FROM bot_deferred_notices WHERE user_id = ?").run(userId);
+  sql("DELETE FROM bot_members WHERE user_id = ?").run(userId);
+}
+
+// ---------- Notebook（工作状态本） ----------
+
+export function readNotebook(botId: string): BotNotebook {
+  const row = sql("SELECT * FROM bot_notebooks WHERE bot_id = ?").get(botId) as NotebookRow | undefined;
+  if (!row) return { botId, content: "", rev: 0, updatedAt: 0, updatedBy: "system" };
+  return {
+    botId: row.bot_id,
+    content: row.content,
+    rev: row.rev,
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by,
+  };
+}
+
+export function updateNotebook(botId: string, content: string, updatedBy: string, expectedRev?: number): BotNotebook {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) throw new Error("Bot 不存在");
+  const clean = content.replace(/\r\n/g, "\n").trim();
+  if (clean.length > BOT_LIMITS.notebook) throw new Error(`工作状态本最多 ${BOT_LIMITS.notebook} 字`);
+  const now = Date.now();
+  const next = transaction(() => {
+    const cur = readNotebook(botId);
+    if (expectedRev !== undefined && cur.rev !== expectedRev) {
+      throw new Error("工作状态本已被其他人或 Bot 更新，请刷新后再保存");
+    }
+    const rev = cur.rev + 1;
+    sql(`
+      INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(bot_id) DO UPDATE SET content = excluded.content, rev = excluded.rev, updated_at = excluded.updated_at, updated_by = excluded.updated_by
+    `).run(botId, clean, rev, now, updatedBy);
+    return { botId, content: clean, rev, updatedAt: now, updatedBy };
+  });
+  const users = botMemberUserIds(botId);
+  botEvents.emit("notebookChanged", botId, users);
+  botEvents.emit("changed", users, botId);
+  return next;
+}
+
+// ---------- 上下文无感滚存（Context Rollover） ----------
+
+/**
+ * 把 Bot 对话的当前引擎会话归档到 pastSessions，开启全新上下文窗口，
+ * 前端聊天时间线保持连贯；可选把交接摘要追加到 Notebook。
+ */
+export function rolloverBotConversation(
+  actorId: string,
+  botId: string,
+  convKey: string,
+  opts: { note?: string } = {},
+): { rolled: boolean; previousSessionId?: string; notebook?: BotNotebook } {
+  const found = getBotForUser(actorId, botId);
+  if (!found) throw new Error("找不到这个 Bot");
+  const conv = getConversation(convKey);
+  const actor = getUser(actorId);
+  if (!conv || conv.botId !== botId || !actor || !canAccessBotConv(actor, conv)) {
+    throw new Error("无权操作这条 Bot 对话");
+  }
+  const binding = agentBinding(conv);
+  const prev = binding.sessionId;
+  let notebook: BotNotebook | undefined;
+  if (opts.note?.trim()) {
+    const cur = readNotebook(botId);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const appended = [cur.content, `\n### 上下文交接（${stamp}）\n${opts.note.trim()}`].filter(Boolean).join("\n").slice(-BOT_LIMITS.notebook);
+    notebook = updateNotebook(botId, appended, actorId);
+  }
+  if (!prev && !binding.forkFrom) {
+    return { rolled: false, ...(notebook ? { notebook } : {}) };
+  }
+  const past = [...(binding.pastSessions ?? [])];
+  if (prev && !past.includes(prev)) past.push(prev);
+  updateAgentBinding(convKey, conv.agent, {
+    sessionId: undefined,
+    forkFrom: undefined,
+    pastSessions: past,
+  });
+  flushStore();
+  return { rolled: true, ...(prev ? { previousSessionId: prev } : {}), ...(notebook ? { notebook } : {}) };
+}
+
+// ---------- 拼装注入给引擎的 Bot 背景 ----------
+
+export function botPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "owner">): string | undefined {
+  if (!conv.botId) return undefined;
+  const bot = getBot(conv.botId);
+  if (!bot || bot.archivedAt) return undefined;
+  const nb = readNotebook(bot.id);
+  const lines: string[] = [
+    `## 当前身份：常驻 Bot「${bot.name}」`,
+    "",
+    conv.botRole === "shared"
+      ? "- 这是一个**多人共享 Bot 对话**。消息可能来自不同成员，请尊重每位成员；**绝不要假设或泄露任何单个成员的私人隐私记忆**。"
+      : conv.botRole === "analysis"
+        ? "- 这是后台事件触发的自动分析会话。只基于给定事实与安全只读手段排查，给出清晰结论和排查建议；未获用户明确授权前不要修改系统。"
+        : conv.botRole === "delegation"
+          ? "- 这是来自其他 Bot 的**跨 Bot 协助请求**。请发挥你自己的专长与权限直接完成查询或任务，给出清晰、结构化的结论，你的回复会直接传回给对方 Bot。"
+          : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
+  ];
+  if (bot.soul) {
+    lines.push("", "### 角色设定与沟通风格", bot.soul);
+  }
+  if (nb.content) {
+    lines.push("", `### 工作状态本（Notebook · rev ${nb.rev}）`, nb.content);
+  }
+  if (conv.botRole !== "analysis") {
+    lines.push(
+      "",
+      "- **跨 Bot 协作**：当你缺少某项权限、资料库或专业能力（例如需要查询另一位 Bot 才拥有访问权的账本、笔记或系统）时，可先不带参数调用 `bot_delegate` 查看用户有哪些其他 Bot 及其能力，再经用户审批后向目标 Bot 发起委托并同步取回结果。",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** 列出当前站内可用于添加共享 Bot 的候选活跃用户（不含已是成员者） */
+export function shareableUsersForBot(actorId: string, botId: string): Array<{ id: string; name: string; role: string }> {
+  const actor = getUser(actorId);
+  if (!actor || actor.disabled) return [];
+  const bot = getBot(botId);
+  if (!bot || bot.owner !== actorId) return [];
+  const existing = new Set(botMemberUserIds(botId));
+  // 管理员与普通成员均可邀请站内活跃账号共享自己的 Bot
+  return listUsers()
+    .filter((u) => !u.disabled && !u.botOnly && !existing.has(u.id))
+    .map((u) => ({ id: u.id, name: u.name, role: u.role }));
+}
+
+export function canManageSystemTriggers(user: User | undefined): boolean {
+  return isAdmin(user);
+}

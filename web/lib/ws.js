@@ -13,6 +13,7 @@ import { currentPushSub } from "./push.js";
 import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
+import { reloadPersonalBots } from "../views/bots.js";
 
 // ---------- WebSocket ----------
 
@@ -308,6 +309,9 @@ function onWsMessage(msg) {
       return;
     case "experts":
       void reloadExperts();
+      return;
+    case "bots":
+      void reloadPersonalBots();
       return;
     case "skills":
       // 技能变了：设置里的技能页开着就重新拉，@ 补全的缓存作废

@@ -638,20 +638,37 @@ function setQueueState(item, state) {
 function renderItem(item) {
   switch (item.type) {
     case "user": {
-      const origin = item.origin && item.origin.channel !== "web" && item.origin.channel !== "voice" ? `来自${item.origin.name ?? item.origin.channel}` : "";
-      const canRewind = !!(S.convs.get(S.current)?.canRewind && (item.anchor || item.id));
-      const hasActions = !!(item.text || canRewind);
+      const curConv = S.convs.get(S.current);
+      const isSharedBot = curConv?.botRole === "shared";
+      let displayText = item.text ?? "";
+      let speaker = "";
+      if (isSharedBot) {
+        const m = /^【([^】]{1,40})】([\s\S]*)$/.exec(displayText);
+        if (m) {
+          speaker = m[1];
+          displayText = m[2];
+        } else if (item.origin?.name && item.origin.name !== "Web") {
+          speaker = item.origin.name;
+        }
+      }
+      const origin = speaker
+        ? `${speaker}${item.origin && item.origin.channel !== "web" && item.origin.channel !== "voice" ? ` · ${item.origin.channel === "feishu" ? "飞书" : item.origin.channel}` : ""}`
+        : item.origin && item.origin.channel !== "web" && item.origin.channel !== "voice"
+          ? `来自${item.origin.name ?? item.origin.channel}`
+          : "";
+      const canRewind = !!(curConv?.canRewind && (item.anchor || item.id));
+      const hasActions = !!(displayText || canRewind);
       return h(
         "div",
         { class: "msg-user-group" },
-        // 只发了附件、没有文字：「来自飞书」挂在附件上面
-        !item.text && origin ? h("span", { class: "origin" }, origin) : null,
+        // 只发了附件、没有文字：「来自飞书 / 成员名」挂在附件上面
+        !displayText && origin ? h("span", { class: "origin" }, origin) : null,
         renderUserFiles(item.files),
-        item.text ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, item.text)) : null,
+        displayText ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, displayText)) : null,
         (item.queueEl = item.queued ? queueNote(item, "queued") : null),
         hasActions
           ? h("div", { class: "user-actions", hidden: item.queued },
-              item.text ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(item.text) }, icon("copy")) : null,
+              displayText ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(displayText) }, icon("copy")) : null,
               canRewind ? editButton(item) : null,
             )
           : null,

@@ -18,6 +18,7 @@ import { dataDir, readJson } from "../home.js";
 
 import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
+import { botsSchema, LEGACY_BOT_CLEANUP_MIGRATION, LEGACY_BOT_DROP_SQL } from "./bots-schema.js";
 
 export const dbPath = path.join(dataDir, "agent-loft.db");
 
@@ -66,38 +67,6 @@ CREATE INDEX IF NOT EXISTS memo_versions_file ON memo_versions (owner, source, p
 CREATE TABLE IF NOT EXISTS conversations (
   key TEXT PRIMARY KEY,
   data TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS bot_reminders (
-  id TEXT PRIMARY KEY, userId TEXT NOT NULL, threadId TEXT NOT NULL, accessId TEXT NOT NULL,
-  text TEXT NOT NULL, dueAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS bot_reminders_due ON bot_reminders(dueAt);
-CREATE INDEX IF NOT EXISTS bot_reminders_account ON bot_reminders(userId,threadId);
-CREATE TABLE IF NOT EXISTS bot_reminder_actions (
-  userId TEXT NOT NULL, threadId TEXT NOT NULL, accessId TEXT NOT NULL, requestId TEXT NOT NULL,
-  response TEXT NOT NULL, PRIMARY KEY(userId,threadId,accessId,requestId)
-);
-CREATE TABLE IF NOT EXISTS bot_notice_events (
-  id INTEGER PRIMARY KEY, userId TEXT NOT NULL, threadId TEXT NOT NULL, accessId TEXT NOT NULL,
-  eventId TEXT NOT NULL, kind TEXT NOT NULL, createdAt INTEGER NOT NULL, messageId INTEGER,
-  UNIQUE(userId,threadId,accessId,eventId,kind)
-);
-CREATE TABLE IF NOT EXISTS bot_notice_devices (
-  id INTEGER PRIMARY KEY, userId TEXT NOT NULL, threadId TEXT NOT NULL, accessId TEXT NOT NULL,
-  eventId TEXT NOT NULL, kind TEXT NOT NULL, messageId INTEGER, endpoint TEXT NOT NULL, sessionId TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS bot_notice_due ON bot_notice_devices(nextAt);
-CREATE TABLE IF NOT EXISTS bot_inbox (
-  id INTEGER PRIMARY KEY, userId TEXT NOT NULL, threadId TEXT NOT NULL, accessId TEXT NOT NULL,
-  eventId TEXT NOT NULL, kind TEXT NOT NULL, messageId INTEGER, createdAt INTEGER NOT NULL,
-  seen INTEGER NOT NULL DEFAULT 0, UNIQUE(userId,threadId,accessId,eventId,kind)
-);
-CREATE INDEX IF NOT EXISTS bot_inbox_account ON bot_inbox(userId,id DESC);
-CREATE TABLE IF NOT EXISTS bot_device_reads (
-  sessionId TEXT NOT NULL, threadId TEXT NOT NULL, through INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
-  PRIMARY KEY(sessionId,threadId)
 );
 
 -- 保留 0.2.122 创建的私人会话的历史归属。
@@ -276,6 +245,22 @@ export function database(): DatabaseSync {
   opened.exec("CREATE INDEX IF NOT EXISTS history_source_order ON history(user_id,conv_key,coalesce(source_order,id))");
   opened.exec(linksSchema);
   opened.exec(syncSchema);
+  opened.exec(botsSchema);
+  // 一次性清理 v0.2.145 移除 Web Bot 时遗留的废弃表
+  if (!opened.prepare("SELECT 1 FROM migrations WHERE name = ?").get(LEGACY_BOT_CLEANUP_MIGRATION)) {
+    opened.exec(LEGACY_BOT_DROP_SQL);
+    opened.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES (?, ?)").run(LEGACY_BOT_CLEANUP_MIGRATION, Date.now());
+  }
+  // 记忆条目支持按 Bot 作用域隔离（NULL = 用户全局记忆；非空 = 归属指定 Bot）
+  const memoryItemColumns = opened.prepare("PRAGMA table_info(memory_items)").all() as { name: string }[];
+  if (!memoryItemColumns.some((c) => c.name === "bot_id")) {
+    try {
+      opened.exec("ALTER TABLE memory_items ADD COLUMN bot_id TEXT");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  opened.exec("CREATE INDEX IF NOT EXISTS memory_items_bot ON memory_items (user_id, bot_id, deleted_at, tier)");
   const syncAccountColumns = opened.prepare("PRAGMA table_info(sync_account)").all() as { name: string }[];
   if (!syncAccountColumns.some((c) => c.name === "link_id")) {
     try {

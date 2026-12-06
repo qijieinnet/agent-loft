@@ -25,8 +25,10 @@ import { conversationLabels } from "../core/store.js";
 
 const userId = process.env.AGENT_LOFT_MEMORY_USER ?? "";
 const via = process.env.AGENT_LOFT_MEMORY_VIA ?? "";
-/** 开着「参考以前的聊天」才有搜索工具 */
-const searchEnabled = process.env.AGENT_LOFT_MEMORY_SEARCH === "1";
+const botId = process.env.AGENT_LOFT_MEMORY_BOT_ID || undefined;
+const sharedBot = process.env.AGENT_LOFT_MEMORY_SHARED === "1";
+/** 开着「参考以前的聊天」才有搜索工具（共享 Bot 房间严禁搜索任何个人聊天记录） */
+const searchEnabled = process.env.AGENT_LOFT_MEMORY_SEARCH === "1" && !sharedBot;
 /** 当前这条对话：它本来就在上下文里，搜的时候跳过 */
 const currentConv = process.env.AGENT_LOFT_MEMORY_CONV ?? "";
 
@@ -256,7 +258,7 @@ function timeline(args: Record<string, unknown>) {
 function searchMemories(args: Record<string, unknown>) {
   const query = String(args.query ?? "");
   if (!query.trim()) return text("要给关键词。", true);
-  const hits = searchMemory(userId, query, { limit: Number(args.limit ?? 10) || 10 });
+  const hits = searchMemory(userId, query, { limit: Number(args.limit ?? 10) || 10, ...(botId ? { botId } : {}), ...(sharedBot ? { sharedBot: true } : {}) });
   if (hits.length === 0) return text(`记忆里没找到「${query}」相关的内容。${searchEnabled ? "可以再用 search_past_chats 搜聊天记录。" : ""}`);
   const tierName = { core: "长期", active: "活跃", archive: "归档" } as const;
   return text(
@@ -274,6 +276,9 @@ function searchMemories(args: Record<string, unknown>) {
 function guard(id: string, args: Record<string, unknown>): string | undefined {
   const all = [...readMemory(userId).items, ...listMemoryItems(userId, "archive")];
   const item = all.find((i) => i.id === id);
+  if (sharedBot && botId && item && item.botId !== botId) {
+    return "共享 Bot 房间里只能修改本 Bot 的共享记忆，不能动个人记忆。";
+  }
   if (item && isProtected(item) && args.user_requested !== true) {
     return `这条是用户自己加的或者明确要求记的，受保护（${item.text}）。只有用户在当前对话里明确要求时才能改，那样要带 user_requested: true；否则告诉用户可以到设置 → 个人 → 记忆里改。`;
   }
@@ -296,6 +301,7 @@ function callTool(name: string, args: Record<string, unknown>) {
         ...(observedAt ? { observedAt } : {}),
         ...(validUntil ? { validUntil } : {}),
         ...(conv ? { conv } : {}),
+        ...(botId ? { botId } : {}),
       });
       console.error(`[记忆] ${via} 记下 ${item.id}`);
       if (!created) return text(`本来就记着（${item.id}）：${item.text}`);

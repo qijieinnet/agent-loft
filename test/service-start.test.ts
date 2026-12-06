@@ -55,7 +55,8 @@ test("CLI start keeps workbench, preserves legacy Bot data, and refuses Bot-only
   await assert.rejects(fetch("http://127.0.0.1:" + oldBotPort, { signal: AbortSignal.timeout(2000) }));
   assert.equal((await fetch(base + "/")).status, 200);
   assert.equal((await fetch(base + "/open-bot?invite=old", { redirect: "manual" })).status, 404);
-  assert.equal((await fetch(base + "/api/bots")).status, 404);
+  assert.equal((await fetch(base + "/api/bot-inbox")).status, 404);
+  assert.equal((await fetch(base + "/api/bots")).status, 401);
   const token = (await readFile(path.join(data, "web-setup-token"), "utf8")).trim();
   const credentials = { name: "owner", password: "fixture-password" };
   const post = (api: string, body: object) => fetch(base + api, {

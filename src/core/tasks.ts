@@ -72,6 +72,8 @@ export type Task = {
   createdBy: "user" | "agent";
   /** 旧版私人会话创建的任务，生成专用对话时沿用其可见范围。 */
   assistantKey?: string;
+  /** 归属的 Bot id（见 core/bots.ts） */
+  botId?: string;
   nextRunAt?: number;
   /** 最近的在前 */
   runs: TaskRun[];
@@ -136,6 +138,13 @@ export function listTasks(owner: string): Task[] {
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
+export function listBotTasks(botId: string, convKeys: readonly string[] = []): Task[] {
+  const keys = new Set(convKeys.filter(Boolean));
+  return load()
+    .filter((t) => t.botId === botId || (!!t.target.key && keys.has(t.target.key)))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
 /** 只认主人：别人的任务一律当不存在 */
 export function getTask(owner: string, id: string): Task | undefined {
   return load().find((t) => t.id === id && t.owner === owner);
@@ -165,6 +174,7 @@ export type TaskInput = {
   permission?: unknown;
   freshContext?: unknown;
   enabled?: unknown;
+  botId?: unknown;
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -261,6 +271,7 @@ export function createTask(owner: string, input: TaskInput, by: "user" | "agent"
     createdAt: now,
     updatedAt: now,
     createdBy: by,
+    ...(str(input.botId) ? { botId: str(input.botId) } : {}),
     runs: [],
   };
   task.nextRunAt = task.enabled ? nextRun(schedule, now) : undefined;

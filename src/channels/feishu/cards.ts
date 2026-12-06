@@ -57,6 +57,24 @@ function card(elements: unknown[], header?: { title: string; template: string })
 // ---------- 交互 ----------
 
 /** 审批卡：三档决策。请求 id 印在正文里，卡片失效时还能手打 /approve 兜底。 */
+/** 定时任务 / 主动 Bot 通知卡：带「接上此 Bot 追问」一键按钮 */
+export function botNoticeCard(params: {
+  title: string;
+  body: string;
+  sessionKey: string;
+  webKey: string;
+  ctx: CardCtx;
+}) {
+  return card(
+    [
+      { tag: "markdown", content: clip(params.body, 3200) },
+      { tag: "hr" },
+      buttonRow([button("接上此 Bot 追问", { a: "attach", k: params.sessionKey, w: params.webKey }, params.ctx, "primary")]),
+    ],
+    { title: `🤖 ${clip(params.title, 60)}`, template: "blue" },
+  );
+}
+
 export function approvalCard(interaction: Interaction, ctx: CardCtx) {
   const spec = interaction.spec;
   if (spec.kind !== "approval") throw new Error("不是审批");

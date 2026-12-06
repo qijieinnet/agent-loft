@@ -5,6 +5,7 @@ import { hub, type TaskTurnEnd } from "../../core/hub.js";
 import { watchPairing } from "../../core/pairing.js";
 import { getConversation } from "../../core/store.js";
 import { findTask, taskPush } from "../../core/tasks.js";
+import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { FeishuBot } from "./bot.js";
 import { replyCard } from "./cards.js";
 
@@ -30,6 +31,7 @@ function reconcile(list: FeishuBotConfig[]): void {
     if (existing) {
       delete existing.cfg.experts;
       delete existing.cfg.defaultExpert;
+      delete existing.cfg.boundBotId;
       Object.assign(existing.cfg, cfg);
       continue;
     }
@@ -63,6 +65,14 @@ function onTaskResult(e: TaskTurnEnd): void {
 export function startFeishu(): void {
   hub.off("task", onTaskResult);
   hub.on("task", onTaskResult);
+  registerBotNotifiers({
+    feishu: async (userId, payload) => {
+      const link = listLinks(userId).find((l) => bots.has(l.botId) && (!payload.feishuBot || l.botId === payload.feishuBot));
+      if (!link) return false;
+      const bot = bots.get(link.botId)!;
+      return bot.sendBotNotice(link.openId, { title: payload.title, body: payload.body, convKey: payload.convKey });
+    },
+  });
   reconcile(config().feishu.bots);
   onConfigChange((next, prev) => {
     reconcile(next.feishu.bots);
@@ -83,6 +93,7 @@ export function startFeishu(): void {
 
 export function stopFeishu(): void {
   hub.off("task", onTaskResult);
+  registerBotNotifiers({ feishu: null });
   for (const bot of bots.values()) bot.stop();
   bots.clear();
 }

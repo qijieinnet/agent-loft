@@ -1,0 +1,291 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-bot-delegation-"));
+process.env.AGENT_LOFT_HOME = home;
+
+const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
+const { createUser, getUser } = await import("../src/core/users.js");
+const { createExpert } = await import("../src/core/experts.js");
+const { hub } = await import("../src/core/hub.js");
+const { interactions } = await import("../src/core/interactions.js");
+const { addMemoryEntry, setMemoryOptions } = await import("../src/core/memory.js");
+const { sessionMemory } = await import("../src/core/personal.js");
+const { getConversation } = await import("../src/core/store.js");
+const { addBotMember, createBot } = await import("../src/core/bots.js");
+const { executeBotDelegation, listDelegatableBots, validateDelegation } = await import("../src/core/bot-delegation.js");
+const { startTasksBridge, stopTasksBridge } = await import("../src/core/tasks-bridge.js");
+const { signTaskCaller, tasksSocketPath } = await import("../src/core/tasks-mcp.js");
+
+loadConfig();
+const wsRoot = path.join(home, "workspace");
+fs.mkdirSync(wsRoot, { recursive: true });
+saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot });
+
+let lastReceivedPrompt = "";
+let lastSessionExpertName = "";
+let replyFactory: (text: string, convExpert?: string) => string | Promise<string> = (text, ex) =>
+  `[${ex ?? "bot"}] 查询结果：本月总支出 ¥4,280（收到：${text.slice(0, 30)}）`;
+
+hub.registerDriver({
+  id: "claude",
+  label: "FakeClaude",
+  capabilities: { effort: false, fork: false, cost: false, streaming: false },
+  start: async () => {},
+  stop: async () => {},
+  createSession: (opts, events) => {
+    const exName = opts.expert?.name ?? "Claude";
+    return {
+      sessionId: `fake-${Date.now()}`,
+      send: (input) => {
+        lastReceivedPrompt = input.text;
+        lastSessionExpertName = exName;
+        setImmediate(async () => {
+          events.onTurnStart?.();
+          try {
+            const text = await replyFactory(input.text, exName);
+            events.onResult({ text, durationMs: 12, tokens: 42 });
+          } catch (err) {
+            events.onError(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      },
+      interrupt: async () => {},
+      setModel: async () => {},
+      describeRuntime: async () => ({ model: "fake" }),
+      dispose: async () => {},
+    };
+  },
+  listSessions: async () => [],
+  sessionExists: async () => true,
+  readHistory: async () => [],
+  listModels: async () => [],
+  catalog: async () => [],
+  defaults: async () => ({}),
+  statusLines: async () => [],
+  diagnose: (err) => ({ kind: "unknown", chatMessage: String(err), consoleHint: "" }),
+});
+
+const admin = getUser(createUser({ name: "dlg-admin", password: "password-1", role: "admin" }).id)!;
+const alice = getUser(createUser({ name: "dlg-alice", password: "password-1", role: "member" }).id)!;
+
+const generalExpert = createExpert(admin.id, {
+  name: "日常助理",
+  engine: "claude",
+  access: "web",
+  shared: true,
+  prompt: "日常问答助理，没有本地账本文件权限。",
+});
+const ledgerExpert = createExpert(admin.id, {
+  name: "账本专家",
+  engine: "claude",
+  access: "read",
+  shared: true,
+  prompt: "负责查询本地账本和统计收支。",
+});
+
+const botA = createBot(admin.id, { expertId: generalExpert.id, name: "日常助手 A", soul: "负责综合汇总" }, ["claude"]);
+const botB = createBot(admin.id, { expertId: ledgerExpert.id, name: "账本管家 B", soul: "负责查账与预算" }, ["claude"]);
+const botC = createBot(admin.id, { expertId: generalExpert.id, name: "分析助手 C" }, ["claude"]);
+const botD = createBot(admin.id, { expertId: generalExpert.id, name: "归档助手 D" }, ["claude"]);
+
+function callBridge(userId: string, convKey: string, tool: string, args: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection(tasksSocketPath);
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("connect", () => {
+      sock.write(`${JSON.stringify({ user: userId, conv: convKey, sig: signTaskCaller(userId, convKey), tool, args })}\n`);
+    });
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const n = buf.indexOf("\n");
+      if (n >= 0) {
+        sock.destroy();
+        resolve(JSON.parse(buf.slice(0, n)) as { text: string; isError?: boolean });
+      }
+    });
+    sock.on("error", reject);
+  });
+}
+
+test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用自身权限查询并回传结果", async (t) => {
+  startTasksBridge();
+  t.after(() => stopTasksBridge());
+
+  // 1. 能力发现：botA 能看到 botB（含“能读文件”权限与职责），看不到自己
+  const list = listDelegatableBots(admin.id, botA.id);
+  const foundB = list.find((b) => b.id === botB.id);
+  assert.ok(foundB);
+  assert.equal(foundB!.accessLabel, "能读文件");
+  assert.ok(!list.some((b) => b.id === botA.id));
+
+  // 2. 经 MCP 桥接列出可委托 Bot
+  const discover = await callBridge(admin.id, botA.mainConvKey, "bot_delegate", {});
+  assert.ok(!discover.isError);
+  assert.ok(discover.text.includes("账本管家 B"));
+  assert.ok(discover.text.includes("能读文件"));
+
+  // 3. 发起同步委托：弹授权卡，用户批准后，目标 Bot 用自己的“账本专家”执行并直接回传查询结果
+  const notices: string[] = [];
+  const onEv = (env: { key: string; ev: { type: string; text?: string } }) => {
+    if (env.key === botA.mainConvKey && env.ev.type === "notice" && env.ev.text) notices.push(env.ev.text);
+  };
+  hub.on("event", onEv);
+  t.after(() => hub.off("event", onEv));
+
+  let approvalDetail = "";
+  const onIx = (ix: { id: string; convKey: string; spec: { kind: string; detail?: string } }) => {
+    if (ix.convKey === botA.mainConvKey && ix.spec.kind === "approval") {
+      approvalDetail = ix.spec.detail ?? "";
+      interactions.decide(ix.id, "allow-once", "测试批准");
+    }
+  };
+  interactions.on("created", onIx);
+  t.after(() => interactions.off("created", onIx));
+
+  const res = await callBridge(admin.id, botA.mainConvKey, "bot_delegate", {
+    target_bot_id: botB.id,
+    instruction: "请查询本月餐饮和总支出明细",
+    wait: true,
+    mode: "isolated",
+  });
+
+  assert.ok(!res.isError, res.text);
+  assert.ok(approvalDetail.includes("账本管家 B"), "授权卡应标明目标 Bot");
+  assert.ok(approvalDetail.includes("能读文件"), "授权卡应标明目标权限范围");
+  assert.ok(approvalDetail.includes("同步等待结果回传"), "授权卡应标明回传方式");
+  assert.equal(lastSessionExpertName, "账本专家", "应使用目标 Bot 自己的专家执行");
+  assert.ok(lastReceivedPrompt.includes("请查询本月餐饮和总支出明细"));
+  assert.ok(res.text.includes("本月总支出 ¥4,280"), "Bot A 应在同一轮拿到 Bot B 的查询结果");
+  assert.ok(notices.some((n) => n.includes("已收到 Bot「账本管家 B」的协助回复")), "发起方对话应留下协作审计记录");
+});
+
+test("用户拒绝跨 Bot 委托授权卡：目标 Bot 绝不被唤醒", async (t) => {
+  startTasksBridge();
+  t.after(() => stopTasksBridge());
+  lastReceivedPrompt = "";
+
+  const onIx = (ix: { id: string; convKey: string }) => {
+    if (ix.convKey === botA.mainConvKey) interactions.decide(ix.id, "deny", "测试拒绝");
+  };
+  interactions.on("created", onIx);
+  t.after(() => interactions.off("created", onIx));
+
+  const res = await callBridge(admin.id, botA.mainConvKey, "bot_delegate", {
+    target_bot_id: botB.id,
+    instruction: "查询隐私账本",
+  });
+  assert.equal(res.isError, true);
+  assert.ok(res.text.includes("没有同意"));
+  assert.equal(lastReceivedPrompt, "", "拒绝后目标 Bot 不应收到任何消息");
+});
+
+test("防循环委托（A → B → A）与嵌套深度上限（最多 2 层）", async () => {
+  let innerCheckError = "";
+  let depthCheckError = "";
+
+  replyFactory = async (_text, exName) => {
+    if (exName === "账本专家") {
+      // 找到当前正在运行的 delegation 会话（botB）
+      const dlgConv = [...hub.list()].find((c) => c.botId === botB.id && c.botRole === "delegation")!;
+      // 1) 尝试 B -> A 循环委托，必须被拦截
+      try {
+        validateDelegation({ userId: admin.id, fromConvKey: dlgConv.key, fromBotId: botB.id, targetBotId: botA.id });
+      } catch (err) {
+        innerCheckError = err instanceof Error ? err.message : String(err);
+      }
+      // 2) 允许 B -> C（深度 2），再在 C 里尝试 C -> D（深度 3）必须被拦截
+      const nested = await executeBotDelegation({
+        userId: admin.id,
+        fromConvKey: dlgConv.key,
+        fromBotId: botB.id,
+        targetBotId: botC.id,
+        instruction: "二层协助",
+        wait: true,
+      });
+      assert.equal(nested.ok, true);
+      return `账本+二层汇总：${nested.reply}`;
+    }
+    // 在 botC 的二层委托里尝试第三层 C -> D
+    const dlgC = [...hub.list()].find((c) => c.botId === botC.id && c.botRole === "delegation");
+    if (dlgC) {
+      try {
+        validateDelegation({ userId: admin.id, fromConvKey: dlgC.key, fromBotId: botC.id, targetBotId: botD.id });
+      } catch (err) {
+        depthCheckError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return "C 已完成";
+  };
+
+  const out = await executeBotDelegation({
+    userId: admin.id,
+    fromConvKey: botA.mainConvKey,
+    fromBotId: botA.id,
+    targetBotId: botB.id,
+    instruction: "触发嵌套测试",
+    wait: true,
+  });
+
+  assert.equal(out.ok, true);
+  assert.ok(out.reply?.includes("C 已完成"));
+  assert.ok(innerCheckError.includes("循环委托"), `应拦截循环委托，实际：${innerCheckError}`);
+  assert.ok(depthCheckError.includes("上限"), `应拦截超深嵌套，实际：${depthCheckError}`);
+
+  replyFactory = (text, ex) => `[${ex ?? "bot"}] ok:${text.slice(0, 20)}`;
+});
+
+test("多人权限与隐私边界：成员不能委托管理员私有 Bot；委托共享 Bot 严禁泄露所有者私人记忆", async () => {
+  setMemoryOptions(admin.id, { enabled: true, about: "ADMIN_SECRET_ABOUT" });
+  addMemoryEntry(admin.id, "ADMIN_SECRET_PRIVATE_FACT", "user");
+  addMemoryEntry(admin.id, "家庭共享账本在 /ledger/family.csv", "user", { botId: botB.id });
+
+  const aliceBot = createBot(alice.id, { expertId: generalExpert.id, name: "Alice 私人助理" }, ["claude"]);
+
+  // 未共享前，alice 不能看到也不能委托 admin 的私有 botB
+  assert.ok(!listDelegatableBots(alice.id, aliceBot.id).some((b) => b.id === botB.id));
+  assert.throws(
+    () => validateDelegation({ userId: alice.id, fromConvKey: aliceBot.mainConvKey, fromBotId: aliceBot.id, targetBotId: botB.id }),
+    /找不到目标 Bot|无权/,
+  );
+
+  // admin 把 botB 共享给 alice 后，alice 可以委托 botB，但隔离会话只带共享记忆，绝不带 admin 私人记忆
+  addBotMember(admin.id, botB.id, alice.id);
+  const res = await executeBotDelegation({
+    userId: alice.id,
+    fromConvKey: aliceBot.mainConvKey,
+    fromBotId: aliceBot.id,
+    targetBotId: botB.id,
+    instruction: "查一下家庭共享账本",
+    wait: true,
+  });
+  assert.equal(res.ok, true);
+  const dlgConv = getConversation(res.targetConvKey)!;
+  assert.equal(dlgConv.botRole, "delegation");
+  const mem = sessionMemory(dlgConv)!;
+  assert.equal(mem.sharedBot, true);
+  assert.ok(mem.prompt.includes("家庭共享账本"));
+  assert.ok(!mem.prompt.includes("ADMIN_SECRET_ABOUT"), "不得泄露管理员自我介绍");
+  assert.ok(!mem.prompt.includes("ADMIN_SECRET_PRIVATE_FACT"), "不得泄露管理员私人记忆");
+});
+
+test("异步模式（wait=false, mode=main）直接派发不阻塞", async () => {
+  const res = await executeBotDelegation({
+    userId: admin.id,
+    fromConvKey: botA.mainConvKey,
+    fromBotId: botA.id,
+    targetBotId: botB.id,
+    instruction: "后台帮我整理月度账单",
+    wait: false,
+    mode: "main",
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.waited, false);
+  assert.equal(res.mode, "main");
+  assert.equal(res.targetConvKey, botB.mainConvKey);
+});

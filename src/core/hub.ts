@@ -76,6 +76,7 @@ import { skillEvents } from "./skills.js";
 import { isSilentReply } from "./task-prompt.js";
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
+import { botEvents, botPromptBlock } from "./bots.js";
 
 // ---------- 事件 ----------
 
@@ -240,6 +241,9 @@ export type ConversationInfo = {
   taskId?: string;
   /** 把结果发回这条对话的定时任务（含暂停的任务） */
   tasks?: { id: string; title: string }[];
+  /** 归属的 Bot 实体 id 与角色 */
+  botId?: string;
+  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation";
 };
 
 /** 顶栏、列表里显示的专家 */
@@ -419,6 +423,18 @@ class Hub extends EventEmitter<{
       }
     });
     mcpEvents.on("changed", (users) => this.personalChanged(new Set(users)));
+    // Bot 人设或 Notebook 改动：让该 Bot 关联的空闲会话下次发消息时重新拉起以带上新提示词
+    const refreshBotConvs = (botId: string | undefined) => {
+      if (!botId) return;
+      for (const [key, live] of this.live) {
+        const conv = getConversation(key);
+        if (!conv || conv.botId !== botId) continue;
+        this.staleLive.add(live.id);
+        this.dropIfStale(key);
+      }
+    };
+    botEvents.on("changed", (_users, botId) => refreshBotConvs(botId));
+    botEvents.on("notebookChanged", (botId) => refreshBotConvs(botId));
     builtinAgentEvents.on("changed", (owner) => this.personalChanged(new Set([owner])));
     // workspaceRoot 改了：store 会把没显式 /cd 过的会话目录重置，正在跑的旧目录会话要作废
     onConfigChange((next, prev) => {
@@ -755,6 +771,8 @@ class Hub extends EventEmitter<{
       expert: this.expertBadge(conv),
       ...(memoryOwnerOf(conv) ? { personal: true } : {}),
       ...(conv.taskId ? { taskId: conv.taskId } : {}),
+      ...(conv.botId ? { botId: conv.botId } : {}),
+      ...(conv.botRole ? { botRole: conv.botRole } : {}),
       ...(() => {
         const owner = memoryOwnerOf(conv);
         const tasks = owner ? listTasks(owner).filter((task) => task.target.key === key) : [];
@@ -849,6 +867,12 @@ class Hub extends EventEmitter<{
     const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent) : {};
     const skills = expert ? sessionSkills(taskOwner, expert.skills) : builtin.skills;
     const permission = this.effectivePermission(conv);
+    const extraPrompt = [
+      botPromptBlock(conv),
+      taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     const session = driver.createSession(
       {
         cwd: conv.cwd,
@@ -863,8 +887,8 @@ class Hub extends EventEmitter<{
         ...(taskOwner && getUser(taskOwner)?.role !== "admin" ? { noSessionGrant: true } : {}),
         ...(expert ? { expert } : {}),
         ...(memory ? { memory } : {}),
-        ...(taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? { memoPrompt: MEMO_WRITING_GUIDE } : {}),
-        ...(taskOwner ? { tasks: { userId: taskOwner, convKey: key } } : {}),
+        ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),
+        ...(taskOwner ? { tasks: { userId: taskOwner, convKey: key, ...(conv.botId ? { botId: conv.botId } : {}) } } : {}),
         ...(skills ? { skills } : {}),
         ...(builtin.builtinMcp ? { builtinMcp: builtin.builtinMcp } : {}),
       },
@@ -1319,7 +1343,8 @@ class Hub extends EventEmitter<{
         // 定时任务也不按闲置过期：每天跑一次的任务要接着上次的上下文
         const ttl = config().sessionTtlMs;
         const switchedAfterEntry = (this.lastSwitch.get(key)?.at ?? 0) >= g.at;
-        const expired = !task && !switchedAfterEntry && ttl > 0 && Date.now() - lastActive > ttl;
+        const botExempt = !!(conv.botId && conv.botRole !== "analysis" && conv.botRole !== "delegation");
+        const expired = !task && !botExempt && !switchedAfterEntry && ttl > 0 && Date.now() - lastActive > ttl;
         if (expired) {
           await this.expireNow(key);
           if (waiting.cancelled) return;

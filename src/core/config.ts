@@ -31,6 +31,8 @@ export type FeishuBotConfig = {
   experts?: string[];
   /** 新聊天默认使用的专家，必须在 experts 中 */
   defaultExpert?: string;
+  /** 1:1 专属模式：可选固定映射到一个 Bot id，绑定私聊发消息直接进入该 Bot 对话 */
+  boundBotId?: string;
 };
 
 export type AppConfig = {
@@ -238,6 +240,7 @@ function normalizeBot(raw: Partial<FeishuBotConfig>): FeishuBotConfig {
   const agents = (raw.agents ?? []).filter((a) => (AGENT_IDS as readonly string[]).includes(a));
   const list = agents.length > 0 ? agents : ["claude"];
   const experts = Array.isArray(raw.experts) ? [...new Set(raw.experts.filter((id) => typeof id === "string" && (AGENT_IDS.includes(id as typeof AGENT_IDS[number]) || /^e_[a-f0-9]+$/.test(id))))] : undefined;
+  const boundBotId = typeof raw.boundBotId === "string" && /^bot_[a-f0-9]+$/.test(raw.boundBotId.trim()) ? raw.boundBotId.trim() : undefined;
   return {
     id: raw.id?.trim() || `bot_${crypto.randomBytes(3).toString("hex")}`,
     name: raw.name?.trim() || "飞书机器人",
@@ -251,6 +254,7 @@ function normalizeBot(raw: Partial<FeishuBotConfig>): FeishuBotConfig {
     agents: list,
     defaultAgent: raw.defaultAgent && list.includes(raw.defaultAgent) ? raw.defaultAgent : list[0]!,
     ...(experts ? { experts, defaultExpert: raw.defaultExpert && experts.includes(raw.defaultExpert) ? raw.defaultExpert : experts[0] ?? "" } : {}),
+    ...(boundBotId ? { boundBotId } : {}),
   };
 }
 

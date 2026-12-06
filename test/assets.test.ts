@@ -104,12 +104,14 @@ test("静态文件的缓存策略和接口耗时", { timeout: 20000 }, async (t)
   t.after(() => stopWeb());
 
   const page = await get(base, "/");
-  await t.test("旧 Bot 地址不再提供页面、资源或 API，也不跳转", async () => {
-    for (const path of ["/bot", "/bot/?invite=test", "/bot/app.js", "/open-bot", "/api/bots", "/api/bot-inbox"]) {
+  await t.test("旧 Bot 地址不再提供页面、资源或 API，也不跳转；新 /api/bots 需登录", async () => {
+    for (const path of ["/bot", "/bot/?invite=test", "/bot/app.js", "/open-bot", "/api/bot-inbox"]) {
       const result = await get(base, path);
       assert.equal(result.status, 404, path);
       assert.equal(result.headers.location, undefined, path);
     }
+    const botsApi = await get(base, "/api/bots");
+    assert.equal(botsApi.status, 401, "/api/bots");
   });
   const html = page.body.toString();
   const token = /src="\/v\/([0-9a-f]{12})\/app\.js"/.exec(html)?.[1];

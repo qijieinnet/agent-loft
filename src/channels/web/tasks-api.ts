@@ -8,6 +8,7 @@ import { memoryOwnerOf } from "../../core/personal.js";
 import { expertIdOf, getConversation } from "../../core/store.js";
 import { forgetTask, isTaskRunning, releaseTaskConv, runTaskNow } from "../../core/task-runner.js";
 import { serverTimeZone } from "../../core/task-schedule.js";
+import { getBotForUser } from "../../core/bots.js";
 import { createTask, deleteTask, getTask, listTasks, pushOptions, updateTask, viewOf, type Task, type TaskInput } from "../../core/tasks.js";
 import type { User } from "../../core/users.js";
 import { HttpError, readJsonBody, sendJson } from "./http.js";
@@ -38,10 +39,16 @@ type TaskBody = TaskInput & { convPermission?: unknown };
 /** 表单 / 请求里的字段先在这里核一遍：专家要是自己能用的、引擎要启用着，目录要在工作区里，对话要是自己的 */
 function checkInput(user: User, body: TaskBody): TaskInput {
   const { convPermission, ...out }: TaskBody = { ...body };
+  if (typeof body.botId === "string" && body.botId.trim()) {
+    const found = getBotForUser(user.id, body.botId.trim());
+    if (!found) throw new HttpError(400, "所选 Bot 不存在或无权限");
+    out.botId = found.bot.id;
+  }
   const target = body.target as { kind?: string; key?: string } | undefined;
   const conv = target?.kind === "conv" && target.key ? getConversation(target.key) : undefined;
   if (target?.kind === "conv" && (!conv || conv.hidden || memoryOwnerOf(conv) !== user.id)) throw new HttpError(400, "回复到的那条对话不存在了，改成专用对话吧");
   if (conv) {
+    if (conv.botId && !out.botId) out.botId = conv.botId;
     if (convPermission !== undefined) {
       if (!isPermissionLevel(convPermission)) throw new HttpError(400, "权限级别不对");
       if (conv.taskId) throw new HttpError(400, "这是另一个定时任务的专用对话，权限在那个任务里改");

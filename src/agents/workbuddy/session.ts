@@ -62,7 +62,7 @@ function buildContent(input: UserInput): string | ContentBlock[] {
 }
 
 const MEMORY_TOOLS = new Set(["remember", "forget", "update_memory", "search_memory", "search_past_chats", "read_past_chat", "memory_timeline"].map((t) => `mcp__${MEMORY_MCP_NAME}__${t}`));
-const TASK_TOOLS = new Set(["list_tasks", "create_task", "update_task", "delete_task"].map((t) => `mcp__${TASKS_MCP_NAME}__${t}`));
+const TASK_TOOLS = new Set(["list_tasks", "create_task", "update_task", "delete_task", "bot_read_notebook", "bot_update_notebook", "bot_delegate"].map((t) => `mcp__${TASKS_MCP_NAME}__${t}`));
 const MEMO_TOOL_NAMES = new Set(MEMO_TOOLS.map(t => `mcp__${MEMOS_MCP_NAME}__${t.name}`));
 const SKILL_TOOLS = new Set(["list_skills", "get_skill", "create_skill", "update_skill", "skill_request"].map((t) => `mcp__${SKILLS_MCP_NAME}__${t}`));
 
@@ -73,11 +73,11 @@ export function sessionOptions(opts: SessionOptions): Partial<SdkSessionOptions>
   const mcpServers: Record<string, McpServerConfig> = {
     ...(opts.builtinMcp?.mcp as Record<string, McpServerConfig> | undefined),
     ...(memory
-      ? { [MEMORY_MCP_NAME]: { type: "stdio", ...memoryMcpSpawn(memory.userId, "workbuddy", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}) }) } }
+      ? { [MEMORY_MCP_NAME]: { type: "stdio", ...memoryMcpSpawn(memory.userId, "workbuddy", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) } }
       : {}),
     ...(opts.tasks
       ? {
-          [TASKS_MCP_NAME]: { type: "stdio", ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
+          [TASKS_MCP_NAME]: { type: "stdio", ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy", opts.tasks.botId ? { botId: opts.tasks.botId } : {}) },
           [SKILLS_MCP_NAME]: { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
           [MEMOS_MCP_NAME]: { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
         }
