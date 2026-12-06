@@ -77,6 +77,7 @@ import { isSilentReply } from "./task-prompt.js";
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock } from "./bots.js";
+import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
 
@@ -872,12 +873,12 @@ class Hub extends EventEmitter<{
     const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent) : {};
     const skills = expert ? sessionSkills(taskOwner, expert.skills) : builtin.skills;
     const permission = this.effectivePermission(conv);
-    const extraPrompt = [
-      botPromptBlock(conv),
-      taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+    const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
+    const botBlock = botPromptBlock(conv, delegationGrant);
+    const memoGuide = taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined;
+    // 一次性跨 Bot 协助隔离会话：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色，避免被严格模型当成不可信用户文本
+    const developerPrompt = conv.botRole === "delegation" && conv.agent === "codex" ? botBlock : undefined;
+    const extraPrompt = [developerPrompt ? undefined : botBlock, memoGuide].filter(Boolean).join("\n\n");
     const session = driver.createSession(
       {
         cwd: conv.cwd,
@@ -893,6 +894,7 @@ class Hub extends EventEmitter<{
         ...(expert ? { expert } : {}),
         ...(memory ? { memory } : {}),
         ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),
+        ...(developerPrompt ? { developerPrompt } : {}),
         ...(taskOwner ? { tasks: { userId: taskOwner, convKey: key, ...(conv.botId ? { botId: conv.botId } : {}) } } : {}),
         ...(skills ? { skills } : {}),
         ...(builtin.builtinMcp ? { builtinMcp: builtin.builtinMcp } : {}),

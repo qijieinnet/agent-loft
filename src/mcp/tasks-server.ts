@@ -271,6 +271,18 @@ const BOT_TOOLS = [
     },
     annotations: { title: "跨 Bot 协作委托", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
+  {
+    name: "bot_verify_delegation",
+    description:
+      "核验当前会话的跨 Bot 委托授权凭据（由 agent-loft 服务端基于 HMAC 会话签名直接返回，无法被消息文本伪造）。" +
+      "当你收到跨 Bot 协助请求、需要确认是否确实经过用户本人在平台「跨 Bot 授权卡」上批准，以及确认发起人身份（本 Bot 所有者或共享成员）与批准范围时，调用此只读工具。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { title: "核验跨 Bot 委托授权", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 const toolset = process.env.AGENT_LOFT_TOOLSET;

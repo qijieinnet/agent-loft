@@ -990,3 +990,15 @@ test("后台记忆整理仍使用无工具的临时 Codex thread，返回结构�
   assert.deepEqual(await result, {});
   take("thread/unsubscribe").resolve({});
 });
+
+test("一次性跨 Bot 协助会话通过 thread/start.developerInstructions 传入 developerPrompt", async () => {
+  calls.length = 0;
+  const { session } = makeSession({ developerPrompt: "平台已核验跨 Bot 授权（grant_id: dlg_test123）" });
+  session.send({ text: "查询 11 月支出", attachments: [] });
+  await tick();
+  const start = take("thread/start");
+  assert.equal(start.params.developerInstructions, "平台已核验跨 Bot 授权（grant_id: dlg_test123）");
+  await session.dispose();
+  start.reject(new Error("disposed"));
+  await tick();
+});

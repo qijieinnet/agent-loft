@@ -266,6 +266,8 @@ export type SessionOptions = {
   expert?: ExpertRuntime;
   /** 当前主人有授权的可写笔记库时提供的整理说明。 */
   memoPrompt?: string;
+  /** 仅用于一次性会话（如跨 Bot 协助隔离会话）：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色。 */
+  developerPrompt?: string;
   /** 这条对话主人的记忆：prompt 拼进系统提示，userId 交给记忆工具（记给谁由这里定死） */
   memory?: {
     userId: string;

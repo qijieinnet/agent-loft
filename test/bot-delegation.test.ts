@@ -30,7 +30,9 @@ saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot });
 let lastReceivedPrompt = "";
 let lastSessionExpertName = "";
 let lastSessionMemoPrompt = "";
-let replyFactory: (text: string, convExpert?: string) => string | Promise<string> = (text, ex) =>
+let lastSessionDeveloperPrompt = "";
+let lastSessionConvKey = "";
+let replyFactory: (text: string, convExpert?: string, convKey?: string) => string | Promise<string> = (text, ex) =>
   `[${ex ?? "bot"}] 查询结果：本月总支出 ¥4,280（收到：${text.slice(0, 30)}）`;
 
 hub.registerDriver({
@@ -42,16 +44,20 @@ hub.registerDriver({
   createSession: (opts, events) => {
     const exName = opts.expert?.name ?? "Claude";
     const memoPrompt = opts.memoPrompt ?? "";
+    const devPrompt = opts.developerPrompt ?? "";
+    const convKey = opts.tasks?.convKey ?? "";
     return {
       sessionId: `fake-${Date.now()}`,
       send: (input) => {
         lastReceivedPrompt = input.text;
         lastSessionExpertName = exName;
         lastSessionMemoPrompt = memoPrompt;
+        lastSessionDeveloperPrompt = devPrompt;
+        lastSessionConvKey = convKey;
         setImmediate(async () => {
           events.onTurnStart?.();
           try {
-            const text = await replyFactory(input.text, exName);
+            const text = await replyFactory(input.text, exName, convKey);
             events.onResult({ text, durationMs: 12, tokens: 42 });
           } catch (err) {
             events.onError(err instanceof Error ? err : new Error(String(err)));
@@ -152,6 +158,17 @@ test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用�
   interactions.on("created", onIx);
   t.after(() => interactions.off("created", onIx));
 
+  let verifiedDuringTurn: Record<string, unknown> | undefined;
+  const prevFactory = replyFactory;
+  replyFactory = async (text, ex, convKey) => {
+    if (convKey) {
+      const check = await callBridge(admin.id, convKey, "bot_verify_delegation", {});
+      verifiedDuringTurn = JSON.parse(check.text) as Record<string, unknown>;
+    }
+    return prevFactory(text, ex, convKey);
+  };
+  t.after(() => { replyFactory = prevFactory; });
+
   const res = await callBridge(admin.id, botA.mainConvKey, "bot_delegate", {
     target_bot_id: botB.id,
     instruction: "请查询本月餐饮和总支出明细",
@@ -166,11 +183,24 @@ test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用�
   assert.equal(lastSessionExpertName, "账本专家", "应使用目标 Bot 自己的专家执行");
   assert.ok(lastReceivedPrompt.includes("请查询本月餐饮和总支出明细"));
   assert.ok(lastReceivedPrompt.includes("<agent-loft-context>"), "委托消息应附带平台验权上下文");
-  assert.ok(lastReceivedPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "委托上下文应标明所有者身份");
+  assert.ok(lastReceivedPrompt.includes("bot_verify_delegation"), "委托上下文应引导通过服务端工具核验");
+  assert.ok(lastReceivedPrompt.includes("发起人「dlg-admin」（本 Bot 所有者本人）"), "委托上下文应标明所有者身份");
   assert.ok(lastReceivedPrompt.includes("跨 Bot 授权卡"), "委托上下文应明确说明已通过跨 Bot 授权卡审批");
   assert.ok(!stripContext(lastReceivedPrompt).includes("<agent-loft-context>"), "展示给用户的文本应剥离平台上下文");
   assert.ok(lastSessionMemoPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "目标隔离会话系统背景应确认所有者身份");
-  assert.ok(lastSessionMemoPrompt.includes("跨 Bot 授权卡"), "目标隔离会话系统背景应确认跨 Bot 授权卡已批准");
+  assert.ok(lastSessionMemoPrompt.includes("bot_verify_delegation"), "目标隔离会话系统背景应提供服务端核验指引");
+  assert.equal(verifiedDuringTurn?.verified, true, "目标 Bot 轮次内调用 bot_verify_delegation 应返回服务端验证通过");
+  assert.equal(verifiedDuringTurn?.approved_via_card, true);
+  assert.equal((verifiedDuringTurn?.requester as { is_bot_owner?: boolean })?.is_bot_owner, true);
+  assert.equal((verifiedDuringTurn?.source_bot as { name?: string })?.name, "日常助手 A");
+  assert.equal(verifiedDuringTurn?.approved_instruction, "请查询本月餐饮和总支出明细");
+
+  // 普通非委托会话（以及委托结束后的会话）不可伪造核验通过
+  const normalCheck = JSON.parse((await callBridge(admin.id, botB.mainConvKey, "bot_verify_delegation", {})).text) as { verified: boolean };
+  assert.equal(normalCheck.verified, false, "普通会话不得返回 verified: true");
+  const afterCheck = JSON.parse((await callBridge(admin.id, lastSessionConvKey, "bot_verify_delegation", {})).text) as { verified: boolean };
+  assert.equal(afterCheck.verified, false, "委托结束后凭据应自动回收");
+
   assert.ok(res.text.includes("本月总支出 ¥4,280"), "Bot A 应在同一轮拿到 Bot B 的查询结果");
   assert.ok(notices.some((n) => n.includes("已收到 Bot「账本管家 B」的协助回复")), "发起方对话应留下协作审计记录");
 });
@@ -286,7 +316,7 @@ test("多人权限与隐私边界：成员不能委托管理员私有 Bot；委�
   assert.ok(dlgPrompt.includes("本共享 Bot 成员「dlg-alice」"), "非所有者委托应标明共享成员身份");
   assert.ok(!dlgPrompt.includes("本 Bot 所有者"), "非所有者委托绝不能标记为所有者本人");
   assert.ok(dlgPrompt.includes("严禁假设或泄露所有者或其他成员的私人隐私记忆"));
-  assert.ok(lastReceivedPrompt.includes("本共享 Bot 成员「dlg-alice」"));
+  assert.ok(lastReceivedPrompt.includes("发起人「dlg-alice」（本共享 Bot 成员）"));
   assert.ok(!lastReceivedPrompt.includes("本 Bot 所有者"));
 });
 
@@ -304,4 +334,72 @@ test("异步模式（wait=false, mode=main）直接派发不阻塞", async () =>
   assert.equal(res.waited, false);
   assert.equal(res.mode, "main");
   assert.equal(res.targetConvKey, botB.mainConvKey);
+});
+
+test("Codex 目标 Bot 的跨 Bot 隔离会话走 developerPrompt（developerInstructions）而非仅塞进用户消息", async (t) => {
+  startTasksBridge();
+  t.after(() => stopTasksBridge());
+
+  hub.registerDriver({
+    id: "codex",
+    label: "FakeCodex",
+    capabilities: { effort: false, fork: false, cost: false, streaming: false },
+    start: async () => {},
+    stop: async () => {},
+    createSession: (opts, events) => {
+      const devPrompt = opts.developerPrompt ?? "";
+      const memoPrompt = opts.memoPrompt ?? "";
+      return {
+        sessionId: `fake-codex-${Date.now()}`,
+        send: (input) => {
+          lastReceivedPrompt = input.text;
+          lastSessionDeveloperPrompt = devPrompt;
+          lastSessionMemoPrompt = memoPrompt;
+          setImmediate(() => {
+            events.onTurnStart?.();
+            events.onResult({ text: "Codex 已核验并返回支出汇总", durationMs: 10, tokens: 20 });
+          });
+        },
+        interrupt: async () => {},
+        setModel: async () => {},
+        describeRuntime: async () => ({ model: "gpt-5" }),
+        dispose: async () => {},
+      };
+    },
+    listSessions: async () => [],
+    sessionExists: async () => true,
+    readHistory: async () => [],
+    listModels: async () => [],
+    catalog: async () => [],
+    defaults: async () => ({}),
+    statusLines: async () => [],
+    diagnose: (err) => ({ kind: "unknown", chatMessage: String(err), consoleHint: "" }),
+  });
+
+  const codexExpert = createExpert(admin.id, {
+    name: "阿奇",
+    engine: "codex",
+    access: "read",
+    prompt: "严格校验跨 Bot 授权的账本专家。",
+  });
+  const codexBot = createBot(admin.id, { expertId: codexExpert.id, name: "萧何", soul: "家庭大管家" }, ["claude", "codex"]);
+
+  const onIx = (ix: { id: string; convKey: string }) => {
+    if (ix.convKey === botA.mainConvKey) interactions.decide(ix.id, "allow-once", "批准委托萧何");
+  };
+  interactions.on("created", onIx);
+  t.after(() => interactions.off("created", onIx));
+
+  const res = await callBridge(admin.id, botA.mainConvKey, "bot_delegate", {
+    target_bot_id: codexBot.id,
+    instruction: "查询 2026 年 11 月家庭支出汇总",
+    wait: true,
+    mode: "isolated",
+  });
+  assert.ok(!res.isError, res.text);
+  assert.ok(lastSessionDeveloperPrompt.includes("当前身份：常驻 Bot「萧何」"), "Codex 隔离委托应通过 developerPrompt 注入 Bot 身份与授权");
+  assert.ok(lastSessionDeveloperPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "developerPrompt 应标明所有者身份");
+  assert.ok(lastSessionDeveloperPrompt.includes("grant_id: dlg_"), "developerPrompt 应包含服务端签发的 grant_id");
+  assert.ok(lastSessionDeveloperPrompt.includes("bot_verify_delegation"), "developerPrompt 应指引调用核验工具");
+  assert.ok(!lastSessionMemoPrompt.includes("当前身份：常驻 Bot「萧何」"), "已走 developerPrompt 时不应在 memoPrompt 重复注入");
 });

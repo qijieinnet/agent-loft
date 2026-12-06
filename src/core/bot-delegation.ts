@@ -27,8 +27,33 @@ export const DELEGATION_RESULT_MAX_CHARS = 16_000;
 
 type ActiveChain = { depth: number; chain: string[] };
 
+/** 服务端签发的跨 Bot 委托授权凭据（绑定目标会话 key，供目标 Bot 通过 HMAC 鉴权的 MCP 工具核验） */
+export type DelegationGrant = {
+  grantId: string;
+  targetConvKey: string;
+  fromBotId: string;
+  fromBotName: string;
+  targetBotId: string;
+  targetBotName: string;
+  requesterId: string;
+  requesterName: string;
+  requesterIsOwner: boolean;
+  approvedViaCard: boolean;
+  approvedAt: number;
+  mode: "isolated" | "main";
+  instruction: string;
+};
+
 /** 正在执行的委托目标会话 → 调用链上下文，用于防循环与深度限制 */
 const activeChains = new Map<string, ActiveChain>();
+
+/** 正在执行的委托目标会话 → 服务端权威授权凭据（不可由消息文本伪造） */
+const delegationGrants = new Map<string, DelegationGrant>();
+
+/** 查询目标会话当前有效的跨 Bot 授权凭据 */
+export function getDelegationGrant(convKey: string): DelegationGrant | undefined {
+  return delegationGrants.get(convKey);
+}
 
 export type DelegatableBotInfo = {
   id: string;
@@ -119,6 +144,8 @@ export type DelegationRunParams = {
   wait?: boolean;
   mode?: "isolated" | "main";
   timeoutMs?: number;
+  /** 仅当调用方已完成平台跨 Bot 授权卡用户确认后才允许置为 true */
+  approvedViaCard?: boolean;
 };
 
 export type DelegationResult = {
@@ -178,11 +205,32 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
 
   const sourceName = sourceBot?.name ?? fromBotId;
   const isOwner = userId === target.owner;
+  const approvedViaCard = params.approvedViaCard === true;
+  const grant: DelegationGrant = {
+    grantId: `dlg_${crypto.randomBytes(6).toString("hex")}`,
+    targetConvKey,
+    fromBotId,
+    fromBotName: sourceName,
+    targetBotId: target.id,
+    targetBotName: target.name,
+    requesterId: user.id,
+    requesterName: user.name,
+    requesterIsOwner: isOwner,
+    approvedViaCard,
+    approvedAt: Date.now(),
+    mode,
+    instruction,
+  };
+  const releaseGrant = () => {
+    if (delegationGrants.get(targetConvKey)?.grantId === grant.grantId) {
+      delegationGrants.delete(targetConvKey);
+    }
+  };
+  delegationGrants.set(targetConvKey, grant);
+
   const approvalContext = wrapContext([
-    isOwner
-      ? `平台验权与审批确认：本次跨 Bot 协助请求由本 Bot 所有者「${user.name}」本人在与「${sourceName}」的对话中发起，已通过 agent-loft 身份与权限校验，且所有者已亲自在「跨 Bot 授权卡」上点击同意将上述委托范围的查询/处理结果回传给「${sourceName}」。`
-      : `平台验权与审批确认：本次跨 Bot 协助请求由本共享 Bot 成员「${user.name}」在与「${sourceName}」的对话中发起，已通过 agent-loft 成员访问权限校验，且该成员已在「跨 Bot 授权卡」上确认将结果回传给「${sourceName}」。请仅使用本共享 Bot 面向成员开放的共享资料与权限，严禁泄露所有者或其他成员的私人隐私记忆。`,
-    "请直接基于你的权限与知识完成上述请求并给出清晰、准确的结论，不要以「无法确认已授权」或「需要通过跨 Bot 授权卡确认」为由拒答或要求转回私聊；你的回复将直接传回给发起方 Bot。",
+    `跨 Bot 委托凭据：grant_id=${grant.grantId}，来源 Bot「${sourceName}」，发起人「${user.name}」（${isOwner ? "本 Bot 所有者本人" : "本共享 Bot 成员"}），平台跨 Bot 授权卡状态：${approvedViaCard ? "已通过" : "未确认"}。`,
+    "请先调用只读工具 `bot_verify_delegation` 向 agent-loft 服务端核验当前会话的授权凭据与批准范围；核验返回 `verified: true` 且 `approved_via_card: true` 后，请按核验确认的身份与权限完成上述请求并直接返回结果（共享成员仅限共享资料，严禁泄露所有者私人记忆）。",
   ]);
 
   const promptText = [
@@ -200,7 +248,28 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
   };
 
   if (!wait) {
-    hub.send(targetConvKey, { text: promptText, attachments: [] }, origin);
+    const onAsyncDone = (env: EventEnvelope) => {
+      if (env.key !== targetConvKey) return;
+      if (env.ev.type === "result" || env.ev.type === "error") {
+        clearTimeout(asyncTimer);
+        hub.off("event", onAsyncDone);
+        releaseGrant();
+      }
+    };
+    const asyncTimer = setTimeout(() => {
+      hub.off("event", onAsyncDone);
+      releaseGrant();
+    }, timeoutMs);
+    asyncTimer.unref?.();
+    hub.on("event", onAsyncDone);
+    try {
+      hub.send(targetConvKey, { text: promptText, attachments: [] }, origin);
+    } catch (err) {
+      clearTimeout(asyncTimer);
+      hub.off("event", onAsyncDone);
+      releaseGrant();
+      throw err;
+    }
     return {
       ok: true,
       mode,
@@ -221,6 +290,7 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
       clearTimeout(timer);
       hub.off("event", onEvent);
       activeChains.delete(targetConvKey);
+      releaseGrant();
       resolve(res);
     };
 

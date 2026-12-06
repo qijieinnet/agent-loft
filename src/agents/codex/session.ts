@@ -569,7 +569,10 @@ export class CodexSession implements AgentSession {
       } else if (resumeId) {
         res = await appServer.call<ThreadResponse>("thread/resume", { threadId: resumeId, excludeTurns: true, ...shared });
       } else {
-        res = await appServer.call<ThreadResponse>("thread/start", shared);
+        res = await appServer.call<ThreadResponse>("thread/start", {
+          ...shared,
+          ...(this.opts.developerPrompt ? { developerInstructions: this.opts.developerPrompt } : {}),
+        });
       }
     } finally {
       opening.delete(this);

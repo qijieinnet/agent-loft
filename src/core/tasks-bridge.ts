@@ -24,7 +24,7 @@ import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS
 import { getUser } from "./users.js";
 import { SKILL_TOOL_NAMES, skillToolCall } from "./skills-bridge.js";
 import { readNotebook, updateNotebook } from "./bots.js";
-import { executeBotDelegation, listDelegatableBots, validateDelegation } from "./bot-delegation.js";
+import { executeBotDelegation, getDelegationGrant, listDelegatableBots, validateDelegation } from "./bot-delegation.js";
 
 type Reply = { text: string; isError?: boolean };
 const fail = (text: string): Reply => ({ text, isError: true });
@@ -158,6 +158,36 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       return fail(err instanceof Error ? err.message : String(err));
     }
   }
+  if (tool === "bot_verify_delegation") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const grant = getDelegationGrant(convKey);
+    if (!grant || !grant.approvedViaCard || grant.targetBotId !== conv.botId) {
+      return {
+        text: JSON.stringify({
+          verified: false,
+          reason: "当前会话不存在经平台跨 Bot 授权卡批准的有效委托凭据。",
+        }),
+      };
+    }
+    return {
+      text: JSON.stringify({
+        verified: true,
+        grant_id: grant.grantId,
+        approved_via_card: true,
+        approved_at: new Date(grant.approvedAt).toISOString(),
+        mode: grant.mode,
+        source_bot: { id: grant.fromBotId, name: grant.fromBotName },
+        target_bot: { id: grant.targetBotId, name: grant.targetBotName },
+        requester: {
+          id: grant.requesterId,
+          name: grant.requesterName,
+          is_bot_owner: grant.requesterIsOwner,
+          role: grant.requesterIsOwner ? "owner" : "shared_member",
+        },
+        approved_instruction: grant.instruction,
+      }),
+    };
+  }
   if (tool === "bot_delegate") {
     if (!conv.botId) return fail("当前对话不是 Bot 对话。");
     if (inTaskTurn || inEventTurn) return fail("后台定时任务或事件分析轮次不能发起跨 Bot 委托。");
@@ -213,6 +243,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
         instruction,
         wait,
         mode,
+        approvedViaCard: true,
       });
       if (!res.waited) {
         return { text: `已将任务异步派发给 Bot「${res.targetBotName}」（会话 ${res.targetConvKey}），对方正在处理。` };

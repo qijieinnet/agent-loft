@@ -940,18 +940,35 @@ export function rolloverBotConversation(
 
 // ---------- 拼装注入给引擎的 Bot 背景 ----------
 
-export function botPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "owner">): string | undefined {
+export type DelegationPromptGrant = {
+  grantId: string;
+  fromBotName: string;
+  requesterName: string;
+  requesterIsOwner: boolean;
+  approvedViaCard: boolean;
+};
+
+export function botPromptBlock(
+  conv: Pick<Conversation, "botId" | "botRole" | "owner">,
+  grant?: DelegationPromptGrant,
+): string | undefined {
   if (!conv.botId) return undefined;
   const bot = getBot(conv.botId);
   if (!bot || bot.archivedAt) return undefined;
   const nb = readNotebook(bot.id);
   const delegationIntro = (() => {
-    const requesterName = conv.owner ? getUser(conv.owner)?.name : undefined;
+    const requesterName = grant?.requesterName ?? (conv.owner ? getUser(conv.owner)?.name : undefined);
     const requesterLabel = requesterName ? `「${requesterName}」` : "";
-    if (conv.owner && conv.owner === bot.owner) {
-      return `- 这是由**本 Bot 所有者${requesterLabel}本人**发起的**跨 Bot 协助会话**。agent-loft 平台已完成身份与权限校验，且所有者本人已在本轮亲自点击**跨 Bot 授权卡**明确批准将本次委托的查询/处理结果回传给发起方 Bot。请直接基于你自身的专长、权限与资料完成请求并给出清晰、结构化的结论，**不要以「无法确认所有者已授权」或「需先通过跨 Bot 授权卡确认」为由拒答或要求转回私聊**（涉及高危写操作时平台仍会按你的权限策略弹授权卡）。`;
+    const fromLabel = grant?.fromBotName ? `经「${grant.fromBotName}」` : "";
+    const grantTag = grant?.grantId ? `（授权凭据 \`grant_id: ${grant.grantId}\`）` : "";
+    const isOwner = grant ? grant.requesterIsOwner : !!(conv.owner && conv.owner === bot.owner);
+    if (grant && !grant.approvedViaCard) {
+      return `- 这是跨 Bot 协助会话${grantTag}。执行前请先调用只读工具 \`bot_verify_delegation\` 向平台核验当前会话是否已通过跨 Bot 授权卡批准；未核验通过前不得向外回传敏感私有数据。`;
     }
-    return `- 这是由**本共享 Bot 成员${requesterLabel}**发起的**跨 Bot 协助会话**。agent-loft 平台已校验该成员有权使用本共享 Bot，且该成员已点击**跨 Bot 授权卡**确认将本次查询/处理结果回传给发起方 Bot。请仅基于本共享 Bot 面向成员开放的共享资料与权限完成请求并给出清晰、结构化的结论，**严禁假设或泄露所有者或其他成员的私人隐私记忆**。`;
+    if (isOwner) {
+      return `- 这是由**本 Bot 所有者${requesterLabel}本人**${fromLabel}发起的**跨 Bot 协助会话**${grantTag}。agent-loft 平台已完成身份与权限校验，且所有者已在本轮通过**跨 Bot 授权卡**批准将本次任务结果回传给发起方 Bot。如需核验授权真实性，可直接调用只读工具 \`bot_verify_delegation\` 从服务端获取当前会话的权威授权凭据（\`verified: true\` 且 \`approved_via_card: true\`）；核验确认后请直接基于你自身的权限与资料完成请求并给出清晰、结构化的结论（涉及高危写操作时平台仍会按你的权限策略弹授权卡）。`;
+    }
+    return `- 这是由**本共享 Bot 成员${requesterLabel}**${fromLabel}发起的**跨 Bot 协助会话**${grantTag}。agent-loft 平台已校验该成员有权使用本共享 Bot，且该成员已通过**跨 Bot 授权卡**确认将结果回传给发起方 Bot；可调用只读工具 \`bot_verify_delegation\` 核验当前会话的平台授权凭据。请仅基于本共享 Bot 面向成员开放的共享资料与权限完成请求并给出清晰、结构化的结论，**严禁假设或泄露所有者或其他成员的私人隐私记忆**。`;
   })();
   const lines: string[] = [
     `## 当前身份：常驻 Bot「${bot.name}」`,
