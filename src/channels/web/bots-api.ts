@@ -23,18 +23,23 @@ import {
   type BotMember,
 } from "../../core/bots.js";
 import {
+  buildSampleWebhookPayload,
   createTrigger,
   deleteTrigger,
   getTrigger,
   ingestWebhookEvent,
   listBotEvents,
   listTriggers,
+  recordTriggerEvent,
   redactTrigger,
   retryBotEventDelivery,
   rotateTriggerSecret,
   updateTrigger,
   verifyWebhookToken,
 } from "../../core/bot-triggers.js";
+import { listBotActivities, recordBotActivity, type BotActivityKind } from "../../core/bot-activity.js";
+import { countOpenBotRequests, listBotRequests, respondBotRequest, type RespondBotRequestAction } from "../../core/bot-requests.js";
+import { listBotRoutines, parseRoutineSentence } from "../../core/bot-routines.js";
 import { drainBotRunner, pollHttpTrigger } from "../../core/bot-runner.js";
 import { config } from "../../core/config.js";
 import { hub } from "../../core/hub.js";
@@ -101,12 +106,15 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
     activeAt,
     taskCount: tasks.length,
     triggerCount: triggers.length,
+    openRequestCount: countOpenBotRequests(bot.id),
     notebook: nb,
     scoutAgent: bot.scoutAgent,
     scoutModel: bot.scoutModel,
     notifyPolicy: membership.notifyPolicy,
     ownerNotifyPolicy: bot.notifyPolicy,
     heartbeat: bot.heartbeat,
+    autoRollover: bot.autoRollover,
+    automation: bot.automation,
     members: members.map((m) => {
       const u = getUser(m.userId);
       return {
@@ -174,6 +182,8 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           scoutModel: typeof body.scoutModel === "string" ? body.scoutModel : undefined,
           notifyPolicy: body.notifyPolicy,
           heartbeat: body.heartbeat,
+          autoRollover: body.autoRollover,
+          automation: body.automation,
         },
         enabled,
       );
@@ -204,6 +214,9 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     const tasks = tasksOfBotForUser(bot, membership, user.id);
     const triggers = listTriggers(bot.id).map(redactTrigger);
     const events = listBotEvents(user.id, bot.id, 40);
+    const routines = listBotRoutines(user.id, bot, membership);
+    const requests = listBotRequests(bot.id, { limit: 50 });
+    const activities = listBotActivities(bot.id, { limit: 80 });
     const memoryOwner = bot.sharedConvKey ? bot.owner : user.id;
     const memories = listBotMemoryItems(memoryOwner, bot.id);
     const boundFeishuBots = config()
@@ -223,6 +236,9 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       tasks,
       triggers,
       events,
+      routines,
+      requests,
+      activities,
       memories,
       boundFeishuBots,
       weixinBinding,
@@ -250,6 +266,8 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           ...(body.scoutModel !== undefined ? { scoutModel: body.scoutModel === null ? null : String(body.scoutModel) } : {}),
           ...(body.notifyPolicy !== undefined ? { notifyPolicy: body.notifyPolicy } : {}),
           ...(body.heartbeat !== undefined ? { heartbeat: body.heartbeat } : {}),
+          ...(body.autoRollover !== undefined ? { autoRollover: body.autoRollover } : {}),
+          ...(body.automation !== undefined ? { automation: body.automation } : {}),
         },
         enabled,
       );
@@ -301,6 +319,17 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       const result = rolloverBotConversation(user.id, bot.id, convKey, {
         ...(typeof body.note === "string" ? { note: body.note } : {}),
       });
+      if (result.rolled) {
+        recordBotActivity({
+          botId: bot.id,
+          convKey,
+          actor: `user:${user.id}`,
+          kind: "rollover",
+          summary: "手动开启新话题（上下文滚存）",
+          detail: typeof body.note === "string" && body.note.trim() ? body.note.trim().slice(0, 400) : undefined,
+          outcome: "ok",
+        });
+      }
       hub.emitEvent(convKey, { type: "meta" });
       sendJson(res, 200, result);
       return;
@@ -428,17 +457,45 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         if (cur.kind === "http_poll") {
           const result = await pollHttpTrigger(cur);
           if (result.changed) void drainBotRunner();
+          recordBotActivity({
+            botId: bot.id,
+            actor: `user:${user.id}`,
+            kind: "trigger",
+            summary: `手动试运行 HTTP 轮询「${cur.name}」：${result.changed ? "检测到变化" : result.error ? `失败（${result.error}）` : "无变化"}`,
+            outcome: result.error ? "failed" : "ok",
+          });
           sendJson(res, 200, result);
           return;
         }
-        const decision = ingestWebhookEvent(cur, {
-          eventId: `test-${Date.now()}`,
-          status: cur.config.matchValue || "failed",
-          message: "这是一条手动触发的测试事件",
-          test: true,
-        });
+        if (cur.kind === "internal") {
+          const decision = recordTriggerEvent(cur, {
+            dedupKey: `test-internal-${Date.now()}`,
+            summary: `${cur.name}：手动触发的内部备份测试事件`,
+            payload: { test: true, ok: false, name: "test-backup.db", error: "模拟测试事件" },
+          });
+          if (decision.accepted) void drainBotRunner();
+          recordBotActivity({
+            botId: bot.id,
+            actor: `user:${user.id}`,
+            kind: "trigger",
+            summary: `手动试运行内部监听「${cur.name}」`,
+            outcome: decision.accepted ? "ok" : "silent",
+          });
+          sendJson(res, 200, decision);
+          return;
+        }
+        const sample = buildSampleWebhookPayload(cur);
+        const decision = ingestWebhookEvent(cur, sample);
         if (decision.accepted) void drainBotRunner();
-        sendJson(res, 200, decision);
+        recordBotActivity({
+          botId: bot.id,
+          actor: `user:${user.id}`,
+          kind: "trigger",
+          summary: `手动发送 Webhook 测试事件「${cur.name}」：${decision.accepted ? "已入队" : `未命中（${decision.reason}）`}`,
+          detail: JSON.stringify(sample),
+          outcome: decision.accepted ? "ok" : "silent",
+        });
+        sendJson(res, 200, { ...decision, sample });
         return;
       } catch (err) {
         mapErr(err);
@@ -462,6 +519,59 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       } catch (err) {
         mapErr(err);
       }
+    }
+  }
+
+  // Requests inbox: GET /api/bots/:id/requests | POST /api/bots/:id/requests/:reqId/respond
+  if (sub === "requests") {
+    if (!subId && method === "GET") {
+      const onlyOpen = url.searchParams.get("open") === "1";
+      sendJson(res, 200, { requests: listBotRequests(bot.id, { onlyOpen, limit: 60 }) });
+      return;
+    }
+    if (subId && subAction === "respond" && method === "POST") {
+      const body = await readJsonBody<{ action?: unknown; answer?: unknown; deliver?: unknown }>(req);
+      const action = String(body.action ?? "") as RespondBotRequestAction;
+      if (!["answer", "done", "dismiss", "reopen"].includes(action)) {
+        throw new HttpError(400, "无效的请求处理动作（可选 answer / done / dismiss / reopen）");
+      }
+      try {
+        const result = respondBotRequest({
+          userId: user.id,
+          botId: bot.id,
+          requestId: subId,
+          action,
+          ...(typeof body.answer === "string" ? { answer: body.answer } : {}),
+          ...(body.deliver === false ? { deliverToBot: false } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      } catch (err) {
+        mapErr(err);
+      }
+    }
+  }
+
+  // Activity ledger: GET /api/bots/:id/activities
+  if (sub === "activities" && !subId && method === "GET") {
+    const rawKind = url.searchParams.get("kind")?.trim();
+    const limit = Number(url.searchParams.get("limit") ?? 80);
+    const kind = rawKind ? (rawKind as BotActivityKind) : undefined;
+    sendJson(res, 200, { activities: listBotActivities(bot.id, { ...(kind ? { kind } : {}), limit }) });
+    return;
+  }
+
+  // Unified Routines: GET /api/bots/:id/routines | POST /api/bots/:id/routines/parse
+  if (sub === "routines") {
+    if (!subId && method === "GET") {
+      sendJson(res, 200, { routines: listBotRoutines(user.id, bot, membership) });
+      return;
+    }
+    if (subId === "parse" && method === "POST") {
+      const body = await readJsonBody<{ sentence?: unknown }>(req);
+      const parsed = parseRoutineSentence(String(body.sentence ?? ""));
+      sendJson(res, 200, parsed);
+      return;
     }
   }
 

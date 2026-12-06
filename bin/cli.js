@@ -19,6 +19,7 @@ const COMMANDS = {
   user: "../src/cli/user.ts",
   service: "../src/cli/service.ts",
   doctor: "../src/cli/doctor.ts",
+  bot: "../src/cli/bot.ts",
 };
 
 const USAGE = `agent-loft —— 用飞书 / Web 驱动本机的 Claude Code 和 Codex
@@ -31,6 +32,7 @@ const USAGE = `agent-loft —— 用飞书 / Web 驱动本机的 Claude Code 和
   agent-loft user ...         Web 登录用户：list | add <名字> [--admin] | passwd | role | disable | enable | remove
   agent-loft service ...      开机自启：install | uninstall | restart | status
   agent-loft doctor           体检：配置 / agent / 飞书连通性
+  agent-loft bot ...          本机脚本驱动 Bot：list | run <Bot> <任务> [--wait] | status <Bot> <runId>
 
 配置目录：~/.agent-loft（可用 AGENT_LOFT_HOME 覆盖；已有旧的 ~/.im-agent 会继续沿用）
 `;

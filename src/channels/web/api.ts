@@ -113,6 +113,7 @@ import { linksAccountApi, linksServiceApi } from "./links-api.js";
 import { syncApi } from "./memory-sync-api.js";
 import { pushSessionId } from "./auth.js";
 import { handleTasksApi } from "./tasks-api.js";
+import { clearConversationToolAllows, listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { handleBotsApi, handleBotWebhook, listBotSummariesForUser } from "./bots-api.js";
 import { getBot } from "../../core/bots.js";
 import { handleMemosApi } from "./memos-api.js";
@@ -1201,6 +1202,20 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const conv = conversationOr404(key);
     // 别人的会话：当它不存在
     if (!visible(conv)) throw new HttpError(404, "会话不存在");
+
+    if (sub === "session-allows") {
+      if (method === "GET") {
+        sendJson(res, 200, { allows: listConversationToolAllows(key) });
+        return;
+      }
+      if (method === "DELETE") {
+        const toolKey = url.searchParams.get("toolKey")?.trim();
+        if (toolKey) revokeConversationToolAllow(key, toolKey);
+        else clearConversationToolAllows(key);
+        sendJson(res, 200, { ok: true, allows: listConversationToolAllows(key) });
+        return;
+      }
+    }
 
     if (sub && (await handleWorkspaceApi(req, res, url, sub, conv, user))) return;
 

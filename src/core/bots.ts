@@ -54,6 +54,21 @@ export type BotHeartbeatConfig = {
   lastRunAt?: number;
 };
 
+export type BotAutoRolloverConfig = {
+  enabled: boolean;
+  /** 上下文占用达到该百分比且空闲时自动滚存（50–95，默认 85） */
+  thresholdPct: number;
+  /** 滚存前自动提炼近期交接摘要写入工作状态本 */
+  summarize: boolean;
+};
+
+export type BotAutomationConfig = {
+  /** 是否允许本机脚本/CLI 自动化触发该 Bot（仅所有者可开关，Agent 不可自启） */
+  enabled: boolean;
+  /** 每小时最大脚本触发次数（1–300，默认 30） */
+  runsPerHour: number;
+};
+
 export type Bot = {
   id: string;
   owner: string;
@@ -68,6 +83,8 @@ export type Bot = {
   scoutModel?: string;
   notifyPolicy: BotNotifyPolicy;
   heartbeat: BotHeartbeatConfig;
+  autoRollover: BotAutoRolloverConfig;
+  automation: BotAutomationConfig;
   archivedAt?: number;
   createdAt: number;
   updatedAt: number;
@@ -114,6 +131,17 @@ export const DEFAULT_HEARTBEAT: BotHeartbeatConfig = {
   prompt: "",
 };
 
+export const DEFAULT_AUTO_ROLLOVER: BotAutoRolloverConfig = {
+  enabled: false,
+  thresholdPct: 85,
+  summarize: true,
+};
+
+export const DEFAULT_AUTOMATION: BotAutomationConfig = {
+  enabled: false,
+  runsPerHour: 30,
+};
+
 export const botEvents = new EventEmitter<{
   changed: [userIds: string[], botId?: string];
   notebookChanged: [botId: string, userIds: string[]];
@@ -135,6 +163,8 @@ type BotRow = {
   scout_model: string | null;
   notify_policy: string;
   heartbeat_cfg: string;
+  auto_rollover_cfg?: string | null;
+  automation_cfg?: string | null;
   archived_at: number | null;
   created_at: number;
   updated_at: number;
@@ -206,6 +236,29 @@ export function normalizeHeartbeat(input: unknown, prev: BotHeartbeatConfig = DE
   };
 }
 
+export function normalizeAutoRollover(input: unknown, prev: BotAutoRolloverConfig = DEFAULT_AUTO_ROLLOVER): BotAutoRolloverConfig {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ...prev };
+  const r = input as Record<string, unknown>;
+  const pctRaw = r.thresholdPct !== undefined ? Number(r.thresholdPct) : prev.thresholdPct;
+  const thresholdPct = Number.isFinite(pctRaw) ? Math.max(50, Math.min(95, Math.round(pctRaw))) : prev.thresholdPct;
+  return {
+    enabled: r.enabled !== undefined ? r.enabled === true : prev.enabled,
+    thresholdPct,
+    summarize: r.summarize !== undefined ? r.summarize === true : prev.summarize,
+  };
+}
+
+export function normalizeAutomation(input: unknown, prev: BotAutomationConfig = DEFAULT_AUTOMATION): BotAutomationConfig {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ...prev };
+  const r = input as Record<string, unknown>;
+  const limitRaw = r.runsPerHour !== undefined ? Number(r.runsPerHour) : prev.runsPerHour;
+  const runsPerHour = Number.isFinite(limitRaw) ? Math.max(1, Math.min(300, Math.round(limitRaw))) : prev.runsPerHour;
+  return {
+    enabled: r.enabled !== undefined ? r.enabled === true : prev.enabled,
+    runsPerHour,
+  };
+}
+
 function rowToBot(row: BotRow): Bot {
   return {
     id: row.id,
@@ -221,6 +274,8 @@ function rowToBot(row: BotRow): Bot {
     ...(row.scout_model ? { scoutModel: row.scout_model } : {}),
     notifyPolicy: normalizeNotifyPolicy(safeJson(row.notify_policy, DEFAULT_NOTIFY_POLICY)),
     heartbeat: normalizeHeartbeat(safeJson(row.heartbeat_cfg, DEFAULT_HEARTBEAT)),
+    autoRollover: normalizeAutoRollover(safeJson(row.auto_rollover_cfg, DEFAULT_AUTO_ROLLOVER)),
+    automation: normalizeAutomation(safeJson(row.automation_cfg, DEFAULT_AUTOMATION)),
     ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -432,6 +487,8 @@ export type CreateBotInput = {
   scoutModel?: string;
   notifyPolicy?: unknown;
   heartbeat?: unknown;
+  autoRollover?: unknown;
+  automation?: unknown;
 };
 
 export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?: readonly string[]): Bot {
@@ -459,6 +516,8 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
   const soul = cleanSoul(input.soul);
   const notifyPolicy = normalizeNotifyPolicy(input.notifyPolicy);
   const heartbeat = normalizeHeartbeat(input.heartbeat);
+  const autoRollover = normalizeAutoRollover(input.autoRollover);
+  const automation = normalizeAutomation(input.automation);
   const scoutAgent = typeof input.scoutAgent === "string" && input.scoutAgent.trim() ? input.scoutAgent.trim() : undefined;
   const scoutModel = typeof input.scoutModel === "string" && input.scoutModel.trim() ? input.scoutModel.trim() : undefined;
   if (scoutAgent === "agy") {
@@ -495,8 +554,8 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
     sql(`
       INSERT INTO bots (
         id, owner, expert_id, name, avatar, soul, main_conv_key, shared_conv_key,
-        is_primary, scout_agent, scout_model, notify_policy, heartbeat_cfg, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+        is_primary, scout_agent, scout_model, notify_policy, heartbeat_cfg, auto_rollover_cfg, automation_cfg, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       ownerId,
@@ -510,6 +569,8 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
       scoutModel ?? null,
       JSON.stringify(notifyPolicy),
       JSON.stringify(heartbeat),
+      JSON.stringify(autoRollover),
+      JSON.stringify(automation),
       now,
       now,
     );
@@ -540,6 +601,8 @@ export type UpdateBotInput = {
   scoutModel?: string | null;
   notifyPolicy?: unknown;
   heartbeat?: unknown;
+  autoRollover?: unknown;
+  automation?: unknown;
 };
 
 export function updateBot(actorId: string, botId: string, patch: UpdateBotInput, enabledAgents?: readonly string[]): Bot {
@@ -587,6 +650,8 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
         : bot.scoutModel;
   const nextPolicy = patch.notifyPolicy !== undefined ? normalizeNotifyPolicy(patch.notifyPolicy, bot.notifyPolicy) : bot.notifyPolicy;
   const nextHeartbeat = patch.heartbeat !== undefined ? normalizeHeartbeat(patch.heartbeat, bot.heartbeat) : bot.heartbeat;
+  const nextAutoRollover = patch.autoRollover !== undefined ? normalizeAutoRollover(patch.autoRollover, bot.autoRollover) : bot.autoRollover;
+  const nextAutomation = patch.automation !== undefined ? normalizeAutomation(patch.automation, bot.automation) : bot.automation;
 
   const effectiveEngine = nextEngine ?? botEngineOf(bot);
   const isShared = members.length > 1 || !!bot.sharedConvKey;
@@ -622,7 +687,8 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     sql(`
       UPDATE bots
       SET expert_id = ?, name = ?, avatar = ?, soul = ?, is_primary = ?,
-          scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?, updated_at = ?
+          scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?,
+          auto_rollover_cfg = ?, automation_cfg = ?, updated_at = ?
       WHERE id = ?
     `).run(
       nextExpertId,
@@ -634,6 +700,8 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
       nextScoutModel ?? null,
       JSON.stringify(nextPolicy),
       JSON.stringify(nextHeartbeat),
+      JSON.stringify(nextAutoRollover),
+      JSON.stringify(nextAutomation),
       now,
       botId,
     );
@@ -681,6 +749,8 @@ export function deleteBot(actorId: string, botId: string): boolean {
   const now = Date.now();
   transaction(() => {
     sql("DELETE FROM bot_deferred_notices WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_requests WHERE bot_id = ?").run(botId);
+    sql("DELETE FROM bot_activities WHERE bot_id = ?").run(botId);
     sql("DELETE FROM bot_events WHERE bot_id = ?").run(botId);
     sql("DELETE FROM bot_triggers WHERE bot_id = ?").run(botId);
     sql("DELETE FROM bot_notebooks WHERE bot_id = ?").run(botId);
@@ -991,6 +1061,7 @@ export function botPromptBlock(
     lines.push(
       "",
       "- **跨 Bot 协作**：当你缺少某项权限、资料库或专业能力（例如需要查询另一位 Bot 才拥有访问权的账本、笔记或系统）时，可先不带参数调用 `bot_delegate` 查看用户有哪些其他 Bot 及其能力，再经用户审批后向目标 Bot 发起委托并同步取回结果。",
+      "- **非阻塞请求收件箱**：如遇到需要用户稍后确认的问题、外部链接步骤（仅限 https）或凭据配置，可调用 `bot_raise_request` 记入请求收件箱（不阻塞当前轮次，用户事后回应会自动续传）。",
     );
   }
   return lines.join("\n");

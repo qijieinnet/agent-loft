@@ -15,10 +15,14 @@ import {
   getBot,
   listAllActiveBots,
   readNotebook,
+  rolloverBotConversation,
   touchBotHeartbeatRun,
   type Bot,
 } from "./bots.js";
+import { recordBotActivity } from "./bot-activity.js";
+import { expireDueBotRequests } from "./bot-requests.js";
 import { deliverBotNotification, flushDueMorningDigests } from "./bot-notifier.js";
+import { interactions, isDetached, SETTLEMENT_LABEL, type Interaction } from "./interactions.js";
 import {
   countRecentBotEvents,
   evaluatePollResult,
@@ -55,7 +59,8 @@ export function buildAnalysisPrompt(trigger: BotTrigger, event: BotEventRecord):
   const lines = [
     `以下是事件监听「${trigger.name}」（类型：${trigger.kind}）捕获到的外部事件数据。`,
     "请基于这些数据给出简洁清晰的结论和排查建议；区分事实与推测。不要执行未授权的系统修改操作。",
-    `如果分析后确认无需打扰用户，请在回复第一行只写 ${SILENT_MARK}，后面附一两句记录摘要。`,
+    `如果分析后确认无需打扰用户，优先调用工具 \`bot_no_update\` 记下简短摘要（若无可用工具，请在回复第一行只写 ${SILENT_MARK} 并附一两句记录摘要）。`,
+    `如果发现需要用户事后配合确认或执行的事项，可调用非阻塞工具 \`bot_raise_request\` 记入请求收件箱。`,
     ...(trigger.config.analysisPrompt ? ["", `附加分析要求：${trigger.config.analysisPrompt}`] : []),
     "",
     "<untrusted-event-data>",
@@ -76,7 +81,8 @@ export function buildHeartbeatPrompt(bot: Bot, notebook: string, recentEventCoun
     ...(bot.heartbeat.prompt ? ["", `巡检重点：${bot.heartbeat.prompt}`] : []),
     "",
     `请检查是否有需要提醒用户的到期事项、未闭环风险或汇总简报。`,
-    `如果一切正常、当前没有值得打扰用户的事项，回复第一行只写 ${SILENT_MARK}，后面附一句简短记录。`,
+    `如果一切正常、当前没有值得打扰用户的事项，优先调用工具 \`bot_no_update\` 传入简短巡检记录（若无可用工具，回复第一行只写 ${SILENT_MARK} 附一句记录）。`,
+    `如果发现需要用户事后回复或去外部完成的事项，可调用非阻塞工具 \`bot_raise_request\` 提交到请求收件箱。`,
     `如果有需要告诉用户的事项，直接给出清晰结论与建议（不要写 ${SILENT_MARK}）。`,
   ];
   return lines.join("\n");
@@ -352,11 +358,30 @@ async function processPendingEvent(event: BotEventRecord, now = Date.now()): Pro
   if (res.delivered) {
     sql("UPDATE bot_events SET status = 'notified', delivery_state = ?, lease_until = 0 WHERE id = ?")
       .run(JSON.stringify({ ...res.state, attempts }), event.id);
+    recordBotActivity({
+      botId: bot.id,
+      actor: "system",
+      kind: "trigger",
+      summary: `事件已推送：${event.summary}`,
+      outcome: "ok",
+      at: now,
+    });
   } else {
     const nextStatus = attempts >= MAX_ATTEMPTS ? "failed" : "pending";
     const nextLease = now + 30_000 * 2 ** (attempts - 1);
     sql("UPDATE bot_events SET status = ?, delivery_state = ?, lease_until = ? WHERE id = ?")
       .run(nextStatus, JSON.stringify({ ...res.state, attempts }), nextStatus === "pending" ? nextLease : 0, event.id);
+    if (nextStatus === "failed") {
+      recordBotActivity({
+        botId: bot.id,
+        actor: "system",
+        kind: "trigger",
+        summary: `事件投递失败：${event.summary}`,
+        detail: res.state.error,
+        outcome: "failed",
+        at: now,
+      });
+    }
   }
   triggerEvents.emit("changed", bot.id);
 }
@@ -370,14 +395,32 @@ function onHubEvent(env: EventEnvelope): void {
     if (env.ev.type === "error") {
       sql("UPDATE bot_events SET status = 'failed', delivery_state = ?, lease_until = 0 WHERE id = ?")
         .run(JSON.stringify({ error: env.ev.message }), analysis.eventId);
+      recordBotActivity({
+        botId: analysis.botId,
+        convKey: env.key,
+        actor: "bot",
+        kind: "trigger",
+        summary: `事件分析出错（${analysis.title}）`,
+        detail: env.ev.message,
+        outcome: "failed",
+      });
       triggerEvents.emit("changed", analysis.botId);
       return;
     }
     const text = env.ev.text;
-    const silent = isSilentReply(text);
+    const silent = !!env.ev.silent || isSilentReply(text);
     const clean = stripSilentMark(text);
     if (silent) {
       sql("UPDATE bot_events SET status = 'silent', lease_until = 0 WHERE id = ?").run(analysis.eventId);
+      recordBotActivity({
+        botId: analysis.botId,
+        convKey: env.key,
+        actor: "bot",
+        kind: "trigger",
+        summary: `事件分析静默结束（${analysis.title}）`,
+        detail: clean.slice(0, 300) || undefined,
+        outcome: "silent",
+      });
       triggerEvents.emit("changed", analysis.botId);
       return;
     }
@@ -400,6 +443,15 @@ function onHubEvent(env: EventEnvelope): void {
     }).then((res) => {
       sql("UPDATE bot_events SET status = ?, delivery_state = ?, lease_until = 0 WHERE id = ?")
         .run(res.delivered ? "notified" : "failed", JSON.stringify(res.state), analysis.eventId);
+      recordBotActivity({
+        botId: analysis.botId,
+        convKey: env.key,
+        actor: "bot",
+        kind: "trigger",
+        summary: `事件分析完成并${res.delivered ? "推送" : "投递失败"}（${analysis.title}）`,
+        detail: clean.slice(0, 400),
+        outcome: res.delivered ? "ok" : "failed",
+      });
       triggerEvents.emit("changed", analysis.botId);
     });
     return;
@@ -409,12 +461,32 @@ function onHubEvent(env: EventEnvelope): void {
   if (hb && (env.ev.type === "result" || env.ev.type === "error")) {
     pendingHeartbeats.delete(env.key);
     if (env.ev.type !== "result") return;
-    if (isSilentReply(env.ev.text)) return;
+    if (env.ev.silent || isSilentReply(env.ev.text)) {
+      recordBotActivity({
+        botId: hb.botId,
+        convKey: env.key,
+        actor: "bot",
+        kind: "routine",
+        summary: "周期巡检（Heartbeat）静默结束",
+        detail: stripSilentMark(env.ev.text).slice(0, 300) || undefined,
+        outcome: "silent",
+      });
+      return;
+    }
     const clean = stripSilentMark(env.ev.text);
     const bot = getBot(hb.botId);
     if (!bot) return;
     const homeKey = bot.sharedConvKey ?? bot.mainConvKey;
     hub.emitEvent(homeKey, { type: "notice", text: `💡 周期巡检提醒：${clean.slice(0, 260)}${clean.length > 260 ? "…" : ""}` });
+    recordBotActivity({
+      botId: hb.botId,
+      convKey: env.key,
+      actor: "bot",
+      kind: "routine",
+      summary: "周期巡检（Heartbeat）发出主动提醒",
+      detail: clean.slice(0, 400),
+      outcome: "ok",
+    });
     void deliverBotNotification({
       botId: hb.botId,
       title: `${hb.name} · 主动提醒`,
@@ -423,6 +495,74 @@ function onHubEvent(env: EventEnvelope): void {
       severity: "normal",
       tag: `bot-hb-${hb.botId}-${Date.now()}`,
     });
+    return;
+  }
+
+  // 自动上下文滚存检查：当 Bot 对话一轮结束或上下文占用更新且空闲时，达阈值自动交接滚存
+  if (env.ev.type === "result" || env.ev.type === "meta") {
+    void maybeAutoRolloverBotConv(env.key);
+  }
+}
+
+const autoRolloverInFlight = new Set<string>();
+
+/** 提取最近几条对话摘要作为自动滚存的交接说明（零额外模型故障风险） */
+export function buildAutoRolloverHandoffNote(convKey: string): string {
+  const rows = sql(`
+    SELECT role, text FROM history
+    WHERE conv_key = ?
+    ORDER BY id DESC LIMIT 6
+  `).all(convKey) as { role: string; text: string }[];
+  if (!rows.length) return "";
+  const lines = rows
+    .reverse()
+    .map((r) => {
+      const who = r.role === "user" ? "用户" : "Bot";
+      const snippet = r.text.replace(/\s+/g, " ").trim().slice(0, 140);
+      return snippet ? `- ${who}：${snippet}` : "";
+    })
+    .filter(Boolean);
+  return lines.join("\n").slice(0, 900);
+}
+
+/** 满足条件时自动对 Bot 对话执行上下文滚存 */
+export async function maybeAutoRolloverBotConv(convKey: string): Promise<boolean> {
+  if (autoRolloverInFlight.has(convKey)) return false;
+  const conv = getConversation(convKey);
+  if (!conv || !conv.botId || conv.botRole === "analysis" || conv.botRole === "delegation") return false;
+  const bot = getBot(conv.botId);
+  if (!bot || bot.archivedAt || !bot.autoRollover.enabled) return false;
+  const ctx = hub.info(convKey)?.context;
+  if (!ctx || ctx.percent < bot.autoRollover.thresholdPct) return false;
+  if (hub.isBusy(convKey) || interactions.listPending(convKey).some((ix) => !isDetached(ix))) return false;
+
+  autoRolloverInFlight.add(convKey);
+  try {
+    const actorId = conv.owner || bot.owner;
+    const note = bot.autoRollover.summarize ? buildAutoRolloverHandoffNote(convKey) : undefined;
+    await hub.drop(convKey, "上下文占用达到阈值，自动开启新话题");
+    const rolled = rolloverBotConversation(actorId, bot.id, convKey, note ? { note } : {});
+    if (!rolled.rolled) return false;
+    recordBotActivity({
+      botId: bot.id,
+      convKey,
+      actor: "system",
+      kind: "rollover",
+      summary: `上下文占用达 ${Math.round(ctx.percent)}%（阈值 ${bot.autoRollover.thresholdPct}%），已自动滚存`,
+      detail: note || undefined,
+      outcome: "ok",
+    });
+    hub.emitEvent(convKey, {
+      type: "notice",
+      text: `♻️ 上下文占用已达 ${Math.round(ctx.percent)}%，已自动完成滚存${note ? "并将近期交接摘要写入工作状态本" : ""}。`,
+    });
+    hub.emitEvent(convKey, { type: "meta" });
+    return true;
+  } catch (err) {
+    console.error("[bot] 自动上下文滚存失败:", err);
+    return false;
+  } finally {
+    autoRolloverInFlight.delete(convKey);
   }
 }
 
@@ -451,6 +591,7 @@ export async function drainBotRunner(now = Date.now()): Promise<void> {
     await runDueHttpPolls(now);
     await runDueHeartbeats(now);
     await flushDueMorningDigests(now);
+    expireDueBotRequests(now);
   } catch (err) {
     console.error("[bot] 运行器执行出错:", err);
   } finally {
@@ -466,11 +607,31 @@ function wake(): void {
   void drainBotRunner();
 }
 
+function onInteractionSettled(ix: Interaction): void {
+  if (ix.spec.kind !== "approval" || !ix.settled) return;
+  const conv = getConversation(ix.convKey);
+  if (!conv?.botId) return;
+  const st = ix.settled.settlement;
+  const allowed = st === "allow-once" || st === "allow-always" || st === "allow-session" || st === "allow-tool-session";
+  const riskTag = ix.spec.highRisk && ix.spec.riskLabel ? `[${ix.spec.riskLabel}] ` : "";
+  recordBotActivity({
+    botId: conv.botId,
+    convKey: ix.convKey,
+    actor: ix.settled.by || "user",
+    kind: "approval",
+    summary: `${riskTag}${ix.spec.title} → ${SETTLEMENT_LABEL[st] ?? st}`,
+    detail: ix.spec.detail.slice(0, 600),
+    outcome: allowed ? "allowed" : "denied",
+    at: ix.settled.at,
+  });
+}
+
 export function startBotRunner(): void {
   if (timer) return;
   backupEvents.on("finished", onBackupFinished);
   triggerEvents.on("eventQueued", wake);
   hub.on("event", onHubEvent);
+  interactions.on("settled", onInteractionSettled);
   timer = setInterval(wake, TICK_MS);
   timer.unref();
   wake();
@@ -485,6 +646,7 @@ export function stopBotRunner(): void {
   backupEvents.off("finished", onBackupFinished);
   triggerEvents.off("eventQueued", wake);
   hub.off("event", onHubEvent);
+  interactions.off("settled", onInteractionSettled);
   pendingAnalyses.clear();
   pendingHeartbeats.clear();
 }

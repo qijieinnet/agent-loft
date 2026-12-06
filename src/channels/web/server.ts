@@ -15,6 +15,9 @@ import { interactions, type Interaction } from "../../core/interactions.js";
 import { weixinEvents } from "../weixin/events.js";
 import { getConversation, updateConversation } from "../../core/store.js";
 import { findTask, taskEvents, taskPush } from "../../core/tasks.js";
+import { approvalPolicyEvents } from "../../core/approval-policy.js";
+import { activityEvents } from "../../core/bot-activity.js";
+import { requestEvents } from "../../core/bot-requests.js";
 import { botEvents, botMemberUserIds } from "../../core/bots.js";
 import { triggerEvents } from "../../core/bot-triggers.js";
 import { registerBotNotifiers } from "../../core/bot-notifier.js";
@@ -827,8 +830,12 @@ export async function startWeb(): Promise<void> {
     for (const client of clients) if (set.has(client.user.id)) send(client, { t: "bots", ...(botId ? { botId } : {}) });
   };
   const broadcastBotTriggers = (botId: string) => broadcastBots(botMemberUserIds(botId), botId);
+  const broadcastSessionAllows = (convKey: string) => hub.emitEvent(convKey, { type: "meta" });
   botEvents.on("changed", broadcastBots);
   triggerEvents.on("changed", broadcastBotTriggers);
+  requestEvents.on("changed", broadcastBotTriggers);
+  activityEvents.on("changed", broadcastBotTriggers);
+  approvalPolicyEvents.on("changed", broadcastSessionAllows);
   registerBotNotifiers({
     web: async (userId, payload) => {
       let delivered = false;
@@ -853,6 +860,9 @@ export async function startWeb(): Promise<void> {
   (stopWeb as unknown as { _offBots?: () => void })._offBots = () => {
     botEvents.off("changed", broadcastBots);
     triggerEvents.off("changed", broadcastBotTriggers);
+    requestEvents.off("changed", broadcastBotTriggers);
+    activityEvents.off("changed", broadcastBotTriggers);
+    approvalPolicyEvents.off("changed", broadcastSessionAllows);
     registerBotNotifiers({ web: null });
   };
   taskEvents.on("changed", broadcastTasks);

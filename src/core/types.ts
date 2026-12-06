@@ -1,5 +1,6 @@
 // 核心类型：渠道（飞书 / Web / 以后的 Telegram）与 agent（Claude / Codex / 以后的 ACP）
 // 之间只通过这里的类型说话。渠道不认识 Claude，agent 不认识飞书。
+import type { ApprovalRiskCategory } from "./approval-policy.js";
 import type { AgentCommand } from "./command-catalog.js";
 import type { ExpertRuntime } from "./experts.js";
 import type { PermissionLevel } from "./permission.js";
@@ -28,8 +29,9 @@ export type AttachmentInfo = { kind: AttachmentKind; name: string; path: string;
 /**
  * allow-session：本会话内后续的审批全部自动放行（不落盘）。会话重建
  * （/new、切目录、切 agent、恢复历史、进程重启）后失效。
+ * allow-tool-session：仅本会话内放行同一工具/动作类别，不放开其他高危操作，且可随时收回。
  */
-export type ApprovalDecision = "allow-once" | "allow-always" | "allow-session" | "deny";
+export type ApprovalDecision = "allow-once" | "allow-always" | "allow-session" | "allow-tool-session" | "deny";
 
 /** 一个卡点的收束方式。timeout / cancelled 和 deny 一样都是「没放行」，但显示不同。 */
 export type Settlement = ApprovalDecision | "timeout" | "cancelled" | "answered" | "skipped";
@@ -60,6 +62,13 @@ export type InteractionSpec =
       alwaysGlobal?: boolean;
       /** 给了就显示「本会话全部允许」按钮。只有 agent 能真正兑现时才给 */
       allowSession?: boolean;
+      /** 语义级风险分类（由 interactions 自动标注或调用方传入） */
+      riskCategory?: ApprovalRiskCategory;
+      riskLabel?: string;
+      highRisk?: boolean;
+      /** 动作/工具键，用于「本会话允许此类操作」细粒度放行 */
+      toolKey?: string;
+      allowToolSession?: boolean;
       /** 「允许一次」「拒绝」按钮换个说法（批准计划：开始执行 / 继续改方案） */
       allowLabel?: string;
       denyLabel?: string;

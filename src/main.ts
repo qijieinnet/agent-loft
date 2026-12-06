@@ -30,6 +30,7 @@ import { startScheduler, stopScheduler } from "./core/scheduled.js";
 import { startTaskRunner, stopTaskRunner } from "./core/task-runner.js";
 import { startTasksBridge, stopTasksBridge } from "./core/tasks-bridge.js";
 import { startBotRunner, stopBotRunner } from "./core/bot-runner.js";
+import { startBotAutomationSync, stopBotAutomationServer } from "./core/bot-automation.js";
 import { listening } from "./channels/web/listen.js";
 
 async function startDriver(id: "claude" | "codex" | "workbuddy" | "pi" | "dsh"): Promise<void> {
@@ -125,6 +126,7 @@ async function main(): Promise<void> {
   startMemoIndexer();
   startTaskRunner();
   startBotRunner();
+  startBotAutomationSync();
   // 先查一遍 agent 装没装、登没登录，网页打开时新对话里就只列出能用的
   void agentHealth().catch(() => {});
   // 读一次 Claude 的命令表：成员会话的技能白名单要带上 Claude Code 自带的那些（见 claude/session.ts 的 claudeBuiltins）
@@ -147,6 +149,7 @@ async function main(): Promise<void> {
     force.unref();
     stopMemoIndexer();
     stopBotRunner();
+    await stopBotAutomationServer();
     stopScheduler();
     stopFeishu();
     stopWeixin();

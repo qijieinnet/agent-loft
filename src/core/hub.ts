@@ -73,7 +73,8 @@ import { builtinAgentDefaults, builtinAgentEvents, builtinAgentSession, defaultP
 import { mcpEvents } from "./mcp.js";
 import { isMachineCommand, sessionSkills } from "./skill-runtime.js";
 import { skillEvents } from "./skills.js";
-import { isSilentReply } from "./task-prompt.js";
+import { clearConversationToolAllows, listConversationToolAllows } from "./approval-policy.js";
+import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-prompt.js";
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock } from "./bots.js";
@@ -788,6 +789,10 @@ class Hub extends EventEmitter<{
         const list = listScheduled(key);
         return list.length ? { scheduled: list.map(({ id, text, at }) => ({ id, text, at })) } : {};
       })(),
+      ...(() => {
+        const allows = listConversationToolAllows(key);
+        return allows.length ? { sessionAllows: allows } : {};
+      })(),
     };
   }
 
@@ -907,6 +912,7 @@ class Hub extends EventEmitter<{
         },
         onTurnStart: () => {
           if (!alive()) return;
+          clearTurnNoUpdate(key);
           this.emitEvent(key, { type: "turn_start" });
         },
         onExternalTurn: (text, anchor) => {
@@ -943,12 +949,15 @@ class Hub extends EventEmitter<{
           const footer = parts.join("　");
           const tag = this.takeTurnTag(key);
           const origin = this.turnFifo.get(key)?.[0]?.origin;
-          const silent = !!tag?.smart && isSilentReply(result.text);
-          const at = Math.max(Date.now(), (getConversation(key)?.resultAt ?? 0) + 1);
+          const conv = getConversation(key);
+          const noUpdate = consumeTurnNoUpdate(key);
+          const silent = (!!tag?.smart && (!!noUpdate || isSilentReply(result.text))) || (conv?.botRole === "analysis" && !!noUpdate);
+          const finalText = !result.text.trim() && noUpdate?.summary ? noUpdate.summary : result.text;
+          const at = Math.max(Date.now(), (conv?.resultAt ?? 0) + 1);
           if (!silent) updateConversation(key, { resultAt: at });
           this.emitEvent(key, {
             type: "result",
-            text: result.text,
+            text: finalText,
             footer,
             at,
             ...(result.anchor && !tag?.isolated ? { anchor: result.anchor } : {}),
@@ -956,9 +965,8 @@ class Hub extends EventEmitter<{
             ...(silent ? { silent: true as const } : {}),
             ...(origin ? { origin } : {}),
           });
-          if (tag) this.emit("task", { ...tag, key, status: silent ? "silent" : "notified", text: result.text });
-          const conv = getConversation(key);
-          const footerId = recordFooter(holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined), result.text, footer);
+          if (tag) this.emit("task", { ...tag, key, status: silent ? "silent" : "notified", text: finalText });
+          const footerId = recordFooter(holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined), finalText, footer);
           this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
           this.finishTurn(key);
           this.reportTurnChanges(key, at, footerId);
@@ -968,6 +976,7 @@ class Hub extends EventEmitter<{
         },
         onError: (err) => {
           if (!alive()) return;
+          clearTurnNoUpdate(key);
           const diagnosis = driver.diagnose(err);
           if (!this.announced.has(diagnosis.kind)) {
             this.announced.add(diagnosis.kind);
@@ -1141,6 +1150,7 @@ class Hub extends EventEmitter<{
   /** 丢掉活着的会话（不动绑定）。挂着的审批一并取消，否则阻塞的那一轮永远走不完。 */
   async drop(key: string, note: string): Promise<void> {
     interactions.cancelAll(key, note);
+    clearConversationToolAllows(key);
     const existing = this.live.get(key);
     if (existing) this.rememberRuntime(key, existing);
     this.live.delete(key);

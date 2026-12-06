@@ -81,18 +81,20 @@ export function approvalCard(interaction: Interaction, ctx: CardCtx) {
   const id = interaction.id;
   const buttons = [
     button(spec.allowLabel ?? "允许一次", { a: "approval", r: id, d: "allow-once" }, ctx, "primary"),
+    ...(spec.allowToolSession && spec.toolKey ? [button("本会话允许此类", { a: "approval", r: id, d: "allow-tool-session" }, ctx)] : []),
     ...(spec.allowSession ? [button("本会话全部允许", { a: "approval", r: id, d: "allow-session" }, ctx)] : []),
     ...(spec.alwaysLabel ? [button(spec.alwaysLabel, { a: "approval", r: id, d: "allow-always" }, ctx)] : []),
     button(spec.denyLabel ?? "拒绝", { a: "approval", r: id, d: "deny" }, ctx, "danger"),
   ];
+  const riskLine = spec.highRisk && spec.riskLabel ? `⚠️ **高风险操作类别**：${spec.riskLabel}\n\n` : "";
   return card(
     [
-      { tag: "markdown", content: clip(spec.detail) },
+      { tag: "markdown", content: clip(`${riskLine}${spec.detail}`) },
       { tag: "hr" },
       buttonRow(buttons),
       { tag: "markdown", content: `请求 \`${id}\`　按钮失效时可发送：\`/approve ${id} allow-once\`` },
     ],
-    { title: spec.title, template: "orange" },
+    { title: spec.title, template: spec.highRisk ? "red" : "orange" },
   );
 }
 
@@ -148,7 +150,11 @@ export function settledCard(interaction: Interaction) {
   const settlement = settled?.settlement ?? "cancelled";
   const by = settled?.by ?? "";
   if (interaction.spec.kind === "approval") {
-    const ok = settlement === "allow-once" || settlement === "allow-always" || settlement === "allow-session";
+    const ok =
+      settlement === "allow-once" ||
+      settlement === "allow-always" ||
+      settlement === "allow-session" ||
+      settlement === "allow-tool-session";
     const spec = interaction.spec;
     const label =
       settlement === "allow-always"

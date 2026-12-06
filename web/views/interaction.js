@@ -75,6 +75,7 @@ const SETTLE_LABEL = {
   "allow-once": "已允许（本次）",
   "allow-always": "已允许（总是）",
   "allow-session": "已允许（本会话全部放行）",
+  "allow-tool-session": "已允许（本会话此类操作）",
   deny: "已拒绝",
   timeout: "已超时，按拒绝处理",
   cancelled: "已取消",
@@ -90,8 +91,14 @@ export function renderInteraction(item) {
   if (spec.kind === "approval") {
     return h(
       "div",
-      { class: `ix-card${settled ? " settled" : ""}` },
-      h("div", { class: "ix-title" }, settled ? "" : spec.allowLabel ? "📋" : "⚠️", spec.title),
+      { class: `ix-card${settled ? " settled" : ""}${spec.highRisk ? " high-risk" : ""}` },
+      h(
+        "div",
+        { class: "ix-title" },
+        settled ? "" : spec.allowLabel ? "📋" : "⚠️",
+        spec.title,
+        spec.highRisk && spec.riskLabel ? h("span", { class: "ix-risk-tag" }, spec.riskLabel) : null,
+      ),
       h("div", { class: "ix-detail" }, renderMarkdown(spec.detail)),
       settled
         ? h("div", { class: "ix-meta" }, settledText(settled, spec))
@@ -100,6 +107,17 @@ export function renderInteraction(item) {
             { class: "ix-buttons" },
             spec.allowSession
               ? h("button", { class: "btn primary", onclick: () => ixOp(ix.id, "decide", { decision: "allow-session" }) }, "本会话全部允许")
+              : null,
+            spec.allowToolSession && spec.toolKey
+              ? h(
+                  "button",
+                  {
+                    class: "btn",
+                    title: `仅本会话放行「${spec.toolKey}」同类操作，可随时在输入框上方收回`,
+                    onclick: () => ixOp(ix.id, "decide", { decision: "allow-tool-session" }),
+                  },
+                  "本会话允许此类",
+                )
               : null,
             h("button", { class: `btn${spec.allowSession ? "" : " primary"}`, onclick: () => ixOp(ix.id, "decide", { decision: "allow-once" }) }, spec.allowLabel ?? "允许一次"),
             // 会落盘、对所有人生效的「总是允许」只给管理员

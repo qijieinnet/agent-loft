@@ -479,6 +479,41 @@ export function extractPath(obj: unknown, pathStr: string | undefined): string |
   return undefined;
 }
 
+function setNestedPath(target: Record<string, unknown>, pathStr: string | undefined, value: string): void {
+  if (!pathStr) return;
+  const parts = pathStr.split(".").filter(Boolean);
+  if (!parts.length) return;
+  let cur: Record<string, unknown> = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i]!;
+    if (key === "__proto__" || key === "constructor" || key === "prototype") return;
+    if (!cur[key] || typeof cur[key] !== "object" || Array.isArray(cur[key])) cur[key] = {};
+    cur = cur[key] as Record<string, unknown>;
+  }
+  const leaf = parts[parts.length - 1]!;
+  if (leaf === "__proto__" || leaf === "constructor" || leaf === "prototype") return;
+  cur[leaf] = value;
+}
+
+/** 按触发器配置的字段路径与匹配规则，合成一份必然能验证链路的模拟测试载荷 */
+export function buildSampleWebhookPayload(trigger: BotTrigger, now = Date.now()): Record<string, unknown> {
+  const cfg = trigger.config;
+  const out: Record<string, unknown> = { test: true, sentAt: new Date(now).toISOString() };
+  const dedupVal = `test-${now}`;
+  let statusVal = "failed";
+  if (cfg.matchOp === "equals") {
+    statusVal = cfg.matchValue || "failed";
+  } else if (cfg.matchOp === "not_equals") {
+    statusVal = cfg.matchValue === "failed" ? "warning" : "failed";
+  } else if (cfg.matchOp === "status_changed") {
+    statusVal = trigger.cursorState.lastStatus === "failed" ? "recovered" : "failed";
+  }
+  setNestedPath(out, cfg.dedupPath || "eventId", dedupVal);
+  setNestedPath(out, cfg.statusPath || "status", statusVal);
+  setNestedPath(out, cfg.summaryPath || "message", `模拟测试事件（${trigger.name} · status=${statusVal}）`);
+  return out;
+}
+
 export type PrecheckDecision =
   | { accepted: false; reason: "disabled" | "duplicate" | "rule_unmatched" | "cooldown" | "unchanged" }
   | { accepted: true; event: BotEventRecord };

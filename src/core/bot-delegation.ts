@@ -5,6 +5,7 @@
 //   - 内置调用链深度上限（<=2）与环路拦截（防止 A→B→A 死循环），支持隔离会话执行不打断目标 Bot 主聊；
 //   - 严守多人权限边界：只能委托本人有权访问的 Bot，且只转发明确指令，绝不泄露原对话私人记忆。
 import crypto from "node:crypto";
+import { recordBotActivity } from "./bot-activity.js";
 import {
   botUnavailableReason,
   defaultConvKeyForMember,
@@ -270,6 +271,15 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
       releaseGrant();
       throw err;
     }
+    recordBotActivity({
+      botId: fromBotId,
+      convKey: fromConvKey,
+      actor: `user:${userId}`,
+      kind: "delegation",
+      summary: `异步委托给「${target.name}」`,
+      detail: instruction.slice(0, 400),
+      outcome: "ok",
+    });
     return {
       ok: true,
       mode,
@@ -291,6 +301,15 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
       hub.off("event", onEvent);
       activeChains.delete(targetConvKey);
       releaseGrant();
+      recordBotActivity({
+        botId: fromBotId,
+        convKey: fromConvKey,
+        actor: `user:${userId}`,
+        kind: "delegation",
+        summary: `委托「${target.name}」${res.ok ? "完成" : res.timedOut ? "超时" : "失败"}`,
+        detail: (res.ok ? res.reply : res.error)?.slice(0, 400),
+        outcome: res.ok ? "ok" : "failed",
+      });
       resolve(res);
     };
 

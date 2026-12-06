@@ -73,6 +73,10 @@ const TOOLS = [
           type: "boolean",
           description: "true：每次运行都不带之前的上下文，看不到聊天内容和以前的运行结果，更省 token。发到当前对话时会在独立的会话里运行，不打乱聊天。默认 false",
         },
+        goal_condition: {
+          type: "string",
+          description: "可选：把任务设为「目标型任务（Goal）」，填写达成条件（如「PR 合并并发布 v1.2」）；目标达成后可自动停止后续运行",
+        },
       },
       required: ["prompt", "schedule"],
       additionalProperties: false,
@@ -93,6 +97,7 @@ const TOOLS = [
         push: { type: "array", items: { type: "string", enum: ["web", "feishu", "weixin"] }, description: "要提醒时推送到哪些渠道：web（网页 / 桌面端系统通知，默认）、feishu（用户绑定的飞书私聊）、weixin（用户绑定的微信）。可多选；空数组表示只留在对话里不推送" },
         enabled: { type: "boolean", description: "false 暂停，true 恢复" },
         fresh_context: { type: "boolean", description: "true：每次运行不带之前的上下文；false：改回携带（之前不携带时运行的内容不会恢复）" },
+        goal_condition: { type: "string", description: "可选：目标完成条件（传空字符串清除目标属性）" },
       },
       required: ["id"],
       additionalProperties: false,
@@ -231,6 +236,20 @@ const SKILL_TOOLS = [
 
 const BOT_TOOLS = [
   {
+    name: "bot_no_update",
+    description:
+      "在定时任务（smart 提醒）、事件自动分析或周期巡检（Heartbeat）中，确认本次没有需要打扰用户的更新/异常时调用此工具，" +
+      "将本轮显式标记为静默并记下简短检查摘要，避免误推送（比纯文本暗号更可靠）。普通用户主动聊天不要调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        summary: { type: "string", description: "一两句简短检查记录（留存日志，不推送给用户）" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: "静默结束本轮巡检", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "bot_read_notebook",
     description: "读取当前 Bot 的工作状态本（Notebook），了解进行中的待办、上次巡检结论与未闭环事项。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -282,6 +301,97 @@ const BOT_TOOLS = [
       additionalProperties: false,
     },
     annotations: { title: "核验跨 Bot 委托授权", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_raise_request",
+    description:
+      "向当前 Bot 的「非阻塞请求收件箱」提交一条待用户事后处理的事项，调用后立即返回 request_id，不会阻塞当前轮次（7 天有效、重启不丢）。" +
+      "适用于后台巡检/事件分析/定时任务或异步协作中需要用户回答问题（question）、去外部链接完成一步操作（step，仅限 https）、确认重要须知（notice）或配置凭据（access）。用户处理后结果会自动回传给 Bot 续跑。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["question", "step", "notice", "access"], description: "请求类型：question 提问、step 外部步骤、notice 重要须知、access 凭据/权限申请" },
+        title: { type: "string", description: "简短标题（最多 140 字）" },
+        body: { type: "string", description: "详细说明与背景（可选）" },
+        link: { type: "string", description: "可选的 https:// 外部操作链接（如 PR 页面、登录页）" },
+        options: { type: "array", items: { type: "string" }, description: "可选预设回答选项（适合 question 类型）" },
+        multi_select: { type: "boolean", description: "是否允许多选选项" },
+      },
+      required: ["kind", "title"],
+      additionalProperties: false,
+    },
+    annotations: { title: "提交非阻塞待处理请求", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "bot_complete_request",
+    description: "当你确认某条之前发起的非阻塞请求已经完成时，主动将其标为 done。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", description: "请求 ID（breq_ 开头）" },
+        note: { type: "string", description: "完成备注（可选）" },
+      },
+      required: ["request_id"],
+      additionalProperties: false,
+    },
+    annotations: { title: "标记请求已完成", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_withdraw_request",
+    description: "撤回一条不再需要用户处理的未关闭请求（标记为 withdrawn）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", description: "请求 ID（breq_ 开头）" },
+        reason: { type: "string", description: "撤回原因（可选）" },
+      },
+      required: ["request_id"],
+      additionalProperties: false,
+    },
+    annotations: { title: "撤回待处理请求", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_list_requests",
+    description: "查看当前 Bot 的未处理请求收件箱（open 状态）。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { title: "查看待处理请求列表", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "bot_create_webhook_trigger",
+    description:
+      "在用户对话中为当前 Bot 创建一个外部 Webhook 事件监听触发器（会弹出授权卡让用户确认）。" +
+      "安全边界：仅允许用户主动对话中调用；Webhook 密钥绝不会返回给模型，创建后请引导用户到 Bot 抽屉「例行与监听」点击「轮换密钥」复制明文密钥。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "监听名称，如「备份失败告警」" },
+        mode: { type: "string", enum: ["notify_direct", "analyze_and_notify", "record_only"], description: "默认 notify_direct（0 Token 规则直推）" },
+        severity: { type: "string", enum: ["normal", "urgent"], description: "默认 normal；urgent 穿透安静时段" },
+        match_path: { type: "string", description: "可选 JSON 字段路径（默认 status），如 data.status" },
+        match_op: { type: "string", enum: ["any", "equals", "not_equals", "status_changed"], description: "匹配条件，默认 any" },
+        match_value: { type: "string", description: "equals / not_equals 时的目标值，如 failed" },
+        cooldown_sec: { type: "number", description: "防风暴冷却秒数，默认 60" },
+        analysis_prompt: { type: "string", description: "mode=analyze_and_notify 时的附加分析要求" },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    annotations: { title: "创建 Webhook 事件监听", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "bot_update_goal",
+    description: "更新归属当前 Bot 的「目标型任务（Goal）」进度；当目标验收条件已达成时传 completed=true，自动完结并停止后续调度。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "任务 ID（t_ 开头）" },
+        progress: { type: "string", description: "当前阶段进度摘要" },
+        completed: { type: "boolean", description: "是否已达成目标条件（true 将自动停止该任务后续运行）" },
+      },
+      required: ["task_id"],
+      additionalProperties: false,
+    },
+    annotations: { title: "更新目标任务进度", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 

@@ -74,6 +74,11 @@ export type Task = {
   assistantKey?: string;
   /** 归属的 Bot id（见 core/bots.ts） */
   botId?: string;
+  /** 目标型任务（Goal）：达成此验收条件后自动完成并停止后续调度 */
+  goalCondition?: string;
+  goalStatus?: "active" | "completed";
+  goalProgress?: string;
+  goalCompletedAt?: number;
   nextRunAt?: number;
   /** 最近的在前 */
   runs: TaskRun[];
@@ -175,6 +180,8 @@ export type TaskInput = {
   freshContext?: unknown;
   enabled?: unknown;
   botId?: unknown;
+  goalCondition?: unknown;
+  goalProgress?: unknown;
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -272,6 +279,8 @@ export function createTask(owner: string, input: TaskInput, by: "user" | "agent"
     updatedAt: now,
     createdBy: by,
     ...(str(input.botId) ? { botId: str(input.botId) } : {}),
+    ...(str(input.goalCondition) ? { goalCondition: str(input.goalCondition).slice(0, 400), goalStatus: "active" as const } : {}),
+    ...(str(input.goalProgress) ? { goalProgress: str(input.goalProgress).slice(0, 400) } : {}),
     runs: [],
   };
   task.nextRunAt = task.enabled ? nextRun(schedule, now) : undefined;
@@ -322,7 +331,30 @@ export function updateTask(owner: string, id: string, patch: TaskInput, now = Da
     if (patch.freshContext === true) next.freshContext = true;
     else delete next.freshContext;
   }
-  if (patch.enabled !== undefined) next.enabled = patch.enabled !== false;
+  if (patch.goalCondition !== undefined) {
+    const gc = str(patch.goalCondition).slice(0, 400);
+    if (gc) {
+      next.goalCondition = gc;
+      if (!next.goalStatus) next.goalStatus = "active";
+    } else {
+      delete next.goalCondition;
+      delete next.goalStatus;
+      delete next.goalProgress;
+      delete next.goalCompletedAt;
+    }
+  }
+  if (patch.goalProgress !== undefined) {
+    const gp = str(patch.goalProgress).slice(0, 400);
+    if (gp) next.goalProgress = gp;
+    else delete next.goalProgress;
+  }
+  if (patch.enabled !== undefined) {
+    next.enabled = patch.enabled !== false;
+    if (next.enabled && next.goalCondition && next.goalStatus === "completed") {
+      next.goalStatus = "active";
+      delete next.goalCompletedAt;
+    }
+  }
   // 专用对话的专家 / 目录变了：旧的那条对话对不上了（对话中途不能换专家），下次新开一条
   if (
     next.target.kind === "dedicated" &&
@@ -400,6 +432,33 @@ export function advance(task: Task, now = Date.now()): void {
 
 export function persistTask(task: Task): void {
   save(task.owner);
+}
+
+/** 更新目标型任务的进度，或在目标达成时将其自动完结并停止后续调度 */
+export function updateTaskGoal(
+  owner: string,
+  id: string,
+  update: { progress?: string; completed?: boolean },
+  now = Date.now(),
+): Task {
+  const task = getTask(owner, id);
+  if (!task) throw new Error("这个任务不存在");
+  if (!task.goalCondition) throw new Error("该任务不是目标型任务（未设置完成条件）");
+  if (update.progress !== undefined) {
+    const gp = update.progress.trim().slice(0, 400);
+    if (gp) task.goalProgress = gp;
+  }
+  if (update.completed) {
+    task.goalStatus = "completed";
+    task.goalCompletedAt = now;
+    task.enabled = false;
+    delete task.nextRunAt;
+  } else if (!task.goalStatus) {
+    task.goalStatus = "active";
+  }
+  task.updatedAt = now;
+  save(owner, [task.target.key]);
+  return task;
 }
 
 // ---------- 给页面 / agent 看的 ----------

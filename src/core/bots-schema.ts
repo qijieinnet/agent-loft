@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS bots (
   scout_model TEXT,
   notify_policy TEXT NOT NULL DEFAULT '{}',
   heartbeat_cfg TEXT NOT NULL DEFAULT '{}',
+  auto_rollover_cfg TEXT NOT NULL DEFAULT '{}',
+  automation_cfg TEXT NOT NULL DEFAULT '{}',
   archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -91,6 +93,41 @@ CREATE TABLE IF NOT EXISTS bot_deferred_notices (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_deferred_user ON bot_deferred_notices (user_id, bot_id, id);
+
+CREATE TABLE IF NOT EXISTS bot_requests (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  conv_key TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  state TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  link_url TEXT,
+  options_json TEXT,
+  multi_select INTEGER NOT NULL DEFAULT 0,
+  answer_text TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  closed_at INTEGER,
+  closed_by TEXT
+);
+CREATE INDEX IF NOT EXISTS bot_requests_bot ON bot_requests (bot_id, state, created_at DESC);
+CREATE INDEX IF NOT EXISTS bot_requests_owner ON bot_requests (owner, state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS bot_activities (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot_id TEXT NOT NULL,
+  conv_key TEXT,
+  actor TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  detail TEXT,
+  outcome TEXT NOT NULL DEFAULT 'ok',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_activities_bot ON bot_activities (bot_id, id DESC);
 `;
 
 export const LEGACY_BOT_CLEANUP_MIGRATION = "cleanup-legacy-web-bot-tables-v1";

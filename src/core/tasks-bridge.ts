@@ -20,11 +20,15 @@ import { expertIdOf, getConversation } from "./store.js";
 import { forgetTask } from "./task-runner.js";
 import { describeSchedule, formatDateTime, nextRun, normalizeSchedule, parseLocalDateTime, serverTimeZone, type TaskSchedule } from "./task-schedule.js";
 import { TASK_TOOL_TIMEOUT_SEC, tasksSocketPath, verifyTaskCaller } from "./tasks-mcp.js";
-import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS, taskPush, TASKS_PER_USER, updateTask, type PushChannel, type Task, type TaskInput } from "./tasks.js";
+import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS, taskPush, TASKS_PER_USER, updateTask, updateTaskGoal, type PushChannel, type Task, type TaskInput } from "./tasks.js";
 import { getUser } from "./users.js";
 import { SKILL_TOOL_NAMES, skillToolCall } from "./skills-bridge.js";
 import { readNotebook, updateNotebook } from "./bots.js";
 import { executeBotDelegation, getDelegationGrant, listDelegatableBots, validateDelegation } from "./bot-delegation.js";
+import { markTurnNoUpdate } from "./task-prompt.js";
+import { closeBotRequestByAgent, listBotRequests, raiseBotRequest, type BotRequestKind } from "./bot-requests.js";
+import { createTrigger } from "./bot-triggers.js";
+import { recordBotActivity } from "./bot-activity.js";
 
 type Reply = { text: string; isError?: boolean };
 const fail = (text: string): Reply => ({ text, isError: true });
@@ -138,6 +142,112 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
   const inEventTurn = conv.botRole === "analysis";
   const inDelegationTurn = conv.botRole === "delegation";
 
+  // ---------- 工具化静默信号（定时任务 / 事件分析 / 周期巡检） ----------
+  if (tool === "bot_no_update") {
+    if (!inTaskTurn && !inEventTurn) {
+      return fail("当前是普通用户对话，无需静默；请直接回复用户。");
+    }
+    const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+    markTurnNoUpdate(convKey, summary);
+    if (conv.botId) {
+      recordBotActivity({
+        botId: conv.botId,
+        convKey,
+        actor: "bot",
+        kind: "routine",
+        summary: summary ? `静默结束：${summary}` : "静默结束（无异常/更新）",
+        outcome: "silent",
+      });
+    }
+    return { text: JSON.stringify({ silent: true, summary: summary || "本次无需要打扰用户的事项" }) };
+  }
+
+  // ---------- 非阻塞请求收件箱（Requests Inbox） ----------
+  if (tool === "bot_raise_request") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    try {
+      const req = raiseBotRequest({
+        botId: conv.botId,
+        convKey,
+        owner: user.id,
+        kind: String(args.kind ?? "") as BotRequestKind,
+        title: String(args.title ?? ""),
+        body: typeof args.body === "string" ? args.body : undefined,
+        linkUrl: typeof args.link === "string" ? args.link : undefined,
+        options: Array.isArray(args.options) ? args.options.map(String) : undefined,
+        multiSelect: args.multi_select === true,
+      });
+      return { text: JSON.stringify({ requestId: req.id, state: req.state, expiresAt: new Date(req.expiresAt).toISOString() }) };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (tool === "bot_complete_request" || tool === "bot_withdraw_request") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const requestId = String(args.request_id ?? "").trim();
+    if (!requestId) return fail("请提供 request_id。");
+    try {
+      const next = closeBotRequestByAgent(
+        conv.botId,
+        requestId,
+        tool === "bot_complete_request" ? "done" : "withdrawn",
+        typeof (args.note ?? args.reason) === "string" ? String(args.note ?? args.reason) : undefined,
+      );
+      return { text: JSON.stringify({ requestId: next.id, state: next.state }) };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (tool === "bot_list_requests") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const open = listBotRequests(conv.botId, { onlyOpen: true, limit: 30 });
+    return {
+      text: JSON.stringify(
+        open.map((r) => ({
+          requestId: r.id,
+          kind: r.kind,
+          title: r.title,
+          body: r.body,
+          ...(r.linkUrl ? { link: r.linkUrl } : {}),
+          createdAt: new Date(r.createdAt).toISOString(),
+        })),
+      ),
+    };
+  }
+
+  // ---------- 目标型任务（Goal）进度更新与自动完结 ----------
+  if (tool === "bot_update_goal") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const taskId = String(args.task_id ?? "").trim();
+    if (!taskId) return fail("请提供 task_id。");
+    try {
+      const updated = updateTaskGoal(user.id, taskId, {
+        ...(typeof args.progress === "string" ? { progress: args.progress } : {}),
+        ...(args.completed === true ? { completed: true } : {}),
+      });
+      recordBotActivity({
+        botId: conv.botId,
+        convKey,
+        actor: "bot",
+        kind: "routine",
+        summary: updated.goalStatus === "completed" ? `目标已达成并自动停止：「${updated.title}」` : `更新目标进度：「${updated.title}」`,
+        detail: updated.goalProgress,
+        outcome: "ok",
+      });
+      return {
+        text: JSON.stringify({
+          taskId: updated.id,
+          title: updated.title,
+          goalStatus: updated.goalStatus,
+          enabled: updated.enabled,
+          progress: updated.goalProgress ?? "",
+        }),
+      };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   // ---------- Bot Notebook 与跨 Bot 双向委托工具 ----------
   if (tool === "bot_read_notebook") {
     if (!conv.botId) return fail("当前对话不是 Bot 对话。");
@@ -153,6 +263,14 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     }
     try {
       const nb = updateNotebook(conv.botId, content, "bot");
+      recordBotActivity({
+        botId: conv.botId,
+        convKey,
+        actor: "bot",
+        kind: "notebook",
+        summary: `更新工作状态本（rev ${nb.rev}，${nb.content.length} 字）`,
+        outcome: "ok",
+      });
       return { text: `已更新工作状态本（rev ${nb.rev}，共 ${nb.content.length} 字）。` };
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
@@ -266,7 +384,67 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     return { text: `${head}用户有 ${tasks.length} 个定时任务（最多 ${TASKS_PER_USER} 个）：\n\n${tasks.map((t) => describeTask(t, convKey)).join("\n")}` };
   }
 
-  if (inTaskTurn || inEventTurn || inDelegationTurn) return fail("这一轮是后台自动任务、事件分析或跨 Bot 协助在运行，不能新建、修改或删除定时任务。需要的话告诉用户，让他来操作。");
+  if (inTaskTurn || inEventTurn || inDelegationTurn) return fail("这一轮是后台自动任务、事件分析或跨 Bot 协助在运行，不能新建、修改或删除定时任务或事件监听。需要的话告诉用户，让他来操作。");
+
+  if (tool === "bot_create_webhook_trigger") {
+    if (!conv.botId) return fail("当前对话不是 Bot 对话。");
+    const name = String(args.name ?? "").trim();
+    if (!name) return fail("请填写监听名称（name）。");
+    const mode = args.mode === "analyze_and_notify" || args.mode === "record_only" ? args.mode : "notify_direct";
+    const severity = args.severity === "urgent" ? "urgent" : "normal";
+    const matchOp =
+      args.match_op === "equals" || args.match_op === "not_equals" || args.match_op === "status_changed" ? args.match_op : "any";
+    const matchPath = typeof args.match_path === "string" && args.match_path.trim() ? args.match_path.trim() : "status";
+    const matchValue = typeof args.match_value === "string" ? args.match_value.trim() : "";
+    const cooldownSec = typeof args.cooldown_sec === "number" && Number.isFinite(args.cooldown_sec) ? Math.max(0, Math.round(args.cooldown_sec)) : 60;
+    const analysisPrompt = typeof args.analysis_prompt === "string" ? args.analysis_prompt.trim() : "";
+
+    const detail = [
+      `**监听名称**：${name}`,
+      `**响应方式**：${mode === "notify_direct" ? "0-Token 规则直推" : mode === "analyze_and_notify" ? "AI 分析后推送" : "仅记录"}`,
+      `**提醒级别**：${severity === "urgent" ? "紧急（穿透安静时段）" : "普通"}`,
+      `**匹配规则**：字段 \`${matchPath}\` · ${matchOp}${matchValue ? ` = \`${matchValue}\`` : ""} · 冷却 ${cooldownSec}s`,
+      "**安全说明**：Webhook 密钥绝不会向模型暴露；创建后请在 Bot 抽屉「例行与监听」中点击「轮换密钥」查看并复制一次。",
+    ].join("\n");
+    const ok = await confirm(convKey, `创建 Webhook 监听「${name}」`, detail);
+    if (!ok) return fail("用户没有同意创建 Webhook 监听。");
+    try {
+      const { trigger } = createTrigger(user.id, conv.botId, {
+        name,
+        kind: "webhook",
+        mode,
+        severity,
+        config: {
+          statusPath: matchPath,
+          matchOp,
+          matchValue,
+          cooldownSec,
+          ...(analysisPrompt ? { analysisPrompt } : {}),
+        },
+        enabled: true,
+      });
+      recordBotActivity({
+        botId: conv.botId,
+        convKey,
+        actor: `user:${user.id}`,
+        kind: "trigger",
+        summary: `通过对话创建 Webhook 监听「${trigger.name}」`,
+        outcome: "ok",
+      });
+      // 严禁把 secret 返回给模型
+      return {
+        text: JSON.stringify({
+          triggerId: trigger.id,
+          name: trigger.name,
+          webhookPath: `/api/bot-hooks/${trigger.id}`,
+          secretExposedToModel: false,
+          nextStepForUser: "请用户在右侧 Bot 抽屉「例行与监听」找到该监听，点击「轮换密钥」生成并复制 Bearer Token。",
+        }),
+      };
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   if (tool === "create_task") {
     if (listTasks(user.id).length >= TASKS_PER_USER) return fail(`用户已经有 ${TASKS_PER_USER} 个定时任务了，到上限了，请他先删掉几个。`);
@@ -292,6 +470,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       cwd: conv.cwd,
       ...(conv.botId ? { botId: conv.botId } : {}),
       ...(args.fresh_context === true ? { freshContext: true } : {}),
+      ...(typeof args.goal_condition === "string" && args.goal_condition.trim() ? { goalCondition: args.goal_condition.trim() } : {}),
     };
     const title = String(args.title ?? "").trim() || prompt.replace(/\s+/g, " ").slice(0, 60);
     const ok = await confirm(
@@ -354,6 +533,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     if (pushArg(args.push)) patch.push = pushArg(args.push);
     if (args.enabled !== undefined) patch.enabled = args.enabled === true;
     if (args.fresh_context !== undefined) patch.freshContext = args.fresh_context === true;
+    if (args.goal_condition !== undefined) patch.goalCondition = args.goal_condition;
     if (Object.keys(patch).length === 0) return fail("没有要改的字段。");
     // 只是暂停：不会让它多跑什么，不用问
     const pauseOnly = Object.keys(patch).length === 1 && patch.enabled === false;

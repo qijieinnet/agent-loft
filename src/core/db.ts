@@ -246,6 +246,17 @@ export function database(): DatabaseSync {
   opened.exec(linksSchema);
   opened.exec(syncSchema);
   opened.exec(botsSchema);
+  // 升级旧库 bots 表：补充自动上下文滚存与本地脚本自动化配置列
+  const botColumns = opened.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
+  for (const col of ["auto_rollover_cfg", "automation_cfg"] as const) {
+    if (!botColumns.some((c) => c.name === col)) {
+      try {
+        opened.exec(`ALTER TABLE bots ADD COLUMN ${col} TEXT NOT NULL DEFAULT '{}'`);
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err))) throw err;
+      }
+    }
+  }
   // 一次性清理 v0.2.145 移除 Web Bot 时遗留的废弃表
   if (!opened.prepare("SELECT 1 FROM migrations WHERE name = ?").get(LEGACY_BOT_CLEANUP_MIGRATION)) {
     opened.exec(LEGACY_BOT_DROP_SQL);

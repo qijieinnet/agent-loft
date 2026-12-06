@@ -10,6 +10,12 @@
 //   - 丢弃 / 中断会话时必须取消它挂着的所有请求，否则阻塞的那一轮永远走不完。
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
+import {
+  allowToolForConversation,
+  classifyApprovalRisk,
+  deriveApprovalToolKey,
+  isToolAllowedForConversation,
+} from "./approval-policy.js";
 import type { InteractionOutcome, InteractionSpec, QuestionSpec, Settlement } from "./types.js";
 
 export type Interaction = {
@@ -43,15 +49,62 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   /** 已收束的留一小段时间，供渠道回调时给出准确的「已由 xx 处理」提示 */
   private recent = new Map<string, Interaction>();
 
-  create(convKey: string, spec: InteractionSpec, timeoutMs: number, owner?: number): Promise<InteractionOutcome> {
+  create(convKey: string, rawSpec: InteractionSpec, timeoutMs: number, owner?: number): Promise<InteractionOutcome> {
     const id = `req_${crypto.randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    let spec: InteractionSpec = rawSpec;
+
+    if (rawSpec.kind === "approval") {
+      const risk = classifyApprovalRisk({ title: rawSpec.title, detail: rawSpec.detail });
+      const category = rawSpec.riskCategory ?? risk.category;
+      const riskLabel = rawSpec.riskLabel ?? risk.label;
+      const highRisk = rawSpec.highRisk ?? risk.highRisk;
+      const toolKey = deriveApprovalToolKey(rawSpec.title, rawSpec.toolKey);
+      // 资金/凭据类高风险动作绝不放开「本会话全部允许」或「同类临时放行」，每次必须确认
+      const strictPerAction = category === "payment" || category === "credential";
+      const allowToolSession =
+        rawSpec.allowToolSession !== undefined
+          ? rawSpec.allowToolSession && !!toolKey && !strictPerAction
+          : !!toolKey && !rawSpec.detached && !rawSpec.allowLabel && !strictPerAction;
+      spec = {
+        ...rawSpec,
+        riskCategory: category,
+        riskLabel,
+        highRisk,
+        ...(toolKey ? { toolKey } : {}),
+        allowToolSession,
+        ...(strictPerAction ? { allowSession: false } : {}),
+      };
+
+      // 命中本会话已批准的同类工具放行规则：立即自动放行（仍触发 settled 事件写审计账本）
+      if (allowToolSession && toolKey) {
+        const granted = isToolAllowedForConversation(convKey, toolKey);
+        if (granted && (!highRisk || granted.category === category)) {
+          const autoView: Interaction = {
+            id,
+            convKey,
+            spec,
+            createdAt: now,
+            expiresAt: now,
+            selections: [],
+            freeText: {},
+            settled: { settlement: "allow-tool-session", by: `${granted.by}（本会话已放行）`, at: now },
+            ...(owner !== undefined ? { owner } : {}),
+          };
+          this.recent.set(id, autoView);
+          if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
+          this.emit("settled", autoView);
+          return Promise.resolve({ settlement: "allow-once", answers: {} });
+        }
+      }
+    }
+
     let resolve!: (outcome: InteractionOutcome) => void;
     const promise = new Promise<InteractionOutcome>((r) => {
       resolve = r;
     });
     const timer = setTimeout(() => this.settle(id, "timeout", "无人响应"), timeoutMs);
     timer.unref?.();
-    const now = Date.now();
     const entry: Entry = {
       id,
       convKey,
@@ -89,14 +142,31 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   decide(id: string, decision: Settlement, by: string): Interaction | undefined {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
-    // 卡上没有这个按钮（比如批准计划）就不认：不能靠手打 /approve 绕过去
+    // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡）就不认：不能靠手打 /approve 绕过去
     if (decision === "allow-session" && !entry.spec.allowSession) return undefined;
+    if (decision === "allow-tool-session" && (!entry.spec.allowToolSession || !entry.spec.toolKey)) return undefined;
+    if (decision === "allow-tool-session" && entry.spec.toolKey) {
+      allowToolForConversation(entry.convKey, {
+        toolKey: entry.spec.toolKey,
+        label: entry.spec.toolKey,
+        category: entry.spec.riskCategory ?? "normal",
+        by,
+      });
+    }
     const settled = this.settle(id, decision, by);
+    if (decision === "allow-tool-session" && entry.spec.toolKey) {
+      for (const other of [...this.pending.values()]) {
+        if (other.convKey !== entry.convKey || other.spec.kind !== "approval") continue;
+        if (!other.spec.allowToolSession || other.spec.toolKey !== entry.spec.toolKey) continue;
+        if (other.spec.highRisk && other.spec.riskCategory !== entry.spec.riskCategory) continue;
+        this.settle(other.id, "allow-tool-session", `${by}（随「本会话允许此类操作」）`);
+      }
+    }
     if (decision === "allow-session") {
-      // 并行的工具调用会同时挂着好几张卡：同一个会话进程里能一并放行的，一起放掉
+      // 并行的工具调用会同时挂着好几张卡：只连带放行非高危的常规操作，高危语义操作绝不顺带跳过
       for (const other of [...this.pending.values()]) {
         if (other.convKey !== entry.convKey || other.owner !== entry.owner) continue;
-        if (other.spec.kind !== "approval" || !other.spec.allowSession) continue;
+        if (other.spec.kind !== "approval" || !other.spec.allowSession || other.spec.highRisk) continue;
         this.settle(other.id, "allow-session", `${by}（随「本会话全部允许」）`);
       }
     }
@@ -210,7 +280,9 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     const view = publicView(entry);
     this.recent.set(id, view);
     if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
-    entry.resolve({ settlement, answers: answersOf(entry) });
+    // allow-tool-session 对底层引擎按单次放行兑现，避免触发底层粗粒度「本会话全放行」导致无法按工具收回
+    const driverSettlement: Settlement = settlement === "allow-tool-session" ? "allow-once" : settlement;
+    entry.resolve({ settlement: driverSettlement, answers: answersOf(entry) });
     this.emit("settled", view);
     return view;
   }
@@ -274,6 +346,7 @@ export const SETTLEMENT_LABEL: Record<Settlement, string> = {
   "allow-once": "已允许（本次）",
   "allow-always": "已允许",
   "allow-session": "已允许（本会话全部放行）",
+  "allow-tool-session": "已允许（本会话此类操作）",
   deny: "已拒绝",
   timeout: "已超时，按拒绝处理",
   cancelled: "已取消",
