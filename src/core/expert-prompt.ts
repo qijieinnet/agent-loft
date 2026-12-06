@@ -11,7 +11,7 @@
 // 日期写进去是因为模型不知道今天几号；它在一条会话里不变，不影响提示缓存。
 import type { ExpertAccess, ExpertRuntime } from "./experts.js";
 
-function today(): string {
+export function today(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -131,7 +131,7 @@ export function contextBlock(
   const head = expert
     ? [...persona(expert.prompt), "", "## 你能做什么（agent-loft 按这个专家的配置生成）", "", ...capabilityLines(expert.prompt, searchLabel("codex", expert.prompt), expert.cwd)]
     : [];
-  const sections = [head, RICH_REPLY_LINES, memory ? [memory] : [], skills, memoPrompt ? [memoPrompt] : []].filter((s) => s.length > 0);
+  const sections = [head, RICH_REPLY_LINES, [`今天是 ${today()}。`], memory ? [memory] : [], skills, memoPrompt ? [memoPrompt] : []].filter((s) => s.length > 0);
   return wrapContext(sections.flatMap((s, i) => (i ? ["", ...s] : s)));
 }
 

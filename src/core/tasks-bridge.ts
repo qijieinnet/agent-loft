@@ -287,12 +287,16 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
         }),
       };
     }
+    const now = Date.now();
+    const localNow = formatDateTime(now);
     return {
       text: JSON.stringify({
         verified: true,
         grant_id: grant.grantId,
         approved_via_card: true,
         approved_at: new Date(grant.approvedAt).toISOString(),
+        current_date: localNow.slice(0, 10),
+        current_time: `${localNow}（${serverTimeZone()}）`,
         mode: grant.mode,
         source_bot: { id: grant.fromBotId, name: grant.fromBotName },
         target_bot: { id: grant.targetBotId, name: grant.targetBotName },

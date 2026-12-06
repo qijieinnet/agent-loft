@@ -95,9 +95,13 @@ export function renderInteraction(item) {
       h(
         "div",
         { class: "ix-title" },
-        settled ? "" : spec.allowLabel ? "📋" : "⚠️",
-        spec.title,
-        spec.highRisk && spec.riskLabel ? h("span", { class: "ix-risk-tag" }, spec.riskLabel) : null,
+        settled ? null : h("span", { class: "ix-title-icon" }, spec.allowLabel ? "📋" : "⚠️"),
+        h(
+          "span",
+          { class: "ix-title-text" },
+          spec.title,
+          spec.highRisk && spec.riskLabel ? h("span", { class: "ix-risk-tag" }, spec.riskLabel) : null,
+        ),
       ),
       h("div", { class: "ix-detail" }, renderMarkdown(spec.detail)),
       settled

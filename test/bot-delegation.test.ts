@@ -18,9 +18,9 @@ const { sessionMemory } = await import("../src/core/personal.js");
 const { getConversation } = await import("../src/core/store.js");
 const { stripContext } = await import("../src/core/expert-prompt.js");
 const { addBotMember, botPromptBlock, createBot } = await import("../src/core/bots.js");
-const { executeBotDelegation, listDelegatableBots, validateDelegation } = await import("../src/core/bot-delegation.js");
+const { DELEGATION_DEFAULT_TIMEOUT_MS, DELEGATION_MAX_TIMEOUT_MS, executeBotDelegation, listDelegatableBots, validateDelegation } = await import("../src/core/bot-delegation.js");
 const { startTasksBridge, stopTasksBridge } = await import("../src/core/tasks-bridge.js");
-const { signTaskCaller, tasksSocketPath } = await import("../src/core/tasks-mcp.js");
+const { signTaskCaller, TASK_TOOL_TIMEOUT_SEC, tasksSocketPath } = await import("../src/core/tasks-mcp.js");
 
 loadConfig();
 const wsRoot = path.join(home, "workspace");
@@ -127,6 +127,10 @@ test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用�
   startTasksBridge();
   t.after(() => stopTasksBridge());
 
+  assert.equal(DELEGATION_DEFAULT_TIMEOUT_MS, 120 * 60_000, "跨 Bot 委托默认超时应为 120 分钟");
+  assert.equal(DELEGATION_MAX_TIMEOUT_MS, 120 * 60_000, "跨 Bot 委托上限超时应为 120 分钟");
+  assert.equal(TASK_TOOL_TIMEOUT_SEC, 120 * 60, "内置任务 MCP 工具超时应为 120 分钟");
+
   // 1. 能力发现：botA 能看到 botB（含“能读文件”权限与职责），看不到自己
   const list = listDelegatableBots(admin.id, botA.id);
   const foundB = list.find((b) => b.id === botB.id);
@@ -183,14 +187,18 @@ test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用�
   assert.equal(lastSessionExpertName, "账本专家", "应使用目标 Bot 自己的专家执行");
   assert.ok(lastReceivedPrompt.includes("请查询本月餐饮和总支出明细"));
   assert.ok(lastReceivedPrompt.includes("<agent-loft-context>"), "委托消息应附带平台验权上下文");
+  assert.match(lastReceivedPrompt, /当前服务端时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, "委托上下文应注入当前服务端时间");
   assert.ok(lastReceivedPrompt.includes("bot_verify_delegation"), "委托上下文应引导通过服务端工具核验");
   assert.ok(lastReceivedPrompt.includes("发起人「dlg-admin」（本 Bot 所有者本人）"), "委托上下文应标明所有者身份");
   assert.ok(lastReceivedPrompt.includes("跨 Bot 授权卡"), "委托上下文应明确说明已通过跨 Bot 授权卡审批");
   assert.ok(!stripContext(lastReceivedPrompt).includes("<agent-loft-context>"), "展示给用户的文本应剥离平台上下文");
   assert.ok(lastSessionMemoPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "目标隔离会话系统背景应确认所有者身份");
+  assert.match(lastSessionMemoPrompt, /当前服务端时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, "目标隔离会话系统背景应注入当前服务端时间");
   assert.ok(lastSessionMemoPrompt.includes("bot_verify_delegation"), "目标隔离会话系统背景应提供服务端核验指引");
   assert.equal(verifiedDuringTurn?.verified, true, "目标 Bot 轮次内调用 bot_verify_delegation 应返回服务端验证通过");
   assert.equal(verifiedDuringTurn?.approved_via_card, true);
+  assert.match(String(verifiedDuringTurn?.current_date ?? ""), /^\d{4}-\d{2}-\d{2}$/, "核验结果应包含本地当前日期");
+  assert.match(String(verifiedDuringTurn?.current_time ?? ""), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, "核验结果应包含本地当前时间");
   assert.equal((verifiedDuringTurn?.requester as { is_bot_owner?: boolean })?.is_bot_owner, true);
   assert.equal((verifiedDuringTurn?.source_bot as { name?: string })?.name, "日常助手 A");
   assert.equal(verifiedDuringTurn?.approved_instruction, "请查询本月餐饮和总支出明细");
@@ -399,6 +407,7 @@ test("Codex 目标 Bot 的跨 Bot 隔离会话走 developerPrompt（developerIns
   assert.ok(!res.isError, res.text);
   assert.ok(lastSessionDeveloperPrompt.includes("当前身份：常驻 Bot「萧何」"), "Codex 隔离委托应通过 developerPrompt 注入 Bot 身份与授权");
   assert.ok(lastSessionDeveloperPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "developerPrompt 应标明所有者身份");
+  assert.match(lastSessionDeveloperPrompt, /当前服务端时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, "Codex developerPrompt 应注入当前服务端时间");
   assert.ok(lastSessionDeveloperPrompt.includes("grant_id: dlg_"), "developerPrompt 应包含服务端签发的 grant_id");
   assert.ok(lastSessionDeveloperPrompt.includes("bot_verify_delegation"), "developerPrompt 应指引调用核验工具");
   assert.ok(!lastSessionMemoPrompt.includes("当前身份：常驻 Bot「萧何」"), "已走 developerPrompt 时不应在 memoPrompt 重复注入");

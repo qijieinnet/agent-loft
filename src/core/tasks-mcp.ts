@@ -70,5 +70,5 @@ export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts
   };
 }
 
-/** 工具调用最多等多久（含等用户点授权卡）。Codex 默认 60 秒就超时，要显式放宽 */
-export const TASK_TOOL_TIMEOUT_SEC = 20 * 60;
+/** 工具调用最多等多久（含等用户点授权卡与跨 Bot 长任务委托，统一 120 分钟）。Codex 默认 60 秒、Pi 默认 30 秒，要显式放宽 */
+export const TASK_TOOL_TIMEOUT_SEC = 120 * 60;

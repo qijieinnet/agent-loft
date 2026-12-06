@@ -17,7 +17,7 @@ import { ACCESS_LEVELS, type ExpertAccess } from "../../core/experts.js";
 import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
 import type { PermissionLevel } from "../../core/permission.js";
 import { codexSkillLines } from "../../core/skill-runtime.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
+import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASK_TOOL_TIMEOUT_SEC, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import { describeAttachments, inlineTextBlocks, readTextAttachments } from "../../core/uploads.js";
 import type {
   AgentEvents,
@@ -179,9 +179,9 @@ export function mcpServers(opts: SessionOptions): McpEntry[] {
   const memory = opts.memory;
   if (memory) add(MEMORY_MCP_NAME, { type: "stdio", ...memoryMcpSpawn(memory.userId, "pi", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) });
   if (opts.tasks) {
-    add(TASKS_MCP_NAME, { type: "stdio", ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi", opts.tasks.botId ? { botId: opts.tasks.botId } : {}) });
-    add(SKILLS_MCP_NAME, { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi") });
-    add(MEMOS_MCP_NAME, { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi") });
+    add(TASKS_MCP_NAME, { type: "stdio", ...tasksMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi", opts.tasks.botId ? { botId: opts.tasks.botId } : {}), timeout: TASK_TOOL_TIMEOUT_SEC });
+    add(SKILLS_MCP_NAME, { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
+    add(MEMOS_MCP_NAME, { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
   }
   return out;
 }

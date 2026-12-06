@@ -19,11 +19,12 @@ import { ACCESS_LABEL, getExpert, isBuiltin } from "./experts.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { memoAccessFor, memoSources } from "./memo-sources.js";
 import { ensureConversation, flushStore, getConversation, updateConversation } from "./store.js";
+import { formatDateTime, serverTimeZone } from "./task-schedule.js";
 import { getUser } from "./users.js";
 
 export const DELEGATION_MAX_DEPTH = 2;
-export const DELEGATION_DEFAULT_TIMEOUT_MS = 5 * 60_000;
-export const DELEGATION_MAX_TIMEOUT_MS = 10 * 60_000;
+export const DELEGATION_DEFAULT_TIMEOUT_MS = 120 * 60_000;
+export const DELEGATION_MAX_TIMEOUT_MS = 120 * 60_000;
 export const DELEGATION_RESULT_MAX_CHARS = 16_000;
 
 type ActiveChain = { depth: number; chain: string[] };
@@ -230,6 +231,7 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
   delegationGrants.set(targetConvKey, grant);
 
   const approvalContext = wrapContext([
+    `当前服务端时间：${formatDateTime(grant.approvedAt)}（${serverTimeZone()}），涉及「今天 / 本月 / 近期 / 历史区间」等时间判断一律以此为准。`,
     `跨 Bot 委托凭据：grant_id=${grant.grantId}，来源 Bot「${sourceName}」，发起人「${user.name}」（${isOwner ? "本 Bot 所有者本人" : "本共享 Bot 成员"}），平台跨 Bot 授权卡状态：${approvedViaCard ? "已通过" : "未确认"}。`,
     "请先调用只读工具 `bot_verify_delegation` 向 agent-loft 服务端核验当前会话的授权凭据与批准范围；核验返回 `verified: true` 且 `approved_via_card: true` 后，请按核验确认的身份与权限完成上述请求并直接返回结果（共享成员仅限共享资料，严禁泄露所有者私人记忆）。",
   ]);

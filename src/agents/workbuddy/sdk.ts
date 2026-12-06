@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AuthEnvironment, Options, Query, UserMessage } from "@tencent-ai/agent-sdk";
 import { agentEnvironment } from "../../core/agent-env.js";
+import { TASK_TOOL_TIMEOUT_SEC } from "../../core/tasks-mcp.js";
 import { config } from "../../core/config.js";
 import { dataDir, readJson, writeJsonAtomic } from "../../home.js";
 
@@ -105,7 +106,8 @@ export function workbuddyEnv(extra: Record<string, string> = {}): Record<string,
   const site = env === "internal" || env === "ioa" ? { CODEBUDDY_INTERNET_ENVIRONMENT: env } : {};
   // 服务进程自己设了 API Key / 令牌的，以它为准
   const token = base.CODEBUDDY_API_KEY || base.CODEBUDDY_AUTH_TOKEN ? undefined : savedAuth(env)?.token;
-  return { ...base, ...site, ...(token ? { CODEBUDDY_AUTH_TOKEN: token } : {}), ...extra };
+  const mcpTimeout = base.MCP_TOOL_TIMEOUT ? undefined : String(TASK_TOOL_TIMEOUT_SEC * 1000);
+  return { ...base, ...site, ...(mcpTimeout ? { MCP_TOOL_TIMEOUT: mcpTimeout } : {}), ...(token ? { CODEBUDDY_AUTH_TOKEN: token } : {}), ...extra };
 }
 
 /** 每个 query / 会话都要带的：用哪个 CLI、站点、环境变量 */

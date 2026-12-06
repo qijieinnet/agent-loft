@@ -26,6 +26,7 @@ import {
   type Conversation,
 } from "./store.js";
 import { listBotTasks, PUSH_CHANNELS, type PushChannel, type Task } from "./tasks.js";
+import { formatDateTime, serverTimeZone } from "./task-schedule.js";
 import { getUser, isAdmin, listUsers, type User } from "./users.js";
 
 export type QuietHours = {
@@ -1016,6 +1017,7 @@ export type DelegationPromptGrant = {
   requesterName: string;
   requesterIsOwner: boolean;
   approvedViaCard: boolean;
+  approvedAt?: number;
 };
 
 export function botPromptBlock(
@@ -1050,6 +1052,9 @@ export function botPromptBlock(
         : conv.botRole === "delegation"
           ? delegationIntro
           : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
+    ...(conv.botRole === "delegation"
+      ? [`- 当前服务端时间：${formatDateTime(grant?.approvedAt ?? Date.now())}（${serverTimeZone()}），涉及「今天 / 本月 / 近期 / 历史区间」等时间判断一律以此为准。`]
+      : []),
   ];
   if (bot.soul) {
     lines.push("", "### 角色设定与沟通风格", bot.soul);

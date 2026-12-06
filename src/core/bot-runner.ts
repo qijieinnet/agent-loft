@@ -40,6 +40,7 @@ import { sql } from "./db.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { ensureConversation, flushStore, getConversation, updateAgentBinding, updateConversation } from "./store.js";
 import { isSilentReply, SILENT_MARK, stripSilentMark } from "./task-prompt.js";
+import { formatDateTime, serverTimeZone } from "./task-schedule.js";
 import { isBuiltin, getExpert } from "./experts.js";
 
 const TICK_MS = 15_000;
@@ -57,7 +58,7 @@ const pendingHeartbeats = new Map<string, { botId: string; name: string }>();
 /** 给外部系统不可信载荷加安全边界，防止 Indirect Prompt Injection */
 export function buildAnalysisPrompt(trigger: BotTrigger, event: BotEventRecord): string {
   const lines = [
-    `以下是事件监听「${trigger.name}」（类型：${trigger.kind}）捕获到的外部事件数据。`,
+    `以下是事件监听「${trigger.name}」（类型：${trigger.kind}）捕获到的外部事件数据。当前服务端时间：${formatDateTime(Date.now())}（${serverTimeZone()}）。`,
     "请基于这些数据给出简洁清晰的结论和排查建议；区分事实与推测。不要执行未授权的系统修改操作。",
     `如果分析后确认无需打扰用户，优先调用工具 \`bot_no_update\` 记下简短摘要（若无可用工具，请在回复第一行只写 ${SILENT_MARK} 并附一两句记录摘要）。`,
     `如果发现需要用户事后配合确认或执行的事项，可调用非阻塞工具 \`bot_raise_request\` 记入请求收件箱。`,
@@ -75,7 +76,7 @@ export function buildAnalysisPrompt(trigger: BotTrigger, event: BotEventRecord):
 
 export function buildHeartbeatPrompt(bot: Bot, notebook: string, recentEventCount: number): string {
   const lines = [
-    `这是一次对 Bot「${bot.name}」的定期自主巡检（Heartbeat）。`,
+    `这是一次对 Bot「${bot.name}」的定期自主巡检（Heartbeat）。当前服务端时间：${formatDateTime(Date.now())}（${serverTimeZone()}）。`,
     `自上次巡检以来，收到 ${recentEventCount} 条新事件记录。`,
     notebook ? `当前工作状态本（Notebook）如下：\n${notebook}` : "当前工作状态本为空。",
     ...(bot.heartbeat.prompt ? ["", `巡检重点：${bot.heartbeat.prompt}`] : []),

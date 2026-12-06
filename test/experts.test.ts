@@ -315,9 +315,11 @@ test("Codex：按权限打开 shell / apply_patch，背景里写专家", () => {
   assert.match(block, /简短回答/);
   assert.match(block, /你不能联网/);
   assert.match(block, /记忆/);
+  assert.match(block, /今天是 \d{4}-\d{2}-\d{2}/, "Codex 背景应注入当前日期");
   assert.match(block, /```chart/, "回复里能画图");
   const builtin = prompt.contextBlock(undefined, undefined, []);
   assert.match(builtin, /```chart/, "内置专家没记忆没技能：也告诉它能画图");
+  assert.match(builtin, /今天是 \d{4}-\d{2}-\d{2}/, "内置 Codex 背景也应注入当前日期");
   assert.doesNotMatch(builtin, /你是「/);
 });
 

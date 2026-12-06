@@ -621,6 +621,8 @@ a.att-file:hover {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ix-card.settled {
@@ -632,14 +634,29 @@ a.att-file:hover {
 .ix-card .ix-title {
   font-weight: 600;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ix-card .ix-title-icon {
+  flex-shrink: 0;
+}
+
+.ix-card .ix-title-text {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ix-card .ix-detail {
   font-size: 14px;
   max-height: 340px;
   overflow: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ix-card .ix-buttons {
@@ -651,6 +668,7 @@ a.att-file:hover {
 .ix-card .ix-meta {
   font-size: 12px;
   color: var(--fg-faint);
+  overflow-wrap: anywhere;
 }
 
 /* 提问卡：白底细边框，选项是一排按钮，主按钮黑色（和 Claude 桌面端一样） */
@@ -695,12 +713,16 @@ a.att-file:hover {
 .ix-q .q-header {
   font-size: 13px;
   color: var(--fg-faint);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ix-q .q-text {
   font-size: 15px;
   white-space: pre-wrap;
   margin-top: -4px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ix-q .q-header + .q-text {
