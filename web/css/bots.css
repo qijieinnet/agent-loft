@@ -22,6 +22,14 @@
   color: var(--danger);
 }
 
+/* Bot / 频道侧栏列表里跟在名称后的简介（弱化显示） */
+.bot-item-desc {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-faint);
+}
+
 /* 共享 Bot 的子对话入口：极简缩进对齐标题文字，和目录子项协调 */
 .bot-sub-row {
   padding-left: 34px;

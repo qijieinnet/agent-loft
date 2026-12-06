@@ -76,6 +76,7 @@ export type Bot = {
   owner: string;
   expertId: string;
   name: string;
+  description: string;
   avatar?: string;
   soul: string;
   mainConvKey: string;
@@ -115,6 +116,7 @@ export const BOT_LIMITS = {
   perUser: 30,
   membersPerBot: 20,
   name: 40,
+  description: 120,
   soul: 4000,
   notebook: 4000,
   heartbeatPrompt: 1000,
@@ -156,6 +158,7 @@ type BotRow = {
   owner: string;
   expert_id: string;
   name: string;
+  description?: string | null;
   avatar: string | null;
   soul: string;
   main_conv_key: string;
@@ -267,6 +270,7 @@ function rowToBot(row: BotRow): Bot {
     owner: row.owner,
     expertId: row.expert_id,
     name: row.name,
+    description: row.description ?? "",
     ...(row.avatar ? { avatar: row.avatar } : {}),
     soul: row.soul ?? "",
     mainConvKey: row.main_conv_key,
@@ -298,6 +302,10 @@ function rowToMember(row: MemberRow): BotMember {
 function cleanName(raw: unknown, fallback = "个人 Bot"): string {
   const s = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ") : "";
   return (s || fallback).slice(0, BOT_LIMITS.name);
+}
+
+function cleanDescription(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, BOT_LIMITS.description) : "";
 }
 
 function cleanSoul(raw: unknown): string {
@@ -484,6 +492,7 @@ export function defaultConvKeyForMember(bot: Bot, membership: BotMember): string
 export type CreateBotInput = {
   expertId: string;
   name?: string;
+  description?: string;
   avatar?: string;
   soul?: string;
   cwd?: string;
@@ -517,6 +526,7 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
   const id = `bot_${crypto.randomBytes(6).toString("hex")}`;
   const mainConvKey = `web:bot-${crypto.randomBytes(6).toString("hex")}`;
   const name = cleanName(input.name, resolved.defaultName);
+  const description = cleanDescription(input.description);
   const avatar = cleanAvatar(input.avatar);
   const soul = cleanSoul(input.soul);
   const notifyPolicy = normalizeNotifyPolicy(input.notifyPolicy);
@@ -558,14 +568,15 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
 
     sql(`
       INSERT INTO bots (
-        id, owner, expert_id, name, avatar, soul, main_conv_key, shared_conv_key,
+        id, owner, expert_id, name, description, avatar, soul, main_conv_key, shared_conv_key,
         is_primary, scout_agent, scout_model, notify_policy, heartbeat_cfg, auto_rollover_cfg, automation_cfg, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       ownerId,
       input.expertId,
       name,
+      description,
       avatar ?? null,
       soul,
       mainConvKey,
@@ -598,6 +609,7 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
 
 export type UpdateBotInput = {
   name?: string;
+  description?: string;
   avatar?: string | null;
   soul?: string;
   expertId?: string;
@@ -638,6 +650,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   }
 
   const nextName = patch.name !== undefined ? cleanName(patch.name, bot.name) : bot.name;
+  const nextDescription = patch.description !== undefined ? cleanDescription(patch.description) : bot.description;
   const nextAvatar = patch.avatar === null ? undefined : patch.avatar !== undefined ? cleanAvatar(patch.avatar) : bot.avatar;
   const nextSoul = patch.soul !== undefined ? cleanSoul(patch.soul) : bot.soul;
   const nextPrimary = patch.isPrimary !== undefined ? patch.isPrimary === true : bot.isPrimary;
@@ -691,13 +704,14 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     }
     sql(`
       UPDATE bots
-      SET expert_id = ?, name = ?, avatar = ?, soul = ?, is_primary = ?,
+      SET expert_id = ?, name = ?, description = ?, avatar = ?, soul = ?, is_primary = ?,
           scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?,
           auto_rollover_cfg = ?, automation_cfg = ?, updated_at = ?
       WHERE id = ?
     `).run(
       nextExpertId,
       nextName,
+      nextDescription,
       nextAvatar ?? null,
       nextSoul,
       nextPrimary ? 1 : 0,

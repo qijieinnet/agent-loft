@@ -10,13 +10,12 @@ import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
 import { S, setContentHash, ui } from "../state.js";
-import { renderBotAvatar } from "./bots.js";
+import { fileToAvatarDataUrl, renderBotAvatar } from "./bots.js";
+import { changeCwd } from "./conv-actions.js";
 import { renderInteraction } from "./interaction.js";
 import { closeSide, renderSidebar, scheduleSidebar } from "./sidebar.js";
 import { renderTopbar } from "./topbar.js";
 
-const FOLD_KEY = "aim.channelsFolded";
-let sectionFolded = localStorage.getItem(FOLD_KEY) === "1";
 let showArchived = false;
 
 const COLORS = ["#5b7cfa", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#f97316"];
@@ -48,13 +47,224 @@ const C = {
   msgEls: new Map(), // messageId -> { root, mdEl, stepsEl }
 };
 
-// ---------- 辅助渲染 ----------
+// ---------- 辅助渲染与通用表单控件 ----------
 
 export function renderChannelBadge(ch, extraCls = "") {
   if (ch.avatar) {
-    return h("span", { class: `ch-badge ${extraCls}`.trim(), style: `background:${ch.color || "#5b7cfa"}` }, h("img", { src: ch.avatar, alt: ch.name }));
+    return h("span", { class: `ch-badge is-img ${extraCls}`.trim(), style: `background:${ch.color || "#5b7cfa"}` }, h("img", { src: ch.avatar, alt: ch.name }));
   }
   return h("span", { class: `ch-badge ${extraCls}`.trim(), style: `background:${ch.color || "#5b7cfa"}` }, ch.icon || "#");
+}
+
+/**
+ * 频道图标 / 图片上传控件：
+ * - 点击左侧圆角徽标或「上传图片」按钮上传本地图片（居中裁剪为 128×128 data URL）
+ * - 支持输入任意 Emoji / 符号或点击预设图标快捷切换
+ * - 支持跟随主题色实时预览
+ */
+function createChannelIconControl({ icon: initialIcon = "#", avatar: initialAvatar = "", color: initialColor = COLORS[0], disabled = false } = {}) {
+  let iconVal = initialIcon || "#";
+  let avatarVal = initialAvatar || "";
+  let colorVal = initialColor || COLORS[0];
+  let avatarDirty = false;
+
+  const fileIn = h("input", {
+    type: "file",
+    accept: "image/png,image/jpeg,image/webp,image/gif",
+    hidden: true,
+    disabled,
+  });
+
+  const preview = h("button", {
+    type: "button",
+    class: "ch-icon-preview",
+    title: disabled ? "频道图标" : "点击上传频道图标图片",
+    "aria-label": disabled ? "频道图标" : "点击上传频道图标图片",
+    disabled,
+    onclick: () => fileIn.click(),
+  });
+
+  const emojiIn = h("input", {
+    type: "text",
+    class: "ch-emoji-input",
+    maxlength: "4",
+    disabled,
+    placeholder: "图标/Emoji",
+    value: iconVal,
+    "aria-label": "自定义频道图标",
+  });
+
+  const uploadBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn small",
+      disabled,
+      onclick: () => fileIn.click(),
+    },
+    "上传图片",
+  );
+
+  const clearImgBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn ghost small",
+      disabled,
+      hidden: !avatarVal,
+      onclick: () => {
+        avatarVal = "";
+        avatarDirty = true;
+        paint();
+      },
+    },
+    "移除图片",
+  );
+
+  const presetRow = h("div", { class: "ch-icon-presets" });
+
+  const paint = () => {
+    preview.style.background = colorVal;
+    preview.classList.toggle("is-img", !!avatarVal);
+    if (avatarVal) {
+      fill(preview, h("img", { src: avatarVal, alt: "" }));
+    } else {
+      fill(preview, h("span", {}, iconVal || "#"));
+    }
+    clearImgBtn.hidden = !avatarVal || disabled;
+    uploadBtn.textContent = avatarVal ? "更换图片" : "上传图片";
+    fill(
+      presetRow,
+      ...ICONS.map((ic) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `ch-icon-chip${!avatarVal && iconVal === ic ? " active" : ""}`,
+            disabled,
+            onclick: () => {
+              iconVal = ic;
+              emojiIn.value = ic;
+              if (avatarVal) {
+                avatarVal = "";
+                avatarDirty = true;
+              }
+              paint();
+            },
+          },
+          ic,
+        ),
+      ),
+    );
+  };
+
+  emojiIn.oninput = () => {
+    iconVal = emojiIn.value.trim() || "#";
+    if (avatarVal) {
+      avatarVal = "";
+      avatarDirty = true;
+    }
+    paint();
+  };
+
+  fileIn.onchange = async () => {
+    const f = fileIn.files?.[0];
+    fileIn.value = "";
+    if (!f) return;
+    try {
+      avatarVal = await fileToAvatarDataUrl(f);
+      avatarDirty = true;
+      paint();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  paint();
+
+  return {
+    el: h(
+      "div",
+      { class: "ch-icon-editor" },
+      h("div", { class: "ch-icon-editor-top" }, preview, emojiIn, uploadBtn, clearImgBtn, fileIn),
+      presetRow,
+    ),
+    setColor: (col) => {
+      colorVal = col || COLORS[0];
+      paint();
+    },
+    getIcon: () => iconVal || "#",
+    getAvatar: () => avatarVal,
+    isAvatarDirty: () => avatarDirty,
+  };
+}
+
+/**
+ * 工作目录选择控件：直接点击弹出目录选择弹窗（复用 conv-actions.js 的 changeCwd），支持清除还原默认。
+ */
+function createCwdPickerControl({ value = "", placeholder = "点击选择目录（留空使用工作区默认）", disabled = false } = {}) {
+  let cwd = value || "";
+
+  const labelEl = h("span", { class: "ch-cwd-text" });
+  const pickBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn ch-cwd-btn",
+      disabled,
+      onclick: () => {
+        if (disabled) return;
+        void changeCwd({
+          current: cwd || "",
+          onPick: (p) => {
+            cwd = p || "";
+            paint();
+          },
+        });
+      },
+    },
+    icon("folder"),
+    labelEl,
+  );
+
+  const clearBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn ghost small",
+      title: "清除目录，改用默认",
+      disabled,
+      hidden: !cwd,
+      onclick: () => {
+        cwd = "";
+        paint();
+      },
+    },
+    "清除",
+  );
+
+  const paint = () => {
+    if (cwd) {
+      labelEl.textContent = cwd;
+      labelEl.classList.remove("is-placeholder");
+      pickBtn.title = cwd;
+    } else {
+      labelEl.textContent = placeholder;
+      labelEl.classList.add("is-placeholder");
+      pickBtn.title = S.workspaceRoot ? `当前默认：${S.workspaceRoot}` : placeholder;
+    }
+    clearBtn.hidden = !cwd || disabled;
+  };
+  paint();
+
+  return {
+    el: h("div", { class: "ch-cwd-row" }, pickBtn, clearBtn),
+    getValue: () => cwd,
+    setValue: (next) => {
+      cwd = next || "";
+      paint();
+    },
+  };
 }
 
 function findBotInChannel(botId) {
@@ -87,61 +297,17 @@ export async function reloadBotChannels() {
   }
 }
 
-export function renderChannelSidebarSection() {
+export function renderChannelFoldedStatus() {
   const list = S.botChannels ?? [];
-  const anyPending = list.some((c) => c.pendingCount > 0);
-  const anyBusy = list.some((c) => c.busy);
-  const anyUnread = list.some((c) => c.unreadCount > 0);
+  if (list.some((c) => c.pendingCount > 0)) return h("span", { class: "dot ask", title: "频道中有待处理授权" });
+  if (list.some((c) => c.busy)) return h("span", { class: "conv-spin", title: "频道成员运行中" });
+  if (list.some((c) => c.unreadCount > 0)) return h("span", { class: "dot unread", title: "频道有未读消息" });
+  return null;
+}
 
-  const head = h(
-    "div",
-    { class: "proj-row bot-group-row" },
-    h(
-      "button",
-      {
-        class: "conv-item proj",
-        title: "Bot 频道（围绕专门事务的多 Bot 协作空间）",
-        "aria-expanded": String(!sectionFolded),
-        onclick: () => {
-          sectionFolded = !sectionFolded;
-          localStorage.setItem(FOLD_KEY, sectionFolded ? "1" : "0");
-          scheduleSidebar();
-        },
-      },
-      h("span", { class: "title" }, "频道"),
-      h("span", { class: `caret${sectionFolded ? " folded" : ""}`, html: ICON.caret }),
-      sectionFolded
-        ? anyPending
-          ? h("span", { class: "dot ask", title: "频道中有待处理授权" })
-          : anyBusy
-            ? h("span", { class: "conv-spin", title: "频道成员运行中" })
-            : anyUnread
-              ? h("span", { class: "dot unread", title: "频道有未读消息" })
-              : null
-        : null,
-    ),
-    h(
-      "button",
-      {
-        class: "proj-new",
-        title: "新建频道",
-        "aria-label": "新建频道",
-        onclick: (e) => {
-          e.stopPropagation();
-          openCreateChannelModal();
-        },
-      },
-      icon("plus"),
-    ),
-  );
-
-  if (sectionFolded) return [head];
-  const rows = [head];
-
-  if (!list.length) {
-    rows.push(h("div", { class: "conv-empty sub" }, "还没有频道"));
-    return rows;
-  }
+export function renderChannelSidebarItems() {
+  const list = S.botChannels ?? [];
+  const rows = [];
 
   for (const ch of list) {
     const active = S.view === "channel" && C.id === ch.id && !ui.settings;
@@ -194,28 +360,47 @@ export function renderChannelSidebarSection() {
                       ? {
                           label: "恢复频道",
                           onclick: async () => {
-                            await api(`/api/channels/${encodeURIComponent(ch.id)}/restore`, { method: "POST" });
-                            await reloadBotChannels();
+                            try {
+                              await api(`/api/channels/${encodeURIComponent(ch.id)}/restore`, { method: "POST" });
+                              await reloadBotChannels();
+                              toast("已恢复频道");
+                            } catch (err) {
+                              toast(err.message);
+                            }
                           },
                         }
                       : {
                           label: "归档频道",
                           onclick: async () => {
-                            await api(`/api/channels/${encodeURIComponent(ch.id)}/archive`, { method: "POST" });
-                            if (C.id === ch.id) leaveChannelView();
-                            await reloadBotChannels();
+                            try {
+                              await api(`/api/channels/${encodeURIComponent(ch.id)}/archive`, { method: "POST" });
+                              if (C.id === ch.id) leaveChannelView();
+                              await reloadBotChannels();
+                              toast("已归档频道");
+                            } catch (err) {
+                              toast(err.message);
+                            }
                           },
                         },
                     {
                       label: "删除频道…",
                       danger: true,
                       onclick: async () => {
-                        const ok = await confirmDialog("删除频道", `确认彻底删除频道「#${ch.name}」及其所有消息记录？频道中的 Bot 本身不会被删除。`, "删除", true);
+                        const ok = await confirmDialog({
+                          title: "删除频道",
+                          message: `确认彻底删除频道「#${ch.name}」及其所有消息记录？频道中的 Bot 本身不会被删除。`,
+                          confirmText: "删除",
+                          danger: true,
+                        });
                         if (!ok) return;
-                        await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
-                        if (C.id === ch.id) leaveChannelView();
-                        await reloadBotChannels();
-                        toast("已删除频道");
+                        try {
+                          await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
+                          if (C.id === ch.id) leaveChannelView();
+                          await reloadBotChannels();
+                          toast("已删除频道");
+                        } catch (err) {
+                          toast(err.message);
+                        }
                       },
                     },
                   ]
@@ -224,7 +409,7 @@ export function renderChannelSidebarSection() {
           },
         },
         renderChannelBadge(ch),
-        h("span", { class: "title" }, `${ch.name}${ch.archivedAt ? "（已归档）" : ""}`),
+        h("span", { class: "title" }, `${ch.name}${ch.archivedAt ? "（已归档）" : ""}`, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
         h(
           "span",
           { class: "ch-side-meta" },
@@ -247,6 +432,7 @@ export function renderChannelSidebarSection() {
 function cleanupChannelDom() {
   if (C.id) WS.raw({ t: "ch-unsub", channelId: C.id });
   C.el?.remove();
+  C.drawerHostEl?.remove();
   C.el = null;
   C.timelineEl = null;
   C.timelineInnerEl = null;
@@ -255,6 +441,7 @@ function cleanupChannelDom() {
   C.drawerHostEl = null;
   C.textareaEl = null;
   C.mentionPopEl = null;
+  C.drawerOpen = false;
   C.msgEls.clear();
   ui.main?.classList.remove("channel-view");
 }
@@ -317,6 +504,7 @@ export async function openChannel(channelId) {
 
 function mountChannelShell() {
   C.el?.remove();
+  C.drawerHostEl?.remove();
   C.timelineInnerEl = h("div", { class: "ch-timeline-inner" }, h("div", { class: "empty" }, starsLoader("lg")));
   C.ixWrapEl = h("div", { class: "ch-ix-wrap" });
   C.timelineEl = h("div", { class: "ch-timeline" }, C.timelineInnerEl, C.ixWrapEl);
@@ -328,8 +516,10 @@ function mountChannelShell() {
   C.drawerHostEl = h("div", { style: "display:contents" });
 
   const stage = h("div", { class: "ch-stage" }, C.timelineEl, C.composerHostEl);
-  C.el = h("div", { class: "ch-shell" }, stage, C.drawerHostEl);
+  C.el = h("div", { class: "ch-shell" }, stage);
   ui.main.append(C.el);
+  // 抽屉挂到 ui.layout 下（与 bot-drawer 一致），避免桌面端被绝对定位的 topbar 遮挡
+  (ui.layout ?? ui.main).append(C.drawerHostEl);
 }
 
 async function refreshCurrentChannel(scrollBottom = false) {
@@ -360,7 +550,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
     if (data.channel.latestSeq > 0) {
       void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
         method: "POST",
-        body: JSON.stringify({ seq: data.channel.latestSeq }),
+        body: { seq: data.channel.latestSeq },
       }).then(() => {
         if (C.detail?.channel) C.detail.channel.unreadCount = 0;
         const item = (S.botChannels ?? []).find((c) => c.id === C.id);
@@ -420,56 +610,86 @@ export function renderChannelTopbar() {
 export function renderChannelTopActions() {
   const ch = currentChannelSummary();
   if (!ch) return null;
+  const doReset = async () => {
+    try {
+      const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/reset`, { method: "POST" });
+      C.detail = data;
+      C.messages = data.messages ?? [];
+      renderTimeline();
+      scrollTimelineToBottom();
+      toast("已开启新对话");
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  const doCompact = async () => {
+    try {
+      const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/compact`, { method: "POST" });
+      C.detail = data;
+      C.messages = data.messages ?? [];
+      renderTimeline();
+      scrollTimelineToBottom();
+      toast(`已压缩 ${data.compactedCount ?? 0} 条消息`);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
   return h(
     "div",
-    { class: "top-actions", role: "group", "aria-label": "频道操作" },
+    { class: "top-actions ch-top-actions", role: "group", "aria-label": "频道操作" },
     h(
       "button",
       {
-        class: "btn ghost small",
+        class: "btn ghost small ch-top-desktop-btn",
         title: "在频道中开启新对话（插入分隔线，保留配置与记忆）",
-        onclick: async () => {
-          try {
-            const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/reset`, { method: "POST" });
-            C.detail = data;
-            C.messages = data.messages ?? [];
-            renderTimeline();
-            scrollTimelineToBottom();
-            toast("已开启新对话");
-          } catch (err) {
-            toast(err.message);
-          }
-        },
+        onclick: doReset,
       },
       "新对话",
     ),
     h(
       "button",
       {
-        class: "btn ghost small",
+        class: "btn ghost small ch-top-desktop-btn",
         title: "压缩频道上下文为精简摘要，节省 token",
-        onclick: async () => {
-          try {
-            const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/compact`, { method: "POST" });
-            C.detail = data;
-            C.messages = data.messages ?? [];
-            renderTimeline();
-            scrollTimelineToBottom();
-            toast(`已压缩 ${data.compactedCount ?? 0} 条消息`);
-          } catch (err) {
-            toast(err.message);
-          }
-        },
+        onclick: doCompact,
       },
       "压缩",
     ),
     h(
       "button",
       {
-        class: `btn small${C.drawerOpen ? " primary" : " ghost"}`,
+        class: `btn small ch-top-desktop-btn${C.drawerOpen ? " primary" : " ghost"}`,
         onclick: () => toggleChannelDrawer(!C.drawerOpen),
       },
       C.drawerOpen ? "收起面板" : "频道设置",
+    ),
+    h(
+      "button",
+      {
+        class: "icon-btn ch-top-mobile-btn",
+        title: "频道设置",
+        "aria-label": "频道设置",
+        onclick: () => toggleChannelDrawer(!C.drawerOpen),
+      },
+      icon("gear"),
+    ),
+    h(
+      "button",
+      {
+        class: "icon-btn top-more ch-top-mobile-btn",
+        title: "更多频道操作",
+        "aria-label": "更多频道操作",
+        onclick: (e) => {
+          showMenu(e.currentTarget, [
+            { label: "开启新对话", onclick: () => void doReset() },
+            { label: "压缩上下文", onclick: () => void doCompact() },
+            { label: "频道设置", onclick: () => toggleChannelDrawer(true, "settings") },
+            { label: "成员 Bot", onclick: () => toggleChannelDrawer(true, "bots") },
+            { label: "状态本与记忆", onclick: () => toggleChannelDrawer(true, "memory") },
+          ]);
+        },
+      },
+      icon("more"),
     ),
   );
 }
@@ -569,7 +789,7 @@ function buildMessageEl(m) {
   if (m.text) {
     patchMarkdown(mdEl, m.text, { live: m.status === "streaming" });
   } else if (m.status === "streaming") {
-    mdEl.append(h("span", { style: "color:var(--muted);font-size:13px" }, "正在思考…"));
+    mdEl.append(h("span", { class: "ch-muted-text" }, "正在思考…"));
   }
 
   const attachEl = m.attachments?.length
@@ -636,8 +856,12 @@ function buildMessageEl(m) {
                 {
                   type: "button",
                   onclick: async () => {
-                    await navigator.clipboard.writeText(m.text);
-                    toast("已复制");
+                    try {
+                      await navigator.clipboard.writeText(m.text);
+                      toast("已复制");
+                    } catch {
+                      toast("复制失败，请手动选中复制");
+                    }
                   },
                 },
                 "复制",
@@ -899,7 +1123,7 @@ function renderChannelComposer() {
           title: "停止当前频道中正在运行的 Bot",
           onclick: async () => {
             try {
-              await api(`/api/channels/${encodeURIComponent(C.id)}/stop`, { method: "POST", body: "{}" });
+              await api(`/api/channels/${encodeURIComponent(C.id)}/stop`, { method: "POST", body: {} });
               toast("已停止当前运行");
             } catch (err) {
               toast(err.message);
@@ -1030,12 +1254,12 @@ async function sendCurrentChannelMessage() {
   try {
     await api(`/api/channels/${encodeURIComponent(C.id)}/messages`, {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         text,
         uploads: uploadIds,
         ...(targetBotIds.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId } : {}),
-      }),
+      },
     });
     scrollTimelineToBottom();
   } catch (err) {
@@ -1081,7 +1305,7 @@ function renderChannelDrawer() {
         "div",
         { class: "ch-drawer-head" },
         h("h3", {}, `频道管理 · #${ch.name}`),
-        h("button", { class: "icon-btn", onclick: () => toggleChannelDrawer(false) }, "✕"),
+        h("button", { class: "icon-btn", "aria-label": "关闭", onclick: () => toggleChannelDrawer(false) }, icon("x")),
       ),
       h(
         "div",
@@ -1111,11 +1335,20 @@ function renderDrawerSettings() {
   let pickedColor = ch.color || "#5b7cfa";
   let folders = [...(ch.folders ?? [])];
 
-  const nameIn = h("input", { type: "text", value: ch.name, disabled: readOnly });
-  const titleIn = h("input", { type: "text", value: ch.title || "", placeholder: "一句话说明这个频道做什么", disabled: readOnly });
-  const iconIn = h("input", { type: "text", value: ch.icon || "#", maxlength: 4, disabled: readOnly });
+  const nameIn = h("input", { type: "text", maxlength: "60", value: ch.name, disabled: readOnly });
+  const titleIn = h("input", { type: "text", maxlength: "160", value: ch.title || "", placeholder: "一句话说明这个频道做什么", disabled: readOnly });
+  const iconCtrl = createChannelIconControl({
+    icon: ch.icon || "#",
+    avatar: ch.avatar || "",
+    color: pickedColor,
+    disabled: readOnly,
+  });
   const instIn = h("textarea", { placeholder: "频道专属系统指令：约定项目仓库、规范、术语或协作规则…", disabled: readOnly }, ch.instructions || "");
-  const cwdIn = h("input", { type: "text", value: ch.cwd || "", placeholder: "例如 /home/ubuntu/project/my-app（留空跟工作区默认）", disabled: readOnly });
+  const cwdCtrl = createCwdPickerControl({
+    value: ch.cwd || "",
+    placeholder: "点击选择目录（留空使用工作区默认）",
+    disabled: readOnly,
+  });
   const isoIn = h("input", { type: "checkbox", checked: ch.isolated, disabled: readOnly });
   const routeIn = h("input", { type: "checkbox", checked: ch.autoRoute, disabled: readOnly });
   const feishuBotSel = h(
@@ -1138,6 +1371,7 @@ function renderDrawerSettings() {
           disabled: readOnly,
           onclick: () => {
             pickedColor = col;
+            iconCtrl.setColor(col);
             paintColors();
           },
         }),
@@ -1146,8 +1380,7 @@ function renderDrawerSettings() {
   };
   paintColors();
 
-  const foldersWrap = h("div", { style: "display:flex;flex-direction:column;gap:6px" });
-  const newFolderIn = h("input", { type: "text", placeholder: "输入共享目录路径后点添加", disabled: readOnly });
+  const foldersWrap = h("div", { class: "ch-folders-wrap" });
   const paintFolders = () => {
     fill(
       foldersWrap,
@@ -1172,43 +1405,93 @@ function renderDrawerSettings() {
             : null,
         ),
       ),
-      !readOnly
+      !readOnly && folders.length < 8
         ? h(
-            "div",
-            { style: "display:flex;gap:6px" },
-            newFolderIn,
-            h(
-              "button",
-              {
-                type: "button",
-                class: "btn small",
-                onclick: () => {
-                  const v = newFolderIn.value.trim();
-                  if (!v || folders.includes(v)) return;
-                  folders.push(v);
-                  newFolderIn.value = "";
-                  paintFolders();
-                },
+            "button",
+            {
+              type: "button",
+              class: "btn small ch-add-folder-btn",
+              onclick: () => {
+                void changeCwd({
+                  current: "",
+                  onPick: (p) => {
+                    if (!p) return;
+                    if (folders.includes(p)) {
+                      toast("该目录已在共享列表中");
+                      return;
+                    }
+                    if (folders.length >= 8) {
+                      toast("最多添加 8 个共享目录");
+                      return;
+                    }
+                    folders.push(p);
+                    paintFolders();
+                  },
+                });
               },
-              "添加",
-            ),
+            },
+            icon("folderPlus"),
+            "选择添加共享目录",
           )
-        : null,
+        : !folders.length
+          ? h("div", { class: "ch-hint-text" }, "暂无额外共享目录")
+          : null,
     );
   };
   paintFolders();
 
+  const saveBtn = !readOnly
+    ? h(
+        "button",
+        {
+          type: "button",
+          class: "btn primary",
+          onclick: async () => {
+            const name = nameIn.value.trim();
+            if (!name) return toast("频道名称不能为空");
+            saveBtn.disabled = true;
+            try {
+              const data = await api(`/api/channels/${encodeURIComponent(ch.id)}`, {
+                method: "PATCH",
+                body: {
+                  name,
+                  title: titleIn.value.trim(),
+                  icon: iconCtrl.getIcon(),
+                  color: pickedColor,
+                  ...(iconCtrl.isAvatarDirty() ? { avatar: iconCtrl.getAvatar() || null } : {}),
+                  instructions: instIn.value.trim(),
+                  cwd: cwdCtrl.getValue() || null,
+                  folders,
+                  isolated: isoIn.checked,
+                  autoRoute: routeIn.checked,
+                  feishuBotId: feishuBotSel.value || null,
+                  feishuChatId: feishuChatIn.value.trim() || null,
+                },
+              });
+              C.detail = data;
+              await reloadBotChannels();
+              renderChannelDrawer();
+              renderChannelTopbarExtra();
+              renderTimeline();
+              toast("频道设置已保存");
+            } catch (err) {
+              toast(err.message);
+            } finally {
+              saveBtn.disabled = false;
+            }
+          },
+        },
+        "保存设置",
+      )
+    : null;
+
   return [
     h("div", { class: "ch-field" }, h("label", {}, "频道名称"), nameIn),
     h("div", { class: "ch-field" }, h("label", {}, "频道简介 / 称号"), titleIn),
-    h(
-      "div",
-      { style: "display:grid;grid-template-columns:80px 1fr;gap:10px" },
-      h("div", { class: "ch-field" }, h("label", {}, "图标"), iconIn),
-      h("div", { class: "ch-field" }, h("label", {}, "主题色"), colorWrap),
-    ),
+    h("div", { class: "ch-field" }, h("label", {}, "图标（点击预览图上传图片，或选预设/输入 Emoji）"), iconCtrl.el),
+    h("div", { class: "ch-field" }, h("label", {}, "主题色"), colorWrap),
     h("div", { class: "ch-field" }, h("label", {}, "频道专属指令"), instIn),
-    h("div", { class: "ch-field" }, h("label", {}, "默认工作目录（cwd）"), cwdIn),
+    h("div", { class: "ch-field" }, h("label", {}, "默认工作目录（点击选择）"), cwdCtrl.el),
     h("div", { class: "ch-field" }, h("label", {}, "共享目录列表（最多 8 个）"), foldersWrap),
     h(
       "label",
@@ -1231,42 +1514,7 @@ function renderDrawerSettings() {
           h("div", { class: "ch-field" }, h("label", {}, "飞书群 chat_id"), feishuChatIn),
         )
       : null,
-    !readOnly
-      ? h(
-          "button",
-          {
-            class: "btn primary",
-            onclick: async () => {
-              try {
-                const data = await api(`/api/channels/${encodeURIComponent(ch.id)}`, {
-                  method: "PATCH",
-                  body: JSON.stringify({
-                    name: nameIn.value,
-                    title: titleIn.value,
-                    icon: iconIn.value,
-                    color: pickedColor,
-                    instructions: instIn.value,
-                    cwd: cwdIn.value.trim() || null,
-                    folders,
-                    isolated: isoIn.checked,
-                    autoRoute: routeIn.checked,
-                    feishuBotId: feishuBotSel.value || null,
-                    feishuChatId: feishuChatIn.value.trim() || null,
-                  }),
-                });
-                C.detail = data;
-                await reloadBotChannels();
-                renderChannelTopbarExtra();
-                renderTimeline();
-                toast("频道设置已保存");
-              } catch (err) {
-                toast(err.message);
-              }
-            },
-          },
-          "保存设置",
-        )
-      : null,
+    saveBtn,
     h(
       "div",
       { class: "ch-card" },
@@ -1277,6 +1525,7 @@ function renderDrawerSettings() {
         h(
           "button",
           {
+            type: "button",
             class: "btn small",
             onclick: async () => {
               try {
@@ -1295,6 +1544,7 @@ function renderDrawerSettings() {
         h(
           "button",
           {
+            type: "button",
             class: "btn small",
             onclick: async () => {
               try {
@@ -1314,15 +1564,25 @@ function renderDrawerSettings() {
           ? h(
               "button",
               {
+                type: "button",
                 class: "btn small",
                 onclick: async () => {
-                  const ok = await confirmDialog("清空频道历史", "将删除本频道所有聊天记录和任务历史，频道配置、记忆、状态本与定时任务保持不变。", "清空", true);
+                  const ok = await confirmDialog({
+                    title: "清空频道历史",
+                    message: "将删除本频道所有聊天记录和任务历史，频道配置、记忆、状态本与定时任务保持不变。",
+                    confirmText: "清空",
+                    danger: true,
+                  });
                   if (!ok) return;
-                  const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/clear-history`, { method: "POST" });
-                  C.detail = data;
-                  C.messages = data.messages ?? [];
-                  renderTimeline();
-                  toast("已清空历史");
+                  try {
+                    const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/clear-history`, { method: "POST" });
+                    C.detail = data;
+                    C.messages = data.messages ?? [];
+                    renderTimeline();
+                    toast("已清空历史");
+                  } catch (err) {
+                    toast(err.message);
+                  }
                 },
               },
               "清空历史",
@@ -1332,14 +1592,24 @@ function renderDrawerSettings() {
           ? h(
               "button",
               {
+                type: "button",
                 class: "btn danger small",
                 onclick: async () => {
-                  const ok = await confirmDialog("删除频道", `确认彻底删除频道「#${ch.name}」？频道内的 Bot 不会被删除。`, "删除", true);
+                  const ok = await confirmDialog({
+                    title: "删除频道",
+                    message: `确认彻底删除频道「#${ch.name}」？频道内的 Bot 不会被删除。`,
+                    confirmText: "删除",
+                    danger: true,
+                  });
                   if (!ok) return;
-                  await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
-                  leaveChannelView();
-                  await reloadBotChannels();
-                  toast("已删除频道");
+                  try {
+                    await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
+                    leaveChannelView();
+                    await reloadBotChannels();
+                    toast("已删除频道");
+                  } catch (err) {
+                    toast(err.message);
+                  }
                 },
               },
               "删除频道",
@@ -1378,26 +1648,31 @@ function renderDrawerBots() {
               "div",
               { style: "min-width:0" },
               h("div", { style: "font-weight:600;font-size:13.5px" }, b.name, b.isLead ? h("span", { class: "ch-lead-pill", style: "margin-left:6px" }, "负责人") : null),
-              h("div", { style: "font-size:11.5px;color:var(--muted)" }, b.unavailableReason ? `⚠️ ${b.unavailableReason}` : `已同步至 #${b.throughSeq}`),
+              h("div", { class: "ch-hint-text" }, b.unavailableReason ? `⚠️ ${b.unavailableReason}` : `已同步至 #${b.throughSeq}`),
             ),
           ),
           ch.isOwner
             ? h(
                 "div",
-                { style: "display:flex;gap:4px" },
+                { style: "display:flex;gap:4px;flex-shrink:0" },
                 !b.isLead
                   ? h(
                       "button",
                       {
+                        type: "button",
                         class: "btn ghost small",
                         onclick: async () => {
-                          C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
-                            method: "PATCH",
-                            body: JSON.stringify({ isLead: true }),
-                          });
-                          renderChannelDrawer();
-                          renderChannelTopbarExtra();
-                          toast(`已将「${b.name}」设为频道负责人`);
+                          try {
+                            C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
+                              method: "PATCH",
+                              body: { isLead: true },
+                            });
+                            renderChannelDrawer();
+                            renderChannelTopbarExtra();
+                            toast(`已将「${b.name}」设为频道负责人`);
+                          } catch (err) {
+                            toast(err.message);
+                          }
                         },
                       },
                       "设为负责人",
@@ -1406,15 +1681,21 @@ function renderDrawerBots() {
                 h(
                   "button",
                   {
+                    type: "button",
                     class: "btn ghost small",
                     onclick: async () => {
-                      C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
-                        method: "DELETE",
-                      });
-                      renderChannelDrawer();
-                      renderChannelTopbarExtra();
-                      await reloadBotChannels();
-                      toast(`已移出「${b.name}」`);
+                      try {
+                        C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
+                          method: "DELETE",
+                        });
+                        renderChannelDrawer();
+                        renderChannelTopbarExtra();
+                        renderChannelComposer();
+                        await reloadBotChannels();
+                        toast(`已移出「${b.name}」`);
+                      } catch (err) {
+                        toast(err.message);
+                      }
                     },
                   },
                   "移出",
@@ -1425,25 +1706,30 @@ function renderDrawerBots() {
         ch.isOwner
           ? h(
               "div",
-              { style: "display:flex;gap:6px" },
+              { class: "ch-inline-row" },
               roleIn,
               h(
                 "button",
                 {
+                  type: "button",
                   class: "btn small",
                   onclick: async () => {
-                    C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
-                      method: "PATCH",
-                      body: JSON.stringify({ roleNote: roleIn.value }),
-                    });
-                    toast("已更新职责备注");
+                    try {
+                      C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots/${encodeURIComponent(b.botId)}`, {
+                        method: "PATCH",
+                        body: { roleNote: roleIn.value },
+                      });
+                      toast("已更新职责备注");
+                    } catch (err) {
+                      toast(err.message);
+                    }
                   },
                 },
                 "保存",
               ),
             )
           : b.roleNote
-            ? h("div", { style: "font-size:12px;color:var(--muted)" }, b.roleNote)
+            ? h("div", { class: "ch-hint-text" }, b.roleNote)
             : null,
       ),
     );
@@ -1474,7 +1760,7 @@ function renderDrawerBots() {
               try {
                 C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/bots`, {
                   method: "POST",
-                  body: JSON.stringify({ botId: sel.value, roleNote: noteIn.value }),
+                  body: { botId: sel.value, roleNote: noteIn.value },
                 });
                 renderChannelDrawer();
                 renderChannelTopbarExtra();
@@ -1505,17 +1791,18 @@ function renderDrawerMemory() {
     h(
       "div",
       { class: "ch-card" },
-      h("div", { class: "ch-card-row" }, h("strong", { style: "font-size:13px" }, "频道共享状态本（Notebook）"), h("span", { style: "font-size:11.5px;color:var(--muted)" }, `rev ${nb.rev}`)),
+      h("div", { class: "ch-card-row" }, h("strong", { style: "font-size:13px" }, "频道共享状态本（Notebook）"), h("span", { class: "ch-hint-text" }, `rev ${nb.rev}`)),
       h("div", { class: "ch-field" }, nbIn),
       h(
         "button",
         {
+          type: "button",
           class: "btn primary small",
           onclick: async () => {
             try {
               const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/notebook`, {
                 method: "PUT",
-                body: JSON.stringify({ content: nbIn.value }),
+                body: { content: nbIn.value },
               });
               C.detail.notebook = res.notebook;
               renderChannelDrawer();
@@ -1539,11 +1826,12 @@ function renderDrawerMemory() {
       ),
       h(
         "div",
-        { style: "display:flex;gap:6px" },
+        { class: "ch-inline-row" },
         memIn,
         h(
           "button",
           {
+            type: "button",
             class: "btn small",
             onclick: async () => {
               const text = memIn.value.trim();
@@ -1551,7 +1839,7 @@ function renderDrawerMemory() {
               try {
                 const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/memories`, {
                   method: "POST",
-                  body: JSON.stringify({ text }),
+                  body: { text },
                 });
                 C.detail.memories = res.memories;
                 renderChannelDrawer();
@@ -1576,11 +1864,16 @@ function renderDrawerMemory() {
                 h(
                   "button",
                   {
+                    type: "button",
                     class: "btn ghost small",
                     onclick: async () => {
-                      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
-                      C.detail.memories = res.memories;
-                      renderChannelDrawer();
+                      try {
+                        const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+                        C.detail.memories = res.memories;
+                        renderChannelDrawer();
+                      } catch (err) {
+                        toast(err.message);
+                      }
                     },
                   },
                   "删",
@@ -1588,7 +1881,7 @@ function renderDrawerMemory() {
               ),
             ),
           )
-        : h("div", { style: "font-size:12px;color:var(--muted)" }, "还没有频道记忆。Bot 也可以通过 channel_remember 自动保存。"),
+        : h("div", { class: "ch-hint-text" }, "还没有频道记忆。Bot 也可以通过 channel_remember 自动保存。"),
     ),
   ];
 }
@@ -1601,7 +1894,7 @@ function renderDrawerTasks() {
 
   const titleIn = h("input", { type: "text", placeholder: "例如：每日代码与依赖健康巡检" });
   const promptIn = h("textarea", { style: "min-height:68px", placeholder: "到点时在频道内执行的指令…" });
-  const timeIn = h("input", { type: "text", value: "09:00", placeholder: "HH:MM" });
+  const timeIn = h("input", { type: "time", value: "09:00" });
   const botSel = h(
     "select",
     {},
@@ -1622,11 +1915,12 @@ function renderDrawerTasks() {
             "div",
             {},
             h("div", { style: "font-weight:600" }, t.title),
-            h("div", { style: "font-size:11.5px;color:var(--muted)" }, t.enabled ? "已启用" : "已暂停"),
+            h("div", { class: "ch-hint-text" }, t.enabled ? "已启用" : "已暂停"),
           ),
           h(
             "button",
             {
+              type: "button",
               class: "btn ghost small",
               onclick: async () => {
                 try {
@@ -1645,25 +1939,26 @@ function renderDrawerTasks() {
       h("div", { class: "ch-field" }, promptIn),
       h(
         "div",
-        { style: "display:grid;grid-template-columns:100px 1fr;gap:8px" },
+        { style: "display:grid;grid-template-columns:110px 1fr;gap:8px" },
         h("div", { class: "ch-field" }, h("label", {}, "每天时间"), timeIn),
         h("div", { class: "ch-field" }, h("label", {}, "执行 Bot"), botSel),
       ),
       h(
         "button",
         {
+          type: "button",
           class: "btn primary small",
           onclick: async () => {
             try {
               const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/tasks`, {
                 method: "POST",
-                body: JSON.stringify({
+                body: {
                   title: titleIn.value,
                   prompt: promptIn.value,
                   schedule: { kind: "daily", time: timeIn.value.trim() || "09:00" },
                   notify: "smart",
                   botId: botSel.value || undefined,
-                }),
+                },
               });
               C.detail.scheduledTasks = res.scheduledTasks;
               renderChannelDrawer();
@@ -1695,11 +1990,11 @@ function renderDrawerTasks() {
                   h("span", { style: "font-weight:600" }, owner?.name ?? t.ownerBotId ?? "未分配"),
                   h("span", { class: "ch-tag" }, t.state),
                 ),
-                h("div", { style: "font-size:12px;color:var(--muted)" }, t.instruction.slice(0, 120)),
+                h("div", { class: "ch-hint-text" }, t.instruction.slice(0, 120)),
               );
             }),
           )
-        : h("div", { style: "font-size:12px;color:var(--muted)" }, "暂无协作任务记录"),
+        : h("div", { class: "ch-hint-text" }, "暂无协作任务记录"),
     ),
   ];
 }
@@ -1720,7 +2015,7 @@ function renderDrawerMembers() {
       "div",
       { class: "ch-card" },
       h("strong", { style: "font-size:13px" }, `频道成员（${members.length} 人）`),
-      h("div", { style: "font-size:12px;color:var(--muted)" }, "多人共享频道会严格隔离所有成员的私人记忆，仅共享本频道指令、目录、状态本与频道记忆。"),
+      h("div", { class: "ch-hint-text" }, "多人共享频道会严格隔离所有成员的私人记忆，仅共享本频道指令、目录、状态本与频道记忆。"),
       ...members.map((m) =>
         h(
           "div",
@@ -1730,17 +2025,22 @@ function renderDrawerMembers() {
             ? h(
                 "button",
                 {
+                  type: "button",
                   class: "btn ghost small",
                   onclick: async () => {
-                    const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
-                    if (res.left) {
-                      leaveChannelView();
-                      await reloadBotChannels();
-                      toast("已退出频道");
-                    } else {
-                      C.detail = res;
-                      renderChannelDrawer();
-                      await reloadBotChannels();
+                    try {
+                      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
+                      if (res.left) {
+                        leaveChannelView();
+                        await reloadBotChannels();
+                        toast("已退出频道");
+                      } else {
+                        C.detail = res;
+                        renderChannelDrawer();
+                        await reloadBotChannels();
+                      }
+                    } catch (err) {
+                      toast(err.message);
                     }
                   },
                 },
@@ -1756,14 +2056,15 @@ function renderDrawerMembers() {
           { class: "ch-card" },
           h("strong", { style: "font-size:12.5px" }, "邀请站内成员共享此频道"),
           ch.sharingBlocked
-            ? h("div", { style: "font-size:12px;color:var(--danger,#ef4444)" }, "频道中包含绑定个人专属账号引擎的 Bot，暂不可多人共享。")
+            ? h("div", { style: "font-size:12px;color:var(--danger)" }, "频道中包含绑定个人专属账号引擎的 Bot，暂不可多人共享。")
             : h(
                 "div",
-                { style: "display:flex;gap:6px" },
+                { class: "ch-inline-row" },
                 sel,
                 h(
                   "button",
                   {
+                    type: "button",
                     class: "btn primary small",
                     disabled: !shareable.length,
                     onclick: async () => {
@@ -1771,7 +2072,7 @@ function renderDrawerMembers() {
                       try {
                         C.detail = await api(`/api/channels/${encodeURIComponent(ch.id)}/members`, {
                           method: "POST",
-                          body: JSON.stringify({ userId: sel.value }),
+                          body: { userId: sel.value },
                         });
                         renderChannelDrawer();
                         await reloadBotChannels();
@@ -1793,41 +2094,24 @@ function renderDrawerMembers() {
 
 export function openCreateChannelModal() {
   const bots = S.personalBots ?? [];
+  const availableBots = bots.filter((b) => !b.unavailable);
   let pickedColor = COLORS[0];
-  let pickedIcon = "#";
-  const selectedIds = new Set(bots.length ? [bots[0].id] : []);
-  let leadId = bots[0]?.id ?? "";
+  const selectedIds = new Set(availableBots.length ? [availableBots[0].id] : []);
+  let leadId = availableBots[0]?.id ?? "";
 
-  const nameIn = h("input", { type: "text", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
-  const titleIn = h("input", { type: "text", placeholder: "一句话说明这个频道专门做什么" });
+  const nameIn = h("input", { type: "text", maxlength: "60", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
+  const titleIn = h("input", { type: "text", maxlength: "160", placeholder: "一句话说明这个频道专门做什么" });
   const instIn = h("textarea", {
+    rows: 3,
     placeholder: "填写频道专属指令（例如：本频道专门负责某仓库开发与维护，默认工作目录为 …）",
   });
-  const cwdIn = h("input", { type: "text", value: S.workspaceRoot || "", placeholder: "可选：频道默认工作目录" });
+  const iconCtrl = createChannelIconControl({ icon: "#", avatar: "", color: pickedColor });
+  const cwdCtrl = createCwdPickerControl({
+    value: "",
+    placeholder: "点击选择目录（留空使用工作区默认）",
+  });
   const isoIn = h("input", { type: "checkbox", checked: true });
   const routeIn = h("input", { type: "checkbox", checked: true });
-
-  const iconRow = h("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
-  const paintIcons = () => {
-    fill(
-      iconRow,
-      ...ICONS.map((ic) =>
-        h(
-          "button",
-          {
-            type: "button",
-            class: `btn small${pickedIcon === ic ? " primary" : " ghost"}`,
-            onclick: () => {
-              pickedIcon = ic;
-              paintIcons();
-            },
-          },
-          ic,
-        ),
-      ),
-    );
-  };
-  paintIcons();
 
   const colorRow = h("div", { class: "ch-colors" });
   const paintColors = () => {
@@ -1838,8 +2122,10 @@ export function openCreateChannelModal() {
           type: "button",
           class: `ch-color-dot${pickedColor === col ? " active" : ""}`,
           style: `background:${col}`,
+          "aria-label": `主题色 ${col}`,
           onclick: () => {
             pickedColor = col;
+            iconCtrl.setColor(col);
             paintColors();
           },
         }),
@@ -1849,9 +2135,11 @@ export function openCreateChannelModal() {
   paintColors();
 
   const leadSel = h("select", {});
+  const leadField = h("label", { class: "field" }, h("span", {}, "频道负责人（未 @ 点名时默认路由）"), leadSel);
   const syncLeadSelect = () => {
-    const chosen = bots.filter((b) => selectedIds.has(b.id));
+    const chosen = availableBots.filter((b) => selectedIds.has(b.id));
     if (!chosen.some((b) => b.id === leadId)) leadId = chosen[0]?.id ?? "";
+    leadField.hidden = chosen.length === 0;
     fill(
       leadSel,
       ...chosen.map((b) => h("option", { value: b.id, selected: b.id === leadId }, `${b.name}（负责人）`)),
@@ -1864,74 +2152,100 @@ export function openCreateChannelModal() {
   const botChecks = bots.length
     ? h(
         "div",
-        { style: "display:flex;flex-direction:column;gap:6px;max-height:150px;overflow-y:auto" },
+        { class: "ch-bot-pick-list" },
         ...bots.map((b) => {
+          const disabled = !!b.unavailable;
           const cb = h("input", {
             type: "checkbox",
-            checked: selectedIds.has(b.id),
+            checked: !disabled && selectedIds.has(b.id),
+            disabled,
             onchange: () => {
               if (cb.checked) selectedIds.add(b.id);
               else selectedIds.delete(b.id);
               syncLeadSelect();
             },
           });
-          return h("label", { class: "ch-check" }, cb, h("span", {}, b.name));
+          return h(
+            "label",
+            { class: `ch-bot-pick-item${disabled ? " is-disabled" : ""}` },
+            cb,
+            renderBotAvatar(b),
+            h(
+              "span",
+              { class: "ch-bot-pick-info" },
+              h("span", { class: "ch-bot-pick-name" }, b.name),
+              disabled
+                ? h("small", { class: "ch-bot-pick-sub" }, b.unavailable)
+                : b.description
+                  ? h("small", { class: "ch-bot-pick-sub" }, b.description)
+                  : null,
+            ),
+          );
         }),
       )
-    : h("div", { style: "font-size:12.5px;color:var(--muted)" }, "还没有创建 Bot，可以先建空频道稍后再添加 Bot。");
+    : h("div", { class: "ch-hint-text" }, "还没有创建 Bot，可以先建空频道稍后再添加 Bot。");
   syncLeadSelect();
 
-  const m = modal({
+  const body = h(
+    "div",
+    { class: "modal-body" },
+    h("label", { class: "field" }, h("span", {}, "频道名称"), nameIn),
+    h("label", { class: "field" }, h("span", {}, "频道简介"), titleIn),
+    h("div", { class: "field" }, h("span", {}, "图标（点击预览图上传图片，或选预设/输入 Emoji）"), iconCtrl.el),
+    h("div", { class: "field" }, h("span", {}, "主题色"), colorRow),
+    h("label", { class: "field" }, h("span", {}, "频道专属指令"), instIn),
+    h("div", { class: "field" }, h("span", {}, "默认工作目录（可选）"), cwdCtrl.el),
+    h("div", { class: "field" }, h("span", {}, "加入频道的 Bot（可多选）"), botChecks),
+    leadField,
+    h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离频道记忆", h("small", {}, "频道内学到的记忆仅留在本频道"))),
+    h("label", { class: "ch-check" }, routeIn, h("span", {}, "启用多 Bot 智能路由", h("small", {}, "负责人可根据分工自动转交或拆分任务"))),
+  );
+
+  const submit = h("button", { type: "button", class: "btn primary" }, "创建频道");
+  const cancel = h("button", { type: "button", class: "btn ghost" }, "取消");
+  const close = modal({
     title: "新建 Bot 频道",
-    body: h(
-      "div",
-      { style: "display:flex;flex-direction:column;gap:12px" },
-      h("div", { class: "ch-field" }, h("label", {}, "频道名称"), nameIn),
-      h("div", { class: "ch-field" }, h("label", {}, "频道简介"), titleIn),
-      h("div", { class: "ch-field" }, h("label", {}, "图标"), iconRow),
-      h("div", { class: "ch-field" }, h("label", {}, "颜色"), colorRow),
-      h("div", { class: "ch-field" }, h("label", {}, "频道专属指令"), instIn),
-      h("div", { class: "ch-field" }, h("label", {}, "默认工作目录（可选）"), cwdIn),
-      h("div", { class: "ch-field" }, h("label", {}, "加入频道的 Bot（可多选）"), botChecks),
-      bots.length ? h("div", { class: "ch-field" }, h("label", {}, "频道负责人（未 @ 点名时默认路由）"), leadSel) : null,
-      h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离频道记忆", h("small", {}, "频道内学到的记忆仅留在本频道"))),
-      h("label", { class: "ch-check" }, routeIn, h("span", {}, "启用多 Bot 智能路由", h("small", {}, "负责人可根据分工自动转交或拆分任务"))),
-    ),
-    actions: [
-      { label: "取消", onclick: () => m.close() },
-      {
-        label: "创建频道",
-        primary: true,
-        onclick: async () => {
-          const name = nameIn.value.trim();
-          if (!name) return toast("请填写频道名称");
-          try {
-            const res = await api("/api/channels", {
-              method: "POST",
-              body: JSON.stringify({
-                name,
-                title: titleIn.value.trim(),
-                instructions: instIn.value.trim(),
-                icon: pickedIcon,
-                color: pickedColor,
-                cwd: cwdIn.value.trim() || undefined,
-                botIds: [...selectedIds],
-                leadBotId: leadId || undefined,
-                isolated: isoIn.checked,
-                autoRoute: routeIn.checked,
-              }),
-            });
-            m.close();
-            await reloadBotChannels();
-            await openChannel(res.channel.id);
-            toast(`已创建频道「#${res.channel.name}」`);
-          } catch (err) {
-            toast(err.message);
-          }
-        },
-      },
-    ],
+    className: "ch-modal",
+    body,
+    foot: h("div", { class: "modal-foot" }, cancel, submit),
   });
+
+  cancel.onclick = () => close();
+  submit.onclick = async () => {
+    const name = nameIn.value.trim();
+    if (!name) {
+      nameIn.focus();
+      return toast("请填写频道名称");
+    }
+    submit.disabled = true;
+    try {
+      const avatar = iconCtrl.getAvatar();
+      const cwd = cwdCtrl.getValue();
+      const res = await api("/api/channels", {
+        method: "POST",
+        body: {
+          name,
+          title: titleIn.value.trim(),
+          instructions: instIn.value.trim(),
+          icon: iconCtrl.getIcon(),
+          color: pickedColor,
+          ...(avatar ? { avatar } : {}),
+          ...(cwd ? { cwd } : {}),
+          botIds: [...selectedIds],
+          ...(leadId ? { leadBotId: leadId } : {}),
+          isolated: isoIn.checked,
+          autoRoute: routeIn.checked,
+        },
+      });
+      close();
+      await reloadBotChannels();
+      await openChannel(res.channel.id);
+      toast(`已创建频道「#${res.channel.name}」`);
+    } catch (err) {
+      toast(err.message);
+      submit.disabled = false;
+    }
+  };
   setTimeout(() => nameIn.focus(), 30);
 }
 
@@ -1971,7 +2285,7 @@ export function onChannelWsEvent(msg) {
     if (C.follow) scrollTimelineToBottom();
     void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
       method: "POST",
-      body: JSON.stringify({ seq: incoming.seq }),
+      body: { seq: incoming.seq },
     }).catch(() => {});
     return;
   }

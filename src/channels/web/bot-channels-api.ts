@@ -82,6 +82,7 @@ function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: re
   return {
     botId: cb.botId,
     name: bot?.name ?? "（已删除的 Bot）",
+    description: bot?.description ?? "",
     ...(bot?.avatar ? { avatar: bot.avatar } : {}),
     soul: bot?.soul ?? "",
     expertId: bot?.expertId ?? "",
@@ -190,7 +191,7 @@ function buildChannelDetail(user: User, channelId: string) {
     membership.role === "owner"
       ? listBotsForUser(user.id)
           .filter(({ bot }) => !memberBotIds.has(bot.id) && !botUnavailableReason(bot, enabled))
-          .map(({ bot }) => ({ id: bot.id, name: bot.name, avatar: bot.avatar, soul: bot.soul.slice(0, 120) }))
+          .map(({ bot }) => ({ id: bot.id, name: bot.name, description: bot.description, avatar: bot.avatar, soul: bot.soul.slice(0, 120) }))
       : [];
   const shareableUsers = membership.role === "owner" ? shareableUsersForChannel(user.id, channel.id) : [];
   const feishuBots = isAdmin(user)

@@ -9,7 +9,7 @@ import { reportShellState } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
-import { renderChannelSidebarSection } from "./channels.js";
+import { openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
 
@@ -805,10 +805,15 @@ export function renderSidebar() {
       for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
   }
-  const botNodes = renderBotSidebarSection({ open, status });
-  const channelNodes = renderChannelSidebarSection();
+  const botNodes = renderBotSidebarSection({
+    open,
+    status,
+    channelRows: renderChannelSidebarItems(),
+    channelStatus: renderChannelFoldedStatus(),
+    onCreateChannel: openCreateChannelModal,
+  });
   const groupNodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
-  const nodes = [...botNodes, ...channelNodes, ...groupNodes];
+  const nodes = [...botNodes, ...groupNodes];
   if (!groupNodes.length) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
   paintList(nodes, askKeys.size);
 }

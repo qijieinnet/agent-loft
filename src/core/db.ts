@@ -248,8 +248,15 @@ export function database(): DatabaseSync {
   opened.exec(syncSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
-  // 升级旧库 bots 表：补充自动上下文滚存与本地脚本自动化配置列
+  // 升级旧库 bots 表：补充简介、自动上下文滚存与本地脚本自动化配置列
   const botColumns = opened.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
+  if (!botColumns.some((c) => c.name === "description")) {
+    try {
+      opened.exec("ALTER TABLE bots ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
   for (const col of ["auto_rollover_cfg", "automation_cfg"] as const) {
     if (!botColumns.some((c) => c.name === col)) {
       try {

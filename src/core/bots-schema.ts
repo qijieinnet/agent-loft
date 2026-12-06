@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS bots (
   owner TEXT NOT NULL,
   expert_id TEXT NOT NULL,
   name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
   avatar TEXT,
   soul TEXT NOT NULL DEFAULT '',
   main_conv_key TEXT NOT NULL,

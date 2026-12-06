@@ -87,6 +87,7 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
     expertId: bot.expertId,
     expert,
     name: bot.name,
+    description: bot.description,
     ...(bot.avatar ? { avatar: bot.avatar } : {}),
     soul: bot.soul,
     isOwner: membership.role === "owner",
@@ -174,6 +175,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         {
           expertId: String(body.expertId ?? ""),
           name: typeof body.name === "string" ? body.name : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
           avatar: typeof body.avatar === "string" ? body.avatar : undefined,
           soul: typeof body.soul === "string" ? body.soul : undefined,
           cwd: typeof body.cwd === "string" ? body.cwd : undefined,
@@ -258,6 +260,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         bot.id,
         {
           ...(body.name !== undefined ? { name: String(body.name) } : {}),
+          ...(body.description !== undefined ? { description: String(body.description) } : {}),
           ...(body.avatar !== undefined ? { avatar: body.avatar === null ? null : String(body.avatar) } : {}),
           ...(body.soul !== undefined ? { soul: String(body.soul) } : {}),
           ...(body.expertId !== undefined ? { expertId: String(body.expertId) } : {}),

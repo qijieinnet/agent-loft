@@ -1,7 +1,7 @@
 // 个人与共享常驻 Bot 的侧栏固定分区、创建弹窗、顶栏控件与右侧抽屉（概览/状态本、任务、事件监听、记忆/通知、成员共享）。
 import { api } from "../lib/api.js";
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
-import { confirmDialog, modal } from "../lib/overlay.js";
+import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { expertChoices, expertIcon } from "./experts.js";
@@ -138,7 +138,7 @@ export function syncBotRolloverHint(conv) {
 }
 
 /** 把用户选择的本地图片在前端居中裁剪缩放到 128×128 的 data URL（复用后端 avatar 校验） */
-function fileToAvatarDataUrl(file) {
+export function fileToAvatarDataUrl(file) {
   return new Promise((resolve, reject) => {
     if (!file || !file.type.startsWith("image/")) return reject(new Error("请选择图片文件"));
     const url = URL.createObjectURL(file);
@@ -326,9 +326,29 @@ async function rolloverBotConv(bot, convKey) {
 
 // ---------- 侧栏「Bot」分类（与「最近」/「项目」共用同款标题、折叠图标、+ 新建按钮和会话行） ----------
 
-export function renderBotSidebarSection({ open, status }) {
+export function renderBotSidebarSection({ open, status, channelRows = [], channelStatus = null, onCreateChannel } = {}) {
   const list = S.personalBots ?? [];
   const allKeys = list.flatMap((b) => [b.mainConvKey, b.sharedConvKey, b.dmConvKey].filter(Boolean));
+  const foldedDot = sectionFolded ? ((status && status(allKeys)) || channelStatus) : null;
+  const addBtn = h(
+    "button",
+    {
+      class: "proj-new",
+      title: "新建 Bot 或频道",
+      "aria-label": "新建 Bot 或频道",
+      "aria-haspopup": "menu",
+      onclick: (e) => {
+        e.stopPropagation();
+        if (ui.menu?.anchor === addBtn) return closeMenu();
+        showMenu(addBtn, [
+          { label: "新建 Bot", onclick: () => openCreateBotModal() },
+          ...(onCreateChannel ? [{ label: "新建频道", onclick: () => onCreateChannel() }] : []),
+        ]);
+        if (ui.menu) ui.menu.anchor = addBtn;
+      },
+    },
+    icon("plus"),
+  );
   const head = h(
     "div",
     { class: "proj-row bot-group-row" },
@@ -336,7 +356,7 @@ export function renderBotSidebarSection({ open, status }) {
       "button",
       {
         class: "conv-item proj",
-        title: "Bot",
+        title: "Bot 与频道",
         "aria-expanded": String(!sectionFolded),
         onclick: () => {
           sectionFolded = !sectionFolded;
@@ -346,21 +366,9 @@ export function renderBotSidebarSection({ open, status }) {
       },
       h("span", { class: "title" }, "Bot"),
       h("span", { class: `caret${sectionFolded ? " folded" : ""}`, html: ICON.caret }),
-      sectionFolded && status ? status(allKeys) : null,
+      foldedDot,
     ),
-    h(
-      "button",
-      {
-        class: "proj-new",
-        title: "新建 Bot",
-        "aria-label": "新建 Bot",
-        onclick: (e) => {
-          e.stopPropagation();
-          openCreateBotModal();
-        },
-      },
-      icon("plus"),
-    ),
+    addBtn,
   );
 
   if (sectionFolded) return [head];
@@ -372,8 +380,8 @@ export function renderBotSidebarSection({ open, status }) {
     if (key !== S.current || S.view) await openConversation(key);
   };
 
-  if (!list.length) {
-    rows.push(h("div", { class: "conv-empty sub" }, "还没有 Bot"));
+  if (!list.length && !channelRows.length) {
+    rows.push(h("div", { class: "conv-empty sub" }, "还没有 Bot 或频道"));
     return rows;
   }
 
@@ -384,6 +392,7 @@ export function renderBotSidebarSection({ open, status }) {
     const activeConv = S.convs.get(bot.defaultConvKey);
     const tip = [
       bot.name,
+      bot.description || null,
       bot.isShared ? `共享 · ${bot.members.length} 人` : null,
       bot.unavailable ? `⚠️ ${bot.unavailable}` : null,
       "右键更多操作",
@@ -402,7 +411,7 @@ export function renderBotSidebarSection({ open, status }) {
           onclick: () => void openBotConv(bot.defaultConvKey),
         },
         renderBotAvatar(bot),
-        h("span", { class: "title" }, bot.name),
+        h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
         bot.openRequestCount > 0 ? h("span", { class: "bot-badge-count", title: `${bot.openRequestCount} 条待处理请求` }, String(bot.openRequestCount)) : null,
         bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
         status ? status(bot.isShared ? [bot.defaultConvKey] : keys, activeConv) : null,
@@ -432,6 +441,7 @@ export function renderBotSidebarSection({ open, status }) {
     }
   }
 
+  rows.push(...channelRows);
   return rows;
 }
 
@@ -485,26 +495,31 @@ export function botMenuItems(conv, { inTopbar = true } = {}) {
 const BOT_TEMPLATES = [
   {
     name: "运维管家",
+    description: "服务器与 NAS 巡检排障",
     avatar: "🛡️",
     soul: "你是我的服务器与 NAS 运维管家。汇报故障或巡检结果时先给一句话结论，再分条列出已知事实、可能原因和建议动作；未获我明确授权前绝不修改生产配置。",
   },
   {
     name: "账本助手",
+    description: "个人与家庭记账预算分析",
     avatar: "💰",
     soul: "你是我的个人/家庭账本与预算助手。记账和查账时按日期、分类、金额给出清晰表格和月度对比，发现异常大额支出时主动提醒。",
   },
   {
     name: "资讯追踪",
+    description: "每日动态与版本更新速览",
     avatar: "📰",
     soul: "你是我的每日信息与版本追踪助手。只汇报真正有价值的新变化并附来源链接；没有实质更新时保持简洁或静默，不堆砌废话。",
   },
   {
     name: "家庭管家",
+    description: "日程提醒与生活清单整理",
     avatar: "🏠",
     soul: "你是热情细心的家庭生活管家，负责提醒日程、整理采购清单、解析学校/物业通知。语气自然亲切，多步骤事项用清单呈现。",
   },
   {
     name: "代码巡检员",
+    description: "代码审查、依赖与日报汇总",
     avatar: "💻",
     soul: "你是严谨的工程代码巡检员，擅长代码审查、依赖更新检查与日报汇总。优先指出高风险缺陷和安全隐患，给改动建议时附带具体文件与行号。",
   },
@@ -535,6 +550,7 @@ export function openCreateBotModal() {
   expertSel.onchange = syncExpertPolicyNote;
   syncExpertPolicyNote();
   const nameInput = h("input", { type: "text", maxlength: "40", placeholder: "留空默认沿用所选专家名称" });
+  const descInput = h("input", { type: "text", maxlength: "120", placeholder: "一句话说明这个 Bot 做什么（可选）" });
   const avatarCtrl = createAvatarControl("");
   const soulInput = h("textarea", { rows: 4, maxlength: "4000", placeholder: "补充这个人设的职责、沟通风格和主动提醒边界（可选）" });
   const primaryCheck = h("input", { type: "checkbox" });
@@ -556,6 +572,7 @@ export function openCreateBotModal() {
             onclick: () => {
               for (const el of presetChips) el.classList.toggle("active", el === chip);
               nameInput.value = tpl.name;
+              descInput.value = tpl.description;
               avatarCtrl.setEmoji(tpl.avatar);
               soulInput.value = tpl.soul;
             },
@@ -575,6 +592,7 @@ export function openCreateBotModal() {
     h("label", { class: "field" }, h("span", {}, "绑定专家（决定引擎、权限上限与工具）"), expertSel),
     expertPolicyNote,
     h("label", { class: "field" }, h("span", {}, "Bot 名称"), nameInput),
+    h("label", { class: "field" }, h("span", {}, "简介"), descInput),
     h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), avatarCtrl.el),
     h("label", { class: "field" }, h("span", {}, "补充人设与职责（Soul）"), soulInput),
     h("label", { class: "check" }, primaryCheck, h("span", {}, "设为主 Bot（便于统筹调度其他 Bot 协作）")),
@@ -596,6 +614,7 @@ export function openCreateBotModal() {
         body: {
           expertId: expertSel.value,
           name: nameInput.value.trim() || undefined,
+          description: descInput.value.trim(),
           avatar: avatarCtrl.getValue() || undefined,
           soul: soulInput.value.trim(),
           isPrimary: primaryCheck.checked,
@@ -810,6 +829,7 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   // 基础身份配置（Owner 可编辑，Member 只读）
   const choices = expertChoices();
   const nameIn = h("input", { type: "text", value: bot.name, maxlength: "40", disabled: !bot.isOwner });
+  const descIn = h("input", { type: "text", value: bot.description ?? "", maxlength: "120", disabled: !bot.isOwner, placeholder: "一句话说明这个 Bot 做什么（显示在侧栏名称后）" });
   const editAvatar = createAvatarControl(bot.avatar ?? "", !bot.isOwner);
   const expertSel = h(
     "select",
@@ -835,6 +855,7 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
         method: "PATCH",
         body: {
           name: nameIn.value.trim(),
+          description: descIn.value.trim(),
           ...(editAvatar.isDirty() ? { avatar: editAvatar.getValue() || null } : {}),
           expertId: expertSel.value,
           soul: soulArea.value,
@@ -857,6 +878,7 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
       { class: "section" },
       h("h4", {}, "身份与人设"),
       h("label", { class: "field" }, h("span", {}, "名称"), nameIn),
+      h("label", { class: "field" }, h("span", {}, "简介"), descIn),
       h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), editAvatar.el),
       h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
       h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),

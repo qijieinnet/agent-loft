@@ -172,7 +172,7 @@ function openExpertCard(anchor, key, pinned, keyboard = false) {
       : badge.missing
         ? "这个专家已经删除了"
         : `自定义专家 · ${ENGINE_LABEL[c.agent] ?? c.agent}`;
-  const descText = bot?.soul?.trim() || mine?.description || "";
+  const descText = bot?.description?.trim() || bot?.soul?.trim() || mine?.description || "";
   fill(
     pop,
     h(
