@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import { EventEmitter } from "node:events";
 import ipaddr from "ipaddr.js";
-import { canManageSystemTriggers, getBot, getBotForUser, isBotOwner } from "./bots.js";
+import { canManageSystemTriggers, getBot, getBotForUser, isAgyMonitoringRestricted, isBotOwner } from "./bots.js";
 import { sql, transaction } from "./db.js";
 import { getUser } from "./users.js";
 
@@ -376,6 +376,9 @@ export function createTrigger(actorId: string, botId: string, input: CreateTrigg
   const mode: TriggerMode = ["record_only", "notify_direct", "analyze_and_notify"].includes(String(input.mode))
     ? (input.mode as TriggerMode)
     : "notify_direct";
+  if (mode === "analyze_and_notify" && isAgyMonitoringRestricted(bot)) {
+    throw new Error("Antigravity（agy）不允许用于事件监听的「AI 分析推送」高频监控分析；请改用「规则直推（0 Token）/ 仅记录」，或在 Bot 设置中配置其他 Scout 引擎");
+  }
   const severity: TriggerSeverity = input.severity === "urgent" ? "urgent" : "normal";
   const cfg = cleanConfig(input.kind, input.config, canManageSystemTriggers(user));
   const id = `trg_${crypto.randomBytes(6).toString("hex")}`;
@@ -412,6 +415,10 @@ export function updateTrigger(actorId: string, triggerId: string, patch: Partial
   const name = patch.name !== undefined ? patch.name.trim().replace(/\s+/g, " ").slice(0, TRIGGER_LIMITS.name) : cur.name;
   if (!name) throw new Error("请填写事件监听名称");
   const mode = patch.mode && ["record_only", "notify_direct", "analyze_and_notify"].includes(patch.mode) ? patch.mode : cur.mode;
+  const bot = getBot(cur.botId);
+  if (mode === "analyze_and_notify" && bot && isAgyMonitoringRestricted(bot)) {
+    throw new Error("Antigravity（agy）不允许用于事件监听的「AI 分析推送」高频监控分析；请改用「规则直推（0 Token）/ 仅记录」，或在 Bot 设置中配置其他 Scout 引擎");
+  }
   const severity = patch.severity === "urgent" ? "urgent" : patch.severity === "normal" ? "normal" : cur.severity;
   const cfg = patch.config !== undefined ? cleanConfig(cur.kind, { ...cur.config, ...patch.config }, canManageSystemTriggers(user), cur.config) : cur.config;
   const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled ? 1 : 0;

@@ -13,7 +13,7 @@
 //     每位成员也可按需开 1 条仅本人可见的私聊对话（botRole="dm"），并各自独立配置推送渠道与安静时段。
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
-import { config, resolveWorkspacePath } from "./config.js";
+import { accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
 import { sql, transaction } from "./db.js";
 import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin } from "./experts.js";
 import {
@@ -276,6 +276,28 @@ function resolveExpertEngine(userId: string, expertId: string): { engine: string
   return { engine: ex.engine, expert: ex.id, defaultName: ex.name, ...(cwd ? { cwd } : {}) };
 }
 
+/** 解析 Bot 主引擎 id */
+export function botEngineOf(bot: Pick<Bot, "expertId" | "mainConvKey">): string | undefined {
+  const mainConv = getConversation(bot.mainConvKey);
+  if (mainConv?.agent) return mainConv.agent;
+  return isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine;
+}
+
+/** 解析 Bot 后台巡检 / 事件分析实际使用的引擎（优先 Scout，否则跟随主引擎） */
+export function botAnalysisEngineOf(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): string | undefined {
+  return bot.scoutAgent || botEngineOf(bot);
+}
+
+/** Bot 是否绑定了个人账号专属引擎（如 agy / trae），禁止多人共享 */
+export function isBotSharingBlocked(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): boolean {
+  return accountBoundEngine(botEngineOf(bot)) || accountBoundEngine(bot.scoutAgent);
+}
+
+/** Bot 当前后台监控/分析引擎是否为 agy（禁止高频自动监控分析） */
+export function isAgyMonitoringRestricted(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): boolean {
+  return botAnalysisEngineOf(bot) === "agy";
+}
+
 /** 检测 Bot 当前是否因账号停用、专家撤权或引擎停用而不可用（绝不静默换引擎） */
 export function botUnavailableReason(bot: Bot, enabledAgents?: readonly string[]): string | undefined {
   const owner = getUser(bot.owner);
@@ -361,6 +383,7 @@ export function findBotByConvKey(convKey: string): Bot | undefined {
 /** 严格校验用户对 Bot 关联会话的访问权限（不走 adminVisible 回退） */
 export function canAccessBotConv(user: User, conv: Conversation): boolean {
   if (!conv.botId) return false;
+  if (accountBoundEngine(conv.agent)) return conv.owner === user.id;
   const bot = getBot(conv.botId);
   if (!bot) return conv.owner === user.id;
   if (conv.botRole === "shared") {
@@ -438,6 +461,16 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
   const heartbeat = normalizeHeartbeat(input.heartbeat);
   const scoutAgent = typeof input.scoutAgent === "string" && input.scoutAgent.trim() ? input.scoutAgent.trim() : undefined;
   const scoutModel = typeof input.scoutModel === "string" && input.scoutModel.trim() ? input.scoutModel.trim() : undefined;
+  if (scoutAgent === "agy") {
+    throw new Error("Antigravity（agy）不支持设为后台监控/分析引擎（Scout），请选择其他引擎");
+  }
+  if (scoutAgent && accountBoundEngine(scoutAgent) && !canUseExpert(ownerId, scoutAgent)) {
+    throw new Error("无权将此个人账号绑定引擎设为后台引擎");
+  }
+  const effectiveAnalysisEngine = scoutAgent || resolved.engine;
+  if (effectiveAnalysisEngine === "agy" && heartbeat.enabled) {
+    throw new Error("Antigravity（agy）不允许开启周期自主巡检（Heartbeat）等高频监控分析；如需开启请先配置其他 Scout 引擎");
+  }
   const isPrimary = input.isPrimary === true;
 
   transaction(() => {
@@ -555,6 +588,33 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   const nextPolicy = patch.notifyPolicy !== undefined ? normalizeNotifyPolicy(patch.notifyPolicy, bot.notifyPolicy) : bot.notifyPolicy;
   const nextHeartbeat = patch.heartbeat !== undefined ? normalizeHeartbeat(patch.heartbeat, bot.heartbeat) : bot.heartbeat;
 
+  const effectiveEngine = nextEngine ?? botEngineOf(bot);
+  const isShared = members.length > 1 || !!bot.sharedConvKey;
+  if (nextScoutAgent === "agy") {
+    throw new Error("Antigravity（agy）不支持设为后台监控/分析引擎（Scout），请选择其他引擎");
+  }
+  if (nextScoutAgent && accountBoundEngine(nextScoutAgent) && !canUseExpert(bot.owner, nextScoutAgent)) {
+    throw new Error("无权将此个人账号绑定引擎设为后台引擎");
+  }
+  if (isShared && accountBoundEngine(effectiveEngine)) {
+    throw new Error("已开启多人共享的 Bot 不能切换到个人账号绑定引擎（如 Antigravity），请新建个人 Bot 使用");
+  }
+  if (isShared && accountBoundEngine(nextScoutAgent)) {
+    throw new Error("已开启多人共享的 Bot 不能将个人账号绑定引擎设为后台引擎");
+  }
+  const effectiveAnalysisEngine = nextScoutAgent || effectiveEngine;
+  if (effectiveAnalysisEngine === "agy") {
+    if (nextHeartbeat.enabled) {
+      throw new Error("Antigravity（agy）不允许开启周期自主巡检（Heartbeat）等高频监控分析；如需开启请先配置其他 Scout 引擎");
+    }
+    const analyzeTriggers = (
+      sql("SELECT COUNT(*) AS n FROM bot_triggers WHERE bot_id = ? AND mode = 'analyze_and_notify'").get(botId) as { n: number }
+    ).n;
+    if (analyzeTriggers > 0) {
+      throw new Error("当前 Bot 存在「AI 分析推送」事件监听，Antigravity（agy）不允许用于高频监控分析；请先调整相关监听模式或配置其他 Scout 引擎");
+    }
+  }
+
   transaction(() => {
     if (nextPrimary && !bot.isPrimary) {
       sql("UPDATE bots SET is_primary = 0 WHERE owner = ?").run(bot.owner);
@@ -638,6 +698,9 @@ export function addBotMember(ownerId: string, botId: string, targetUserId: strin
   const bot = getBot(botId);
   if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
   if (bot.owner !== ownerId) throw new Error("只有 Bot 所有者可以添加成员");
+  if (isBotSharingBlocked(bot)) {
+    throw new Error("个人账号绑定引擎（如 Antigravity）的 Bot 仅限本人使用，不允许添加共享成员");
+  }
   if (targetUserId === ownerId) throw new Error("你已经是该 Bot 的所有者");
 
   const target = getUser(targetUserId);
@@ -716,6 +779,9 @@ export function ensureMemberDmConv(botId: string, userId: string): string {
 
   const mainConv = getConversation(bot.mainConvKey);
   const engine = mainConv?.agent ?? (isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine ?? "claude");
+  if (accountBoundEngine(engine)) {
+    throw new Error("个人账号绑定引擎（如 Antigravity）的 Bot 仅限绑定账号本人使用");
+  }
   const dmKey = `web:bot-dm-${crypto.randomBytes(6).toString("hex")}`;
   transaction(() => {
     ensureConversation({
@@ -743,6 +809,9 @@ export function transferBotOwnership(ownerId: string, botId: string, newOwnerId:
   const bot = getBot(botId);
   if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
   if (bot.owner !== ownerId) throw new Error("只有所有者可以转让 Bot");
+  if (isBotSharingBlocked(bot)) {
+    throw new Error("个人账号绑定引擎（如 Antigravity）的 Bot 仅限绑定账号本人使用，不能转让");
+  }
   const member = getBotMember(botId, newOwnerId);
   const target = getUser(newOwnerId);
   if (!member || !target || target.disabled) throw new Error("目标成员不在共享列表或已停用");
@@ -908,6 +977,7 @@ export function shareableUsersForBot(actorId: string, botId: string): Array<{ id
   if (!actor || actor.disabled) return [];
   const bot = getBot(botId);
   if (!bot || bot.owner !== actorId) return [];
+  if (isBotSharingBlocked(bot)) return [];
   const existing = new Set(botMemberUserIds(botId));
   // 管理员与普通成员均可邀请站内活跃账号共享自己的 Bot
   return listUsers()

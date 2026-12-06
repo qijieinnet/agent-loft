@@ -1,410 +1,177 @@
-/* 侧栏「Bot」固定分区 + 顶栏 Bot 控件 + 右侧 Bot 抽屉（对齐 base.css 全站视觉变量） */
+/* Bot 侧栏项、头像、滚存横幅与右侧抽屉（深度复用全站 sidebar / settings / workspace 风格） */
 
-.bot-section {
-  padding: 2px 0 8px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid var(--border);
-}
-
-.bot-section-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 2px 4px;
+/* 系统设置打开时，与 .ws-panel / .term-side 一样隐藏右侧 Bot 抽屉 */
+.layout:has(> .settings-view) > .bot-drawer {
+  display: none;
 }
 
-.bot-section-title {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 5px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--fg-faint);
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s, color 0.12s;
-}
-.bot-section-title:hover {
-  background: var(--bg-hover);
-  color: var(--fg-soft);
-}
-.bot-section-title .caret {
-  display: inline-grid;
-  place-items: center;
-  width: 12px;
-  height: 12px;
-  flex-shrink: 0;
-  transition: transform 0.15s;
-}
-.bot-section-title .caret svg {
-  width: 10px;
-  height: 10px;
-  display: block;
-}
-.bot-section-title .caret.folded {
-  transform: rotate(-90deg);
-}
+/* ---------- 侧栏 Bot 分类（完全复用 .proj-row / .conv-item.proj / .proj-new） ---------- */
 
-.bot-section-count {
-  font-weight: 500;
-  opacity: 0.8;
-}
-
-.bot-section-add {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 26px;
-  padding: 0 9px 0 7px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg);
-  color: var(--fg-soft);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-.bot-section-add svg {
-  width: 13px;
-  height: 13px;
-  display: block;
-  flex-shrink: 0;
-}
-.bot-section-add:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-  border-color: color-mix(in srgb, var(--fg-soft) 40%, var(--border));
-}
-
-.bot-contact-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 2px;
-}
-
-.bot-contact-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  border-radius: 8px;
-}
-.bot-contact-row:hover .bot-contact-gear,
-.bot-contact-row.active .bot-contact-gear {
-  opacity: 1;
-}
-
-.bot-contact-btn {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--fg);
-  font-size: 13.5px;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s;
-}
-.bot-contact-btn:hover {
-  background: var(--bg-hover);
-}
-.bot-contact-btn.active {
-  background: var(--bg-hover);
-  font-weight: 500;
-}
-
-.bot-avatar {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  font-size: 14px;
-  line-height: 1;
-  overflow: hidden;
-  background: var(--bg-soft);
-  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-}
-.bot-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.bot-avatar .agent-icon,
-.bot-avatar svg {
-  width: 15px;
-  height: 15px;
-  display: inline-grid;
-  place-items: center;
-}
-.bot-avatar .expert-avatar,
-.bot-avatar .expert-avatar img {
-  width: 100%;
-  height: 100%;
-  border-radius: 0;
-}
-.bot-avatar .expert-emoji {
-  font-size: 14px;
-  line-height: 1;
-}
-
-.bot-contact-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bot-tag {
-  font-size: 10.5px;
-  line-height: 1.4;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-soft);
-  color: var(--fg-soft);
-  flex-shrink: 0;
-}
-.bot-tag.primary {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
-.bot-tag.warn {
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-}
-
-.bot-contact-gear {
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--fg-faint);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
-  flex-shrink: 0;
-}
-.bot-contact-gear svg {
-  width: 15px;
-  height: 15px;
-  display: block;
-}
-.bot-contact-gear:hover,
-.bot-contact-gear:focus-visible {
-  opacity: 1;
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-
-.bot-sub-links {
-  display: flex;
-  gap: 5px;
-  padding: 1px 8px 4px 38px;
-}
-
-.bot-sub-pill {
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--fg-soft);
-  font-size: 11.5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-.bot-sub-pill:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.bot-sub-pill.active {
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  font-weight: 500;
-}
-
-.bot-empty {
-  padding: 6px 10px 4px;
-  color: var(--fg-faint);
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-/* 顶栏 Bot 快捷切换与面板按钮 */
-.top-bot-switch {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px;
-  gap: 2px;
-  flex-shrink: 0;
-}
-.top-bot-switch button {
-  border: 0;
-  background: transparent;
-  color: var(--fg-soft);
-  font-size: 12px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s, color 0.12s;
-}
-.top-bot-switch button:hover {
-  color: var(--fg);
-}
-.top-bot-switch button.active {
-  background: var(--bg);
-  color: var(--fg);
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-.top-bot-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg-soft);
-  font-size: 12.5px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-.top-bot-btn svg {
-  width: 15px;
-  height: 15px;
-  display: block;
-  flex-shrink: 0;
-}
-.top-bot-btn:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.top-bot-btn.active {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
-  color: var(--accent);
-}
-.top-bot-btn.warn {
-  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-  color: var(--danger);
-}
-
-.top-bot-privacy {
-  font-size: 11.5px;
-  color: var(--fg-soft);
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  padding: 2px 8px;
-  border-radius: 999px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-@media (max-width: 1080px) {
-  .top-bot-privacy {
-    display: none;
+@media (pointer: coarse) {
+  /* 触屏上「+ 新建」按钮常驻，和项目目录行一致留出右侧图标位置 */
+  .proj-row.bot-group-row .conv-item.proj {
+    padding-right: 36px;
   }
 }
 
-/* 场景预设芯片 */
-.bot-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.bot-conv-item .bot-avatar {
+  flex-shrink: 0;
 }
 
-.bot-preset-chip {
-  border: 1px solid var(--border);
-  background: var(--bg-soft);
-  color: var(--fg);
-  border-radius: 999px;
-  padding: 5px 11px;
-  font-size: 12.5px;
-  cursor: pointer;
-  transition: border-color 0.12s, color 0.12s, background 0.12s;
-}
-.bot-preset-chip:hover {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  color: var(--accent);
-}
-.bot-preset-chip.active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-  color: var(--accent);
-  font-weight: 500;
+.bot-conv-item .badge.warn {
+  color: var(--danger);
 }
 
-.bot-stats-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11.5px;
+/* 共享 Bot 的子对话入口：极简缩进对齐标题文字，和目录子项协调 */
+.bot-sub-row {
+  padding-left: 34px;
+  font-size: 13px;
   color: var(--fg-soft);
 }
-.bot-stats-pill {
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px 9px;
-}
-.bot-stats-pill.accent {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+.bot-sub-row.active,
+.bot-sub-row:hover {
+  color: var(--fg);
 }
 
-/* 上下文占用 >= 80% 时自动滚存轻提示 */
+/* ---------- Bot 头像（对齐 experts.css：圆形、轻盈、无厚重方框） ---------- */
+
+.bot-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.bot-avatar.is-img {
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--bg-soft);
+}
+
+.bot-avatar.is-img img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bot-avatar.is-emoji {
+  font-size: 15px;
+}
+
+.bot-avatar .agent-icon,
+.bot-avatar svg {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+
+.bot-avatar .expert-avatar,
+.bot-avatar .expert-avatar img {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.bot-avatar .expert-emoji {
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* 抽屉顶栏里的 Bot 头像 */
+.bot-avatar.drawer {
+  width: 22px;
+  height: 22px;
+}
+.bot-avatar.drawer.is-emoji,
+.bot-avatar.drawer .expert-emoji {
+  font-size: 18px;
+}
+.bot-avatar.drawer .agent-icon,
+.bot-avatar.drawer svg,
+.bot-avatar.drawer .expert-avatar,
+.bot-avatar.drawer .expert-avatar img {
+  width: 20px;
+  height: 20px;
+}
+
+/* 顶栏按钮里的 Bot 头像：与 .topbar .conv-expert-icon 的专家头像尺寸一致 */
+.topbar .conv-expert-icon .bot-avatar.topbar {
+  width: 18px;
+  height: 18px;
+}
+.topbar .conv-expert-icon .bot-avatar.topbar.is-img,
+.topbar .conv-expert-icon .bot-avatar.topbar.is-img img,
+.topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar,
+.topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar img {
+  width: 28px;
+  height: 28px;
+}
+.topbar .conv-expert-icon .bot-avatar.topbar.is-emoji,
+.topbar .conv-expert-icon .bot-avatar.topbar .expert-emoji {
+  width: auto;
+  height: auto;
+  font-size: 18px;
+}
+@media (min-width: 769px) {
+  .topbar .conv-expert-icon .bot-avatar.topbar {
+    width: 15px;
+    height: 15px;
+  }
+  .topbar .conv-expert-icon .bot-avatar.topbar.is-img,
+  .topbar .conv-expert-icon .bot-avatar.topbar.is-img img,
+  .topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar,
+  .topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar img {
+    width: 18px;
+    height: 18px;
+  }
+  .topbar .conv-expert-icon .bot-avatar.topbar.is-emoji,
+  .topbar .conv-expert-icon .bot-avatar.topbar .expert-emoji {
+    font-size: 15px;
+  }
+}
+
+/* 信息卡（.expert-card）里的 40×40 圆形 Bot 头像 */
+.bot-avatar.ec-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--bg-soft);
+}
+.bot-avatar.ec-avatar.is-img img,
+.bot-avatar.ec-avatar .expert-avatar,
+.bot-avatar.ec-avatar .expert-avatar img {
+  width: 40px;
+  height: 40px;
+}
+.bot-avatar.ec-avatar.is-emoji,
+.bot-avatar.ec-avatar .expert-emoji {
+  font-size: 22px;
+}
+.bot-avatar.ec-avatar .agent-icon,
+.bot-avatar.ec-avatar svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* ---------- 上下文占用 >= 80% 时的轻提示横幅 ---------- */
+
 .bot-rollover-banner {
   max-width: 780px;
   margin: 0 auto 8px;
   padding: 8px 12px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--fg);
 }
 .bot-rollover-banner .grow {
@@ -412,22 +179,18 @@
   min-width: 180px;
 }
 
-.bot-avatar-editor {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.bot-avatar-preview {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  font-size: 20px;
+/* ---------- 右侧 Bot 抽屉 & Bot 弹窗（统一沿用 settings.css 的黑白极简主题） ---------- */
+
+.bot-drawer,
+.modal.bot-modal {
+  --accent: var(--fg);
+  --accent-fg: var(--bg);
+  --link: var(--fg);
+  accent-color: var(--fg);
 }
 
-/* 右侧 Bot 抽屉（与 ws-panel 对齐的骨架与层级） */
 .bot-drawer {
-  width: min(420px, 42vw);
+  width: min(440px, 44vw);
   min-width: 320px;
   border-left: 1px solid var(--border);
   background: var(--bg);
@@ -442,17 +205,18 @@
   display: none;
 }
 
+/* 对齐 .ws-head */
 .bot-drawer-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: calc(10px + env(safe-area-inset-top)) 10px 10px 14px;
+  padding: calc(10px + env(safe-area-inset-top)) 8px 8px 14px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 .bot-drawer-title {
   font-weight: 600;
-  font-size: 14.5px;
+  font-size: 15px;
   color: var(--fg);
   flex: 1;
   min-width: 0;
@@ -461,154 +225,82 @@
   white-space: nowrap;
 }
 
-.bot-drawer-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  overflow-x: auto;
+/* 顶部 Tab：直接沿用 settings.css 的 .engine-tabs 分段控件风格 */
+.bot-drawer-tabs-wrap {
+  padding: 10px 14px 4px;
   flex-shrink: 0;
+  overflow-x: auto;
   scrollbar-width: none;
 }
-.bot-drawer-tabs::-webkit-scrollbar {
+.bot-drawer-tabs-wrap::-webkit-scrollbar {
   display: none;
 }
-.bot-drawer-tab {
-  border: 0;
-  background: transparent;
-  color: var(--fg-soft);
-  font-size: 12.5px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background 0.12s, color 0.12s;
+.bot-drawer-tabs {
+  flex-wrap: nowrap;
+  width: max-content;
+  min-width: 100%;
 }
-.bot-drawer-tab:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.bot-drawer-tab.active {
-  background: var(--bg-soft);
-  color: var(--fg);
-  font-weight: 600;
+.bot-drawer-tabs button {
+  flex: 1 0 auto;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
 }
 
 .bot-drawer-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 14px calc(22px + env(safe-area-inset-bottom));
+  padding: 10px 14px calc(22px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
-.bot-card {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: var(--bg-soft);
+/* 抽屉和弹窗内复用 .section / .field，但适配紧凑抽屉内边距与下拉高度 */
+.bot-drawer .section {
+  background: var(--bg);
 }
-.bot-card.danger-zone {
-  background: transparent;
-  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+.bot-drawer .section.danger-zone {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
 }
-.bot-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.bot-card-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.bot-card small,
-.bot-muted {
-  color: var(--fg-soft);
+.bot-drawer .section h4 small {
+  font-weight: 400;
   font-size: 12px;
-  line-height: 1.5;
-}
-.bot-text {
-  color: var(--fg);
-  font-size: 12.5px;
-  line-height: 1.5;
+  color: var(--fg-faint);
 }
 
-/* 表单字段：与 base.css 的 .field 保持统一外观 */
-.bot-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 13px;
+.bot-drawer .field select,
+.modal.bot-modal .field select {
+  height: 40px;
+  line-height: 38px;
 }
-.bot-field > span {
-  color: var(--fg-soft);
-  font-size: 12px;
-  font-weight: 500;
+.bot-drawer .field input:not([type="checkbox"]):not([type="radio"]),
+.bot-drawer .field textarea,
+.modal.bot-modal .field input:not([type="checkbox"]):not([type="radio"]),
+.modal.bot-modal .field textarea {
+  padding: 8px 11px;
+  font-size: 14px;
 }
-.bot-field input[type="text"],
-.bot-field input[type="number"],
-.bot-field input[type="time"],
-.bot-field input[type="url"],
-.bot-field select,
-.bot-field textarea {
-  width: 100%;
-  box-sizing: border-box;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--bg-input);
-  color: var(--fg);
-  padding: 8px 10px;
-  font-size: 13px;
-  font-family: inherit;
-  outline: none;
-  transition: border-color 0.12s;
-}
-.bot-field select {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 38px;
-  padding: 0 32px 0 10px;
-  line-height: 36px;
-  cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238f8f8f' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  background-size: 13px;
-  text-overflow: ellipsis;
-}
-.bot-field input:focus,
-.bot-field select:focus,
-.bot-field textarea:focus {
-  border-color: var(--fg-soft);
-}
-.bot-field input:disabled,
-.bot-field select:disabled,
-.bot-field textarea:disabled {
-  opacity: 0.65;
-  cursor: default;
-}
-.bot-field textarea {
+.bot-drawer .field textarea,
+.modal.bot-modal .field textarea {
   resize: vertical;
   line-height: 1.5;
 }
 
-.bot-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.bot-drawer .btn.ghost,
+.modal.bot-modal .btn.ghost,
+.bot-rollover-banner .btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--fg-soft);
 }
-.bot-row .grow {
-  flex: 1;
-  min-width: 0;
+.bot-drawer .btn.ghost:hover,
+.modal.bot-modal .btn.ghost:hover,
+.bot-rollover-banner .btn.ghost:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
 }
 
 .bot-stack {
@@ -617,78 +309,90 @@
   gap: 8px;
 }
 
-.bot-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: var(--fg);
-  cursor: pointer;
-}
-.bot-check input[type="checkbox"] {
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--accent);
-  flex-shrink: 0;
+.bot-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
-/* 幽灵按钮与小号按钮统一（base.css 未定义全局 .btn.ghost） */
-.bot-drawer .btn.ghost,
-.bot-modal .btn.ghost,
-.bot-empty .btn.ghost,
-.bot-rollover-banner .btn.ghost {
-  border-color: transparent;
-  background: transparent;
-  color: var(--fg-soft);
+.bot-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
 }
-.bot-drawer .btn.ghost:hover,
-.bot-modal .btn.ghost:hover,
-.bot-empty .btn.ghost:hover,
-.bot-rollover-banner .btn.ghost:hover {
+
+/* 头像编辑（沿用 experts.css 的 .avatar-field / .avatar-preview 圆形预览风格） */
+.bot-avatar-editor {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bot-avatar-editor .avatar-preview {
+  width: 48px;
+  height: 48px;
+  font-size: 22px;
+}
+.bot-avatar-editor .bot-emoji-input {
+  width: 110px;
+  flex: 0 0 auto;
+}
+
+/* 场景预设芯片：黑白克制风格 */
+.bot-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bot-preset-chip {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-soft);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.bot-preset-chip:hover {
   background: var(--bg-hover);
   color: var(--fg);
+}
+.bot-preset-chip.active {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 500;
 }
 
 .bot-list-item {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg);
-  padding: 9px 11px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-
-.bot-status-pill {
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--bg-soft);
-  color: var(--fg-soft);
-  white-space: nowrap;
+.bot-list-item .t {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
 }
-.bot-status-pill.ok {
-  color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 12%, transparent);
-}
-.bot-status-pill.bad {
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-}
-.bot-status-pill.run {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+.bot-list-item .s {
+  font-size: 12px;
+  color: var(--fg-faint);
+  line-height: 1.45;
+  word-break: break-word;
 }
 
 .bot-alert {
   border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
-  background: color-mix(in srgb, var(--danger) 9%, var(--bg));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
   color: var(--fg);
   border-radius: 10px;
-  padding: 9px 11px;
-  font-size: 12.5px;
+  padding: 10px 12px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -704,76 +408,9 @@
   color: var(--fg);
 }
 
-.bot-divider {
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
-}
+/* ---------- 移动端：全屏抽屉与防放大 ---------- */
 
-/* 触屏设备：齿轮操作始终可见 */
-@media (pointer: coarse) {
-  .bot-contact-gear {
-    opacity: 1;
-    width: 34px;
-    height: 34px;
-  }
-  .bot-section-add {
-    height: 30px;
-    padding: 0 11px 0 9px;
-    font-size: 12.5px;
-  }
-}
-
-/* 移动端全屏抽屉与悬浮顶栏胶囊适配 */
 @media (max-width: 768px) {
-  .bot-contact-gear {
-    opacity: 1;
-    width: 34px;
-    height: 34px;
-  }
-  .bot-section-add {
-    height: 30px;
-    padding: 0 11px 0 9px;
-    font-size: 12.5px;
-  }
-
-  /* 融入 mobile.css 的 .top-actions 44px 悬浮胶囊 */
-  .top-actions .top-bot-btn {
-    width: 44px;
-    height: 44px;
-    padding: 0;
-    border: 0;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--fg);
-  }
-  .top-actions .top-bot-btn:hover {
-    background: transparent;
-  }
-  .top-actions .top-bot-btn.active {
-    background: transparent;
-    color: var(--accent);
-  }
-  .top-actions .top-bot-btn.warn {
-    color: var(--danger);
-  }
-  .top-actions .top-bot-btn svg {
-    width: 19px;
-    height: 19px;
-  }
-  .top-actions .top-bot-btn-label {
-    display: none;
-  }
-  .top-actions .top-bot-switch {
-    height: 32px;
-    margin: 0 2px 0 6px;
-  }
-  .top-actions .top-bot-switch button {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12px;
-  }
-
   .bot-drawer {
     position: fixed;
     inset: 0;
@@ -785,17 +422,18 @@
     z-index: 35;
   }
 
-  /* 防止 iOS 聚焦输入框时页面自动放大 */
-  .bot-field input[type="text"],
-  .bot-field input[type="number"],
-  .bot-field input[type="time"],
-  .bot-field input[type="url"],
-  .bot-field select,
-  .bot-field textarea {
+  /* 小于 16px 的输入框 iOS 聚焦时会放大页面 */
+  .bot-drawer .field input:not([type="checkbox"]):not([type="radio"]),
+  .bot-drawer .field select,
+  .bot-drawer .field textarea,
+  .modal.bot-modal .field input:not([type="checkbox"]):not([type="radio"]),
+  .modal.bot-modal .field select,
+  .modal.bot-modal .field textarea {
     font-size: 16px;
   }
-  .bot-field select {
-    height: 42px;
-    line-height: 40px;
+  .bot-drawer .field select,
+  .modal.bot-modal .field select {
+    height: 44px;
+    line-height: 42px;
   }
 }

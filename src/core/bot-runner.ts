@@ -205,7 +205,7 @@ async function runDueHeartbeats(now = Date.now()): Promise<void> {
     if (!nb.content.trim() && recentCount === 0 && !bot.heartbeat.prompt.trim()) continue;
 
     const runner = resolveRunnerEngine(bot);
-    if (!enabled.includes(runner.agent)) continue;
+    if (runner.agent === "agy" || !enabled.includes(runner.agent)) continue;
     const targetConv = getConversation(bot.sharedConvKey ?? bot.mainConvKey);
     const key = `web:bot-hb-${crypto.randomBytes(6).toString("hex")}`;
     ensureConversation({
@@ -243,6 +243,12 @@ async function runDueHeartbeats(now = Date.now()): Promise<void> {
 
 function dispatchEventAnalysis(bot: Bot, trigger: BotTrigger, event: BotEventRecord): void {
   const runner = resolveRunnerEngine(bot);
+  if (runner.agent === "agy") {
+    sql("UPDATE bot_events SET status = 'cancelled', delivery_state = ? WHERE id = ? AND status = 'pending'")
+      .run(JSON.stringify({ error: "Antigravity（agy）不支持事件自动 AI 分析，请配置其他 Scout 引擎或改用规则直推" }), event.id);
+    triggerEvents.emit("changed", bot.id);
+    return;
+  }
   const parent = getConversation(bot.sharedConvKey ?? bot.mainConvKey);
   const key = `web:bot-evt-${crypto.randomBytes(6).toString("hex")}`;
 

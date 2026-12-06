@@ -14,7 +14,7 @@ import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERM
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
 import { openConversationTerminal } from "./layout.js";
-import { botTopbarControls, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
+import { botMenuItems, findPersonalBot, renderBotAvatar, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
 
 // ---------- 顶栏 ----------
 
@@ -39,7 +39,6 @@ export function renderTopbar() {
     showExpert || showMore
       ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
           showExpert ? expertAvatarButton(c) : null,
-          showExpert ? botTopbarControls(c) : null,
           showExpert && !c.botId ? workspaceButtons() : null,
           showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
         )
@@ -85,11 +84,12 @@ function toggleExpertCard(anchor, key, keyboard) {
 }
 
 function expertAvatarButton(c) {
+  const bot = c?.botId ? findPersonalBot(c.botId) : null;
   const btn = h(
     "button",
     {
       class: "conv-expert-icon",
-      "aria-label": `专家：${c.expert?.name ?? agentLabel(c.agent)}`,
+      "aria-label": bot ? `Bot：${bot.name}` : `专家：${c.expert?.name ?? agentLabel(c.agent)}`,
       onclick: (e) => {
         clearTimeout(hoverCard.timer);
         const doubleTap = avatarTap?.key === c.key;
@@ -115,7 +115,7 @@ function expertAvatarButton(c) {
         if (e.pointerType === "mouse") scheduleCardClose();
       },
     },
-    expertIcon(convExpert(c)),
+    bot ? renderBotAvatar(bot, "topbar") : expertIcon(convExpert(c)),
   );
   return btn;
 }
@@ -139,6 +139,7 @@ function openExpertCard(anchor, key, pinned, keyboard = false) {
   pop.onpointerleave = (e) => {
     if (e.pointerType === "mouse") scheduleCardClose();
   };
+  const bot = c.botId ? findPersonalBot(c.botId) : null;
   const badge = convExpert(c);
   // 自己的专家：说明、联网这些在 S.experts 里（别人的专家只有徽章上那点）
   const mine = badge.builtin ? null : S.experts.find((e) => e.id === badge.id);
@@ -155,23 +156,31 @@ function openExpertCard(anchor, key, pinned, keyboard = false) {
   const model = modelName(c.agent, c.runtimeModel || c.model);
   const effort = c.runtimeEffort || c.effort;
   const row = (label, ...value) => h("div", { class: "ec-row" }, h("span", { class: "ec-label" }, label), h("span", { class: "ec-value" }, ...value));
-  const newChat = mobileTopbar.matches && !desktop
+  const newChat = !bot && mobileTopbar.matches && !desktop
     ? h("button", { class: "pop-item", type: "button", onclick: () => void newConversationFrom(key) }, icon("plus"), "沿用配置新建会话")
     : null;
+  const subText = bot
+    ? `${bot.isShared ? `共享 Bot（${bot.members.length} 人）` : "个人 Bot"} · ${badge.name}`
+    : badge.builtin
+      ? "内置专家"
+      : badge.missing
+        ? "这个专家已经删除了"
+        : `自定义专家 · ${ENGINE_LABEL[c.agent] ?? c.agent}`;
+  const descText = bot?.soul?.trim() || mine?.description || "";
   fill(
     pop,
     h(
       "div",
       { class: "ec-head" },
-      expertIcon(badge, "ec-avatar"),
+      bot ? renderBotAvatar(bot, "ec-avatar") : expertIcon(badge, "ec-avatar"),
       h(
         "div",
         { class: "ec-name" },
-        h("b", {}, badge.name),
-        h("span", { class: "ec-sub" }, badge.builtin ? "内置专家" : badge.missing ? "这个专家已经删除了" : `自定义专家 · ${ENGINE_LABEL[c.agent] ?? c.agent}`),
+        h("b", {}, bot ? bot.name : badge.name),
+        h("span", { class: "ec-sub" }, subText),
       ),
     ),
-    mine?.description ? h("div", { class: "ec-desc" }, mine.description) : null,
+    descText ? h("div", { class: "ec-desc" }, descText) : null,
     h(
       "div",
       { class: "ec-rows" },
@@ -197,8 +206,10 @@ function openExpertCard(anchor, key, pinned, keyboard = false) {
 function topMenuItems() {
   const items = [];
   if (!S.view) {
-    if (S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
     const c = S.convs.get(S.current);
+    const botActions = c?.botId ? botMenuItems(c, { inTopbar: true }) : [];
+    if (botActions.length) items.push(...botActions, "sep");
+    if (!c?.botId && S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
     if (c?.cwd && !c.hidden && S.remote?.terminal?.allowed) {
       items.push({ id: "terminal", label: "打开终端", icon: "terminal", onclick: () => void openConversationTerminal(c.key, c.cwd) });
     }
@@ -319,6 +330,11 @@ export function runDesktopMenu(id) {
 }
 
 document.addEventListener("aim:git", syncDesktopMenu);
+document.addEventListener("aim:bots", () => {
+  const c = S.current ? S.convs.get(S.current) : null;
+  if (c?.botId && !S.view) renderTopbar();
+  else syncDesktopMenu();
+});
 
 export function baseName(p) {
   return (p ?? "").split(/[\\/]/).filter(Boolean).pop() || p || "";
@@ -659,9 +675,15 @@ function handoffItem(c) {
 }
 
 /** 顶栏和侧栏共用的会话操作，显示条件和行为保持一致。 */
-function convMenuItems(key) {
+function convMenuItems(key, { fromContext = false } = {}) {
   const c = S.convs.get(key);
   if (!c) return [];
+  if (c.botId) {
+    return [
+      ...(fromContext ? botMenuItems(c, { inTopbar: false }) : []),
+      ...(c.channel === "web" && S.bots.length > 0 ? [{ id: "feishu", label: "在飞书继续", icon: "feishu", onclick: () => continueInFeishu(key) }] : []),
+    ];
+  }
   const tasks = c.tasks ?? [];
   return [
     ...(tasks.length === 1
@@ -693,7 +715,7 @@ function convMenuItems(key) {
 
 /** 侧栏会话的右键菜单 */
 export function openConvContextMenu(key, at) {
-  const items = convMenuItems(key);
+  const items = convMenuItems(key, { fromContext: true });
   if (items.length) showMenu(at, items);
 }
 

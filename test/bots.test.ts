@@ -23,10 +23,13 @@ const {
   deleteBot,
   ensureMemberDmConv,
   getBot,
+  isAgyMonitoringRestricted,
+  isBotSharingBlocked,
   listBotsForUser,
   readNotebook,
   removeBotMember,
   rolloverBotConversation,
+  shareableUsersForBot,
   transferBotOwnership,
   updateBot,
   updateNotebook,
@@ -404,4 +407,97 @@ test("HTTP 轮询自定义认证头：脱敏返回与更新保留原密钥", () 
       }),
     /格式无效/,
   );
+});
+
+test("AGY Bot 策略约束：禁止多人共享、禁止将 AGY 用于高频监控分析与巡检", () => {
+  const prevCfg = structuredClone(config());
+  const nextCfg = structuredClone(prevCfg);
+  nextCfg.agents.agy = { ...nextCfg.agents.agy, enabled: true, owner: admin.id };
+  saveConfig(nextCfg);
+  try {
+    // 1. 不能直接创建开启 Heartbeat 的 AGY Bot，也不能把 agy 设为 Scout 引擎
+    assert.throws(
+      () => createBot(admin.id, { expertId: "agy", name: "AGY 巡检", heartbeat: { enabled: true, intervalMin: 30 } }, ["agy", "claude"]),
+      /周期自主巡检/,
+    );
+    assert.throws(
+      () => createBot(admin.id, { expertId: "claude", name: "错误 Scout", scoutAgent: "agy" }, ["agy", "claude"]),
+      /后台监控\/分析引擎/,
+    );
+
+    const agyBot = createBot(admin.id, { expertId: "agy", name: "个人 AGY 助手" }, ["agy", "claude"]);
+    assert.equal(isBotSharingBlocked(agyBot), true);
+    assert.equal(isAgyMonitoringRestricted(agyBot), true);
+
+    // 2. 不允许共享给其他成员、不返回可共享名单、不允许转让
+    assert.deepEqual(shareableUsersForBot(admin.id, agyBot.id), []);
+    assert.throws(() => addBotMember(admin.id, agyBot.id, alice.id), /不允许添加共享成员/);
+    assert.throws(() => transferBotOwnership(admin.id, agyBot.id, alice.id), /不能转让/);
+
+    // 3. 已开启多人共享的普通 Bot 不能切换到 agy
+    const sharedBot = createBot(admin.id, { expertId: "claude", name: "团队共享 Bot" }, ["agy", "claude"]);
+    addBotMember(admin.id, sharedBot.id, alice.id);
+    assert.throws(() => updateBot(admin.id, sharedBot.id, { expertId: "agy" }, ["agy", "claude"]), /不能切换到个人账号绑定引擎/);
+    assert.throws(() => updateBot(admin.id, sharedBot.id, { scoutAgent: "agy" }, ["agy", "claude"]), /后台监控\/分析引擎/);
+
+    // 4. 纵深防御：即使存在历史 agy 会话，canAccessBotConv 也严格只放行 owner
+    const agyConv = getConversation(agyBot.mainConvKey)!;
+    assert.equal(canSeeConv(admin, agyConv), true);
+    assert.equal(canSeeConv(alice, { ...agyConv, botRole: "shared" }), false);
+
+    // 5. AGY Bot 未配置其他 Scout 时：禁止 Heartbeat，禁止 analyze_and_notify，但允许 0-Token notify_direct / record_only
+    assert.throws(
+      () => updateBot(admin.id, agyBot.id, { heartbeat: { enabled: true, intervalMin: 60 } }, ["agy", "claude"]),
+      /周期自主巡检/,
+    );
+    assert.throws(
+      () =>
+        createTrigger(admin.id, agyBot.id, {
+          name: "AI 分析告警",
+          kind: "webhook",
+          mode: "analyze_and_notify",
+        }),
+      /高频监控分析/,
+    );
+    const { trigger: directTrg } = createTrigger(admin.id, agyBot.id, {
+      name: "0-Token 直推",
+      kind: "webhook",
+      mode: "notify_direct",
+    });
+    assert.equal(directTrg.mode, "notify_direct");
+    assert.throws(
+      () => updateTrigger(admin.id, directTrg.id, { mode: "analyze_and_notify" }),
+      /高频监控分析/,
+    );
+
+    // 6. 配置非 AGY 的 Scout 引擎后，允许开启 Heartbeat 与 AI 分析监听；但此时若清空 Scout 回退到 AGY 则被拒绝
+    const withScout = updateBot(
+      admin.id,
+      agyBot.id,
+      { scoutAgent: "claude", heartbeat: { enabled: true, intervalMin: 60 } },
+      ["agy", "claude"],
+    );
+    assert.equal(isAgyMonitoringRestricted(withScout), false);
+    // 即便配了 claude 做 Scout，主引擎仍是 agy，依旧禁止多人共享
+    assert.equal(isBotSharingBlocked(withScout), true);
+    assert.throws(() => addBotMember(admin.id, agyBot.id, alice.id), /不允许添加共享成员/);
+
+    const { trigger: aiTrg } = createTrigger(admin.id, agyBot.id, {
+      name: "由 Claude Scout 分析",
+      kind: "webhook",
+      mode: "analyze_and_notify",
+    });
+    assert.equal(aiTrg.mode, "analyze_and_notify");
+
+    // 清空 scoutAgent 会导致回退到 agy，因存在 Heartbeat 和 AI 分析监听而被拒绝
+    assert.throws(() => updateBot(admin.id, agyBot.id, { scoutAgent: null }, ["agy", "claude"]), /周期自主巡检/);
+    updateBot(admin.id, agyBot.id, { heartbeat: { enabled: false } }, ["agy", "claude"]);
+    assert.throws(() => updateBot(admin.id, agyBot.id, { scoutAgent: null }, ["agy", "claude"]), /AI 分析推送/);
+
+    // 7. 已有 AI 分析监听或 Heartbeat 的普通 Bot 不能直接切回 agy
+    const monBot = createBot(admin.id, { expertId: "claude", name: "监控 Bot", heartbeat: { enabled: true, intervalMin: 30 } }, ["agy", "claude"]);
+    assert.throws(() => updateBot(admin.id, monBot.id, { expertId: "agy" }, ["agy", "claude"]), /周期自主巡检/);
+  } finally {
+    saveConfig(prevCfg);
+  }
 });

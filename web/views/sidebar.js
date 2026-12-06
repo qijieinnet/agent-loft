@@ -803,9 +803,10 @@ export function renderSidebar() {
       for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
   }
-  const botSection = renderBotSidebarSection({ open, status });
-  const nodes = [botSection, ...sidebarGroups.flatMap((id) => groupRows.get(id) ?? [])];
-  if (nodes.length === 1) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
+  const botNodes = renderBotSidebarSection({ open, status });
+  const groupNodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
+  const nodes = [...botNodes, ...groupNodes];
+  if (!groupNodes.length) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
   paintList(nodes, askKeys.size);
 }
 

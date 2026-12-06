@@ -184,4 +184,50 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   // 8. member 退出共享后无法再访问
   assert.equal((await req("DELETE", `/api/bots/${bot.id}/members/${member.id}`, undefined, memberCookie)).status, 200);
   assert.equal((await req("GET", `/api/bots/${bot.id}`, undefined, memberCookie)).status, 404);
+
+  // 9. AGY Bot 接口层校验：返回 sharingBlocked / analysisBlocked 并拒绝共享与高频监控分析
+  const agyCfg = structuredClone(config());
+  agyCfg.agents.agy = { ...agyCfg.agents.agy, enabled: true, owner: admin.id };
+  saveConfig(agyCfg);
+  hub.registerDriver({
+    id: "agy",
+    label: "Antigravity",
+    capabilities: { effort: true, fork: false, cost: false, streaming: true },
+    start: async () => {},
+    stop: async () => {},
+    createSession: () => {
+      throw new Error("不该在此测试中拉起真实 AGY");
+    },
+    listSessions: async () => [],
+    sessionExists: async () => true,
+    readHistory: async () => [],
+    listModels: async () => [],
+    catalog: async () => [],
+    defaults: async () => ({}),
+    statusLines: async () => [],
+    diagnose: () => ({ kind: "agy", chatMessage: "agy", consoleHint: "" }),
+  });
+
+  const agyBotRes = await req("POST", "/api/bots", { expertId: "agy", name: "我的 AGY Bot" });
+  assert.equal(agyBotRes.status, 201);
+  const { bot: agyBot } = (await agyBotRes.json()) as {
+    bot: { id: string; sharingBlocked: boolean; analysisBlocked: boolean };
+  };
+  assert.equal(agyBot.sharingBlocked, true);
+  assert.equal(agyBot.analysisBlocked, true);
+
+  const agyDetail = (await (await req("GET", `/api/bots/${agyBot.id}`)).json()) as { shareableUsers: unknown[] };
+  assert.deepEqual(agyDetail.shareableUsers, []);
+
+  // 拒绝共享成员、拒绝开启 Heartbeat、拒绝 AI 分析推送，允许 0-Token 规则直推
+  assert.equal((await req("POST", `/api/bots/${agyBot.id}/members`, { userId: member.id })).status, 400);
+  assert.equal((await req("PATCH", `/api/bots/${agyBot.id}`, { heartbeat: { enabled: true, intervalMin: 30 } })).status, 400);
+  assert.equal(
+    (await req("POST", `/api/bots/${agyBot.id}/triggers`, { name: "高频 AI 分析", kind: "webhook", mode: "analyze_and_notify" })).status,
+    400,
+  );
+  assert.equal(
+    (await req("POST", `/api/bots/${agyBot.id}/triggers`, { name: "0-Token 直推", kind: "webhook", mode: "notify_direct" })).status,
+    201,
+  );
 });
