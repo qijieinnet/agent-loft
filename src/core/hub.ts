@@ -115,8 +115,8 @@ export type ConvEvent =
    * task：这一轮是定时任务发起的；silent：任务让 agent 自己判断要不要提醒，它判断这次不用 ——
    * 推送、飞书都不发，网页上折叠显示
    */
-  | { type: "result"; text: string; footer: string; at: number; anchor?: string; task?: { id: string; title: string }; silent?: true }
-  | { type: "error"; message: string }
+  | { type: "result"; text: string; footer: string; at: number; anchor?: string; task?: { id: string; title: string }; silent?: true; origin?: Origin }
+  | { type: "error"; message: string; origin?: Origin }
   | { type: "notice"; text: string; interrupted?: true }
   | { type: "state"; busy: boolean }
   | { type: "meta" };
@@ -332,7 +332,7 @@ class Hub extends EventEmitter<{
    * 已经交给 agent 会话、还没出结果的消息，和 inflight、turnTags 一一对应：第一条在跑，后面的在排队。
    * 用来告诉页面哪条消息轮到了 / 被丢了，以及「打断并发送」时把哪条挪到前面
    */
-  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; interrupted?: boolean }[]>();
+  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; origin?: Origin; interrupted?: boolean }[]>();
   private pendingInputs = new Map<string, Map<string, { input: UserInput; cancelled: boolean }>>();
   private rewinding = new Set<string>();
   /** 收到了、还在串行队列里没交给 agent 的消息数：这时再来的消息也算排队 */
@@ -686,6 +686,11 @@ class Hub extends EventEmitter<{
     return (this.inflight.get(key) ?? 0) > 0;
   }
 
+  /** 当前正在执行的这一轮是由哪个渠道发起的（供各渠道按来源决定是否发系统提醒）。 */
+  currentTurnOrigin(key: string): Origin | undefined {
+    return this.turnFifo.get(key)?.[0]?.origin;
+  }
+
   private setInflight(key: string, n: number): void {
     const live = this.live.get(key);
     if (live) this.liveUsedAt.set(live.id, Date.now());
@@ -935,6 +940,7 @@ class Hub extends EventEmitter<{
           if (result.tokens !== undefined) parts.push(`${result.tokens} tokens`);
           const footer = parts.join("　");
           const tag = this.takeTurnTag(key);
+          const origin = this.turnFifo.get(key)?.[0]?.origin;
           const silent = !!tag?.smart && isSilentReply(result.text);
           const at = Math.max(Date.now(), (getConversation(key)?.resultAt ?? 0) + 1);
           if (!silent) updateConversation(key, { resultAt: at });
@@ -946,6 +952,7 @@ class Hub extends EventEmitter<{
             ...(result.anchor && !tag?.isolated ? { anchor: result.anchor } : {}),
             ...(tag ? { task: { id: tag.taskId, title: tag.title } } : {}),
             ...(silent ? { silent: true as const } : {}),
+            ...(origin ? { origin } : {}),
           });
           if (tag) this.emit("task", { ...tag, key, status: silent ? "silent" : "notified", text: result.text });
           const conv = getConversation(key);
@@ -977,7 +984,7 @@ class Hub extends EventEmitter<{
             // 用户自己点的停止：中断导致的「没能正常收尾」不是故障
             this.emitEvent(key, { type: "notice", text: "已中断。", interrupted: true });
           } else {
-            this.emitEvent(key, { type: "error", message: diagnosis.chatMessage });
+            this.emitEvent(key, { type: "error", message: diagnosis.chatMessage, ...(active?.origin ? { origin: active.origin } : {}) });
           }
           this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
           this.finishTurn(key);
@@ -1384,7 +1391,7 @@ class Hub extends EventEmitter<{
           // 从这里到 sendNow 没有 await：换下去的会话一定等得到这一轮的结束（见 endIsolatedRun）
           this.parkChatSession(key, task.runId);
         }
-        this.sendNow(key, task ? input : this.withTaskResults(key, input), task ?? null, { id: shown.id, queued: shown.queued });
+        this.sendNow(key, task ? input : this.withTaskResults(key, input), task ?? null, { id: shown.id, queued: shown.queued, origin });
       } finally {
         pendingInputs.delete(shown.id);
         if (!pendingInputs.size) this.pendingInputs.delete(key);
@@ -1575,10 +1582,10 @@ class Hub extends EventEmitter<{
   }
 
   /** msg：页面上那条消息的编号和收到时是否排队（见 send 里的 shown） */
-  private sendNow(key: string, input: UserInput, tag: TaskTurn | null, msg: { id: string; queued: boolean }): void {
+  private sendNow(key: string, input: UserInput, tag: TaskTurn | null, msg: { id: string; queued: boolean; origin?: Origin }): void {
     const fail = (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
-      this.emitEvent(key, { type: "error", message });
+      this.emitEvent(key, { type: "error", message, ...(msg.origin ? { origin: msg.origin } : {}) });
       if (tag) this.emit("task", { ...tag, key, status: "error", text: message });
     };
     let session: AgentSession;
@@ -2229,7 +2236,7 @@ class Hub extends EventEmitter<{
     tags.push(null);
     this.turnTags.set(key, tags);
     const fifo = this.turnFifo.get(key) ?? [];
-    fifo.push({ id, input: { text: shown, attachments: [], id }, queued: false });
+    fifo.push({ id, input: { text: shown, attachments: [], id }, queued: false, origin: { channel: "voice", channelId: "voice", name: "语音" } });
     this.turnFifo.set(key, fifo);
   }
 

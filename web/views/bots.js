@@ -641,7 +641,7 @@ function renderDrawerShell() {
   const bot = D.detail?.bot?.id === D.botId ? D.detail.bot : findPersonalBot(D.botId);
   fill(
     ui.botDrawerHead,
-    bot ? renderBotAvatar(bot, "drawer") : null,
+    bot ? renderBotAvatar(bot, "in-drawer") : null,
     h("span", { class: "bot-drawer-title" }, bot?.name ?? "Bot 设置"),
     h("button", { class: "icon-btn", title: "刷新", onclick: () => D.botId && void loadDetail(D.botId) }, icon("refresh")),
     h("button", { class: "icon-btn", title: "关闭", onclick: closeBotDrawer }, icon("x")),

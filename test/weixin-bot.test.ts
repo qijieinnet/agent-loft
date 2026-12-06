@@ -649,8 +649,15 @@ test("微信 ClawBot 绑定个人/共享 Bot、/bot 切换、/detach 退回与�
   assert.equal(accounts.getWeixinAccount(admin.id)?.boundConvKey, personal.mainConvKey);
 
   before = sends().length;
+  const resultOrigins: Array<string | undefined> = [];
+  const onBotEv = (env: { key: string; ev: { type: string; origin?: { channel: string } } }) => {
+    if (env.key === personal.mainConvKey && env.ev.type === "result") resultOrigins.push(env.ev.origin?.channel);
+  };
+  hub.on("event", onBotEv);
   say("核对本月报销");
   await until(() => sentTexts().slice(before).some((t) => t === "收到：核对本月报销"), "个人 Bot 回复");
+  hub.off("event", onBotEv);
+  assert.deepEqual(resultOrigins, ["weixin"], "微信发给 Bot 的回复事件应带有 weixin origin");
   assert.ok(hub.conversation(personal.mainConvKey)?.perAgent.claude?.sessionId, "消息应进入个人 Bot 主对话");
 
   // 绑定 Bot 时不允许直接 /expert 换专家

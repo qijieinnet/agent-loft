@@ -115,7 +115,7 @@ function expertAvatarButton(c) {
         if (e.pointerType === "mouse") scheduleCardClose();
       },
     },
-    bot ? renderBotAvatar(bot, "topbar") : expertIcon(convExpert(c)),
+    bot ? renderBotAvatar(bot, "in-topbar") : expertIcon(convExpert(c)),
   );
   return btn;
 }

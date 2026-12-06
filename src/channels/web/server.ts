@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { config, onConfigChange } from "../../core/config.js";
 import { parseCommand } from "../../core/commands.js";
-import { GLOBAL_ALWAYS_DENIED, hub, type EventEnvelope } from "../../core/hub.js";
+import { GLOBAL_ALWAYS_DENIED, hub, type EventEnvelope, type Origin } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
 import { weixinEvents } from "../weixin/events.js";
 import { getConversation, updateConversation } from "../../core/store.js";
@@ -444,9 +444,20 @@ function convName(key: string): string {
   return conv.title?.trim() || hub.label(conv.agent);
 }
 
-/** 只提醒 Web 自己的会话：飞书会话的动静飞书已经会提醒 */
+/** 只提醒 Web 自己的会话，且只提醒 Web / 语音 / 定时发送发起的轮次：微信、飞书或后台触发的动静留在原渠道 */
 function isWebConv(key: string): boolean {
   return getConversation(key)?.channel === "web";
+}
+
+export function shouldNotifyWeb(key: string, origin?: Origin): boolean {
+  if (origin?.channel === "task") {
+    const task = findTask(origin.channelId);
+    return task ? taskPush(task).includes("web") : isWebConv(key);
+  }
+  if (!origin) return isWebConv(key);
+  if (origin.channel === "web" || origin.channel === "voice") return true;
+  if (origin.channel === "schedule") return isWebConv(key);
+  return false;
 }
 
 type Notice = { title: string; body: string; tag: string };
@@ -457,11 +468,6 @@ type Notice = { title: string; body: string; tag: string };
  *     （它知道自己是不是正看着这条会话）。普通网页忽略。
  *   - Web Push：只在没有页面正看着这条会话时推，并跳过应用正在前台的设备。
  */
-function notify(key: string, notice: Notice): void {
-  if (!isWebConv(key)) return;
-  deliverNotice(key, notice);
-}
-
 function deliverNotice(key: string, notice: Notice): void {
   for (const client of clients) if (canSeeKey(client.user, key)) send(client, { t: "notice", key, ...notice });
   if (!hasSubscriptions() || watching(key)) return;
@@ -484,7 +490,8 @@ function pushEvent(env: EventEnvelope): void {
   if (ev.type === "result" && ev.silent) return;
   // 定时任务的结果按任务选的推送渠道：没选 Web 就不推；选了的话发到飞书 / 微信对话里的也推
   const task = ev.type === "result" && ev.task ? findTask(ev.task.id) : undefined;
-  if (task ? !taskPush(task).includes("web") : !isWebConv(env.key)) return;
+  const origin = ev.origin ?? hub.currentTurnOrigin(env.key);
+  if (task ? !taskPush(task).includes("web") : !shouldNotifyWeb(env.key, origin)) return;
   const name = convName(env.key);
   const payload =
     ev.type === "result"
@@ -496,13 +503,13 @@ function pushEvent(env: EventEnvelope): void {
 }
 
 function pushInteraction(i: Interaction): void {
-  if (!isWebConv(i.convKey)) return;
+  if (!shouldNotifyWeb(i.convKey, hub.currentTurnOrigin(i.convKey))) return;
   const name = convName(i.convKey);
   const payload =
     i.spec.kind === "approval"
       ? { title: `${name} · 需要授权`, body: plainPreview(i.spec.title) }
       : { title: `${name} · 有问题要你回答`, body: plainPreview(i.spec.questions[0]?.question ?? i.spec.title) };
-  notify(i.convKey, { ...payload, tag: `ix:${i.id}` });
+  deliverNotice(i.convKey, { ...payload, tag: `ix:${i.id}` });
 }
 
 const BY = "已在 Web 处理";

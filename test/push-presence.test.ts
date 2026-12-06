@@ -12,9 +12,11 @@ process.env.AGENT_LOFT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aim-push-pr
 const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
 const { createUser } = await import("../src/core/users.js");
 const { createSession } = await import("../src/channels/web/auth.js");
-const { startWeb, stopWeb } = await import("../src/channels/web/server.js");
+const { startWeb, stopWeb, shouldNotifyWeb } = await import("../src/channels/web/server.js");
 const { addSubscription } = await import("../src/channels/web/push.js");
 const { hub } = await import("../src/core/hub.js");
+const { interactions } = await import("../src/core/interactions.js");
+const { weixinEvents } = await import("../src/channels/weixin/events.js");
 const { updateConversation, getConversation } = await import("../src/core/store.js");
 loadConfig();
 
@@ -121,4 +123,124 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
   ws.close();
   await once(ws, "close");
   assert.deepEqual(await notify(), [phone, tablet], "断开后不再免打扰");
+});
+
+test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向 Web 推送，Web 发起与兜底告警照常提醒", { timeout: 15000 }, async (t) => {
+  const { connect } = await serverFixture(t);
+  const alice = createUser({ name: "bot-owner", password: "password-1" });
+  const endpoint = "https://web.push.apple.com/bot-owner-phone";
+  const ua = crypto.createECDH("prime256v1");
+  ua.generateKeys();
+  addSubscription(
+    { endpoint, keys: { p256dh: ua.getPublicKey().toString("base64url"), auth: crypto.randomBytes(16).toString("base64url") } },
+    "",
+    alice.id,
+  );
+  const pushed: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    pushed.push(String(url));
+    return new Response(null, { status: 201 });
+  });
+
+  const botKey = "web:bot-main-origin";
+  const wxKey = `weixin:${alice.id}`;
+  hub.ensure({ key: botKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
+  hub.ensure({ key: wxKey, channel: "weixin", channelId: alice.id, defaultAgent: "claude", owner: alice.id });
+
+  const ws = await connect(alice.id);
+  const notices: Array<{ key: string; title: string; body: string }> = [];
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString()) as { t: string; key?: string; title?: string; body?: string };
+    if (msg.t === "notice" && msg.key) notices.push({ key: msg.key, title: msg.title ?? "", body: msg.body ?? "" });
+  });
+  async function flush() {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const pong = new Promise<void>((resolve) => {
+      const onMsg = (raw: Buffer) => {
+        if (JSON.parse(raw.toString()).t !== "pong") return;
+        ws.off("message", onMsg);
+        resolve();
+      };
+      ws.on("message", onMsg);
+    });
+    ws.send(JSON.stringify({ t: "ping" }));
+    await pong;
+  }
+
+  // 1. 微信 / 飞书 / Bot 后台触发发到 Bot（channel: "web"）会话：回复、报错都不推 Web
+  hub.emit("event", {
+    key: botKey,
+    seq: 1,
+    ts: Date.now(),
+    ev: { type: "result", text: "微信回复", footer: "", at: Date.now(), origin: { channel: "weixin", channelId: alice.id, name: "微信" } },
+  });
+  hub.emit("event", {
+    key: botKey,
+    seq: 2,
+    ts: Date.now(),
+    ev: { type: "error", message: "微信报错", origin: { channel: "weixin", channelId: alice.id, name: "微信" } },
+  });
+  hub.emit("event", {
+    key: botKey,
+    seq: 3,
+    ts: Date.now(),
+    ev: { type: "result", text: "飞书回复", footer: "", at: Date.now(), origin: { channel: "feishu", channelId: "fs1", name: "飞书" } },
+  });
+  hub.emit("event", {
+    key: botKey,
+    seq: 4,
+    ts: Date.now(),
+    ev: { type: "result", text: "后台巡检", footer: "", at: Date.now(), origin: { channel: "bot-trigger", channelId: "hb", name: "Bot 巡检" } },
+  });
+  await flush();
+  assert.equal(notices.length, 0, "微信/飞书/后台触发不应向 Web 发送 notice");
+  assert.equal(pushed.length, 0, "微信/飞书/后台触发不应向 Web 发送 Push");
+
+  // 2. 微信发起的轮次中弹出的授权卡，也不应推给 Web
+  let activeOrigin: { channel: string; channelId: string; name?: string } | undefined = { channel: "weixin", channelId: alice.id, name: "微信" };
+  t.mock.method(hub, "currentTurnOrigin", () => activeOrigin);
+  void interactions.create(botKey, { kind: "approval", title: "执行命令", detail: "ls" }, 60_000);
+  const wxApproval = interactions.listPending(botKey)[0]!;
+  await flush();
+  assert.equal(notices.length, 0, "微信发起轮次的授权请求不应推送到 Web");
+  assert.equal(pushed.length, 0);
+  interactions.decide(wxApproval.id, "deny", "test");
+
+  // 3. Web 发起的轮次：回复与授权卡都照常推送到 Web
+  activeOrigin = { channel: "web", channelId: "web", name: "Web" };
+  hub.emit("event", {
+    key: botKey,
+    seq: 5,
+    ts: Date.now(),
+    ev: { type: "result", text: "网页回复", footer: "", at: Date.now(), origin: activeOrigin },
+  });
+  void interactions.create(botKey, { kind: "approval", title: "读取文件", detail: "a.txt" }, 60_000);
+  const webApproval = interactions.listPending(botKey)[0]!;
+  await flush();
+  assert.equal(notices.length, 2, "Web 发起的回复和授权请求应推送到 Web");
+  assert.ok(notices.some((n) => n.body.includes("网页回复")));
+  assert.ok(notices.some((n) => n.title.includes("需要授权")));
+  assert.ok(pushed.length >= 2);
+  interactions.decide(webApproval.id, "deny", "test");
+
+  // 4. 在微信会话里通过 Web 发消息，回复也应提醒 Web；微信投递失败告警同样保留
+  notices.length = 0;
+  pushed.length = 0;
+  hub.emit("event", {
+    key: wxKey,
+    seq: 1,
+    ts: Date.now(),
+    ev: { type: "result", text: "从网页问微信会话", footer: "", at: Date.now(), origin: { channel: "web", channelId: "web", name: "Web" } },
+  });
+  weixinEvents.emit("undelivered", { key: wxKey, userId: alice.id, body: "发送失败兜底" });
+  await flush();
+  assert.equal(notices.length, 2);
+  assert.ok(notices.some((n) => n.body.includes("从网页问微信会话")));
+  assert.ok(notices.some((n) => n.title.includes("微信 · 消息没发出去")));
+
+  // 5. shouldNotifyWeb 边界检查
+  assert.equal(shouldNotifyWeb(botKey, { channel: "voice", channelId: "voice" }), true);
+  assert.equal(shouldNotifyWeb(botKey, { channel: "schedule", channelId: "schedule" }), true);
+  assert.equal(shouldNotifyWeb(wxKey, { channel: "weixin", channelId: alice.id }), false);
+  assert.equal(shouldNotifyWeb(botKey, { channel: "weixin", channelId: alice.id }), false);
 });

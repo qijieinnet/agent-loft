@@ -83,54 +83,56 @@
 }
 
 /* 抽屉顶栏里的 Bot 头像 */
-.bot-avatar.drawer {
+.bot-avatar.in-drawer {
   width: 22px;
   height: 22px;
 }
-.bot-avatar.drawer.is-emoji,
-.bot-avatar.drawer .expert-emoji {
+.bot-avatar.in-drawer.is-emoji,
+.bot-avatar.in-drawer .expert-emoji {
   font-size: 18px;
 }
-.bot-avatar.drawer .agent-icon,
-.bot-avatar.drawer svg,
-.bot-avatar.drawer .expert-avatar,
-.bot-avatar.drawer .expert-avatar img {
+.bot-avatar.in-drawer .agent-icon,
+.bot-avatar.in-drawer svg,
+.bot-avatar.in-drawer .expert-avatar,
+.bot-avatar.in-drawer .expert-avatar img {
   width: 20px;
   height: 20px;
 }
 
-/* 顶栏按钮里的 Bot 头像：与 .topbar .conv-expert-icon 的专家头像尺寸一致 */
-.topbar .conv-expert-icon .bot-avatar.topbar {
+/* 顶栏按钮里的 Bot 头像：与 .topbar .conv-expert-icon 的专家头像尺寸一致（切勿使用 .topbar 避免撞名顶栏样式） */
+.topbar .conv-expert-icon .bot-avatar.in-topbar {
   width: 18px;
   height: 18px;
 }
-.topbar .conv-expert-icon .bot-avatar.topbar.is-img,
-.topbar .conv-expert-icon .bot-avatar.topbar.is-img img,
-.topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar,
-.topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar img {
+.topbar .conv-expert-icon .bot-avatar.in-topbar.is-img,
+.topbar .conv-expert-icon .bot-avatar.in-topbar.is-img img,
+.topbar .conv-expert-icon .bot-avatar.in-topbar .expert-avatar,
+.topbar .conv-expert-icon .bot-avatar.in-topbar .expert-avatar img {
   width: 28px;
   height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
 }
-.topbar .conv-expert-icon .bot-avatar.topbar.is-emoji,
-.topbar .conv-expert-icon .bot-avatar.topbar .expert-emoji {
+.topbar .conv-expert-icon .bot-avatar.in-topbar.is-emoji,
+.topbar .conv-expert-icon .bot-avatar.in-topbar .expert-emoji {
   width: auto;
   height: auto;
   font-size: 18px;
 }
 @media (min-width: 769px) {
-  .topbar .conv-expert-icon .bot-avatar.topbar {
+  .topbar .conv-expert-icon .bot-avatar.in-topbar {
     width: 15px;
     height: 15px;
   }
-  .topbar .conv-expert-icon .bot-avatar.topbar.is-img,
-  .topbar .conv-expert-icon .bot-avatar.topbar.is-img img,
-  .topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar,
-  .topbar .conv-expert-icon .bot-avatar.topbar .expert-avatar img {
+  .topbar .conv-expert-icon .bot-avatar.in-topbar.is-img,
+  .topbar .conv-expert-icon .bot-avatar.in-topbar.is-img img,
+  .topbar .conv-expert-icon .bot-avatar.in-topbar .expert-avatar,
+  .topbar .conv-expert-icon .bot-avatar.in-topbar .expert-avatar img {
     width: 18px;
     height: 18px;
   }
-  .topbar .conv-expert-icon .bot-avatar.topbar.is-emoji,
-  .topbar .conv-expert-icon .bot-avatar.topbar .expert-emoji {
+  .topbar .conv-expert-icon .bot-avatar.in-topbar.is-emoji,
+  .topbar .conv-expert-icon .bot-avatar.in-topbar .expert-emoji {
     font-size: 15px;
   }
 }
@@ -140,6 +142,7 @@
   width: 40px;
   height: 40px;
   border-radius: 50%;
+  overflow: hidden;
   background: var(--bg-soft);
 }
 .bot-avatar.ec-avatar.is-img img,
@@ -147,6 +150,8 @@
 .bot-avatar.ec-avatar .expert-avatar img {
   width: 40px;
   height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
 }
 .bot-avatar.ec-avatar.is-emoji,
 .bot-avatar.ec-avatar .expert-emoji {

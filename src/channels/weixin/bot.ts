@@ -11,7 +11,7 @@ import type { SavedAttachment } from "../../core/types.js";
 import { canAccessBotConv, ensureMemberDmConv, getBotForUser } from "../../core/bots.js";
 import { config } from "../../core/config.js";
 import { Dedup } from "../../core/dedup.js";
-import { hub, type EventEnvelope } from "../../core/hub.js";
+import { hub, type EventEnvelope, type Origin } from "../../core/hub.js";
 import { parseCommand } from "../../core/commands.js";
 import { interactions, unansweredCount, type Interaction } from "../../core/interactions.js";
 import { assistantSessionOwner, getConversation, sessionOwner } from "../../core/store.js";
@@ -542,9 +542,14 @@ export class WeixinBot {
     }
   }
 
+  private isOwnOrigin(origin?: Origin): boolean {
+    if (!origin) return this.lastOrigin !== "other";
+    return origin.channel === "weixin" && origin.channelId === this.account.userId;
+  }
+
   /** 非本人微信发起的这一轮（Web / 飞书 / 共享 Bot 其他成员），不打扰微信 */
   private showNextPrompt(): void {
-    if (this.shown || this.lastOrigin === "other") return;
+    if (this.shown || !this.isOwnOrigin(hub.currentTurnOrigin(this.key))) return;
     const next = interactions.listPending(this.key).sort((a, b) => a.createdAt - b.createdAt)[0];
     if (next) this.showPrompt(next);
   }
@@ -579,17 +584,17 @@ export class WeixinBot {
         void this.stopTyping();
         if (ev.silent) return;
         // 非本人微信说的话（Web、飞书或共享 Bot 其他成员），回复留在原渠道；定时任务的结果要发过来
-        if (this.lastOrigin === "other" && !ev.task) return;
+        if (!this.isOwnOrigin(ev.origin) && !ev.task) return;
         const body = ev.task ? `⏰ ${ev.task.title}\n\n${ev.text}` : ev.text;
         if (body.trim()) this.reply(body);
         return;
       }
       case "error":
         void this.stopTyping();
-        if (this.lastOrigin !== "other") this.say(ev.message);
+        if (this.isOwnOrigin(ev.origin)) this.say(ev.message);
         return;
       case "notice":
-        if (!this.ownNotice && this.lastOrigin !== "other") this.notice(ev.text);
+        if (!this.ownNotice && this.isOwnOrigin(hub.currentTurnOrigin(this.key))) this.notice(ev.text);
         return;
       case "state":
         if (!ev.busy) void this.stopTyping();
