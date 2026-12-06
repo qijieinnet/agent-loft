@@ -41,6 +41,8 @@ import { addMemoryEntry, listBotMemoryItems, removeMemoryItem } from "../../core
 import { getConversation } from "../../core/store.js";
 import { pushOptions } from "../../core/tasks.js";
 import { getUser, type User } from "../../core/users.js";
+import { getWeixinAccount } from "../../core/weixin-accounts.js";
+import { resolveWeixinBoundBot } from "../weixin/conversation.js";
 import { HttpError, readJsonBody, sendJson } from "./http.js";
 
 function mapErr(err: unknown): never {
@@ -203,6 +205,15 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     const boundFeishuBots = config()
       .feishu.bots.filter((fb) => fb.boundBotId === bot.id)
       .map((fb) => ({ id: fb.id, name: fb.name, enabled: fb.enabled }));
+    const wxAcc = getWeixinAccount(user.id);
+    const wxResolved = wxAcc ? resolveWeixinBoundBot(user.id) : { state: "none" as const };
+    const weixinBinding = {
+      linked: !!wxAcc,
+      bound: (wxResolved.state === "ok" || wxResolved.state === "unavailable") && wxResolved.bot.id === bot.id,
+      ...(wxResolved.state === "ok" || wxResolved.state === "unavailable"
+        ? { boundBotId: wxResolved.bot.id, boundBotName: wxResolved.bot.name, boundConvKey: wxResolved.convKey }
+        : {}),
+    };
     sendJson(res, 200, {
       bot: summary,
       tasks,
@@ -210,6 +221,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       events,
       memories,
       boundFeishuBots,
+      weixinBinding,
       shareableUsers: shareableUsersForBot(user.id, bot.id),
       pushOptions: pushOptions(user.id),
       isAdmin: user.role === "admin",

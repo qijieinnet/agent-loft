@@ -46,8 +46,7 @@ export function syncBotRolloverHint(conv) {
   }
   existing?.remove();
   const rollBtn = h("button", {
-    class: "btn primary",
-    style: "font-size:12px;padding:3px 9px",
+    class: "btn primary small",
     onclick: async () => {
       rollBtn.disabled = true;
       try {
@@ -62,8 +61,7 @@ export function syncBotRolloverHint(conv) {
     },
   }, "立即滚存");
   const skipBtn = h("button", {
-    class: "btn ghost",
-    style: "font-size:12px;padding:3px 8px",
+    class: "btn ghost small",
     onclick: () => {
       dismissedRollover.add(tag);
       banner.remove();
@@ -148,11 +146,10 @@ function createAvatarControl(initialValue, disabled = false) {
       toast(err.message);
     }
   };
-  const uploadBtn = h("button", { type: "button", class: "btn", style: "font-size:12px;padding:4px 8px", disabled, onclick: () => fileIn.click() }, "上传图片");
+  const uploadBtn = h("button", { type: "button", class: "btn small", disabled, onclick: () => fileIn.click() }, "上传图片");
   const clearBtn = h("button", {
     type: "button",
-    class: "btn ghost",
-    style: "font-size:12px;padding:4px 8px",
+    class: "btn ghost small",
     disabled,
     onclick: () => {
       value = "";
@@ -275,6 +272,7 @@ export function renderBotSidebarSection({ open, status }) {
         },
       },
       icon("plus"),
+      h("span", {}, "新建"),
     ),
   );
 
@@ -291,8 +289,7 @@ export function renderBotSidebarSection({ open, status }) {
       h(
         "div",
         { class: "bot-empty" },
-        h("span", {}, "还没有常驻 Bot"),
-        h("button", { class: "btn ghost", style: "padding:2px 8px;font-size:12px", onclick: openCreateBotModal }, "添加"),
+        h("span", {}, "还没有常驻 Bot，点右上角新建"),
       ),
     );
   } else {
@@ -305,7 +302,7 @@ export function renderBotSidebarSection({ open, status }) {
         { class: "bot-contact-wrap", "data-personal-bot": bot.id },
         h(
           "div",
-          { class: "bot-contact-row" },
+          { class: `bot-contact-row${isCurrentBot ? " active" : ""}` },
           h(
             "button",
             {
@@ -413,7 +410,7 @@ export function botTopbarControls(conv) {
       ),
     );
     if (inShared) {
-      out.push(h("span", { class: "top-bot-privacy", title: "共享对话仅使用 Bot 共享记忆与状态本，绝不注入任何人的个人隐私记忆" }, "共享 · 无个人记忆"));
+      out.push(h("span", { class: "top-bot-privacy", title: "共享对话仅使用 Bot 共享记忆与状态本，绝不注入任何人的个人隐私记忆" }, "共享 · 无私密记忆"));
     }
   }
   out.push(
@@ -422,10 +419,11 @@ export function botTopbarControls(conv) {
       {
         class: `top-bot-btn${bot.unavailable ? " warn" : ""}${isBotDrawerOpen() && D.botId === bot.id ? " active" : ""}`,
         title: bot.unavailable ? `Bot 当前不可用：${bot.unavailable}` : "打开 Bot 面板（状态本、任务、事件监听、记忆、成员）",
+        "aria-label": bot.unavailable ? `Bot 需修复：${bot.unavailable}` : "Bot 面板",
         onclick: () => toggleBotDrawer(bot.id),
       },
       icon("gear"),
-      h("span", {}, bot.unavailable ? "⚠️ 需修复" : "Bot 面板"),
+      h("span", { class: "top-bot-btn-label" }, bot.unavailable ? "需修复" : "Bot 面板"),
     ),
   );
   return out;
@@ -475,45 +473,50 @@ export function openCreateBotModal() {
   const soulInput = h("textarea", { rows: 4, maxlength: "4000", placeholder: "补充这个人设的职责、沟通风格和主动提醒边界（可选）" });
   const primaryCheck = h("input", { type: "checkbox" });
 
+  const presetChips = [];
   const presetBar = h(
     "div",
     { class: "bot-field" },
-    h("span", {}, "快速套用场景模板（可一键填充后再微调）"),
+    h("span", {}, "快速套用场景模板（可选，填充后可自由修改）"),
     h(
       "div",
       { class: "bot-presets" },
-      BOT_TEMPLATES.map((tpl) =>
-        h(
+      BOT_TEMPLATES.map((tpl) => {
+        const chip = h(
           "button",
           {
             type: "button",
             class: "bot-preset-chip",
             onclick: () => {
+              for (const el of presetChips) el.classList.toggle("active", el === chip);
               nameInput.value = tpl.name;
               avatarCtrl.setEmoji(tpl.avatar);
               soulInput.value = tpl.soul;
             },
           },
           `${tpl.avatar} ${tpl.name}`,
-        ),
-      ),
+        );
+        presetChips.push(chip);
+        return chip;
+      }),
     ),
   );
 
   const body = h(
     "div",
-    { class: "modal-body", style: "display:flex;flex-direction:column;gap:12px" },
+    { class: "modal-body" },
     presetBar,
     h("label", { class: "bot-field" }, h("span", {}, "绑定专家（决定引擎、权限上限与工具）"), expertSel),
     h("label", { class: "bot-field" }, h("span", {}, "Bot 名称"), nameInput),
     h("div", { class: "bot-field" }, h("span", {}, "头像（Emoji 或上传图片）"), avatarCtrl.el),
     h("label", { class: "bot-field" }, h("span", {}, "补充人设与职责（Soul）"), soulInput),
-    h("label", { class: "bot-check" }, primaryCheck, h("span", {}, "设为主 Bot（Primary Bot，方便作为总控入口）")),
+    h("label", { class: "bot-check" }, primaryCheck, h("span", {}, "设为主 Bot（便于统筹调度其他 Bot 协作）")),
   );
 
   const submit = h("button", { class: "btn primary" }, "创建 Bot");
   const close = modal({
-    title: "新建个人 Bot",
+    title: "新建 Bot",
+    className: "bot-modal",
     body,
     foot: h("div", { class: "modal-foot" }, h("button", { class: "btn ghost", onclick: () => close() }, "取消"), submit),
   });
@@ -535,7 +538,8 @@ export function openCreateBotModal() {
       await reloadPersonalBots();
       closeSide();
       await openConversation(bot.defaultConvKey);
-      openBotDrawer(bot.id, "overview");
+      // 桌面端顺手打开右侧概览面板；移动端直接留在新对话方便立即开聊
+      if (matchMedia("(min-width: 769px)").matches) openBotDrawer(bot.id, "overview");
       toast(`已创建 Bot「${bot.name}」`);
     } catch (err) {
       toast(`创建失败：${err.message}`);
@@ -621,11 +625,11 @@ async function loadDetail(botId) {
 }
 
 const TABS = [
-  ["overview", "概览与状态本"],
+  ["overview", "概览"],
   ["tasks", "任务"],
-  ["triggers", "事件监听"],
-  ["memory", "记忆与通知"],
-  ["members", "成员共享"],
+  ["triggers", "监听"],
+  ["memory", "通知与记忆"],
+  ["members", "成员"],
 ];
 
 function renderDrawerShell() {
@@ -662,7 +666,7 @@ function renderDrawerShell() {
 function renderDrawerBody() {
   if (!ui.botDrawerBody) return;
   if (!D.detail || D.detail.bot?.id !== D.botId) {
-    fill(ui.botDrawerBody, h("p", { style: "color:var(--muted);font-size:13px" }, D.loading ? "加载中…" : "暂无数据"));
+    fill(ui.botDrawerBody, h("p", { class: "bot-muted", style: { margin: "4px 2px" } }, D.loading ? "加载中…" : "暂无数据"));
     return;
   }
   if (D.tab === "overview") return renderOverviewTab(D.detail);
@@ -674,7 +678,7 @@ function renderDrawerBody() {
 
 // ---------- Tab 1: 概览、Notebook、滚存、Heartbeat 与基本配置 ----------
 
-function renderOverviewTab({ bot, boundFeishuBots }) {
+function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   const parts = [];
   if (bot.unavailable) {
     parts.push(h("div", { class: "bot-alert" }, `⚠️ ${bot.unavailable}`));
@@ -688,15 +692,18 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
       h("span", { class: "bot-stats-pill" }, `定时任务 ${bot.taskCount}`),
       h("span", { class: "bot-stats-pill" }, `事件监听 ${bot.triggerCount}`),
       (boundFeishuBots ?? []).length
-        ? h("span", { class: "bot-stats-pill" }, `飞书专属：${boundFeishuBots.map((b) => b.name).join("、")}`)
+        ? h("span", { class: "bot-stats-pill accent" }, `飞书专属：${boundFeishuBots.map((b) => b.name).join("、")}`)
+        : null,
+      weixinBinding?.bound
+        ? h("span", { class: "bot-stats-pill accent" }, "微信 ClawBot 已绑定")
         : null,
     ),
   );
 
   // 工作状态本（Notebook）—— 所有成员可查看和协同编辑
-  const nbArea = h("textarea", { rows: 6, maxlength: "4000", placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文（Bot 和你都能直接读写）…" });
+  const nbArea = h("textarea", { rows: 5, maxlength: "4000", placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文（Bot 和你都能直接读写）…" });
   nbArea.value = bot.notebook?.content ?? "";
-  const nbSave = h("button", { class: "btn primary", style: "font-size:12px" }, "保存状态本");
+  const nbSave = h("button", { class: "btn primary small" }, "保存状态本");
   nbSave.onclick = async () => {
     nbSave.disabled = true;
     try {
@@ -713,7 +720,7 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
       nbSave.disabled = false;
     }
   };
-  const rolloverBtn = h("button", { class: "btn", style: "font-size:12px", title: "保留聊天记录与状态本，开启全新上下文窗口以节省 Token" }, "开启新话题（滚存）");
+  const rolloverBtn = h("button", { class: "btn small", title: "保留聊天记录与状态本，开启全新上下文窗口以节省 Token" }, "开启新话题");
   rolloverBtn.onclick = async () => {
     const ok = await confirmDialog({
       title: "开启新话题（无感滚存上下文）？",
@@ -747,7 +754,7 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
     ),
   );
 
-  // 基础身份与 Heartbeat 配置（Owner 可编辑，Member 只读）
+  // 基础身份配置（Owner 可编辑，Member 只读）
   const choices = expertChoices();
   const nameIn = h("input", { type: "text", value: bot.name, maxlength: "40", disabled: !bot.isOwner });
   const editAvatar = createAvatarControl(bot.avatar ?? "", !bot.isOwner);
@@ -760,6 +767,45 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
   soulArea.value = bot.soul ?? "";
   const primaryCb = h("input", { type: "checkbox", checked: !!bot.isPrimary, disabled: !bot.isOwner });
 
+  const saveIdentity = h("button", { class: "btn primary small" }, "保存身份设置");
+  saveIdentity.onclick = async () => {
+    saveIdentity.disabled = true;
+    try {
+      await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
+        body: {
+          name: nameIn.value.trim(),
+          ...(editAvatar.isDirty() ? { avatar: editAvatar.getValue() || null } : {}),
+          expertId: expertSel.value,
+          soul: soulArea.value,
+          isPrimary: primaryCb.checked,
+        },
+      });
+      toast("身份设置已保存");
+      await reloadPersonalBots();
+      await loadDetail(bot.id);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      saveIdentity.disabled = false;
+    }
+  };
+
+  parts.push(
+    h(
+      "section",
+      { class: "bot-card" },
+      h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "身份与人设")),
+      h("label", { class: "bot-field" }, h("span", {}, "名称"), nameIn),
+      h("div", { class: "bot-field" }, h("span", {}, "头像（Emoji 或图片）"), editAvatar.el),
+      h("label", { class: "bot-field" }, h("span", {}, "绑定专家"), expertSel),
+      h("label", { class: "bot-field" }, h("span", {}, "补充人设（Soul）"), soulArea),
+      h("label", { class: "bot-check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
+      bot.isOwner ? h("div", { class: "bot-row" }, saveIdentity) : h("small", {}, "仅 Bot 所有者可修改身份与人设"),
+    ),
+  );
+
+  // 后台巡检与低成本 Scout 模型（Owner 可编辑，Heartbeat 勾选时才展开详细项）
   const enabledAgents = S.agents.filter((a) => a.enabled);
   const scoutAgentSel = h(
     "select",
@@ -783,19 +829,21 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
   const hbInterval = h("input", { type: "number", min: "15", max: "1440", value: String(bot.heartbeat?.intervalMin ?? 60), disabled: !bot.isOwner });
   const hbPrompt = h("textarea", { rows: 2, maxlength: "1000", disabled: !bot.isOwner, placeholder: "可选巡检重点，如：检查是否有逾期未闭环的事项" });
   hbPrompt.value = bot.heartbeat?.prompt ?? "";
+  const hbExtra = h(
+    "div",
+    { class: "bot-stack", hidden: !hbEnabled.checked },
+    h("label", { class: "bot-field" }, h("span", {}, "巡检间隔（分钟，15–1440）"), hbInterval),
+    h("label", { class: "bot-field" }, h("span", {}, "巡检附加要求"), hbPrompt),
+  );
+  hbEnabled.onchange = () => { hbExtra.hidden = !hbEnabled.checked; };
 
-  const saveProfile = h("button", { class: "btn primary", style: "font-size:12px" }, "保存设置");
-  saveProfile.onclick = async () => {
-    saveProfile.disabled = true;
+  const saveRunner = h("button", { class: "btn primary small" }, "保存巡检设置");
+  saveRunner.onclick = async () => {
+    saveRunner.disabled = true;
     try {
       await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
         body: {
-          name: nameIn.value.trim(),
-          ...(editAvatar.isDirty() ? { avatar: editAvatar.getValue() || null } : {}),
-          expertId: expertSel.value,
-          soul: soulArea.value,
-          isPrimary: primaryCb.checked,
           scoutAgent: scoutAgentSel.value || null,
           scoutModel: scoutModelIn.value.trim() || null,
           heartbeat: {
@@ -805,32 +853,13 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
           },
         },
       });
-      toast("Bot 设置已保存");
+      toast("后台巡检设置已保存");
       await reloadPersonalBots();
       await loadDetail(bot.id);
     } catch (err) {
       toast(err.message);
     } finally {
-      saveProfile.disabled = false;
-    }
-  };
-
-  const delBtn = h("button", { class: "btn danger", style: "font-size:12px" }, "删除 Bot");
-  delBtn.onclick = async () => {
-    const ok = await confirmDialog({
-      title: `删除 Bot「${bot.name}」？`,
-      message: "将吊销所有事件监听凭据、清理事件记录并解除共享成员关系；已有聊天记录和定时任务仍会保留。",
-      confirmText: "删除",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
-      closeBotDrawer();
-      await reloadPersonalBots();
-      toast("已删除 Bot");
-    } catch (err) {
-      toast(err.message);
+      saveRunner.disabled = false;
     }
   };
 
@@ -838,29 +867,62 @@ function renderOverviewTab({ bot, boundFeishuBots }) {
     h(
       "section",
       { class: "bot-card" },
-      h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "身份与人设")),
-      h("label", { class: "bot-field" }, h("span", {}, "名称"), nameIn),
-      h("div", { class: "bot-field" }, h("span", {}, "头像（Emoji 或图片）"), editAvatar.el),
-      h("label", { class: "bot-field" }, h("span", {}, "绑定专家"), expertSel),
-      h("label", { class: "bot-field" }, h("span", {}, "补充人设（Soul）"), soulArea),
-      h("label", { class: "bot-check" }, primaryCb, h("span", {}, "设为主 Bot（支持跨 Bot 委托协作）")),
-      h("div", { class: "bot-card-head", style: "margin-top:6px" }, h("span", { class: "bot-card-title" }, "后台巡检与低成本 Scout 模型")),
-      h("label", { class: "bot-field" }, h("span", {}, "Scout 引擎（用于后台事件分析/巡检）"), scoutAgentSel),
+      h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "后台巡检与低成本模型")),
+      h("small", {}, "用于事件分析与周期自主巡检（无新事项时 0 Token 自动跳过）。"),
+      h("label", { class: "bot-field" }, h("span", {}, "Scout 引擎"), scoutAgentSel),
       h("label", { class: "bot-field" }, h("span", {}, "Scout 模型（可选）"), scoutModelIn, scoutDatalist),
-      h("label", { class: "bot-check" }, hbEnabled, h("span", {}, "启用周期自主巡检（Heartbeat，无事项时 0 Token 短路）")),
-      h("label", { class: "bot-field" }, h("span", {}, "巡检间隔（分钟，15–1440）"), hbInterval),
-      h("label", { class: "bot-field" }, h("span", {}, "巡检附加要求"), hbPrompt),
-      bot.isOwner ? h("div", { class: "bot-row" }, saveProfile, h("span", { class: "grow" }), delBtn) : h("small", {}, "仅 Bot 所有者可修改身份与巡检配置"),
+      h("div", { class: "bot-divider" }),
+      h("label", { class: "bot-check" }, hbEnabled, h("span", {}, "启用周期自主巡检（Heartbeat）")),
+      hbExtra,
+      bot.isOwner ? h("div", { class: "bot-row" }, saveRunner) : h("small", {}, "仅 Bot 所有者可修改巡检配置"),
     ),
   );
+
+  if (bot.isOwner) {
+    const delBtn = h("button", { class: "btn danger small" }, "删除 Bot");
+    delBtn.onclick = async () => {
+      const ok = await confirmDialog({
+        title: `删除 Bot「${bot.name}」？`,
+        message: "将吊销所有事件监听凭据、清理事件记录并解除共享成员关系；已有聊天记录和定时任务仍会保留。",
+        confirmText: "删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
+        closeBotDrawer();
+        await reloadPersonalBots();
+        toast("已删除 Bot");
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    parts.push(
+      h(
+        "section",
+        { class: "bot-card danger-zone" },
+        h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "危险操作")),
+        h("small", {}, "删除后无法恢复该 Bot 的监听密钥和共享关系，但历史对话与任务记录会保留。"),
+        h("div", { class: "bot-row" }, delBtn),
+      ),
+    );
+  }
 
   fill(ui.botDrawerBody, ...parts);
 }
 
 // ---------- Tab 2: 例行定时任务（Routines） ----------
 
+const TASK_STATUS_LABEL = {
+  notified: "已通知",
+  silent: "静默完成",
+  error: "执行出错",
+  running: "运行中",
+  interrupted: "已中断",
+};
+
 function renderTasksTab({ bot, tasks }) {
-  const newBtn = h("button", { class: "btn primary", style: "font-size:12px", disabled: !!bot.unavailable }, "新建任务");
+  const newBtn = h("button", { class: "btn primary small", disabled: !!bot.unavailable }, "新建任务");
   newBtn.onclick = () => {
     const targetKey = bot.sharedConvKey && bot.isOwner ? bot.sharedConvKey : bot.defaultConvKey;
     openTaskForm(null, {
@@ -884,16 +946,16 @@ function renderTasksTab({ bot, tasks }) {
       h(
         "div",
         { class: "bot-row" },
-        h("strong", { class: "grow", style: "font-size:13px" }, t.title),
-        h("span", { class: `bot-status-pill${st === "notified" ? " ok" : st === "error" ? " bad" : st === "running" ? " run" : ""}` }, t.enabled ? (st ?? "等待运行") : "已暂停"),
+        h("strong", { class: "grow", style: { fontSize: "13px" } }, t.title),
+        h("span", { class: `bot-status-pill${st === "notified" ? " ok" : st === "error" ? " bad" : st === "running" ? " run" : ""}` }, t.enabled ? (TASK_STATUS_LABEL[st] ?? "等待运行") : "已暂停"),
       ),
-      h("small", { style: "color:var(--muted)" }, t.enabled && t.nextRunAt ? `下次：${new Date(t.nextRunAt).toLocaleString()}` : "已暂停"),
-      last?.preview ? h("small", { style: "color:var(--text)" }, last.preview) : null,
+      h("small", { class: "bot-muted" }, t.enabled && t.nextRunAt ? `下次：${new Date(t.nextRunAt).toLocaleString()}` : "已暂停"),
+      last?.preview ? h("small", { class: "bot-text" }, last.preview) : null,
       h(
         "div",
         { class: "bot-row" },
-        h("button", { class: "btn", style: "font-size:12px;padding:3px 8px", onclick: () => void runTaskById(t.id) }, "立即运行"),
-        h("button", { class: "btn", style: "font-size:12px;padding:3px 8px", onclick: () => void editTaskById(t.id) }, "编辑"),
+        h("button", { class: "btn small", onclick: () => void runTaskById(t.id) }, "立即运行"),
+        h("button", { class: "btn small", onclick: () => void editTaskById(t.id) }, "编辑"),
       ),
     );
   });
@@ -904,7 +966,7 @@ function renderTasksTab({ bot, tasks }) {
       "section",
       { class: "bot-card" },
       h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, `归口任务（${rows.length}）`), newBtn),
-      rows.length ? h("div", { style: "display:flex;flex-direction:column;gap:8px" }, ...rows) : h("small", {}, "还没有交给这个 Bot 的定时任务。也可以直接在对话里对它说「每天早上 9 点帮我检查……」。"),
+      rows.length ? h("div", { class: "bot-stack" }, ...rows) : h("small", {}, "还没有交给这个 Bot 的定时任务。也可以直接在对话里对它说「每天早上 9 点帮我检查……」。"),
     ),
   );
 }
@@ -922,11 +984,12 @@ function showWebhookSecretModal(trigger, secret) {
     },
   }, "复制 curl 示例");
   const close = modal({
-    title: `Webhook 凭据（仅展示这一次）`,
+    title: "Webhook 凭据（仅展示这一次）",
+    className: "bot-modal",
     body: h(
       "div",
-      { class: "modal-body", style: "display:flex;flex-direction:column;gap:10px" },
-      h("p", { style: "font-size:13px;margin:0" }, "服务端只保存密钥哈希，关闭后无法再次查看明文（可随时轮换新密钥）。"),
+      { class: "modal-body" },
+      h("p", { class: "bot-text", style: { margin: "0" } }, "服务端只保存密钥哈希，关闭后无法再次查看明文（可随时轮换新密钥）。"),
       h("div", { class: "bot-secret-box" }, sample),
     ),
     foot: h("div", { class: "modal-foot" }, copyBtn, h("button", { class: "btn ghost", onclick: () => close() }, "我已保存")),
@@ -955,7 +1018,7 @@ function openCreateTriggerModal(bot, isAdminUser) {
     h("option", { value: "normal" }, "普通（遵循安静时段）"),
     h("option", { value: "urgent" }, "紧急（穿透安静时段）"),
   );
-  const extraBox = h("div", { style: "display:flex;flex-direction:column;gap:8px" });
+  const extraBox = h("div", { class: "bot-stack" });
   const urlIn = h("input", { type: "url", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" });
   const intervalIn = h("input", { type: "number", min: "5", max: "1440", value: "30" });
   const cursorIn = h("input", { type: "text", placeholder: "可选 JSON 路径，如 tag_name 或 0.id" });
@@ -970,16 +1033,30 @@ function openCreateTriggerModal(bot, isAdminUser) {
     h("option", { value: "status_changed" }, "状态字段发生变化时"),
   );
   const matchValIn = h("input", { type: "text", placeholder: "如 failed / error" });
+  const matchValField = h("label", { class: "bot-field" }, h("span", {}, "匹配值"), matchValIn);
+  const syncMatchVal = () => {
+    matchValField.hidden = matchOpSel.value !== "equals" && matchOpSel.value !== "not_equals";
+  };
+  matchOpSel.onchange = syncMatchVal;
+  syncMatchVal();
+
   const cooldownIn = h("input", { type: "number", min: "0", max: "86400", value: "60" });
   const onlyFailCb = h("input", { type: "checkbox", checked: true });
-  const analysisIn = h("textarea", { rows: 2, placeholder: "可选：分析模式下的附加指令" });
+  const analysisIn = h("textarea", { rows: 2, placeholder: "可选：AI 分析时的关注重点和输出格式" });
+  const analysisField = h("label", { class: "bot-field" }, h("span", {}, "AI 分析补充说明（可选）"), analysisIn);
+  const syncAnalysisField = () => {
+    analysisField.hidden = modeSel.value !== "analyze_and_notify";
+  };
+  modeSel.onchange = syncAnalysisField;
+  syncAnalysisField();
 
   const renderExtra = () => {
     if (kindSel.value === "webhook") {
+      syncMatchVal();
       fill(
         extraBox,
         h("label", { class: "bot-field" }, h("span", {}, "Zero-LLM 匹配规则（默认读取 JSON 的 status / eventId / message）"), matchOpSel),
-        h("label", { class: "bot-field" }, h("span", {}, "匹配值（equals / not_equals 时生效）"), matchValIn),
+        matchValField,
         h("label", { class: "bot-field" }, h("span", {}, "冷却时间（秒，防重复告警风暴）"), cooldownIn),
       );
     } else if (kindSel.value === "http_poll") {
@@ -998,6 +1075,25 @@ function openCreateTriggerModal(bot, isAdminUser) {
   kindSel.onchange = renderExtra;
   renderExtra();
 
+  const presetChips = [];
+  const makePreset = (label, apply) => {
+    const chip = h(
+      "button",
+      {
+        type: "button",
+        class: "bot-preset-chip",
+        onclick: () => {
+          for (const el of presetChips) el.classList.toggle("active", el === chip);
+          apply();
+          renderExtra();
+          syncAnalysisField();
+        },
+      },
+      label,
+    );
+    presetChips.push(chip);
+    return chip;
+  };
   const triggerPresets = h(
     "div",
     { class: "bot-field" },
@@ -1005,64 +1101,50 @@ function openCreateTriggerModal(bot, isAdminUser) {
     h(
       "div",
       { class: "bot-presets" },
-      h("button", {
-        type: "button",
-        class: "bot-preset-chip",
-        onclick: () => {
-          nameIn.value = "外部备份失败告警";
-          kindSel.value = "webhook";
-          modeSel.value = "analyze_and_notify";
-          sevSel.value = "urgent";
-          matchOpSel.value = "equals";
-          matchValIn.value = "failed";
-          cooldownIn.value = "300";
-          renderExtra();
-        },
-      }, "💾 备份失败告警"),
-      h("button", {
-        type: "button",
-        class: "bot-preset-chip",
-        onclick: () => {
-          nameIn.value = "GitHub 新版本追踪";
-          kindSel.value = "http_poll";
-          modeSel.value = "analyze_and_notify";
-          sevSel.value = "normal";
-          urlIn.value = "https://api.github.com/repos/owner/repo/releases/latest";
-          intervalIn.value = "60";
-          cursorIn.value = "tag_name";
-          renderExtra();
-        },
-      }, "🚀 GitHub Release"),
-      h("button", {
-        type: "button",
-        class: "bot-preset-chip",
-        onclick: () => {
-          nameIn.value = "服务状态变化告警";
-          kindSel.value = "webhook";
-          modeSel.value = "notify_direct";
-          sevSel.value = "urgent";
-          matchOpSel.value = "status_changed";
-          matchValIn.value = "";
-          cooldownIn.value = "60";
-          renderExtra();
-        },
-      }, "📡 状态变化直推"),
+      makePreset("💾 备份失败告警", () => {
+        nameIn.value = "外部备份失败告警";
+        kindSel.value = "webhook";
+        modeSel.value = "analyze_and_notify";
+        sevSel.value = "urgent";
+        matchOpSel.value = "equals";
+        matchValIn.value = "failed";
+        cooldownIn.value = "300";
+      }),
+      makePreset("🚀 GitHub Release", () => {
+        nameIn.value = "GitHub 新版本追踪";
+        kindSel.value = "http_poll";
+        modeSel.value = "analyze_and_notify";
+        sevSel.value = "normal";
+        urlIn.value = "https://api.github.com/repos/owner/repo/releases/latest";
+        intervalIn.value = "60";
+        cursorIn.value = "tag_name";
+      }),
+      makePreset("📡 状态变化直推", () => {
+        nameIn.value = "服务状态变化告警";
+        kindSel.value = "webhook";
+        modeSel.value = "notify_direct";
+        sevSel.value = "urgent";
+        matchOpSel.value = "status_changed";
+        matchValIn.value = "";
+        cooldownIn.value = "60";
+      }),
     ),
   );
 
   const submit = h("button", { class: "btn primary" }, "创建监听");
   const close = modal({
-    title: "新建事件监听（Trigger）",
+    title: "新建事件监听",
+    className: "bot-modal",
     body: h(
       "div",
-      { class: "modal-body", style: "display:flex;flex-direction:column;gap:10px" },
+      { class: "modal-body" },
       triggerPresets,
       h("label", { class: "bot-field" }, h("span", {}, "名称"), nameIn),
       h("label", { class: "bot-field" }, h("span", {}, "事件来源"), kindSel),
       h("label", { class: "bot-field" }, h("span", {}, "响应方式"), modeSel),
       h("label", { class: "bot-field" }, h("span", {}, "提醒级别"), sevSel),
       extraBox,
-      h("label", { class: "bot-field" }, h("span", {}, "AI 分析补充说明（可选）"), analysisIn),
+      analysisField,
     ),
     foot: h("div", { class: "modal-foot" }, h("button", { class: "btn ghost", onclick: () => close() }, "取消"), submit),
   });
@@ -1094,7 +1176,7 @@ function openCreateTriggerModal(bot, isAdminUser) {
 
 function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
   const addBtn = bot.isOwner
-    ? h("button", { class: "btn primary", style: "font-size:12px", onclick: () => openCreateTriggerModal(bot, isAdminUser) }, "添加监听")
+    ? h("button", { class: "btn primary small", onclick: () => openCreateTriggerModal(bot, isAdminUser) }, "添加监听")
     : null;
 
   const KIND_LABEL = { webhook: "Webhook", http_poll: "HTTP 轮询", internal: "内部事件", heartbeat: "巡检" };
@@ -1107,27 +1189,25 @@ function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
       h(
         "div",
         { class: "bot-row" },
-        h("strong", { class: "grow", style: "font-size:13px" }, t.name),
+        h("strong", { class: "grow", style: { fontSize: "13px" } }, t.name),
         h("span", { class: `bot-status-pill${t.enabled ? " ok" : ""}` }, t.enabled ? "启用" : "停用"),
       ),
-      h("small", { style: "color:var(--muted)" }, `${KIND_LABEL[t.kind] ?? t.kind} · ${MODE_LABEL[t.mode] ?? t.mode}${t.severity === "urgent" ? " · 紧急" : ""}`),
-      t.kind === "http_poll" && t.config?.url ? h("small", { style: "word-break:break-all" }, `${t.config.url}${t.config.headers && Object.keys(t.config.headers).length ? ` · 请求头：${Object.keys(t.config.headers).join(", ")}` : ""}`) : null,
-      t.lastSeenAt ? h("small", { style: "color:var(--muted)" }, `最近检查/上报：${relTime(t.lastSeenAt)}${t.cursorState?.lastError ? ` · ⚠️ ${t.cursorState.lastError}` : ""}`) : null,
+      h("small", { class: "bot-muted" }, `${KIND_LABEL[t.kind] ?? t.kind} · ${MODE_LABEL[t.mode] ?? t.mode}${t.severity === "urgent" ? " · 紧急" : ""}`),
+      t.kind === "http_poll" && t.config?.url ? h("small", { class: "bot-muted", style: { wordBreak: "break-all" } }, `${t.config.url}${t.config.headers && Object.keys(t.config.headers).length ? ` · 请求头：${Object.keys(t.config.headers).join(", ")}` : ""}`) : null,
+      t.lastSeenAt ? h("small", { class: "bot-muted" }, `最近检查/上报：${relTime(t.lastSeenAt)}${t.cursorState?.lastError ? ` · ⚠️ ${t.cursorState.lastError}` : ""}`) : null,
       bot.isOwner
         ? h(
             "div",
             { class: "bot-row" },
             h("button", {
-              class: "btn",
-              style: "font-size:11.5px;padding:3px 7px",
+              class: "btn small",
               onclick: async () => {
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/triggers/${encodeURIComponent(t.id)}`, { method: "PATCH", body: { enabled: !t.enabled } });
                 void loadDetail(bot.id);
               },
             }, t.enabled ? "暂停" : "启用"),
             h("button", {
-              class: "btn",
-              style: "font-size:11.5px;padding:3px 7px",
+              class: "btn small",
               onclick: async () => {
                 try {
                   const r = await api(`/api/bots/${encodeURIComponent(bot.id)}/triggers/${encodeURIComponent(t.id)}/test`, { method: "POST" });
@@ -1138,8 +1218,7 @@ function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
             }, "试运行"),
             t.kind === "webhook"
               ? h("button", {
-                  class: "btn",
-                  style: "font-size:11.5px;padding:3px 7px",
+                  class: "btn small",
                   onclick: async () => {
                     const r = await api(`/api/bots/${encodeURIComponent(bot.id)}/triggers/${encodeURIComponent(t.id)}/rotate`, { method: "POST" });
                     showWebhookSecretModal(r.trigger, r.secret);
@@ -1147,8 +1226,7 @@ function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
                 }, "轮换密钥")
               : null,
             h("button", {
-              class: "btn danger",
-              style: "font-size:11.5px;padding:3px 7px",
+              class: "btn danger small",
               onclick: async () => {
                 if (!await confirmDialog({ title: `删除监听「${t.name}」？`, message: "会同时吊销密钥并清除该监听的事件记录。", confirmText: "删除", danger: true })) return;
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/triggers/${encodeURIComponent(t.id)}`, { method: "DELETE" });
@@ -1177,28 +1255,35 @@ function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
       h(
         "div",
         { class: "bot-row" },
-        h("span", { class: "grow", style: "font-size:12.5px;font-weight:500" }, e.summary),
+        h("span", { class: "grow bot-text", style: { fontWeight: "500" } }, e.summary),
         h("span", { class: `bot-status-pill${e.status === "notified" ? " ok" : e.status === "failed" ? " bad" : e.status === "analyzing" ? " run" : ""}` }, EVENT_STATUS_LABEL[e.status] ?? e.status),
       ),
-      h("small", { style: "color:var(--muted)" }, `${relTime(e.createdAt)} · ${e.dedupKey}${e.deliveryState?.error ? ` · ${e.deliveryState.error}` : ""}`),
-      h(
-        "div",
-        { class: "bot-row" },
-        e.analysisConvKey
-          ? h("button", { class: "btn", style: "font-size:11.5px;padding:2px 7px", onclick: () => void openConversation(e.analysisConvKey) }, "查看分析会话")
-          : null,
-        e.status === "failed" || e.status === "cancelled"
-          ? h("button", {
-              class: "btn",
-              style: "font-size:11.5px;padding:2px 7px",
-              onclick: async () => {
-                await api(`/api/bots/${encodeURIComponent(bot.id)}/events/${e.id}/retry`, { method: "POST" });
-                toast("已重新排队投递");
-                void loadDetail(bot.id);
-              },
-            }, "重试投递")
-          : null,
-      ),
+      h("small", { class: "bot-muted" }, `${relTime(e.createdAt)} · ${e.dedupKey}${e.deliveryState?.error ? ` · ${e.deliveryState.error}` : ""}`),
+      e.analysisConvKey || e.status === "failed" || e.status === "cancelled"
+        ? h(
+            "div",
+            { class: "bot-row" },
+            e.analysisConvKey
+              ? h("button", {
+                  class: "btn small",
+                  onclick: () => {
+                    if (matchMedia("(max-width: 768px)").matches) closeBotDrawer();
+                    void openConversation(e.analysisConvKey);
+                  },
+                }, "查看分析会话")
+              : null,
+            e.status === "failed" || e.status === "cancelled"
+              ? h("button", {
+                  class: "btn small",
+                  onclick: async () => {
+                    await api(`/api/bots/${encodeURIComponent(bot.id)}/events/${e.id}/retry`, { method: "POST" });
+                    toast("已重新排队投递");
+                    void loadDetail(bot.id);
+                  },
+                }, "重试投递")
+              : null,
+          )
+        : null,
     ),
   );
 
@@ -1208,20 +1293,20 @@ function renderTriggersTab({ bot, triggers, events, isAdmin: isAdminUser }) {
       "section",
       { class: "bot-card" },
       h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, `事件监听（${trgRows.length}）`), addBtn),
-      trgRows.length ? h("div", { style: "display:flex;flex-direction:column;gap:8px" }, ...trgRows) : h("small", {}, "添加 Webhook、HTTP 轮询或内部备份监听，先经 Zero-LLM 预检去重，仅必要时唤醒 AI。"),
+      trgRows.length ? h("div", { class: "bot-stack" }, ...trgRows) : h("small", {}, "添加 Webhook、HTTP 轮询或内部备份监听，先经 Zero-LLM 预检去重，仅必要时唤醒 AI。"),
     ),
     h(
       "section",
       { class: "bot-card" },
       h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, `事件收件箱（最近 ${evtRows.length} 条）`)),
-      evtRows.length ? h("div", { style: "display:flex;flex-direction:column;gap:8px" }, ...evtRows) : h("small", {}, "暂无捕获到的事件。"),
+      evtRows.length ? h("div", { class: "bot-stack" }, ...evtRows) : h("small", {}, "暂无捕获到的事件。"),
     ),
   );
 }
 
 // ---------- Tab 4: Bot 专属记忆与个人通知策略 ----------
 
-function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, isAdmin: isAdminUser }) {
+function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, weixinBinding, isAdmin: isAdminUser }) {
   // 通知策略（共享 Bot 下每个成员单独保存自己的偏好）
   const policy = bot.notifyPolicy ?? { channels: ["web"], quietHours: { enabled: false, start: "23:00", end: "08:00" }, fallback: true };
   const selected = new Set(policy.channels ?? ["web"]);
@@ -1237,11 +1322,19 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
   const qEnabled = h("input", { type: "checkbox", checked: !!policy.quietHours?.enabled });
   const qStart = h("input", { type: "time", value: policy.quietHours?.start ?? "23:00" });
   const qEnd = h("input", { type: "time", value: policy.quietHours?.end ?? "08:00" });
+  const quietRow = h(
+    "div",
+    { class: "bot-row", hidden: !qEnabled.checked },
+    h("label", { class: "bot-field grow" }, h("span", {}, "开始"), qStart),
+    h("label", { class: "bot-field grow" }, h("span", {}, "结束"), qEnd),
+  );
+  qEnabled.onchange = () => { quietRow.hidden = !qEnabled.checked; };
   const fallbackCb = h("input", { type: "checkbox", checked: policy.fallback !== false });
 
-  const saveNotify = h("button", { class: "btn primary", style: "font-size:12px" }, "保存我的通知设置");
+  const saveNotify = h("button", { class: "btn primary small" }, "保存通知设置");
   saveNotify.onclick = async () => {
     const channels = [...(chWeb.checked ? ["web"] : []), ...(chFeishu.checked ? ["feishu"] : []), ...(chWeixin.checked ? ["weixin"] : [])];
+    saveNotify.disabled = true;
     try {
       await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
@@ -1258,20 +1351,32 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
       await loadDetail(bot.id);
     } catch (err) {
       toast(err.message);
+    } finally {
+      saveNotify.disabled = false;
     }
   };
 
   // Bot 专属/共享记忆管理
-  const memInput = h("input", { type: "text", maxlength: "200", placeholder: bot.isShared ? "添加对所有成员共享的 Bot 记忆（勿写个人隐私）…" : "添加仅属于此 Bot 的专属记忆…" });
-  const memAdd = h("button", { class: "btn", style: "font-size:12px" }, "记住");
-  memAdd.onclick = async () => {
-    if (!memInput.value.trim()) return;
+  const memInput = h("input", { type: "text", maxlength: "200", placeholder: bot.isShared ? "添加共享记忆（回车直接保存，勿写个人隐私）…" : "添加仅属于此 Bot 的记忆（回车直接保存）…" });
+  const memAdd = h("button", { class: "btn small" }, "记住");
+  const submitMemory = async () => {
+    if (!memInput.value.trim() || memAdd.disabled) return;
+    memAdd.disabled = true;
     try {
       await api(`/api/bots/${encodeURIComponent(bot.id)}/memories`, { method: "POST", body: { text: memInput.value.trim() } });
       memInput.value = "";
       await loadDetail(bot.id);
     } catch (err) {
       toast(err.message);
+    } finally {
+      memAdd.disabled = false;
+    }
+  };
+  memAdd.onclick = () => void submitMemory();
+  memInput.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      void submitMemory();
     }
   };
   const memRows = (memories ?? []).map((m) =>
@@ -1281,20 +1386,57 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
       h(
         "div",
         { class: "bot-row" },
-        h("span", { class: "grow", style: "font-size:12.5px" }, m.text),
+        h("span", { class: "grow bot-text" }, m.text),
         !bot.isShared || bot.isOwner
           ? h("button", {
-              class: "btn ghost",
-              style: "font-size:11px;padding:2px 6px",
+              class: "btn ghost small",
               onclick: async () => {
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
                 void loadDetail(bot.id);
               },
-            }, "删")
+            }, "删除")
           : null,
       ),
     ),
   );
+
+  const wx = weixinBinding ?? { linked: false, bound: false };
+  let wxDesc;
+  let wxBtn;
+  if (!wx.linked) {
+    wxDesc = "先连接你的微信 ClawBot，即可将其绑定到此 Bot 对话（或在微信里发送 /bot 随时切换）。";
+    wxBtn = h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "前往设置 → 扫码连接微信");
+  } else if (wx.bound) {
+    wxDesc = "你的微信 ClawBot 已绑定到此 Bot，发消息即可直接对话；发 /bot 可切换其他 Bot，发 /detach 可退回普通微信对话。";
+    wxBtn = h("button", { class: "btn small" }, "解除微信绑定");
+    wxBtn.onclick = async () => {
+      wxBtn.disabled = true;
+      try {
+        const res = await api("/api/account/weixin", { method: "PATCH", body: { botId: null } });
+        toast(res.message || "已解除微信绑定");
+        await loadDetail(bot.id);
+      } catch (err) {
+        toast(err.message);
+        wxBtn.disabled = false;
+      }
+    };
+  } else {
+    wxDesc = wx.boundBotId
+      ? `你的微信 ClawBot 当前绑定在「${wx.boundBotName ?? wx.boundBotId}」。可一键切换到此 Bot，或在微信发 /bot 切换。`
+      : "你的微信 ClawBot 当前使用普通微信对话。可一键绑定到此 Bot，或在微信发 /bot 切换。";
+    wxBtn = h("button", { class: "btn primary small", disabled: !!bot.unavailable }, "绑定到我的微信 ClawBot");
+    wxBtn.onclick = async () => {
+      wxBtn.disabled = true;
+      try {
+        const res = await api("/api/account/weixin", { method: "PATCH", body: { botId: bot.id, convKey: bot.defaultConvKey } });
+        toast(res.message || "已绑定到微信 ClawBot");
+        await loadDetail(bot.id);
+      } catch (err) {
+        toast(err.message);
+        wxBtn.disabled = !!bot.unavailable;
+      }
+    };
+  }
 
   fill(
     ui.botDrawerBody,
@@ -1309,7 +1451,7 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
       ),
       opts?.feishu?.length > 1 ? h("label", { class: "bot-field" }, h("span", {}, "飞书机器人"), feishuSel) : null,
       h("label", { class: "bot-check" }, qEnabled, h("span", {}, "开启安静时段（仅紧急事件穿透）")),
-      h("div", { class: "bot-row" }, h("label", { class: "bot-field grow" }, h("span", {}, "开始"), qStart), h("label", { class: "bot-field grow" }, h("span", {}, "结束"), qEnd)),
+      quietRow,
       h("label", { class: "bot-check" }, fallbackCb, h("span", {}, "渠道失败自动降级（如微信 24h 过期时改推 Web / 飞书）")),
       h("div", { class: "bot-row" }, saveNotify),
       !(opts?.feishu?.length) || !opts?.weixin
@@ -1318,10 +1460,10 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
             { class: "bot-row" },
             h("small", { class: "grow" }, "飞书或微信未绑定前无法勾选。"),
             !(opts?.feishu?.length)
-              ? h("button", { class: "btn ghost", style: "font-size:11.5px;padding:3px 8px", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "bindings" })) }, "绑定飞书")
+              ? h("button", { class: "btn ghost small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "bindings" })) }, "绑定飞书")
               : null,
             !opts?.weixin
-              ? h("button", { class: "btn ghost", style: "font-size:11.5px;padding:3px 8px", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "绑定微信")
+              ? h("button", { class: "btn ghost small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "绑定微信")
               : null,
           )
         : null,
@@ -1329,13 +1471,27 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
     h(
       "section",
       { class: "bot-card" },
-      h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "飞书 1:1 专属接入")),
-      (boundFeishuBots ?? []).length
-        ? h("small", {}, `已绑定专属飞书机器人：${boundFeishuBots.map((b) => `${b.name}${b.enabled ? "" : "（已停用）"}`).join("、")}。打开对应飞书机器人私聊即可直接对话。`)
-        : h("small", {}, "在已绑定账号的飞书私聊发送 /bot 可随时切换到此 Bot；也可由管理员配置 1:1 专属飞书机器人，打开即聊。"),
-      isAdminUser
-        ? h("div", { class: "bot-row" }, h("button", { class: "btn", style: "font-size:12px", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "feishu" })) }, "前往设置 → 飞书配置专属绑定"))
-        : null,
+      h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, "聊天渠道接入")),
+      h("div", { class: "bot-stack" },
+        h("strong", { style: { fontSize: "12.5px" } }, "飞书 1:1 专属接入"),
+        (boundFeishuBots ?? []).length
+          ? h("small", {}, `已绑定专属飞书机器人：${boundFeishuBots.map((b) => `${b.name}${b.enabled ? "" : "（已停用）"}`).join("、")}。打开对应飞书机器人私聊即可直接对话。`)
+          : h("small", {}, "在已绑定账号的飞书私聊发送 /bot 可随时切换到此 Bot；也可由管理员配置 1:1 专属飞书机器人。"),
+        isAdminUser
+          ? h("div", { class: "bot-row" }, h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "feishu" })) }, "前往设置 → 飞书配置"))
+          : null,
+      ),
+      h("div", { class: "bot-divider" }),
+      h("div", { class: "bot-stack" },
+        h(
+          "div",
+          { class: "bot-row" },
+          h("strong", { class: "grow", style: { fontSize: "12.5px" } }, "微信 ClawBot 接入"),
+          wx.bound ? h("span", { class: "bot-status-pill ok" }, "已绑定") : null,
+        ),
+        h("small", {}, wxDesc),
+        h("div", { class: "bot-row" }, wxBtn),
+      ),
     ),
     h(
       "section",
@@ -1343,7 +1499,7 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, is
       h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, `${bot.isShared ? "Bot 共享记忆" : "Bot 专属记忆"}（${memRows.length}）`)),
       h("small", {}, bot.isShared ? "共享对话只加载这里的共享记忆，绝不会泄露任何成员的个人隐私记忆。" : "与普通项目会话隔离，只在本 Bot 聊天时注入和检索。"),
       h("div", { class: "bot-row" }, h("div", { class: "bot-field grow" }, memInput), memAdd),
-      memRows.length ? h("div", { style: "display:flex;flex-direction:column;gap:6px" }, ...memRows) : h("small", {}, "暂无条目。"),
+      memRows.length ? h("div", { class: "bot-stack" }, ...memRows) : h("small", {}, "暂无条目。"),
     ),
   );
 }
@@ -1358,12 +1514,11 @@ function renderMembersTab({ bot, shareableUsers }) {
       h(
         "div",
         { class: "bot-row" },
-        h("strong", { class: "grow", style: "font-size:13px" }, m.name),
+        h("strong", { class: "grow", style: { fontSize: "13px" } }, m.name),
         h("span", { class: `bot-status-pill${m.role === "owner" ? " run" : ""}` }, m.role === "owner" ? "所有者" : "共享成员"),
         bot.isOwner && m.role !== "owner"
           ? h("button", {
-              class: "btn danger",
-              style: "font-size:11.5px;padding:2px 7px",
+              class: "btn danger small",
               onclick: async () => {
                 if (!await confirmDialog({ title: `移除成员「${m.name}」？`, message: "对方将立即失去该 Bot 共享对话与状态本的访问权限。", confirmText: "移除", danger: true })) return;
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
@@ -1374,8 +1529,7 @@ function renderMembersTab({ bot, shareableUsers }) {
           : null,
         !bot.isOwner && m.userId === S.user?.id
           ? h("button", {
-              class: "btn danger",
-              style: "font-size:11.5px;padding:2px 7px",
+              class: "btn danger small",
               onclick: async () => {
                 if (!await confirmDialog({ title: `退出共享 Bot「${bot.name}」？`, message: "退出后不再看到该 Bot 的共享对话与事件通知。", confirmText: "退出", danger: true })) return;
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
@@ -1392,7 +1546,7 @@ function renderMembersTab({ bot, shareableUsers }) {
   if (bot.isOwner) {
     if ((shareableUsers ?? []).length) {
       const sel = h("select", {}, shareableUsers.map((u) => h("option", { value: u.id }, `${u.name}（${u.role === "admin" ? "管理员" : "成员"}）`)));
-      const add = h("button", { class: "btn primary", style: "font-size:12px" }, "邀请共享");
+      const add = h("button", { class: "btn primary small" }, "邀请共享");
       add.onclick = async () => {
         add.disabled = true;
         try {
@@ -1419,7 +1573,7 @@ function renderMembersTab({ bot, shareableUsers }) {
       h("div", { class: "bot-card-head" }, h("span", { class: "bot-card-title" }, `共享成员（${memberRows.length}）`)),
       h("small", {}, "邀请成员后会自动开启 1 条大家共见的「共享对话」（仅用 Bot 人设、状态本与共享记忆，绝不泄露个人隐私），同时每位成员可单独开启自己的「私聊」并配置独立通知。"),
       inviteBox,
-      h("div", { style: "display:flex;flex-direction:column;gap:6px" }, ...memberRows),
+      h("div", { class: "bot-stack" }, ...memberRows),
     ),
   );
 }

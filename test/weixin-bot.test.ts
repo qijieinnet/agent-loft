@@ -624,6 +624,91 @@ test("网络错误重试一次，用同一个 client_id", async () => {
   }
 });
 
+test("微信 ClawBot 绑定个人/共享 Bot、/bot 切换、/detach 退回与失效自动解绑", async () => {
+  const { addBotMember, createBot, deleteBot } = await import("../src/core/bots.js");
+  const partner = createUser({ name: "wx-partner", password: "password1" });
+  const personal = createBot(admin.id, { expertId: "claude", name: "财务小助手", soul: "严谨简洁" }, ["claude"]);
+  const shared = createBot(admin.id, { expertId: "claude", name: "家庭日历" }, ["claude"]);
+  const { bot: sharedWithMember } = addBotMember(admin.id, shared.id, partner.id);
+
+  // 1. /bot 列出可用 Bot 对话
+  let before = sends().length;
+  say("/bot");
+  await until(() => sends().length > before, "列出 Bot");
+  const listMsg = sentTexts().at(-1)!;
+  assert.ok(listMsg.includes("财务小助手"), listMsg);
+  assert.ok(listMsg.includes("家庭日历"), listMsg);
+  assert.ok(listMsg.includes("共享对话"), listMsg);
+
+  // 2. /bot 财务小助手 切换接入个人 Bot 主对话，发消息路由到 Bot 会话
+  before = sends().length;
+  say("/bot 财务小助手");
+  await until(() => sends().length > before, "切换确认");
+  assert.ok(sentTexts().at(-1)!.includes("已将微信 ClawBot 切换到"));
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, personal.id);
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundConvKey, personal.mainConvKey);
+
+  before = sends().length;
+  say("核对本月报销");
+  await until(() => sentTexts().slice(before).some((t) => t === "收到：核对本月报销"), "个人 Bot 回复");
+  assert.ok(hub.conversation(personal.mainConvKey)?.perAgent.claude?.sessionId, "消息应进入个人 Bot 主对话");
+
+  // 绑定 Bot 时不允许直接 /expert 换专家
+  before = sends().length;
+  say("/expert claude");
+  await until(() => sends().length > before, "禁止换专家提示");
+  assert.ok(sentTexts().at(-1)!.includes("不能直接在这里切换专家"));
+
+  // 3. 切换到共享 Bot 共享对话：发消息带【发言人】前缀；别人 Web 发消息不消耗本人微信额度
+  before = sends().length;
+  say("/bot 家庭日历 共享");
+  await until(() => sends().length > before, "切换到共享 Bot");
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, shared.id);
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundConvKey, sharedWithMember.sharedConvKey);
+
+  before = sends().length;
+  say("周末买菜清单");
+  await until(() => sentTexts().slice(before).some((t) => t === "收到：【owner】周末买菜清单"), "共享 Bot 带发言人前缀回复");
+
+  before = sends().length;
+  hub.send(sharedWithMember.sharedConvKey!, { text: "【wx-partner】别人网页发的话", attachments: [] }, { channel: "web", channelId: "web", name: "wx-partner" });
+  await tick(120);
+  assert.equal(sends().length, before, "共享 Bot 里其他人在 Web 说话不消耗本人微信额度");
+
+  // 4. /bot 家庭日历 私聊：owner 切入私有主对话（不带【发言人】前缀）
+  before = sends().length;
+  say("/bot 家庭日历 私聊");
+  await until(() => sends().length > before, "切换到共享 Bot 私聊");
+  const dmKey = accounts.getWeixinAccount(admin.id)?.boundConvKey;
+  assert.equal(dmKey, shared.mainConvKey, `owner 私聊应回到主对话，实际：${dmKey}`);
+
+  before = sends().length;
+  say("我的私人备忘");
+  await until(() => sentTexts().slice(before).some((t) => t === "收到：我的私人备忘"), "共享 Bot 私聊回复");
+
+  // 5. Bot 被删除后，发消息自动安全解绑并提示，不把消息误发进普通会话
+  deleteBot(admin.id, shared.id);
+  before = sends().length;
+  const inputsBefore = driverInputs.length;
+  say("删掉后的消息");
+  await until(() => sends().length > before, "失效自动解绑提示");
+  assert.ok(sentTexts().at(-1)!.includes("已自动切回普通微信对话"));
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, undefined);
+  assert.equal(driverInputs.length, inputsBefore, "失效当条消息不应误发进普通会话");
+
+  // 6. 重新绑定个人 Bot，验证 /detach 可主动退回普通微信对话
+  before = sends().length;
+  say("/bot 1");
+  await until(() => sends().length > before, "按编号绑定");
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, personal.id);
+
+  before = sends().length;
+  say("/detach");
+  await until(() => sends().length > before, "退回普通对话");
+  assert.ok(sentTexts().at(-1)!.includes("已解除 Bot"));
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, undefined);
+});
+
 test("-14 标记登录失效并提示重新扫码", async () => {
   webNotices.length = 0;
   fake.updatesResp = { ret: -14, errmsg: "session timeout" };
@@ -633,6 +718,10 @@ test("-14 标记登录失效并提示重新扫码", async () => {
 });
 
 test("重新扫码换新 token 时重建连接；已连接的微信重复扫码不换凭据；解绑后停止", async () => {
+  const { listBotsForUser } = await import("../src/core/bots.js");
+  const keepBot = listBotsForUser(admin.id)[0]!.bot;
+  accounts.patchWeixinAccount(admin.id, { boundBotId: keepBot.id, boundConvKey: keepBot.mainConvKey });
+
   fake.qrStatus = [{ status: "binded_redirect" }];
   const again = await login.startWeixinLogin(admin.id);
   await until(() => login.weixinLoginStatus(again.id, admin.id)?.state === "already", "已连接", 5000);
@@ -643,6 +732,7 @@ test("重新扫码换新 token 时重建连接；已连接的微信重复扫码�
   await until(() => login.weixinLoginStatus(fresh.id, admin.id)?.state === "confirmed", "确认", 5000);
   await until(() => requests.at(-1)!.headers.authorization === "Bearer tok-new", "用上新 token");
   assert.equal(accounts.weixinKey(admin.id), key, "重新扫码仍接着当前会话");
+  assert.ok(accounts.getWeixinAccount(admin.id)?.boundBotId, "重新扫码保留 Bot 绑定");
   assert.equal(accounts.getWeixinAccount(admin.id)!.cursor, "", "新绑定从头收");
 
   assert.equal(accounts.removeWeixinAccount(admin.id), true);

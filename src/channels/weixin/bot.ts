@@ -8,14 +8,15 @@
 //   - 大约 24 小时没收到用户消息后，微信会拒绝发送（ret=-2），所以微信不是可靠的提醒渠道。
 //     发不出去、或者接口受理了却没给 message_id，都要在 Web 上说一声，并走系统推送。
 import type { SavedAttachment } from "../../core/types.js";
+import { canAccessBotConv, ensureMemberDmConv, getBotForUser } from "../../core/bots.js";
 import { config } from "../../core/config.js";
 import { Dedup } from "../../core/dedup.js";
 import { hub, type EventEnvelope } from "../../core/hub.js";
 import { parseCommand } from "../../core/commands.js";
 import { interactions, unansweredCount, type Interaction } from "../../core/interactions.js";
-import { getConversation, sessionOwner } from "../../core/store.js";
+import { assistantSessionOwner, getConversation, sessionOwner } from "../../core/store.js";
 import { getUser, isAdmin, ownedBy, type User } from "../../core/users.js";
-import { patchWeixinAccount, weixinKey, type WeixinAccount } from "../../core/weixin-accounts.js";
+import { patchWeixinAccount, weixinAccountEvents, weixinKey, type WeixinAccount } from "../../core/weixin-accounts.js";
 import { IlinkClient, IlinkError, isTimeout, newClientId, SESSION_EXPIRED, type WeixinMessage } from "./client.js";
 import {
   approvalPrompt,
@@ -30,7 +31,33 @@ import {
 } from "./format.js";
 import { receiveAttachments } from "./media.js";
 import { weixinEvents } from "./events.js";
-import { ensureWeixinConversation } from "./conversation.js";
+import {
+  clearStaleWeixinBotBinding,
+  ensureWeixinConversation,
+  resolveWeixinBoundBot,
+  weixinBotChoices,
+  weixinExpertChoices,
+} from "./conversation.js";
+
+type WeixinBotCommand =
+  | { kind: "list" }
+  | { kind: "detach" }
+  | { kind: "select"; arg: string };
+
+/** 微信里用来切换/解绑 Bot 的命令（整条消息只有命令才算） */
+function weixinBotCommandOf(raw: string): WeixinBotCommand | null {
+  const t = raw.trim().replace(/^／/, "/");
+  if (!t.startsWith("/") || t.includes("\n")) return null;
+  const lower = t.toLowerCase();
+  if (lower === "/detach") return { kind: "detach" };
+  if (lower === "/bot") return { kind: "list" };
+  const m = /^\/bot\s+([\s\S]+)$/i.exec(t);
+  if (!m) return null;
+  const arg = m[1]!.trim();
+  if (!arg) return { kind: "list" };
+  if (["off", "none", "解除", "解绑", "退出"].includes(arg.toLowerCase())) return { kind: "detach" };
+  return { kind: "select", arg };
+}
 
 /** 每条入站消息之后能发的条数（社区实测，官方没有公布） */
 export const SEND_LIMIT = 10;
@@ -62,7 +89,13 @@ export type WeixinStatus = {
 
 export class WeixinBot {
   readonly client: IlinkClient;
-  get key(): string { return weixinKey(this.account.userId); }
+  /** 本账号自己的普通微信会话键 */
+  get ownKey(): string { return weixinKey(this.account.userId); }
+  /** 当前实际路由到的会话键（已绑定可用 Bot 时为该 Bot 对话，否则为普通微信会话） */
+  get key(): string {
+    const resolved = resolveWeixinBoundBot(this.account.userId);
+    return resolved.state === "ok" ? resolved.convKey : this.ownKey;
+  }
   private eventKey: string | undefined;
   status: WeixinStatus = { state: "stopped", since: Date.now() };
   private dedup = new Dedup();
@@ -72,8 +105,8 @@ export class WeixinBot {
   private sendChain: Promise<unknown> = Promise.resolve();
   /** 入站串行：前一条还在处理（比如换专家）时，后一条不能抢在前面 */
   private inboundChain: Promise<unknown> = Promise.resolve();
-  /** 最后一个说话的渠道：Web 上说的话，回复留在 Web，不花微信的额度 */
-  private lastOrigin: string | undefined;
+  /** 最后一个说话的来源：非本人微信发起的轮次（Web、飞书、或共享 Bot 里其他成员）留在原渠道，不消耗微信额度 */
+  private lastOrigin: "weixin" | "other" | undefined;
   /** 还没发出去的回复分段 */
   private pendingChunks: string[] = [];
   /** 微信上正显示着的授权 / 提问 */
@@ -144,6 +177,13 @@ export class WeixinBot {
       interactions.off("updated", onUpdated);
       interactions.off("settled", onSettled);
     });
+
+    const onBinding = (uid: string) => {
+      if (uid !== this.account.userId) return;
+      this.resetConversationView();
+    };
+    weixinAccountEvents.on("binding", onBinding);
+    this.offs.push(() => weixinAccountEvents.off("binding", onBinding));
 
     this.setStatus("connecting");
     void this.client.notifyStart().catch((err) => console.warn(`${this.tag} notifystart 失败（不影响收发）: ${errText(err)}`));
@@ -244,6 +284,104 @@ export class WeixinBot {
       });
   }
 
+  private resetConversationView(): void {
+    this.eventKey = undefined;
+    this.lastOrigin = undefined;
+    this.shown = undefined;
+    this.pendingChunks = [];
+    void this.stopTyping();
+  }
+
+  private async handleBotCommand(user: User, cmd: WeixinBotCommand): Promise<void> {
+    if (cmd.kind === "detach") {
+      const resolved = resolveWeixinBoundBot(user.id);
+      if (resolved.state === "none") {
+        this.say("当前没有绑定 Bot，本来就在使用普通微信对话。发送 /bot 可选择要接入的 Bot。");
+        return;
+      }
+      clearStaleWeixinBotBinding(user.id);
+      this.resetConversationView();
+      const name = resolved.state === "ok" || resolved.state === "unavailable" ? `「${resolved.bot.name}」` : "";
+      this.say(`已解除 Bot${name} 绑定，回到普通微信对话。之后发送 /bot 可随时重新切换。`);
+      return;
+    }
+
+    const choices = weixinBotChoices(user.id);
+    if (cmd.kind === "list") {
+      if (!choices.length) {
+        this.say("你还没有添加任何 Bot。请先在 Web 侧栏的「Bot」分区添加一个个人或共享 Bot。");
+        return;
+      }
+      const resolved = resolveWeixinBoundBot(user.id);
+      const currentKey = resolved.state === "ok" || resolved.state === "unavailable" ? resolved.convKey : undefined;
+      const lines = [
+        "可用 Bot 对话列表：",
+        ...choices.map((c, idx) => {
+          const tags: string[] = [];
+          if (c.convKey === currentKey) tags.push("当前");
+          if (c.unavailable) tags.push(`不可用：${c.unavailable}`);
+          return `${idx + 1}. ${c.label}${tags.length ? ` [${tags.join(" · ")}]` : ""}`;
+        }),
+        "",
+        "回复 `/bot 编号`（或 `/bot 名称`）切换接入；回复 `/detach`（或 `/bot off`）退回普通微信对话。",
+      ];
+      this.reply(lines.join("\n"));
+      return;
+    }
+
+    if (!choices.length) {
+      this.say("你还没有可用的 Bot，请先在 Web 侧栏的「Bot」分区添加。");
+      return;
+    }
+    const arg = cmd.arg.trim();
+    let target = /^\d+$/.test(arg) ? choices[Number(arg) - 1] : undefined;
+    if (!target) {
+      const lower = arg.toLowerCase();
+      target =
+        choices.find((c) => c.label.toLowerCase() === lower || c.botName.toLowerCase() === lower || c.botId === arg) ??
+        choices.find((c) => c.label.toLowerCase().includes(lower) || c.botName.toLowerCase().includes(lower));
+    }
+    if (!target) {
+      // 支持 `/bot <Bot名> 共享` 切入共享对话
+      const sharedMatch = /^(.+?)\s+(?:shared|共享|共享对话)$/i.exec(arg);
+      if (sharedMatch) {
+        const nameLower = sharedMatch[1]!.trim().toLowerCase();
+        target = choices.find(
+          (c) => c.role === "shared" && (c.botName.toLowerCase() === nameLower || c.botName.toLowerCase().includes(nameLower)),
+        );
+      }
+    }
+    if (!target) {
+      // 支持 `/bot <Bot名> 私聊` 快捷为共享 Bot 创建/切入个人私聊
+      const dmMatch = /^(.+?)\s+(?:dm|私聊)$/i.exec(arg);
+      if (dmMatch) {
+        const nameLower = dmMatch[1]!.trim().toLowerCase();
+        const found = choices.find(
+          (c) => c.isShared && (c.botName.toLowerCase() === nameLower || c.botName.toLowerCase().includes(nameLower)),
+        );
+        if (found) {
+          const dmKey = ensureMemberDmConv(found.botId, user.id);
+          const botEntry = getBotForUser(user.id, found.botId);
+          if (botEntry) {
+            patchWeixinAccount(user.id, { boundBotId: found.botId, boundConvKey: dmKey });
+            this.resetConversationView();
+            this.say(`已将微信 ClawBot 切换到「${found.botName}（我的私聊）」。发送 /detach 可退回普通微信对话。`);
+            return;
+          }
+        }
+      }
+      this.say(`找不到名为「${arg}」的 Bot。发送 /bot 查看可切换列表。`);
+      return;
+    }
+    if (target.unavailable) {
+      this.say(`无法接入「${target.label}」：${target.unavailable}`);
+      return;
+    }
+    patchWeixinAccount(user.id, { boundBotId: target.botId, boundConvKey: target.convKey });
+    this.resetConversationView();
+    this.say(`已将微信 ClawBot 切换到「${target.label}」，之后的消息将直接发往该 Bot。发送 /detach 可退回普通微信对话。`);
+  }
+
   private async handleInbound(msg: WeixinMessage): Promise<void> {
     const user = this.user;
     if (!user || this.stop_.signal.aborted) return;
@@ -254,21 +392,58 @@ export class WeixinBot {
     }
     if (!text && !attachments.length) return;
 
-    const allowed = await ensureWeixinConversation(user.id);
-    if (!allowed) {
-      this.say("你现在没有可用的专家。所选专家可能已取消共享、删除，或引擎已停用。");
+    const botCmd = attachments.length ? null : weixinBotCommandOf(text);
+    if (botCmd) {
+      await this.handleBotCommand(user, botCmd);
       return;
     }
 
-    const key = this.key;
+    const bound = resolveWeixinBoundBot(user.id);
+    if (bound.state === "stale") {
+      clearStaleWeixinBotBinding(user.id);
+      this.resetConversationView();
+      this.say("之前绑定的 Bot 已删除或你不再有访问权限，已自动切回普通微信对话。请重新发送消息，或发送 /bot 选择其他 Bot。");
+      return;
+    }
+    if (bound.state === "unavailable") {
+      this.say(`当前绑定的 Bot「${bound.bot.name}」暂时不可用：${bound.reason}。发送 /bot 可切换其他 Bot，或发送 /detach 退回普通微信对话。`);
+      return;
+    }
+
+    let key: string;
+    let allowed: string[];
+    if (bound.state === "ok") {
+      key = bound.convKey;
+      allowed = weixinExpertChoices(user.id).allowed;
+    } else {
+      const ensured = await ensureWeixinConversation(user.id);
+      if (!ensured) {
+        this.say("你现在没有可用的专家。所选专家可能已取消共享、删除，或引擎已停用。");
+        return;
+      }
+      allowed = ensured;
+      key = this.ownKey;
+    }
+
     const command = attachments.length ? { kind: "chat" as const, text } : parseCommand(text);
     if (command.kind !== "chat") {
-      const reply = await hub.command(this.key, command, {
+      if (bound.state === "ok" && command.kind === "agent") {
+        this.say(`当前已绑定 Bot「${bound.bot.name}」，不能直接在这里切换专家。发送 /bot 可切换其他 Bot，或发送 /detach 退回普通微信对话。`);
+        return;
+      }
+      const reply = await hub.command(key, command, {
         allowedAgents: allowed,
         by: "微信命令",
         channel: "weixin",
-        sessionVisible: (id) => ownedBy(user, sessionOwner(id)),
-        convVisible: (k) => ownedBy(user, getConversation(k)?.owner),
+        sessionVisible: (id) => {
+          const owner = assistantSessionOwner(id);
+          return owner ? owner === user.id : ownedBy(user, sessionOwner(id));
+        },
+        convVisible: (k) => {
+          const c = getConversation(k);
+          if (!c) return false;
+          return c.botId ? canAccessBotConv(user, c) : ownedBy(user, c.owner);
+        },
         allowGlobalAlways: this.admin,
         allowFullAccess: this.admin,
       });
@@ -300,8 +475,10 @@ export class WeixinBot {
     this.enqueueSend(async () => {
       this.pendingChunks = [];
     });
-    this.lastOrigin = ORIGIN.channel;
-    hub.send(key, { text, attachments: saved }, { ...ORIGIN, channelId: user.id });
+    this.lastOrigin = "weixin";
+    const isSharedBot = getConversation(key)?.botRole === "shared";
+    const sendText = isSharedBot && text.trim() ? `【${user.name}】${text}` : text;
+    hub.send(key, { text: sendText, attachments: saved }, { ...ORIGIN, channelId: user.id, ...(isSharedBot ? { name: user.name } : {}) });
     void this.startTyping();
   }
 
@@ -365,9 +542,9 @@ export class WeixinBot {
     }
   }
 
-  /** Web 上发起的这一轮，Web 上有卡片，不打扰微信 */
+  /** 非本人微信发起的这一轮（Web / 飞书 / 共享 Bot 其他成员），不打扰微信 */
   private showNextPrompt(): void {
-    if (this.shown || this.lastOrigin === "web") return;
+    if (this.shown || this.lastOrigin === "other") return;
     const next = interactions.listPending(this.key).sort((a, b) => a.createdAt - b.createdAt)[0];
     if (next) this.showPrompt(next);
   }
@@ -396,23 +573,23 @@ export class WeixinBot {
   private onHubEvent({ ev }: EventEnvelope): void {
     switch (ev.type) {
       case "user":
-        this.lastOrigin = ev.origin.channel;
+        this.lastOrigin = ev.origin.channel === "weixin" && ev.origin.channelId === this.account.userId ? "weixin" : "other";
         return;
       case "result": {
         void this.stopTyping();
         if (ev.silent) return;
-        // Web 上说的话，回复留在 Web；定时任务的结果要发过来
-        if (this.lastOrigin === "web" && !ev.task) return;
+        // 非本人微信说的话（Web、飞书或共享 Bot 其他成员），回复留在原渠道；定时任务的结果要发过来
+        if (this.lastOrigin === "other" && !ev.task) return;
         const body = ev.task ? `⏰ ${ev.task.title}\n\n${ev.text}` : ev.text;
         if (body.trim()) this.reply(body);
         return;
       }
       case "error":
         void this.stopTyping();
-        if (this.lastOrigin !== "web") this.say(ev.message);
+        if (this.lastOrigin !== "other") this.say(ev.message);
         return;
       case "notice":
-        if (!this.ownNotice && this.lastOrigin !== "web") this.notice(ev.text);
+        if (!this.ownNotice && this.lastOrigin !== "other") this.notice(ev.text);
         return;
       case "state":
         if (!ev.busy) void this.stopTyping();
@@ -533,18 +710,19 @@ export class WeixinBot {
     this.status = { ...this.status, delivery, deliveryAt: Date.now() };
   }
 
-  /** 在 Web 的这条对话里说一声，urgent 的同时走系统推送。隔一段时间才再说，免得刷屏 */
+  /** 在 Web 的个人微信对话里说一声，urgent 的同时走系统推送。不发进共享 Bot 对话以免泄露个人微信状态 */
   private warnWeb(text: string, urgent = false): void {
     const now = Date.now();
     if (now - (this.warned.get(text) ?? 0) < WARN_INTERVAL_MS) return;
     this.warned.set(text, now);
+    const targetKey = getConversation(this.key)?.botRole === "shared" ? this.ownKey : this.key;
     this.ownNotice = true;
     try {
-      if (getConversation(this.key)) hub.notice(this.key, text);
+      if (getConversation(targetKey)) hub.notice(targetKey, text);
     } finally {
       this.ownNotice = false;
     }
-    if (urgent) weixinEvents.emit("undelivered", { key: this.key, userId: this.account.userId, body: text });
+    if (urgent) weixinEvents.emit("undelivered", { key: targetKey, userId: this.account.userId, body: text });
   }
 
   // ---------- 正在输入 ----------

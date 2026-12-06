@@ -22,6 +22,7 @@ const DELIVERY_TEXT = {
 const NOTES = [
   "每个人连自己的微信，这条对话用你的记忆和工具，只认扫码的这个微信号。",
   "微信里可以发文字、图片、文件和能转成文字的语音，授权和提问回复数字处理。网页上能看到同一条对话。",
+  "支持在下方直接绑定到你的个人或共享 Bot，也可以在微信里发送 /bot 随时切换接入的 Bot、发 /detach 退回普通微信对话。",
   "微信限制较多：约 24 小时没在微信里说话后，它不允许主动发消息，定时任务的结果可能发不过去；每条消息之后能发的条数也有限。",
   "消息会经过腾讯服务器。这是腾讯的实验性功能，它可能限制或停止服务，建议先用小号试。不要反复重新扫码，可能触发风控。",
 ];
@@ -66,6 +67,46 @@ export function weixinLinkSection() {
       ].join(" · ");
       rows.push(h("div", { class: "list-item" }, h("div", { class: "grow" }, h("div", { class: "t" }, state), h("div", { class: "s" }, facts)), rm));
       if (DELIVERY_TEXT[data.status.delivery]) rows.push(h("div", { class: "error-text" }, DELIVERY_TEXT[data.status.delivery]));
+      const botChoices = data.bots ?? [];
+      const currentBotConv = data.boundBotId && data.boundConvKey ? data.boundConvKey : "";
+      if (botChoices.length || data.boundBotId) {
+        const botSelect = h("select", { "aria-label": "微信绑定 Bot", style: { flex: "1", minWidth: "0" } },
+          h("option", { value: "", selected: !currentBotConv }, "不绑定（普通微信对话，微信里可发 /bot 随时切换）"),
+          botChoices.map((b) =>
+            h(
+              "option",
+              { value: b.convKey, selected: b.convKey === currentBotConv, disabled: !!b.unavailable && b.convKey !== currentBotConv },
+              `${b.label}${b.unavailable ? `（不可用：${b.unavailable}）` : ""}`,
+            ),
+          ),
+        );
+        const saveBot = h("button", { class: "btn", disabled: true }, "保存绑定");
+        botSelect.onchange = () => { saveBot.disabled = botSelect.value === currentBotConv; };
+        saveBot.onclick = async () => {
+          saveBot.disabled = true;
+          botSelect.disabled = true;
+          try {
+            const picked = botChoices.find((b) => b.convKey === botSelect.value);
+            const result = await api("/api/account/weixin", {
+              method: "PATCH",
+              body: picked ? { botId: picked.botId, convKey: picked.convKey } : { botId: null },
+            });
+            toast(result.message);
+            await load();
+          } catch (err) {
+            toast(err.message);
+            botSelect.disabled = false;
+            saveBot.disabled = botSelect.value === currentBotConv;
+          }
+        };
+        const botHelp = data.boundBotId
+          ? `当前微信消息会直接发往 Bot「${data.boundBotName ?? data.boundBotId}」。也可以在微信里发 /bot 切换其他 Bot 或发 /detach 退回普通微信对话。`
+          : "绑定后，在微信 ClawBot 里发消息会直接进入该 Bot 的对话（复用其人设、记忆、状态本与定时任务）。也可以在微信里发 /bot 随时切换。";
+        rows.push(field("绑定 Bot（ClawBot 对话入口）", h("div", { class: "row weixin-expert-row" }, botSelect, saveBot), botHelp));
+        if (data.boundBotUnavailable) {
+          rows.push(h("div", { class: "error-text" }, `当前绑定的 Bot「${data.boundBotName ?? data.boundBotId}」不可用：${data.boundBotUnavailable}`));
+        }
+      }
       const choices = data.experts;
       const currentAvailable = choices.some((e) => e.id === data.expert);
       const expert = h("select", { disabled: !choices.length, "aria-label": "微信专家", style: { flex: "1", minWidth: "0" } },
@@ -86,7 +127,10 @@ export function weixinLinkSection() {
           change.disabled = !expert.value || expert.value === data.expert;
         }
       };
-      rows.push(field("微信使用的专家", h("div", { class: "row weixin-expert-row" }, expert, change), "切换会结束当前会话并开启新会话，之后的微信消息使用所选专家。也可以在微信里发 /expert 切换。"));
+      const expertHelp = data.boundBotId
+        ? `仅用于未绑定 Bot 的普通微信对话；当前已绑定 Bot「${data.boundBotName ?? data.boundBotId}」，解除绑定后恢复使用这里的专家。`
+        : "切换会结束当前会话并开启新会话，之后的微信消息使用所选专家。也可以在微信里发 /expert 切换。";
+      rows.push(field("微信使用的专家", h("div", { class: "row weixin-expert-row" }, expert, change), expertHelp));
     }
     fill(
       box,

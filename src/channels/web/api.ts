@@ -60,7 +60,7 @@ import {
   type CurateSettings,
 } from "../../core/memory.js";
 import { createLinkCode, listLinks, unlink, unlinkUser } from "../../core/feishu-links.js";
-import { getWeixinAccount, removeWeixinAccount, weixinKey } from "../../core/weixin-accounts.js";
+import { getWeixinAccount, patchWeixinAccount, removeWeixinAccount, weixinKey } from "../../core/weixin-accounts.js";
 import { purgeConversationData, purgeUserData } from "../../core/personal.js";
 import { countRecords, iterateRecords, purgeHistory, readMeta, searchHistory, searchStats, writeMeta } from "../../core/chat-history.js";
 import { backupNow, backupStatus } from "../../core/backup.js";
@@ -78,7 +78,14 @@ import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage,
 import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
 import { feishuBots } from "../feishu/index.js";
 import { weixinStatus } from "../weixin/index.js";
-import { ensureWeixinConversation, weixinExpertChoices } from "../weixin/conversation.js";
+import {
+  clearStaleWeixinBotBinding,
+  ensureWeixinConversation,
+  resolveWeixinBoundBot,
+  weixinBotChoices,
+  weixinExpertChoices,
+} from "../weixin/conversation.js";
+import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBotForUser } from "../../core/bots.js";
 import { cancelWeixinLogin, startWeixinLogin, submitWeixinVerifyCode, weixinLoginStatus } from "../weixin/login.js";
 import { fromThisMachine, isLoopbackHost, lanAddresses, listening, rebind } from "./listen.js";
 import { beginRegistration, initRegistration, pollRegistration, qrSvg } from "../feishu/register.js";
@@ -612,6 +619,12 @@ function weixinAccountView(userId: string) {
   if (!account) return { linked: false };
   const { choices } = weixinExpertChoices(userId);
   const conv = getConversation(weixinKey(userId));
+  let resolved = resolveWeixinBoundBot(userId);
+  if (resolved.state === "stale") {
+    clearStaleWeixinBotBinding(userId);
+    resolved = { state: "none" };
+  }
+  const bots = weixinBotChoices(userId);
   return {
     linked: true,
     wechatShort: maskOpenId(account.ilinkUserId),
@@ -620,6 +633,11 @@ function weixinAccountView(userId: string) {
     status: weixinStatus(userId) ?? { state: "stopped", since: account.boundAt },
     expert: conv ? (conv.expert ?? conv.agent) : (choices[0]?.id ?? null),
     experts: choices.map(({ id, label }) => ({ id, label })),
+    boundBotId: resolved.state === "ok" || resolved.state === "unavailable" ? resolved.bot.id : null,
+    boundConvKey: resolved.state === "ok" || resolved.state === "unavailable" ? resolved.convKey : null,
+    boundBotName: resolved.state === "ok" || resolved.state === "unavailable" ? resolved.bot.name : null,
+    ...(resolved.state === "unavailable" ? { boundBotUnavailable: resolved.reason } : {}),
+    bots,
   };
 }
 
@@ -2072,7 +2090,31 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   if (p === "/api/account/weixin" && method === "PATCH") {
     if (!getWeixinAccount(user.id)) throw new HttpError(409, "请先扫码连接微信");
-    const body = await readJsonBody<{ expert?: unknown }>(req);
+    const body = await readJsonBody<{ expert?: unknown; botId?: unknown; convKey?: unknown }>(req);
+    if ("botId" in body || "convKey" in body) {
+      const botId = typeof body.botId === "string" ? body.botId.trim() : "";
+      if (!botId) {
+        patchWeixinAccount(user.id, { boundBotId: undefined, boundConvKey: undefined });
+        sendJson(res, 200, { ...weixinAccountView(user.id), message: "已解除 Bot 绑定，微信消息将回到普通微信对话" });
+        return;
+      }
+      const found = getBotForUser(user.id, botId);
+      if (!found) throw new HttpError(404, "找不到该 Bot，或你没有使用权限");
+      const issue = botUnavailableReason(found.bot, hub.enabledAgents().map((d) => d.id));
+      if (issue) throw new HttpError(409, `该 Bot 当前不可用：${issue}`);
+      let targetConvKey = typeof body.convKey === "string" && body.convKey.trim() ? body.convKey.trim() : undefined;
+      if (targetConvKey) {
+        const targetConv = getConversation(targetConvKey);
+        if (!targetConv || targetConv.hidden || targetConv.botId !== found.bot.id || !canAccessBotConv(user, targetConv)) {
+          throw new HttpError(400, "所选 Bot 对话无效或无权访问");
+        }
+      } else {
+        targetConvKey = defaultConvKeyForMember(found.bot, found.membership);
+      }
+      patchWeixinAccount(user.id, { boundBotId: found.bot.id, boundConvKey: targetConvKey });
+      sendJson(res, 200, { ...weixinAccountView(user.id), message: `已将微信 ClawBot 绑定到「${found.bot.name}」` });
+      return;
+    }
     const { choices } = weixinExpertChoices(user.id);
     if (typeof body.expert !== "string" || !choices.some((e) => e.id === body.expert)) throw new HttpError(400, "请选择一个可用的专家");
     const allowed = await ensureWeixinConversation(user.id);

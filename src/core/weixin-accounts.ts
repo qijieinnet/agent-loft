@@ -29,6 +29,10 @@ export type WeixinAccount = {
   sentSinceInbound: number;
   /** 当前接收微信消息的对话；旧绑定未设置时沿用 weixin:<用户 id>。 */
   conversationKey?: string;
+  /** 绑定的个人或共享 Bot ID；设置后微信 ClawBot 的对话路由到该 Bot。 */
+  boundBotId?: string;
+  /** 绑定 Bot 时具体接入的对话键（如共享对话、主对话或成员私聊）；未设时按成员默认对话解析。 */
+  boundConvKey?: string;
 };
 
 const storePath = path.join(dataDir, "weixin-accounts.json");
@@ -44,8 +48,8 @@ function save(): void {
   writeJsonAtomic(storePath, load());
 }
 
-/** changed：绑定多了、少了或者换了凭据。游标、令牌这些运行时字段变化不发 */
-export const weixinAccountEvents = new EventEmitter<{ changed: [] }>();
+/** changed：绑定多了、少了或者换了凭据。binding：绑定的 Bot 目标变了。 */
+export const weixinAccountEvents = new EventEmitter<{ changed: []; binding: [userId: string] }>();
 
 /** 这个用户当前的微信对话。旧对话保留原 key，开新会话只更换这个指向。 */
 export function weixinKey(userId: string): string {
@@ -71,19 +75,40 @@ export function bindWeixinAccount(params: { userId: string; botId: string; botTo
   for (const [userId, account] of Object.entries(all)) {
     if (userId !== params.userId && account.ilinkUserId === params.ilinkUserId) delete all[userId];
   }
-  const conversationKey = all[params.userId]?.conversationKey;
-  const account: WeixinAccount = { ...params, boundAt: Date.now(), cursor: "", sentSinceInbound: 0, ...(conversationKey ? { conversationKey } : {}) };
+  const prev = all[params.userId];
+  const conversationKey = prev?.conversationKey;
+  const boundBotId = prev?.boundBotId;
+  const boundConvKey = prev?.boundConvKey;
+  const account: WeixinAccount = {
+    ...params,
+    boundAt: Date.now(),
+    cursor: "",
+    sentSinceInbound: 0,
+    ...(conversationKey ? { conversationKey } : {}),
+    ...(boundBotId ? { boundBotId } : {}),
+    ...(boundConvKey ? { boundConvKey } : {}),
+  };
   all[params.userId] = account;
   save();
   weixinAccountEvents.emit("changed");
   return account;
 }
 
-export function patchWeixinAccount(userId: string, patch: Partial<Pick<WeixinAccount, "cursor" | "contextToken" | "lastInboundAt" | "sentSinceInbound" | "conversationKey">>): void {
+export function patchWeixinAccount(
+  userId: string,
+  patch: Partial<Pick<WeixinAccount, "cursor" | "contextToken" | "lastInboundAt" | "sentSinceInbound" | "conversationKey" | "boundBotId" | "boundConvKey">>,
+): void {
   const account = load()[userId];
   if (!account) return;
-  Object.assign(account, patch);
+  const bindingChanged =
+    ("boundBotId" in patch && patch.boundBotId !== account.boundBotId) ||
+    ("boundConvKey" in patch && patch.boundConvKey !== account.boundConvKey);
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) delete (account as Record<string, unknown>)[k];
+    else (account as Record<string, unknown>)[k] = v;
+  }
   save();
+  if (bindingChanged) weixinAccountEvents.emit("binding", userId);
 }
 
 export function removeWeixinAccount(userId: string): boolean {

@@ -135,6 +135,52 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${item.id}`, undefined, memberCookie)).status, 403);
   assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${item.id}`, undefined, adminCookie)).status, 200);
 
+  // 7.5 微信 ClawBot 绑定 Bot API 与权限边界
+  const { bindWeixinAccount, removeWeixinAccount } = await import("../src/core/weixin-accounts.js");
+  const privateBotRes = await req("POST", "/api/bots", { expertId: "claude", name: "管理员私密 Bot" });
+  assert.equal(privateBotRes.status, 201);
+  const { bot: privateBot } = (await privateBotRes.json()) as { bot: { id: string; mainConvKey: string } };
+  bindWeixinAccount({ userId: admin.id, botId: "wx-b1", botToken: "t1", baseUrl: "https://example.test", ilinkUserId: "u1@im.wechat" });
+  bindWeixinAccount({ userId: member.id, botId: "wx-b2", botToken: "t2", baseUrl: "https://example.test", ilinkUserId: "u2@im.wechat" });
+  try {
+    // admin 查询 /api/account/weixin 可见自己的 Bot 列表
+    const wxInfo0 = (await (await req("GET", "/api/account/weixin")).json()) as { linked: boolean; boundBotId: string | null; bots: { botId: string; convKey: string }[] };
+    assert.equal(wxInfo0.linked, true);
+    assert.equal(wxInfo0.boundBotId, null);
+    assert.ok(wxInfo0.bots.some((b) => b.botId === privateBot.id));
+
+    // admin 绑定到私有 Bot
+    const bindOk = await req("PATCH", "/api/account/weixin", { botId: privateBot.id, convKey: privateBot.mainConvKey });
+    assert.equal(bindOk.status, 200);
+    const boundView = (await bindOk.json()) as { boundBotId: string | null; boundConvKey: string | null };
+    assert.equal(boundView.boundBotId, privateBot.id);
+    assert.equal(boundView.boundConvKey, privateBot.mainConvKey);
+
+    // GET /api/bots/:id 反映当前用户的微信绑定状态
+    const botDetail = (await (await req("GET", `/api/bots/${privateBot.id}`)).json()) as { weixinBinding: { linked: boolean; bound: boolean } };
+    assert.equal(botDetail.weixinBinding.linked, true);
+    assert.equal(botDetail.weixinBinding.bound, true);
+
+    // member 无法把自己的微信绑定到未共享的管理员私有 Bot
+    const forbiddenBind = await req("PATCH", "/api/account/weixin", { botId: privateBot.id }, memberCookie);
+    assert.equal(forbiddenBind.status, 404);
+
+    // member 可以绑定到已共享的 Bot（共享对话或个人私聊）
+    const memberBind = await req("PATCH", "/api/account/weixin", { botId: bot.id, convKey: dmKey }, memberCookie);
+    assert.equal(memberBind.status, 200);
+    const memberBoundView = (await memberBind.json()) as { boundBotId: string | null; boundConvKey: string | null };
+    assert.equal(memberBoundView.boundBotId, bot.id);
+    assert.equal(memberBoundView.boundConvKey, dmKey);
+
+    // admin 解除绑定
+    const unbind = await req("PATCH", "/api/account/weixin", { botId: null });
+    assert.equal(unbind.status, 200);
+    assert.equal(((await unbind.json()) as { boundBotId: string | null }).boundBotId, null);
+  } finally {
+    removeWeixinAccount(admin.id);
+    removeWeixinAccount(member.id);
+  }
+
   // 8. member 退出共享后无法再访问
   assert.equal((await req("DELETE", `/api/bots/${bot.id}/members/${member.id}`, undefined, memberCookie)).status, 200);
   assert.equal((await req("GET", `/api/bots/${bot.id}`, undefined, memberCookie)).status, 404);
