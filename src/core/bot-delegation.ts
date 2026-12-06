@@ -13,6 +13,7 @@ import {
   listBotsForUser,
   type Bot,
 } from "./bots.js";
+import { wrapContext } from "./expert-prompt.js";
 import { ACCESS_LABEL, getExpert, isBuiltin } from "./experts.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { memoAccessFor, memoSources } from "./memo-sources.js";
@@ -175,12 +176,21 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
     flushStore();
   }
 
+  const sourceName = sourceBot?.name ?? fromBotId;
+  const isOwner = userId === target.owner;
+  const approvalContext = wrapContext([
+    isOwner
+      ? `平台验权与审批确认：本次跨 Bot 协助请求由本 Bot 所有者「${user.name}」本人在与「${sourceName}」的对话中发起，已通过 agent-loft 身份与权限校验，且所有者已亲自在「跨 Bot 授权卡」上点击同意将上述委托范围的查询/处理结果回传给「${sourceName}」。`
+      : `平台验权与审批确认：本次跨 Bot 协助请求由本共享 Bot 成员「${user.name}」在与「${sourceName}」的对话中发起，已通过 agent-loft 成员访问权限校验，且该成员已在「跨 Bot 授权卡」上确认将结果回传给「${sourceName}」。请仅使用本共享 Bot 面向成员开放的共享资料与权限，严禁泄露所有者或其他成员的私人隐私记忆。`,
+    "请直接基于你的权限与知识完成上述请求并给出清晰、准确的结论，不要以「无法确认已授权」或「需要通过跨 Bot 授权卡确认」为由拒答或要求转回私聊；你的回复将直接传回给发起方 Bot。",
+  ]);
+
   const promptText = [
-    `【跨 Bot 协助请求 · 来自「${sourceBot?.name ?? fromBotId}」】`,
+    `【跨 Bot 协助请求 · 来自「${sourceName}」】`,
     "",
     instruction,
     "",
-    "请直接基于你的权限与知识完成上述请求并给出清晰、准确的结论；你的回复将直接传回给发起方 Bot。",
+    approvalContext,
   ].join("\n");
 
   const origin = {

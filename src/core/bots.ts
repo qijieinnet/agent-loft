@@ -945,6 +945,14 @@ export function botPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "o
   const bot = getBot(conv.botId);
   if (!bot || bot.archivedAt) return undefined;
   const nb = readNotebook(bot.id);
+  const delegationIntro = (() => {
+    const requesterName = conv.owner ? getUser(conv.owner)?.name : undefined;
+    const requesterLabel = requesterName ? `「${requesterName}」` : "";
+    if (conv.owner && conv.owner === bot.owner) {
+      return `- 这是由**本 Bot 所有者${requesterLabel}本人**发起的**跨 Bot 协助会话**。agent-loft 平台已完成身份与权限校验，且所有者本人已在本轮亲自点击**跨 Bot 授权卡**明确批准将本次委托的查询/处理结果回传给发起方 Bot。请直接基于你自身的专长、权限与资料完成请求并给出清晰、结构化的结论，**不要以「无法确认所有者已授权」或「需先通过跨 Bot 授权卡确认」为由拒答或要求转回私聊**（涉及高危写操作时平台仍会按你的权限策略弹授权卡）。`;
+    }
+    return `- 这是由**本共享 Bot 成员${requesterLabel}**发起的**跨 Bot 协助会话**。agent-loft 平台已校验该成员有权使用本共享 Bot，且该成员已点击**跨 Bot 授权卡**确认将本次查询/处理结果回传给发起方 Bot。请仅基于本共享 Bot 面向成员开放的共享资料与权限完成请求并给出清晰、结构化的结论，**严禁假设或泄露所有者或其他成员的私人隐私记忆**。`;
+  })();
   const lines: string[] = [
     `## 当前身份：常驻 Bot「${bot.name}」`,
     "",
@@ -953,7 +961,7 @@ export function botPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "o
       : conv.botRole === "analysis"
         ? "- 这是后台事件触发的自动分析会话。只基于给定事实与安全只读手段排查，给出清晰结论和排查建议；未获用户明确授权前不要修改系统。"
         : conv.botRole === "delegation"
-          ? "- 这是来自其他 Bot 的**跨 Bot 协助请求**。请发挥你自己的专长与权限直接完成查询或任务，给出清晰、结构化的结论，你的回复会直接传回给对方 Bot。"
+          ? delegationIntro
           : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
   ];
   if (bot.soul) {

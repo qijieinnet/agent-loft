@@ -16,7 +16,8 @@ const { interactions } = await import("../src/core/interactions.js");
 const { addMemoryEntry, setMemoryOptions } = await import("../src/core/memory.js");
 const { sessionMemory } = await import("../src/core/personal.js");
 const { getConversation } = await import("../src/core/store.js");
-const { addBotMember, createBot } = await import("../src/core/bots.js");
+const { stripContext } = await import("../src/core/expert-prompt.js");
+const { addBotMember, botPromptBlock, createBot } = await import("../src/core/bots.js");
 const { executeBotDelegation, listDelegatableBots, validateDelegation } = await import("../src/core/bot-delegation.js");
 const { startTasksBridge, stopTasksBridge } = await import("../src/core/tasks-bridge.js");
 const { signTaskCaller, tasksSocketPath } = await import("../src/core/tasks-mcp.js");
@@ -28,6 +29,7 @@ saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot });
 
 let lastReceivedPrompt = "";
 let lastSessionExpertName = "";
+let lastSessionMemoPrompt = "";
 let replyFactory: (text: string, convExpert?: string) => string | Promise<string> = (text, ex) =>
   `[${ex ?? "bot"}] 查询结果：本月总支出 ¥4,280（收到：${text.slice(0, 30)}）`;
 
@@ -39,11 +41,13 @@ hub.registerDriver({
   stop: async () => {},
   createSession: (opts, events) => {
     const exName = opts.expert?.name ?? "Claude";
+    const memoPrompt = opts.memoPrompt ?? "";
     return {
       sessionId: `fake-${Date.now()}`,
       send: (input) => {
         lastReceivedPrompt = input.text;
         lastSessionExpertName = exName;
+        lastSessionMemoPrompt = memoPrompt;
         setImmediate(async () => {
           events.onTurnStart?.();
           try {
@@ -161,6 +165,12 @@ test("跨 Bot 双向同步通信：发现能力、审批确认、目标 Bot 用�
   assert.ok(approvalDetail.includes("同步等待结果回传"), "授权卡应标明回传方式");
   assert.equal(lastSessionExpertName, "账本专家", "应使用目标 Bot 自己的专家执行");
   assert.ok(lastReceivedPrompt.includes("请查询本月餐饮和总支出明细"));
+  assert.ok(lastReceivedPrompt.includes("<agent-loft-context>"), "委托消息应附带平台验权上下文");
+  assert.ok(lastReceivedPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "委托上下文应标明所有者身份");
+  assert.ok(lastReceivedPrompt.includes("跨 Bot 授权卡"), "委托上下文应明确说明已通过跨 Bot 授权卡审批");
+  assert.ok(!stripContext(lastReceivedPrompt).includes("<agent-loft-context>"), "展示给用户的文本应剥离平台上下文");
+  assert.ok(lastSessionMemoPrompt.includes("本 Bot 所有者「dlg-admin」本人"), "目标隔离会话系统背景应确认所有者身份");
+  assert.ok(lastSessionMemoPrompt.includes("跨 Bot 授权卡"), "目标隔离会话系统背景应确认跨 Bot 授权卡已批准");
   assert.ok(res.text.includes("本月总支出 ¥4,280"), "Bot A 应在同一轮拿到 Bot B 的查询结果");
   assert.ok(notices.some((n) => n.includes("已收到 Bot「账本管家 B」的协助回复")), "发起方对话应留下协作审计记录");
 });
@@ -272,6 +282,12 @@ test("多人权限与隐私边界：成员不能委托管理员私有 Bot；委�
   assert.ok(mem.prompt.includes("家庭共享账本"));
   assert.ok(!mem.prompt.includes("ADMIN_SECRET_ABOUT"), "不得泄露管理员自我介绍");
   assert.ok(!mem.prompt.includes("ADMIN_SECRET_PRIVATE_FACT"), "不得泄露管理员私人记忆");
+  const dlgPrompt = botPromptBlock(dlgConv) ?? "";
+  assert.ok(dlgPrompt.includes("本共享 Bot 成员「dlg-alice」"), "非所有者委托应标明共享成员身份");
+  assert.ok(!dlgPrompt.includes("本 Bot 所有者"), "非所有者委托绝不能标记为所有者本人");
+  assert.ok(dlgPrompt.includes("严禁假设或泄露所有者或其他成员的私人隐私记忆"));
+  assert.ok(lastReceivedPrompt.includes("本共享 Bot 成员「dlg-alice」"));
+  assert.ok(!lastReceivedPrompt.includes("本 Bot 所有者"));
 });
 
 test("异步模式（wait=false, mode=main）直接派发不阻塞", async () => {
