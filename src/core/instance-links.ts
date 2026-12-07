@@ -7,7 +7,7 @@ import { selfName } from "./servers.js";
 import { INSTANCE_LINK_V1 } from "./service-paths.js";
 import { getUser } from "./users.js";
 
-export type LinkScope = "memory-sync";
+export type LinkScope = "memory-sync" | "memo-sync";
 
 export interface LinkScopeDef {
   id: LinkScope;
@@ -17,6 +17,7 @@ export interface LinkScopeDef {
 
 export const LINK_SCOPES: readonly LinkScopeDef[] = [
   { id: "memory-sync", label: "记忆同步", description: "同步个人档案、记忆条目、摘要与聊天正文" },
+  { id: "memo-sync", label: "备忘录同步", description: "跨设备同步内置本地笔记库（文档、图片与目录）" },
 ];
 
 const VALID_SCOPES = new Set<string>(LINK_SCOPES.map((s) => s.id));

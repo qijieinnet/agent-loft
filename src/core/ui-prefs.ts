@@ -5,7 +5,8 @@ import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 
 export type SidebarNavItem = { id: string; visible: boolean };
 const NAV_IDS = ["search", "tasks", "library", "memos", "remote", "settings"];
-type Prefs = { dirOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[] };
+export type MemoSourcePrefs = { stars: string[]; recent: string[] };
+type Prefs = { dirOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
 
 const prefsPath = path.join(dataDir, "ui-prefs.json");
 let cache: Record<string, Prefs> | null = null;
@@ -99,6 +100,39 @@ export function setExpertOrder(userId: string, value: unknown): string[] {
   all[userId] = { ...all[userId], expertOrder };
   save();
   return expertOrder;
+}
+
+function cleanMemoPaths(list: unknown, max: number): string[] {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((p): p is string => typeof p === "string" && p.length > 0 && p.length <= 3000))].slice(0, max);
+}
+
+export function getMemoPrefs(userId: string, sourceId?: string): Record<string, MemoSourcePrefs> | MemoSourcePrefs {
+  const map = load()[userId]?.memoPrefs ?? {};
+  if (sourceId !== undefined) {
+    const entry = map[sourceId];
+    return { stars: [...(entry?.stars ?? [])], recent: [...(entry?.recent ?? [])] };
+  }
+  return map;
+}
+
+export function setMemoPrefs(userId: string, sourceId: string, patch: { stars?: unknown; recent?: unknown }): MemoSourcePrefs {
+  if (!sourceId || sourceId.length > 128) throw new Error("笔记库标识无效");
+  const all = load();
+  const prevMap = all[userId]?.memoPrefs ?? {};
+  const prev = prevMap[sourceId] ?? { stars: [], recent: [] };
+  const next: MemoSourcePrefs = {
+    stars: patch.stars !== undefined ? cleanMemoPaths(patch.stars, 200) : prev.stars,
+    recent: patch.recent !== undefined ? cleanMemoPaths(patch.recent, 50) : prev.recent,
+  };
+  const nextMap = { ...prevMap, [sourceId]: next };
+  const keys = Object.keys(nextMap);
+  if (keys.length > 64) {
+    for (const oldKey of keys.slice(0, keys.length - 64)) delete nextMap[oldKey];
+  }
+  all[userId] = { ...all[userId], memoPrefs: nextMap };
+  save();
+  return next;
 }
 
 export function deleteUiPrefs(userId: string): void {

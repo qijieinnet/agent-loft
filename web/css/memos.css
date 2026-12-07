@@ -147,3 +147,84 @@ dialog.memo-dialog[open] {
 }
 .memo-dialog .memo-row.danger { color: var(--danger); }
 dialog.memo-dialog::backdrop { background: transparent; overflow: hidden; overscroll-behavior: contain; }
+
+/* View tabs (最近 / 文件夹 / 标签 / 待办), breadcrumbs, tag cloud, global tasks */
+.memo-view-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 0 12px 6px; flex: none; }
+.memo-tab { padding: 5px 4px; font-size: 12px; border-radius: 6px; color: var(--fg-soft); text-align: center; background: transparent; }
+.memo-tab:hover { background: var(--bg-hover); color: var(--fg); }
+.memo-tab.active { background: var(--bg-hover); color: var(--fg); font-weight: 600; }
+.memo-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px 6px 6px; font-size: 12px; color: var(--fg-soft); }
+.memo-crumb { padding: 2px 5px; border-radius: 4px; color: inherit; font-size: 12px; }
+.memo-crumb:hover { background: var(--bg-hover); color: var(--fg); }
+.memo-crumb.current { color: var(--fg); font-weight: 600; }
+.memo-crumb-sep { opacity: .5; }
+.memo-tag-cloud { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 4px; }
+.memo-tag-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 13px; background: var(--bg-soft); color: var(--fg); border: 1px solid var(--border); }
+.memo-tag-chip:hover { border-color: var(--link); color: var(--link); }
+.memo-tag-count { font-size: 11px; color: var(--fg-soft); }
+.memo-task-row { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 7px 8px; border-radius: 7px; text-align: start; font-size: 13px; color: var(--fg); }
+.memo-task-row:hover { background: var(--bg-hover); }
+.memo-task-row.done { opacity: .6; }
+.memo-task-row.done .memo-row-text > span { text-decoration: line-through; }
+.memo-task-box { flex: none; font-size: 14px; color: var(--link); line-height: 1.4; }
+
+/* Workspace, split view, formatting bar, presence, backlinks, wikilink autocomplete */
+.memo-workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.memo-page.memo-split .memo-workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.memo-page.memo-split .memo-editor { border-right: 1px solid var(--border); }
+.memo-page.memo-split .memo-prose .cm-content { padding-inline: clamp(16px, 4%, 36px); }
+.memo-page .icon-btn.active { background: var(--bg-hover); color: var(--link); }
+.memo-format-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; align-items: center; gap: 3px; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--bg-side); flex: none; scrollbar-width: thin; }
+.memo-fmt-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; white-space: nowrap; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--fg-soft); min-height: 28px; }
+.memo-fmt-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.memo-fmt-btn.active { background: var(--bg-hover); color: var(--link); font-weight: 600; }
+.memo-fmt-btn.fmt-bold { font-weight: 800; min-width: 28px; }
+.memo-fmt-btn.fmt-italic { font-style: italic; font-family: Georgia, serif; min-width: 28px; }
+.memo-fmt-btn.fmt-strike { text-decoration: line-through; min-width: 28px; }
+.memo-fmt-select { flex: none; height: 28px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 12px; cursor: pointer; }
+.memo-fmt-sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+
+/* Floating selection toolbar & Notion-style / slash menu */
+.memo-sel-bar { position: absolute; z-index: 14; display: flex; align-items: center; gap: 2px; padding: 3px 5px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+.memo-slash-pop { position: absolute; z-index: 15; width: 268px; max-height: 280px; overflow: auto; padding: 5px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 10px 28px rgba(0,0,0,.18); display: grid; gap: 2px; }
+.memo-slash-opt { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 7px; text-align: start; color: var(--fg); font-size: 13px; }
+.memo-slash-opt.active, .memo-slash-opt:hover { background: var(--bg-hover); }
+.memo-slash-ico { width: 28px; height: 28px; flex: none; display: inline-grid; place-items: center; border-radius: 6px; background: var(--bg-soft); color: var(--fg); font-size: 12px; font-weight: 700; }
+.memo-slash-meta { display: grid; min-width: 0; }
+.memo-slash-meta strong { font-size: 13px; font-weight: 600; }
+.memo-slash-meta small { font-size: 11px; color: var(--fg-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Visual table picker, code language grid, shortcut help */
+.memo-table-grid { display: grid; grid-template-columns: repeat(6, 28px); gap: 5px; padding: 4px 0; }
+.memo-table-cell { width: 28px; height: 24px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-soft); padding: 0; }
+.memo-table-cell.on { background: var(--link); border-color: var(--link); opacity: .85; }
+.memo-table-size { font-size: 13px; font-weight: 600; color: var(--fg); }
+.memo-table-custom { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.memo-lang-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.memo-help-list { display: grid; gap: 8px; }
+.memo-help-row { display: grid; grid-template-columns: minmax(110px, auto) 1fr; gap: 10px; align-items: baseline; font-size: 13px; }
+.memo-help-row kbd { display: inline-block; padding: 2px 6px; border-radius: 5px; background: var(--bg-soft); border: 1px solid var(--border); font-family: var(--mono); font-size: 12px; white-space: nowrap; justify-self: start; }
+.memo-editor.drag-image { outline: 2px dashed var(--link); outline-offset: -4px; }
+.memo-presence { font-size: 12px; color: var(--link); background: var(--bg-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+
+.memo-backlinks { margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border); }
+.memo-backlinks-title { font-size: 13px; font-weight: 600; color: var(--fg-soft); margin: 0 0 10px; }
+.memo-backlinks-list { display: grid; gap: 6px; }
+.memo-backlink-item { display: grid; gap: 2px; padding: 8px 10px; border-radius: 8px; text-align: start; background: var(--bg-soft); color: var(--fg); border: 1px solid transparent; }
+.memo-backlink-item:hover { border-color: var(--border); background: var(--bg-hover); }
+.memo-backlink-item small { color: var(--fg-soft); font-size: 12px; }
+.memo-backlink-item span { font-size: 12px; color: var(--fg-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.memo-wikilink-pop { position: absolute; z-index: 12; min-width: 220px; max-width: 320px; max-height: 240px; overflow: auto; padding: 4px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,.16); display: grid; gap: 2px; }
+.memo-wikilink-opt { display: grid; text-align: start; padding: 6px 8px; border-radius: 6px; font-size: 13px; color: var(--fg); }
+.memo-wikilink-opt small { font-size: 11px; color: var(--fg-soft); }
+.memo-wikilink-opt.active, .memo-wikilink-opt:hover { background: var(--bg-hover); }
+
+/* Dialogs: checkboxes, version diff, conflict merge */
+.memo-check-row { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px !important; cursor: pointer; font-size: 13px; }
+.memo-check-row input[type=checkbox] { width: auto; accent-color: var(--link); }
+.memo-ver-modes { display: flex; gap: 6px; }
+.memo-snapshot-wrap { max-height: 48vh; overflow: auto; border-radius: 8px; }
+.memo-diff-box { max-height: 42vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-soft); font-size: 12px; }
+.memo-merge-text { font-family: var(--mono); font-size: 13px; min-height: 120px; resize: vertical; }
+.memo-conflict-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }

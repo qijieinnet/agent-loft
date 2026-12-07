@@ -65,7 +65,7 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     const paired = await call(linkRoot + "/pair", "", pair);
     assert.equal(paired.status, 200);
     const { token, scopes } = (await paired.json()) as { token: string; scopes: string[] };
-    assert.deepEqual(scopes, ["memory-sync"]);
+    assert.deepEqual(scopes, ["memory-sync", "memo-sync"]);
 
     // Ping succeeds over the channel even before memory-sync relay is enabled.
     const pingRes = await fetch(base + linkRoot + "/ping", {

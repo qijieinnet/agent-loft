@@ -105,7 +105,7 @@ test("one-time pairing binds an account, revocation stops a credential", () => {
   const device = sync.randomId();
   const { token } = links.redeemLinkInvite(code, device, "home-box");
   const authed = links.authenticatePeer(token, "memory-sync");
-  assert.deepEqual(authed, { user_id: u.id, device, name: "home-box", scopes: ["memory-sync"] });
+  assert.deepEqual(authed, { user_id: u.id, device, name: "home-box", scopes: ["memory-sync", "memo-sync"] });
   assert.throws(() => links.redeemLinkInvite(code, sync.randomId()));
   links.revokeInboundPeer(u.id, device);
   assert.equal(links.authenticatePeer(token, "memory-sync"), undefined);

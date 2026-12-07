@@ -1,14 +1,41 @@
 import { api } from "../lib/api.js";
 import { h, fill, icon, toast } from "../lib/dom.js";
-import { patchMarkdown } from "../lib/markdown.js";
+import { openImageViewer } from "../lib/image-viewer.js";
+import { copyText, patchMarkdown } from "../lib/markdown.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
 import { WS } from "../lib/ws.js";
 import { S, setContentHash, ui } from "../state.js";
 import { createEditor } from "./file-editor.js";
-import { findMemo, rememberFile, relocatePreference, vaultFiles, isFavorite, toggleFavorite } from "./memo-find.js";
-import { organizeDialog } from "./memo-organize.js";
+import { createEditorSlashMenu, createFormatBar, createSelectionToolbar, openLinkDialog } from "./memo-editor-tools.js";
+import {
+  findMemo,
+  rememberFile,
+  relocatePreference,
+  syncPreferences,
+  vaultFiles,
+  isFavorite,
+  toggleFavorite,
+} from "./memo-find.js";
+import { organizeDialog, organizeFolderDialog } from "./memo-organize.js";
 import { createMemoOutline } from "./memo-outline.js";
-import { askMemoName, chooseMemoVersion, openFileMenu, openLibraryMenu, manageMemoSource, confirmDisconnect, connectSource, memoAccessSettings, shareMemoSource } from "./memo-dialogs.js";
+import {
+  askMemoName,
+  builtinTemplates,
+  chooseMemoVersion,
+  conflictMergeDialog,
+  connectSource,
+  confirmDisconnect,
+  editMemoSource,
+  importFilesDialog,
+  manageMemoSource,
+  memoAccessSettings,
+  openFileMenu,
+  openFolderMenu,
+  openLibraryMenu,
+  openMemoSyncDialog,
+  shareMemoSource,
+  templatePickerDialog,
+} from "./memo-dialogs.js";
 import { createMemoList } from "./memo-list.js";
 import { closeSide, renderSidebar } from "./sidebar.js";
 import { renderTopbar } from "./topbar.js";
@@ -27,6 +54,29 @@ function noteStem(text) {
   return Array.from(cleaned).slice(0, 55).join("").trimEnd() || "未命名";
 }
 const button = (name, action, symbol) => h("button", { class: symbol ? "icon-btn" : "btn", title: name, "aria-label": name, onclick: action }, symbol ? icon(symbol) : name);
+
+export function parseMemoHash(raw) {
+  if (!raw) return null;
+  const trimmed = raw.replace(/^#/, "");
+  if (trimmed === "memos") return {};
+  if (!trimmed.startsWith("memos/")) return null;
+  const [pathPart, queryPart] = trimmed.slice("memos/".length).split("?", 2);
+  const slash = pathPart.indexOf("/");
+  if (slash < 0) return { sourceId: decodeURIComponent(pathPart) };
+  const sourceId = decodeURIComponent(pathPart.slice(0, slash));
+  const filePath = pathPart.slice(slash + 1).split("/").map(seg => {
+    try { return decodeURIComponent(seg); } catch { return seg; }
+  }).join("/");
+  const params = queryPart ? new URLSearchParams(queryPart) : null;
+  return { sourceId, path: filePath, ownerId: params?.get("owner") || undefined };
+}
+
+function memoHashOf(source, file) {
+  if (!source || !file) return "#memos";
+  const encodedPath = file.split("/").map(encodeURIComponent).join("/");
+  const query = source.sharedBy ? `?owner=${encodeURIComponent(source.sharedBy.id)}` : "";
+  return `#memos/${encodeURIComponent(source.id)}/${encodedPath}${query}`;
+}
 
 function relativePath(note, ref) {
   if (!ref || /^(?:[a-z][a-z\d+.-]*:|\/|#|\?)/i.test(ref)) return null;
@@ -82,11 +132,15 @@ function bindTreeWidth(root, handle, key) {
   return observer;
 }
 
-function notebook() {
+function notebook(initialTarget = null) {
   let sources = [], source, path = "", editor, original = "", version, dirty = false, busy = false, preview = false;
+  let splitMode = false;
   let conflict = false;
   let session, poll, receiving = false;
   let unborn = false, creationPath = "";
+  let cachedVaultNotes = null, wikilinkPop = null, wikilinkItems = [], wikilinkIdx = 0, wikilinkRange = null;
+  let splitTimer = null, backlinkController = null;
+  let pendingDeepTarget = initialTarget;
   const owner = S.user.id;
   const chooseKey = "aim.memoSource." + owner;
   const draftKey = "aim.memoDraft." + owner;
@@ -113,8 +167,23 @@ function notebook() {
     catch { return null; }
   }
   const root = h("section", { class: "memo-page no-source", "aria-label": "备忘录" });
-  const list = createMemoList({endpoint, shelfKey: () => shelfKey(), canWrite: () => !readOnly(),
-    currentFile: () => unborn ? "" : path, onOpen: (hit, row) => run(async () => {
+
+  async function enableWebIndex() {
+    if (!source || source.sharedBy) return;
+    const updated = await api(endpoint("access"), {
+      method: "PUT",
+      body: { access: source.access ?? "off", defaultOnly: true, indexEnabled: true },
+    });
+    Object.assign(source, updated);
+    void api(endpoint("index"), { method: "POST" }).catch(() => {});
+  }
+
+  const list = createMemoList({
+    endpoint,
+    shelfKey: () => shelfKey(),
+    canWrite: () => !readOnly(),
+    currentFile: () => unborn ? "" : path,
+    onOpen: (hit, row) => run(async () => {
       row?.setAttribute("aria-busy", "true");
       try {
         if (path === hit.path && !unborn && !conflict && !saveError) {
@@ -123,19 +192,52 @@ function notebook() {
         } else await openFile(hit.path);
         if (path !== hit.path) return;
         if (hit.needle) highlightHit(hit.needle);
-        if (narrow.matches && preview) openTree.focus({preventScroll: true});
+        if (narrow.matches && preview) openTree.focus({ preventScroll: true });
       } finally { row?.removeAttribute("aria-busy"); }
-    }), onMenu: fileMenu, onNewFolder: () => run(() => create(true)) });
+    }),
+    onMenu: fileMenu,
+    onFolderMenu: folderMenu,
+    onNewFolder: () => run(() => create(true)),
+    onEnableIndex: () => (!source?.sharedBy ? enableWebIndex() : null),
+  });
   const tree = list.tree;
   const noteDirectory = list.directory;
   const browseFolder = list.navigate;
-  const refreshTree = list.refresh;
+  const refreshTree = () => { cachedVaultNotes = null; list.refresh(); };
   const highlight = list.highlight;
   const toolbar = h("div", { class: "memo-bar" });
   const pane = h("section", { class: "memo-pane" });
+  const workspace = h("div", { class: "memo-workspace" });
   const editorHost = h("div", { class: "memo-editor" });
   const reading = h("div", { class: "memo-reading" });
   const outline = createMemoOutline(reading);
+  const backlinksBox = h("section", { class: "memo-backlinks", hidden: true });
+  const presenceBadge = h("span", { class: "memo-presence", hidden: true });
+  const imageInput = h("input", {
+    type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: true, hidden: true,
+    onchange: () => {
+      const files = [...(imageInput.files ?? [])];
+      imageInput.value = "";
+      if (files.length) void uploadImages(files);
+    },
+  });
+  const fmt = createFormatBar({ getEditor: () => editor, isBusy: () => busy, onUploadImage: () => imageInput.click() });
+  const formatBar = fmt.el;
+  formatBar.append(imageInput);
+  const slashMenu = createEditorSlashMenu({
+    pane,
+    editorHost,
+    getEditor: () => editor,
+    isActive: () => !!editor && !preview && !readOnly() && markdown(path),
+    onUploadImage: () => imageInput.click(),
+  });
+  const selToolbar = createSelectionToolbar({
+    pane,
+    getEditor: () => editor,
+    isActive: () => !!editor && !preview && !readOnly() && markdown(path) && !slashMenu.isOpen(),
+  });
+  editorHost.addEventListener("scroll", () => { slashMenu.close(); selToolbar.hide(); }, { passive: true, capture: true });
+
   let positionTimer, lastPosition = "", pendingPosition;
   function savedPosition(s) {
     try {
@@ -167,31 +269,94 @@ function notebook() {
   }, { passive: true });
   const noteTitle = h("h1", { class: "memo-note-title" });
   const markdownBody = h("div", { class: "md" });
-  const paper = h("article", { class: "memo-paper" }, noteTitle, markdownBody);
+  const paper = h("article", { class: "memo-paper" }, noteTitle, markdownBody, backlinksBox);
   const status = h("span", { class: "memo-status", role: "status" });
   const footer = h("div", { class: "memo-footer" });
   const retryButton = button("重试保存", () => void saveNow().catch(err => toast(err.message)));
+  const mergeButton = button("对比与合并", () => void run(openConflictMerge));
   let feedbackTimer, lastSaveState;
+
+  function renderMarkdownPreview() {
+    if (!editor) return;
+    const text = editor.text();
+    if (!markdown(path)) { fill(reading, h("pre", {}, text)); return; }
+    patchMarkdown(markdownBody, text, { sanitizeOptions: noteMarkup, prepare: prepareNote });
+    const title = path.split("/").pop().replace(/\.(md|markdown)$/i, "");
+    const heading = markdownBody.firstElementChild;
+    if (noteTitle.textContent !== title) noteTitle.textContent = title;
+    noteTitle.hidden = heading?.tagName === "H1" && heading.textContent === title;
+    if (paper.parentNode !== reading) fill(reading, paper);
+    outline.update(markdownBody);
+  }
+
+  function loadBacklinks(file) {
+    backlinkController?.abort();
+    backlinksBox.hidden = true;
+    fill(backlinksBox);
+    if (!file || unborn || !markdown(file)) return;
+    const controller = backlinkController = new AbortController();
+    void (async () => {
+      try {
+        const data = await api(endpoint("backlinks", file), { signal: controller.signal });
+        if (controller.signal.aborted || file !== path) return;
+        if (!data.ready || !data.hits?.length) return;
+        fill(backlinksBox,
+          h("h3", { class: "memo-backlinks-title" }, `反向链接（${data.hits.length}）`),
+          h("div", { class: "memo-backlinks-list" }, data.hits.map(hit => h("button", {
+            type: "button", class: "memo-backlink-item",
+            onclick: () => void run(() => openFile(hit.path)),
+          },
+          h("strong", {}, hit.path.split("/").pop().replace(/\.(md|markdown)$/i, "")),
+          h("small", {}, hit.path),
+          hit.snippet ? h("span", {}, hit.snippet) : null))),
+        );
+        backlinksBox.hidden = false;
+      } catch { /* ignore */ }
+    })();
+  }
+
   function switchMode(readingMode) {
     if (!editor || readOnly() || readingMode === preview) return;
     savePosition();
     preview = readingMode;
+    if (preview) splitMode = false;
+    closeWikilinkMenu();
+    slashMenu.close();
+    selToolbar.hide();
     modes();
     restorePosition();
     if (!preview) editor.focus();
   }
+
+  function toggleSplitMode() {
+    if (!editor || readOnly() || narrow.matches || !markdown(path)) return;
+    if (preview) {
+      preview = false;
+      splitMode = true;
+    } else {
+      splitMode = !splitMode;
+    }
+    modes();
+    editor.focus();
+  }
+
   const modeButton = button("编辑", () => {
     if (busy) return;
     if (unborn && !dirty && !saving) { backToList(); return; }
     switchMode(!preview);
     if (preview) void saveNow().catch(() => {});
   });
+  const splitButton = button("分屏预览", toggleSplitMode, "panel");
+  splitButton.classList.add("memo-desktop");
+  const askAiButton = button("围绕此笔记对话", () => void startChatWithNote(), "chat");
+
   const narrow = matchMedia("(max-width: 768px)");
   function setTreeOpen(open) {
     root.classList.toggle("show-list", open);
   }
   const onScreenChange = () => {
     closeMenu();
+    if (narrow.matches && splitMode) { splitMode = false; modes(); }
     editor?.measure();
     restorePosition();
   };
@@ -248,13 +413,36 @@ function notebook() {
       ...(source.sharedBy ? { owner: source.sharedBy.id } : {}), ...(action === "file" ? { collab: "1" } : {}), ...(cursor ? { cursor } : {}) });
   }
   const shelfKey = () => readingKey(source) + ".files";
+
+  function updatePresence(collaborators) {
+    const others = (collaborators ?? []).filter(c => c.name && c.name !== S.user?.name);
+    if (!others.length) {
+      presenceBadge.hidden = true;
+      presenceBadge.textContent = "";
+      return;
+    }
+    presenceBadge.hidden = false;
+    presenceBadge.textContent = "协作中：" + others.map(c => c.name).join("、");
+    presenceBadge.title = presenceBadge.textContent;
+  }
+
   async function openTrash() {
-    const hit = await findMemo(endpoint, shelfKey(), "", true);
+    const hit = await findMemo(endpoint, shelfKey(), "", true, {
+      onPurge: async item => {
+        await api(endpoint("organize", item.path), { method: "POST", body: { op: "purge" } });
+        toast("已永久删除");
+      },
+      onEmptyTrash: async () => {
+        await api(endpoint("organize", ""), { method: "POST", body: { op: "empty-trash" } });
+        toast("回收站已清空");
+      },
+    });
     if (!hit) return;
-    const result = await api(endpoint("organize", hit.path), {method:"POST", body:{op:"restore"}});
+    const result = await api(endpoint("organize", hit.path), { method: "POST", body: { op: "restore" } });
     refreshTree();
     toast("已恢复「" + result.path + "」");
   }
+
   function highlightHit(term) {
     const needle = term.toLowerCase();
     const walker = document.createTreeWalker(reading, NodeFilter.SHOW_TEXT);
@@ -264,35 +452,172 @@ function notebook() {
       const at = node.data.toLowerCase().indexOf(needle);
       if (at < 0) continue;
       const range = document.createRange();
-      range.setStart(node,at);
-      range.setEnd(node,at+term.length);
+      range.setStart(node, at);
+      range.setEnd(node, at + term.length);
       reading.scrollTop += range.getBoundingClientRect().top - reading.getBoundingClientRect().top - reading.clientHeight / 3;
-      if (globalThis.Highlight && globalThis.CSS?.highlights) CSS.highlights.set("memo-search",new Highlight(range));
+      if (globalThis.Highlight && globalThis.CSS?.highlights) CSS.highlights.set("memo-search", new Highlight(range));
       return;
     }
     // Formatted links and nested markup can split the original phrase across text nodes.
     const block = markdownBody._blocks?.find(b => b.raw.toLowerCase().includes(needle));
-    block?.nodes.find(n => n.nodeType === 1)?.scrollIntoView({block:"center"});
+    block?.nodes.find(n => n.nodeType === 1)?.scrollIntoView({ block: "center" });
   }
+
+  // ---- [[ Wikilink autocomplete ----
+  function closeWikilinkMenu() {
+    wikilinkPop?.remove();
+    wikilinkPop = null;
+    wikilinkItems = [];
+    wikilinkRange = null;
+  }
+
+  async function ensureVaultNotesCache() {
+    if (cachedVaultNotes || !source) return cachedVaultNotes ?? [];
+    const listNotes = [];
+    try {
+      for await (const p of vaultFiles(endpoint)) {
+        if (markdown(p)) listNotes.push(p);
+        if (listNotes.length >= 500) break;
+      }
+      cachedVaultNotes = listNotes;
+    } catch { /* ignore */ }
+    return cachedVaultNotes ?? [];
+  }
+
+  function applyWikilink(itemPath) {
+    if (!editor || !wikilinkRange) return;
+    const stem = itemPath.replace(/\.(md|markdown)$/i, "");
+    const shortName = stem.split("/").pop();
+    const sameDir = parent(itemPath) === parent(path);
+    const label = sameDir ? shortName : stem;
+    editor.replaceRange(wikilinkRange.from, wikilinkRange.to, `[[${label}]]`);
+    closeWikilinkMenu();
+  }
+
+  function renderWikilinkMenu(coords) {
+    if (!wikilinkItems.length || !coords) { closeWikilinkMenu(); return; }
+    if (!wikilinkPop) {
+      wikilinkPop = h("div", { class: "memo-wikilink-pop", role: "listbox", "aria-label": "双链补全" });
+      pane.append(wikilinkPop);
+    }
+    const paneRect = pane.getBoundingClientRect();
+    const left = Math.max(12, Math.min(paneRect.width - 260, coords.left - paneRect.left));
+    const top = Math.min(paneRect.height - 200, Math.max(48, coords.bottom - paneRect.top + 4));
+    wikilinkPop.style.left = left + "px";
+    wikilinkPop.style.top = top + "px";
+    fill(wikilinkPop, wikilinkItems.map((p, idx) => h("button", {
+      type: "button",
+      class: "memo-wikilink-opt" + (idx === wikilinkIdx ? " active" : ""),
+      onmousedown: e => { e.preventDefault(); applyWikilink(p); },
+    }, h("strong", {}, p.split("/").pop().replace(/\.(md|markdown)$/i, "")), h("small", {}, parent(p) || "根目录"))));
+  }
+
+  async function updateWikilinkMenu() {
+    if (!editor || preview || readOnly() || !markdown(path)) { closeWikilinkMenu(); return; }
+    const st = editor.wikilinkState();
+    if (!st) { closeWikilinkMenu(); return; }
+    wikilinkRange = { from: st.from, to: st.to };
+    const notes = await ensureVaultNotesCache();
+    const q = st.query.trim().toLowerCase();
+    wikilinkItems = notes
+      .filter(p => p !== path && (!q || p.toLowerCase().includes(q)))
+      .slice(0, 10);
+    wikilinkIdx = Math.max(0, Math.min(wikilinkIdx, wikilinkItems.length - 1));
+    renderWikilinkMenu(st.coords);
+  }
+
+  editorHost.addEventListener("keydown", e => {
+    if (!wikilinkPop || !wikilinkItems.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      wikilinkIdx = (wikilinkIdx + (e.key === "ArrowDown" ? 1 : wikilinkItems.length - 1)) % wikilinkItems.length;
+      const st = editor?.wikilinkState();
+      renderWikilinkMenu(st?.coords);
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      applyWikilink(wikilinkItems[wikilinkIdx]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeWikilinkMenu();
+    }
+  }, true);
+
+  // ---- Daily note & templates ----
+  async function openDailyNote() {
+    if (!source || readOnly() || !(await discardable())) return;
+    const daily = builtinTemplates()[0];
+    const targetPath = join(daily.folder, daily.filename);
+    try {
+      const data = await api(endpoint("file", targetPath));
+      await showText(targetPath, data, false);
+    } catch (err) {
+      if (err.status !== 404) throw err;
+      await api(endpoint("folder", daily.folder), { method: "POST" }).catch(() => {});
+      const data = await api(endpoint("file", targetPath), { method: "PUT", body: { text: daily.content, version: null } });
+      await showText(targetPath, { ...data, text: daily.content }, true);
+      refreshTree();
+      toast("已创建今日日记");
+    }
+  }
+
+  async function createFromTemplate() {
+    if (!source || readOnly() || !(await discardable())) return;
+    const tpl = await templatePickerDialog(endpoint);
+    if (!tpl) return;
+    const targetFolder = tpl.folder ?? noteDirectory();
+    if (tpl.folder) await api(endpoint("folder", tpl.folder), { method: "POST" }).catch(() => {});
+    const target = join(targetFolder, tpl.filename || `${tpl.name}.md`);
+    await showText(target, { text: "", version: null, unborn: true }, true, { source: source.id, path: target, version: null, text: tpl.content, unborn: true });
+  }
+
+  async function startChatWithNote() {
+    if (!source || !path) return;
+    const content = editor ? editor.text() : "";
+    const excerpt = content.length > 6000 ? content.slice(0, 6000) + "\n\n…（正文较长，已节选前 6000 字）" : content;
+    const { newDraft } = await import("./messages.js");
+    newDraft({ inheritLatest: true });
+    if (ui.input) {
+      ui.input.value = `请结合我的备忘录「${source.name} / ${path}」协助我：\n\n---\n${excerpt}\n---\n\n`;
+      ui.input.dispatchEvent(new Event("input", { bubbles: true }));
+      ui.input.focus();
+      ui.input.setSelectionRange(ui.input.value.length, ui.input.value.length);
+    }
+  }
+
   const shortcut = e => {
     if (S.view !== "memos" || !source || busy || document.querySelector(".overlay")) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === "o") {
       e.preventDefault();
       setCollapsed(false);
       setTreeOpen(true);
       list.query.focus();
+    } else if (mod && e.key.toLowerCase() === "e" && editor && !readOnly()) {
+      e.preventDefault();
+      switchMode(!preview);
+      if (preview) void saveNow().catch(() => {});
+    } else if (mod && e.key === "\\" && editor && !readOnly() && !narrow.matches && markdown(path)) {
+      e.preventDefault();
+      toggleSplitMode();
+    } else if (mod && e.shiftKey && e.key.toLowerCase() === "d" && !readOnly()) {
+      e.preventDefault();
+      void run(openDailyNote);
     }
   };
   pane.addEventListener("keydown", e => {
     if (e.key === "Escape" && narrow.matches && !ui.menu && !e.isComposing && preview) backToList();
   });
-  document.addEventListener("keydown",shortcut);
+  document.addEventListener("keydown", shortcut);
+
   async function organize(file, action) {
     if (readOnly() || !(await discardable())) return;
-    const op = await organizeDialog(endpoint,file,action);
+    const op = await organizeDialog(endpoint, file, action);
     if (!op) return;
-    const result = await api(endpoint("organize",file),{method:"POST",body:op});
-    relocatePreference(shelfKey(),file,op.op === "move" ? result.path : null);
+    const result = await api(endpoint("organize", file), { method: "POST", body: op });
+    relocatePreference(shelfKey(), file, op.op === "move" ? result.path : null);
     if (path === file) {
       resetDocument(); forgetPosition(source);
       showEmptyPane();
@@ -300,11 +625,49 @@ function notebook() {
       else setTreeOpen(true);
     }
     refreshTree();
-    toast(op.op === "move" ? "已更新文件位置" : "已移入回收站");
+    const linkNote = result.updatedLinks ? `，并同步更新了 ${result.updatedLinks} 篇引用笔记` : "";
+    toast(op.op === "move" ? "已更新文件位置" + linkNote : "已移入回收站");
   }
+
+  async function organizeFolder(folderPath, action) {
+    if (readOnly() || !(await discardable())) return;
+    const op = await organizeFolderDialog(endpoint, folderPath, action);
+    if (!op) return;
+    const result = await api(endpoint("organize", folderPath), { method: "POST", body: op });
+    if (path && (path === folderPath || path.startsWith(folderPath + "/"))) {
+      resetDocument();
+      forgetPosition(source);
+      showEmptyPane();
+      if (op.op === "move-folder" && result.path) {
+        const nextFile = result.path + path.slice(folderPath.length);
+        await openFile(nextFile).catch(() => {});
+      }
+    }
+    if (op.op === "move-folder" && result.path) browseFolder(result.path);
+    else browseFolder(parent(folderPath));
+    refreshTree();
+    toast(op.op === "delete-folder" ? "已删除文件夹" : "已更新文件夹");
+  }
+
+  function folderMenu(anchor, folderPath) {
+    if (busy || !folderPath || readOnly()) return;
+    openFolderMenu(anchor, {
+      onImport: () => importFilesDialog(endpoint, folderPath, () => refreshTree()),
+      onRename: () => run(() => organizeFolder(folderPath, "rename-folder")),
+      onMove: () => run(() => organizeFolder(folderPath, "move-folder")),
+      onDelete: () => run(() => organizeFolder(folderPath, "delete-folder")),
+    });
+  }
+
   function fileMenu(anchor, file) {
     if (busy || !file) return;
     const current = file === path && !unborn;
+    const downloadExport = fmt => {
+      const a = h("a", { href: endpoint("export", file) + "&format=" + fmt, download: "" });
+      document.body.append(a);
+      a.click();
+      a.remove();
+    };
     openFileMenu(anchor, {
       favorite: isFavorite(shelfKey(), file),
       onFavorite: () => {
@@ -312,20 +675,32 @@ function notebook() {
         list.refreshFavorites();
         toast(added ? "已收藏" : "已取消收藏");
       },
-      onOutline: current && preview && outline.available() ? () => outline.open(anchor) : null,
+      onOutline: current && (preview || splitMode) && outline.available() ? () => outline.open(anchor) : null,
       onHistory: current && editor ? () => run(openHistory) : null,
+      onAskAi: current && editor ? () => void startChatWithNote() : null,
+      onCopyLink: () => {
+        const linkUrl = location.origin + location.pathname + memoHashOf(source, file);
+        void copyText(linkUrl);
+        toast("已复制笔记链接");
+      },
+      onExportMd: !imageFile(file) ? () => downloadExport("md") : null,
+      onExportHtml: !imageFile(file) ? () => downloadExport("html") : null,
       onOrganize: readOnly() ? null : action => run(() => organize(file, action)),
     });
   }
+
   function sync() {
     retryButton.hidden = !saveError || conflict;
     retryButton.disabled = busy || !!saving;
     status.title = saveError;
     modeButton.disabled = busy;
+    splitButton.disabled = busy;
     choose.setAttribute("aria-disabled", String(busy));
     more.setAttribute("aria-disabled", String(busy));
     more.hidden = unborn;
+    askAiButton.hidden = unborn || !editor;
     copyButton.hidden = !conflict || readOnly();
+    mergeButton.hidden = !conflict || readOnly() || unborn;
     const state = conflict || saveError ? "error" : saving ? "saving" : dirty ? "pending" : unborn ? "blank" : "saved";
     status.textContent = conflict ? "远端已更改" : saveError ? "保存失败" : saving ? "正在保存…" : dirty ? "待自动保存" : unborn ? "" : "已保存";
     status.dataset.state = state;
@@ -366,10 +741,18 @@ function notebook() {
       try { await saveNow(); return true; }
       catch { /* Keep the draft unless the user explicitly discards it. */ }
     }
-    return confirmDialog({ title: "当前草稿尚未保存", message: saveError || "远端版本已更改。可以返回编辑器另存副本。", confirmText: "放弃修改", danger: true });
+    return confirmDialog({ title: "当前草稿尚未保存", message: saveError || "远端版本已更改。可以返回编辑器对比合并或另存副本。", confirmText: "放弃修改", danger: true });
   }
   function resetDocument() {
     globalThis.CSS?.highlights?.delete("memo-search");
+    closeWikilinkMenu();
+    slashMenu.close();
+    selToolbar.hide();
+    clearTimeout(splitTimer);
+    backlinkController?.abort();
+    backlinksBox.hidden = true;
+    fill(backlinksBox);
+    updatePresence([]);
     savePosition();
     lastPosition = "";
     pendingPosition = null;
@@ -389,17 +772,18 @@ function notebook() {
     editor = null;
     unborn = false;
     creationPath = "";
-    dirty = conflict = preview = false;
-    root.classList.remove("has-file");
+    dirty = conflict = preview = splitMode = false;
+    root.classList.remove("has-file", "memo-split");
     path = original = "";
     fill(editorHost);
     outline.update(null);
     patchMarkdown(markdownBody, "");
     fill(reading);
   }
-  async function select(s, draft) {
+  async function select(s, draft, deepFile = null) {
     resetDocument();
     source = s;
+    cachedVaultNotes = null;
     setTreeOpen(true);
     if (s) localStorage.setItem(chooseKey, s.id);
     fillChoices();
@@ -412,6 +796,15 @@ function notebook() {
       return;
     }
     list.reset();
+    void syncPreferences(shelfKey(), s.id).then(() => { if (source === s) list.refresh(); });
+    if (deepFile) {
+      try {
+        await openFile(deepFile);
+        return;
+      } catch (err) {
+        toast("无法打开链接中的笔记：" + err.message);
+      }
+    }
     if (!readOnly() && draft?.unborn && draft.source === s.id && typeof draft.path === "string" && typeof draft.text === "string") {
       return showText(draft.path, { text: "", version: null, unborn: true }, true, draft);
     }
@@ -450,8 +843,7 @@ function notebook() {
       const previous = source;
       await run(() => select(latest ?? sources[0]));
       if (previous && !latest) forgetPosition(previous);
-    }
-    else {
+    } else {
       Object.assign(source, latest);
       fillChoices();
     }
@@ -464,14 +856,31 @@ function notebook() {
   }
   function libraryMenu() {
     if (busy || !source) return;
-    openLibraryMenu(choose, {source, sources,
+    openLibraryMenu(choose, {
+      source, sources,
       onSelect: selected => run(async () => {
         if (selected.id !== source.id && await discardable()) await select(selected);
       }),
-      onConnect: addSource, onTrash: readOnly() ? null : () => run(openTrash),
+      onDailyNote: readOnly() ? null : () => run(openDailyNote),
+      onTemplate: readOnly() ? null : () => run(createFromTemplate),
+      onConnect: addSource,
+      onTrash: readOnly() ? null : () => run(openTrash),
       onManage: source.sharedBy ? null : () => manageMemoSource(source, {
+        onEdit: () => run(() => editMemoSource(source, async updated => {
+          Object.assign(source, updated);
+          fillChoices();
+          refreshTree();
+        })),
+        onSync: source.kind === "local" ? () => openMemoSyncDialog(() => { void reloadSources(); refreshTree(); }) : null,
         onAccess: () => run(() => memoAccessSettings(source)),
         onShare: () => run(() => shareMemoSource(source)),
+        onImport: () => importFilesDialog(endpoint, noteDirectory(), () => refreshTree()),
+        onExportZip: () => {
+          const a = h("a", { href: endpoint("export", "") + "&format=zip", download: "" });
+          document.body.append(a);
+          a.click();
+          a.remove();
+        },
         onDisconnect: () => run(disconnect),
       }),
     });
@@ -489,45 +898,50 @@ function notebook() {
   function modes() {
     const mode = preview ? "编辑" : "完成";
     modeButton.textContent = mode;
-    modeButton.title = mode;
+    modeButton.title = `${mode}（Ctrl/⌘+E）`;
     modeButton.setAttribute("aria-label", mode);
-    reading.hidden = !preview;
+    const showSplit = !preview && splitMode && !narrow.matches && markdown(path);
+    root.classList.toggle("memo-split", showSplit);
+    splitButton.hidden = readOnly() || !markdown(path);
+    splitButton.classList.toggle("active", showSplit);
+    splitButton.setAttribute("aria-pressed", String(showSplit));
+    formatBar.hidden = preview || readOnly() || !markdown(path);
+    if (!formatBar.hidden) fmt.syncState();
+    else { slashMenu.close(); selToolbar.hide(); }
+    reading.hidden = !preview && !showSplit;
     editorHost.hidden = preview;
-    if (!preview) { outline.update(null); editor?.measure(); return; }
-    const text = editor.text();
-    if (!markdown(path)) { fill(reading, h("pre", {}, text)); return; }
-    patchMarkdown(markdownBody, text, { sanitizeOptions: noteMarkup, prepare: prepareNote });
-    const title = path.split("/").pop().replace(/\.(md|markdown)$/i, "");
-    const heading = markdownBody.firstElementChild;
-    if (noteTitle.textContent !== title) noteTitle.textContent = title;
-    noteTitle.hidden = heading?.tagName === "H1" && heading.textContent === title;
-    if (paper.parentNode !== reading) fill(reading, paper);
-    outline.update(markdownBody);
+    if (!preview && !showSplit) { outline.update(null); editor?.measure(); return; }
+    renderMarkdownPreview();
+    if (showSplit) editor?.measure();
   }
-  function prepareNote(box, {raw, offset, chunk}) {
+  function prepareNote(box, { raw, offset, chunk }) {
     for (const el of box.querySelectorAll("[class]")) {
       const language = el.tagName === "CODE" && /^language-[\w+-]+$/.test(el.className);
       if (!language) el.removeAttribute("class");
     }
     const inputs = [...box.querySelectorAll("input")];
     const markers = [...raw.matchAll(/^(?:[ \t]*>[ \t]?)*[ \t]*(?:[-+*]|\d+[.)])[ \t]+\[([ xX])\](?=\s|$)/gm)];
-    const tasks = !/<input\b/i.test(raw) && !readOnly() && chunk.every(t => ["list","blockquote","space"].includes(t.type)) &&
-      inputs.length === markers.length && inputs.every((el,i) => el.closest("li") && el.checked === (markers[i][1] !== " "));
-    inputs.forEach((el,i) => {
+    const tasks = !/<input\b/i.test(raw) && !readOnly() && chunk.every(t => ["list", "blockquote", "space"].includes(t.type)) &&
+      inputs.length === markers.length && inputs.every((el, i) => el.closest("li") && el.checked === (markers[i][1] !== " "));
+    inputs.forEach((el, i) => {
       el.type = "checkbox"; el.disabled = !tasks;
       if (!tasks) return;
       const m = markers[i], at = offset + m.index + m[0].lastIndexOf("[") + 1;
-      el.setAttribute("aria-label",el.closest("li").textContent.trim());
+      el.setAttribute("aria-label", el.closest("li").textContent.trim());
       el.onchange = () => {
-        if (busy || conflict || !editor.toggleTask(at,m[1])) { el.checked = m[1] !== " "; return; }
+        if (busy || conflict || !editor.toggleTask(at, m[1])) { el.checked = m[1] !== " "; return; }
         modes();
       };
     });
     for (const img of box.querySelectorAll("img")) {
       const file = relativePath(path, img.getAttribute("src"));
       img.removeAttribute("srcset");
-      if (file && imageFile(file)) img.src = endpoint("image", file);
-      else img.removeAttribute("src");
+      if (file && imageFile(file)) {
+        const src = endpoint("image", file);
+        img.src = src;
+        img.style.cursor = "zoom-in";
+        img.onclick = () => openImageViewer(reading, src, img.alt || file.split("/").pop(), img, { kind: "图片", download: src });
+      } else img.removeAttribute("src");
     }
     for (const a of box.querySelectorAll("a")) {
       const ref = a.getAttribute("href");
@@ -536,7 +950,8 @@ function notebook() {
       a.removeAttribute("href");
       if (file) {
         const hash = ref.indexOf("#");
-        a.href = "#memos";
+        a.href = memoHashOf(source, file);
+        a.dataset.memoLink = "1";
         a.onclick = e => {
           e.preventDefault();
           void run(async () => {
@@ -557,35 +972,39 @@ function notebook() {
       const parts = [], value = node.data;
       let start = 0;
       for (const m of value.matchAll(/\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/g)) {
-        const [name,...fragment] = m[1].split("#");
-        const link = h("a",{href:"#memos",onclick:e => {
-          e.preventDefault(); void run(async () => {
-            let file = path;
-            if (name) {
-              const matches = [];
-              for await (const item of vaultFiles(endpoint)) {
-                const normalized = item.replace(/\.(md|markdown)$/i,"");
-                const target = name.trim().replace(/\.(md|markdown)$/i,"");
-                if (normalized === target || normalized.endsWith("/"+target)) matches.push(item);
+        const [name, ...fragment] = m[1].split("#");
+        const link = h("a", {
+          href: "#memos",
+          "data-memo-link": "1",
+          onclick: e => {
+            e.preventDefault(); void run(async () => {
+              let file = path;
+              if (name) {
+                const matches = [];
+                for await (const item of vaultFiles(endpoint)) {
+                  const normalized = item.replace(/\.(md|markdown)$/i, "");
+                  const target = name.trim().replace(/\.(md|markdown)$/i, "");
+                  if (normalized === target || normalized.endsWith("/" + target)) matches.push(item);
+                }
+                if (!matches.length) { toast("找不到笔记「" + name + "」"); return; }
+                const stem = value => value.replace(/\.(md|markdown)$/i, "");
+                const wanted = stem(name.trim());
+                const exact = matches.find(p => stem(p) === join(parent(path), wanted)) ?? matches.find(p => stem(p) === wanted);
+                file = exact || matches[0];
+                if (!exact && matches.length > 1) {
+                  const hit = await findMemo(endpoint, shelfKey(), name);
+                  if (!hit) return;
+                  file = hit.path;
+                }
+                await openFile(file);
               }
-              if (!matches.length) { toast("找不到笔记「"+name+"」"); return; }
-              const stem = value => value.replace(/\.(md|markdown)$/i,"");
-              const wanted = stem(name.trim());
-              const exact = matches.find(p => stem(p) === join(parent(path),wanted)) ?? matches.find(p => stem(p) === wanted);
-              file = exact || matches[0];
-              if (!exact && matches.length > 1) {
-                const hit = await findMemo(endpoint,shelfKey(),name);
-                if (!hit) return;
-                file = hit.path;
-              }
-              await openFile(file);
-            }
-            if (path === file && fragment.length) outline.jump(fragment.join("#"));
-          });
-        }},m[2] || m[1]);
-        parts.push(value.slice(start,m.index),link); start = m.index+m[0].length;
+              if (path === file && fragment.length) outline.jump(fragment.join("#"));
+            });
+          },
+        }, m[2] || m[1]);
+        parts.push(value.slice(start, m.index), link); start = m.index + m[0].length;
       }
-      if (start) node.replaceWith(...parts,value.slice(start));
+      if (start) node.replaceWith(...parts, value.slice(start));
     }
   }
   function updatePath(file) {
@@ -610,19 +1029,40 @@ function notebook() {
     root.classList.add("has-file");
     updatePath(file);
     editorHost.classList.toggle("memo-prose", markdown(file));
-    fill(toolbar, openTree, foldTree, pathLabel, modeButton, more);
-    fill(footer, status, copyButton, retryButton);
-    fill(pane, toolbar, editorHost, reading, footer);
+    fill(toolbar, openTree, foldTree, pathLabel, presenceBadge, askAiButton, splitButton, modeButton, more);
+    fill(workspace, editorHost, reading);
+    fill(footer, status, mergeButton, copyButton, retryButton);
+    fill(pane, toolbar, formatBar, workspace, footer);
     session = conflict ? null : data.collab;
-    editor = await createEditor({ parent: editorHost, readOnly: readOnly(), collaboration: session, text: session ? original : draft?.text ?? original, name: file, onSave: () => void saveNow().catch(err => toast(err.message)), onChange: () => {
-      if (receiving) return;
-      dirty = editor.collaboration ? !!editor.collaboration.pending() : unborn ? !!editor.text().trim() : editor.text() !== original;
-      if (!conflict) { saveError = ""; retryMs = 0; }
-      scheduleSave();
-      clearTimeout(draftTimer);
-      draftTimer = setTimeout(persistDraft, 400);
-      sync();
-    } });
+    updatePresence(session?.collaborators);
+    editor = await createEditor({
+      parent: editorHost,
+      readOnly: readOnly(),
+      collaboration: session,
+      text: session ? original : draft?.text ?? original,
+      name: file,
+      onSave: () => void saveNow().catch(err => toast(err.message)),
+      onLinkShortcut: () => openLinkDialog(editor),
+      onCursorChange: () => {
+        fmt.syncState();
+        slashMenu.update();
+        void updateWikilinkMenu();
+        selToolbar.update();
+      },
+      onChange: () => {
+        if (receiving) return;
+        dirty = editor.collaboration ? !!editor.collaboration.pending() : unborn ? !!editor.text().trim() : editor.text() !== original;
+        if (!conflict) { saveError = ""; retryMs = 0; }
+        scheduleSave();
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(persistDraft, 400);
+        if (splitMode && !preview) {
+          clearTimeout(splitTimer);
+          splitTimer = setTimeout(renderMarkdownPreview, 180);
+        }
+        sync();
+      },
+    });
     if (session && dirty && draft) editor.setText(draft.text);
     if (draft) {
       if (!dirty) version = data.version;
@@ -630,6 +1070,7 @@ function notebook() {
     }
     preview = !edit;
     modes();
+    loadBacklinks(file);
     setTreeOpen(false);
     pendingPosition = position ?? { path: file, top: 0 };
     if (!unborn) {
@@ -653,8 +1094,14 @@ function notebook() {
     root.classList.add("has-file");
     updatePath(file);
     fill(toolbar, openTree, foldTree, pathLabel, more);
-    rememberFile(shelfKey(),file);
-    fill(pane, toolbar, h("div", { class: "memo-reading" }, h("img", { alt: file, src: endpoint("image", file), onerror: () => toast("图片读取失败") })));
+    rememberFile(shelfKey(), file);
+    const src = endpoint("image", file);
+    const img = h("img", {
+      alt: file, src, style: { cursor: "zoom-in" },
+      onerror: () => toast("图片读取失败"),
+      onclick: () => openImageViewer(pane, src, file.split("/").pop(), img, { kind: "图片", download: src }),
+    });
+    fill(pane, toolbar, h("div", { class: "memo-reading" }, img));
     setTreeOpen(false);
     highlight();
   }
@@ -664,13 +1111,14 @@ function notebook() {
   }
   function applyPacket(current, packet) {
     if (current !== editor) return;
+    updatePresence(packet.collaborators);
     receiving = true;
     try {
       if (!current.collaboration.receive(packet)) return;
       original = current.collaboration.savedText();
       version = packet.version;
       dirty = !!current.collaboration.pending();
-      if (preview) modes();
+      if (preview || splitMode) modes();
       persistDraft();
       sync();
     } finally { receiving = false; }
@@ -737,8 +1185,6 @@ function notebook() {
     const folder = parent(path), stem = noteStem(text);
     let number = 1;
     let file = creationPath || join(folder, stem + ".md");
-    // A prior request may have committed before the connection was lost. Retrying that exact
-    // name conditionally gives a conflict instead of creating duplicates or overwriting a note.
     const uncertain = !!creationPath;
     while (current === editor) {
       creationPath = file;
@@ -748,8 +1194,6 @@ function notebook() {
         return { ...result, path: file };
       } catch (err) {
         if (err.status !== 409 || uncertain || current !== editor) throw err;
-        // Some providers also return 409 when the parent directory is missing.
-        // Only choose a new name after finding the actual occupied name in its directory.
         const occupied = new Set();
         const comparable = name => name.normalize("NFC").toLowerCase();
         let cursor = "";
@@ -788,7 +1232,6 @@ function notebook() {
         original = text;
         dirty = current.text() !== original;
         if (unborn) {
-          // Clear the stored draft under its temporary name before recording its final path.
           try { sessionStorage.removeItem(draftKey); } catch { /* Storage may be disabled. */ }
           path = result.path;
           unborn = false;
@@ -797,14 +1240,14 @@ function notebook() {
           pendingPosition = { path, top: 0 };
           writePosition(pendingPosition);
           rememberFile(shelfKey(), path);
-          if (preview) modes();
+          if (preview || splitMode) modes();
+          loadBacklinks(path);
           refreshTree();
         }
-        // A save can finish while the user is typing. Attach the collaborative session
-        // only when its server snapshot matches this editor, retaining selection and undo.
         if (result.collab && !dirty) {
           current.joinCollaboration(result.collab);
           session = result.collab;
+          updatePresence(session.collaborators);
           resumePoll();
         }
       }
@@ -812,7 +1255,7 @@ function notebook() {
       retryMs = 0;
     }).catch(err => {
       if (editor !== current) return;
-      if (collaboration && !collaboration.pending()) return; // The long poll already acknowledged this batch.
+      if (collaboration && !collaboration.pending()) return;
       conflict = err.status === 409 || err.status === 404;
       dirty = true;
       saveError = err.message;
@@ -834,21 +1277,40 @@ function notebook() {
     clearTimeout(saveTimer);
     saveTimer = null;
     if (saving) await saving;
-    if (conflict) throw new Error("远端已更改，请另存副本或重新打开文件");
+    if (conflict) throw new Error("远端已更改，请对比合并或另存副本");
     if (dirty) await startSave();
     while (busy && dirty && editor?.collaboration && !conflict) await startSave();
+  }
+
+  async function openConflictMerge() {
+    if (!editor || unborn) return;
+    const localText = editor.text();
+    const fresh = await api(endpoint("file", path));
+    const choice = await conflictMergeDialog({ path, localText, remoteText: fresh.text });
+    if (!choice) return;
+    if (choice.action === "remote") {
+      await showText(path, fresh, !preview);
+      toast("已采用远端最新版本");
+    } else if (choice.action === "copy") {
+      await create(false, true);
+    } else if (choice.action === "merge") {
+      const saved = await api(endpoint("file", path), { method: "PUT", body: { text: choice.text, version: fresh.version } });
+      await showText(path, { ...saved, text: choice.text }, !preview);
+      toast("已保存合并后的正文");
+    }
   }
 
   async function openHistory() {
     if (saving) await saving.catch(() => {});
     if (dirty && !conflict) await saveNow();
-    const text = await chooseMemoVersion(endpoint("history", path), readOnly());
+    const text = await chooseMemoVersion(endpoint("history", path), readOnly(), editor ? editor.text() : "", path);
     if (text === null) return;
-    if (conflict) throw new Error("请先另存草稿并重新打开文件，再恢复旧版");
+    if (conflict) throw new Error("请先解决冲突并重新打开文件，再恢复旧版");
     editor.setText(text);
     await saveNow();
-    if (preview) modes();
+    if (preview || splitMode) modes();
   }
+
   async function create(folder, copy = false) {
     if (readOnly()) return;
     const target = copy ? parent(path) : noteDirectory();
@@ -872,6 +1334,18 @@ function notebook() {
     if (copy) refreshTree();
   }
 
+  async function uploadImages(files) {
+    if (!files.length || !editor || readOnly()) return;
+    await run(async () => {
+      for (const file of files) {
+        const { relative } = await api(endpoint("attachment", path), { method: "POST", body: file });
+        editor.insertAtSelection(markdown(path) ? `![图片](${relative})` : relative);
+      }
+      if (splitMode && !preview) renderMarkdownPreview();
+      refreshTree();
+    });
+  }
+
   editorHost.addEventListener("paste", e => {
     const clipboard = e.clipboardData;
     if (!clipboard) return;
@@ -880,42 +1354,106 @@ function notebook() {
       files = [...clipboard.items].filter(item => item.kind === "file" && item.type.startsWith("image/"))
         .map(item => item.getAsFile()).filter(Boolean);
     }
-    if (!files.length || !editor) return;
+    if (files.length && editor) {
+      e.preventDefault();
+      e.stopPropagation();
+      void uploadImages(files);
+      return;
+    }
+    // Smart paste: pasting a URL over selected text turns it into [text](url) automatically
+    if (editor && !readOnly() && markdown(path)) {
+      const pasted = clipboard.getData("text/plain")?.trim();
+      if (pasted && /^https?:\/\/\S+$/i.test(pasted)) {
+        const sel = editor.selectionInfo();
+        if (!sel.empty && sel.text.trim() && !sel.text.includes("\n") && !/^https?:\/\//i.test(sel.text.trim())) {
+          e.preventDefault();
+          e.stopPropagation();
+          editor.insertLink(sel.text, pasted);
+        }
+      }
+    }
+  }, true);
+
+  // Drag & drop image upload directly into editor
+  editorHost.addEventListener("dragover", e => {
+    if (!editor || readOnly() || !e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    editorHost.classList.add("drag-image");
+  });
+  editorHost.addEventListener("dragleave", e => {
+    if (!editorHost.contains(e.relatedTarget)) editorHost.classList.remove("drag-image");
+  });
+  editorHost.addEventListener("drop", e => {
+    editorHost.classList.remove("drag-image");
+    if (!editor || readOnly()) return;
+    const files = [...(e.dataTransfer?.files ?? [])].filter(f => f.type.startsWith("image/"));
+    if (!files.length) return;
     e.preventDefault();
     e.stopPropagation();
-    void run(async () => {
-      for (const file of files) {
-        const { relative } = await api(endpoint("attachment", path), { method: "POST", body: file });
-        editor.insertAtSelection(markdown(path) ? `![图片](${relative})` : relative);
-      }
-      refreshTree();
-    });
-  }, true);
+    void uploadImages(files);
+  });
+
   fill(side, h("div", { class: "memo-list-bar" }, choose, newNote),
-    list.searchBar, list.section, tree, handle);
+    list.searchBar, list.viewTabs, list.section, tree, handle);
   fill(root, side, pane);
+
+  async function openTarget(target) {
+    if (!target?.sourceId) return;
+    const matched = sources.find(s => s.id === target.sourceId && (!target.ownerId || s.sharedBy?.id === target.ownerId));
+    if (!matched) return;
+    await run(async () => {
+      if (source?.id !== matched.id) {
+        if (!(await discardable())) return;
+        await select(matched, null, target.path || null);
+      } else if (target.path && target.path !== path) {
+        await openFile(target.path);
+      }
+    });
+  }
+
   async function init() {
     fill(pane, h("div", { class: "memo-empty" }, "正在读取笔记库…"));
     try {
       sources = await api("/api/memos/sources");
       const draft = savedDraft();
-      const initial = sources.find(s => s.id === draft?.source && s.permission !== "read")
+      const deep = pendingDeepTarget;
+      pendingDeepTarget = null;
+      const deepSource = deep?.sourceId
+        ? sources.find(s => s.id === deep.sourceId && (!deep.ownerId || s.sharedBy?.id === deep.ownerId))
+        : null;
+      const initial = deepSource
+        ?? sources.find(s => s.id === draft?.source && s.permission !== "read")
         ?? sources.find(s => s.id === localStorage.getItem(chooseKey)) ?? sources[0];
-      await run(() => select(initial, draft));
-    }
-    catch (err) { fill(pane, h("div", { class: "memo-empty" }, err.message, button("重试", init))); }
+      await run(() => select(initial, draft, deepSource && deep?.path ? deep.path : null));
+    } catch (err) { fill(pane, h("div", { class: "memo-empty" }, err.message, button("重试", init))); }
   }
   side.hidden = true;
   void init();
-  function enter() {
+  function enter(target) {
+    if (target?.sourceId) {
+      void openTarget(target);
+      return;
+    }
     if (source && narrow.matches && !dirty && !saving && !unborn) {
       setTreeOpen(true);
       list.reset();
     }
   }
-  return { owner, root, enter, reloadSources, persistDraft, savePosition, pausePoll, resumePoll, flush: () => {
-    if (!busy && !conflict) void saveNow().catch(() => {});
-  }, pending: () => dirty || busy || !!saving, destroy: () => { document.removeEventListener("keydown",shortcut); narrow.removeEventListener("change", onScreenChange); widthObserver.disconnect(); list.destroy(); clearTimeout(feedbackTimer); resetDocument(); }, measure: () => { editor?.measure(); restorePosition(); } };
+  return {
+    owner, root, enter, reloadSources, persistDraft, savePosition, pausePoll, resumePoll,
+    flush: () => { if (!busy && !conflict) void saveNow().catch(() => {}); },
+    pending: () => dirty || busy || !!saving,
+    destroy: () => {
+      document.removeEventListener("keydown", shortcut);
+      narrow.removeEventListener("change", onScreenChange);
+      widthObserver.disconnect();
+      list.destroy();
+      clearTimeout(feedbackTimer);
+      clearTimeout(splitTimer);
+      resetDocument();
+    },
+    measure: () => { editor?.measure(); restorePosition(); },
+  };
 }
 
 let page;
@@ -926,14 +1464,16 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("online", () => page?.flush());
 window.addEventListener("beforeunload", e => { if (page?.pending()) { e.preventDefault(); e.returnValue = ""; } });
-export function openMemos() {
+
+export function openMemos(target = null) {
   if (S.current) WS.raw({ t: "unsub", key: S.current });
   S.current = null;
   document.dispatchEvent(new Event("aim:leave-view"));
   S.view = "memos";
   S.items = [];
   S.turnAi = null;
-  setContentHash("#memos");
+  const parsed = typeof target === "string" ? parseMemoHash(target) : target;
+  if (!parsed?.sourceId) setContentHash("#memos");
   WS.presence();
   ui.spacer.style.height = "0px";
   ui.follow = false;
@@ -941,8 +1481,8 @@ export function openMemos() {
   closeSide();
   renderTopbar();
   renderSidebar();
-  if (page?.owner !== S.user.id) { page?.destroy(); page = notebook(); }
-  else { page.enter(); void page.reloadSources().catch(err => toast(err.message)); }
+  if (page?.owner !== S.user.id) { page?.destroy(); page = notebook(parsed); }
+  else { page.enter(parsed); void page.reloadSources().catch(err => toast(err.message)); }
   fill(ui.msgInner, page.root);
   page.measure();
   page.resumePoll();

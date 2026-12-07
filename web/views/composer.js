@@ -13,6 +13,7 @@ import { renderTodos } from "./todos.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { callButton, canCall } from "./voice-call.js";
 import { closeSlashMenu, commandUsage, oneLine, slashKeydown, updateSlashMenu } from "./slash.js";
+import { closeMemoMention, memoMentionKeydown, updateMemoMention } from "./memo-chat-bridge.js";
 import { doAction, openSessions } from "./conv-actions.js";
 
 // ---------- 输入框 ----------
@@ -43,6 +44,7 @@ export function renderComposer() {
       cancelVoice();
       autosize();
       void updateSlashMenu();
+      void updateMemoMention();
     },
     onfocus: () => (keepMenus = false),
     onblur: () =>
@@ -50,9 +52,10 @@ export function renderComposer() {
         // 为了让出地方收起的键盘（见 hideKeyboardForMenu）：菜单留着；点回输入框也不关
         if (keepMenus || document.activeElement === ui.input) return;
         closeSlashMenu();
+        closeMemoMention();
       }, 150),
     onkeydown: (e) => {
-      if (slashKeydown(e)) {
+      if (slashKeydown(e) || memoMentionKeydown(e)) {
         e.preventDefault();
         return;
       }

@@ -136,6 +136,7 @@ export async function updateSlashMenu() {
 
 function renderSlashMenu(items, error) {
   slash.open = true;
+  delete ui.slashMenu.dataset.mode;
   ui.slashMenu.hidden = false;
   if (!items) {
     fill(ui.slashMenu, h("div", { class: "slash-empty" }, error ? `读取命令失败：${error}` : h("span", { class: "spinner" })));
@@ -188,7 +189,7 @@ export function closeSlashMenu() {
   slash.index = 0;
   slash.contextKey = null;
   slash.token++;
-  if (ui.slashMenu) ui.slashMenu.hidden = true;
+  if (ui.slashMenu && ui.slashMenu.dataset.mode !== "memo") ui.slashMenu.hidden = true;
 }
 
 /**

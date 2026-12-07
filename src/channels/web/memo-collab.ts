@@ -6,7 +6,7 @@ import { rebaseUpdates, type Update } from "@codemirror/collab";
 import { HttpError } from "./http.js";
 import { TEXT_LIMIT } from "./memo-storage.js";
 
-type Client = { id: string; account: string; seen: number; joined: number; waiting?: () => void };
+type Client = { id: string; account: string; name: string; seen: number; joined: number; waiting?: () => void };
 type Room = {
   doc: Text; crlf: boolean; version: string; offset: number; log: Update[];
   cost: number[]; totalCost: number; clients: Map<string, Client>;
@@ -42,7 +42,19 @@ const sweep = setInterval(() => {
 }, 60_000);
 sweep.unref();
 
-export function joinMemo(key: string, account: string, text: string, version: string) {
+export function roomPresence(key: string): { id: string; name: string }[] {
+  const room = rooms.get(key);
+  if (!room) return [];
+  const cutoff = Date.now() - 90_000;
+  const seen = new Map<string, string>();
+  for (const c of room.clients.values()) {
+    if (c.seen < cutoff || !c.name) continue;
+    seen.set(c.account, c.name);
+  }
+  return [...seen.entries()].map(([id, name]) => ({ id, name }));
+}
+
+export function joinMemo(key: string, account: string, text: string, version: string, displayName = "") {
   let room = rooms.get(key);
   if (!room || room.version !== version || room.doc.sliceString(0, room.doc.length, room.crlf ? "\r\n" : "\n") !== text) {
     invalidateMemo(key);
@@ -59,8 +71,8 @@ export function joinMemo(key: string, account: string, text: string, version: st
   room.seen = Date.now();
   const token = randomUUID(), clientID = randomUUID();
   const startVersion = room.offset + room.log.length;
-  room.clients.set(token, { account, id: clientID, seen: room.seen, joined: startVersion });
-  return { token, clientID, crlf: room.crlf, startVersion };
+  room.clients.set(token, { account, id: clientID, name: displayName, seen: room.seen, joined: startVersion });
+  return { token, clientID, crlf: room.crlf, startVersion, collaborators: roomPresence(key) };
 }
 
 function access(key: string, token: string, account: string, since: number) {
@@ -71,8 +83,8 @@ function access(key: string, token: string, account: string, since: number) {
   return { room, client };
 }
 
-function packet(room: Room, since: number) {
-  return { from: since, updates: room.log.slice(since - room.offset), version: room.version };
+function packet(key: string, room: Room, since: number) {
+  return { from: since, updates: room.log.slice(since - room.offset), version: room.version, collaborators: roomPresence(key) };
 }
 
 export async function pullMemo(key: string, token: string, account: string, since: number, res: ServerResponse) {
@@ -95,7 +107,7 @@ export async function pullMemo(key: string, token: string, account: string, sinc
   }
   if (res.destroyed) return;
   access(key, token, account, since);
-  return packet(room, since);
+  return packet(key, room, since);
 }
 
 function decodeChanges(raw: unknown, length: number) {
@@ -127,7 +139,7 @@ export async function pushMemo(key: string, token: string, account: string, sinc
     accepted = rebaseUpdates(updates, over);
     for (const update of accepted) doc = update.changes.apply(doc);
   } catch { throw new HttpError(400, "协作修改与文档不匹配"); }
-  if (!accepted.length) return packet(room, since);
+  if (!accepted.length) return packet(key, room, since);
   const text = doc.sliceString(0, doc.length, room.crlf ? "\r\n" : "\n");
   if (/[\uD800-\uDFFF]/u.test(text)) throw new HttpError(400, "协作修改拆开了 Unicode 字符");
   if (Buffer.byteLength(text) > TEXT_LIMIT) throw new HttpError(413, "文本上限为 2 MB");
@@ -144,7 +156,7 @@ export async function pushMemo(key: string, token: string, account: string, sinc
     room.cost.push(bytes);
     room.totalCost += bytes;
   }
-  const result = packet(room, since);
+  const result = packet(key, room, since);
   while (room.log.length > accepted.length && (room.log.length > 1024 || room.totalCost > 4 * TEXT_LIMIT)) {
     room.log.shift();
     room.totalCost -= room.cost.shift()!;
@@ -157,7 +169,7 @@ export async function pushMemo(key: string, token: string, account: string, sinc
 // Called under the file lock after reading the current remote version. Use the
 // same change log as the editors so their pending keystrokes can be rebased.
 export async function editMemoRange(key: string, account: string, original: string, version: string,
-  start: number, end: number, insert: string, persist: (text: string, version: string, expected: string) => Promise<string>) {
+  start: number, end: number, insert: string, persist: (text: string, version: string, expected: string) => Promise<string>, displayName = "AI 助手") {
   const room = rooms.get(key);
   const separator = room?.crlf ? "\r\n" : "\n";
   const matching = room && room.doc.sliceString(0, room.doc.length, separator) === original;
@@ -175,7 +187,7 @@ export async function editMemoRange(key: string, account: string, original: stri
   const pos = (offset: number) => Text.of(original.slice(0, offset).split(separator)).length;
   const change = ChangeSet.of({ from: pos(start), to: pos(end), insert: Text.of(insert.split(separator)) }, room.doc.length);
   if (change.apply(room.doc).sliceString(0, change.newLength, separator) !== text) throw new HttpError(409, "修改位置与协作文档不匹配，请重新读取");
-  const client = joinMemo(key, account, original, version);
+  const client = joinMemo(key, account, original, version, displayName);
   try {
     const result = await pushMemo(key, client.token, account, client.startVersion, [change.toJSON()], persist);
     return result.version;

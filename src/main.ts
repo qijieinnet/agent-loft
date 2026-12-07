@@ -1,6 +1,7 @@
 import { RUNNING_VERSION } from "./core/upgrade.js";
 import { verifyUpgradeWeb } from "./core/upgrade-health.js";
 import { startMemoIndexer, stopMemoIndexer } from "./core/memo-index.js";
+import { startMemoSync, stopMemoSync } from "./core/memo-sync.js";
 // 入口：拉起 agent 驱动、飞书机器人和 Web 服务。
 import { config, loadConfig, onConfigChange } from "./core/config.js";
 import { hub } from "./core/hub.js";
@@ -125,6 +126,7 @@ async function main(): Promise<void> {
   // 定时任务：agent 用的工具通道先开，再开始按点运行（停机期间错过的补跑）
   startTasksBridge();
   startMemoIndexer();
+  startMemoSync();
   startTaskRunner();
   startBotRunner();
   startBotChannelOrchestrator();
@@ -150,6 +152,7 @@ async function main(): Promise<void> {
     const force = setTimeout(() => process.exit(0), 8000);
     force.unref();
     stopMemoIndexer();
+    stopMemoSync();
     stopBotChannelOrchestrator();
     stopBotRunner();
     await stopBotAutomationServer();

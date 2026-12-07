@@ -4,6 +4,7 @@ const pages = [
   ["notifications", "通知", "个人", "chat", "开启通知 推送 测试通知 已订阅设备 提醒", () => import("./notify.js"), "notifyTab"],
   ["memory", "记忆", "个人", "clipboard", "记住的事 归档 回收站 跨实例同步 摘要 导出", () => import("./memory.js"), "memoryTab"],
   ["memory-prefs", "记忆偏好", "个人", "edit", "关于我 记忆开关 聊天历史 自动整理 自我介绍", () => import("./memory.js"), "memoryPrefsTab"],
+  ["memo-sync", "备忘录同步", "个人", "notebook", "本地笔记库 跨设备同步 中转 通道 冲突", () => import("./memo-sync.js"), "memoSyncTab"],
   ["experts", "专家", "助手", "spark", "换模型 专家模型 内置权限 默认加载 共享 新建专家", () => import("./experts.js"), "expertsTab"],
   ["skills", "技能", "助手", "bolt", "安装技能 技能包 上传 共享技能 变量", () => import("./skills.js"), "skillsTab"],
   ["mcp", "MCP", "助手", "plug", "工具服务 共享 MCP 凭据 密钥", () => import("./experts.js"), "mcpTab"],

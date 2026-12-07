@@ -74,6 +74,7 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
 /** 链接新窗口打开；代码块加上语言 + 复制按钮的头，滚到附近了再高亮；```chart / ```mermaid 画成图 */
 function decorate(root, highlight) {
   for (const a of root.querySelectorAll("a")) {
+    if (a.dataset.memoLink) continue;
     a.target = "_blank";
     a.rel = "noopener noreferrer";
   }

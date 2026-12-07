@@ -423,7 +423,7 @@ test("两个独立账号同时编辑同一行，自动合并、预览同步并�
     assert.ok(!result.isError, result.content[0].text);
     return JSON.parse(result.content[0].text);
   };
-  assert.equal((await call("tools/list", {})).tools.length, 7);
+  assert.equal((await call("tools/list", {})).tools.length, 12);
   const {hits} = await invoke("search_memos", {query:"第二行"});
   const target = {source:hits[0].source,path:hits[0].path};
   const latest = await invoke("read_memo", target);

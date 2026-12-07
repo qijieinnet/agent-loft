@@ -151,8 +151,8 @@ export function openLibraryView() {
   );
 }
 
-export function openMemosView() {
-  return import("./memos.js").then(m => m.openMemos(), err => toast(`备忘录加载失败：${err.message}`));
+export function openMemosView(target) {
+  return import("./memos.js").then(m => m.openMemos(target), err => toast(`备忘录加载失败：${err.message}`));
 }
 
 export function openChannelView(channelId) {
@@ -204,7 +204,7 @@ export async function boot() {
   const fromHashChannel = channelIdFromTarget(fromHash);
   if (restoreSettings) void openSettings(restoreSettings[2], restoreSettings[1]);
   if (fromHash === "tasks") openTasksView();
-  else if (fromHash === "memos") await openMemosView();
+  else if (fromHash === "memos" || fromHash.startsWith("memos/")) await openMemosView(fromHash);
   else if (fromHash === "library") openLibraryView();
   else if (fromHashChannel) await openChannelView(fromHashChannel);
   else if (fromHash === "new") newDraft({ inheritLatest: true });

@@ -18,6 +18,7 @@ import { dataDir, readJson } from "../home.js";
 
 import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
+import { memoSyncSchema } from "./memo-sync-schema.js";
 import { botsSchema, LEGACY_BOT_CLEANUP_MIGRATION, LEGACY_BOT_DROP_SQL } from "./bots-schema.js";
 import { botChannelsSchema } from "./bot-channels-schema.js";
 
@@ -248,6 +249,31 @@ export function database(): DatabaseSync {
   opened.exec(syncSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
+  opened.exec(memoSyncSchema);
+  const memoDocColumns = opened.prepare("PRAGMA table_info(memo_documents)").all() as { name: string }[];
+  for (const [col, def] of [
+    ["fingerprint", "TEXT"],
+    ["mtime", "INTEGER"],
+    ["tags", "TEXT"],
+    ["links", "TEXT"],
+    ["tasks", "TEXT"],
+  ] as const) {
+    if (!memoDocColumns.some((c) => c.name === col)) {
+      try {
+        opened.exec(`ALTER TABLE memo_documents ADD COLUMN ${col} ${def}`);
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err))) throw err;
+      }
+    }
+  }
+  const memoVersionColumns = opened.prepare("PRAGMA table_info(memo_versions)").all() as { name: string }[];
+  if (!memoVersionColumns.some((c) => c.name === "actor")) {
+    try {
+      opened.exec("ALTER TABLE memo_versions ADD COLUMN actor TEXT");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
   // 升级旧库 bots 表：补充简介、自动上下文滚存与本地脚本自动化配置列
   const botColumns = opened.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
   if (!botColumns.some((c) => c.name === "description")) {

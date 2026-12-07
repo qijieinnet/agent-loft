@@ -15,6 +15,7 @@ import { linkReplyFiles } from "./file-preview.js";
 import { setTodos } from "./todos.js";
 import { expertIcon, findExpert, setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
+import { saveMessageToMemo } from "./memo-chat-bridge.js";
 import { confirmDialog } from "../lib/overlay.js";
 import {
   clampUserBubbles,
@@ -631,6 +632,7 @@ function renderItem(item) {
         hasActions
           ? h("div", { class: "user-actions", hidden: item.queued },
               displayText ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(displayText) }, icon("copy")) : null,
+              displayText ? h("button", { class: "icon-btn", title: "保存到备忘录", onclick: () => void saveMessageToMemo(displayText) }, icon("notebook")) : null,
               canRewind ? editButton(item) : null,
             )
           : null,
@@ -706,6 +708,7 @@ function renderAiActions(item, body) {
         "div",
         { class: "ai-actions" },
         body ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(body) }, icon("copy")) : null,
+        body ? h("button", { class: "icon-btn", title: "保存到备忘录", onclick: () => void saveMessageToMemo(body) }, icon("notebook")) : null,
         item.anchor && S.convs.get(S.current)?.canFork
           ? h("button", { class: "icon-btn", title: "从这里分叉成新对话", onclick: () => forkConversation(item.anchor) }, icon("fork"))
           : null,
