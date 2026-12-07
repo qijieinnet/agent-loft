@@ -74,8 +74,53 @@ function leaveTasksView() {
   document.dispatchEvent(new Event("aim:leave-view"));
 }
 
+/** 后台/内部派生的 Bot 会话角色（侧栏不可见，绝不作为默认打开的最后会话） */
+const INTERNAL_BOT_ROLES = new Set(["delegation", "analysis", "channel"]);
+
+function visibleBotConvKeys() {
+  const keys = new Set();
+  for (const pb of S.personalBots ?? []) {
+    if (pb.archivedAt) continue;
+    if (pb.mainConvKey) keys.add(pb.mainConvKey);
+    if (pb.sharedConvKey) keys.add(pb.sharedConvKey);
+    if (pb.dmConvKey) keys.add(pb.dmConvKey);
+  }
+  return keys;
+}
+
+/** 是否是用户侧栏可见的常规会话（含普通 Web/IM 会话和未归档 Bot 主聊/共享/私聊；排除协助、分析、频道底层及已归档 Bot） */
+export function isUserFacingConversation(c, botKeys = visibleBotConvKeys()) {
+  if (!c || c.hidden) return false;
+  if (c.botId) {
+    if (INTERNAL_BOT_ROLES.has(c.botRole)) return false;
+    return botKeys.has(c.key);
+  }
+  return true;
+}
+
 export function latestConversation(channel) {
-  return [...S.convs.values()].filter((c) => !c.hidden && (!channel || c.channel === channel)).sort((a, b) => b.activeAt - a.activeAt)[0];
+  const botKeys = visibleBotConvKeys();
+  return [...S.convs.values()]
+    .filter((c) => isUserFacingConversation(c, botKeys) && (!channel || c.channel === channel))
+    .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0))[0];
+}
+
+/**
+ * 页面刚打开时默认定位的最后一个活跃会话：
+ * 在所有用户可见会话（普通会话、Bot 对话、飞书/微信等其它渠道）和未归档 Bot 频道中按最近活跃时间统一取最新一条，
+ * 严禁命中跨 Bot 协助（delegation）、后台分析（analysis）等不可见内部会话。
+ */
+export function latestLandingTarget() {
+  const conv = latestConversation();
+  let best = conv ? { kind: "conv", key: conv.key, activeAt: conv.activeAt ?? 0 } : null;
+  for (const ch of S.botChannels ?? []) {
+    if (ch.archivedAt) continue;
+    const at = Math.max(ch.lastMessage?.createdAt ?? 0, ch.updatedAt ?? 0, ch.createdAt ?? 0);
+    if (!best || at > best.activeAt) {
+      best = { kind: "channel", id: ch.id, activeAt: at };
+    }
+  }
+  return best;
 }
 
 export function newDraft({ inheritLatest = false, cwd = null } = {}) {

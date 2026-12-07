@@ -24,7 +24,7 @@ import { selectRightPanel } from "./workspace-entry.js";
 import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
-import { bindScrollWatch, latestConversation, newDraft, openConversation, scrollToBottom } from "./messages.js";
+import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { bindFileDrop, renderComposer } from "./composer.js";
 import { openSearch } from "./conv-search.js";
 import { createNav } from "./msg-nav.js";
@@ -181,8 +181,9 @@ export async function boot() {
   if (srv && srv !== HOME) routeToServer(srv, decodeURIComponent(landing.hash.slice(1)));
   const restoreSettings = /^#(settings|assistants)(?:\/(.*))?$/.exec(location.hash);
   const fromHash = decodeURIComponent(contentHash().slice(1));
-  // 地址里带了会话就打开它；否则打开最近活跃的 Web 对话，没有才进新对话页
-  const latest = latestConversation("web");
+  // 地址里带了会话/视图就打开它；否则打开最近活跃的最后一个用户可见会话（普通会话、Bot、频道或其它渠道），没有才进新对话页
+  const landingTarget = latestLandingTarget();
+  const fallbackConv = latestConversation();
   if (restoreSettings) void openSettings(restoreSettings[2], restoreSettings[1]);
   if (fromHash === "tasks") openTasksView();
   else if (fromHash === "memos") await openMemosView();
@@ -191,13 +192,19 @@ export async function boot() {
   else if (fromHash === "new") newDraft({ inheritLatest: true });
   else if (fromHash.startsWith("remote") && remoteTabs().length) {
     // 刷新前在远程控制里：底下先放上最近的对话，切回对话时就是它
-    if (latest) await openConversation(latest.key);
+    if (fallbackConv) await openConversation(fallbackConv.key);
     else newDraft();
     openRemoteView(fromHash.split("/")[1]);
   }
-  else if (fromHash && S.convs.has(fromHash)) await openConversation(fromHash);
-  else if (latest) await openConversation(latest.key);
+  else if (fromHash && S.convs.has(fromHash) && S.convs.get(fromHash)?.botRole !== "delegation" && S.convs.get(fromHash)?.botRole !== "channel") {
+    await openConversation(fromHash);
+  }
+  else if (landingTarget?.kind === "channel") await openChannelView(landingTarget.id);
+  else if (landingTarget?.kind === "conv") await openConversation(landingTarget.key);
   else newDraft();
+  requestAnimationFrame(() => {
+    ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
+  });
   preloadCommands();
   // 以前的技能页地址：技能现在在设置里
   if (fromHash === "skills") openSettings("技能");

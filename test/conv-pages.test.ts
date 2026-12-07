@@ -52,8 +52,16 @@ test("最近逐条分页：只含 Web，跨项目和分叉按各自活跃时间�
   assert.equal(second.next, null);
 });
 
-test("最近不含飞书；项目按目录；目录按最近活跃排；游标参数", () => {
-  const list = [conv("w1", 3, { cwd: "/a" }), conv("w2", 9, { cwd: "/b" }), conv("f", 99, { channel: "feishu", channelId: "bot" }), conv("w3", 5, { cwd: "/a" })];
+test("最近不含飞书与 Bot 会话（含协助/分析）；项目按目录；目录按最近活跃排；游标参数", () => {
+  const list = [
+    conv("w1", 3, { cwd: "/a" }),
+    conv("w2", 9, { cwd: "/b" }),
+    conv("f", 99, { channel: "feishu", channelId: "bot" }),
+    conv("w3", 5, { cwd: "/a" }),
+    conv("bot-main", 120, { cwd: "/bot", botId: "bot_1", botRole: "main" }),
+    conv("bot-del", 150, { cwd: "/a", botId: "bot_2", botRole: "delegation" }),
+    conv("bot-ana", 140, { cwd: "/b", botId: "bot_1", botRole: "analysis" }),
+  ];
   assert.deepEqual(list.filter(inRecent).map((c) => c.key), ["w1", "w2", "w3"]);
   assert.deepEqual(list.filter(inDir("/a")).map((c) => c.key), ["w1", "w3"]);
   assert.deepEqual(dirsOf(list), [

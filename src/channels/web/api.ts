@@ -1102,7 +1102,16 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/conversations/search" && method === "GET") {
     const q = (url.searchParams.get("q") ?? "").slice(0, 200);
     const expert = url.searchParams.get("expert");
-    const all = hub.list(visible).filter((c) => !c.hidden && (!expert || c.expert.id === expert));
+    const all = hub
+      .list(visible)
+      .filter(
+        (c) =>
+          !c.hidden &&
+          c.botRole !== "delegation" &&
+          c.botRole !== "analysis" &&
+          c.botRole !== "channel" &&
+          (!expert || c.expert.id === expert),
+      );
     const keys = new Set(all.map((c) => c.key));
     let content: { key: string; text: string }[] = [];
     if (q.trim()) {
