@@ -7,7 +7,7 @@
 //
 // 另外按天记一本账（设置 →「用量」按日 / 月 / 年统计）：每次报上来的增量记到当天、
 // 按「谁的对话 + 哪个 agent + 什么模型」分开。只从有这本账开始算，之前的用量没有日期，不补。
-// 没报费用的（Codex）查的时候按模型单价估一个（见 pricing.ts）。
+// 没报费用的（Codex、Antigravity 等）查的时候按模型单价估一个（见 pricing.ts）。
 //
 // 两本账都在数据库里（见 db.ts）：usage_sessions 一个会话一行，usage_daily 一天一人一 agent 一模型一行。
 import { sql, transaction } from "./db.js";

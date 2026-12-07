@@ -135,7 +135,7 @@ export async function usageTab(panel) {
     const note = h(
       "div",
       { class: "muted" },
-      "金额都是按 API 价格算的参考值，订阅用户实际不按这个扣费：Agent Loft 的 Claude 用它自己报的费用；Codex 和直接使用的 Claude Code 按模型单价 × Token 估算。Agent Loft 的用量从启用记账起记录。",
+      "金额都是按 API 价格算的参考值，订阅用户实际不按这个扣费：Claude、Pi 用它们自己报的费用；Codex、Antigravity 等未上报费用的 Agent 以及直接使用的 Claude Code 按模型单价 × Token 估算。Agent Loft 的用量从启用记账起记录。",
       data.localUsageIncluded ? " 包含服务端运行用户下 Claude Code、Codex 桌面端和 CLI 的历史会话记录，按服务器时区统计，Agent Loft 跑的会话不重复算；本机直接用量仅管理员可见。" : "",
       unpriced ? ` 有 ${fmtCount(unpriced)} Token 认不出模型单价，没算进金额。` : "",
     );

@@ -15,7 +15,7 @@ const usagePanel = (() => {
     ["month", "按月"],
     ["year", "按年"],
   ];
-  const AGENT_LABELS = { claude: "Claude Code", codex: "Codex" };
+  const AGENT_LABELS = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
   const SOURCE_LABELS = { desktop: "桌面端", cli: "CLI", other: "其他" };
   /** 通过 Agent Loft 用的和各服务器上直接使用的桌面端 / CLI 分开显示 */
   const agentLabel = (key, hasLocal) => {
@@ -244,7 +244,7 @@ const usagePanel = (() => {
     const note = h(
       "p",
       { class: "hint" },
-      "金额都是按 API 价格算的参考值，订阅用户实际不按这个扣费：Agent Loft 的 Claude 用它自己报的费用；Codex 和直接用的 Claude Code 按模型单价 × Token 估算。各服务器按自己的时区记日期。",
+      "金额都是按 API 价格算的参考值，订阅用户实际不按这个扣费：Claude、Pi 用它们自己报的费用；Codex、Antigravity 等未上报费用的 Agent 以及直接用的 Claude Code 按模型单价 × Token 估算。各服务器按自己的时区记日期。",
       " 各服务器读取运行服务的系统用户下 Claude Code、Codex 的会话记录，Agent Loft 跑的会话不重复算；桌面端本机如需统计，也要添加本机服务端。",
       outdated.length ? ` ${outdated.map((r) => nameOf(r.id)).join("、")} 的服务端版本较旧，尚未包含桌面端 / CLI 用量，请升级服务端。` : "",
       unpriced ? ` 有 ${fmtCount(unpriced)} Token 认不出模型单价，没算进金额。` : "",
