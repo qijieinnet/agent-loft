@@ -6,7 +6,7 @@
 import { api } from "../lib/api.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
-import { closeMenu, confirmDialog, modal, showMenu, showPopover } from "../lib/overlay.js";
+import { closeMenu, confirmDialog, modal, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 import { clockTime, relTime, setServerTime, tidyFooter } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
 import { desktop, S, setContentHash, ui } from "../state.js";
@@ -22,8 +22,8 @@ import {
 import { changeCwd } from "./conv-actions.js";
 import { linkReplyFiles } from "./file-preview.js";
 import { renderInteraction } from "./interaction.js";
-import { closeSide, renderSidebar, scheduleSidebar } from "./sidebar.js";
-import { renderTopbar } from "./topbar.js";
+import { agentLabel, closeSide, renderSidebar, scheduleSidebar } from "./sidebar.js";
+import { renderTopbar, renderUsageBlock } from "./topbar.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 
 let showArchived = false;
@@ -49,6 +49,10 @@ const C = {
   timelineEl: null,
   timelineInnerEl: null,
   ixWrapEl: null,
+  spacerEl: null,
+  pinEl: null,
+  pinNext: false,
+  smoothUntil: 0,
   toBottomEl: null,
   composerHostEl: null,
   composerEl: null,
@@ -453,6 +457,10 @@ function cleanupChannelDom() {
   C.timelineEl = null;
   C.timelineInnerEl = null;
   C.ixWrapEl = null;
+  C.spacerEl = null;
+  C.pinEl = null;
+  C.pinNext = false;
+  C.smoothUntil = 0;
   C.toBottomEl = null;
   C.composerHostEl = null;
   C.composerEl = null;
@@ -531,6 +539,9 @@ export async function openChannel(channelId) {
   C.selectedBots.clear();
   C.uploads = [];
   C.follow = true;
+  C.pinEl = null;
+  C.pinNext = false;
+  C.smoothUntil = 0;
   C.sending = false;
   C.msgViews.clear();
   C.dirtyMsgs.clear();
@@ -562,11 +573,41 @@ function updateChannelToBottomBtn() {
 
 function channelUserScrolled() {
   C.follow = false;
+  C.smoothUntil = 0;
+}
+
+function fitChannelSpacer() {
+  const pin = C.pinEl;
+  if (!C.spacerEl || !C.timelineEl) return;
+  if (!pin?.isConnected) {
+    C.pinEl = null;
+    C.spacerEl.style.height = "0px";
+    return;
+  }
+  const covered = Math.max(0, ui.topbar.getBoundingClientRect().bottom - C.timelineEl.getBoundingClientRect().top);
+  const top = Math.max(0, pin.offsetTop - covered - 12);
+  const contentH = (C.timelineInnerEl?.offsetHeight ?? 0) + (C.ixWrapEl?.offsetHeight ?? 0);
+  const need = top + C.timelineEl.clientHeight - contentH;
+  C.spacerEl.style.height = `${Math.max(0, Math.ceil(need))}px`;
+  return top;
 }
 
 function afterChannelLayout() {
   if (!C.timelineEl) return;
-  if (C.follow) C.timelineEl.scrollTop = C.timelineEl.scrollHeight;
+  fitChannelSpacer();
+  if (C.follow && performance.now() > C.smoothUntil) C.timelineEl.scrollTop = C.timelineEl.scrollHeight;
+  updateChannelToBottomBtn();
+}
+
+/** 把刚发出的用户消息推到聊天窗口顶部，下面用留白撑住，回复增长时自然吃掉留白（与 messages.js 一致） */
+function pinChannelToTop(el) {
+  if (!C.timelineEl || !el) return;
+  C.pinEl = el;
+  C.follow = true;
+  fitChannelSpacer();
+  C.smoothUntil = performance.now() + 450;
+  C.timelineEl.scrollTo({ top: C.timelineEl.scrollHeight, behavior: "smooth" });
+  setTimeout(afterChannelLayout, 460);
   updateChannelToBottomBtn();
 }
 
@@ -601,7 +642,8 @@ function mountChannelShell() {
   C.drawerHostEl?.remove();
   C.timelineInnerEl = h("div", { class: "messages-inner ch-messages-inner" }, h("div", { class: "empty" }, starsLoader("lg")));
   C.ixWrapEl = h("div", { class: "ch-ix-wrap" });
-  C.timelineEl = h("div", { class: "messages ch-messages" }, C.timelineInnerEl, C.ixWrapEl);
+  C.spacerEl = h("div", { class: "messages-spacer", "aria-hidden": "true" });
+  C.timelineEl = h("div", { class: "messages ch-messages" }, C.timelineInnerEl, C.ixWrapEl, C.spacerEl);
   C.timelineEl.addEventListener("wheel", channelUserScrolled, { passive: true });
   C.timelineEl.addEventListener("touchmove", channelUserScrolled, { passive: true });
   C.timelineEl.addEventListener("pointerdown", (e) => e.target === C.timelineEl && channelUserScrolled());
@@ -678,11 +720,12 @@ async function refreshCurrentChannel(scrollBottom = false) {
 }
 
 function scrollTimelineToBottom(forceFollow = false) {
-  if (forceFollow) C.follow = true;
+  if (forceFollow) {
+    C.follow = true;
+    C.smoothUntil = 0;
+  }
   requestAnimationFrame(() => {
-    if (!C.timelineEl) return;
-    C.timelineEl.scrollTop = C.timelineEl.scrollHeight;
-    updateChannelToBottomBtn();
+    afterChannelLayout();
   });
 }
 
@@ -699,24 +742,18 @@ function scheduleChannelCardClose() {
   }, CH_CARD_CLOSE_MS);
 }
 
-function openChannelInfoCard(anchor, ch, pinned) {
-  if (!ch || !anchor?.isConnected) return;
-  const pop = showPopover(anchor, { place: "below", align: "left" });
-  pop.dataset.for = "channel-info";
-  pop.classList.add("expert-card");
-  chHoverCard.pinned = pinned;
-  pop.onpointerenter = () => clearTimeout(chHoverCard.timer);
-  pop.onpointerleave = (e) => {
-    if (e.pointerType === "mouse") scheduleChannelCardClose();
-  };
-  const row = (label, value) => h("div", { class: "ec-row" }, h("span", { class: "ec-label" }, label), h("span", { class: "ec-value" }, value));
+function renderChannelInfoCardBody(pop, ch) {
+  const row = (label, ...value) => h("div", { class: "ec-row" }, h("span", { class: "ec-label" }, label), h("span", { class: "ec-value" }, ...value));
   const bots = ch.bots ?? [];
+  const lead = bots.find((b) => b.isLead) ?? bots[0];
   const subText = [
     ch.isShared ? `共享频道（${ch.userCount} 人）` : "频道",
     bots.length ? `${bots.length} 个 Bot` : null,
   ]
     .filter(Boolean)
     .join(" · ");
+  const cwd = ch.cwd || S.workspaceRoot || "";
+  const modelText = lead?.model ? [lead.model, lead.effort ? ` · ${lead.effort}` : ""].join("") : null;
   fill(
     pop,
     h(
@@ -729,11 +766,42 @@ function openChannelInfoCard(anchor, ch, pinned) {
     h(
       "div",
       { class: "ec-rows" },
-      bots.length ? row("成员", bots.map((b) => (b.isLead ? `${b.name}（负责人）` : b.name)).join("、")) : null,
-      ch.cwd ? row("目录", ch.cwd) : null,
+      bots.length
+        ? row("成员", bots.map((b) => (bots.length > 1 && b.isLead ? `${b.name}（负责人）` : b.name)).join("、"))
+        : null,
+      bots.length === 1 && lead?.agent ? row("引擎", agentLabel(lead.agent)) : null,
+      bots.length === 1 && modelText ? row("模型", modelText) : null,
+      cwd ? row("工作目录", h("span", { class: "ec-cwd", title: cwd }, cwd)) : null,
       row("记忆", ch.isolated ? "频道隔离" : "与个人共享"),
+      bots.length > 1 ? row("路由", ch.autoRoute ? "负责人智能路由" : "默认由负责人回复") : null,
     ),
+    renderUsageBlock(ch.usage, { title: "本频道 Token", emptyText: "本频道还没有 token 用量记录" }),
   );
+}
+
+function openChannelInfoCard(anchor, ch, pinned) {
+  if (!ch || !anchor?.isConnected) return;
+  const pop = showPopover(anchor, { place: "below", align: "left" });
+  pop.dataset.for = "channel-info";
+  pop.classList.add("expert-card");
+  chHoverCard.pinned = pinned;
+  pop.onpointerenter = () => clearTimeout(chHoverCard.timer);
+  pop.onpointerleave = (e) => {
+    if (e.pointerType === "mouse") scheduleChannelCardClose();
+  };
+  renderChannelInfoCardBody(pop, ch);
+  placePopover(pop, anchor);
+  // 异步拉取最新摘要（确保刚回复完后的 Token 用量实时准确）
+  const chId = ch.id;
+  void api(`/api/channels/${encodeURIComponent(chId)}`)
+    .then((data) => {
+      if (!data?.channel) return;
+      if (C.id === chId && C.detail) C.detail.channel = data.channel;
+      if (!pop.isConnected || ui.menu !== pop) return;
+      renderChannelInfoCardBody(pop, data.channel);
+      placePopover(pop, anchor);
+    })
+    .catch(() => {});
 }
 
 function channelAvatarButton(ch) {
@@ -904,10 +972,8 @@ function patchChannelAi(entry) {
   const working = m.status === "streaming";
   const isBot = m.authorKind === "bot";
   const botInfo = isBot ? findBotInChannel(m.authorId) : null;
-  const multiBot = (C.detail?.channel?.bots?.length ?? 0) > 1;
-  const showHead = m.authorKind === "task" || multiBot;
 
-  if (showHead && !v.head) {
+  if (!v.head) {
     const avatar = isBot && botInfo
       ? renderBotAvatar({ name: botInfo.name, avatar: botInfo.avatar, expert: botInfo.expert })
       : h("span", { class: "ch-ai-avatar-fallback" }, isBot ? (m.authorName || "B").slice(0, 1) : "⏰");
@@ -918,8 +984,6 @@ function patchChannelAi(entry) {
       h("span", { class: "ch-ai-author" }, m.authorName),
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
-  } else if (!showHead) {
-    v.head = null;
   }
 
   v.replyQuote = renderReplyQuote(m.replyToId, false);
@@ -1512,6 +1576,7 @@ async function sendCurrentChannelMessage() {
 
   closeMentionMenu();
   C.sending = true;
+  C.pinNext = true;
   syncChannelSendBtn();
 
   try {
@@ -1530,8 +1595,10 @@ async function sendCurrentChannelMessage() {
     clearChannelUploads();
     syncChannelReplyBar();
     syncChannelChips();
-    scrollTimelineToBottom(true);
+    if (!C.pinEl && !C.pinNext) scrollTimelineToBottom(true);
+    else afterChannelLayout();
   } catch (err) {
+    C.pinNext = false;
     toast(err.message);
   } finally {
     C.sending = false;
@@ -2497,6 +2564,7 @@ export function onChannelWsEvent(msg) {
           : incoming.authorKind === "user"
             ? "user"
             : "ai";
+    let pinnedEl = null;
     if (existing?.root?.isConnected && existing.kind === "ai" && expectKind === "ai") {
       existing.m = incoming;
       patchChannelAi(existing);
@@ -2508,7 +2576,13 @@ export function onChannelWsEvent(msg) {
         C.timelineInnerEl.querySelector(".ch-empty")?.remove();
         C.timelineInnerEl.append(nextEntry.root);
       }
-      if (nextEntry.kind === "user") clampChannelUsers([nextEntry]);
+      if (nextEntry.kind === "user") {
+        clampChannelUsers([nextEntry]);
+        if (C.pinNext && (!S.user?.id || incoming.authorId === S.user.id)) {
+          C.pinNext = false;
+          pinnedEl = nextEntry.root;
+        }
+      }
     }
     markLatestChannelAi();
 
@@ -2523,7 +2597,8 @@ export function onChannelWsEvent(msg) {
       syncChannelTargetBar();
       syncChannelSendBtn();
     }
-    afterChannelLayout();
+    if (pinnedEl) pinChannelToTop(pinnedEl);
+    else afterChannelLayout();
     void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
       method: "POST",
       body: { seq: incoming.seq },

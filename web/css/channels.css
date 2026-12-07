@@ -218,28 +218,34 @@
   margin: 4px 0;
 }
 
-/* 频道消息：用户复用 .msg-user-group/.msg-user，Bot 复用无框 .msg-ai 并补轻盈头部 */
+/* 频道消息：用户复用 .msg-user-group/.msg-user，Bot 复用无框 .msg-ai 并靠左显示头像与名称（正文不缩进） */
 .ch-ai-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   margin-bottom: 1px;
 }
 .ch-ai-head .bot-avatar {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  font-size: 12px;
+  width: 20px;
+  height: 20px;
+  font-size: 14px;
+}
+.ch-ai-head .bot-avatar.is-img,
+.ch-ai-head .bot-avatar .expert-avatar,
+.ch-ai-head .bot-avatar .expert-avatar img {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
 }
 .ch-ai-head .bot-avatar svg {
   width: 15px;
   height: 15px;
 }
 .ch-ai-avatar-fallback {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
   background: var(--bg-hover);
   color: var(--fg-soft);
   display: inline-flex;

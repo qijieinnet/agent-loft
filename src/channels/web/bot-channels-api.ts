@@ -77,8 +77,10 @@ function takeChannelUploads(channelId: string, ids: unknown): SavedAttachment[] 
 
 function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: readonly string[]) {
   const bot = getBot(cb.botId);
-  const conv = getConversation(cb.convKey);
-  const expert = conv ? hub.expertBadge(conv) : undefined;
+  const convInfo = hub.info(cb.convKey);
+  const expert = convInfo?.expert;
+  const model = convInfo?.runtimeModel || convInfo?.model;
+  const effort = convInfo?.runtimeEffort || convInfo?.effort;
   return {
     botId: cb.botId,
     name: bot?.name ?? "（已删除的 Bot）",
@@ -86,6 +88,11 @@ function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: re
     ...(bot?.avatar ? { avatar: bot.avatar } : {}),
     soul: bot?.soul ?? "",
     expertId: bot?.expertId ?? "",
+    ...(convInfo?.agent ? { agent: convInfo.agent } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(convInfo?.usage ? { usage: convInfo.usage } : {}),
+    ...(convInfo?.context ? { context: convInfo.context } : {}),
     expert,
     convKey: cb.convKey,
     isLead: channel.leadBotId === cb.botId,
@@ -95,6 +102,43 @@ function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: re
     busy: hub.isBusy(cb.convKey),
     unavailableReason: bot ? botUnavailableReason(bot, enabled) : "该 Bot 已被删除",
     addedAt: cb.addedAt,
+  };
+}
+
+function mergeChannelUsage(botItems: Array<{ usage?: { input: number; cacheRead: number; cacheWrite: number; output: number; reasoning: number; costUsd?: number; at?: number } }>) {
+  let input = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let output = 0;
+  let reasoning = 0;
+  let costUsd = 0;
+  let hasCost = false;
+  let at = 0;
+  let any = false;
+  for (const item of botItems) {
+    const u = item.usage;
+    if (!u) continue;
+    any = true;
+    input += u.input || 0;
+    cacheRead += u.cacheRead || 0;
+    cacheWrite += u.cacheWrite || 0;
+    output += u.output || 0;
+    reasoning += u.reasoning || 0;
+    if (typeof u.costUsd === "number") {
+      costUsd += u.costUsd;
+      hasCost = true;
+    }
+    if (typeof u.at === "number" && u.at > at) at = u.at;
+  }
+  if (!any) return undefined;
+  return {
+    input,
+    cacheRead,
+    cacheWrite,
+    output,
+    reasoning,
+    ...(hasCost ? { costUsd } : {}),
+    ...(at ? { at } : {}),
   };
 }
 
@@ -111,6 +155,8 @@ export function buildChannelSummary(
   const unread = channelUnreadCount(userId, channel.id);
   const latestMsgs = listChannelMessages(channel.id, { limit: 1 });
   const lastMsg = latestMsgs[0];
+  const botItems = bots.map((cb) => buildChannelBotItem(channel, cb, enabled));
+  const usage = mergeChannelUsage(botItems);
   return {
     id: channel.id,
     owner: channel.owner,
@@ -133,7 +179,8 @@ export function buildChannelSummary(
     sharingBlocked: isChannelSharingBlocked(channel.id),
     botCount: bots.length,
     userCount: users.length,
-    bots: bots.map((cb) => buildChannelBotItem(channel, cb, enabled)),
+    bots: botItems,
+    ...(usage ? { usage } : {}),
     busy: busyBots.length > 0,
     busyBotIds: busyBots,
     pendingCount: pending.length,

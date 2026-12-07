@@ -501,3 +501,41 @@ test("AGY Bot 策略约束：禁止多人共享、禁止将 AGY 用于高频监�
     saveConfig(prevCfg);
   }
 });
+
+test("updateBot 修改工作目录：同步主/共享/私聊对话并清理旧 sessionId，支持恢复默认并拒绝越界路径", () => {
+  const dirA = path.join(config().workspaceRoot, "bot-cwd-a");
+  const dirB = path.join(config().workspaceRoot, "bot-cwd-b");
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const bot = createBot(admin.id, { expertId: "claude", name: "目录修改测试 Bot", cwd: dirA }, ["claude"]);
+  addBotMember(admin.id, bot.id, alice.id);
+  const dmKey = ensureMemberDmConv(bot.id, alice.id);
+  const sharedKey = getBot(bot.id)!.sharedConvKey!;
+
+  // 模拟已有历史 sessionId
+  updateAgentBinding(bot.mainConvKey, "claude", { sessionId: "sess-old-main" });
+  updateAgentBinding(sharedKey, "claude", { sessionId: "sess-old-shared" });
+  updateAgentBinding(dmKey, "claude", { sessionId: "sess-old-dm" });
+  assert.equal(getConversation(bot.mainConvKey)!.cwd, dirA);
+
+  // 普通成员不能改目录
+  assert.throws(() => updateBot(alice.id, bot.id, { cwd: dirB }, ["claude"]), /只有 Bot 所有者/);
+  // 工作区外路径被拒绝
+  assert.throws(() => updateBot(admin.id, bot.id, { cwd: "/etc" }, ["claude"]), /工作目录无效/);
+
+  // 切换到 dirB：主/共享/私聊全部同步更新，且旧 sessionId 被清理
+  updateBot(admin.id, bot.id, { cwd: dirB }, ["claude"]);
+  for (const key of [bot.mainConvKey, sharedKey, dmKey]) {
+    const conv = getConversation(key)!;
+    assert.equal(conv.cwd, dirB);
+    assert.equal(conv.cwdExplicit, true);
+    assert.equal(conv.perAgent.claude?.sessionId, undefined);
+  }
+
+  // 传 null 恢复默认工作区目录
+  updateBot(admin.id, bot.id, { cwd: null }, ["claude"]);
+  assert.equal(getConversation(bot.mainConvKey)!.cwd, config().workspaceRoot);
+  assert.equal(getConversation(sharedKey)!.cwd, config().workspaceRoot);
+  assert.equal(getConversation(dmKey)!.cwd, config().workspaceRoot);
+});

@@ -281,16 +281,16 @@ function usageSummary() {
   return { total: parts.reduce((sum, p) => sum + p.n, 0), parts, usage: u };
 }
 
-function renderUsage() {
-  const sum = usageSummary();
-  if (!sum) return null;
-  if (!sum.total) return h("div", { class: "usage" }, h("div", { class: "usage-empty" }, "本会话还没有 token 用量记录"));
-  const { total, parts, usage } = sum;
+/** 渲染 Token 用量分布块（普通会话与 Bot 频道信息卡共用） */
+export function renderUsageBlock(usage, { title = "本会话 Token", emptyText = "本会话还没有 token 用量记录" } = {}) {
+  const parts = USAGE_PARTS.map((p) => ({ ...p, n: usage?.[p.key] ?? 0 })).filter((p) => p.n > 0);
+  const total = parts.reduce((sum, p) => sum + p.n, 0);
+  if (!total) return h("div", { class: "usage" }, h("div", { class: "usage-empty" }, emptyText));
   const exact = (n) => n.toLocaleString();
   return h(
     "div",
-    { class: "usage", role: "group", "aria-label": "本会话的 token 用量" },
-    h("div", { class: "usage-head" }, h("span", {}, "本会话 Token"), h("b", { title: `${exact(total)} tokens` }, fmtCount(total))),
+    { class: "usage", role: "group", "aria-label": `${title}用量` },
+    h("div", { class: "usage-head" }, h("span", {}, title), h("b", { title: `${exact(total)} tokens` }, fmtCount(total))),
     h(
       "div",
       { class: "usage-bar", "aria-hidden": "true" },
@@ -308,6 +308,12 @@ function renderUsage() {
     ),
     usage.costUsd ? h("div", { class: "usage-foot" }, `按 API 价格约 $${usage.costUsd.toFixed(2)}`) : null,
   );
+}
+
+function renderUsage() {
+  const sum = usageSummary();
+  if (!sum) return null;
+  return renderUsageBlock(sum.usage);
 }
 
 // ---------- 桌面端：菜单交给它的顶栏「更多」 ----------

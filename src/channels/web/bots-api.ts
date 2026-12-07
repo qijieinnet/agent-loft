@@ -255,6 +255,12 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
   if (!sub && method === "PATCH") {
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
+      const convKeys = [
+        bot.mainConvKey,
+        ...(bot.sharedConvKey ? [bot.sharedConvKey] : []),
+        ...members.filter((m) => m.role === "member" && m.dmConvKey).map((m) => m.dmConvKey!),
+      ];
+      const prevCwds = new Map(convKeys.map((k) => [k, getConversation(k)?.cwd]));
       updateBot(
         user.id,
         bot.id,
@@ -264,6 +270,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           ...(body.avatar !== undefined ? { avatar: body.avatar === null ? null : String(body.avatar) } : {}),
           ...(body.soul !== undefined ? { soul: String(body.soul) } : {}),
           ...(body.expertId !== undefined ? { expertId: String(body.expertId) } : {}),
+          ...(body.cwd !== undefined ? { cwd: body.cwd === null ? null : String(body.cwd) } : {}),
           ...(body.isPrimary !== undefined ? { isPrimary: body.isPrimary === true } : {}),
           ...(body.scoutAgent !== undefined ? { scoutAgent: body.scoutAgent === null ? null : String(body.scoutAgent) } : {}),
           ...(body.scoutModel !== undefined ? { scoutModel: body.scoutModel === null ? null : String(body.scoutModel) } : {}),
@@ -274,6 +281,13 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         },
         enabled,
       );
+      // 工作目录变更时，经 hub.cd 释放内存中旧目录进程并向前端广播 meta 更新
+      for (const k of convKeys) {
+        const nextConv = getConversation(k);
+        if (nextConv && nextConv.cwd !== prevCwds.get(k)) {
+          await hub.cd(k, nextConv.cwd);
+        }
+      }
       const next = getBotForUser(user.id, bot.id)!;
       sendJson(res, 200, { bot: buildBotSummary(user.id, next.bot, next.membership, next.members) });
       return;

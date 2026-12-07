@@ -613,6 +613,7 @@ export type UpdateBotInput = {
   avatar?: string | null;
   soul?: string;
   expertId?: string;
+  cwd?: string | null;
   isPrimary?: boolean;
   scoutAgent?: string | null;
   scoutModel?: string | null;
@@ -640,6 +641,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   let nextExpertId = bot.expertId;
   let nextEngine: string | undefined;
   let nextCustomExpert: string | undefined;
+  let resolvedExpertCwd: string | undefined;
   if (patch.expertId !== undefined && patch.expertId !== bot.expertId) {
     const resolved = resolveExpertEngine(actorId, patch.expertId);
     const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
@@ -647,6 +649,23 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     nextExpertId = patch.expertId;
     nextEngine = resolved.engine;
     nextCustomExpert = resolved.expert;
+    resolvedExpertCwd = resolved.cwd;
+  }
+
+  let nextCwd: string | undefined;
+  let nextCwdExplicit: boolean | undefined;
+  if (patch.cwd !== undefined) {
+    const rawCwd = typeof patch.cwd === "string" ? patch.cwd.trim() : "";
+    if (!rawCwd) {
+      const fallback = resolvedExpertCwd ?? resolveExpertEngine(actorId, nextExpertId).cwd ?? config().workspaceRoot;
+      nextCwd = fallback;
+      nextCwdExplicit = fallback !== config().workspaceRoot;
+    } else {
+      const valid = resolveWorkspacePath(rawCwd);
+      if (!valid) throw new Error("工作目录无效或不在工作区范围内");
+      nextCwd = valid;
+      nextCwdExplicit = true;
+    }
   }
 
   const nextName = patch.name !== undefined ? cleanName(patch.name, bot.name) : bot.name;
@@ -727,7 +746,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     if (patch.notifyPolicy !== undefined) {
       sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
     }
-    // 同步主对话 / 共享对话的标题与（如有更换）专家绑定
+    // 同步主对话 / 共享对话的标题、工作目录与（如有更换）专家绑定
     const syncConv = (key: string | undefined, suffix = "") => {
       if (!key) return;
       const c = getConversation(key);
@@ -736,6 +755,15 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
       if (nextEngine) {
         convPatch.agent = nextEngine;
         convPatch.expert = nextCustomExpert;
+      }
+      if (nextCwd !== undefined && nextCwd !== c.cwd) {
+        convPatch.cwd = nextCwd;
+        convPatch.cwdExplicit = nextCwdExplicit;
+        convPatch.worktree = undefined;
+        // 换目录后旧引擎会话按旧目录存储无法 resume，清掉 sessionId/forkFrom（与 hub.cd 保持一致）
+        convPatch.perAgent = Object.fromEntries(
+          Object.entries(c.perAgent).map(([a, b]) => [a, { ...b, sessionId: undefined, forkFrom: undefined }]),
+        );
       }
       updateConversation(key, convPatch);
     };

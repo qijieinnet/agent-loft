@@ -4,6 +4,7 @@ import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
+import { changeCwd } from "./conv-actions.js";
 import { expertChoices, expertIcon } from "./experts.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
@@ -235,6 +236,76 @@ function createAvatarControl(initialValue, disabled = false) {
       dirty = true;
       paint();
     },
+    isDirty: () => dirty,
+  };
+}
+
+/** 工作目录选择控件：复用 conv-actions.js 的 changeCwd 目录选择器，支持恢复默认 */
+function createBotCwdControl({ value = "", placeholder = "点击选择工作目录（留空使用默认目录）", disabled = false } = {}) {
+  let cwd = value || "";
+  let dirty = false;
+
+  const labelEl = h("span", { class: "bot-cwd-text" });
+  const pickBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn bot-cwd-btn",
+      disabled,
+      onclick: () => {
+        if (disabled) return;
+        void changeCwd({
+          current: cwd || "",
+          onPick: (p) => {
+            const next = p || "";
+            if (next !== cwd) {
+              cwd = next;
+              dirty = true;
+              paint();
+            }
+          },
+        });
+      },
+    },
+    icon("folder"),
+    labelEl,
+  );
+  const clearBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn ghost small",
+      title: "恢复默认工作目录",
+      disabled,
+      hidden: !cwd,
+      onclick: () => {
+        if (cwd) {
+          cwd = "";
+          dirty = true;
+          paint();
+        }
+      },
+    },
+    "恢复默认",
+  );
+
+  const paint = () => {
+    if (cwd) {
+      labelEl.textContent = cwd;
+      labelEl.classList.remove("is-placeholder");
+      pickBtn.title = cwd;
+    } else {
+      labelEl.textContent = placeholder;
+      labelEl.classList.add("is-placeholder");
+      pickBtn.title = S.workspaceRoot ? `当前默认：${S.workspaceRoot}` : placeholder;
+    }
+    clearBtn.hidden = !cwd || disabled;
+  };
+  paint();
+
+  return {
+    el: h("div", { class: "bot-cwd-row" }, pickBtn, clearBtn),
+    getValue: () => cwd,
     isDirty: () => dirty,
   };
 }
@@ -552,6 +623,7 @@ export function openCreateBotModal() {
   const nameInput = h("input", { type: "text", maxlength: "40", placeholder: "留空默认沿用所选专家名称" });
   const descInput = h("input", { type: "text", maxlength: "120", placeholder: "一句话说明这个 Bot 做什么（可选）" });
   const avatarCtrl = createAvatarControl("");
+  const cwdCtrl = createBotCwdControl({ value: "", placeholder: "点击选择工作目录（留空使用默认目录）" });
   const soulInput = h("textarea", { rows: 4, maxlength: "4000", placeholder: "补充这个人设的职责、沟通风格和主动提醒边界（可选）" });
   const primaryCheck = h("input", { type: "checkbox" });
 
@@ -594,6 +666,7 @@ export function openCreateBotModal() {
     h("label", { class: "field" }, h("span", {}, "Bot 名称"), nameInput),
     h("label", { class: "field" }, h("span", {}, "简介"), descInput),
     h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), avatarCtrl.el),
+    h("div", { class: "field" }, h("span", {}, "工作目录（可选）"), cwdCtrl.el),
     h("label", { class: "field" }, h("span", {}, "补充人设与职责（Soul）"), soulInput),
     h("label", { class: "check" }, primaryCheck, h("span", {}, "设为主 Bot（便于统筹调度其他 Bot 协作）")),
   );
@@ -616,6 +689,7 @@ export function openCreateBotModal() {
           name: nameInput.value.trim() || undefined,
           description: descInput.value.trim(),
           avatar: avatarCtrl.getValue() || undefined,
+          cwd: cwdCtrl.getValue() || undefined,
           soul: soulInput.value.trim(),
           isPrimary: primaryCheck.checked,
         },
@@ -843,6 +917,11 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
       );
     }),
   );
+  const cwdCtrl = createBotCwdControl({
+    value: bot.cwd ?? "",
+    placeholder: "点击选择工作目录（留空使用默认目录）",
+    disabled: !bot.isOwner,
+  });
   const soulArea = h("textarea", { rows: 4, maxlength: "4000", disabled: !bot.isOwner, placeholder: "补充职责边界、回复语气、主动汇报格式…" });
   soulArea.value = bot.soul ?? "";
   const primaryCb = h("input", { type: "checkbox", checked: !!bot.isPrimary, disabled: !bot.isOwner });
@@ -851,18 +930,26 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   saveIdentity.onclick = async () => {
     saveIdentity.disabled = true;
     try {
-      await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      const cwdChanged = cwdCtrl.isDirty();
+      const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
         body: {
           name: nameIn.value.trim(),
           description: descIn.value.trim(),
           ...(editAvatar.isDirty() ? { avatar: editAvatar.getValue() || null } : {}),
           expertId: expertSel.value,
+          ...(cwdChanged ? { cwd: cwdCtrl.getValue() || null } : {}),
           soul: soulArea.value,
           isPrimary: primaryCb.checked,
         },
       });
-      toast("身份设置已保存");
+      if (cwdChanged && res?.bot?.cwd) {
+        for (const k of [res.bot.mainConvKey, res.bot.sharedConvKey, res.bot.dmConvKey]) {
+          const cv = k ? S.convs.get(k) : null;
+          if (cv) cv.cwd = res.bot.cwd;
+        }
+      }
+      toast(cwdChanged ? "身份与工作目录已保存（下条消息将开启新会话）" : "身份设置已保存");
       await reloadPersonalBots();
       await loadDetail(bot.id);
     } catch (err) {
@@ -881,6 +968,7 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
       h("label", { class: "field" }, h("span", {}, "简介"), descIn),
       h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), editAvatar.el),
       h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
+      h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
       h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),
       h("label", { class: "check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
       bot.isOwner ? h("div", { class: "row" }, saveIdentity) : h("div", { class: "muted" }, "仅 Bot 所有者可修改身份与人设"),
