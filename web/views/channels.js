@@ -6,7 +6,7 @@
 import { api } from "../lib/api.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
-import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
+import { closeMenu, confirmDialog, modal, showMenu, showPopover } from "../lib/overlay.js";
 import { clockTime, relTime, setServerTime, tidyFooter } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
 import { desktop, S, setContentHash, ui } from "../state.js";
@@ -686,38 +686,91 @@ function scrollTimelineToBottom(forceFollow = false) {
   });
 }
 
-// ---------- 顶栏扩展（由 topbar.js 在 S.view === "channel" 时调用） ----------
+// ---------- 顶栏（与 Bot / 普通聊天共用同一套 topbar.css / mobile.css 布局） ----------
+
+const CH_CARD_OPEN_MS = 250;
+const CH_CARD_CLOSE_MS = 200;
+const chHoverCard = { timer: 0, pinned: false };
+
+function scheduleChannelCardClose() {
+  clearTimeout(chHoverCard.timer);
+  chHoverCard.timer = setTimeout(() => {
+    if (!chHoverCard.pinned && ui.menu?.dataset.for === "channel-info") closeMenu();
+  }, CH_CARD_CLOSE_MS);
+}
+
+function openChannelInfoCard(anchor, ch, pinned) {
+  if (!ch || !anchor?.isConnected) return;
+  const pop = showPopover(anchor, { place: "below", align: "left" });
+  pop.dataset.for = "channel-info";
+  pop.classList.add("expert-card");
+  chHoverCard.pinned = pinned;
+  pop.onpointerenter = () => clearTimeout(chHoverCard.timer);
+  pop.onpointerleave = (e) => {
+    if (e.pointerType === "mouse") scheduleChannelCardClose();
+  };
+  const row = (label, value) => h("div", { class: "ec-row" }, h("span", { class: "ec-label" }, label), h("span", { class: "ec-value" }, value));
+  const bots = ch.bots ?? [];
+  const subText = [
+    ch.isShared ? `共享频道（${ch.userCount} 人）` : "频道",
+    bots.length ? `${bots.length} 个 Bot` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  fill(
+    pop,
+    h(
+      "div",
+      { class: "ec-head" },
+      renderChannelBadge(ch, "ec-avatar"),
+      h("div", { class: "ec-name" }, h("b", {}, ch.name), h("span", { class: "ec-sub" }, subText)),
+    ),
+    ch.title ? h("div", { class: "ec-desc" }, ch.title) : null,
+    h(
+      "div",
+      { class: "ec-rows" },
+      bots.length ? row("成员", bots.map((b) => (b.isLead ? `${b.name}（负责人）` : b.name)).join("、")) : null,
+      ch.cwd ? row("目录", ch.cwd) : null,
+      row("记忆", ch.isolated ? "频道隔离" : "与个人共享"),
+    ),
+  );
+}
+
+function channelAvatarButton(ch) {
+  const btn = h(
+    "button",
+    {
+      type: "button",
+      class: "conv-expert-icon",
+      "aria-label": `频道：${ch.name}`,
+      onclick: () => {
+        clearTimeout(chHoverCard.timer);
+        if (ui.menu?.dataset.for === "channel-info" && !chHoverCard.pinned) {
+          chHoverCard.pinned = true;
+          return;
+        }
+        if (ui.menu?.dataset.for === "channel-info") return closeMenu();
+        openChannelInfoCard(btn, ch, true);
+      },
+      onpointerenter: (e) => {
+        if (e.pointerType !== "mouse") return;
+        clearTimeout(chHoverCard.timer);
+        if (ui.menu?.dataset.for === "channel-info") return;
+        chHoverCard.timer = setTimeout(() => openChannelInfoCard(btn, ch, false), CH_CARD_OPEN_MS);
+      },
+      onpointerleave: (e) => {
+        if (e.pointerType === "mouse") scheduleChannelCardClose();
+      },
+    },
+    renderChannelBadge(ch, "in-topbar"),
+  );
+  return btn;
+}
 
 export function renderChannelTopbar() {
   const ch = currentChannelSummary();
   if (!ch) return h("span", { class: "conv-name" }, "频道");
-  return h(
-    "div",
-    { class: "ch-top-title" },
-    renderChannelBadge(ch),
-    h(
-      "div",
-      { class: "ch-top-text" },
-      h("span", { class: "ch-top-name" }, ch.name),
-      ch.title || ch.cwd ? h("span", { class: "ch-top-sub" }, [ch.title, ch.cwd].filter(Boolean).join(" · ")) : null,
-    ),
-    h(
-      "div",
-      { class: "ch-top-bots" },
-      ...(ch.bots ?? []).map((b) =>
-        h(
-          "button",
-          {
-            class: `ch-bot-chip${b.busy ? " busy" : ""}${C.selectedBots.has(b.botId) ? " selected" : ""}`,
-            title: `${b.name}${b.isLead ? "（频道负责人）" : ""}\n点击切换点名该 Bot`,
-            onclick: () => toggleTargetBot(b.botId),
-          },
-          b.isLead ? "★ " : "",
-          b.name,
-        ),
-      ),
-    ),
-  );
+  return h("span", { class: "conv-name", title: ch.name }, ch.name);
 }
 
 export function renderChannelTopActions() {
@@ -749,56 +802,24 @@ export function renderChannelTopActions() {
   };
   return h(
     "div",
-    { class: "top-actions ch-top-actions", role: "group", "aria-label": "频道操作" },
+    { class: "top-actions", role: "group", "aria-label": "频道操作" },
+    channelAvatarButton(ch),
     h(
       "button",
       {
-        class: "btn ghost small ch-top-desktop-btn",
-        title: "在频道中开启新对话（插入分隔线，保留配置与记忆）",
-        onclick: doReset,
-      },
-      "新对话",
-    ),
-    h(
-      "button",
-      {
-        class: "btn ghost small ch-top-desktop-btn",
-        title: "压缩频道上下文为精简摘要，节省 token",
-        onclick: doCompact,
-      },
-      "压缩",
-    ),
-    h(
-      "button",
-      {
-        class: `btn small ch-top-desktop-btn${C.drawerOpen ? " primary" : " ghost"}`,
-        onclick: () => toggleChannelDrawer(!C.drawerOpen),
-      },
-      C.drawerOpen ? "收起面板" : "频道设置",
-    ),
-    h(
-      "button",
-      {
-        class: "icon-btn ch-top-mobile-btn",
-        title: "频道设置",
-        "aria-label": "频道设置",
-        onclick: () => toggleChannelDrawer(!C.drawerOpen),
-      },
-      icon("gear"),
-    ),
-    h(
-      "button",
-      {
-        class: "icon-btn top-more ch-top-mobile-btn",
-        title: "更多频道操作",
-        "aria-label": "更多频道操作",
+        type: "button",
+        class: "icon-btn top-more",
+        title: "更多",
+        "aria-label": "更多",
         onclick: (e) => {
           showMenu(e.currentTarget, [
             { label: "开启新对话", onclick: () => void doReset() },
             { label: "压缩上下文", onclick: () => void doCompact() },
-            { label: "频道设置", onclick: () => toggleChannelDrawer(true, "settings") },
+            "sep",
+            { label: C.drawerOpen ? "收起频道设置" : "频道设置", onclick: () => toggleChannelDrawer(C.drawerOpen ? false : true, "settings") },
             { label: "成员 Bot", onclick: () => toggleChannelDrawer(true, "bots") },
             { label: "状态本与记忆", onclick: () => toggleChannelDrawer(true, "memory") },
+            { label: "定时与任务", onclick: () => toggleChannelDrawer(true, "tasks") },
           ]);
         },
       },
@@ -833,53 +854,11 @@ function renderWelcomeCard() {
   if (!ch) return null;
   return h(
     "div",
-    { class: "ch-welcome" },
-    h(
-      "div",
-      { class: "ch-welcome-head" },
-      renderChannelBadge(ch, "lg"),
-      h(
-        "div",
-        {},
-        h("h3", {}, `#${ch.name}`),
-        h("p", { class: "ch-welcome-sub" }, ch.title || "专属协作频道：多位 Bot 围绕同一事务共享上下文、目录与记忆。"),
-      ),
-    ),
-    ch.instructions ? h("div", { class: "ch-welcome-inst" }, ch.instructions) : null,
-    h(
-      "div",
-      { class: "ch-welcome-tags" },
-      ch.cwd ? h("span", { class: "ch-tag" }, `📁 ${ch.cwd}`) : null,
-      h("span", { class: "ch-tag" }, ch.isolated ? "🔒 频道记忆隔离" : "🔗 记忆共享"),
-      h("span", { class: "ch-tag" }, ch.autoRoute ? "🧭 负责人智能路由" : "👤 默认由负责人回复"),
-      ch.isShared ? h("span", { class: "ch-tag" }, `👥 多人共享（${ch.userCount} 人）`) : null,
-      ch.feishuChatId ? h("span", { class: "ch-tag" }, "🪶 已绑定飞书群") : null,
-    ),
+    { class: "empty hero ch-empty" },
+    renderChannelBadge(ch, "lg"),
+    h("h2", {}, ch.name),
+    ch.title ? h("div", { class: "hero-sub" }, ch.title) : null,
   );
-}
-
-function canDeleteChannelMsg(m) {
-  return !!(C.detail?.channel?.isOwner || (m.authorKind === "user" && m.authorId === S.user?.id));
-}
-
-async function deleteChannelMsgItem(m) {
-  try {
-    await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(m.id)}`, { method: "DELETE" });
-    C.messages = C.messages.filter((x) => x.id !== m.id);
-    const entry = C.msgViews.get(m.id);
-    entry?.root?.remove();
-    C.msgViews.delete(m.id);
-    markLatestChannelAi();
-    updateChannelToBottomBtn();
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
-function setChannelReply(m) {
-  C.replyTo = m;
-  syncChannelReplyBar();
-  C.textareaEl?.focus();
 }
 
 function renderReplyQuote(replyToId, isUser = false) {
@@ -909,20 +888,13 @@ function renderChannelAiActions(m) {
   const working = m.status === "streaming";
   if (working) return null;
   const hasBody = !!m.text;
-  const metaParts = [
-    m.createdAt ? clockTime(m.createdAt) : "",
-    tidyFooter(m.footer),
-    m.changes?.fileCount ? `改动 ${m.changes.fileCount} 个文件 (+${m.changes.added}/-${m.changes.removed})` : "",
-  ].filter(Boolean);
+  const note = [m.createdAt ? clockTime(m.createdAt) : "", tidyFooter(m.footer)].filter(Boolean).join("　");
+  if (!hasBody && !note) return null;
   return h(
     "div",
     { class: "ai-actions" },
     hasBody ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")) : null,
-    h("button", { type: "button", class: "icon-btn", title: "回复", onclick: () => setChannelReply(m) }, icon("reply")),
-    canDeleteChannelMsg(m)
-      ? h("button", { type: "button", class: "icon-btn", title: "删除", onclick: () => void deleteChannelMsgItem(m) }, icon("trash"))
-      : null,
-    metaParts.length ? h("span", { class: "footer-note" }, metaParts.join("　")) : null,
+    note ? h("span", { class: "footer-note" }, note) : null,
   );
 }
 
@@ -932,8 +904,10 @@ function patchChannelAi(entry) {
   const working = m.status === "streaming";
   const isBot = m.authorKind === "bot";
   const botInfo = isBot ? findBotInChannel(m.authorId) : null;
+  const multiBot = (C.detail?.channel?.bots?.length ?? 0) > 1;
+  const showHead = m.authorKind === "task" || multiBot;
 
-  if (!v.head) {
+  if (showHead && !v.head) {
     const avatar = isBot && botInfo
       ? renderBotAvatar({ name: botInfo.name, avatar: botInfo.avatar, expert: botInfo.expert })
       : h("span", { class: "ch-ai-avatar-fallback" }, isBot ? (m.authorName || "B").slice(0, 1) : "⏰");
@@ -942,9 +916,10 @@ function patchChannelAi(entry) {
       { class: "ch-ai-head" },
       avatar,
       h("span", { class: "ch-ai-author" }, m.authorName),
-      botInfo?.isLead ? h("span", { class: "ch-lead-pill" }, "负责人") : null,
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
+  } else if (!showHead) {
+    v.head = null;
   }
 
   v.replyQuote = renderReplyQuote(m.replyToId, false);
@@ -988,7 +963,7 @@ function patchChannelAi(entry) {
     v.cancelled = null;
   }
 
-  const actionsKey = working ? "working" : `${m.status}|${m.text.length}|${m.footer ?? ""}|${m.changes?.fileCount ?? 0}`;
+  const actionsKey = working ? "working" : `${m.status}|${m.text.length}|${m.footer ?? ""}`;
   if (v.actionsKey !== actionsKey) {
     v.actionsKey = actionsKey;
     v.actions = renderChannelAiActions(m);
@@ -1023,16 +998,13 @@ function buildMessageEntry(m) {
     const bubble = m.text
       ? (entry.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, m.text))
       : null;
-    const actions = h(
-      "div",
-      { class: "user-actions" },
-      m.createdAt ? h("span", { class: "footer-note" }, clockTime(m.createdAt)) : null,
-      h("button", { type: "button", class: "icon-btn", title: "回复", onclick: () => setChannelReply(m) }, icon("reply")),
-      m.text ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")) : null,
-      canDeleteChannelMsg(m)
-        ? h("button", { type: "button", class: "icon-btn", title: "删除", onclick: () => void deleteChannelMsgItem(m) }, icon("trash"))
-        : null,
-    );
+    const actions = m.text
+      ? h(
+          "div",
+          { class: "user-actions" },
+          h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")),
+        )
+      : null;
     entry.root = h(
       "div",
       { class: "msg-user-group ch-msg-user", "data-msg-id": m.id },
@@ -1101,8 +1073,10 @@ function renderTimeline() {
       ),
     );
   }
-  const welcome = renderWelcomeCard();
-  if (welcome) nodes.push(welcome);
+  if (!C.messages.length) {
+    const welcome = renderWelcomeCard();
+    if (welcome) nodes.push(welcome);
+  }
   for (const m of C.messages) nodes.push(buildMessageEntry(m).root);
   fill(C.timelineInnerEl, ...nodes);
   clampChannelUsers();
@@ -1157,8 +1131,8 @@ function syncChannelSendBtn() {
     C.textareaEl.placeholder = archived
       ? "频道已归档，请先恢复后再发送消息"
       : bots.length > 1
-        ? `向 #${ch?.name ?? "频道"} 发消息… 输入 @ 点名某位 Bot`
-        : `向 #${ch?.name ?? "频道"} 发消息…`;
+        ? "输入 @ 点名成员，随心输入"
+        : "随心输入";
   }
   if (C.addBtnEl) C.addBtnEl.disabled = archived || C.sending;
   if (C.micBtnEl) C.micBtnEl.disabled = archived || C.sending;
@@ -1962,6 +1936,7 @@ function renderDrawerBots() {
                         });
                         renderChannelDrawer();
                         renderChannelTopbarExtra();
+                        renderTimeline();
                         renderChannelComposer();
                         await reloadBotChannels();
                         toast(`已移出「${b.name}」`);
@@ -2036,6 +2011,7 @@ function renderDrawerBots() {
                 });
                 renderChannelDrawer();
                 renderChannelTopbarExtra();
+                renderTimeline();
                 renderChannelComposer();
                 await reloadBotChannels();
                 toast("已添加到频道");
@@ -2529,6 +2505,7 @@ export function onChannelWsEvent(msg) {
       if (existing?.root?.isConnected) {
         existing.root.replaceWith(nextEntry.root);
       } else if (C.timelineInnerEl) {
+        C.timelineInnerEl.querySelector(".ch-empty")?.remove();
         C.timelineInnerEl.append(nextEntry.root);
       }
       if (nextEntry.kind === "user") clampChannelUsers([nextEntry]);

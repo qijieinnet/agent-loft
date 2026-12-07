@@ -1,27 +1,26 @@
 /* Bot 频道：侧栏分区、多 Bot 聊天时间线、@提及补全、右侧频道管理抽屉与新建频道弹窗 */
 
 .ch-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  font-size: 13px;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  font-size: 15px;
   font-weight: 600;
-  background: var(--bg-hover);
+  line-height: 1;
+  background: transparent;
   color: var(--fg-soft);
   flex-shrink: 0;
-  overflow: hidden;
 }
 .ch-badge.lg {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
-  font-size: 17px;
+  font-size: 24px;
 }
 .ch-badge.is-img {
-  background: var(--bg-soft);
+  border-radius: 50%;
+  overflow: hidden;
+  background: transparent;
 }
 .ch-badge img {
   display: block;
@@ -30,9 +29,6 @@
   object-fit: cover;
 }
 
-.ch-side-item {
-  gap: 8px;
-}
 .ch-side-meta {
   display: inline-flex;
   align-items: center;
@@ -77,55 +73,44 @@
   overflow: hidden;
 }
 
-/* 频道顶栏补充 */
-.ch-top-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
+/* 顶栏按钮里的频道图标：与 .topbar .conv-expert-icon 的 Bot / 专家头像尺寸完全一致 */
+.topbar .conv-expert-icon .ch-badge.in-topbar {
+  width: auto;
+  height: auto;
+  font-size: 18px;
+  background: transparent;
+  color: var(--fg-soft);
 }
-.ch-top-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+.topbar .conv-expert-icon .ch-badge.in-topbar.is-img,
+.topbar .conv-expert-icon .ch-badge.in-topbar.is-img img {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: transparent;
 }
-.ch-top-name {
-  font-weight: 600;
-  font-size: 14px;
-  line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ch-top-sub {
-  font-size: 12px;
-  line-height: 1.3;
-  color: var(--fg-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ch-top-bots {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: 8px;
-  overflow-x: auto;
-  max-width: 360px;
-  scrollbar-width: none;
-}
-.ch-top-bots::-webkit-scrollbar {
-  display: none;
+@media (min-width: 769px) {
+  .topbar .conv-expert-icon .ch-badge.in-topbar {
+    font-size: 15px;
+  }
+  .topbar .conv-expert-icon .ch-badge.in-topbar.is-img,
+  .topbar .conv-expert-icon .ch-badge.in-topbar.is-img img {
+    width: 18px;
+    height: 18px;
+  }
 }
 
-.ch-top-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+/* 频道信息卡（.expert-card）里的 40×40 圆形图标 */
+.ch-badge.ec-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  font-size: 22px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
 }
-.ch-top-actions .ch-top-mobile-btn {
-  display: none;
+.ch-badge.ec-avatar.is-img {
+  background: transparent;
 }
 
 .ch-bot-chip {
@@ -168,7 +153,6 @@
 /* 频道内通用 ghost 按钮样式（与 bots.css 保持一致） */
 .ch-shell .btn.ghost,
 .ch-drawer .btn.ghost,
-.ch-top-actions .btn.ghost,
 .modal.ch-modal .btn.ghost {
   border-color: transparent;
   background: transparent;
@@ -176,7 +160,6 @@
 }
 .ch-shell .btn.ghost:hover,
 .ch-drawer .btn.ghost:hover,
-.ch-top-actions .btn.ghost:hover,
 .modal.ch-modal .btn.ghost:hover {
   background: var(--bg-hover);
   color: var(--fg);
@@ -198,45 +181,10 @@
   margin-bottom: 6px;
 }
 
-.ch-welcome {
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 16px 18px;
-  margin-bottom: 12px;
-  background: var(--bg-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.ch-welcome-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.ch-welcome h3 {
-  margin: 0;
-  font-size: 16px;
-}
-.ch-welcome-sub {
-  margin: 2px 0 0;
-  font-size: 13px;
-  color: var(--fg-soft);
-}
-.ch-welcome-inst {
-  font-size: 13px;
-  line-height: 1.55;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  white-space: pre-wrap;
-}
-.ch-welcome-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--fg-soft);
+.ch-empty .ch-badge.lg {
+  width: 48px;
+  height: 48px;
+  font-size: 40px;
 }
 .ch-tag {
   display: inline-flex;
@@ -309,19 +257,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ch-lead-pill,
 .ch-task-pill {
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
   font-weight: 600;
   flex-shrink: 0;
-}
-.ch-lead-pill {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
-}
-.ch-task-pill {
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--fg-soft);
@@ -342,10 +283,6 @@
   border-left: none;
   border-right: 2px solid var(--fg-faint);
   text-align: right;
-}
-
-.ch-msg-user .user-actions .footer-note {
-  margin-right: 4px;
 }
 
 /* 频道内交互卡（审批 / 提问），与 .messages-inner 同宽 */
@@ -849,27 +786,7 @@
   gap: 8px;
 }
 
-@media (max-width: 900px) {
-  .ch-top-bots {
-    display: none;
-  }
-}
-
 @media (max-width: 768px) {
-  .ch-top-actions .ch-top-desktop-btn {
-    display: none;
-  }
-  .ch-top-actions .ch-top-mobile-btn {
-    display: inline-grid;
-    width: 44px;
-    height: 44px;
-    border-radius: 999px;
-    color: var(--fg);
-  }
-  .ch-top-actions .ch-top-mobile-btn:is(:hover, :active, :focus) {
-    background: transparent;
-  }
-
   .ch-ix-wrap {
     padding: 0 14px 12px;
   }
