@@ -7,9 +7,10 @@
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--bg-hover);
+  color: var(--fg-soft);
   flex-shrink: 0;
   overflow: hidden;
 }
@@ -17,10 +18,10 @@
   width: 34px;
   height: 34px;
   border-radius: 9px;
-  font-size: 16px;
+  font-size: 17px;
 }
 .ch-badge.is-img {
-  background: var(--bg-soft) !important;
+  background: var(--bg-soft);
 }
 .ch-badge img {
   display: block;
@@ -39,13 +40,6 @@
   margin-left: auto;
   flex-shrink: 0;
 }
-.ch-count-pill {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-hover);
-  color: var(--fg-faint);
-}
 .ch-unread-pill {
   font-size: 11px;
   font-weight: 600;
@@ -60,10 +54,10 @@
   justify-content: center;
 }
 
-/* 频道视图接管主区域 */
-.main.channel-view .messages,
-.main.channel-view .composer-wrap,
-.main.channel-view .msg-nav {
+/* 频道视图隐藏普通聊天的直系节点，频道自身复用 .messages / .composer-wrap */
+.main.channel-view > .messages,
+.main.channel-view > .composer-wrap,
+.main.channel-view > .msg-nav {
   display: none !important;
 }
 
@@ -198,33 +192,17 @@
   color: var(--fg-faint);
 }
 
-/* 消息时间线（顶部让出绝对定位的 .topbar 高度） */
-.ch-timeline {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: calc(72px + env(safe-area-inset-top)) 24px 16px;
-  scroll-padding-top: calc(72px + env(safe-area-inset-top));
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.ch-timeline-inner {
-  width: 100%;
-  max-width: 900px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
+/* 频道时间线（直接复用 .messages / .messages-inner 居中布局、顶栏淡出留白与滚动条体验） */
 .ch-load-more {
   align-self: center;
+  margin-bottom: 6px;
 }
 
 .ch-welcome {
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 18px 20px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
   background: var(--bg-soft);
   display: flex;
   flex-direction: column;
@@ -248,7 +226,7 @@
   font-size: 13px;
   line-height: 1.55;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--bg);
   border: 1px solid var(--border);
   white-space: pre-wrap;
@@ -278,7 +256,7 @@
   gap: 12px;
   color: var(--fg-faint);
   font-size: 12px;
-  margin: 8px 0;
+  margin: 10px 0;
 }
 .ch-divider::before,
 .ch-divider::after {
@@ -288,192 +266,100 @@
   background: var(--border);
 }
 
-.ch-sys-msg {
-  align-self: center;
-  max-width: 85%;
-  font-size: 12.5px;
-  color: var(--fg-soft);
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 6px 12px;
-  line-height: 1.5;
-}
-.ch-sys-msg.error {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+.ch-sys-notice {
+  margin: 4px 0;
 }
 
-/* 消息项 */
-.ch-msg {
+/* 频道消息：用户复用 .msg-user-group/.msg-user，Bot 复用无框 .msg-ai 并补轻盈头部 */
+.ch-ai-head {
   display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  position: relative;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin-bottom: 1px;
 }
-.ch-msg.user {
-  flex-direction: row-reverse;
+.ch-ai-head .bot-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
 }
-.ch-msg-avatar {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
+.ch-ai-head .bot-avatar svg {
+  width: 15px;
+  height: 15px;
+}
+.ch-ai-avatar-fallback {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
   background: var(--bg-hover);
   color: var(--fg-soft);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
-  overflow: hidden;
-  margin-top: 2px;
 }
-.ch-msg-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-.ch-msg-body {
-  min-width: 0;
-  max-width: min(760px, 88%);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.ch-msg.user .ch-msg-body {
-  align-items: flex-end;
-}
-.ch-msg-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--fg-faint);
-}
-.ch-msg-author {
+.ch-ai-author {
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.ch-lead-pill {
+.ch-lead-pill,
+.ch-task-pill {
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.ch-lead-pill {
   background: rgba(245, 158, 11, 0.16);
   color: #d97706;
-  font-weight: 600;
 }
-.ch-reply-quote {
-  font-size: 12px;
+.ch-task-pill {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
   color: var(--fg-soft);
-  border-left: 2px solid var(--accent);
+}
+
+.ch-reply-quote {
+  font-size: 12.5px;
+  color: var(--fg-soft);
+  border-left: 2px solid var(--fg-faint);
   padding: 2px 8px;
-  margin-bottom: 2px;
-  max-width: 100%;
+  max-width: min(560px, 90%);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ch-bubble {
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  word-break: break-word;
-  max-width: 100%;
-}
-.ch-msg.user .ch-bubble {
-  background: var(--user-bubble);
-  border-color: var(--border);
-}
-.ch-msg.task .ch-bubble {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-}
-.ch-msg.error .ch-bubble {
-  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
-}
-.ch-msg-steps {
-  margin-bottom: 8px;
-  font-size: 12px;
-  color: var(--fg-faint);
-}
-.ch-msg-steps summary {
-  cursor: pointer;
-  user-select: none;
-}
-.ch-msg-steps ul {
-  margin: 6px 0 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.ch-msg-attachments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-}
-.ch-attach-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--fg);
-  text-decoration: none;
-  background: var(--bg);
-}
-.ch-attach-link:hover {
-  border-color: var(--accent);
-}
-.ch-msg-foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 11.5px;
-  color: var(--fg-faint);
-}
-.ch-msg-actions {
-  display: inline-flex;
-  gap: 4px;
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-.ch-msg:hover .ch-msg-actions,
-.ch-msg:focus-within .ch-msg-actions {
-  opacity: 1;
-}
-@media (hover: none) {
-  .ch-msg-actions {
-    opacity: 0.85;
-  }
-}
-.ch-msg-actions button {
-  border: none;
-  background: transparent;
-  color: var(--fg-faint);
-  font-size: 11.5px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  cursor: pointer;
-}
-.ch-msg-actions button:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
+.ch-reply-quote.is-user {
+  align-self: flex-end;
+  border-left: none;
+  border-right: 2px solid var(--fg-faint);
+  text-align: right;
 }
 
-/* 频道内交互卡（审批 / 提问） */
+.ch-msg-user .user-actions .footer-note {
+  margin-right: 4px;
+}
+
+/* 频道内交互卡（审批 / 提问），与 .messages-inner 同宽 */
 .ch-ix-wrap {
   width: 100%;
-  max-width: 900px;
+  max-width: 820px;
   margin: 0 auto;
+  padding: 0 20px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.ch-ix-wrap:empty {
+  display: none;
 }
 .ch-ix-owner {
   font-size: 12px;
@@ -481,93 +367,55 @@
   margin-bottom: 4px;
 }
 
-/* 频道输入框 */
-.ch-composer-wrap {
-  border-top: 1px solid var(--border);
-  padding: 12px 24px 16px;
-  background: var(--bg);
+/* 频道输入框扩展槽（外壳与基础控件完全复用 composer.css） */
+.ch-target-bar {
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-wrap: nowrap;
 }
-.ch-composer {
-  max-width: 900px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  position: relative;
+.ch-target-bar::-webkit-scrollbar {
+  display: none;
 }
+.ch-target-label {
+  font-size: 12.5px;
+  color: var(--fg-faint);
+  flex-shrink: 0;
+  padding: 0 2px;
+}
+
 .ch-reply-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
+  padding: 7px 10px 7px 14px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 21px 21px 0 0;
   background: var(--bg-soft);
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--fg-soft);
 }
-.ch-uploads-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.ch-reply-bar[hidden] {
+  display: none;
 }
-.ch-upload-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-soft);
-  font-size: 12px;
+.ch-reply-bar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.ch-target-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--fg-soft);
+.ch-reply-close {
+  width: 24px !important;
+  height: 24px !important;
+  flex-shrink: 0;
 }
-.ch-input-box {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 8px 10px;
-  background: var(--bg-input);
+.ch-reply-close svg {
+  width: 14px !important;
+  height: 14px !important;
 }
-.ch-input-box:focus-within {
-  border-color: var(--fg-soft);
-}
-.ch-textarea {
-  flex: 1;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--fg);
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.5;
-  resize: none;
-  min-height: 24px;
-  max-height: 180px;
-}
+
 .ch-mention-pop {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  min-width: 240px;
-  max-width: 360px;
   max-height: 240px;
-  overflow-y: auto;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: var(--shadow);
-  padding: 4px;
-  z-index: 30;
 }
 .ch-mention-item {
   width: 100%;
@@ -575,26 +423,26 @@
   background: transparent;
   color: var(--fg);
   text-align: left;
-  padding: 7px 10px;
-  border-radius: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: 13.5px;
 }
 .ch-mention-item:hover,
 .ch-mention-item.active {
   background: var(--bg-hover);
 }
 .ch-mention-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-faint);
   margin-left: auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 130px;
+  max-width: 160px;
 }
 
 /* ---------- 新建频道弹窗（对齐 .modal.bot-modal） ---------- */
@@ -650,11 +498,12 @@
   height: 46px;
   border-radius: 12px;
   border: 1px solid var(--border);
+  background: var(--bg-soft);
   display: inline-grid;
   place-items: center;
   font-size: 20px;
-  font-weight: 700;
-  color: #fff;
+  font-weight: 600;
+  color: var(--fg);
   flex-shrink: 0;
   overflow: hidden;
   padding: 0;
@@ -665,7 +514,7 @@
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
 }
 .ch-icon-preview.is-img {
-  background: var(--bg-soft) !important;
+  background: var(--bg-soft);
 }
 .ch-icon-preview img {
   display: block;
@@ -961,29 +810,6 @@
   justify-content: space-between;
   gap: 8px;
 }
-.ch-colors {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-.ch-color-dot {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: 2px solid transparent;
-  cursor: pointer;
-  padding: 0;
-  transition: transform 0.12s, box-shadow 0.12s;
-}
-.ch-color-dot:hover {
-  transform: scale(1.08);
-}
-.ch-color-dot.active {
-  border-color: var(--bg);
-  box-shadow: 0 0 0 2px var(--fg);
-  transform: scale(1.08);
-}
 
 .ch-folders-wrap {
   display: flex;
@@ -1023,14 +849,6 @@
   gap: 8px;
 }
 
-/* iOS 主屏 PWA：顶栏改为 sticky，时间线恢复紧凑顶部留白 */
-@media (display-mode: standalone) and (max-width: 768px) {
-  .ch-timeline {
-    padding-top: 16px;
-    scroll-padding-top: 16px;
-  }
-}
-
 @media (max-width: 900px) {
   .ch-top-bots {
     display: none;
@@ -1052,12 +870,8 @@
     background: transparent;
   }
 
-  .ch-timeline {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-  .ch-composer-wrap {
-    padding: 10px 12px calc(10px + max(0px, env(safe-area-inset-bottom) - var(--kb-inset, 0px)));
+  .ch-ix-wrap {
+    padding: 0 14px 12px;
   }
 
   /* 全屏抽屉（与 bot-drawer 一致） */
@@ -1084,8 +898,7 @@
   .ch-drawer .ch-field select,
   .ch-drawer .ch-field textarea,
   .ch-drawer .ch-inline-row input,
-  .ch-drawer .ch-inline-row select,
-  .ch-textarea {
+  .ch-drawer .ch-inline-row select {
     font-size: 16px;
   }
   .modal.ch-modal .field select,

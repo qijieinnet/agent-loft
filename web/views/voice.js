@@ -19,21 +19,31 @@ const VOICE_ERR = {
 };
 
 /** rec：当前识别实例；before/after：开始时光标前后的文字；committed：已确认的识别结果 */
-const voice = { rec: null, want: false, before: "", after: "", committed: "", target: null, stopTimer: null };
+const voice = { rec: null, want: false, before: "", after: "", committed: "", target: null, btn: null, onChange: null, stopTimer: null };
 
-export function toggleVoice() {
+export function toggleVoice(rawOpts) {
+  const opts = rawOpts && !(rawOpts instanceof Event) ? rawOpts : null;
+  const nextTarget = opts?.input ?? ui.input;
+  // 切换到了另一个输入框（如从普通聊天切到频道）：先停掉旧的
+  if (voice.rec && voice.target && voice.target !== nextTarget) cancelVoice();
   // 点过停止、正在等收尾（按钮已经不亮了）：再点就是要重新开始，先丢掉旧的
   if (voice.rec && !voice.want) cancelVoice();
   if (voice.rec) stopVoice();
-  else startVoice();
+  else startVoice(opts);
 }
 
-function startVoice() {
+function startVoice(opts) {
   if (!SpeechRec) return toast("当前浏览器不支持语音输入");
-  const ta = ui.input;
+  const ta = opts?.input ?? ui.input;
+  if (!ta) return;
   voice.target = ta;
-  voice.before = ta.value.slice(0, ta.selectionStart);
-  voice.after = ta.value.slice(ta.selectionEnd);
+  voice.btn = opts?.btn ?? ui.micBtn;
+  voice.onChange = opts?.onChange ?? (() => {
+    autosize();
+    updateSendBtn();
+  });
+  voice.before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
+  voice.after = ta.value.slice(ta.selectionEnd ?? ta.value.length);
   voice.committed = "";
   voice.want = true;
   try {
@@ -128,7 +138,7 @@ function stopVoice() {
   if (!run) return;
   voice.want = false;
   // 先把按钮恢复，用户能立刻看到已经停了
-  if (ui.micBtn) ui.micBtn.classList.remove("recording");
+  if (voice.btn) voice.btn.classList.remove("recording");
   try {
     run.rec.stop();
   } catch {
@@ -173,17 +183,17 @@ function joinVoice(a, b) {
 
 function showVoiceText(text) {
   const ta = voice.target;
-  if (!ta || ta !== ui.input) return;
+  if (!ta?.isConnected) return;
   ta.value = voice.before + text + voice.after;
   const caret = voice.before.length + text.length;
   ta.setSelectionRange(caret, caret);
-  autosize();
-  updateSendBtn();
+  voice.onChange?.();
 }
 
 function updateMicBtn() {
-  if (!ui.micBtn) return;
+  const btn = voice.btn ?? ui.micBtn;
+  if (!btn) return;
   const on = !!voice.rec;
-  ui.micBtn.classList.toggle("recording", on);
-  ui.micBtn.title = on ? "停止语音输入" : "语音输入";
+  btn.classList.toggle("recording", on);
+  btn.title = on ? "停止语音输入" : "语音输入";
 }

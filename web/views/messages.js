@@ -1,6 +1,6 @@
 import { fill, h, icon, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { clockTime, liveDuration, serverNow, setServerTime, tidyFooter } from "../lib/time.js";
+import { clockTime, serverNow, setServerTime, tidyFooter } from "../lib/time.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
@@ -15,8 +15,17 @@ import { linkReplyFiles } from "./file-preview.js";
 import { setTodos } from "./todos.js";
 import { expertIcon, findExpert, setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
-import { openImageViewer } from "../lib/image-viewer.js";
 import { confirmDialog } from "../lib/overlay.js";
+import {
+  clampUserBubbles,
+  openLightbox,
+  placeChildren,
+  renderAttachmentList,
+  syncStepsView,
+  syncThinkingView,
+} from "./chat-primitives.js";
+
+export { openLightbox };
 
 // ---------- 打开会话 ----------
 
@@ -461,104 +470,12 @@ export function updateItem(item) {
   });
 }
 
-const fileUrl = (f, download) => `/api/file?path=${encodeURIComponent(f.path)}${download ? "&download=1" : ""}`;
-
-function fmtSize(n) {
-  if (!n) return "";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
-/** 非图片附件：卡片（图标 + 文件名 + 大小），点一下下载 */
-function fileCard(f, gone) {
-  const ext = (f.name.match(/\.([^.]+)$/)?.[1] ?? "").slice(0, 4).toUpperCase();
-  return h(
-    gone ? "span" : "a",
-    {
-      class: `att-file${gone ? " gone" : ""}`,
-      ...(gone ? { title: "文件已经删了（在资料库里删掉的，或者上传后一直没发出去）" } : { href: fileUrl(f, true), download: f.name, title: `下载 ${f.name}` }),
-    },
-    h("span", { class: "att-ext" }, ext || "FILE"),
-    h(
-      "span",
-      { class: "att-meta" },
-      h("span", { class: "att-name" }, f.name),
-      h("span", { class: "att-size" }, gone ? "已删除" : fmtSize(f.size) || "下载"),
-    ),
-  );
-}
-
-/**
- * 用户消息带的附件，排在气泡上面，顺序和发送时一致。
- * files：新的是 {kind, name, path, size} 对象；老事件里只有「图片 a.png」这样的标签，只能显示名字
- */
-function renderUserFiles(files) {
-  if (!files?.length) return null;
-  return h(
-    "div",
-    { class: "msg-atts" },
-    files.map((f) => {
-      if (typeof f === "string") return h("span", { class: "att-file gone" }, h("span", { class: "att-meta" }, h("span", { class: "att-name" }, f)));
-      if (f.kind !== "image") return fileCard(f);
-      const box = h("button", { class: "att-img", title: f.name, onclick: () => openLightbox(fileUrl(f), f.name, fileUrl(f, true)) });
-      const img = h("img", { src: fileUrl(f), alt: f.name, loading: "lazy" });
-      // 文件已经被清理：退回成「已删除」的文件卡片
-      img.onerror = () => box.replaceWith(fileCard(f, true));
-      box.append(img);
-      return box;
-    }),
-  );
-}
-
-/** 普通图片预览：显式关闭按钮，支持缩放和拖动，保留下载入口。 */
-export function openLightbox(src, name, download) {
-  openImageViewer(document.body, src, name || "图片", document.activeElement, { kind: "图片", download });
-}
-
-/** 用户消息超过这个高度（约 10 行）就先收起来，像 ChatGPT；只多出一两行的不收 */
-const USER_CLAMP = 260;
-
-/** 太长的用户消息收起来，下面放「展开显示」。先把高度都量完再统一改，只排版一次 */
 function clampLongUsers(items) {
-  // 隐藏的服务器页面暂时没有可用宽度，等显示后再量；宽度没变时不重复量每条消息。
-  const width = ui.msgInner.clientWidth;
-  if (!width) return;
-  const measured = [];
-  for (const it of items) {
-    if (it.type !== "user" || !it.bubble || it.clampWidth === width) continue;
-    it.clampWidth = width;
-    measured.push({ it, long: it.bubble.scrollHeight > USER_CLAMP + 60 });
-  }
-  for (const { it, long } of measured) {
-    const bubble = it.bubble;
-    if (!long) {
-      bubble.classList.remove("clamped");
-      it.clampButton?.remove();
-      it.clampButton = null;
-      continue;
-    }
-    if (it.clampButton) continue;
-    bubble.classList.toggle("clamped", !it.clampExpanded);
-    const btn = h(
-      "button",
-      {
-        class: "msg-more",
-        onclick: () => {
-          // 自己展开 / 收起：别被自动滚动拉回底部
-          userScrolled();
-          const open = !bubble.classList.toggle("clamped");
-          it.clampExpanded = open;
-          btn.textContent = open ? "收起" : "展开显示";
-          // 收起后按钮可能跑到视口上面去了：拉回来
-          if (!open) btn.scrollIntoView({ block: "nearest" });
-        },
-      },
-      it.clampExpanded ? "收起" : "展开显示",
-    );
-    it.clampButton = btn;
-    bubble.after(btn);
-  }
+  clampUserBubbles(
+    ui.msgInner,
+    items.filter((it) => it.type === "user"),
+    { onToggle: userScrolled },
+  );
 }
 
 async function editUserMessage(item, queued, button) {
@@ -663,7 +580,7 @@ function renderItem(item) {
         { class: "msg-user-group" },
         // 只发了附件、没有文字：「来自飞书 / 成员名」挂在附件上面
         !displayText && origin ? h("span", { class: "origin" }, origin) : null,
-        renderUserFiles(item.files),
+        renderAttachmentList(item.files),
         displayText ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, displayText)) : null,
         (item.queueEl = item.queued ? queueNote(item, "queued") : null),
         hasActions
@@ -707,29 +624,12 @@ function patchAi(item) {
   const body = silent ? raw.trimStart().slice(SILENT_MARK.length).trim() : raw;
   const working = !item.done;
 
-  if (item.steps.length > 0) {
-    if (!v.steps) {
-      v.stepsText = h("span", { class: "steps-text" });
-      v.stepsList = h("ol", {});
-      v.steps = h(
-        "details",
-        { class: "steps", open: item.stepsOpen ?? false, ontoggle: (e) => (item.stepsOpen = e.currentTarget.open) },
-        h("summary", {}, v.stepsText, h("span", { class: "chev" }, "›")),
-        v.stepsList,
-      );
-    }
-    setText(
-      v.stepsText,
-      working
-        ? item.steps[item.steps.length - 1].split("\n")[0]
-        : `${item.segment ? "" : "已完成 "}${item.steps.length} 步${item.segment ? "过程" : ""}`,
-    );
-    v.stepsText.classList.toggle("shimmer", working);
-    // 步骤只会往后加，补上新的就行
-    const ol = v.stepsList;
-    if (ol.childElementCount > item.steps.length) ol.replaceChildren();
-    for (let i = ol.childElementCount; i < item.steps.length; i++) ol.append(h("li", {}, item.steps[i]));
-  }
+  syncStepsView(v, item.steps, {
+    working,
+    segment: item.segment,
+    open: item.stepsOpen ?? false,
+    onToggle: (open) => (item.stepsOpen = open),
+  });
 
   // 定时任务这次没什么要说的：折叠成一行，展开能看到它顺手记的检查结果
   const bodyKey = silent ? `silent\n${body}` : body ? "md" : "";
@@ -746,41 +646,13 @@ function patchAi(item) {
   if (bodyKey === "md") patchMarkdown(v.body, body, { live: working, enhance: linkReplyFiles });
 
   // 还在回复：末尾挂上星星动画和实时用时；什么都还没出来时旁边带一句「思考中…」
-  if (working) {
-    if (!v.thinking) {
-      v.hint = h("span", { class: "shimmer" }, "思考中…");
-      v.thinking = h(
-        "div",
-        { class: "thinking" },
-        starsLoader(),
-        item.startAt ? h("span", { class: "ai-elapsed", "data-start": item.startAt }, liveDuration(serverNow() - item.startAt)) : null,
-      );
-    }
-    const hint = !body && item.steps.length === 0;
-    if (hint && !v.hint.isConnected) v.thinking.firstChild.after(v.hint);
-    else if (!hint) v.hint.remove();
-  } else v.thinking = null;
+  syncThinkingView(v, { working, hasContent: !!(body || item.steps.length > 0), startAt: item.startAt });
 
   if (!item.error) v.error = null;
   else if (v.error?.textContent !== item.error) v.error = h("div", { class: "error-box" }, item.error);
 
   if (item.interrupted && !v.interrupted) v.interrupted = h("div", { class: "footer-note" }, item.interrupted);
   placeChildren(item.el, [v.steps, v.body, v.thinking, v.error, v.interrupted, renderAiActions(item, body)]);
-}
-
-function setText(el, text) {
-  if (el.textContent !== text) el.textContent = text;
-}
-
-/** 按顺序放好子元素：不要的删掉，缺的插进去，已经在的不挪（挪动会让动画重播、滚动位置复位） */
-function placeChildren(parent, nodes) {
-  const want = new Set(nodes.filter(Boolean));
-  for (const c of [...parent.childNodes]) if (!want.has(c)) c.remove();
-  let ref = parent.firstChild;
-  for (const n of want) {
-    if (n === ref) ref = ref.nextSibling;
-    else parent.insertBefore(n, ref);
-  }
 }
 
 function renderAiActions(item, body) {

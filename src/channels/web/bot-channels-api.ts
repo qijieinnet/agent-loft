@@ -199,6 +199,7 @@ function buildChannelDetail(user: User, channelId: string) {
     : [];
 
   return {
+    serverTime: Date.now(),
     channel: summary,
     summaryText: channel.summaryText,
     summaryThroughSeq: channel.summaryThroughSeq,

@@ -83,8 +83,8 @@ function fileLink(key, p, ...children) {
 }
 
 /** patchMarkdown 的 enhance：把一块回复里的文件路径（链接、行内代码、正文里的绝对路径、图片）变成能点开的 */
-export function linkReplyFiles(box, { final = true } = {}) {
-  const key = S.current;
+export function linkReplyFiles(box, { final = true, convKey } = {}) {
+  const key = convKey ?? S.current;
   if (!key) return;
   mountAlbums(box, key, final);
   embedVisualizations(box, key);
@@ -242,8 +242,10 @@ let latestOpen = 0;
 export async function openReplyFile(key, p, { enlarge = false } = {}) {
   const url = fileUrl(key, p);
   const request = ++latestOpen;
+  const isChannelView = S.view === "channel";
   const cwd = S.convs.get(key)?.cwd;
-  const current = () => request === latestOpen && S.current === key && !S.view && S.convs.get(key)?.cwd === cwd;
+  const current = () =>
+    request === latestOpen && (isChannelView ? S.view === "channel" : S.current === key && !S.view && S.convs.get(key)?.cwd === cwd);
   let info;
   try {
     info = await api(`${url}&stat=1`);
@@ -252,7 +254,7 @@ export async function openReplyFile(key, p, { enlarge = false } = {}) {
     return;
   }
   if (!current()) return;
-  if (!enlarge && info.workspacePath && S.user?.files) {
+  if (!isChannelView && !enlarge && info.workspacePath && S.user?.files) {
     return openWorkspaceFile(info.workspacePath, current);
   }
   const body = h("div", { class: "fv-body" }, h("div", { class: "fv-loading" }, starsLoader("lg")));
@@ -281,7 +283,7 @@ export async function openReplyFile(key, p, { enlarge = false } = {}) {
   document.addEventListener("keydown", onKey);
 
   await renderFileView({ info, url, page: htmlUrl(key, p), body, actions, alive: () => overlay.isConnected });
-  if (enlarge && info.workspacePath && S.user?.files && overlay.isConnected) {
+  if (!isChannelView && enlarge && info.workspacePath && S.user?.files && overlay.isConnected) {
     actions.prepend(h("button", { class: "btn ghost", onclick: () => {
       close();
       if (current()) void openWorkspaceFile(info.workspacePath, current);

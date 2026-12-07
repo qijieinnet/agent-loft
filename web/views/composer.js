@@ -6,7 +6,8 @@ import { desktop, S, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { agentLabel, renderSidebar } from "./sidebar.js";
 import { draftPick, renderContext, renderTopbar, sentKeys, updateCtxVisibility } from "./topbar.js";
-import { addItem, openConversation, openLightbox, renderEmpty, scrollToBottom } from "./messages.js";
+import { addItem, openConversation, renderEmpty, scrollToBottom } from "./messages.js";
+import { renderUploadChipNodes } from "./chat-primitives.js";
 import { renderScheduled } from "./schedule.js";
 import { renderTodos } from "./todos.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
@@ -194,25 +195,7 @@ export function renderChips() {
     if (u.url) URL.revokeObjectURL(u.url);
     renderChips();
   };
-  fill(ui.chips, 
-    ...S.uploads.map((u) =>
-      u.url
-        ? h(
-            "span",
-            { class: `chip-img${u.uploading ? " uploading" : ""}`, title: u.name },
-            h("img", { src: u.url, alt: u.name, onclick: () => openLightbox(u.url, u.name) }),
-            u.uploading ? h("span", { class: "spinner" }) : null,
-            h("button", { class: "chip-x", title: "移除", onclick: () => remove(u) }, "×"),
-          )
-        : h(
-            "span",
-            { class: "chip" },
-            u.uploading ? h("span", { class: "spinner" }) : "📄",
-            h("span", {}, u.name),
-            h("button", { title: "移除", onclick: () => remove(u) }, "×"),
-          ),
-    ),
-  );
+  fill(ui.chips, ...renderUploadChipNodes(S.uploads, { onRemove: remove }));
   updateSendBtn();
 }
 

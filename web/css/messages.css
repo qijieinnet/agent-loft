@@ -180,6 +180,11 @@
   max-width: 85%;
 }
 
+.msg-atts.align-start {
+  justify-content: flex-start;
+  max-width: 100%;
+}
+
 .att-img {
   width: 128px;
   height: 128px;
