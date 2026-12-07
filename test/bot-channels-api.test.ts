@@ -11,7 +11,7 @@ process.env.AGENT_LOFT_HOME = home;
 const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
 const { createUser } = await import("../src/core/users.js");
 const { createSession } = await import("../src/channels/web/auth.js");
-const { startWeb, stopWeb } = await import("../src/channels/web/server.js");
+const { resolveNoticeTarget, startWeb, stopWeb } = await import("../src/channels/web/server.js");
 const { hub } = await import("../src/core/hub.js");
 const { startBotChannelOrchestrator, stopBotChannelOrchestrator } = await import("../src/core/bot-channel-orchestrator.js");
 loadConfig();
@@ -142,8 +142,20 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal(memberFileRes.status, 200);
 
   const bootRes = await req("GET", "/api/bootstrap", undefined, memberCookie);
-  const boot = (await bootRes.json()) as { botChannels: Array<{ id: string }> };
-  assert.ok(boot.botChannels.some((c) => c.id === channel.id));
+  const boot = (await bootRes.json()) as { botChannels: Array<{ id: string; bots: Array<{ convKey: string }> }> };
+  const foundBootCh = boot.botChannels.find((c) => c.id === channel.id);
+  assert.ok(foundBootCh);
+  // 频道成员底层会话的通知目标应映射到对应频道而非底层单 Bot 会话
+  const chBotConvKey = foundBootCh.bots[0]!.convKey;
+  assert.deepEqual(resolveNoticeTarget(chBotConvKey), {
+    key: `channel/${channel.id}`,
+    url: `/#channel/${encodeURIComponent(channel.id)}`,
+    channelId: channel.id,
+  });
+  assert.deepEqual(resolveNoticeTarget("web:normal-conv"), {
+    key: "web:normal-conv",
+    url: "/#web%3Anormal-conv",
+  });
 
   // 8. 压缩上下文 & 开启新对话 & 删除频道
   assert.equal((await req("POST", `/api/channels/${channel.id}/compact`, {})).status, 200);

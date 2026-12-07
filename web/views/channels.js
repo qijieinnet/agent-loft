@@ -325,6 +325,26 @@ export function renderChannelFoldedStatus() {
   return null;
 }
 
+/** 侧栏频道行 hover 时尾部横向叠加展示的成员 Bot 头像组 */
+function renderChannelBotStack(bots) {
+  if (!bots?.length) return null;
+  const MAX = 4;
+  const shown = bots.slice(0, MAX);
+  const rest = bots.length - shown.length;
+  return h(
+    "span",
+    { class: "ch-bot-stack", title: `成员：${bots.map((b) => b.name).join("、")}` },
+    ...shown.map((b) =>
+      h(
+        "span",
+        { class: "ch-bot-stack-item" },
+        renderBotAvatar({ name: b.name, avatar: b.avatar, expert: b.expert }),
+      ),
+    ),
+    rest > 0 ? h("span", { class: "ch-bot-stack-item ch-bot-stack-more" }, `+${rest}`) : null,
+  );
+}
+
 export function renderChannelSidebarItems() {
   const list = S.botChannels ?? [];
   const rows = [];
@@ -430,6 +450,7 @@ export function renderChannelSidebarItems() {
         },
         renderChannelBadge(ch),
         h("span", { class: "title" }, `${ch.name}${ch.archivedAt ? "（已归档）" : ""}`, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
+        renderChannelBotStack(ch.bots),
         ch.pendingCount > 0
           ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
           : ch.busy

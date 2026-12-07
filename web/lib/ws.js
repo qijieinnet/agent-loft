@@ -14,7 +14,16 @@ import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
 import { reloadPersonalBots } from "../views/bots.js";
-import { onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
+import { currentChannelSummary, onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
+
+function activeViewingKey() {
+  if (ui.settings) return "";
+  if (S.view === "channel") {
+    const chId = currentChannelSummary()?.id;
+    return chId ? `channel/${chId}` : "";
+  }
+  return S.view ? "" : (S.current ?? "");
+}
 
 // ---------- WebSocket ----------
 
@@ -118,9 +127,9 @@ export const WS = {
       this.raw({ t: "read-result", ...result });
       scheduleSidebar();
     }
-    // 在定时任务、远程控制页上：没在看哪条对话（远程控制页不清 S.current，回来时对话还在）
+    // 在定时任务、远程控制页上：没在看哪条对话；在频道页上报 channel/<id>
     this.raw({
-      t: "presence", visible, key: S.view || ui.settings ? "" : (S.current ?? ""),
+      t: "presence", visible, key: activeViewingKey(),
       // 前台免打扰按设备判断，不受正在看哪条会话、是否空闲的影响。
       foreground: document.visibilityState === "visible",
       pushEndpoint: framed ? (SH.push?.subscription.endpoint ?? null) : this.pushEndpoint,
@@ -329,9 +338,9 @@ function onWsMessage(msg) {
       document.dispatchEvent(new Event("aim:skills"));
       return;
     case "notice":
-      // 正看着这条会话就不打扰；普通网页靠 Web Push，这里只给桌面端
+      // 正看着这条会话或频道就不打扰；普通网页靠 Web Push，这里只给桌面端
       if (!desktop) return;
-      if (document.visibilityState === "visible" && document.hasFocus() && msg.key === S.current) return;
+      if (document.visibilityState === "visible" && document.hasFocus() && msg.key === activeViewingKey()) return;
       desktop.notify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
       return;
   }

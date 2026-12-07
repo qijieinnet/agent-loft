@@ -23,6 +23,7 @@ import {
   botChannelEvents,
   canAccessBotChannel,
   channelUserIds,
+  getBotChannel,
   type BotChannelMessage,
   type BotChannelTask,
 } from "../../core/bot-channels.js";
@@ -449,9 +450,40 @@ export function plainPreview(text: string, max = 40): string {
   return plain.length > max ? `${plain.slice(0, max - 1)}…` : plain;
 }
 
+/**
+ * 把通知归属的底层会话 key 映射为前端点击跳转目标：
+ * 频道成员底层隐藏会话（botRole="channel"）统一指向对应频道（channel/<id> 与 /#channel/<id>），
+ * 避免点开推送后跳进底层的单 Bot 接收会话。
+ */
+export function resolveNoticeTarget(key: string): { key: string; url: string; channelId?: string } {
+  const conv = getConversation(key);
+  if (conv?.botRole === "channel" && conv.botChannelId) {
+    return {
+      key: `channel/${conv.botChannelId}`,
+      url: `/#channel/${encodeURIComponent(conv.botChannelId)}`,
+      channelId: conv.botChannelId,
+    };
+  }
+  if (key.startsWith("channel/")) {
+    const channelId = key.slice("channel/".length);
+    if (channelId) {
+      return {
+        key: `channel/${channelId}`,
+        url: `/#channel/${encodeURIComponent(channelId)}`,
+        channelId,
+      };
+    }
+  }
+  return { key, url: `/#${encodeURIComponent(key)}` };
+}
+
 function convName(key: string): string {
   const conv = getConversation(key);
   if (!conv) return "Agent Loft";
+  if (conv.botRole === "channel" && conv.botChannelId) {
+    const ch = getBotChannel(conv.botChannelId);
+    if (ch?.name) return `#${ch.name}`;
+  }
   return conv.title?.trim() || hub.label(conv.agent);
 }
 
@@ -480,11 +512,12 @@ type Notice = { title: string; body: string; tag: string };
  *   - Web Push：只在没有页面正看着这条会话时推，并跳过应用正在前台的设备。
  */
 function deliverNotice(key: string, notice: Notice): void {
-  for (const client of clients) if (canSeeKey(client.user, key)) send(client, { t: "notice", key, ...notice });
-  if (!hasSubscriptions() || watching(key)) return;
+  const target = resolveNoticeTarget(key);
+  for (const client of clients) if (canSeeKey(client.user, key)) send(client, { t: "notice", key: target.key, ...notice });
+  if (!hasSubscriptions() || watching(target.key)) return;
   // 只推给这条会话的主人（没记主人的订阅算迁移出来的那个管理员的）
   const legacy = legacyOwnerId();
-  void pushToAll({ ...notice, url: `/#${encodeURIComponent(key)}` }, (owner) => {
+  void pushToAll({ ...notice, url: target.url }, (owner) => {
     const u = getUser(owner ?? legacy);
     return !!u && !u.disabled && canSeeKey(u, key);
   }, (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy));
@@ -919,17 +952,18 @@ export async function startWeb(): Promise<void> {
   approvalPolicyEvents.on("changed", broadcastSessionAllows);
   registerBotNotifiers({
     web: async (userId, payload) => {
+      const target = resolveNoticeTarget(payload.key);
       let delivered = false;
       for (const client of clients) {
         if (client.user.id === userId) {
-          send(client, { t: "notice", key: payload.key, title: payload.title, body: payload.body, tag: payload.tag });
+          send(client, { t: "notice", key: target.key, title: payload.title, body: payload.body, tag: payload.tag });
           delivered = true;
         }
       }
-      if (hasSubscriptions() && !watching(payload.key)) {
+      if (hasSubscriptions() && !watching(target.key)) {
         const legacy = legacyOwnerId();
         const pushed = await pushToAll(
-          { title: payload.title, body: payload.body, tag: payload.tag, url: `/#${encodeURIComponent(payload.key)}` },
+          { title: payload.title, body: payload.body, tag: payload.tag, url: target.url },
           (owner) => (owner ?? legacy) === userId,
           (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy),
         );

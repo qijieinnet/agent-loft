@@ -36,6 +36,70 @@
   margin-left: auto;
   flex-shrink: 0;
 }
+
+/* 侧栏频道行 hover 时尾部横向叠加展示的成员 Bot 头像组 */
+.ch-bot-stack {
+  display: none;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 2px;
+}
+.ch-bot-stack-item {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg);
+  box-shadow: 0 0 0 1.5px var(--bg-hover);
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.ch-bot-stack-item + .ch-bot-stack-item {
+  margin-left: -6px;
+}
+.ch-bot-stack-item .bot-avatar {
+  width: 16px;
+  height: 16px;
+  line-height: 1;
+}
+.ch-bot-stack-item .bot-avatar.is-img,
+.ch-bot-stack-item .bot-avatar.is-img img,
+.ch-bot-stack-item .bot-avatar .expert-avatar,
+.ch-bot-stack-item .bot-avatar .expert-avatar img {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.ch-bot-stack-item .bot-avatar.is-emoji,
+.ch-bot-stack-item .bot-avatar .expert-emoji {
+  font-size: 11px;
+}
+.ch-bot-stack-item .bot-avatar .agent-icon,
+.ch-bot-stack-item .bot-avatar svg {
+  width: 11px;
+  height: 11px;
+}
+.ch-bot-stack-more {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--fg-soft);
+  background: var(--bg-soft);
+}
+@media (hover: hover) {
+  .ch-side-item:hover .ch-bot-stack {
+    display: inline-flex;
+  }
+  .ch-side-item:hover > .ch-bot-stack ~ .ch-side-meta {
+    margin-left: 0;
+  }
+  .ch-side-item:hover > .ch-bot-stack ~ .ch-side-meta:has(.conv-spin) {
+    display: none;
+  }
+}
 .ch-unread-pill {
   font-size: 11px;
   font-weight: 600;

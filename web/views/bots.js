@@ -471,6 +471,11 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
       .filter(Boolean)
       .join("\n");
 
+    const expertInfo = bot.expert ?? {
+      id: bot.expertId || bot.agent || "claude",
+      engine: bot.agent ?? "claude",
+      name: bot.agent || bot.expertId || "智能体",
+    };
     rows.push(
       h(
         "button",
@@ -483,6 +488,7 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
         },
         renderBotAvatar(bot),
         h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
+        h("span", { class: "expert-mark", title: `智能体：${expertInfo.name || bot.agent || ""}` }, expertIcon(expertInfo, "expert-mark-icon")),
         bot.openRequestCount > 0 ? h("span", { class: "bot-badge-count", title: `${bot.openRequestCount} 条待处理请求` }, String(bot.openRequestCount)) : null,
         bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
         status ? status(bot.isShared ? [bot.defaultConvKey] : keys, activeConv) : null,

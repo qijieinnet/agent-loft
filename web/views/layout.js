@@ -45,8 +45,25 @@ async function navigate(action) {
   return action();
 }
 
+/** 从通知 key / hash 中提取频道 id（兼容 channel/<id> 与旧通知的 ch:<id>:<botId>） */
+function channelIdFromTarget(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  if (raw.startsWith("channel/")) {
+    const id = decodeURIComponent(raw.slice("channel/".length)).trim();
+    return id || null;
+  }
+  const m = /^ch:(ch_[^:]+):/.exec(raw);
+  return m ? m[1] : null;
+}
+
 function showConversation(key) {
-  if (key) void navigate(() => {
+  if (!key) return;
+  const chId = channelIdFromTarget(key);
+  if (chId) {
+    void navigate(() => openChannelView(chId));
+    return;
+  }
+  void navigate(() => {
     if (key !== S.current || S.view) return openConversation(key);
   });
 }
@@ -184,11 +201,12 @@ export async function boot() {
   // 地址里带了会话/视图就打开它；否则打开最近活跃的最后一个用户可见会话（普通会话、Bot、频道或其它渠道），没有才进新对话页
   const landingTarget = latestLandingTarget();
   const fallbackConv = latestConversation();
+  const fromHashChannel = channelIdFromTarget(fromHash);
   if (restoreSettings) void openSettings(restoreSettings[2], restoreSettings[1]);
   if (fromHash === "tasks") openTasksView();
   else if (fromHash === "memos") await openMemosView();
   else if (fromHash === "library") openLibraryView();
-  else if (fromHash.startsWith("channel/")) await openChannelView(decodeURIComponent(fromHash.slice("channel/".length)));
+  else if (fromHashChannel) await openChannelView(fromHashChannel);
   else if (fromHash === "new") newDraft({ inheritLatest: true });
   else if (fromHash.startsWith("remote") && remoteTabs().length) {
     // 刷新前在远程控制里：底下先放上最近的对话，切回对话时就是它
