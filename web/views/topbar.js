@@ -726,8 +726,9 @@ function convMenuItems(key, { fromContext = false } = {}) {
 }
 
 /** 侧栏会话的右键菜单 */
-export function openConvContextMenu(key, at) {
+export function openConvContextMenu(key, at, moves = []) {
   const items = convMenuItems(key, { fromContext: true });
+  if (moves.length) items.push(...(items.length ? ["sep"] : []), ...moves);
   if (items.length) showMenu(at, items);
 }
 

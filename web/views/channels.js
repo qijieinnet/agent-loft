@@ -22,7 +22,7 @@ import {
 import { changeCwd } from "./conv-actions.js";
 import { linkReplyFiles } from "./file-preview.js";
 import { renderInteraction } from "./interaction.js";
-import { agentLabel, closeSide, renderSidebar, scheduleSidebar } from "./sidebar.js";
+import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
 import { renderTopbar, renderUsageBlock } from "./topbar.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 
@@ -77,7 +77,7 @@ const C = {
 
 export function renderChannelBadge(ch, extraCls = "") {
   if (ch.avatar) {
-    return h("span", { class: `ch-badge is-img ${extraCls}`.trim() }, h("img", { src: ch.avatar, alt: ch.name }));
+    return h("span", { class: `ch-badge is-img ${extraCls}`.trim() }, h("img", { src: ch.avatar, alt: ch.name, draggable: "false" }));
   }
   return h("span", { class: `ch-badge ${extraCls}`.trim() }, ch.icon || "#");
 }
@@ -347,7 +347,7 @@ function renderChannelBotStack(bots) {
 
 export function renderChannelSidebarItems() {
   const list = S.botChannels ?? [];
-  const rows = [];
+  const rows = new Map();
 
   for (const ch of list) {
     const active = S.view === "channel" && C.id === ch.id && !ui.settings;
@@ -356,12 +356,13 @@ export function renderChannelSidebarItems() {
       ch.title || null,
       `${ch.botCount} 个 Bot${ch.isShared ? ` · 共享 ${ch.userCount} 人` : ""}`,
       ch.cwd ? `目录：${ch.cwd}` : null,
-      "右键更多操作",
+      "拖动可调整顺序，右键更多操作",
     ]
       .filter(Boolean)
       .join("\n");
 
-    rows.push(
+    rows.set(
+      `channel:${ch.id}`,
       h(
         "button",
         {
@@ -372,7 +373,9 @@ export function renderChannelSidebarItems() {
           oncontextmenu: (e) => {
             e.preventDefault();
             e.stopPropagation();
+            const moves = sidebarMoveMenu(`channel:${ch.id}`, true);
             showMenu({ x: e.clientX, y: e.clientY }, [
+              ...moves, ...(moves.length ? ["sep"] : []),
               { label: "打开频道", onclick: () => void openChannel(ch.id) },
               {
                 label: "频道设置",

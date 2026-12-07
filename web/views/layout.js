@@ -8,7 +8,7 @@ import {
   bootstrapQuery,
   closeSide,
   marquee,
-  moveSidebarGroup,
+  sidebarMoveMenu,
   sidebarGroups,
   renderSidebar,
   reportDesktop,
@@ -279,11 +279,7 @@ function renderLayout() {
     const dir = e.target.closest?.("[data-dir]")?.dataset.dir;
     const group = e.target.closest?.("[data-group]")?.dataset.group;
     if (group) {
-      const i = sidebarGroups.indexOf(group);
-      const moves = [
-        ...(i > 0 ? [{ label: "置顶", onclick: () => moveSidebarGroup(group, null) }, { label: "上移", onclick: () => moveSidebarGroup(group, sidebarGroups[i - 1]) }] : []),
-        ...(i >= 0 && i < sidebarGroups.length - 1 ? [{ label: "下移", onclick: () => moveSidebarGroup(group, sidebarGroups[i + 1], true) }] : []),
-      ];
+      const moves = sidebarMoveMenu(group);
       const reset = sidebarGroups.length > 1 ? [{ label: "按最近活跃重排", onclick: resetSidebarGroupOrder }] : [];
       const items = moves.length && reset.length ? [...moves, "sep", ...reset] : [...moves, ...reset];
       if (dir && dir !== S.workspaceRoot) items.push(...(items.length ? ["sep"] : []), { label: "删除项目…", danger: true, onclick: () => deleteProject(dir) });
@@ -293,9 +289,11 @@ function renderLayout() {
       return;
     }
     const key = e.target.closest?.("[data-key]")?.dataset.key;
-    if (!key || !S.convs.has(key)) return;
+    const bot = e.target.closest?.("[data-personal-bot]")?.dataset.personalBot;
+    const moves = bot ? sidebarMoveMenu(`bot:${bot}`, true) : [];
+    if (!S.convs.has(key) && !moves.length) return;
     e.preventDefault();
-    openConvContextMenu(key, { x: e.clientX, y: e.clientY });
+    openConvContextMenu(key, { x: e.clientX, y: e.clientY }, moves);
   });
   ui.convList.addEventListener("pointerover", (e) => {
     const title = e.target.closest?.(".conv-item")?.querySelector(".title");

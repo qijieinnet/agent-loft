@@ -191,13 +191,16 @@ button.conv-group:hover {
   color: var(--fg);
 }
 
-/* 项目 / IM 分组拖动排序：被拖的行变淡，落点处画一条横线 */
-.proj-row.dragging {
+/* 分组和 Bot 分类内的条目共用拖动提示。 */
+[data-bot-item] {
+  position: relative;
+}
+:is(.proj-row, [data-bot-item]).dragging {
   opacity: 0.4;
 }
 
-.proj-row.drop-before::before,
-.proj-row.drop-after::after {
+:is(.proj-row, [data-bot-item]).drop-before::before,
+:is(.proj-row, [data-bot-item]).drop-after::after {
   content: "";
   position: absolute;
   left: 8px;
@@ -209,11 +212,11 @@ button.conv-group:hover {
   z-index: 1;
 }
 
-.proj-row.drop-before::before {
+:is(.proj-row, [data-bot-item]).drop-before::before {
   top: -2px;
 }
 
-.proj-row.drop-after::after {
+:is(.proj-row, [data-bot-item]).drop-after::after {
   bottom: -2px;
 }
 

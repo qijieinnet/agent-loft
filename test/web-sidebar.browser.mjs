@@ -51,6 +51,7 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
   let botLoads = 0;
   let failBotLoad = false;
   let dirOrder = order;
+  let botItemOrder = [];
   const projectConvs = projects ? ["a", "b"].map((id, i) => ({ ...conv, key: `web:${id}`, title: `项目 ${id}`, cwd: `/workspace/project-${id}`, activeAt: i + 2 })) : [];
   const deletedProjects = [];
   let deletes = 0;
@@ -71,7 +72,7 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
         conversations: [...projectConvs, ...(feishu ? [...new Map([conv, botConvs[0], botConvs.find((c) => c.key === url.searchParams.get("current"))].filter(Boolean).map((c) => [c.key, c])).values()] : [conv])],
         workspaceRoot: "/workspace", quotaEnabled: false, sidebarNav: saved,
         remote: { allowed: true, terminal: { allowed: true, available: true } },
-        dirOrder,
+        dirOrder, botItemOrder,
         sidebar: { recent: { next: null }, dirs: [conv, ...projectConvs].map((c) => ({ dir: c.cwd, at: c.activeAt, next: null })) },
         ...bootstrap,
       };
@@ -133,10 +134,15 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
         saved = route.request().postDataJSON().items;
         data = { items: saved };
       }
+      if (url.pathname === "/api/ui/bot-item-order") {
+        botItemOrder = route.request().postDataJSON().order;
+        data = { order: botItemOrder };
+      }
       if (url.pathname === "/api/ui/dir-order") {
         const body = route.request().postDataJSON();
         const add = (body.append ?? []).filter((id) => !(dirOrder ?? []).includes(id));
-        dirOrder = body.order ?? [...add.filter((id) => id === "recent"), ...(dirOrder ?? []), ...add.filter((id) => id !== "recent")];
+        const top = ["bots", "recent"].filter((id) => add.includes(id));
+        dirOrder = body.order ?? [...top, ...(dirOrder ?? []), ...add.filter((id) => !top.includes(id))];
         data = { order: dirOrder };
       }
       return route.fulfill({ json: data });
@@ -301,7 +307,7 @@ for (const colorScheme of ["light", "dark"]) {
 }
 
 for (const mobile of [false, true]) {
-  test(`${mobile ? "触屏" : "桌面"}：最近默认置顶展开五条，跨项目逐条排序、分页、折叠和移动后刷新保留`, async (t) => {
+  test(`${mobile ? "触屏" : "桌面"}：最近默认展开五条，跨项目逐条排序、分页、折叠和移动后刷新保留`, async (t) => {
     const web = Array.from({ length: 18 }, (_, i) => ({ key: `web:${i}`, channel: "web", channelId: "web", agent: "claude", title: `会话 ${i}`, cwd: i % 2 ? "/workspace" : "/workspace/project", activeAt: 100 - Math.floor(i / 2), busy: false, ...(i === 0 ? { forkOf: "web:17" } : {}) }));
     const all = [...web].reverse().concat([
       { ...web[0], key: "web:hidden", hidden: true, activeAt: 1000 },
@@ -314,7 +320,7 @@ for (const mobile of [false, true]) {
     const header = group.locator(".conv-item.proj");
     const chats = page.locator(".conv-item.recent");
     const keys = () => chats.evaluateAll((els) => els.map((el) => el.dataset.key));
-    assert.equal((await groupOrder(page))[0], "recent");
+    assert.equal((await groupOrder(page))[1], "recent");
     assert.equal(await header.getAttribute("aria-expanded"), "true");
     assert.deepEqual(await keys(), expected.slice(0, 5), "分叉独立占一条，飞书、微信、隐藏会话不混入");
     assert.equal(await group.locator(".proj-new, .bot-new").count(), 0);
@@ -337,22 +343,22 @@ for (const mobile of [false, true]) {
     assert.equal(await chats.count(), 0);
     await group.click({ button: "right" });
     assert.equal(await page.getByText("删除项目…", { exact: true }).count(), 0);
-    const saved = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[1] === "recent" && res.ok());
+    const saved = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[2] === "recent" && res.ok());
     await page.getByText("下移", { exact: true }).click();
     await saved;
-    assert.equal(getOrder()[1], "recent");
+    assert.equal(getOrder()[2], "recent");
     await page.reload();
     await page.waitForFunction(() => window.booted);
     if (mobile) await page.locator(".topbar .menu-btn").click();
-    assert.equal((await groupOrder(page))[1], "recent");
+    assert.equal((await groupOrder(page))[2], "recent");
     assert.equal(await header.getAttribute("aria-expanded"), "false");
     await header.click();
     assert.deepEqual(await keys(), expected.slice(0, 5));
     if (!mobile) {
-      const savedDrag = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[0] === "recent" && res.ok());
+      const savedDrag = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[1] === "recent" && res.ok());
       await group.dragTo(page.locator('[data-dir="/workspace/project"]'), { targetPosition: { x: 20, y: 2 } });
       await savedDrag;
-      assert.equal((await groupOrder(page))[0], "recent");
+      assert.equal((await groupOrder(page))[1], "recent");
       assert.deepEqual(await keys(), expected.slice(0, 5), "拖动时会话跟随分组");
     }
     await page.screenshot({ path: `/tmp/agent-loft-recent-${mobile ? "mobile" : "desktop"}.png` });
@@ -724,17 +730,63 @@ test("顶部新建：旧会话沿用内置专家，不可用专家回退；没�
   assert.deepEqual(await empty.page.evaluate(() => [S.current, S.draftExpert, S.draftCwd, location.hash]), [null, "claude", null, "#new"]);
 });
 
+test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷新从账号恢复", async (t) => {
+  const { page } = await fixture(t, { order: ["recent", "/workspace"], bootstrap: {
+    personalBots: [
+      { id: "one", name: "共享助手", isShared: true, members: [], sharedConvKey: "web:shared", defaultConvKey: "web:shared" },
+      { id: "two", name: "私人助手", defaultConvKey: "web:two" },
+    ],
+    botChannels: [{ id: "one", name: "讨论", botCount: 0 }],
+  } });
+  const section = page.locator('[data-group="bots"]');
+  const shared = page.locator('[data-personal-bot="one"]');
+  const channel = page.locator('[data-channel-id="one"]');
+  const itemOrder = () => page.locator("[data-bot-item]").evaluateAll((rows) => rows.map((r) => r.dataset.botItem));
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", "/workspace"]);
+  assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
+  await channel.dragTo(section);
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", "/workspace"]);
+  assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
+  await channel.dragTo(shared, { targetPosition: { x: 16, y: 2 } });
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/ui/bot-item-order") && r.ok()),
+    shared.dragTo(page.locator('[data-personal-bot="two"]'), { targetPosition: { x: 16, y: 25 } }),
+  ]);
+  const expected = ["channel:one", "bot:two", "bot:one"];
+  assert.deepEqual(await itemOrder(), expected);
+  assert.equal(await shared.evaluate((row) => row.nextElementSibling?.textContent), "我的私聊");
+  await section.locator(".conv-item").click();
+  await shared.waitFor({ state: "detached" });
+  assert.deepEqual(await itemOrder(), []);
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/ui/dir-order") && r.request().postDataJSON().order?.[1] === "bots"),
+    section.dragTo(page.locator('[data-dir="/workspace"]'), { targetPosition: { x: 16, y: 2 } }),
+  ]);
+  await page.reload();
+  await page.waitForFunction(() => window.booted);
+  assert.deepEqual(await groupOrder(page), ["recent", "bots", "/workspace"]);
+  await section.locator(".conv-item").click();
+  await shared.waitFor();
+  assert.deepEqual(await itemOrder(), expected);
+  await shared.click({ button: "right" });
+  await page.getByText("置顶", { exact: true }).click();
+  assert.deepEqual(await itemOrder(), ["bot:one", "channel:one", "bot:two"]);
+  await channel.click({ button: "right" });
+  await page.getByText("下移", { exact: true }).click();
+  assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
+});
+
 test("飞书与项目混合拖拽：置于项目前和项目之间，整组会话跟随，刷新及新设备保留顺序", async (t) => {
   const initial = ["/workspace/project-a", "/workspace", "/workspace/project-b"];
   const { page, getOrder } = await fixture(t, { feishu: true, projects: true, order: initial });
   const bot = page.locator('[data-bot="bot"]');
   const projectA = page.locator('[data-dir="/workspace/project-a"]');
   const projectB = page.locator('[data-dir="/workspace/project-b"]');
-  assert.deepEqual(await groupOrder(page), ["recent", ...initial, "feishu:bot", "feishu:empty"], "恢复最近时保留旧的项目顺序");
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", ...initial, "feishu:bot", "feishu:empty"], "恢复最近时保留旧的项目顺序");
   await bot.locator(".conv-item.proj").click();
   await page.waitForFunction(() => document.querySelectorAll('.conv-list [data-key^="feishu:bot:"]').length === 5);
   await bot.dragTo(projectB, { targetPosition: { x: 20, y: 2 } });
-  assert.deepEqual(await groupOrder(page), ["recent", initial[0], initial[1], "feishu:bot", initial[2], "feishu:empty"]);
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", initial[0], initial[1], "feishu:bot", initial[2], "feishu:empty"]);
   const children = await bot.evaluate((row) => {
     const keys = [];
     for (let el = row.nextElementSibling; el && !el.classList.contains("proj-row"); el = el.nextElementSibling) if (el.dataset.key) keys.push(el.dataset.key);
@@ -743,10 +795,10 @@ test("飞书与项目混合拖拽：置于项目前和项目之间，整组会�
   assert.equal(children.length, 5, "展开后的飞书会话与分组一起移动");
   assert.ok(children.every((key) => key.startsWith("feishu:bot:")));
   await bot.dragTo(projectA, { targetPosition: { x: 20, y: 2 } });
-  assert.equal((await groupOrder(page))[1], "feishu:bot");
-  const savedOrder = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[2] === initial[2] && res.ok());
+  assert.equal((await groupOrder(page))[2], "feishu:bot");
+  const savedOrder = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[3] === initial[2] && res.ok());
   await projectB.dragTo(projectA, { targetPosition: { x: 20, y: 2 } });
-  const expected = ["recent", "feishu:bot", initial[2], initial[0], initial[1], "feishu:empty"];
+  const expected = ["bots", "recent", "feishu:bot", initial[2], initial[0], initial[1], "feishu:empty"];
   assert.deepEqual(await groupOrder(page), expected, "项目也能跨过飞书分组调整顺序");
   await savedOrder;
   assert.deepEqual(getOrder(), expected);
@@ -851,7 +903,7 @@ for (const mobile of [false, true]) {
     const group = page.locator('[data-group="weixin:weixin:u1"]');
     const header = group.locator(".conv-item.proj");
     const chat = page.locator('[data-key="weixin:u1"]');
-    assert.deepEqual(await groupOrder(page), ["recent", ...initial], "沿用微信原来的排序键");
+    assert.deepEqual(await groupOrder(page), ["bots", "recent", ...initial], "沿用微信原来的排序键");
     assert.equal(await header.getAttribute("aria-expanded"), "false");
     assert.equal(await chat.count(), 0);
     assert.equal(await header.locator(".conv-spin").count(), 1, "收起时仍显示运行状态");
@@ -897,7 +949,7 @@ for (const mobile of [false, true]) {
     assert.equal(getOrder()[0], "weixin:weixin:u1");
     if (!mobile) {
       await group.dragTo(page.locator('[data-bot="bot"]'), { targetPosition: { x: 20, y: 2 } });
-      assert.deepEqual(await groupOrder(page), ["recent", ...initial], "微信可拖到飞书前面");
+      assert.deepEqual(await groupOrder(page), ["bots", "recent", ...initial], "微信可拖到飞书前面");
     }
     await page.goto("https://sidebar.example.test/#weixin%3Au1");
     await page.reload();

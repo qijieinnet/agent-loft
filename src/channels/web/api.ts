@@ -37,7 +37,7 @@ import { transaction } from "../../core/db.js";
 import { dailyUsage } from "../../core/usage.js";
 import { localUsage } from "../../core/local-usage.js";
 import { builtinAgentDefaults } from "../../core/builtin-agents.js";
-import { appendDirOrder, getDirOrder, getExpertOrder, getSidebarNav, setDirOrder, setSidebarNav } from "../../core/ui-prefs.js";
+import { appendDirOrder, getBotItemOrder, getDirOrder, getExpertOrder, getSidebarNav, setBotItemOrder, setDirOrder, setSidebarNav } from "../../core/ui-prefs.js";
 import {
   addMemoryItem,
   clearMemory,
@@ -870,6 +870,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         dirs: dirsOf(all).map((d) => (dirPages.has(d.dir) ? { ...d, next: dirPages.get(d.dir)!.next } : d)),
       },
       // 项目和飞书分组的混合顺序，跟着账号走；沿用目录排序字段兼容旧数据
+      botItemOrder: getBotItemOrder(user.id),
       dirOrder: getDirOrder(user.id) ?? null,
       sidebarNav: getSidebarNav(user.id),
       // 新对话没选级别时按哪一级（设置 → Agent），按引擎
@@ -889,6 +890,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const body = await readJsonBody<{ order?: unknown; append?: unknown }>(req);
     const order = body.order !== undefined ? setDirOrder(user.id, body.order) : appendDirOrder(user.id, body.append);
     sendJson(res, 200, { order });
+    return;
+  }
+
+  if (p === "/api/ui/bot-item-order" && method === "PUT") {
+    const { order } = await readJsonBody<{ order?: unknown }>(req);
+    if (!Array.isArray(order) || order.length > 2000 || order.some((id) => typeof id !== "string" || id.length > 200 || !/^(bot|channel):.+$/.test(id))) {
+      throw new HttpError(400, "排序必须是 Bot 和频道的 ID 列表");
+    }
+    sendJson(res, 200, { order: setBotItemOrder(user.id, order) });
     return;
   }
 

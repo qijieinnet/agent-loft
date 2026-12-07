@@ -6,7 +6,7 @@ import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 export type SidebarNavItem = { id: string; visible: boolean };
 const NAV_IDS = ["search", "tasks", "library", "memos", "remote", "settings"];
 export type MemoSourcePrefs = { stars: string[]; recent: string[] };
-type Prefs = { dirOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
+type Prefs = { dirOrder?: string[]; botItemOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
 
 const prefsPath = path.join(dataDir, "ui-prefs.json");
 let cache: Record<string, Prefs> | null = null;
@@ -50,11 +50,25 @@ export function appendDirOrder(userId: string, dirs: unknown): string[] {
   const cur = all[userId]?.dirOrder ?? [];
   const add = cleanDirs(dirs).filter((d) => !cur.includes(d));
   if (add.length === 0 && all[userId]?.dirOrder) return cur;
-  // 「最近」首次出现时默认置顶；已有位置时保留用户排序。
-  const dirOrder = [...add.filter((id) => id === "recent"), ...cur, ...add.filter((id) => id !== "recent")].slice(0, MAX_DIRS);
+  // Bot 和「最近」首次出现时沿用侧栏默认位置；已有位置时保留用户排序。
+  const top = ["bots", "recent"].filter((id) => add.includes(id));
+  const dirOrder = [...top, ...cur, ...add.filter((id) => !top.includes(id))].slice(0, MAX_DIRS);
   all[userId] = { ...all[userId], dirOrder };
   save();
   return dirOrder;
+}
+
+/** Bot 和频道的侧栏混排顺序，仅影响当前账号。 */
+export function getBotItemOrder(userId: string): string[] {
+  return load()[userId]?.botItemOrder ?? [];
+}
+
+export function setBotItemOrder(userId: string, order: string[]): string[] {
+  const all = load();
+  const botItemOrder = [...new Set(order)];
+  all[userId] = { ...all[userId], botItemOrder };
+  save();
+  return botItemOrder;
 }
 
 /** 新菜单接在最后；未配置过的菜单沿用默认显示方式。 */

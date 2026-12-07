@@ -261,9 +261,9 @@ function orderSidebarGroups(dirs) {
   const rank = new Map(sideState.order.map((d, i) => [d, i]));
   const ranked = dirs.filter((d) => rank.has(d)).sort((a, b) => rank.get(a) - rank.get(b));
   const fresh = dirs.filter((d) => !rank.has(d));
-  // 首次恢复「最近」时放到顶部；之后沿用用户排好的位置。
-  const top = fresh.includes("recent") ? ["recent"] : [];
-  const tail = fresh.filter((d) => d !== "recent");
+  // 首次出现时沿用 Bot、「最近」在顶部的默认布局。
+  const top = ["bots", "recent"].filter((id) => fresh.includes(id));
+  const tail = fresh.filter((id) => !top.includes(id));
   if (fresh.length && orderSynced) {
     sideState.order = [...top, ...sideState.order, ...tail];
     saveSideState();
@@ -302,14 +302,19 @@ export let sidebarGroups = [];
 let groupsByActivity = [];
 
 /** 移到另一个分组前 / 后；target 为 null 时置顶。隐藏的分组仍保留在已存顺序中。 */
-export function moveSidebarGroup(dir, target, after = false) {
-  if (dir === target) return;
-  const list = sidebarGroups.filter((d) => d !== dir);
+function movedOrder(visible, saved, id, target, after) {
+  if (id === target || !visible.includes(id)) return;
+  const list = visible.filter((key) => key !== id);
   const idx = target === null ? 0 : list.indexOf(target);
   if (idx < 0) return;
-  list.splice(idx + (after ? 1 : 0), 0, dir);
-  // 暂时没显示出来的目录（会话都被隐藏了之类）保留原来的名次，排在后面
-  setSidebarGroupOrder([...list, ...sideState.order.filter((d) => !list.includes(d))]);
+  list.splice(idx + (after ? 1 : 0), 0, id);
+  const displayed = new Set(visible);
+  return [...list, ...saved.filter((key) => !displayed.has(key))];
+}
+
+export function moveSidebarGroup(dir, target, after = false) {
+  const order = movedOrder(sidebarGroups, sideState.order, dir, target, after);
+  if (order) setSidebarGroupOrder(order);
 }
 
 /** 按最近活跃重排一次，之后照样固定 */
@@ -325,25 +330,29 @@ function setSidebarGroupOrder(order) {
 }
 
 /** 拖动过程中暂停重绘，防止被拖的元素被替换；结束后补上更新。 */
-let groupDrag = null;
+let sidebarDrag = null;
 let sidebarStale = false;
 
 function groupDragAttrs(id) {
+  return sidebarDragAttrs(id, "data-group", moveSidebarGroup);
+}
+
+function sidebarDragAttrs(id, attribute, move) {
   const clearDrop = () => ui.convList.querySelectorAll(".drop-before, .drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
   const isAfter = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     return e.clientY > r.top + r.height / 2;
   };
   const endDrag = () => {
-    groupDrag = null;
+    sidebarDrag = null;
     clearDrop();
     if (sidebarStale) renderSidebar();
   };
   return {
-    "data-group": id,
+    [attribute]: id,
     draggable: "true",
     ondragstart: (e) => {
-      groupDrag = id;
+      sidebarDrag = { id, attribute };
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", id);
       e.currentTarget.classList.add("dragging");
@@ -354,29 +363,68 @@ function groupDragAttrs(id) {
       endDrag();
     },
     ondragover: (e) => {
-      if (!groupDrag) return;
+      if (sidebarDrag?.attribute !== attribute) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       const after = isAfter(e);
       if (!e.currentTarget.classList.contains(after ? "drop-after" : "drop-before")) {
         clearDrop();
-        if (groupDrag !== id) e.currentTarget.classList.add(after ? "drop-after" : "drop-before");
+        if (sidebarDrag.id !== id) e.currentTarget.classList.add(after ? "drop-after" : "drop-before");
       }
     },
     ondragleave: (e) => {
       if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("drop-before", "drop-after");
     },
     ondrop: (e) => {
-      if (!groupDrag) return;
+      if (sidebarDrag?.attribute !== attribute) return;
       e.preventDefault();
-      const from = groupDrag;
+      const from = sidebarDrag.id;
       const after = isAfter(e);
-      groupDrag = null;
+      sidebarDrag = null;
       clearDrop();
-      if (from !== id) moveSidebarGroup(from, id, after);
+      if (from !== id) move(from, id, after);
       else if (sidebarStale) renderSidebar();
     },
   };
+}
+
+let botItemOrder = [];
+let visibleBotItems = [];
+let botOrderSave = Promise.resolve();
+let pendingBotOrders = 0;
+
+function moveBotItem(from, target, after) {
+  const order = movedOrder(visibleBotItems, botItemOrder, from, target, after);
+  if (!order) return;
+  botItemOrder = order;
+  pendingBotOrders++;
+  // 连续拖动时按操作顺序写入，重连期间也保留尚未保存的顺序。
+  botOrderSave = botOrderSave.then(async () => {
+    try {
+      await api("/api/ui/bot-item-order", { method: "PUT", body: { order } });
+    } catch (err) {
+      toast(`保存 Bot 和频道顺序失败：${err.message}`);
+    } finally {
+      pendingBotOrders--;
+    }
+  });
+  renderSidebar();
+}
+
+export function sidebarMoveMenu(id, isBotItem = false) {
+  const list = isBotItem ? visibleBotItems : sidebarGroups;
+  const move = isBotItem ? moveBotItem : moveSidebarGroup;
+  const index = list.indexOf(id);
+  if (index < 0) return [];
+  return [
+    ...(index > 0 ? [{ label: "置顶", onclick: () => move(id, null) }, { label: "上移", onclick: () => move(id, list[index - 1]) }] : []),
+    ...(index < list.length - 1 ? [{ label: "下移", onclick: () => move(id, list[index + 1], true) }] : []),
+  ];
+}
+
+function renderBotItems(items) {
+  visibleBotItems = [...new Set([...botItemOrder, ...items.keys()])].filter((id) => items.has(id));
+  return visibleBotItems.map((id) => h("div", sidebarDragAttrs(id, "data-bot-item", moveBotItem), items.get(id)));
 }
 
 function toggleSide(list, id) {
@@ -462,6 +510,7 @@ export function applyBootstrap(data) {
   S.defaultPermission = data.defaultPermission ?? null;
   S.personalBots = data.personalBots ?? [];
   S.botChannels = data.botChannels ?? [];
+  if (!pendingBotOrders) botItemOrder = data.botItemOrder ?? [];
   S.convs = new Map(data.conversations.map((c) => [c.key, c]));
   pages.full = !data.sidebar;
   // bootstrap 只带 IM 分组最近/当前的一条；展开的列表需要重新补齐。
@@ -555,7 +604,7 @@ export function reportDesktop() {
 
 export function renderSidebar() {
   if (!ui.convList) return;
-  if (groupDrag) {
+  if (sidebarDrag) {
     sidebarStale = true;
     return;
   }
@@ -695,7 +744,7 @@ export function renderSidebar() {
     botRows.push({ id, at: convs[0].activeAt, rows });
   }
 
-  // 「最近」逐条按活跃时间排序，分叉也独立占一条；项目中仍按分叉树展示。Bot 会话归口顶部「Bot」固定分区。
+  // 「最近」逐条按活跃时间排序，分叉也独立占一条；项目中仍按分叉树展示。Bot 会话归入「Bot」分组。
   const webConvs = visible.filter((c) => c.channel === "web" && !c.botId).sort((a, b) => b.activeAt - a.activeAt || (a.key < b.key ? 1 : -1));
   const recentExpanded = !sideState.folded.includes("recent");
   const recentRows = [h("div", { class: "proj-row recent-row", ...groupDragAttrs("recent") },
@@ -737,8 +786,8 @@ export function renderSidebar() {
   const groupRows = new Map(botRows.map((group) => [group.id, group.rows]));
   groupRows.set("recent", recentRows);
   const groupAt = new Map([...dirAt, ...botRows.map((group) => [group.id, group.at])]);
-  groupsByActivity = ["recent", ...[...groupAt.keys()].sort((a, b) => groupAt.get(b) - groupAt.get(a))];
-  sidebarGroups = orderSidebarGroups(["recent", ...dirsByActivity, ...botRows.sort((a, b) => b.at - a.at).map((group) => group.id)]);
+  groupsByActivity = ["bots", "recent", ...[...groupAt.keys()].sort((a, b) => groupAt.get(b) - groupAt.get(a))];
+  sidebarGroups = orderSidebarGroups(["bots", "recent", ...dirsByActivity, ...botRows.sort((a, b) => b.at - a.at).map((group) => group.id)]);
   if (dirAt.size) {
     for (const dir of dirsByActivity) {
       const convs = byDir.get(dir) ?? [];
@@ -805,16 +854,15 @@ export function renderSidebar() {
       for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
   }
-  const botNodes = renderBotSidebarSection({
-    open,
+  groupRows.set("bots", renderBotSidebarSection({
+    groupAttrs: groupDragAttrs("bots"),
+    renderItems: renderBotItems,
     status,
-    channelRows: renderChannelSidebarItems(),
+    channelItems: renderChannelSidebarItems,
     channelStatus: renderChannelFoldedStatus(),
     onCreateChannel: openCreateChannelModal,
-  });
-  const groupNodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
-  const nodes = [...botNodes, ...groupNodes];
-  if (!groupNodes.length) nodes.push(h("div", { class: "conv-empty" }, "还没有会话"));
+  }));
+  const nodes = sidebarGroups.flatMap((id) => groupRows.get(id) ?? []);
   paintList(nodes, askKeys.size);
 }
 

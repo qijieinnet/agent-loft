@@ -32,7 +32,7 @@ test("侧栏菜单接口：按登录账号保存，刷新 bootstrap 返回配置
   const put = (body: unknown, auth = aliceCookie, origin = base) => fetch(`${base}/api/ui/sidebar-nav`, {
     method: "PUT", headers: { Cookie: auth, Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  const bootstrap = async (auth: string) => (await (await fetch(`${base}/api/bootstrap`, { headers: { Cookie: auth } })).json()) as { sidebarNav: { id: string; visible: boolean }[]; dirOrder: string[] | null; expertOrder: string[] };
+  const bootstrap = async (auth: string) => (await (await fetch(`${base}/api/bootstrap`, { headers: { Cookie: auth } })).json()) as { sidebarNav: { id: string; visible: boolean }[]; dirOrder: string[] | null; expertOrder: string[]; botItemOrder: string[] };
   const defaults = (await bootstrap(aliceCookie)).sidebarNav;
   assert.equal((await put({ items: [] }, "")).status, 401);
   assert.equal((await put({ items: [] }, aliceCookie, "https://other.example")).status, 403);
@@ -59,6 +59,16 @@ test("侧栏菜单接口：按登录账号保存，刷新 bootstrap 返回配置
   await putOrder({ order: moved });
   assert.deepEqual(await (await putOrder({ append: ["recent", "/last-project"] })).json(), { order: [...moved, "/last-project"] }, "最近已有位置时不重新置顶");
   assert.deepEqual((await bootstrap(aliceCookie)).sidebarNav, items, "混合排序不覆盖菜单偏好");
+
+  const botItemOrder = ["channel:one", "bot:two", "bot:one"];
+  const putBotItems = (order: unknown) => fetch(`${base}/api/ui/bot-item-order`, {
+    method: "PUT", headers: { Cookie: aliceCookie, Origin: base, "Content-Type": "application/json" }, body: JSON.stringify({ order }),
+  });
+  assert.equal((await putBotItems(["/project"])).status, 400);
+  assert.deepEqual(await (await putBotItems(botItemOrder)).json(), { order: botItemOrder });
+  resetUiPrefsForTest();
+  assert.deepEqual((await bootstrap(aliceCookie)).botItemOrder, botItemOrder);
+  assert.deepEqual((await bootstrap(bobCookie)).botItemOrder, []);
 
   const own = createExpert(alice.id, { name: "我的专家", engine: "claude", access: "web" });
   const shared = createExpert(bob.id, { name: "共享专家", engine: "codex", access: "web", shared: true });

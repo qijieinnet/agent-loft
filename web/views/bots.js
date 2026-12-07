@@ -358,7 +358,7 @@ export async function reloadPersonalBots() {
 export function renderBotAvatar(bot, sizeClass = "") {
   const extra = sizeClass ? ` ${sizeClass}` : "";
   if (bot.avatar?.startsWith("data:image/")) {
-    return h("span", { class: `bot-avatar is-img${extra}` }, h("img", { src: bot.avatar, alt: "" }));
+    return h("span", { class: `bot-avatar is-img${extra}` }, h("img", { src: bot.avatar, alt: "", draggable: "false" }));
   }
   if (bot.avatar) {
     return h("span", { class: `bot-avatar is-emoji${extra}` }, bot.avatar);
@@ -397,7 +397,7 @@ async function rolloverBotConv(bot, convKey) {
 
 // ---------- 侧栏「Bot」分类（与「最近」/「项目」共用同款标题、折叠图标、+ 新建按钮和会话行） ----------
 
-export function renderBotSidebarSection({ open, status, channelRows = [], channelStatus = null, onCreateChannel } = {}) {
+export function renderBotSidebarSection({ status, groupAttrs, renderItems, channelItems, channelStatus, onCreateChannel }) {
   const list = S.personalBots ?? [];
   const allKeys = list.flatMap((b) => [b.mainConvKey, b.sharedConvKey, b.dmConvKey].filter(Boolean));
   const foldedDot = sectionFolded ? ((status && status(allKeys)) || channelStatus) : null;
@@ -422,12 +422,12 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
   );
   const head = h(
     "div",
-    { class: "proj-row bot-group-row" },
+    { class: "proj-row bot-group-row", ...groupAttrs },
     h(
       "button",
       {
         class: "conv-item proj",
-        title: "Bot 与频道",
+        title: "Bot 与频道\n拖动可调整顺序，右键更多操作",
         "aria-expanded": String(!sectionFolded),
         onclick: () => {
           sectionFolded = !sectionFolded;
@@ -444,19 +444,16 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
 
   if (sectionFolded) return [head];
 
-  const rows = [head];
+  const items = new Map();
   const openBotConv = async (key) => {
     if (ui.settings && !(await ui.settings.close())) return;
     closeSide();
     if (key !== S.current || S.view) await openConversation(key);
   };
 
-  if (!list.length && !channelRows.length) {
-    rows.push(h("div", { class: "conv-empty sub" }, "还没有 Bot 或频道"));
-    return rows;
-  }
-
   for (const bot of list) {
+    const rows = [];
+    items.set(`bot:${bot.id}`, rows);
     const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey].filter(Boolean);
     const isPrimaryActive = !S.view && !ui.settings && S.current === bot.defaultConvKey;
     const isAnyActive = !S.view && !ui.settings && keys.includes(S.current);
@@ -466,7 +463,7 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
       bot.description || null,
       bot.isShared ? `共享 · ${bot.members.length} 人` : null,
       bot.unavailable ? `⚠️ ${bot.unavailable}` : null,
-      "右键更多操作",
+      "拖动可调整顺序，右键更多操作",
     ]
       .filter(Boolean)
       .join("\n");
@@ -518,8 +515,8 @@ export function renderBotSidebarSection({ open, status, channelRows = [], channe
     }
   }
 
-  rows.push(...channelRows);
-  return rows;
+  for (const [id, row] of channelItems()) items.set(id, [row]);
+  return [head, ...(items.size ? renderItems(items) : [h("div", { class: "conv-empty sub" }, "还没有 Bot 或频道")])];
 }
 
 // ---------- 顶栏「更多」与侧栏右键菜单里的 Bot 操作 ----------
