@@ -330,6 +330,39 @@ async function removeTask(t) {
 
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
 const WEEK_NAME = ["日", "一", "二", "三", "四", "五", "六"];
+const MAX_TIMES_PER_DAY = 24;
+
+function parseTimeMin(v) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(v ?? "").trim());
+  if (!m) return NaN;
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  return h >= 0 && h <= 23 && mi >= 0 && mi <= 59 ? h * 60 + mi : NaN;
+}
+
+function formatMin(total) {
+  const m = ((total % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+/** 新增时间时的默认推荐：优先在前一个时间基础上加 1 小时，并避开不足 15 分钟的冲突 */
+function suggestNextTime(times) {
+  const used = times.map(parseTimeMin).filter(Number.isFinite);
+  const base = used.length ? used[used.length - 1] : 8 * 60;
+  const farEnough = (cand) => used.every((u) => {
+    const diff = Math.abs(cand - u);
+    return Math.min(diff, 1440 - diff) >= 15;
+  });
+  for (let step = 1; step <= 24; step++) {
+    const cand = (base + step * 60) % 1440;
+    if (farEnough(cand)) return formatMin(cand);
+  }
+  for (let step = 1; step < 96; step++) {
+    const cand = (base + step * 15) % 1440;
+    if (farEnough(cand)) return formatMin(cand);
+  }
+  return formatMin((base + 60) % 1440);
+}
 
 /** 「结果发到」可选的对话：自己的、不是别的任务专用的。正在用的那条一定在 */
 function targetChoices(current) {
@@ -355,23 +388,90 @@ export function openTaskForm(task, preset) {
 
   // ---- 频率 ----
   const sch = { kind: "daily", time: "09:00", days: [1], day: 1, every: 2, minute: 0, expr: "0 9 * * *", at: Date.now() + 3600_000, ...(src.schedule ?? {}) };
+  sch.times = Array.isArray(src.schedule?.times) && src.schedule.times.length ? [...src.schedule.times] : [sch.time || "09:00"];
+  sch.time = sch.times[0];
   if (sch.kind === "daily") sch.days = [...WEEK_ORDER];
   else if (sch.kind === "weekdays") sch.days = [1, 2, 3, 4, 5];
   const freq = h("select", {}, FREQS.map(([v, label]) => h("option", { value: v, selected: v === sch.kind }, label)));
   const freqBox = h("div", { class: "task-freq" });
-  const timeInput = () => {
-    const el = h("input", { type: "time", value: sch.time, required: true, "aria-label": "执行时刻" });
-    el.oninput = () => (sch.time = el.value);
-    return el;
+  const renderTimesSection = (focusIdx = -1) => {
+    const inputs = [];
+    const list = h(
+      "div",
+      { class: "task-time-list" },
+      sch.times.map((val, idx) => {
+        const el = h("input", {
+          type: "time",
+          value: val,
+          required: true,
+          "aria-label": idx === 0 ? "执行时刻" : `执行时刻 ${idx + 1}`,
+        });
+        el.oninput = () => {
+          sch.times[idx] = el.value;
+          sch.time = sch.times[0] || "";
+        };
+        inputs.push(el);
+        const remove =
+          sch.times.length > 1
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "icon-btn task-time-remove",
+                  title: "删除此时间",
+                  "aria-label": `删除执行时刻 ${idx + 1}`,
+                  onclick: () => {
+                    sch.times.splice(idx, 1);
+                    sch.time = sch.times[0] || "";
+                    renderFreq();
+                  },
+                },
+                icon("x"),
+              )
+            : null;
+        return h("div", { class: "task-time-item" }, el, remove);
+      }),
+    );
+    const addBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "task-add-time",
+        disabled: sch.times.length >= MAX_TIMES_PER_DAY,
+        onclick: () => {
+          if (sch.times.length >= MAX_TIMES_PER_DAY) return toast(`最多只能设置 ${MAX_TIMES_PER_DAY} 个执行时间`);
+          sch.times.push(suggestNextTime(sch.times));
+          renderFreq(sch.times.length - 1);
+        },
+      },
+      icon("plus"),
+      "添加时间",
+    );
+    const section = h(
+      "div",
+      { class: "task-clock-section" },
+      h(
+        "div",
+        { class: "task-clock-heading" },
+        h("span", {}, "执行时刻"),
+        h("span", { class: "task-weekly-hint" }, sch.times.length > 1 ? `共 ${sch.times.length} 个` : "可添加多个"),
+      ),
+      list,
+      addBtn,
+    );
+    return { section, focusEl: focusIdx >= 0 ? inputs[focusIdx] ?? null : null };
   };
-  const renderFreq = () => {
+  const renderFreq = (focusTimeIdx = -1) => {
     sch.kind = freq.value;
     const parts = [];
+    let focusEl = null;
     if (sch.kind === "once") {
       const at = h("input", { type: "datetime-local", value: toLocalInput(sch.at) });
       at.oninput = () => (sch.at = new Date(at.value).getTime());
       parts.push(at);
     } else if (["daily", "weekdays", "weekly"].includes(sch.kind)) {
+      const clock = renderTimesSection(focusTimeIdx);
+      focusEl = clock.focusEl;
       parts.push(
         h(
           "div",
@@ -391,13 +491,22 @@ export function openTaskForm(task, preset) {
               return b;
             }),
           ),
-          h("label", { class: "task-clock-row" }, h("span", {}, "执行时刻"), timeInput()),
+          clock.section,
         ),
       );
     } else if (sch.kind === "monthly") {
       const day = h("input", { type: "number", min: "1", max: "31", value: String(sch.day), class: "narrow" });
       day.oninput = () => (sch.day = Number(day.value));
-      parts.push(h("span", { class: "freq-word" }, "每月"), day, h("span", { class: "freq-word" }, "日"), timeInput());
+      const clock = renderTimesSection(focusTimeIdx);
+      focusEl = clock.focusEl;
+      parts.push(
+        h(
+          "div",
+          { class: "task-weekly-controls" },
+          h("div", { class: "task-monthly-row" }, h("span", { class: "freq-word" }, "每月"), day, h("span", { class: "freq-word" }, "日")),
+          clock.section,
+        ),
+      );
     } else if (sch.kind === "hourly") {
       const every = h("select", { class: "narrow" }, [1, 2, 3, 4, 6, 8, 12].map((n) => h("option", { value: String(n), selected: n === sch.every }, String(n))));
       every.onchange = () => (sch.every = Number(every.value));
@@ -410,6 +519,7 @@ export function openTaskForm(task, preset) {
       parts.push(expr);
     }
     fill(freqBox, parts);
+    focusEl?.focus();
   };
   freq.onchange = () => {
     if (freq.value === "daily") sch.days = [...WEEK_ORDER];
@@ -597,15 +707,24 @@ export function openTaskForm(task, preset) {
 
   save.onclick = async () => {
     if (!prompt.value.trim()) return toast("写一下要让 agent 做什么");
+    let timeFields = {};
+    if (["daily", "weekdays", "weekly", "monthly"].includes(sch.kind)) {
+      const parsed = sch.times.map((t) => parseTimeMin(t));
+      if (!parsed.length || parsed.some((m) => !Number.isFinite(m))) return toast("请填写完整的执行时间");
+      const normalized = parsed.map(formatMin);
+      if (new Set(normalized).size !== normalized.length) return toast("执行时间不能重复，请修改或删除重复项");
+      const sorted = [...normalized].sort();
+      timeFields = sorted.length > 1 ? { time: sorted[0], times: sorted } : { time: sorted[0] };
+    }
     const schedule =
       sch.kind === "once"
         ? { kind: "once", at: sch.at }
         : sch.kind === "daily" || sch.kind === "weekdays"
-          ? { kind: sch.kind, time: sch.time }
+          ? { kind: sch.kind, ...timeFields }
           : sch.kind === "weekly"
-            ? { kind: "weekly", days: sch.days, time: sch.time }
+            ? { kind: "weekly", days: sch.days, ...timeFields }
             : sch.kind === "monthly"
-              ? { kind: "monthly", day: sch.day, time: sch.time }
+              ? { kind: "monthly", day: sch.day, ...timeFields }
               : sch.kind === "hourly"
                 ? { kind: "hourly", every: sch.every, minute: sch.minute }
                 : { kind: "cron", expr: sch.expr };

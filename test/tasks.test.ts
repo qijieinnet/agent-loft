@@ -68,6 +68,55 @@ test("星期多选：保存、修改后按所选星期计算下次执行时间",
   tasks.deleteUserTasks(weeklyOwner!);
 });
 
+test("多时间重复执行：规整、排序、校验最小间隔、依次推进下一次时间", () => {
+  const now = at(2026, 10, 26, 7, 30); // 周一 07:30
+  // 单时间规整不附带 times，保持旧格式兼容
+  assert.deepEqual(sched.normalizeSchedule({ kind: "weekly", days: [1], times: ["8:00"] }, now), { kind: "weekly", days: [1], time: "08:00" });
+  // 多时间自动补零、去重并升序排列，time 指向最早时刻
+  const weeklyMulti = sched.normalizeSchedule({ kind: "weekly", days: [1], times: ["10:00", "8:00", "09:30", "08:00"] }, now);
+  assert.deepEqual(weeklyMulti, { kind: "weekly", days: [1], time: "08:00", times: ["08:00", "09:30", "10:00"] });
+  assert.equal(sched.describeSchedule(weeklyMulti), "每周一 08:00、09:30、10:00");
+  // 不同分钟不会产生 cron 笛卡尔积误触发（不会在 08:30 或 09:00 触发）
+  assert.equal(sched.nextRun(weeklyMulti, at(2026, 10, 26, 7, 30)), at(2026, 10, 26, 8, 0));
+  assert.equal(sched.nextRun(weeklyMulti, at(2026, 10, 26, 8, 0)), at(2026, 10, 26, 9, 30));
+  assert.equal(sched.nextRun(weeklyMulti, at(2026, 10, 26, 9, 30)), at(2026, 10, 26, 10, 0));
+  assert.equal(sched.nextRun(weeklyMulti, at(2026, 10, 26, 10, 0)), at(2026, 11, 2, 8, 0));
+
+  // 每天 / 工作日 / 每月均支持多时间
+  const dailyMulti = sched.normalizeSchedule({ kind: "daily", times: ["08:00", "20:00"] }, now);
+  assert.equal(sched.describeSchedule(dailyMulti), "每天 08:00、20:00");
+  assert.equal(sched.nextRun(dailyMulti, at(2026, 10, 26, 8, 0)), at(2026, 10, 26, 20, 0));
+  assert.equal(sched.nextRun(dailyMulti, at(2026, 10, 26, 20, 0)), at(2026, 10, 27, 8, 0));
+
+  const monthlyMulti = sched.normalizeSchedule({ kind: "monthly", day: 15, times: ["09:00", "18:30"] }, now);
+  assert.equal(sched.describeSchedule(monthlyMulti), "每月 15 日 09:00、18:30");
+  assert.equal(sched.nextRun(monthlyMulti, at(2026, 11, 15, 9, 0)), at(2026, 11, 15, 18, 30));
+
+  // 同日间隔不足 15 分钟拒绝
+  assert.throws(() => sched.normalizeSchedule({ kind: "weekly", days: [1], times: ["08:00", "08:10"] }, now), /太频繁/);
+  // 跨午夜连续两天（每天、或每周一+周二）间隔不足 15 分钟拒绝
+  assert.throws(() => sched.normalizeSchedule({ kind: "daily", times: ["23:55", "00:05"] }, now), /太频繁/);
+  assert.throws(() => sched.normalizeSchedule({ kind: "weekly", days: [1, 2], times: ["23:55", "00:05"] }, now), /太频繁/);
+  // 非连续两天（仅每周一、三）跨午夜不会相邻，允许
+  assert.deepEqual(sched.normalizeSchedule({ kind: "weekly", days: [1, 3], times: ["23:55", "00:05"] }, now), {
+    kind: "weekly",
+    days: [1, 3],
+    time: "00:05",
+    times: ["00:05", "23:55"],
+  });
+  // 空列表 / 超过上限拒绝
+  assert.throws(() => sched.normalizeSchedule({ kind: "daily", times: [] }, now), /至少需要设置一个执行时间/);
+  const tooMany = Array.from({ length: 25 }, (_, i) => `${String(Math.floor((i * 30) / 60)).padStart(2, "0")}:${String((i * 30) % 60).padStart(2, "0")}`);
+  assert.throws(() => sched.normalizeSchedule({ kind: "daily", times: tooMany }, now), /最多只能设置 24 个/);
+
+  // 落盘与编辑多时间 -> 改回单时间
+  const task = tasks.createTask(weeklyOwner!, { prompt: "多时间任务", schedule: { kind: "weekly", days: [1], times: ["08:00", "09:00", "10:00"] } }, "user");
+  assert.deepEqual(task.schedule, { kind: "weekly", days: [1], time: "08:00", times: ["08:00", "09:00", "10:00"] });
+  const backToSingle = tasks.updateTask(weeklyOwner!, task.id, { schedule: { kind: "weekly", days: [1], time: "08:00" } });
+  assert.deepEqual(backToSingle.schedule, { kind: "weekly", days: [1], time: "08:00" });
+  tasks.deleteUserTasks(weeklyOwner!);
+});
+
 test("当前聊天的定时任务：创建、暂停、迁移和删除同步会话标记，多任务互不覆盖", async () => {
   const { hub } = await import("../src/core/hub.js");
   const { createUser } = await import("../src/core/users.js");

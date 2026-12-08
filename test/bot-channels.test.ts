@@ -46,6 +46,7 @@ const {
 } = await import("../src/core/bot-channels.js");
 const {
   buildChannelTurnPrompt,
+  channelBusyBotIds,
   compactChannelContext,
   executeChannelAssign,
   executeChannelReply,
@@ -421,6 +422,36 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
   deleteBot(alice.id, tempBot.id);
   assert.equal(getChannelBot(ch.id, tempBot.id), undefined);
   assert.notEqual(getBotChannel(ch.id)?.leadBotId, tempBot.id);
+
+  deleteBotChannel(alice.id, ch.id);
+});
+
+test("频道运行被中断或底层会话空闲时，自动结束流式状态并清除忙碌标记", () => {
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "忙碌状态收尾测试",
+      cwd: projDir,
+      botIds: [feBot.id],
+      leadBotId: feBot.id,
+    },
+    ["claude"],
+  );
+  const feCb = getChannelBot(ch.id, feBot.id)!;
+
+  // 1. 收到 turn_start 后进入 busy，随后收到 notice(interrupted) 应立即结束
+  hub.emitEvent(feCb.convKey, { type: "turn_start" });
+  assert.deepEqual(channelBusyBotIds(ch.id), [feBot.id]);
+  hub.emitEvent(feCb.convKey, { type: "notice", text: "已中断。", interrupted: true });
+  assert.deepEqual(channelBusyBotIds(ch.id), []);
+  assert.equal(listChannelMessages(ch.id).at(-1)?.status, "error");
+
+  // 2. 收到 turn_start 后进入 busy，随后底层直接发 state(busy: false) 也应兜底收尾
+  hub.emitEvent(feCb.convKey, { type: "turn_start" });
+  assert.deepEqual(channelBusyBotIds(ch.id), [feBot.id]);
+  hub.emitEvent(feCb.convKey, { type: "state", busy: false });
+  assert.deepEqual(channelBusyBotIds(ch.id), []);
+  assert.equal(listChannelMessages(ch.id).at(-1)?.status, "error");
 
   deleteBotChannel(alice.id, ch.id);
   stopBotChannelOrchestrator();

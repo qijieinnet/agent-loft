@@ -1296,7 +1296,7 @@ for (const mobile of [false, true]) {
     assert.equal(text, "# 日记\n![图片](assets/test.png)");
     await page.reload();
     if (mobile) {
-      await page.getByRole("heading", {name:"最近笔记"}).waitFor();
+      await page.getByRole("heading", {name:"文件"}).waitFor();
       const query = page.getByRole("searchbox", {name:"搜索笔记"});
       await query.fill("今天");
       const result = page.locator(".memo-found").filter({hasText:"今天.md"});

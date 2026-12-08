@@ -25,14 +25,15 @@ const SCHEDULE = {
   description:
     `什么时候运行，时间一律按 ${tz} 解释。kind 选一种：` +
     "once（一次：at 写「YYYY-MM-DD HH:MM」，或者 in_minutes 写多少分钟后）、" +
-    "daily（每天 time）、weekdays（工作日 time）、weekly（每周 days 的 time，days 里 0=周日…6=周六）、" +
-    "monthly（每月 day 日的 time）、hourly（每 every 小时一次，在第 minute 分）、cron（5 段 cron 表达式 expr）。" +
-    "time 写「HH:MM」。两次运行至少隔 15 分钟。",
+    "daily（每天 time 或 times）、weekdays（工作日 time 或 times）、weekly（每周 days 的 time 或 times，days 里 0=周日…6=周六）、" +
+    "monthly（每月 day 日的 time 或 times）、hourly（每 every 小时一次，在第 minute 分）、cron（5 段 cron 表达式 expr）。" +
+    "time 写「HH:MM」，同一天要跑多次时用 times 传多个「HH:MM」（最多 24 个）。两次运行至少隔 15 分钟。",
   properties: {
     kind: { type: "string", enum: ["once", "daily", "weekdays", "weekly", "monthly", "hourly", "cron"] },
     at: { type: "string", description: "once：运行时间，「YYYY-MM-DD HH:MM」" },
     in_minutes: { type: "number", description: "once：多少分钟之后（和 at 二选一）" },
-    time: { type: "string", description: "daily / weekdays / weekly / monthly：几点，「HH:MM」" },
+    time: { type: "string", description: "daily / weekdays / weekly / monthly：单个执行时间，「HH:MM」" },
+    times: { type: "array", items: { type: "string" }, description: "daily / weekdays / weekly / monthly：多个执行时间（可选），每项为「HH:MM」，如 [\"08:00\", \"09:00\", \"10:00\"]" },
     days: { type: "array", items: { type: "integer" }, description: "weekly：星期几，0=周日 … 6=周六" },
     day: { type: "integer", description: "monthly：几号（1-31）" },
     every: { type: "integer", description: "hourly：每几小时（1-23）" },

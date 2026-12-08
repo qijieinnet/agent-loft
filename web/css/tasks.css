@@ -405,19 +405,25 @@ button.task-run:hover {
   background: var(--bg-side);
 }
 
-.task-weekly-heading,
 /* 推送渠道：和星期同款的按钮，列数按显示几个渠道在 JS 里设 */
 .task-push {
   margin-top: 0;
 }
 
-.task-clock-row {
+.task-weekly-heading,
+.task-clock-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   color: var(--fg-soft);
   font-size: 13px;
+}
+
+.task-monthly-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .task-weekly-hint {
@@ -464,13 +470,28 @@ button.task-run:hover {
   outline-offset: 2px;
 }
 
-.task-clock-row {
+.task-clock-section {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.field .task-clock-row input[type="time"] {
+.task-time-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-time-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field .task-time-item input[type="time"] {
   flex: 0 0 132px;
   width: 132px;
   min-width: 0;
@@ -478,6 +499,48 @@ button.task-run:hover {
   padding: 0 10px;
   font-size: 15px;
   font-variant-numeric: tabular-nums;
+}
+
+.task-time-remove {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  color: var(--fg-faint);
+}
+
+.task-time-remove:hover {
+  color: var(--fg);
+}
+
+.task-add-time {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-soft);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.task-add-time svg {
+  width: 14px;
+  height: 14px;
+}
+
+.task-add-time:hover:not(:disabled) {
+  border-color: var(--fg-faint);
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+
+.task-add-time:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .task-static {

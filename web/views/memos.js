@@ -11,6 +11,7 @@ import {
   findMemo,
   rememberFile,
   relocatePreference,
+  relocateFolderPreference,
   syncPreferences,
   vaultFiles,
   isFavorite,
@@ -197,7 +198,8 @@ function notebook(initialTarget = null) {
     }),
     onMenu: fileMenu,
     onFolderMenu: folderMenu,
-    onNewFolder: () => run(() => create(true)),
+    onNewFolder: dir => run(() => create(true, false, dir)),
+    onMoveItem: item => run(() => moveItemByDrag(item)),
     onEnableIndex: () => (!source?.sharedBy ? enableWebIndex() : null),
   });
   const tree = list.tree;
@@ -618,6 +620,7 @@ function notebook(initialTarget = null) {
     if (!op) return;
     const result = await api(endpoint("organize", file), { method: "POST", body: op });
     relocatePreference(shelfKey(), file, op.op === "move" ? result.path : null);
+    if (op.op === "move" && result.path) list.expandDir(parent(result.path));
     if (path === file) {
       resetDocument(); forgetPosition(source);
       showEmptyPane();
@@ -634,6 +637,8 @@ function notebook(initialTarget = null) {
     const op = await organizeFolderDialog(endpoint, folderPath, action);
     if (!op) return;
     const result = await api(endpoint("organize", folderPath), { method: "POST", body: op });
+    relocateFolderPreference(shelfKey(), folderPath, op.op === "move-folder" ? result.path : null);
+    list.relocateExpanded(folderPath, op.op === "move-folder" ? result.path : null);
     if (path && (path === folderPath || path.startsWith(folderPath + "/"))) {
       resetDocument();
       forgetPosition(source);
@@ -644,14 +649,68 @@ function notebook(initialTarget = null) {
       }
     }
     if (op.op === "move-folder" && result.path) browseFolder(result.path);
-    else browseFolder(parent(folderPath));
-    refreshTree();
+    else refreshTree();
     toast(op.op === "delete-folder" ? "已删除文件夹" : "已更新文件夹");
+  }
+
+  async function moveItemByDrag({ from, toDir, directory }) {
+    if (readOnly()) return;
+    const base = from.split("/").pop();
+    const to = toDir ? `${toDir}/${base}` : base;
+    if (!base || to === from) return;
+    if (directory && (toDir === from || toDir.startsWith(from + "/"))) return;
+
+    const affectsCurrent = !unborn && !!path && (directory ? (path === from || path.startsWith(from + "/")) : path === from);
+    const wasEditing = affectsCurrent && !preview;
+    if (affectsCurrent) {
+      if (dirty && !conflict) {
+        try { await saveNow(); } catch { /* fall through to discardable */ }
+      }
+      if (!(await discardable())) return;
+    }
+
+    if (directory) {
+      const result = await api(endpoint("organize", from), { method: "POST", body: { op: "move-folder", to } });
+      const nextDir = result.path || to;
+      relocateFolderPreference(shelfKey(), from, nextDir);
+      list.relocateExpanded(from, nextDir);
+      if (toDir) list.expandDir(toDir);
+      if (affectsCurrent) {
+        const nextFile = nextDir + path.slice(from.length);
+        resetDocument();
+        forgetPosition(source);
+        showEmptyPane();
+        await openFile(nextFile).catch(() => {});
+        if (wasEditing && path === nextFile) switchMode(false);
+      }
+      refreshTree();
+      toast(`已将文件夹移动到「${toDir || "根目录"}」`);
+    } else {
+      const result = await api(endpoint("organize", from), {
+        method: "POST",
+        body: { op: "move", to, ...(markdown(from) ? { updateLinks: true } : {}) },
+      });
+      const nextFile = result.path || to;
+      relocatePreference(shelfKey(), from, nextFile);
+      if (toDir) list.expandDir(toDir);
+      if (affectsCurrent) {
+        resetDocument();
+        forgetPosition(source);
+        showEmptyPane();
+        await openFile(nextFile).catch(() => {});
+        if (wasEditing && path === nextFile) switchMode(false);
+      }
+      refreshTree();
+      const linkNote = result.updatedLinks ? `，并同步更新了 ${result.updatedLinks} 篇引用笔记` : "";
+      toast(`已移动到「${toDir || "根目录"}」` + linkNote);
+    }
   }
 
   function folderMenu(anchor, folderPath) {
     if (busy || !folderPath || readOnly()) return;
     openFolderMenu(anchor, {
+      onNewNote: () => run(() => create(false, false, folderPath)),
+      onNewFolder: () => run(() => create(true, false, folderPath)),
       onImport: () => importFilesDialog(endpoint, folderPath, () => refreshTree()),
       onRename: () => run(() => organizeFolder(folderPath, "rename-folder")),
       onMove: () => run(() => organizeFolder(folderPath, "move-folder")),
@@ -796,7 +855,7 @@ function notebook(initialTarget = null) {
       return;
     }
     list.reset();
-    void syncPreferences(shelfKey(), s.id).then(() => { if (source === s) list.refresh(); });
+    void syncPreferences(shelfKey(), s.id).then(() => { if (source === s) list.refreshFavorites(); });
     if (deepFile) {
       try {
         await openFile(deepFile);
@@ -1080,7 +1139,8 @@ function notebook(initialTarget = null) {
     restorePosition();
     if (edit) editor.focus();
     resumePoll();
-    highlight();
+    if (!unborn) list.reveal(file);
+    else highlight();
   }
   async function openFile(file) {
     if (!(await discardable())) return;
@@ -1103,7 +1163,7 @@ function notebook(initialTarget = null) {
     });
     fill(pane, toolbar, h("div", { class: "memo-reading" }, img));
     setTreeOpen(false);
-    highlight();
+    list.reveal(file);
   }
   function pausePoll() {
     poll?.abort();
@@ -1311,9 +1371,9 @@ function notebook(initialTarget = null) {
     if (preview || splitMode) modes();
   }
 
-  async function create(folder, copy = false) {
+  async function create(folder, copy = false, dirOverride = null) {
     if (readOnly()) return;
-    const target = copy ? parent(path) : noteDirectory();
+    const target = copy ? parent(path) : (typeof dirOverride === "string" ? dirOverride : noteDirectory());
     if (!folder && !copy) {
       if (await discardable()) await showText(join(target, "未命名.md"), { text: "", version: null, unborn: true }, true);
       return;

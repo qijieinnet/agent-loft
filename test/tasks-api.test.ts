@@ -108,4 +108,20 @@ test("定时任务接口：发到已有对话时专家和目录以对话为准�
   assert.equal(back.status, 200);
   assert.deepEqual(getTask(member.id, task.id)!.target, { kind: "conv", key: "web:mine" });
   assert.equal(hub.info("web:mine")?.tasks?.[0]?.id, task.id);
+
+  // 多时间重复执行：POST 创建和 PATCH 修改正常返回 schedule 与 summary，且拒绝间隔过近
+  const multiRes = await call("POST", "/api/tasks", {
+    prompt: "多时间巡检",
+    schedule: { kind: "weekly", days: [1], times: ["08:00", "09:00", "10:00"] },
+    target: { kind: "dedicated" },
+  });
+  assert.equal(multiRes.status, 200);
+  const multiTask = (await multiRes.json()) as { id: string; schedule: { kind: string; days: number[]; time: string; times?: string[] }; summary: string };
+  assert.deepEqual(multiTask.schedule, { kind: "weekly", days: [1], time: "08:00", times: ["08:00", "09:00", "10:00"] });
+  assert.equal(multiTask.summary, "每周一 08:00、09:00、10:00");
+
+  const tooClose = await call("PATCH", `/api/tasks/${multiTask.id}`, {
+    schedule: { kind: "weekly", days: [1], times: ["08:00", "08:10"] },
+  });
+  assert.equal(tooClose.status, 400);
 });

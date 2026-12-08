@@ -145,6 +145,74 @@ for (const width of [1280, 390]) {
   });
 }
 
+for (const width of [1280, 390]) {
+  test(`${width}px：配置多时间重复执行（默认单时间、可添加删除、编辑回填、拒绝重复）`, async (t) => {
+    const { page, calls } = await fixture(t, width);
+    await page.evaluate(() => window.openTaskForm());
+    const form = page.locator(".task-form");
+    const chips = page.getByRole("group", { name: "执行星期（可多选）" });
+    const timeInputs = form.locator('input[type="time"]');
+    const addBtn = page.getByRole("button", { name: "添加时间" });
+
+    // 默认只有一个时间，且不显示删除按钮
+    assert.equal(await timeInputs.count(), 1);
+    assert.equal(await form.locator(".task-time-remove").count(), 0);
+
+    // 选每周一 08:00，再添加 09:00、10:00
+    await form.locator("textarea").fill("每周一多时间巡检");
+    for (const name of ["周二", "周三", "周四", "周五", "周六", "周日"]) {
+      await chips.getByRole("button", { name, exact: true }).click();
+    }
+    await timeInputs.nth(0).fill("08:00");
+    await addBtn.click();
+    assert.equal(await timeInputs.count(), 2);
+    assert.equal(await timeInputs.nth(1).inputValue(), "09:00");
+    await addBtn.click();
+    assert.equal(await timeInputs.count(), 3);
+    assert.equal(await timeInputs.nth(2).inputValue(), "10:00");
+    assert.equal(await form.locator(".task-time-remove").count(), 3);
+
+    // 添加按钮在最后一个时间输入框下方，且不溢出屏幕
+    const lastTimeBox = await timeInputs.nth(2).boundingBox();
+    const addBtnBox = await addBtn.boundingBox();
+    assert.ok(addBtnBox.y > lastTimeBox.y, "添加时间按钮排在时间配置下方");
+    assert.ok(addBtnBox.x >= 0 && addBtnBox.x + addBtnBox.width <= width, "按钮不溢出视口");
+
+    // 故意填入重复时间：阻止提交并提示
+    await timeInputs.nth(2).fill("08:00");
+    await page.getByRole("button", { name: "创建", exact: true }).click();
+    assert.equal(calls.filter((c) => c.path === "/api/tasks" && c.method === "POST").length, 0);
+    assert.match(await page.locator(".toast").last().textContent(), /不能重复/);
+
+    // 改回 10:00 后正常创建
+    await timeInputs.nth(2).fill("10:00");
+    await page.getByRole("button", { name: "创建", exact: true }).click();
+    await page.locator(".overlay").waitFor({ state: "detached" });
+    const created = calls.find((c) => c.path === "/api/tasks" && c.method === "POST");
+    assert.deepEqual(created.body.schedule, { kind: "weekly", days: [1], time: "08:00", times: ["08:00", "09:00", "10:00"] });
+
+    // 编辑回填全部三个时间，并可删到剩一个时间（退回单时间格式）
+    await page.evaluate((body) => window.openTaskForm({ ...body, id: "t_multi" }), created.body);
+    assert.equal(await timeInputs.count(), 3);
+    assert.deepEqual(
+      await timeInputs.evaluateAll((els) => els.map((el) => el.value)),
+      ["08:00", "09:00", "10:00"],
+    );
+    await form.locator(".task-time-remove").nth(1).click();
+    assert.deepEqual(
+      await timeInputs.evaluateAll((els) => els.map((el) => el.value)),
+      ["08:00", "10:00"],
+    );
+    await form.locator(".task-time-remove").nth(1).click();
+    assert.equal(await timeInputs.count(), 1);
+    assert.equal(await form.locator(".task-time-remove").count(), 0);
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await page.locator(".overlay").waitFor({ state: "detached" });
+    const patched = calls.find((c) => c.path === "/api/tasks/t_multi" && c.method === "PATCH");
+    assert.deepEqual(patched.body.schedule, { kind: "weekly", days: [1], time: "08:00" });
+  });
+}
+
 test("定时任务的对话：右上角更多里能编辑和立即运行，改完留在对话页", async (t) => {
   const task = {
     id: "t_conv", title: "ETF 投资跟踪", prompt: "查一下", schedule: { kind: "daily", time: "08:00" },

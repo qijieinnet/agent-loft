@@ -44,7 +44,9 @@
 .memo-list-heading { padding: 7px 12px; min-height: 38px; }
 .memo-list-heading h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; color: var(--fg-soft); }
 .memo-folder-link { padding: 4px 6px; border-radius: 5px; }
-.memo-tree { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 16px; }
+.memo-tree { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 16px; display: flex; flex-direction: column; }
+.memo-entries { flex: 1; min-height: 100%; }
+.memo-entries.is-tree { padding-bottom: 36px; border-radius: 8px; transition: background .12s, box-shadow .12s; }
 .memo-list-row { gap: 0; border-radius: 7px; }
 .memo-list-row:hover { background: var(--bg-hover); }
 .memo-list-row:has(.selected) { background: var(--bg-hover); color: var(--fg); }
@@ -55,6 +57,54 @@
 .memo-row.selected { font-weight: 600; }
 .memo-row[aria-busy="true"] { opacity: .65; }
 .memo-row-more { color: var(--fg-soft); }
+
+/* Obsidian-style file tree & drag-and-drop */
+.memo-tree-item { border-radius: 6px; transition: background .1s, opacity .12s; }
+.memo-tree-item[draggable="true"] .memo-tree-row { cursor: grab; }
+.memo-tree-item.dragging { opacity: .42; }
+.memo-tree-row { min-height: 30px; padding: 4px 6px; gap: 6px; font-size: 13.5px; }
+.memo-tree-row svg { width: 15px; height: 15px; flex: none; color: var(--fg-soft); }
+.memo-tree-item.is-folder > .memo-tree-row > span:nth-child(2) svg { color: var(--fg-soft); }
+.memo-tree-row.selected svg { color: var(--fg); }
+.memo-tree-chevron, .memo-tree-spacer {
+  display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; color: var(--fg-faint);
+}
+.memo-tree-chevron svg { width: 9px; height: 9px; transition: transform .14s ease; transform: rotate(-90deg); }
+.memo-tree-chevron.open svg { transform: rotate(0deg); }
+.memo-tree-item:hover .memo-tree-chevron { color: var(--fg-soft); }
+.memo-tree-children {
+  margin-left: 11px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.memo-tree-msg { padding: 4px 8px; margin: 0; }
+.memo-tree-more { margin: 4px 8px; }
+.memo-tree-item .memo-row-more { width: 26px; height: 26px; opacity: 0; transition: opacity .12s; }
+.memo-tree-item:hover .memo-row-more,
+.memo-tree-item:focus-within .memo-row-more,
+.memo-tree-item:has(.selected) .memo-row-more { opacity: 1; }
+.memo-root-drop {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  margin: 0 2px 6px; padding: 6px 8px; border-radius: 7px;
+  border: 1px dashed var(--border); background: var(--bg-soft);
+  color: var(--fg-soft); font-size: 12px; flex: none;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.memo-root-drop svg { width: 14px; height: 14px; }
+.memo-root-drop.drop-target {
+  border-color: var(--link); color: var(--link);
+  background: color-mix(in srgb, var(--link) 12%, transparent);
+}
+.memo-tree-branch { border-radius: 7px; }
+.memo-tree-branch.drop-target > .memo-tree-item {
+  background: color-mix(in srgb, var(--link) 14%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--link);
+}
+.memo-tree-branch.drop-target > .memo-tree-children { border-left-color: var(--link); }
+.memo-entries.is-tree.drop-root {
+  box-shadow: inset 0 0 0 1.5px var(--link);
+  background: color-mix(in srgb, var(--link) 5%, transparent);
+}
 .memo-page :is(button, select):focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 .memo-settings button { display: flex; align-items: center; gap: 9px; }
 .memo-outline { width: min(288px, calc(100vw - 16px)); }
@@ -128,6 +178,8 @@
   .memo-search-bar { padding-inline: 16px; }
   .memo-search-bar input, .memo-fields input, .memo-editor { font-size: 16px; }
   .memo-row { min-height: 49px; font-size: 16px; }
+  .memo-tree-row { min-height: 44px; font-size: 15px; }
+  .memo-tree-item .memo-row-more { width: 40px; height: 40px; opacity: 1; }
 }
 .memo-snapshot { min-height: 5rem; max-height: 45vh; overflow: auto; margin: 0; padding: 12px; background: var(--bg-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .memo-result .icon-btn[aria-pressed=true] { color: var(--link); background: var(--bg-soft); }

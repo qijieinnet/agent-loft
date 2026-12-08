@@ -5,17 +5,19 @@
 
 export type TaskSchedule =
   | { kind: "once"; at: number }
-  | { kind: "daily"; time: string }
-  | { kind: "weekdays"; time: string }
+  | { kind: "daily"; time: string; times?: string[] }
+  | { kind: "weekdays"; time: string; times?: string[] }
   /** days：0 = 周日 … 6 = 周六 */
-  | { kind: "weekly"; days: number[]; time: string }
-  | { kind: "monthly"; day: number; time: string }
+  | { kind: "weekly"; days: number[]; time: string; times?: string[] }
+  | { kind: "monthly"; day: number; time: string; times?: string[] }
   /** 每 every 小时一次，在第 minute 分（从 0 点起算：every=6 就是 0、6、12、18 点） */
   | { kind: "hourly"; every: number; minute: number }
   | { kind: "cron"; expr: string };
 
 /** 两次运行至少隔这么久：太密了会把额度跑光 */
 export const MIN_GAP_MS = 15 * 60_000;
+/** 单个定时任务每天最多配置多少个执行时间 */
+export const MAX_TIMES_PER_DAY = 24;
 /** 「一次」最多排到多久以后 */
 export const ONCE_MAX_MS = 366 * 86400_000;
 
@@ -111,29 +113,106 @@ function parseTime(time: string): [number, number] {
   return [Number(m[1]), Number(m[2])];
 }
 
-export function toCron(s: Exclude<TaskSchedule, { kind: "once" }>): string {
-  switch (s.kind) {
-    case "daily": {
-      const [h, m] = parseTime(s.time);
-      return `${m} ${h} * * *`;
-    }
-    case "weekdays": {
-      const [h, m] = parseTime(s.time);
-      return `${m} ${h} * * 1-5`;
-    }
-    case "weekly": {
-      const [h, m] = parseTime(s.time);
-      return `${m} ${h} * * ${[...new Set(s.days)].sort((a, b) => a - b).join(",")}`;
-    }
-    case "monthly": {
-      const [h, m] = parseTime(s.time);
-      return `${m} ${h} ${s.day} * *`;
-    }
-    case "hourly":
-      return `${s.minute} ${s.every === 1 ? "*" : `*/${s.every}`} * * *`;
-    case "cron":
-      return s.expr.trim();
+function formatHM(h: number, m: number): string {
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function toMinutes(time: string): number {
+  const [h, m] = parseTime(time);
+  return h * 60 + m;
+}
+
+/** 读出一个带时间字段的计划所包含的全部执行时间（兼容旧数据的单 time 字段） */
+export function scheduleTimes(s: Extract<TaskSchedule, { time: string }>): string[] {
+  return s.times && s.times.length > 0 ? s.times : [s.time];
+}
+
+function normalizeTimes(rawTimes: unknown, rawTime: unknown): string[] {
+  let list: unknown[];
+  if (rawTimes !== undefined) {
+    if (!Array.isArray(rawTimes)) throw new Error("执行时间列表格式不对");
+    list = rawTimes.length > 0 ? rawTimes : rawTime !== undefined ? [rawTime] : [];
+  } else if (rawTime !== undefined) {
+    list = [rawTime];
+  } else {
+    list = [];
   }
+  if (list.length === 0) throw new Error("至少需要设置一个执行时间");
+  const unique = [...new Set(list.map((t) => {
+    const [h, m] = parseTime(String(t ?? ""));
+    return formatHM(h, m);
+  }))].sort();
+  if (unique.length > MAX_TIMES_PER_DAY) throw new Error(`最多只能设置 ${MAX_TIMES_PER_DAY} 个执行时间`);
+  return unique;
+}
+
+function hasConsecutiveDays(s: Extract<TaskSchedule, { time: string }>): boolean {
+  if (s.kind === "daily" || s.kind === "weekdays") return true;
+  if (s.kind === "monthly") return false;
+  const set = new Set(s.days);
+  return s.days.some((d) => set.has((d + 1) % 7));
+}
+
+function checkTimesGap(s: Extract<TaskSchedule, { time: string }>): void {
+  const times = scheduleTimes(s);
+  if (times.length < 2) return;
+  const minGapMin = MIN_GAP_MS / 60_000;
+  const mins = times.map(toMinutes).sort((a, b) => a - b);
+  for (let i = 1; i < mins.length; i++) {
+    if (mins[i]! - mins[i - 1]! < minGapMin) {
+      throw new Error(`太频繁了：两次运行至少要隔 ${minGapMin} 分钟`);
+    }
+  }
+  if (hasConsecutiveDays(s)) {
+    const wrapGap = 24 * 60 - mins[mins.length - 1]! + mins[0]!;
+    if (wrapGap < minGapMin) {
+      throw new Error(`太频繁了：两次运行至少要隔 ${minGapMin} 分钟`);
+    }
+  }
+}
+
+export function toCrons(s: Exclude<TaskSchedule, { kind: "once" }>): string[] {
+  switch (s.kind) {
+    case "daily":
+      return scheduleTimes(s).map((t) => {
+        const [h, m] = parseTime(t);
+        return `${m} ${h} * * *`;
+      });
+    case "weekdays":
+      return scheduleTimes(s).map((t) => {
+        const [h, m] = parseTime(t);
+        return `${m} ${h} * * 1-5`;
+      });
+    case "weekly": {
+      const days = [...new Set(s.days)].sort((a, b) => a - b).join(",");
+      return scheduleTimes(s).map((t) => {
+        const [h, m] = parseTime(t);
+        return `${m} ${h} * * ${days}`;
+      });
+    }
+    case "monthly":
+      return scheduleTimes(s).map((t) => {
+        const [h, m] = parseTime(t);
+        return `${m} ${h} ${s.day} * *`;
+      });
+    case "hourly":
+      return [`${s.minute} ${s.every === 1 ? "*" : `*/${s.every}`} * * *`];
+    case "cron":
+      return [s.expr.trim()];
+  }
+}
+
+export function toCron(s: Exclude<TaskSchedule, { kind: "once" }>): string {
+  return toCrons(s)[0]!;
+}
+
+function nextFromSpecs(specs: CronSpec[], from: number): number | undefined {
+  let earliest: number | undefined;
+  for (const spec of specs) {
+    const candidate = cronNext(spec, from);
+    if (candidate !== undefined && (earliest === undefined || candidate < earliest)) earliest = candidate;
+  }
+  return earliest;
 }
 
 const int = (v: unknown, lo: number, hi: number, what: string): number => {
@@ -155,18 +234,23 @@ export function normalizeSchedule(raw: unknown, now = Date.now()): TaskSchedule 
       return { kind: "once", at: Math.floor(at / 60_000) * 60_000 };
     }
     case "daily":
-    case "weekdays":
-      s = { kind: r.kind, time: String(r.time ?? "") };
+    case "weekdays": {
+      const times = normalizeTimes(r.times, r.time);
+      s = { kind: r.kind, time: times[0]!, ...(times.length > 1 ? { times } : {}) };
       break;
+    }
     case "weekly": {
       const days = Array.isArray(r.days) ? r.days.map((d) => int(d, 0, 7, "星期") % 7) : [];
       if (days.length === 0) throw new Error("「每周」至少选一天");
-      s = { kind: "weekly", days: [...new Set(days)].sort((a, b) => a - b), time: String(r.time ?? "") };
+      const times = normalizeTimes(r.times, r.time);
+      s = { kind: "weekly", days: [...new Set(days)].sort((a, b) => a - b), time: times[0]!, ...(times.length > 1 ? { times } : {}) };
       break;
     }
-    case "monthly":
-      s = { kind: "monthly", day: int(r.day, 1, 31, "日期"), time: String(r.time ?? "") };
+    case "monthly": {
+      const times = normalizeTimes(r.times, r.time);
+      s = { kind: "monthly", day: int(r.day, 1, 31, "日期"), time: times[0]!, ...(times.length > 1 ? { times } : {}) };
       break;
+    }
     case "hourly":
       s = { kind: "hourly", every: int(r.every, 1, 23, "间隔小时数"), minute: int(r.minute ?? 0, 0, 59, "分钟") };
       break;
@@ -176,16 +260,14 @@ export function normalizeSchedule(raw: unknown, now = Date.now()): TaskSchedule 
     default:
       throw new Error("不认识的频率");
   }
-  if ("time" in s) {
-    const [h, m] = parseTime(s.time);
-    s.time = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-  }
-  const spec = parseCron(toCron(s));
+  if ("time" in s) checkTimesGap(s);
+  const specs = toCrons(s).map(parseCron);
   // 抽查接下来的几次，相邻两次不能太近
-  let prev = cronNext(spec, now);
+  let prev = nextFromSpecs(specs, now);
   if (prev === undefined) throw new Error("按这个写法一年内都不会运行");
-  for (let i = 0; i < 8; i++) {
-    const next = cronNext(spec, prev);
+  const checks = Math.max(8, specs.length * 2 + 2);
+  for (let i = 0; i < checks; i++) {
+    const next = nextFromSpecs(specs, prev);
     if (next === undefined) break;
     if (next - prev < MIN_GAP_MS) throw new Error(`太频繁了：两次运行至少要隔 ${MIN_GAP_MS / 60_000} 分钟`);
     prev = next;
@@ -197,7 +279,7 @@ export function normalizeSchedule(raw: unknown, now = Date.now()): TaskSchedule 
 export function nextRun(s: TaskSchedule, from: number): number | undefined {
   if (s.kind === "once") return s.at > from ? s.at : undefined;
   try {
-    return cronNext(parseCron(toCron(s)), from);
+    return nextFromSpecs(toCrons(s).map(parseCron), from);
   } catch {
     return undefined;
   }
@@ -218,19 +300,21 @@ export function formatDateTime(ms: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${formatClock(ms)}`;
 }
 
-/** 给人看的一句话：「每天 02:00」「工作日 09:30」「每周一、三 08:00」 */
+/** 给人看的一句话：「每天 02:00」「工作日 09:30」「每周一、三 08:00、09:00」 */
 export function describeSchedule(s: TaskSchedule): string {
   switch (s.kind) {
     case "once":
       return `一次：${formatDateTime(s.at)}`;
     case "daily":
-      return `每天 ${s.time}`;
+      return `每天 ${scheduleTimes(s).join("、")}`;
     case "weekdays":
-      return `工作日 ${s.time}`;
-    case "weekly":
-      return s.days.length === 7 ? `每天 ${s.time}` : `每周${[...s.days].sort((a, b) => (a || 7) - (b || 7)).map((d) => WEEK[d]).join("、")} ${s.time}`;
+      return `工作日 ${scheduleTimes(s).join("、")}`;
+    case "weekly": {
+      const timeText = scheduleTimes(s).join("、");
+      return s.days.length === 7 ? `每天 ${timeText}` : `每周${[...s.days].sort((a, b) => (a || 7) - (b || 7)).map((d) => WEEK[d]).join("、")} ${timeText}`;
+    }
     case "monthly":
-      return `每月 ${s.day} 日 ${s.time}`;
+      return `每月 ${s.day} 日 ${scheduleTimes(s).join("、")}`;
     case "hourly":
       return s.every === 1 ? `每小时第 ${s.minute} 分` : `每 ${s.every} 小时（第 ${s.minute} 分）`;
     case "cron":

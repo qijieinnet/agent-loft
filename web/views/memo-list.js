@@ -5,31 +5,88 @@ import { createMemoSearch, recentFiles, trashDir } from "./memo-find.js";
 
 const parent = path => path.split("/").slice(0, -1).join("/");
 const name = path => path.split("/").pop();
+const ancestorsOf = path => {
+  const parts = String(path || "").split("/").filter(Boolean);
+  const out = [];
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join("/"));
+  return out;
+};
+const DRAG_MIME = "application/x-agent-loft-memo";
+const HOVER_EXPAND_MS = 550;
 
-export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOpen, onMenu, onFolderMenu, onNewFolder, onEnableIndex }) {
+export function createMemoList({
+  endpoint,
+  shelfKey,
+  canWrite,
+  currentFile,
+  onOpen,
+  onMenu,
+  onFolderMenu,
+  onNewFolder,
+  onMoveItem,
+  onEnableIndex,
+}) {
   const query = h("input", { type: "search", class: "input", placeholder: "搜索笔记", "aria-label": "搜索笔记", maxlength: 512 });
   const cancel = h("button", { type: "button", hidden: true, "aria-label": "取消搜索", onclick: stopSearch }, "取消");
   const searchBar = h("div", { class: "memo-search-bar" }, h("label", {}, icon("search"), query), cancel);
   const viewTabs = h("div", { class: "memo-view-tabs", role: "group", "aria-label": "浏览方式" });
   const section = h("div", { class: "memo-list-heading" });
-  const crumbs = h("div", { class: "memo-crumbs", hidden: true });
+  const rootDrop = h("div", { class: "memo-root-drop", hidden: true }, icon("folder"), h("span", {}, "移至根目录"));
   const entries = h("div", { class: "memo-entries" });
-  const tree = h("nav", { class: "memo-tree", id: "memo-tree", "aria-label": "笔记列表" }, crumbs, entries);
+  const tree = h("nav", { class: "memo-tree", id: "memo-tree", "aria-label": "笔记列表" }, rootDrop, entries);
+
   const positions = new Map();
-  let mode = "recent"; // "recent" | "folder" | "tags" | "tasks"
-  let folder = null, activeTag = "", showDoneTasks = false, sortBy = "name";
-  let search, directoryLoad, origin, restoreTop = 0;
-  const location = () => mode === "folder" ? "folder:" + (folder || "") : mode + ":" + activeTag;
+  const cache = new Map(); // dir -> { entries, next, loading, error }
+  const expanded = new Set();
+
+  let mode = "tree"; // "tree" | "recent" | "tags" | "tasks"
+  let activeDir = "", activeTag = "", showDoneTasks = false, sortBy = "name";
+  let search, listLoad, origin, restoreTop = 0, treeGen = 0;
+  let dragItem = null, dropTargetDir = null, hoverExpandTimer = null, hoverExpandDir = null;
+  let loadedExpandedKey = "";
+
+  const location = () => mode + ":" + activeTag;
+
+  // ---------- 展开状态持久化 ----------
+
+  function expandedStorageKey() {
+    const key = shelfKey();
+    return key ? key + ".treeExpanded" : "";
+  }
+
+  function loadExpandedState() {
+    const k = expandedStorageKey();
+    if (!k || k === loadedExpandedKey) return;
+    loadedExpandedKey = k;
+    expanded.clear();
+    try {
+      const saved = JSON.parse(localStorage.getItem(k));
+      if (Array.isArray(saved)) {
+        for (const dir of saved) if (typeof dir === "string" && dir) expanded.add(dir);
+      }
+    } catch { /* ignore */ }
+  }
+
+  function saveExpandedState() {
+    const k = expandedStorageKey();
+    if (!k) return;
+    try { localStorage.setItem(k, JSON.stringify([...expanded].slice(0, 300))); }
+    catch { /* ignore */ }
+  }
+
+  // ---------- 搜索 ----------
 
   function startSearch() {
     if (search) return;
     restoreTop = tree.scrollTop;
     search = createMemoSearch({ endpoint, key: shelfKey(), query, onOpen: pick, onEnableIndex });
-    viewTabs.hidden = section.hidden = crumbs.hidden = entries.hidden = true;
+    viewTabs.hidden = section.hidden = entries.hidden = true;
+    rootDrop.hidden = true;
     cancel.hidden = false;
     tree.append(search.root);
     tree.scrollTop = 0;
   }
+
   function stopSearch() {
     if (!search) return;
     search.destroy();
@@ -41,6 +98,7 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
     render(restoreTop);
     section.querySelector("button")?.focus({ preventScroll: true });
   }
+
   query.addEventListener("focus", startSearch);
   query.addEventListener("input", startSearch);
   function exitSearch(e) {
@@ -49,50 +107,436 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
   searchBar.addEventListener("keydown", exitSearch);
   tree.addEventListener("keydown", exitSearch);
 
+  // ---------- 选中与高亮 ----------
+
   function pick(hit, button = document.activeElement) {
     origin = button;
+    if (hit?.path) activeDir = parent(hit.path);
     return onOpen(hit, button);
   }
+
   function focusOrigin() {
     const target = origin?.isConnected && tree.contains(origin) && origin.getClientRects().length ? origin :
       (search ? tree.querySelector(".memo-found") : entries.querySelector(".memo-row.selected")) || section.querySelector("button");
     target?.focus({ preventScroll: true });
   }
+
   function highlight() {
+    const current = currentFile();
     for (const row of entries.querySelectorAll(".memo-row[data-path]")) {
-      const active = !row.dataset.directory && row.dataset.path === currentFile();
+      const active = !row.dataset.directory && row.dataset.path === current;
       row.classList.toggle("selected", active);
       if (active) row.setAttribute("aria-current", "page");
       else row.removeAttribute("aria-current");
     }
   }
-  function fileRow(path, directory, context, metaText = "") {
+
+  // ---------- 拖拽移动（Obsidian 风格文件树） ----------
+
+  function canDropTo(src, targetDir) {
+    if (!src || !canWrite() || !onMoveItem) return false;
+    if (typeof targetDir !== "string") return false;
+    if (parent(src.path) === targetDir) return false;
+    if (src.directory && (targetDir === src.path || targetDir.startsWith(src.path + "/"))) return false;
+    return true;
+  }
+
+  function clearHoverExpand() {
+    if (hoverExpandTimer) clearTimeout(hoverExpandTimer);
+    hoverExpandTimer = null;
+    hoverExpandDir = null;
+  }
+
+  function clearDropHighlight() {
+    clearHoverExpand();
+    dropTargetDir = null;
+    rootDrop.classList.remove("drop-target");
+    entries.classList.remove("drop-root");
+    for (const el of entries.querySelectorAll(".drop-target")) el.classList.remove("drop-target");
+  }
+
+  function patchBranchDom(dir) {
+    const branch = entries.querySelector(`.memo-tree-branch[data-branch="${CSS.escape(dir)}"]`);
+    if (!branch) return false;
+    const isOpen = expanded.has(dir);
+    const depth = Number(branch.dataset.depth || 0);
+    const btn = branch.querySelector(`:scope > .memo-tree-item > .memo-tree-row`);
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(isOpen));
+      btn.querySelector(".memo-tree-chevron")?.classList.toggle("open", isOpen);
+      const icons = btn.querySelectorAll(":scope > span");
+      if (icons[1]) icons[1].replaceWith(icon(isOpen ? "folderOpen" : "folder"));
+    }
+    let kids = branch.querySelector(":scope > .memo-tree-children");
+    if (isOpen) {
+      if (!kids) {
+        kids = h("div", { class: "memo-tree-children", role: "group" });
+        branch.append(kids);
+      }
+      fill(kids, buildTreeNodes(dir, depth + 1));
+      highlight();
+    } else {
+      kids?.remove();
+    }
+    return true;
+  }
+
+  function setDropHighlight(targetDir) {
+    if (dropTargetDir === targetDir) return;
+    clearDropHighlight();
+    dropTargetDir = targetDir;
+    if (targetDir === "") {
+      rootDrop.classList.add("drop-target");
+      entries.classList.add("drop-root");
+      return;
+    }
+    const branch = entries.querySelector(`.memo-tree-branch[data-branch="${CSS.escape(targetDir)}"]`);
+    if (branch) branch.classList.add("drop-target");
+    if (!expanded.has(targetDir)) {
+      hoverExpandDir = targetDir;
+      hoverExpandTimer = setTimeout(() => {
+        if (!dragItem || hoverExpandDir !== targetDir) return;
+        expanded.add(targetDir);
+        saveExpandedState();
+        if (!patchBranchDom(targetDir)) drawTree();
+        if (!cache.has(targetDir)) void fetchDir(targetDir, "", treeGen);
+      }, HOVER_EXPAND_MS);
+    }
+  }
+
+  const onWindowDragEnd = () => {
+    if (dragItem) cleanupDrag();
+  };
+
+  function cleanupDrag() {
+    clearDropHighlight();
+    dragItem = null;
+    rootDrop.hidden = true;
+    tree.classList.remove("is-dragging");
+    window.removeEventListener("dragend", onWindowDragEnd);
+    for (const el of entries.querySelectorAll(".dragging")) el.classList.remove("dragging");
+  }
+
+  function resolveDropDir(target) {
+    if (!(target instanceof Element)) return "";
+    if (target.closest(".memo-root-drop")) return "";
+    const branch = target.closest(".memo-tree-branch");
+    if (branch) return branch.dataset.branch || "";
+    return "";
+  }
+
+  tree.addEventListener("dragover", e => {
+    if (!dragItem || mode !== "tree" || search) return;
+    const targetDir = resolveDropDir(e.target);
+    if (!canDropTo(dragItem, targetDir)) {
+      clearDropHighlight();
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    setDropHighlight(targetDir);
+  });
+
+  tree.addEventListener("dragleave", e => {
+    if (!dragItem) return;
+    if (!e.relatedTarget || !tree.contains(e.relatedTarget)) clearDropHighlight();
+  });
+
+  tree.addEventListener("drop", e => {
+    if (!dragItem || mode !== "tree" || search) return;
+    const targetDir = resolveDropDir(e.target);
+    const moving = dragItem;
+    const allowed = canDropTo(moving, targetDir);
+    cleanupDrag();
+    if (!allowed) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void onMoveItem({ from: moving.path, toDir: targetDir, directory: moving.directory });
+  });
+
+  tree.addEventListener("dragend", () => {
+    if (dragItem) cleanupDrag();
+  });
+
+  function bindDrag(rowEl, path, directory) {
+    if (!canWrite() || !onMoveItem) return;
+    rowEl.draggable = true;
+    rowEl.addEventListener("dragstart", e => {
+      if (e.target instanceof Element && e.target.closest(".memo-row-more")) {
+        e.preventDefault();
+        return;
+      }
+      dragItem = { path, directory };
+      tree.classList.add("is-dragging");
+      rowEl.classList.add("dragging");
+      window.addEventListener("dragend", onWindowDragEnd, { once: true });
+      if (parent(path)) rootDrop.hidden = false;
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        try {
+          e.dataTransfer.setData(DRAG_MIME, JSON.stringify(dragItem));
+          e.dataTransfer.setData("text/plain", path);
+        } catch { /* ignore */ }
+      }
+    });
+  }
+
+  // ---------- 树数据加载与渲染 ----------
+
+  function sortItems(items) {
+    return [...items].sort((a, b) => {
+      if (a.directory !== b.directory) return Number(b.directory) - Number(a.directory);
+      if (sortBy === "mtime") return (b.mtime ?? 0) - (a.mtime ?? 0) || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+      return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+    });
+  }
+
+  async function fetchDir(dir, cursor = "", gen = treeGen) {
+    const existing = cache.get(dir);
+    const node = existing && cursor
+      ? { ...existing, loading: true, error: "" }
+      : { entries: existing?.entries ?? [], next: "", loading: true, error: "" };
+    const repaintDir = () => {
+      if (mode !== "tree" || search) return;
+      if (dragItem && dir && patchBranchDom(dir)) return;
+      drawTree();
+    };
+    cache.set(dir, node);
+    repaintDir();
+    try {
+      const page = await api(endpoint("tree", dir, cursor), { signal: listLoad?.signal });
+      if (gen !== treeGen || listLoad?.signal.aborted) return;
+      const incoming = [];
+      for (const item of page.entries) {
+        const p = dir ? dir + "/" + item.name : item.name;
+        if (p !== trashDir) incoming.push(item);
+      }
+      const prevList = cursor ? (cache.get(dir)?.entries ?? []) : [];
+      const seen = new Set(prevList.map(i => (i.directory ? "d:" : "f:") + i.name));
+      const merged = [...prevList];
+      for (const item of incoming) {
+        const k = (item.directory ? "d:" : "f:") + item.name;
+        if (!seen.has(k)) { seen.add(k); merged.push(item); }
+      }
+      cache.set(dir, { entries: merged, next: page.next || "", loading: false, error: "" });
+      repaintDir();
+    } catch (err) {
+      if (gen !== treeGen || listLoad?.signal.aborted) return;
+      if (err.status === 404 && dir) {
+        expanded.delete(dir);
+        cache.delete(dir);
+        saveExpandedState();
+      } else {
+        cache.set(dir, { entries: node.entries, next: node.next, loading: false, error: err.message });
+      }
+      repaintDir();
+    }
+  }
+
+  function toggleFolder(dir) {
+    if (expanded.has(dir)) {
+      expanded.delete(dir);
+      if (activeDir === dir || activeDir.startsWith(dir + "/")) activeDir = parent(dir);
+      saveExpandedState();
+      drawTree();
+    } else {
+      expanded.add(dir);
+      activeDir = dir;
+      saveExpandedState();
+      drawTree();
+      const cached = cache.get(dir);
+      if (!cached || (!cached.loading && cached.error)) {
+        void fetchDir(dir, "", treeGen);
+      }
+    }
+  }
+
+  function buildTreeNodes(dir, depth) {
+    const node = cache.get(dir);
+    if (!node) return [h("div", { class: "memo-list-info memo-tree-msg", role: "status" }, "正在读取…")];
+    const items = sortItems(node.entries);
+    const out = [];
+    for (const item of items) {
+      const itemPath = dir ? dir + "/" + item.name : item.name;
+      if (item.directory) {
+        const isOpen = expanded.has(itemPath);
+        const btn = h("button", {
+          type: "button",
+          class: "memo-row memo-tree-row",
+          title: itemPath,
+          "data-path": itemPath,
+          "data-directory": "1",
+          "aria-expanded": String(isOpen),
+          onclick: () => toggleFolder(itemPath),
+        },
+        h("span", { class: "memo-tree-chevron" + (isOpen ? " open" : ""), "aria-hidden": "true" }, icon("caret")),
+        icon(isOpen ? "folderOpen" : "folder"),
+        h("span", { class: "memo-row-text" }, h("span", {}, item.name)));
+        const more = canWrite() && onFolderMenu ? h("button", {
+          type: "button",
+          class: "icon-btn memo-row-more",
+          "aria-label": item.name + "文件夹的更多操作",
+          onclick: e => { e.stopPropagation(); onFolderMenu(e.currentTarget, itemPath); },
+        }, icon("more")) : null;
+        const row = h("div", {
+          class: "memo-list-row memo-tree-item is-folder" + (activeDir === itemPath ? " active-dir" : ""),
+          "data-dir-row": itemPath,
+          oncontextmenu: e => {
+            if (!canWrite() || !onFolderMenu) return;
+            e.preventDefault();
+            onFolderMenu(more || btn, itemPath);
+          },
+        }, btn, more);
+        bindDrag(row, itemPath, true);
+        const branch = h("div", {
+          class: "memo-tree-branch" + (dropTargetDir === itemPath ? " drop-target" : ""),
+          "data-branch": itemPath,
+          "data-depth": String(depth),
+        }, row);
+        if (isOpen) {
+          branch.append(h("div", { class: "memo-tree-children", role: "group" }, buildTreeNodes(itemPath, depth + 1)));
+        }
+        out.push(branch);
+      } else {
+        const label = item.name.replace(/\.(md|markdown)$/i, "");
+        const btn = h("button", {
+          type: "button",
+          class: "memo-row memo-tree-row",
+          title: itemPath,
+          "data-path": itemPath,
+          onclick: e => pick({ path: itemPath }, e.currentTarget),
+        },
+        h("span", { class: "memo-tree-spacer", "aria-hidden": "true" }),
+        icon("file"),
+        h("span", { class: "memo-row-text" }, h("span", {}, label)));
+        const more = h("button", {
+          type: "button",
+          class: "icon-btn memo-row-more",
+          "aria-label": item.name + "的更多操作",
+          onclick: e => { e.stopPropagation(); onMenu(e.currentTarget, itemPath); },
+        }, icon("more"));
+        const row = h("div", {
+          class: "memo-list-row memo-tree-item is-file",
+          oncontextmenu: e => {
+            if (!onMenu) return;
+            e.preventDefault();
+            onMenu(more || btn, itemPath);
+          },
+        }, btn, more);
+        bindDrag(row, itemPath, false);
+        out.push(row);
+      }
+    }
+    if (node.loading && !items.length) {
+      out.push(h("div", { class: "memo-list-info memo-tree-msg", role: "status" }, "正在读取…"));
+    } else if (node.error) {
+      out.push(h("div", { class: "memo-list-info memo-tree-msg" },
+        node.error + " ",
+        h("button", { type: "button", class: "memo-folder-link", onclick: () => void fetchDir(dir, node.next, treeGen) }, "重试")));
+    } else if (!items.length && !node.next) {
+      out.push(h("p", { class: "memo-list-info memo-tree-msg" }, dir ? "空文件夹" : "暂无文件"));
+    }
+    if (node.next) {
+      out.push(h("button", {
+        type: "button",
+        class: "btn small memo-tree-more",
+        disabled: node.loading,
+        onclick: () => void fetchDir(dir, node.next, treeGen),
+      }, node.loading ? "加载中…" : "加载更多"));
+    }
+    return out;
+  }
+
+  function renderTreeHeading() {
+    const sortBtn = h("button", {
+      type: "button", class: "memo-folder-link", title: "切换排序方式",
+      onclick: () => { sortBy = sortBy === "name" ? "mtime" : "name"; drawTree(); },
+    }, sortBy === "name" ? "按名称" : "按时间");
+    const collapseBtn = expanded.size ? h("button", {
+      type: "button", class: "icon-btn", title: "折叠全部文件夹", "aria-label": "折叠全部文件夹",
+      onclick: () => {
+        expanded.clear();
+        activeDir = "";
+        saveExpandedState();
+        drawTree();
+      },
+    }, icon("shrink")) : null;
+    const newFolderBtn = canWrite() ? h("button", {
+      type: "button", class: "icon-btn", title: activeDir ? `在「${activeDir}」下新建文件夹` : "新建文件夹",
+      "aria-label": "新建文件夹", onclick: () => onNewFolder?.(),
+    }, icon("folderPlus")) : null;
+    fill(section, h("h2", {}, "文件"), sortBtn, collapseBtn, newFolderBtn);
+  }
+
+  function drawTree() {
+    if (mode !== "tree" || search) return;
+    const prevTop = tree.scrollTop;
+    renderTreeHeading();
+    entries.classList.add("is-tree");
+    fill(entries, buildTreeNodes("", 0));
+    highlight();
+    if (dragItem) {
+      const el = entries.querySelector(`.memo-tree-row[data-path="${CSS.escape(dragItem.path)}"]`)?.closest(".memo-tree-item");
+      if (el) el.classList.add("dragging");
+      if (dropTargetDir === "") {
+        rootDrop.classList.add("drop-target");
+        entries.classList.add("drop-root");
+      } else if (dropTargetDir) {
+        entries.querySelector(`.memo-tree-branch[data-branch="${CSS.escape(dropTargetDir)}"]`)?.classList.add("drop-target");
+      }
+    }
+    tree.scrollTop = prevTop;
+  }
+
+  function renderTreeView(top, reloadDirs = true) {
+    loadExpandedState();
+    const current = currentFile();
+    if (current) {
+      let changed = false;
+      for (const anc of ancestorsOf(current)) {
+        if (!expanded.has(anc)) { expanded.add(anc); changed = true; }
+      }
+      if (changed) saveExpandedState();
+    }
+    const gen = ++treeGen;
+    const dirsToLoad = ["", ...[...expanded].sort((a, b) => a.length - b.length)];
+    drawTree();
+    tree.scrollTop = top;
+    if (reloadDirs) {
+      for (const dir of dirsToLoad) void fetchDir(dir, "", gen);
+    } else {
+      for (const dir of dirsToLoad) {
+        if (!cache.has(dir)) void fetchDir(dir, "", gen);
+      }
+    }
+  }
+
+  // ---------- 扁平列表行（用于最近 / 标签） ----------
+
+  function flatFileRow(path, context, metaText = "") {
     const title = name(path);
-    const label = directory ? title : title.replace(/\.(md|markdown)$/i, "");
+    const label = title.replace(/\.(md|markdown)$/i, "");
     const sub = [context ? (parent(path) || "根目录") : "", metaText].filter(Boolean).join(" · ");
     const btn = h("button", {
       type: "button", class: "memo-row", title: path,
-      "data-path": path, "data-directory": directory ? "1" : null,
-      onclick: e => directory ? navigate(path) : pick({ path }, e.currentTarget),
+      "data-path": path,
+      onclick: e => pick({ path }, e.currentTarget),
     },
-    icon(directory ? "folder" : "file"),
+    icon("file"),
     h("span", { class: "memo-row-text" }, h("span", {}, label), sub ? h("small", {}, sub) : null));
-    const more = directory
-      ? (canWrite() && onFolderMenu ? h("button", {
-        type: "button", class: "icon-btn memo-row-more",
-        "aria-label": title + "文件夹的更多操作", onclick: e => onFolderMenu(e.currentTarget, path),
-      }, icon("more")) : null)
-      : h("button", {
-        type: "button", class: "icon-btn memo-row-more",
-        "aria-label": title + "的更多操作", onclick: e => onMenu(e.currentTarget, path),
-      }, icon("more"));
+    const more = h("button", {
+      type: "button", class: "icon-btn memo-row-more",
+      "aria-label": title + "的更多操作", onclick: e => onMenu(e.currentTarget, path),
+    }, icon("more"));
     return h("div", { class: "memo-list-row" }, btn, more);
   }
 
+  // ---------- 顶部视图 Tabs ----------
+
   function renderTabs() {
     const tabs = [
+      ["tree", "文件"],
       ["recent", "最近"],
-      ["folder", "文件夹"],
       ["tags", "标签"],
       ["tasks", "待办"],
     ];
@@ -101,45 +545,19 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
       class: "memo-tab" + (mode === id ? " active" : ""),
       "aria-pressed": String(mode === id),
       onclick: () => {
-        if (id === "folder") navigate("");
-        else if (id === "recent") { mode = "recent"; folder = null; render(0); }
-        else { mode = id; activeTag = ""; render(0); }
+        if (mode === id) return;
+        positions.set(location(), tree.scrollTop);
+        mode = id;
+        if (id !== "tags") activeTag = "";
+        render(positions.get(location()) || 0, false);
       },
     }, label)));
   }
 
-  function navigate(to) {
-    positions.set(location(), tree.scrollTop);
-    if (to === null) {
-      mode = "recent";
-      folder = null;
-    } else {
-      mode = "folder";
-      folder = to;
-    }
-    render(positions.get(location()) || 0);
-    section.querySelector("button")?.focus({ preventScroll: true });
-  }
-
-  function renderBreadcrumbs(dir) {
-    if (!dir) { crumbs.hidden = true; fill(crumbs); return; }
-    crumbs.hidden = false;
-    const parts = dir.split("/");
-    const items = [h("button", { type: "button", class: "memo-crumb", onclick: () => navigate("") }, "根目录")];
-    parts.forEach((part, idx) => {
-      const sub = parts.slice(0, idx + 1).join("/");
-      items.push(h("span", { class: "memo-crumb-sep", "aria-hidden": "true" }, "/"));
-      items.push(h("button", {
-        type: "button",
-        class: "memo-crumb" + (idx === parts.length - 1 ? " current" : ""),
-        onclick: () => navigate(sub),
-      }, part));
-    });
-    fill(crumbs, items);
-  }
+  // ---------- 标签 / 待办 / 最近 ----------
 
   function renderTags(request) {
-    crumbs.hidden = true;
+    entries.classList.remove("is-tree");
     fill(section,
       activeTag ? h("button", { type: "button", class: "icon-btn", "aria-label": "返回标签列表", onclick: () => { activeTag = ""; render(0); } }, icon("back")) : null,
       h("h2", {}, activeTag ? "#" + activeTag : "标签"),
@@ -151,7 +569,7 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
           const data = await api(endpoint("tag") + "&tag=" + encodeURIComponent(activeTag), { signal: request.signal });
           if (request.signal.aborted) return;
           if (!data.hits.length) { fill(entries, h("p", { class: "memo-list-info" }, "该标签下暂无笔记")); return; }
-          fill(entries, data.hits.map(hit => fileRow(hit.path, false, true, hit.mtime ? relTime(hit.mtime) : "")));
+          fill(entries, data.hits.map(hit => flatFileRow(hit.path, true, hit.mtime ? relTime(hit.mtime) : "")));
           highlight();
           return;
         }
@@ -183,7 +601,7 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
   }
 
   function renderTasks(request) {
-    crumbs.hidden = true;
+    entries.classList.remove("is-tree");
     const toggleDone = h("button", {
       type: "button", class: "memo-folder-link",
       onclick: () => { showDoneTasks = !showDoneTasks; render(0); },
@@ -226,103 +644,149 @@ export function createMemoList({ endpoint, shelfKey, canWrite, currentFile, onOp
     })();
   }
 
-  function render(top = tree.scrollTop) {
-    directoryLoad?.abort();
-    renderTabs();
-    const request = directoryLoad = new AbortController();
-    if (mode === "tags") { renderTags(request); return; }
-    if (mode === "tasks") { renderTasks(request); return; }
-
-    const recent = mode === "recent" ? recentFiles(shelfKey()) : [];
-    const inFolder = mode === "folder";
-    const back = h("button", {
-      type: "button", class: "icon-btn", "aria-label": "上一级",
-      onclick: () => navigate(folder ? parent(folder) : null),
-    }, icon("back"));
-    const sortBtn = inFolder ? h("button", {
-      type: "button", class: "memo-folder-link", title: "切换排序方式",
-      onclick: () => { sortBy = sortBy === "name" ? "mtime" : "name"; render(0); },
-    }, sortBy === "name" ? "按名称" : "按时间") : null;
-    fill(section, inFolder ? back : null,
-      h("h2", {}, inFolder ? name(folder) || "文件夹" : recent.length ? "最近笔记" : "文件"),
-      sortBtn,
-      inFolder ? (canWrite() && h("button", {
-        type: "button", class: "icon-btn", title: "新建文件夹",
-        "aria-label": "新建文件夹", onclick: onNewFolder,
-      }, icon("folderPlus"))) : null);
-
-    if (recent.length) {
-      crumbs.hidden = true;
-      const names = new Set(), duplicates = new Set();
-      for (const path of recent) {
-        if (names.has(name(path))) duplicates.add(name(path));
-        names.add(name(path));
-      }
-      fill(entries, recent.map(path => fileRow(path, false, duplicates.has(name(path)))));
-      highlight();
-      tree.scrollTop = top;
+  function renderRecent(top) {
+    entries.classList.remove("is-tree");
+    fill(section, h("h2", {}, "最近笔记"));
+    const recent = recentFiles(shelfKey());
+    if (!recent.length) {
+      fill(entries, h("p", { class: "memo-list-info" }, "暂无最近打开的笔记"));
       return;
     }
-    const dir = folder || "";
-    renderBreadcrumbs(inFolder ? dir : "");
-    fill(entries);
-    const collected = [];
-    const drawEntries = (nextCursor) => {
-      const sorted = [...collected].sort((a, b) => {
-        if (a.directory !== b.directory) return Number(b.directory) - Number(a.directory);
-        if (sortBy === "mtime") return (b.mtime ?? 0) - (a.mtime ?? 0) || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
-        return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
-      });
-      fill(entries,
-        sorted.map(item => {
-          const itemPath = dir ? dir + "/" + item.name : item.name;
-          return fileRow(itemPath, item.directory, false, !item.directory && item.mtime ? relTime(item.mtime) : "");
-        }),
-        nextCursor ? h("button", { class: "btn", onclick: e => { e.currentTarget.remove(); void load(nextCursor); } }, "加载更多") : null,
-        !sorted.length && !nextCursor ? h("p", { class: "memo-list-info" }, "暂无文件") : null,
-      );
-      highlight();
-    };
-    const load = async (cursor = "") => {
-      const loading = h("div", { class: "memo-list-info", role: "status" }, "正在读取…");
-      entries.append(loading);
-      try {
-        const page = await api(endpoint("tree", dir, cursor), { signal: request.signal });
-        if (request.signal.aborted) return;
-        loading.remove();
-        for (const item of page.entries) {
-          const path = dir ? dir + "/" + item.name : item.name;
-          if (path !== trashDir) collected.push(item);
-        }
-        drawEntries(page.next);
-        if (!cursor && !search) tree.scrollTop = top;
-      } catch (err) {
-        if (request.signal.aborted) return;
-        fill(loading, err.message, h("button", { class: "btn", onclick: () => { loading.remove(); void load(cursor); } }, "重试"));
-      }
-    };
-    void load();
+    const names = new Set(), duplicates = new Set();
+    for (const p of recent) {
+      if (names.has(name(p))) duplicates.add(name(p));
+      names.add(name(p));
+    }
+    fill(entries, recent.map(p => flatFileRow(p, duplicates.has(name(p)))));
+    highlight();
+    tree.scrollTop = top;
   }
+
+  // ---------- 渲染入口与外部 API ----------
+
+  function render(top = tree.scrollTop, reloadDirs = true) {
+    listLoad?.abort();
+    cleanupDrag();
+    renderTabs();
+    const request = listLoad = new AbortController();
+    if (mode === "tags") { renderTags(request); return; }
+    if (mode === "tasks") { renderTasks(request); return; }
+    if (mode === "recent") { renderRecent(top); return; }
+    renderTreeView(top, reloadDirs);
+  }
+
+  function navigate(to) {
+    positions.set(location(), tree.scrollTop);
+    if (to === null) {
+      mode = "recent";
+      render(positions.get(location()) || 0);
+      return;
+    }
+    mode = "tree";
+    activeDir = to || "";
+    if (to) {
+      loadExpandedState();
+      for (const anc of ancestorsOf(to)) expanded.add(anc);
+      expanded.add(to);
+      saveExpandedState();
+    }
+    render(positions.get(location()) || 0, true);
+  }
+
+  function reveal(filePath) {
+    if (!filePath) return;
+    activeDir = parent(filePath);
+    loadExpandedState();
+    const ancs = ancestorsOf(filePath);
+    let added = false;
+    for (const anc of ancs) {
+      if (!expanded.has(anc)) { expanded.add(anc); added = true; }
+    }
+    if (added) saveExpandedState();
+    if (mode !== "tree" || search) {
+      highlight();
+      return;
+    }
+    if (added) {
+      drawTree();
+      for (const anc of ancs) {
+        if (!cache.has(anc)) void fetchDir(anc, "", treeGen);
+      }
+    } else {
+      highlight();
+    }
+    const row = entries.querySelector(`.memo-row[data-path="${CSS.escape(filePath)}"]`);
+    row?.scrollIntoView({ block: "nearest" });
+  }
+
+  function relocateExpanded(fromDir, toDir) {
+    loadExpandedState();
+    const next = new Set();
+    const prefix = fromDir + "/";
+    for (const dir of expanded) {
+      if (dir === fromDir) { if (toDir) next.add(toDir); }
+      else if (dir.startsWith(prefix)) { if (toDir) next.add(toDir + dir.slice(fromDir.length)); }
+      else next.add(dir);
+    }
+    if (toDir) {
+      for (const anc of ancestorsOf(toDir)) next.add(anc);
+    }
+    expanded.clear();
+    for (const dir of next) expanded.add(dir);
+    if (activeDir === fromDir) activeDir = toDir || "";
+    else if (activeDir.startsWith(prefix)) activeDir = toDir ? toDir + activeDir.slice(fromDir.length) : "";
+    saveExpandedState();
+  }
+
+  function expandDir(dir) {
+    if (!dir) return;
+    loadExpandedState();
+    let changed = false;
+    for (const anc of ancestorsOf(dir)) {
+      if (!expanded.has(anc)) { expanded.add(anc); changed = true; }
+    }
+    if (!expanded.has(dir)) { expanded.add(dir); changed = true; }
+    if (changed) saveExpandedState();
+  }
+
   function destroy() {
-    directoryLoad?.abort();
+    listLoad?.abort();
+    cleanupDrag();
     search?.destroy();
     search?.root.remove();
     search = null;
     query.value = "";
     cancel.hidden = true;
     viewTabs.hidden = section.hidden = entries.hidden = false;
-    crumbs.hidden = true;
+    rootDrop.hidden = true;
     positions.clear();
-    mode = "recent";
-    folder = origin = null;
+    cache.clear();
+    expanded.clear();
+    loadedExpandedKey = "";
+    treeGen++;
+    mode = "tree";
+    activeDir = "";
+    origin = null;
     activeTag = "";
   }
+
   return {
     tree, viewTabs, section, searchBar, query, focusOrigin, highlight, destroy,
-    refresh: () => { if (search) search.refresh(true); else render(); },
-    refreshFavorites: () => search?.refresh(),
+    refresh: () => { if (search) search.refresh(true); else render(tree.scrollTop, true); },
+    refreshFavorites: () => {
+      if (search) search.refresh();
+      else if (mode === "recent") renderRecent(tree.scrollTop);
+    },
     navigate,
-    directory: () => search || mode !== "folder" ? "" : folder || "",
-    reset: () => { destroy(); render(0); },
+    reveal,
+    expandDir,
+    relocateExpanded,
+    directory: () => {
+      if (search || mode !== "tree") return "";
+      if (activeDir) return activeDir;
+      const cur = currentFile();
+      return cur ? parent(cur) : "";
+    },
+    reset: () => { destroy(); render(0, true); },
   };
 }

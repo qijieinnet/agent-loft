@@ -94,6 +94,16 @@ export function relocatePreference(key, from, to) {
   for (const suffix of [".recent", ".stars"]) save(key + suffix, load(key + suffix).flatMap(v => v !== from ? [v] : to ? [to] : []));
   schedulePrefPush(key);
 }
+export function relocateFolderPreference(key, fromDir, toDir) {
+  const prefix = fromDir + "/";
+  for (const suffix of [".recent", ".stars"]) {
+    save(key + suffix, load(key + suffix).flatMap(v => {
+      if (!v.startsWith(prefix)) return [v];
+      return toDir ? [toDir + v.slice(fromDir.length)] : [];
+    }));
+  }
+  schedulePrefPush(key);
+}
 
 export function createMemoSearch({ endpoint, key, query, onOpen, trash = false, onPurge, onEmptyTrash, onEnableIndex }) {
   const lifetime = new AbortController();

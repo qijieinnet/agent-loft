@@ -77,8 +77,10 @@ export function openFileMenu(anchor, { favorite, onFavorite, onOutline, onHistor
   actionMenu(anchor, "笔记操作", "right", items);
 }
 
-export function openFolderMenu(anchor, { onImport, onRename, onMove, onDelete }) {
+export function openFolderMenu(anchor, { onNewNote, onNewFolder, onImport, onRename, onMove, onDelete }) {
   const items = [
+    ...(onNewNote ? [{ label: "在此新建笔记", symbol: "compose", action: onNewNote }] : []),
+    ...(onNewFolder ? [{ label: "在此新建子文件夹", symbol: "folderPlus", action: onNewFolder }] : []),
     { label: "导入文件到此目录", symbol: "plus", action: onImport },
     "separator",
     { label: "重命名文件夹", symbol: "edit", action: onRename },

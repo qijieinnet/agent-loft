@@ -1077,6 +1077,24 @@ function onHubEvent(env: EventEnvelope): void {
       text: run.text,
       error: ev.message || "执行出错",
     });
+    return;
+  }
+
+  if (ev.type === "notice" && ev.interrupted) {
+    finalizeRun(env.key, {
+      ok: false,
+      text: run.text || "已中断。",
+      error: "已中断",
+    });
+    return;
+  }
+
+  if (ev.type === "state" && !ev.busy) {
+    finalizeRun(env.key, {
+      ok: false,
+      text: run.text || "已结束",
+      error: "已结束",
+    });
   }
 }
 

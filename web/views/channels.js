@@ -303,12 +303,12 @@ export function currentChannelSummary() {
 // ---------- 侧栏刷新与分区渲染 ----------
 
 let reloadTimer = 0;
-export async function reloadBotChannels() {
+export async function reloadBotChannels(changedChannelId) {
   try {
     const data = await api(`/api/channels${showArchived ? "?archived=1" : ""}`);
     S.botChannels = data.channels ?? [];
     scheduleSidebar();
-    if (S.view === "channel" && C.id) {
+    if (S.view === "channel" && C.id && (!changedChannelId || changedChannelId === C.id)) {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(() => void refreshCurrentChannel(false), 250);
     }
@@ -2566,9 +2566,43 @@ export function openCreateChannelModal() {
 
 // ---------- WebSocket 实时事件处理 ----------
 
+/** 根据当前频道消息列表同步顶栏、输入槽与侧边栏的忙碌状态 */
+function syncChannelBusy() {
+  const anyStreaming = C.messages.some((x) => x.status === "streaming");
+  const busyBotIds = [
+    ...new Set(
+      C.messages
+        .filter((x) => x.authorKind === "bot" && x.status === "streaming")
+        .map((x) => x.authorId),
+    ),
+  ];
+  const sideCh = (S.botChannels ?? []).find((x) => x.id === C.id);
+  const prevSideBusy = !!sideCh?.busy;
+
+  if (C.detail?.channel) {
+    C.detail.channel.busy = anyStreaming;
+    C.detail.channel.busyBotIds = busyBotIds;
+    for (const b of C.detail.channel.bots ?? []) {
+      b.busy = busyBotIds.includes(b.botId);
+    }
+    renderChannelTopbarExtra();
+    syncChannelTargetBar();
+    syncChannelSendBtn();
+  }
+
+  if (sideCh) {
+    sideCh.busy = anyStreaming;
+    sideCh.busyBotIds = busyBotIds;
+    for (const b of sideCh.bots ?? []) {
+      b.busy = busyBotIds.includes(b.botId);
+    }
+    if (prevSideBusy !== anyStreaming) scheduleSidebar();
+  }
+}
+
 export function onChannelWsEvent(msg) {
   if (msg.t === "channels") {
-    void reloadBotChannels();
+    void reloadBotChannels(msg.channelId);
     return;
   }
   if (S.view !== "channel" || !C.id || msg.channelId !== C.id) return;
@@ -2610,17 +2644,8 @@ export function onChannelWsEvent(msg) {
     }
     markLatestChannelAi();
 
-    // 同步 Bot 忙碌状态（仅更新顶栏与发送/目标槽位，不重建输入框）
-    if (C.detail?.channel) {
-      const anyStreaming = C.messages.some((x) => x.status === "streaming");
-      C.detail.channel.busy = anyStreaming;
-      for (const b of C.detail.channel.bots ?? []) {
-        b.busy = C.messages.some((x) => x.authorKind === "bot" && x.authorId === b.botId && x.status === "streaming");
-      }
-      renderChannelTopbarExtra();
-      syncChannelTargetBar();
-      syncChannelSendBtn();
-    }
+    // 同步 Bot 忙碌状态（同步顶栏、发送/目标槽位及侧边栏，不重建输入框）
+    syncChannelBusy();
     if (pinnedEl) pinChannelToTop(pinnedEl);
     else afterChannelLayout();
     void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
@@ -2656,6 +2681,7 @@ export function onChannelWsEvent(msg) {
     entry?.root?.remove();
     C.msgViews.delete(msg.messageId);
     markLatestChannelAi();
+    syncChannelBusy();
     updateChannelToBottomBtn();
     return;
   }
