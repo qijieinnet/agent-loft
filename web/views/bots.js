@@ -172,46 +172,24 @@ export function fileToAvatarDataUrl(file) {
   });
 }
 
+function isAvatarImage(val) {
+  return typeof val === "string" && (val.startsWith("data:image/") || val.startsWith("/") || /^https?:\/\//i.test(val));
+}
+
 function createAvatarControl(initialValue, disabled = false) {
-  let value = initialValue ?? "";
+  let value = isAvatarImage(initialValue) ? initialValue : "";
   let dirty = false;
-  const fileIn = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true, disabled });
+  const fileIn = h("input", { type: "file", accept: "image/*", hidden: true, disabled });
   const preview = h("button", {
     type: "button",
     class: "avatar-preview",
-    title: disabled ? "Bot 头像" : "点击上传头像图片",
+    title: disabled ? "Bot 头像" : "上传头像",
+    "aria-label": disabled ? "Bot 头像" : "上传头像",
     disabled,
     onclick: () => fileIn.click(),
   });
-  const emojiIn = h("input", {
-    type: "text",
-    class: "bot-emoji-input",
-    maxlength: "16",
-    disabled,
-    placeholder: "或输入 Emoji",
-    value: value && !value.startsWith("data:image/") ? value : "",
-  });
-  const clearBtn = h("button", {
-    type: "button",
-    class: "btn ghost small",
-    disabled,
-    hidden: !value,
-    onclick: () => {
-      value = "";
-      emojiIn.value = "";
-      dirty = true;
-      paint();
-    },
-  }, "清除");
   const paint = () => {
-    if (value?.startsWith("data:image/")) fill(preview, h("img", { src: value, alt: "" }));
-    else preview.textContent = value || "🤖";
-    clearBtn.hidden = !value || disabled;
-  };
-  emojiIn.oninput = () => {
-    value = emojiIn.value.trim();
-    dirty = true;
-    paint();
+    fill(preview, value ? h("img", { src: value, alt: "", draggable: "false" }) : icon("plus"));
   };
   fileIn.onchange = async () => {
     const f = fileIn.files?.[0];
@@ -219,7 +197,6 @@ function createAvatarControl(initialValue, disabled = false) {
     if (!f) return;
     try {
       value = await fileToAvatarDataUrl(f);
-      emojiIn.value = "";
       dirty = true;
       paint();
     } catch (err) {
@@ -228,14 +205,8 @@ function createAvatarControl(initialValue, disabled = false) {
   };
   paint();
   return {
-    el: h("div", { class: "bot-avatar-editor" }, preview, emojiIn, clearBtn, fileIn),
+    el: h("div", { class: "avatar-field" }, preview, fileIn),
     getValue: () => value,
-    setEmoji: (em) => {
-      value = em;
-      emojiIn.value = em;
-      dirty = true;
-      paint();
-    },
     isDirty: () => dirty,
   };
 }
@@ -648,7 +619,6 @@ export function openCreateBotModal() {
               for (const el of presetChips) el.classList.toggle("active", el === chip);
               nameInput.value = tpl.name;
               descInput.value = tpl.description;
-              avatarCtrl.setEmoji(tpl.avatar);
               soulInput.value = tpl.soul;
             },
           },
@@ -668,7 +638,7 @@ export function openCreateBotModal() {
     expertPolicyNote,
     h("label", { class: "field" }, h("span", {}, "Bot 名称"), nameInput),
     h("label", { class: "field" }, h("span", {}, "简介"), descInput),
-    h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), avatarCtrl.el),
+    h("div", { class: "field" }, h("span", {}, "头像"), avatarCtrl.el),
     h("div", { class: "field" }, h("span", {}, "工作目录（可选）"), cwdCtrl.el),
     h("label", { class: "field" }, h("span", {}, "补充人设与职责（Soul）"), soulInput),
     h("label", { class: "check" }, primaryCheck, h("span", {}, "设为主 Bot（便于统筹调度其他 Bot 协作）")),
@@ -969,7 +939,7 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
       h("h4", {}, "身份与人设"),
       h("label", { class: "field" }, h("span", {}, "名称"), nameIn),
       h("label", { class: "field" }, h("span", {}, "简介"), descIn),
-      h("div", { class: "field" }, h("span", {}, "头像（点击圆形上传图片，或输入 Emoji）"), editAvatar.el),
+      h("div", { class: "field" }, h("span", {}, "头像"), editAvatar.el),
       h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
       h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
       h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),

@@ -26,6 +26,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const base = `http://127.0.0.1:${port}`;
   saveConfig({ ...structuredClone(config()), workspaceRoot: root, web: { ...config().web, host: "127.0.0.1", port, quotaEnabled: false } });
 
+  let holdApiTurn = false;
+  let releaseApiTurn: (() => void) | null = null;
   hub.registerDriver({
     id: "claude",
     label: "FakeClaude",
@@ -35,13 +37,25 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
     createSession: (_opts, events) => ({
       sessionId: "fake-api-sid",
       send(input) {
-        setTimeout(() => {
+        const done = () => {
           events.onSessionId("fake-api-sid");
           events.onTurnStart?.();
           events.onResult({ text: `API回复：${input.text.slice(-40)}`, durationMs: 5 });
-        }, 10);
+        };
+        if (holdApiTurn) {
+          releaseApiTurn = done;
+          setTimeout(() => {
+            events.onSessionId("fake-api-sid");
+            events.onTurnStart?.();
+          }, 5);
+          return;
+        }
+        setTimeout(done, 10);
       },
-      async interrupt() {},
+      async interrupt() {
+        releaseApiTurn = null;
+        events.onError(new Error("interrupted"));
+      },
       async setModel() {},
       describeRuntime: async () => ({}),
       dispose: async () => {},
@@ -156,6 +170,34 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
     key: "web:normal-conv",
     url: "/#web%3Anormal-conv",
   });
+
+  // 7.5 排队、撤销排队与插队（打断并发送）REST API
+  holdApiTurn = true;
+  const firstRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 第一条占位" });
+  assert.equal(firstRes.status, 200);
+  await new Promise((r) => setTimeout(r, 25));
+
+  const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 待撤销排队" });
+  assert.equal(cancelTargetRes.status, 200);
+  const cancelTarget = (await cancelTargetRes.json()) as { userMessage: { id: string; status: string } };
+  assert.equal(cancelTarget.userMessage.status, "queued");
+
+  const jumpTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 待插队执行" });
+  assert.equal(jumpTargetRes.status, 200);
+  const jumpTarget = (await jumpTargetRes.json()) as { userMessage: { id: string; status: string } };
+  assert.equal(jumpTarget.userMessage.status, "queued");
+
+  const canceledRes = await req("POST", `/api/channels/${channel.id}/messages/${cancelTarget.userMessage.id}/cancel-queued`, {});
+  assert.equal(canceledRes.status, 200);
+  const canceledBody = (await canceledRes.json()) as { ok: boolean; draft: { text: string } };
+  assert.equal(canceledBody.draft.text, "@架构师 待撤销排队");
+
+  holdApiTurn = false;
+  const jumpedRes = await req("POST", `/api/channels/${channel.id}/messages/${jumpTarget.userMessage.id}/jump`, {});
+  assert.equal(jumpedRes.status, 200);
+  const jumpedBody = (await jumpedRes.json()) as { ok: boolean; jumped: boolean };
+  assert.equal(jumpedBody.jumped, true);
+  await new Promise((r) => setTimeout(r, 80));
 
   // 8. 压缩上下文 & 开启新对话 & 删除频道
   assert.equal((await req("POST", `/api/channels/${channel.id}/compact`, {})).status, 200);

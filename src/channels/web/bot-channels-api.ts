@@ -42,9 +42,11 @@ import {
   type BotChannelUser,
 } from "../../core/bot-channels.js";
 import {
+  cancelQueuedChannelMessage,
   channelBusyBotIds,
   channelPendingInteractions,
   compactChannelContext,
+  jumpChannelMessage,
   sendChannelMessage,
   stopChannelRuns,
 } from "../../core/bot-channel-orchestrator.js";
@@ -416,6 +418,30 @@ export async function handleBotChannelsApi(
         ...(replyToId ? { replyToId } : {}),
       });
       sendJson(res, 200, resData);
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/messages/:msgId/jump （打断并发送 / 插队）
+  const msgJumpMatch = /^messages\/([^/]+)\/jump$/.exec(sub);
+  if (msgJumpMatch && method === "POST") {
+    try {
+      const result = await jumpChannelMessage(user.id, channelId, decodeURIComponent(msgJumpMatch[1]!));
+      sendJson(res, 200, result);
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+
+  // POST /api/channels/:id/messages/:msgId/cancel-queued （撤销排队并回填编辑）
+  const msgCancelMatch = /^messages\/([^/]+)\/cancel-queued$/.exec(sub);
+  if (msgCancelMatch && method === "POST") {
+    try {
+      const draft = cancelQueuedChannelMessage(user.id, channelId, decodeURIComponent(msgCancelMatch[1]!));
+      sendJson(res, 200, { ok: true, draft });
     } catch (err) {
       mapErr(err);
     }

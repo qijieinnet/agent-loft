@@ -334,23 +334,6 @@
   margin: 2px 0;
 }
 
-/* 头像编辑（沿用 experts.css 的 .avatar-field / .avatar-preview 圆形预览风格） */
-.bot-avatar-editor {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.bot-avatar-editor .avatar-preview {
-  width: 48px;
-  height: 48px;
-  font-size: 22px;
-}
-.bot-avatar-editor .bot-emoji-input {
-  width: 110px;
-  flex: 0 0 auto;
-}
-
 /* 场景预设芯片：黑白克制风格 */
 .bot-presets {
   display: flex;

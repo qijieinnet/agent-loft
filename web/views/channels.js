@@ -28,8 +28,6 @@ import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 
 let showArchived = false;
 
-const ICONS = ["#", "🛠️", "🚀", "📊", "🧠", "📝", "🔍", "⚙️", "💬", "📦"];
-
 const C = {
   id: null,
   detail: null,
@@ -83,111 +81,31 @@ export function renderChannelBadge(ch, extraCls = "") {
 }
 
 /**
- * 频道图标 / 图片上传控件：
- * - 点击左侧圆角徽标或「上传图片」按钮上传本地图片（居中裁剪为 128×128 data URL）
- * - 支持输入任意 Emoji / 符号或点击预设图标快捷切换
+ * 频道图标上传控件（与专家设置一致：仅显示一个圆形按钮，未上传显示加号，上传后显示图片）
  */
 function createChannelIconControl({ icon: initialIcon = "#", avatar: initialAvatar = "", disabled = false } = {}) {
-  let iconVal = initialIcon || "#";
+  const iconVal = initialIcon || "#";
   let avatarVal = initialAvatar || "";
   let avatarDirty = false;
 
   const fileIn = h("input", {
     type: "file",
-    accept: "image/png,image/jpeg,image/webp,image/gif",
+    accept: "image/*",
     hidden: true,
     disabled,
   });
 
   const preview = h("button", {
     type: "button",
-    class: "ch-icon-preview",
-    title: disabled ? "频道图标" : "点击上传频道图标图片",
-    "aria-label": disabled ? "频道图标" : "点击上传频道图标图片",
+    class: "avatar-preview",
+    title: disabled ? "频道图标" : "上传图标",
+    "aria-label": disabled ? "频道图标" : "上传图标",
     disabled,
     onclick: () => fileIn.click(),
   });
 
-  const emojiIn = h("input", {
-    type: "text",
-    class: "ch-emoji-input",
-    maxlength: "4",
-    disabled,
-    placeholder: "图标/Emoji",
-    value: iconVal,
-    "aria-label": "自定义频道图标",
-  });
-
-  const uploadBtn = h(
-    "button",
-    {
-      type: "button",
-      class: "btn small",
-      disabled,
-      onclick: () => fileIn.click(),
-    },
-    "上传图片",
-  );
-
-  const clearImgBtn = h(
-    "button",
-    {
-      type: "button",
-      class: "btn ghost small",
-      disabled,
-      hidden: !avatarVal,
-      onclick: () => {
-        avatarVal = "";
-        avatarDirty = true;
-        paint();
-      },
-    },
-    "移除图片",
-  );
-
-  const presetRow = h("div", { class: "ch-icon-presets" });
-
   const paint = () => {
-    preview.classList.toggle("is-img", !!avatarVal);
-    if (avatarVal) {
-      fill(preview, h("img", { src: avatarVal, alt: "" }));
-    } else {
-      fill(preview, h("span", {}, iconVal || "#"));
-    }
-    clearImgBtn.hidden = !avatarVal || disabled;
-    uploadBtn.textContent = avatarVal ? "更换图片" : "上传图片";
-    fill(
-      presetRow,
-      ...ICONS.map((ic) =>
-        h(
-          "button",
-          {
-            type: "button",
-            class: `ch-icon-chip${!avatarVal && iconVal === ic ? " active" : ""}`,
-            disabled,
-            onclick: () => {
-              iconVal = ic;
-              emojiIn.value = ic;
-              if (avatarVal) {
-                avatarVal = "";
-                avatarDirty = true;
-              }
-              paint();
-            },
-          },
-          ic,
-        ),
-      ),
-    );
-  };
-
-  emojiIn.oninput = () => {
-    iconVal = emojiIn.value.trim() || "#";
-    if (avatarVal) {
-      avatarVal = "";
-      avatarDirty = true;
-    }
-    paint();
+    fill(preview, avatarVal ? h("img", { src: avatarVal, alt: "", draggable: "false" }) : icon("plus"));
   };
 
   fileIn.onchange = async () => {
@@ -206,13 +124,8 @@ function createChannelIconControl({ icon: initialIcon = "#", avatar: initialAvat
   paint();
 
   return {
-    el: h(
-      "div",
-      { class: "ch-icon-editor" },
-      h("div", { class: "ch-icon-editor-top" }, preview, emojiIn, uploadBtn, clearImgBtn, fileIn),
-      presetRow,
-    ),
-    getIcon: () => iconVal || "#",
+    el: h("div", { class: "avatar-field" }, preview, fileIn),
+    getIcon: () => iconVal,
     getAvatar: () => avatarVal,
     isAvatarDirty: () => avatarDirty,
   };
@@ -1060,6 +973,86 @@ function patchChannelAi(entry) {
   placeChildren(entry.root, [v.head, v.replyQuote, v.steps, v.body, v.atts, v.thinking, v.error, v.cancelled, v.actions]);
 }
 
+async function jumpQueuedChannelMessage(msgId, btn) {
+  if (!C.id || !msgId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(msgId)}/jump`, {
+      method: "POST",
+      body: {},
+    });
+    if (res?.message) toast(res.message);
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+async function cancelQueuedChannelMsg(m, btn) {
+  if (!C.id || !m?.id) return;
+  const sure = await confirmDialog({
+    title: "撤销排队并编辑这条消息？",
+    message: "这条消息会从排队中移出，文字会放回输入框，方便修改后重新发送。",
+    confirmText: "撤销并编辑",
+  });
+  if (!sure) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(m.id)}/cancel-queued`, {
+      method: "POST",
+      body: {},
+    });
+    const text = res?.draft?.text ?? m.text ?? "";
+    if (C.textareaEl && text) {
+      C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
+      autosizeChannelInput();
+      syncChannelSendBtn();
+      C.textareaEl.focus();
+    }
+    toast("已撤销排队，内容已放回输入框");
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+function renderChannelQueueNote(m) {
+  if (m.status === "cancelled") {
+    return h("div", { class: "queue-note dropped" }, "没有发出");
+  }
+  if (m.status !== "queued") return null;
+  const ch = C.detail?.channel;
+  const canCancel = !!(S.user?.id && (m.authorId === S.user.id || ch?.owner === S.user.id));
+  return h(
+    "div",
+    { class: "queue-note" },
+    h("span", { class: "shimmer" }, "排队中，等上一条回复完"),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "queue-jump",
+        title: "停掉正在进行的回复，马上处理这条",
+        onclick: (e) => void jumpQueuedChannelMessage(m.id, e.currentTarget),
+      },
+      "打断并发送",
+    ),
+    canCancel
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "icon-btn",
+            title: "撤销并编辑",
+            "aria-label": "撤销并编辑",
+            onclick: (e) => void cancelQueuedChannelMsg(m, e.currentTarget),
+          },
+          icon("undo"),
+        )
+      : null,
+  );
+}
+
 function buildMessageEntry(m) {
   if (m.status === "divider") {
     const root = h("div", { class: "ch-divider", "data-msg-id": m.id }, h("span", {}, m.text));
@@ -1082,14 +1075,16 @@ function buildMessageEntry(m) {
     const ch = C.detail?.channel;
     const showOrigin = !!(ch?.isShared || (m.authorId && S.user?.id && m.authorId !== S.user.id));
     const origin = showOrigin ? m.authorName : "";
+    const queued = m.status === "queued";
     const entry = { m, kind: "user", root: null, v: {}, bubble: null, clampWidth: 0, clampExpanded: false, clampButton: null };
     const bubble = m.text
       ? (entry.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, m.text))
       : null;
+    const queueNoteEl = renderChannelQueueNote(m);
     const actions = m.text
       ? h(
           "div",
-          { class: "user-actions" },
+          { class: "user-actions", hidden: queued },
           h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")),
         )
       : null;
@@ -1100,6 +1095,7 @@ function buildMessageEntry(m) {
       renderReplyQuote(m.replyToId, true),
       renderAttachmentList(m.attachments, { align: "end" }),
       bubble,
+      queueNoteEl,
       actions,
     );
     C.msgViews.set(m.id, entry);
@@ -1826,7 +1822,7 @@ function renderDrawerSettings() {
   return [
     h("div", { class: "ch-field" }, h("label", {}, "频道名称"), nameIn),
     h("div", { class: "ch-field" }, h("label", {}, "频道简介 / 称号"), titleIn),
-    h("div", { class: "ch-field" }, h("label", {}, "图标（点击预览图上传图片，或选预设/输入 Emoji）"), iconCtrl.el),
+    h("div", { class: "ch-field" }, h("label", {}, "图标"), iconCtrl.el),
     h("div", { class: "ch-field" }, h("label", {}, "频道专属指令"), instIn),
     h("div", { class: "ch-field" }, h("label", {}, "默认工作目录（点击选择）"), cwdCtrl.el),
     h("div", { class: "ch-field" }, h("label", {}, "共享目录列表（最多 8 个）"), foldersWrap),
@@ -2508,7 +2504,7 @@ export function openCreateChannelModal() {
     { class: "modal-body" },
     h("label", { class: "field" }, h("span", {}, "频道名称"), nameIn),
     h("label", { class: "field" }, h("span", {}, "频道简介"), titleIn),
-    h("div", { class: "field" }, h("span", {}, "图标（点击预览图上传图片，或选预设/输入 Emoji）"), iconCtrl.el),
+    h("div", { class: "field" }, h("span", {}, "图标"), iconCtrl.el),
     h("label", { class: "field" }, h("span", {}, "频道专属指令"), instIn),
     h("div", { class: "field" }, h("span", {}, "默认工作目录（可选）"), cwdCtrl.el),
     h("div", { class: "field" }, h("span", {}, "加入频道的 Bot（可多选）"), botChecks),
@@ -2569,6 +2565,8 @@ export function openCreateChannelModal() {
 /** 根据当前频道消息列表同步顶栏、输入槽与侧边栏的忙碌状态 */
 function syncChannelBusy() {
   const anyStreaming = C.messages.some((x) => x.status === "streaming");
+  const anyQueued = C.messages.some((x) => x.authorKind === "user" && x.status === "queued");
+  const isBusy = anyStreaming || anyQueued;
   const busyBotIds = [
     ...new Set(
       C.messages
@@ -2580,7 +2578,7 @@ function syncChannelBusy() {
   const prevSideBusy = !!sideCh?.busy;
 
   if (C.detail?.channel) {
-    C.detail.channel.busy = anyStreaming;
+    C.detail.channel.busy = isBusy;
     C.detail.channel.busyBotIds = busyBotIds;
     for (const b of C.detail.channel.bots ?? []) {
       b.busy = busyBotIds.includes(b.botId);
@@ -2591,12 +2589,12 @@ function syncChannelBusy() {
   }
 
   if (sideCh) {
-    sideCh.busy = anyStreaming;
+    sideCh.busy = isBusy;
     sideCh.busyBotIds = busyBotIds;
     for (const b of sideCh.bots ?? []) {
       b.busy = busyBotIds.includes(b.botId);
     }
-    if (prevSideBusy !== anyStreaming) scheduleSidebar();
+    if (prevSideBusy !== isBusy) scheduleSidebar();
   }
 }
 
@@ -2636,7 +2634,7 @@ export function onChannelWsEvent(msg) {
       }
       if (nextEntry.kind === "user") {
         clampChannelUsers([nextEntry]);
-        if (C.pinNext && (!S.user?.id || incoming.authorId === S.user.id)) {
+        if (!existing && C.pinNext && (!S.user?.id || incoming.authorId === S.user.id)) {
           C.pinNext = false;
           pinnedEl = nextEntry.root;
         }

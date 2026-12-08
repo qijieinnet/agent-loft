@@ -319,8 +319,13 @@
   color: var(--fg-soft);
 }
 
-.avatar-preview:hover {
+.avatar-preview:not(:disabled):hover {
   border-color: var(--fg-faint);
+}
+
+.avatar-preview:disabled {
+  cursor: default;
+  opacity: 0.7;
 }
 
 .avatar-preview img {

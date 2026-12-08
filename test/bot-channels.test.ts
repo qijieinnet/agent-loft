@@ -46,6 +46,7 @@ const {
 } = await import("../src/core/bot-channels.js");
 const {
   buildChannelTurnPrompt,
+  cancelQueuedChannelMessage,
   channelBusyBotIds,
   compactChannelContext,
   executeChannelAssign,
@@ -53,11 +54,13 @@ const {
   executeChannelTransfer,
   executeSendToChannel,
   fireChannelScheduledTask,
+  jumpChannelMessage,
   parseChannelMentions,
   resolveChannelRecipients,
   sendChannelMessage,
   startBotChannelOrchestrator,
   stopBotChannelOrchestrator,
+  stopChannelRuns,
 } = await import("../src/core/bot-channel-orchestrator.js");
 
 loadConfig();
@@ -68,8 +71,10 @@ fs.mkdirSync(projDir, { recursive: true });
 fs.mkdirSync(sharedDir, { recursive: true });
 saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot, sessionTtlMs: 1000 });
 
-// 注册可控的 Fake Claude 驱动，支持同步记录提示词并立即回包
+// 注册可控的 Fake Claude 驱动，支持同步记录提示词、按需挂起回包和响应中断
 const capturedPrompts: Array<{ cwd: string; text: string; extra?: string }> = [];
+let holdDriver = false;
+const heldTurns: Array<{ input: string; finish: () => void; interrupted: boolean }> = [];
 hub.registerDriver({
   id: "claude",
   label: "FakeClaude",
@@ -78,22 +83,50 @@ hub.registerDriver({
   stop: async () => {},
   createSession: (opts, events) => {
     const sid = `fake-sid-${Math.random().toString(36).slice(2, 8)}`;
+    let activeTurn: { input: string; finish: () => void; interrupted: boolean } | null = null;
     return {
       get sessionId() {
         return sid;
       },
       send(input) {
         capturedPrompts.push({ cwd: opts.cwd, text: input.text, ...(opts.memoPrompt ? { extra: opts.memoPrompt } : {}) });
-        setTimeout(() => {
+        const reply = `已收到并处理：${input.text.slice(-80)}`;
+        const complete = () => {
           events.onSessionId(sid);
           events.onTurnStart?.();
           events.onStep("thinking", "正在分析频道上下文");
-          const reply = `已收到并处理：${input.text.slice(-80)}`;
           events.onTextDelta(reply);
           events.onResult({ text: reply, durationMs: 12 });
-        }, 15);
+        };
+        if (holdDriver) {
+          const turn = {
+            input: input.text,
+            interrupted: false,
+            finish: () => {
+              if (turn.interrupted) return;
+              activeTurn = null;
+              complete();
+            },
+          };
+          activeTurn = turn;
+          heldTurns.push(turn);
+          setTimeout(() => {
+            if (turn.interrupted) return;
+            events.onSessionId(sid);
+            events.onTurnStart?.();
+            events.onTextDelta(`处理中:${input.text.slice(-20)}`);
+          }, 5);
+          return;
+        }
+        setTimeout(complete, 15);
       },
-      async interrupt() {},
+      async interrupt() {
+        if (activeTurn) {
+          activeTurn.interrupted = true;
+          activeTurn = null;
+          events.onError(new Error("interrupted"));
+        }
+      },
       async setModel() {},
       describeRuntime: async () => ({}),
       dispose: async () => {},
@@ -439,12 +472,12 @@ test("频道运行被中断或底层会话空闲时，自动结束流式状态�
   );
   const feCb = getChannelBot(ch.id, feBot.id)!;
 
-  // 1. 收到 turn_start 后进入 busy，随后收到 notice(interrupted) 应立即结束
+  // 1. 收到 turn_start 后进入 busy，随后收到 notice(interrupted) 应立即结束为 cancelled
   hub.emitEvent(feCb.convKey, { type: "turn_start" });
   assert.deepEqual(channelBusyBotIds(ch.id), [feBot.id]);
   hub.emitEvent(feCb.convKey, { type: "notice", text: "已中断。", interrupted: true });
   assert.deepEqual(channelBusyBotIds(ch.id), []);
-  assert.equal(listChannelMessages(ch.id).at(-1)?.status, "error");
+  assert.equal(listChannelMessages(ch.id).at(-1)?.status, "cancelled");
 
   // 2. 收到 turn_start 后进入 busy，随后底层直接发 state(busy: false) 也应兜底收尾
   hub.emitEvent(feCb.convKey, { type: "turn_start" });
@@ -454,5 +487,103 @@ test("频道运行被中断或底层会话空闲时，自动结束流式状态�
   assert.equal(listChannelMessages(ch.id).at(-1)?.status, "error");
 
   deleteBotChannel(alice.id, ch.id);
-  stopBotChannelOrchestrator();
+});
+
+test("无目录锁的频道连发消息按 Bot 串行排队不串流，支持打断并发送（插队）、撤销排队与停止取消", async () => {
+  // 故意不配 cwd，验证即使没有 workspace 锁，同一 Bot 连发也会按 convKey 严格串行排队
+  const ch = createBotChannel(
+    alice.id,
+    {
+      name: "无目录排队与插队频道",
+      botIds: [feBot.id],
+      leadBotId: feBot.id,
+    },
+    ["claude"],
+  );
+
+  const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!fn()) {
+      if (Date.now() - start > timeoutMs) throw new Error("等待条件超时");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  holdDriver = true;
+  heldTurns.length = 0;
+  try {
+    // 1. 连发两条消息：第一条立即执行，第二条进入 queued（不提前覆盖第一条，不产生 error）
+    const m1 = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "第一条任务" });
+    assert.equal(m1.userMessage.status, "completed");
+    await waitUntil(() => heldTurns.length === 1);
+
+    const m2 = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "第二条排队" });
+    assert.equal(m2.userMessage.status, "queued");
+    assert.deepEqual(channelBusyBotIds(ch.id), [feBot.id]);
+    assert.equal(listChannelMessages(ch.id).filter((m) => m.status === "error").length, 0, "连发绝不把前一条标为被覆盖错误");
+
+    // 放行第一条后，第二条自动出队转为 completed 并完成
+    holdDriver = false;
+    heldTurns.shift()!.finish();
+    await waitUntil(() => {
+      const msgs = listChannelMessages(ch.id);
+      const u2 = msgs.find((m) => m.id === m2.userMessage.id);
+      const b2 = msgs.find((m) => m.authorKind === "bot" && m.replyToId === m2.userMessage.id);
+      return u2?.status === "completed" && b2?.status === "completed";
+    });
+    assert.equal(listChannelMessages(ch.id).filter((m) => m.status === "error").length, 0);
+
+    // 2. 插队（打断并发送）与撤销排队：挂起 A，依次排队 B、C、D；撤销 D，插队 C -> A 被中止，C 先于 B 执行，B 紧随其后
+    holdDriver = true;
+    heldTurns.length = 0;
+    const msgA = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "任务A" });
+    await waitUntil(() => heldTurns.length === 1);
+    const msgB = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "任务B" });
+    const msgC = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "任务C插队" });
+    const msgD = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "任务D撤销" });
+    assert.equal(msgB.userMessage.status, "queued");
+    assert.equal(msgC.userMessage.status, "queued");
+    assert.equal(msgD.userMessage.status, "queued");
+
+    // 撤销 D：删除消息并返回原文草稿
+    const draftD = cancelQueuedChannelMessage(alice.id, ch.id, msgD.userMessage.id);
+    assert.equal(draftD.text, "任务D撤销");
+    assert.equal(listChannelMessages(ch.id).some((m) => m.id === msgD.userMessage.id), false);
+
+    // 插队 C：打断 A，立即执行 C，B 随后接着执行
+    holdDriver = false;
+    const jumped = await jumpChannelMessage(alice.id, ch.id, msgC.userMessage.id);
+    assert.equal(jumped.jumped, true);
+
+    await waitUntil(() => {
+      const msgs = listChannelMessages(ch.id);
+      const bC = msgs.find((m) => m.authorKind === "bot" && m.replyToId === msgC.userMessage.id);
+      const bB = msgs.find((m) => m.authorKind === "bot" && m.replyToId === msgB.userMessage.id);
+      return bC?.status === "completed" && bB?.status === "completed";
+    });
+
+    const finalMsgs = listChannelMessages(ch.id);
+    const botA = finalMsgs.find((m) => m.authorKind === "bot" && m.replyToId === msgA.userMessage.id);
+    const botC = finalMsgs.find((m) => m.authorKind === "bot" && m.replyToId === msgC.userMessage.id);
+    const botB = finalMsgs.find((m) => m.authorKind === "bot" && m.replyToId === msgB.userMessage.id);
+    assert.equal(botA?.status, "cancelled", "被打断的任务 A 应标记为 cancelled");
+    assert.ok(botC && botB && botC.seq < botB.seq, "插队的任务 C 必须先于仍在排队的任务 B 执行");
+
+    // 3. 手动停止：正在跑的标为 cancelled，排队中的用户消息也标为 cancelled（没有发出）
+    holdDriver = true;
+    heldTurns.length = 0;
+    await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "准备被停" });
+    await waitUntil(() => heldTurns.length === 1);
+    const queuedDropped = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "没来得及发" });
+    assert.equal(queuedDropped.userMessage.status, "queued");
+    stopChannelRuns(alice.id, ch.id);
+    const afterStop = listChannelMessages(ch.id).find((m) => m.id === queuedDropped.userMessage.id);
+    assert.equal(afterStop?.status, "cancelled");
+    assert.deepEqual(channelBusyBotIds(ch.id), []);
+  } finally {
+    holdDriver = false;
+    heldTurns.length = 0;
+    deleteBotChannel(alice.id, ch.id);
+    stopBotChannelOrchestrator();
+  }
 });

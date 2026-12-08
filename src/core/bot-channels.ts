@@ -77,7 +77,7 @@ export type BotChannelUser = {
 };
 
 export type BotChannelMessageKind = "user" | "bot" | "system" | "task";
-export type BotChannelMessageStatus = "streaming" | "completed" | "error" | "cancelled" | "divider";
+export type BotChannelMessageStatus = "queued" | "streaming" | "completed" | "error" | "cancelled" | "divider";
 
 export type BotChannelStep = {
   kind: string;
@@ -1260,6 +1260,13 @@ export function updateChannelMessage(
   const updated = getChannelMessage(id)!;
   if (opts.emit !== false) botChannelEvents.emit("message", existing.channelId, updated);
   return updated;
+}
+
+/** 服务重启后，把上次进程遗留的 queued / streaming 状态收尾，避免页面永久卡在排队或转圈 */
+export function cleanupStaleChannelMessages(): void {
+  const now = Date.now();
+  sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'queued'").run(now);
+  sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'streaming'").run(now);
 }
 
 export function deleteChannelMessage(actorId: string, channelId: string, messageId: string): boolean {
