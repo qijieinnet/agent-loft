@@ -11,7 +11,7 @@ const { loadConfig } = await import("../src/core/config.js");
 loadConfig();
 const { SESSIONS_DIR, AUTH_FILE, setModelRuntime, splitModelKey, nodeOk } = await import("../src/agents/pi/sdk.js");
 const { activeBranch, listSessionFiles, readHistoryFile, rewindParent, sessionFile, sessionTitleOf } = await import("../src/agents/pi/history.js");
-const { appendPrompt, buildPrompt, gateOf, mcpServers, PiSession } = await import("../src/agents/pi/session.js");
+const { appendPrompt, buildPrompt, gateOf, limitOpenAITools, mcpServers, PiSession } = await import("../src/agents/pi/session.js");
 const { PiDriver, parseJson } = await import("../src/agents/pi/driver.js");
 const { diagnose } = await import("../src/agents/pi/errors.js");
 const { stripContext } = await import("../src/core/expert-prompt.js");
@@ -50,7 +50,7 @@ test("授权：只读工具放行；计划模式拦改动；自动改文件只�
   assert.deepEqual(gateOf("mcp__unknown__x", {}, base), { ask: true, sessionable: true });
 });
 
-test("提示：计划模式的说明用户看不到；MCP 直接给模型；系统提示追加回复格式和记忆", () => {
+test("提示：计划模式的说明用户看不到；内置 MCP 直接给模型；系统提示追加回复格式和记忆", () => {
   const p = buildPrompt({ text: "看看", attachments: [] }, false, true);
   assert.match(p.text, /exit_plan_mode/);
   assert.equal(stripContext(p.text), "看看");
@@ -62,6 +62,24 @@ test("提示：计划模式的说明用户看不到；MCP 直接给模型；系�
     assert.equal((entry.config as { timeout?: number }).timeout, 120 * 60, `${name} 应配置 120 分钟超时`);
   }
   assert.match(appendPrompt({ cwd: "/w", uploadsDir: "/u", memory: { userId: "u1", prompt: "记得他叫阿杰" } }), /记得他叫阿杰/);
+});
+
+test("OpenAI 请求里的 166 个工具压到 128 个，保留内置工具和最近加载的 MCP", () => {
+  const pinned = [{ name: "tool_search" }, { function: { name: "mcp__agent_loft_memory__search_memory" } }];
+  const external = Array.from({ length: 164 }, (_, i) => ({ name: `mcp__fixture__tool_${i}` }));
+  const payload = { tools: [...pinned, ...external], model: "gpt-6.2-sol" };
+  const expected = { ...payload, tools: [...pinned, ...external.slice(-126)] };
+  const evicted = new Set(external.slice(0, 38).map(({ name }) => name));
+  assert.deepEqual(limitOpenAITools("openai-responses", payload), { payload: expected, evicted });
+  assert.deepEqual(limitOpenAITools("openai-completions", payload), { payload: expected, evicted });
+  assert.equal(limitOpenAITools("google-generative-ai", payload), undefined);
+  assert.equal(limitOpenAITools("openai-responses", expected), undefined);
+
+  const reloaded = external[0]!;
+  const activeTools = [...external.slice(1), reloaded].map(({ name }) => name);
+  const limited = limitOpenAITools("openai-responses", payload, activeTools);
+  assert.deepEqual(limited?.payload.tools, [...pinned, reloaded, ...external.slice(-125)]);
+  assert.equal(limited?.evicted.has(reloaded.name), false);
 });
 
 test("报错翻译 / 后台调用抠 JSON", () => {
@@ -130,6 +148,74 @@ test("回退：保留到指定用户消息的上一条；第一条返回 null", 
 });
 
 // ---------- 用假模型跑真实的 SDK 会话 ----------
+
+test("大型个人 MCP 按需加载，搜索和调用保留各自的授权行为", { timeout: 15000 }, async (t) => {
+  const { pi, ai } = await (await import("../src/agents/pi/sdk.js")).loadSdk().catch((err) => {
+    t.skip(`pi SDK 加载不了：${err.message}`);
+    return { pi: null, ai: null };
+  });
+  if (!pi || !ai) return;
+  const cwd = fs.mkdtempSync(path.join(home, "loft-pi-mcp-"));
+  const runtime = await pi.ModelRuntime.create({ authPath: path.join(cwd, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const faux = ai.fauxProvider({ provider: "faux-mcp", models: [{ id: "m1" }] });
+  runtime.registerNativeProvider(faux.provider);
+  await runtime.setRuntimeApiKey("faux-mcp", "test");
+  setModelRuntime(runtime);
+  const server = `
+    const lines = require("node:readline").createInterface({ input: process.stdin });
+    setTimeout(() => process.exit(), 8000).unref();
+    const tools = Array.from({length: 166}, (_, index) => ({
+      name: "probe_" + (index + 1), description: "Fixture tool", inputSchema: {type: "object"},
+    }));
+    lines.on("line", (line) => {
+      const {id, method, params} = JSON.parse(line);
+      if (id === undefined) return;
+      let result;
+      if (method === "initialize") result = {protocolVersion: params.protocolVersion, capabilities: {tools: {}}, serverInfo: {name: "fixture", version: "1"}};
+      if (method === "tools/list") result = {tools};
+      if (method === "tools/call") result = {content: [{type: "text", text: "called " + params.name}]};
+      process.stdout.write(JSON.stringify({jsonrpc: "2.0", id, result}) + "\\n");
+      if (method === "tools/call") setTimeout(() => process.exit(), 500).unref();
+    });`;
+  const toolName = "mcp__fixture__probe_166";
+  let activeTools = (): string[] => [];
+  faux.setResponses([
+    () => {
+      const names = activeTools();
+      assert.ok(names.includes("tool_search"), `实际工具：${names.join(", ")}`);
+      assert.ok(!names.some((name) => name.startsWith("mcp__fixture__")));
+      return ai.fauxAssistantMessage([ai.fauxToolCall("tool_search", { query: "probe_166", limit: 1 })], { stopReason: "toolUse" });
+    },
+    () => {
+      assert.deepEqual(activeTools().filter((name) => name.startsWith("mcp__fixture__")), [toolName]);
+      return ai.fauxAssistantMessage([ai.fauxToolCall(toolName, {})], { stopReason: "toolUse" });
+    },
+    (ctx) => {
+      assert.match(JSON.stringify(ctx.messages.at(-1)), /called probe_166/);
+      return ai.fauxAssistantMessage("工具可用");
+    },
+  ]);
+  const asked: string[] = [];
+  let resolveResult!: (value: string) => void;
+  let rejectResult!: (error: unknown) => void;
+  const result = new Promise<string>((resolve, reject) => { resolveResult = resolve; rejectResult = reject; });
+  const session = new PiSession(
+    { cwd, uploadsDir: cwd, model: "faux-mcp/m1", permission: "ask", builtinMcp: { mcp: { fixture: { type: "stdio", command: process.execPath, args: ["-e", server], env: {} } }, askMcp: ["fixture"], machineMcp: [], inheritMachine: false } },
+    { onStep() {}, onTextDelta() {}, onText() {}, onSessionId() {}, onResult: (value: { text: string }) => resolveResult(value.text), onError: rejectResult } as never,
+    (async (spec: { title: string }) => {
+      asked.push(spec.title);
+      return { settlement: "allow-once", answers: {} };
+    }) as never,
+    (sdkSession, active) => { if (active) activeTools = () => sdkSession.getActiveToolNames(); },
+  );
+  try {
+    session.send({ text: "调用测试工具", attachments: [] });
+    assert.equal(await result, "工具可用");
+    assert.deepEqual(asked, [`需要授权：${toolName}`]);
+  } finally {
+    await session.dispose();
+  }
+});
 
 test("端到端：流式回复、授权卡（拒绝写文件）、锚点、恢复、分叉", async (t) => {
   const { pi, ai } = await (await import("../src/agents/pi/sdk.js")).loadSdk().catch((err) => {

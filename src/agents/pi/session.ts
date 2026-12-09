@@ -5,7 +5,7 @@
 // 计划模式、提问卡 pi 也没有，用两个自定义工具补上：exit_plan_mode（交方案给用户批）、ask_user（问用户）。
 //
 // 消息先留在本地排队，上一轮跑完才交给 pi（prompt() 跑完一整轮才返回）—— 停止时排着的能一起丢掉。
-// 记忆 / 定时任务 / 技能 MCP 和个人 MCP 交给 pi 自带的 MCP 扩展连（stdio / HTTP），工具直接给模型。
+// 内置 MCP 直接给模型，个人 MCP 由 pi 的 tool_search 按需加载。
 // 凭据、会话记录都在 data/pi/ 下（见 sdk.ts），不读机器上的 ~/.pi；项目里的 .pi/ 扩展一律不加载（会执行代码）。
 import fs from "node:fs";
 import path from "node:path";
@@ -40,16 +40,19 @@ import { AGENT_DIR, availableModels, findModel, loadSdk, modelKey, modelRuntime,
 
 
 /** 只读、不会改东西的内置工具：任何级别都直接放行 */
-const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const TOOL_SEARCH = "tool_search";
+const READ_TOOLS = new Set(["read", "grep", "find", "ls", TOOL_SEARCH]);
+const OPENAI_TOOL_LIMIT = 128;
+const OPENAI_TOOL_APIS = new Set(["openai-responses", "openai-codex-responses", "openai-completions"]);
 /** 改文件的内置工具：「自动改文件」级别下，改的是工作目录（或附件目录）里的文件就不问 */
 const EDIT_TOOLS = new Set(["edit", "write"]);
 /**
  * 给 pi 的工具白名单：内置的 7 个（按专家的文件权限给）、两个补上的、所有 MCP 工具。
  * 不给 access（内置的 pi）就是全部：能跑命令
  */
-export function toolsFor(access?: ExpertAccess): string[] {
+export function toolsFor(access?: ExpertAccess, discoverMcp = false): string[] {
   const rank = access ? ACCESS_LEVELS.indexOf(access) : ACCESS_LEVELS.length - 1;
-  return [...(rank >= 1 ? ["read", "grep", "find", "ls"] : []), ...(rank >= 2 ? ["edit", "write"] : []), ...(rank >= 3 ? ["bash"] : []), ASK_TOOL, PLAN_TOOL, "mcp__*"];
+  return [...(rank >= 1 ? ["read", "grep", "find", "ls"] : []), ...(rank >= 2 ? ["edit", "write"] : []), ...(rank >= 3 ? ["bash"] : []), ASK_TOOL, PLAN_TOOL, ...(discoverMcp ? [TOOL_SEARCH] : []), "mcp__*"];
 }
 
 /** 这个会话的个人 MCP：自定义专家用专家选的，内置的 pi 用设置 → Agent 里选的 */
@@ -59,6 +62,31 @@ export function userMcp(opts: Pick<SessionOptions, "expert" | "builtinMcp">): { 
 }
 
 const AGENT_LOFT_MCP = new Set([MEMORY_MCP_NAME, TASKS_MCP_NAME, SKILLS_MCP_NAME, MEMOS_MCP_NAME]);
+
+/** 长会话反复发现工具、或恢复旧分支时，仍要遵守 OpenAI 的请求上限。 */
+export function limitOpenAITools(api: string | undefined, payload: unknown, activeTools: readonly string[] = []) {
+  if (!api || !OPENAI_TOOL_APIS.has(api) || !payload || typeof payload !== "object" || !("tools" in payload)) return;
+  const tools = payload.tools;
+  if (!Array.isArray(tools) || tools.length <= OPENAI_TOOL_LIMIT) return;
+  const pinned: unknown[] = [];
+  const external: { name: string; tool: unknown }[] = [];
+  for (const tool of tools) {
+    const name = tool?.name ?? tool?.function?.name;
+    const server = typeof name === "string" ? /^mcp__(.+?)__/.exec(name)?.[1] : undefined;
+    if (server && !AGENT_LOFT_MCP.has(server)) external.push({ name, tool });
+    else pinned.push(tool);
+  }
+  // 保留常用工具，并优先留下最近通过 tool_search 加载的个人 MCP 工具。
+  // 同一轮移出并重新加载时，Pi 的历史请求仍可能保留原声明顺序。
+  const activeOrder = new Map(activeTools.map((name, index) => [name, index]));
+  const newestFirst = external.slice().reverse().sort((a, b) => (activeOrder.get(b.name) ?? -1) - (activeOrder.get(a.name) ?? -1));
+  const remaining = Math.max(0, OPENAI_TOOL_LIMIT - pinned.length);
+  const evicted = new Set(newestFirst.slice(remaining).map(({ name }) => name));
+  return {
+    payload: { ...payload, tools: [...pinned.slice(0, OPENAI_TOOL_LIMIT), ...external.filter(({ name }) => !evicted.has(name)).map(({ tool }) => tool)] },
+    evicted,
+  };
+}
 
 const PLAN_LINES = [
   "## 计划模式",
@@ -171,11 +199,11 @@ export function appendPrompt(opts: SessionOptions): string {
 
 type McpEntry = { name: string; config: Record<string, unknown>; source: string; scope: "extension" };
 
-/** 要挂的 MCP：个人 MCP + 记忆 / 定时任务 / 技能。工具都直接声明给模型（exposure: direct） */
+/** 个人 MCP 按需加载，内置 MCP 继续直接声明。 */
 export function mcpServers(opts: SessionOptions): McpEntry[] {
   const out: McpEntry[] = [];
-  const add = (name: string, spec: object) => out.push({ name, config: { ...spec, exposure: "direct" }, source: "agent-loft", scope: "extension" });
-  for (const [name, spec] of Object.entries(userMcp(opts)?.mcp ?? {})) add(name, spec);
+  const add = (name: string, spec: object, exposure: "direct" | "deferred" = "direct") => out.push({ name, config: { ...spec, exposure }, source: "agent-loft", scope: "extension" });
+  for (const [name, spec] of Object.entries(userMcp(opts)?.mcp ?? {})) add(name, spec, "deferred");
   const memory = opts.memory;
   if (memory) add(MEMORY_MCP_NAME, { type: "stdio", ...memoryMcpSpawn(memory.userId, "pi", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) });
   if (opts.tasks) {
@@ -276,6 +304,7 @@ export class PiSession implements AgentSession {
     const machine = !expert && (!this.opts.skills || (this.opts.skills.admin && this.opts.skills.machineSkills !== false));
     const prompt = promptParts(this.opts);
     const servers = mcpServers(this.opts);
+    const discoverMcp = servers.some((server) => server.config.exposure === "deferred");
     const resourceLoader = new pi.DefaultResourceLoader({
       cwd,
       agentDir: AGENT_DIR,
@@ -283,7 +312,16 @@ export class PiSession implements AgentSession {
       extensionFactories: [
         { name: "agent-loft-gate", factory: (api: ExtensionAPI) => {
             api.on("tool_call", (e) => this.onToolCall(e.toolName, e.input as Record<string, unknown>));
+            api.on("before_provider_request", (e, ctx) => {
+              const activeTools = api.getActiveTools();
+              const limited = limitOpenAITools(ctx.model?.api, e.payload, activeTools);
+              if (!limited) return;
+              // 同步取消激活，后续才能通过 tool_search 重新加载被移出的工具。
+              if (limited.evicted.size) api.setActiveTools(activeTools.filter((name) => !limited.evicted.has(name)));
+              return limited.payload;
+            });
           } },
+        ...(discoverMcp ? [{ name: "tool-search", factory: pi.createToolSearchExtension() }] : []),
         ...(servers.length ? [{ name: "mcp", factory: pi.createMcpExtension({ loadConfig: () => ({ servers: servers as never, errors: [] }), logPath: path.join(AGENT_DIR, "mcp.log") }) }] : []),
       ],
       noSkills: !machine,
@@ -310,7 +348,7 @@ export class PiSession implements AgentSession {
       settingsManager,
       resourceLoader,
       sessionManager,
-      tools: toolsFor(expert?.access),
+      tools: toolsFor(expert?.access, discoverMcp),
       customTools,
     });
     if (this.disposed) {
