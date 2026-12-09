@@ -88,6 +88,7 @@ function agentHealthSection(engine) {
   const recheck = h("button", { type: "button", class: "btn small", onclick: () => load(true) }, "重新检查");
   const box = h("section", { class: "section", "aria-label": "运行环境" },
     h("h4", {}, "运行环境", h("span", { class: "grow" }), recheck), details);
+  let cliUpdates;
   let sequence = 0;
   const load = async (refresh) => {
     const current = ++sequence;
@@ -103,6 +104,14 @@ function agentHealthSection(engine) {
       if (current === sequence) recheck.disabled = false;
     }
     if (current !== sequence) return;
+    if (!packages) {
+      const installed = data.agents.some(a => a.id === engine && a.installed);
+      if (!installed || refresh) { cliUpdates?.box.remove(); cliUpdates = null; }
+      if (installed && !cliUpdates && box.isConnected) {
+        cliUpdates = enginePackagesSection(engine, () => load(true), true);
+        box.append(cliUpdates.box);
+      }
+    }
     // 体检结果顺手同步到新对话的 agent 列表：刚装好 / 登录好的立刻能选，不行的立刻消失
     for (const a of data.agents) {
       const known = S.agents.find((x) => x.id === a.id);
@@ -418,8 +427,8 @@ function engineOptions(cfg, engine, panel, config) {
       const checklist = modelChecklist(fresh, selected);
       models.el.replaceWith(checklist.el);
       models = checklist;
-      void health.refresh();
     }
+    if (saved && previousPath !== cfg.agents[engine].path) void health.refresh();
     return saved;
   }
   return { health, save };

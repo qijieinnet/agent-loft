@@ -1,6 +1,6 @@
 import { fill, h, icon, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { clockTime, serverNow, setServerTime, tidyFooter } from "../lib/time.js";
+import { serverNow, setServerTime } from "../lib/time.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
@@ -10,11 +10,13 @@ import { insertCard, renderInteraction, upsertInteraction } from "./interaction.
 import { renderChips, setBusy, updateSendBtn } from "./composer.js";
 import { renderScheduled } from "./schedule.js";
 import { changeCwd, doAction, forkConversation } from "./conv-actions.js";
+import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
 import { scheduleNav } from "./msg-nav.js";
 import { linkReplyFiles } from "./file-preview.js";
 import { setTodos } from "./todos.js";
 import { expertIcon, findExpert, setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
+import { renderReplyActions } from "./reply-actions.js";
 import { saveMessageToMemo } from "./memo-chat-bridge.js";
 import { confirmDialog } from "../lib/overlay.js";
 import {
@@ -240,24 +242,25 @@ export async function openConversation(key) {
   renderTopbar();
   renderSidebar();
   fill(ui.msgInner, h("div", { class: "empty" }, starsLoader("lg")));
+  const historyUrl = `/api/conversations/${encodeURIComponent(key)}/history?limit=40`;
   let data;
   for (let attempt = 0; ; attempt++) {
     try {
-      data = await api(`/api/conversations/${encodeURIComponent(key)}/history`);
+      data = await api(historyUrl);
       break;
     } catch (err) {
-      if (token !== S.loadToken) return;
+      if (token !== S.loadToken || S.current !== key || S.view) return;
       // 503 = 会话正忙着变化，服务端拿不到一致的快照：等一下再拉
       if (err.status === 503 && attempt < 10) {
         await new Promise((r) => setTimeout(r, 500 + attempt * 300));
-        if (token !== S.loadToken) return;
+        if (token !== S.loadToken || S.current !== key || S.view) return;
         continue;
       }
       fill(ui.msgInner, h("div", { class: "empty" }, err.message));
       return;
     }
   }
-  if (token !== S.loadToken) return; // 期间又切到别的会话了
+  if (token !== S.loadToken || S.current !== key || S.view) return; // 期间又切到别的会话了
   // 侧栏分页：打开的可能是还没拉到的那条（通知、地址里带的），拿到了就补进侧栏
   const known = S.convs.has(key);
   S.convs.set(key, data.info);
@@ -272,8 +275,8 @@ export async function openConversation(key) {
   S.turnAi = null;
   turnStartAt = null;
   ui.pinEl = null;
-  fill(ui.msgInner, );
-  // 历史一次性加进来，最后再统一排版，免得每加一条就强制排版一次
+  fill(ui.msgInner);
+  // 历史按页批量渲染，实时事件仍按原顺序重放。
   bulk = true;
   try {
     let todos = null;
@@ -281,12 +284,34 @@ export async function openConversation(key) {
       // 面板只属于最后一轮；提问卡切开的多段回复仍算同一轮。
       if (m.role === "user") todos = null;
       else if (m.todos) todos = m.todos;
-      if (m.role === "user") addItem({ type: "user", text: m.text, files: m.attachments ?? [], origin: null, anchor: m.anchor });
-      else if (m.role === "question") addItem({ type: "ix", id: m.question.id, ix: historyQuestion(key, m) });
-      else addItem({ type: "ai", steps: m.steps ?? [], committed: m.text, partial: "", done: true, footer: m.footer, changes: m.changes, at: m.ts, anchor: m.anchor, segment: m.segment });
+      const item = historyItem(key, m);
+      item.el = renderItem(item);
+      ui.msgInner.append(item.el);
+      S.items.push(item);
     }
     // 进行中这一轮的清单由下面重放 todos 事件恢复。
-    setTodos(todos);
+    setTodos("todos" in data ? data.todos : todos);
+    if (data.before) {
+      let before = data.before;
+      const button = earlierMessagesButton(ui.messages, {
+        isCurrent: () => S.current === key && token === S.loadToken && !S.view,
+        stopFollowing: userScrolled,
+        read: () => api(historyUrl + "&before=" + encodeURIComponent(before)),
+        reload: () => openConversation(key),
+        insert(page, btn) {
+          const items = page.messages.map(m => historyItem(key, m));
+          for (const item of items) item.el = renderItem(item);
+          S.items.unshift(...items);
+          btn.after(...items.map(it => it.el));
+          clampLongUsers(items);
+          markLatestAi();
+          scheduleNav();
+          before = page.before;
+          return !!before;
+        },
+      });
+      ui.msgInner.prepend(button);
+    }
     S.seq.set(key, 0);
     // 进行中这一轮弹过的卡（含已处理的）：重放到 ix 事件时放回原位
     replayCards = new Map((data.interactions ?? []).map((ix) => [ix.id, ix]));
@@ -326,6 +351,12 @@ export async function openConversation(key) {
 
 /** 打开会话、重放进行中这一轮时，ix 事件对应的卡片内容（见 openConversation） */
 let replayCards = new Map();
+
+function historyItem(key, m) {
+  if (m.role === "user") return { type: "user", text: m.text, files: m.attachments ?? [], origin: null, anchor: m.anchor };
+  if (m.role === "question") return { type: "ix", id: m.question.id, ix: historyQuestion(key, m) };
+  return { type: "ai", steps: m.steps ?? [], committed: m.text, partial: "", done: true, footer: m.footer, changes: m.changes, at: m.ts, anchor: m.anchor, segment: m.segment };
+}
 
 /** 会话记录里还原出来的提问（问了什么、你怎么答的）→ 画成一张已处理的提问卡 */
 function historyQuestion(key, m) {
@@ -423,6 +454,7 @@ export function bindScrollWatch() {
   m.addEventListener("keydown", (e) => {
     if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(e.key)) userScrolled();
   });
+  watchEarlierMessages(m, ui.msgInner, () => ui.follow || !!S.view);
   m.addEventListener("scroll", updateToBottomBtn, { passive: true });
   // 触屏点消息才展开操作栏；点其它消息或空白处收起，链接、按钮和选中文字保持原来的行为。
   document.addEventListener("click", (e) => {
@@ -703,20 +735,10 @@ function patchAi(item) {
 }
 
 function renderAiActions(item, body) {
-  return item.done && !item.segment && (body || item.footer)
-    ? h(
-        "div",
-        { class: "ai-actions" },
-        body ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(body) }, icon("copy")) : null,
-        body ? h("button", { class: "icon-btn", title: "保存到备忘录", onclick: () => void saveMessageToMemo(body) }, icon("notebook")) : null,
-        item.anchor && S.convs.get(S.current)?.canFork
-          ? h("button", { class: "icon-btn", title: "从这里分叉成新对话", onclick: () => forkConversation(item.anchor) }, icon("fork"))
-          : null,
-        item.footer || item.at
-          ? h("span", { class: "footer-note" }, [item.at ? clockTime(item.at) : "", tidyFooter(item.footer)].filter(Boolean).join("　"))
-          : null,
-      )
-    : null;
+  if (!item.done || item.segment || !(body || item.footer)) return null;
+  const key = S.current;
+  const fork = item.anchor && S.convs.get(key)?.canFork ? () => forkConversation(item.anchor, key) : null;
+  return renderReplyActions(body, item.at, item.footer, fork);
 }
 
 /**

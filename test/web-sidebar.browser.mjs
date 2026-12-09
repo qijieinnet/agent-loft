@@ -219,7 +219,7 @@ test("触屏头像单击查看信息，双击沿用当前配置打开新会话",
     requests.push(route.request().postDataJSON());
     await route.fulfill({ json: created });
   });
-  await page.route("**/api/conversations/web%3Anew/history", (route) => route.fulfill({
+  await page.route("**/api/conversations/web%3Anew/history?limit=40", (route) => route.fulfill({
     json: { info: created, allowedAgents: [], messages: [], live: [], pending: [], seq: 0 },
   }));
 
@@ -1624,15 +1624,28 @@ for (const mobile of [false, true]) {
       assert.equal(box.x, 0);
       assert.equal(box.width, viewport.width);
       assert.equal(box.y + box.height, viewport.height);
-      await page.evaluate(() => document.documentElement.style.setProperty("--kb-inset", "300px"));
-      const keyboardBox = await panel.boundingBox();
-      assert.equal(keyboardBox.y + keyboardBox.height, viewport.height - 300);
-      await page.evaluate(() => document.documentElement.style.removeProperty("--kb-inset"));
+      // Read the simulated inset in the same frame, before visualViewport sync restores the real one.
+      const keyboardBottom = await panel.evaluate((el) => {
+        el.style.setProperty("--kb-inset", "300px");
+        const bottom = el.getBoundingClientRect().bottom;
+        el.style.removeProperty("--kb-inset");
+        return bottom;
+      });
+      assert.equal(keyboardBottom, viewport.height - 300);
     }
     await name.fill("瓦力助手");
     await save.click();
     await save.waitFor({ state: "hidden" });
     assert.deepEqual(patch, { name: "瓦力助手", description: "生活助手" });
+    await page.route("**/api/agents/defaults", route => route.fulfill({ json: { skills: [], mcp: [{ id: "notes", name: "笔记服务" }] } }));
+    await panel.getByRole("button", { name: /引擎与工具/ }).click();
+    await panel.getByLabel("工具加载方式").selectOption("custom");
+    await panel.getByLabel("笔记服务").check();
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.equal(patch.engine, "codex");
+    assert.deepEqual(patch.tools, { skills: [], mcp: ["notes"] });
+    await panel.getByRole("button", { name: "返回设置" }).click();
     await panel.getByRole("button", { name: /后台巡检/ }).click();
     await panel.getByLabel(/启用周期自主巡检/).check();
     await panel.getByLabel(/巡检间隔/).fill("90");
@@ -1681,5 +1694,88 @@ for (const mobile of [false, true]) {
     await page.getByRole("button", { name: "频道设置", exact: true }).click();
     assert.equal(await panel.getByLabel("频道名称").isDisabled(), true);
     assert.equal(await panel.getByRole("button", { name: "删除频道" }).count(), 0);
+  });
+}
+
+for (const mobile of [false, true]) {
+  test(`新建 Bot 和频道共用分组抽屉 · ${mobile ? "手机" : "桌面"}`, async (t) => {
+    const bots = [{ id: "one", name: "瓦力" }, { id: "two", name: "伊娃" }];
+    const { page } = await fixture(t, { mobile, bootstrap: {
+      agents: [{ id: "codex", label: "Codex", enabled: true, available: true }], personalBots: bots,
+    } });
+    page.setDefaultTimeout(6000);
+    const posts = [];
+    let failChannel = true;
+    const channel = { id: "created", name: "开发协作", icon: "#", isOwner: true, bots: [], botCount: 0, userCount: 1 };
+    await page.route("**/api/bots", (route) => {
+      if (route.request().method() !== "POST") return route.fulfill({ json: { bots } });
+      posts.push(route.request().postDataJSON());
+      return route.fulfill({ json: { bot: { name: "代码巡检员", defaultConvKey: "web:1" } } });
+    });
+    await page.route("**/api/channels", (route) => {
+      if (route.request().method() !== "POST") return route.fulfill({ json: { channels: [channel] } });
+      if (failChannel) return route.fulfill({ status: 500, json: { error: "创建频道失败" } });
+      posts.push(route.request().postDataJSON());
+      return route.fulfill({ json: { channel } });
+    });
+    await page.route("**/api/channels/created", (route) => route.fulfill({ json: { channel, messages: [], pending: [] } }));
+    await page.route("**/api/agents/defaults", route => route.fulfill({ json: {
+      skills: [{ id: "s_bot", name: "笔记整理" }], mcp: [{ id: "m_bot", name: "查询资料" }],
+    } }));
+    const open = async (label) => {
+      if (!mobile) await page.locator(".bot-group-row").hover();
+      await page.getByRole("button", { name: "新建 Bot 或频道" }).click();
+      await page.getByRole("button", { name: label, exact: true }).click();
+    };
+    await open("新建 Bot");
+    const panel = page.getByRole("dialog");
+    const box = await panel.boundingBox();
+    assert.equal(box.x + box.width, page.viewportSize().width);
+    assert.equal(box.y + box.height, page.viewportSize().height);
+    assert.ok(mobile ? box.x === 0 && box.y > 0 : box.x > 0 && box.y === 0);
+    await panel.getByRole("button", { name: /引擎与人设/ }).click();
+    await panel.getByRole("button", { name: /代码巡检员/ }).click();
+    await panel.getByLabel(/设为主 Bot/).check();
+    await panel.getByRole("button", { name: "返回新建" }).click();
+    assert.equal(await panel.getByLabel("Bot 名称").inputValue(), "代码巡检员");
+    await panel.getByRole("button", { name: /加载工具/ }).click();
+    await panel.getByLabel("工具加载方式").selectOption("custom");
+    await panel.getByLabel("笔记整理").check();
+    await panel.getByLabel("查询资料").check();
+    await panel.getByRole("button", { name: "返回新建" }).click();
+    await panel.getByRole("button", { name: /工作目录/ }).click();
+    await panel.getByRole("button", { name: /点击选择/ }).click();
+    await page.getByRole("button", { name: "使用此目录" }).click();
+    await panel.getByRole("button", { name: "返回新建" }).click();
+    await panel.getByRole("button", { name: "关闭" }).click();
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await panel.getByRole("button", { name: "创建 Bot", exact: true }).click();
+    await panel.waitFor({ state: "hidden" });
+    assert.equal(posts[0].isPrimary, true);
+    assert.equal(posts[0].engine, "codex");
+    assert.deepEqual(posts[0].tools, { skills: ["s_bot"], mcp: ["m_bot"] });
+    assert.equal(posts[0].cwd, "/workspace");
+    assert.match(posts[0].soul, /代码巡检员/);
+    if (mobile) await page.locator(".topbar .menu-btn").click();
+
+    await open("新建频道");
+    await panel.getByRole("button", { name: "创建频道" }).click();
+    assert.equal(await panel.getByLabel("频道名称", { exact: true }).evaluate((el) => el.validity.valueMissing), true);
+    await panel.getByLabel("频道名称", { exact: true }).fill(channel.name);
+    await panel.getByRole("button", { name: /成员 Bot/ }).click();
+    await panel.getByLabel("伊娃").check();
+    await panel.getByLabel(/频道负责人/).selectOption("two");
+    await panel.getByRole("button", { name: "返回新建" }).click();
+    await panel.getByRole("button", { name: /协作规则/ }).click();
+    await panel.getByLabel(/启用多 Bot 智能路由/).uncheck();
+    await panel.getByLabel("频道专属指令").fill("先检查测试");
+    await panel.getByRole("button", { name: "返回新建" }).click();
+    await panel.getByRole("button", { name: "创建频道" }).click();
+    await page.getByText("创建频道失败", { exact: true }).waitFor();
+    failChannel = false;
+    await panel.getByRole("button", { name: "创建频道" }).click();
+    await page.waitForURL("**/#channel/created");
+    assert.deepEqual(posts[1], { name: channel.name, title: "", instructions: "先检查测试", icon: "#",
+      botIds: ["one", "two"], leadBotId: "two", isolated: true, autoRoute: false });
   });
 }

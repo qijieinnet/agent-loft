@@ -240,11 +240,6 @@
 }
 
 /* 频道时间线（直接复用 .messages / .messages-inner 居中布局、顶栏淡出留白与滚动条体验） */
-.ch-load-more {
-  align-self: center;
-  margin-bottom: 6px;
-}
-
 .ch-empty .ch-badge.lg {
   width: 48px;
   height: 48px;

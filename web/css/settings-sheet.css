@@ -190,7 +190,37 @@
   .sheet-form :is(.ch-check, .check) > input[type="checkbox"] { appearance: auto; }
   .sheet-form :is(.ch-check, .check) > input::before { content: none; }
 }
+/* A creation draft can open from any sidebar, above the current view and below the directory picker. */
+.sheet-create-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 36;
+  display: flex;
+  justify-content: flex-end;
+}
+.sheet-create-layer > .sheet-backdrop {
+  display: block;
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 18%);
+}
+.sheet-create-layer > .settings-sheet { position: relative; }
+.sheet-create-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 0;
+}
+.sheet-create-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 18px max(12px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+}
+.sheet-create-foot .btn { min-height: 42px; border-radius: 999px; padding-inline: 20px; }
 @media (max-width: 768px) {
+  .sheet-create-layer > .settings-sheet { position: fixed; }
   .sheet-backdrop:has(+ .settings-sheet:not([hidden])) {
     display: block;
     position: fixed;

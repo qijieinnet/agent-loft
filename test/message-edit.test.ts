@@ -166,6 +166,35 @@ test("消息编辑：队列撤销、回退、附件回填和账号隔离", { tim
     assert.equal(old.disposed, false); assert.deepEqual(old.pending, []);
     old.finish(); assert.equal(hub.isBusy(key), false);
   });
+  await t.test("历史分页保留完整清单、权限边界和稳定的向前游标", async () => {
+    const pagedKey = "web:paged";
+    hub.ensure({ key: pagedKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
+    hub.send(pagedKey, { text: "开始", attachments: [] }, origin);
+    await tick();
+    const state = states.at(-1)!;
+    state.finish();
+    const records = histories.get(state.id)!;
+    const todos = [{ content: "当前任务", status: "in_progress" as const }];
+    records.push({ role: "assistant", text: "进度", todos });
+    for (let i = 0; i < 1200; i++) records.push({ role: "assistant", text: "消息" + i, anchor: String(i) });
+    const request = (query: string, auth = aliceCookie) => fetch(`${base}/api/conversations/${encodeURIComponent(pagedKey)}/history?${query}`, { headers: { Cookie: auth } });
+    type Page = { before: string; messages: HistoryMessage[]; todos: typeof todos; seq?: number };
+    const last = await (await request("limit=40")).json() as Page;
+    assert.equal(last.messages.length, 40);
+    assert.equal(last.messages[0]!.text, "消息1160");
+    assert.deepEqual(last.todos, todos);
+    const before = "limit=40&before=" + last.before;
+    assert.equal((await request(before, bobCookie)).status, 404);
+    records.push({ role: "user", text: "之后的消息" });
+    hub.emitEvent(pagedKey, { type: "meta" });
+    const older = await (await request(before)).json() as Page;
+    assert.equal(older.messages[0]!.text, "消息1120");
+    assert.equal(older.messages.at(-1)!.text, "消息1159");
+    assert.equal(older.seq, undefined);
+    records.splice(0, 1);
+    assert.equal((await request(before)).status, 409);
+    assert.equal((await request("limit=0")).status, 400);
+  });
   await t.test("恢复进行中的会话：保留当前轮全部输出和多条排队输入，队列推进后不重放上一轮", async () => {
     const replayKey = "web:queue-replay";
     hub.ensure({ key: replayKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });

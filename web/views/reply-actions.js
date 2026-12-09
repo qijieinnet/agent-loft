@@ -1,0 +1,32 @@
+import { h, icon } from "../lib/dom.js";
+import { copyText } from "../lib/markdown.js";
+import { closeMenu, showMenu } from "../lib/overlay.js";
+import { clockTime, tidyFooter } from "../lib/time.js";
+import { ui } from "../state.js";
+import { saveMessageToMemo } from "./memo-chat-bridge.js";
+
+export function renderReplyActions(text, at, footer, fork) {
+  const actions = [];
+  if (text) actions.push({ label: "保存到备忘录", onclick: () => saveMessageToMemo(text) });
+  if (fork) actions.push({ label: "从这里分叉成新对话", onclick: fork });
+  const note = [at ? clockTime(at) : "", tidyFooter(footer)].filter(Boolean).join("　");
+  if (!actions.length && !note) return null;
+
+  const openMore = (e) => {
+    const button = e.currentTarget;
+    if (ui.menu?.anchor === button) return closeMenu();
+    showMenu(button, actions);
+    const menu = ui.menu;
+    menu.anchor = button;
+    button.setAttribute("aria-expanded", "true");
+    menu.onMenuClose = () => {
+      button.setAttribute("aria-expanded", "false");
+      if (menu.contains(document.activeElement)) button.focus({ preventScroll: true });
+    };
+    if (e.detail === 0) menu.querySelector("button").focus();
+  };
+  return h("div", { class: "ai-actions" },
+    text ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(text) }, icon("copy")) : null,
+    actions.length ? h("button", { type: "button", class: "icon-btn", title: "更多", "aria-expanded": "false", onclick: openMore }, icon("more")) : null,
+    note ? h("span", { class: "footer-note" }, note) : null);
+}

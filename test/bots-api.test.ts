@@ -25,14 +25,16 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   const base = `http://127.0.0.1:${port}`;
   saveConfig({ ...structuredClone(config()), workspaceRoot: root, web: { ...config().web, host: "127.0.0.1", port, quotaEnabled: false } });
 
+  let launched: import("../src/core/types.js").SessionOptions | undefined;
   hub.registerDriver({
     id: "claude",
     label: "FakeClaude",
     capabilities: { effort: false, fork: false, cost: false, streaming: false },
     start: async () => {},
     stop: async () => {},
-    createSession: () => {
-      throw new Error("不该在此测试中拉起真实引擎");
+    createSession: opts => {
+      launched = opts;
+      throw new Error("测试驱动已捕获启动配置");
     },
     listSessions: async () => [],
     sessionExists: async () => true,
@@ -60,10 +62,26 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
     });
 
   // 1. 创建个人 Bot
-  const createdRes = await req("POST", "/api/bots", { expertId: "claude", name: "运维管家", soul: "先给结论", isPrimary: true });
+  const { createMcp } = await import("../src/core/mcp.js");
+  const mcp = createMcp(admin.id, { type: "http", name: "bot_notes", url: "https://notes.example/mcp" });
+  const { createSkill } = await import("../src/core/skills.js");
+  const { skillScope } = await import("../src/core/skills-bridge.js");
+  const skill = createSkill(admin.id, { name: "bot-notes", description: "Bot 笔记", body: "整理笔记" }, "manual");
+  createSkill(admin.id, { name: "other-skill", description: "其他技能", body: "其他任务" }, "manual");
+  const tools = { skills: [skill.id], mcp: [mcp.id] };
+  const createdRes = await req("POST", "/api/bots", { engine: "claude", tools, name: "运维管家", soul: "先给结论", isPrimary: true });
   assert.equal(createdRes.status, 201);
   const { bot } = (await createdRes.json()) as { bot: { id: string; mainConvKey: string; isPrimary: boolean } };
   assert.ok(bot.id.startsWith("bot_"));
+  assert.throws(() => hub.session(bot.mainConvKey), /测试驱动已捕获/);
+  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), ["bot_notes"]);
+  assert.equal(launched!.builtinMcp!.inheritMachine, false);
+  assert.equal(launched!.expert, undefined);
+  assert.deepEqual(launched!.skills?.list.map(s => s.name), ["bot-notes"]);
+  assert.deepEqual(skillScope(admin.id, bot.mainConvKey), new Set([skill.id]));
+  assert.equal(launched!.skills?.machineSkills, false);
+  assert.equal((await req("PATCH", `/api/bots/${bot.id}`, { tools: { skills: ["invalid"], mcp: [] } })).status, 400);
+  assert.equal((await req("POST", "/api/bots", { engine: "unknown" })).status, 400);
   assert.equal(bot.isPrimary, true);
 
   // 2. 未共享时，member 看不到也不能修改 admin 的 Bot
@@ -76,6 +94,9 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   const added = (await addMemRes.json()) as { bot: { sharedConvKey?: string; isShared: boolean } };
   assert.equal(added.bot.isShared, true);
   assert.ok(added.bot.sharedConvKey);
+  assert.equal((await req("PATCH", `/api/bots/${bot.id}`, { tools: null }, memberCookie)).status, 400);
+  assert.throws(() => hub.session(added.bot.sharedConvKey!), /测试驱动已捕获/);
+  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), ["bot_notes"]);
 
   // 4. bootstrap 返回 personalBots 给双方
   const bootMember = (await (await req("GET", "/api/bootstrap", undefined, memberCookie)).json()) as { personalBots: { id: string; isShared: boolean }[] };
@@ -89,6 +110,17 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   assert.equal(dmRes.status, 200);
   const { key: dmKey } = (await dmRes.json()) as { key: string };
   assert.ok(dmKey.startsWith("web:bot-dm-"));
+  assert.throws(() => hub.session(dmKey), /测试驱动已捕获/);
+  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), [], "成员私聊不能取得所有者的私有 MCP");
+  assert.deepEqual(launched!.skills?.list, []);
+  const changeTools = (tools: unknown) => req("PATCH", `/api/bots/${bot.id}`, { tools });
+  assert.equal((await changeTools({ skills: [], mcp: [] })).status, 200);
+  assert.throws(() => hub.session(bot.mainConvKey), /测试驱动已捕获/);
+  assert.equal(launched!.builtinMcp!.inheritMachine, false);
+  assert.deepEqual(skillScope(admin.id, bot.mainConvKey), new Set());
+  assert.equal((await changeTools(null)).status, 200);
+  assert.throws(() => hub.session(bot.mainConvKey), /测试驱动已捕获/);
+  assert.equal(launched!.builtinMcp!.inheritMachine, true);
 
   // 6. 创建 Webhook Trigger 并测试 Bearer 鉴权 + 幂等去重
   const trgRes = await req("POST", `/api/bots/${bot.id}/triggers`, {

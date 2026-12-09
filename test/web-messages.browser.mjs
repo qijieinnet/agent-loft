@@ -465,7 +465,7 @@ test("Todo 面板：重开会话只恢复最后一轮，实时回放恢复本轮
     { role: "assistant", text: "新回复没有清单" },
   ];
   const history = { info: conv, allowedAgents: [], messages, live: [], pending: [], seq: 100 };
-  await page.route("**/api/conversations/*/history", (route) => route.fulfill({ json: history }));
+  await page.route("**/api/conversations/*/history?limit=40", (route) => route.fulfill({ json: history }));
   const reopen = () => page.evaluate(() => window.messages.openConversation("web:1"));
   const bar = page.locator(".todo-bar");
   await reopen();
@@ -497,7 +497,7 @@ for (const width of [1280, 390]) test(`闲置提示：打开历史后显示，�
   const expired = { ...conv, sessionId: "old-context", idleExpired: true };
   let continued = false;
   let fail = true;
-  await page.route("**/api/conversations/*/history", (route) => route.fulfill({ json: {
+  await page.route("**/api/conversations/*/history?limit=40", (route) => route.fulfill({ json: {
     info: { ...expired, idleExpired: !continued }, allowedAgents: [],
     messages: [{ role: "user", text: "旧任务" }, { role: "assistant", text: "旧回复" }],
     live: [], pending: [], seq: 10,
@@ -969,4 +969,112 @@ test("草稿的快速模式应用于第一轮，下一条新对话默认关闭",
   await page.evaluate(() => window.messages.newDraft());
   await pill.click();
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
+});
+
+test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作对应当前回复", async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 });
+  await page.route("**/api/memos/sources", route => route.fulfill({ json: [] }));
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: text => { window.copied = text; } } });
+  });
+  const channel = { id: "review", name: "讨论", icon: "#", bots: [], userCount: 1, botCount: 0 };
+  await page.route("**/api/channels/review", route => route.fulfill({ json: { channel, pending: [], messages: [
+    { id: "msg", authorKind: "bot", authorId: "bot", authorName: "助手", text: "频道回复", status: "done", createdAt: 1 },
+  ] } }));
+  for (const kind of ["普通会话", "Bot", "频道"]) {
+    const text = kind + "回复";
+    if (kind === "频道") {
+      await page.evaluate(async () => (await import("/views/channels.js")).openChannel("review"));
+    } else {
+      await page.evaluate(({ text, kind }) => {
+        Object.assign(S.convs.get(S.current), { canFork: kind === "普通会话", botId: kind === "Bot" ? "bot" : null });
+        window.messages.addItem({ type: "ai", committed: text, steps: [], done: true, anchor: "a1", footer: "用时 2s" });
+      }, { text, kind });
+    }
+    const reply = page.locator(".msg-ai").filter({ has: page.getByText(text, { exact: true }) });
+    const bar = reply.locator(".ai-actions");
+    await reply.hover();
+    assert.deepEqual(await bar.locator("button").evaluateAll(els => els.map(el => el.title)), ["复制", "更多"]);
+    await bar.getByRole("button", { name: "复制" }).click();
+    assert.equal(await page.evaluate(() => window.copied), text);
+    const more = bar.getByRole("button", { name: "更多" });
+    await more.click();
+    const menu = page.locator(".menu");
+    assert.equal(await menu.getByText("从这里分叉成新对话").count(), kind === "普通会话" ? 1 : 0);
+    await menu.getByRole("button", { name: "保存到备忘录" }).click();
+    const dialog = page.getByRole("dialog", { name: "保存到备忘录" });
+    assert.equal(await dialog.locator("textarea").inputValue(), text);
+    await dialog.getByRole("button", { name: "关闭" }).click();
+    if (kind === "普通会话") {
+      await more.press("Enter");
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "detached" });
+      assert.equal(await more.evaluate(el => document.activeElement === el), true);
+    }
+  }
+});
+
+for (const width of [390, 1280]) test(`长会话按页加载并保持阅读位置（${width}px）`, async t => {
+  const page = await fixture(t, { width, height: 800 });
+  const records = Array.from({ length: 1200 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: "消息 " + i }));
+  let pages = 0;
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/conversations/*/history?limit=40*", async route => {
+    const cursor = new URL(route.request().url()).searchParams.get("before");
+    if (!cursor) return route.fulfill({ json: { info: conv, messages: records.slice(-40), before: "1160", live: [], pending: [], seq: 1 } });
+    pages++;
+    if (pages === 1) return route.fulfill({ status: 503, json: { error: "暂时无法加载" } });
+    if (pages === 3) await pending;
+    const end = Number(cursor);
+    return route.fulfill({ json: { messages: records.slice(end - 40, end), before: String(end - 40) } });
+  });
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  assert.equal(await page.locator(".msg-user-group,.msg-ai").count(), 40);
+  await page.evaluate(() => {
+    window.messages.userScrolled();
+    window.ui.messages.scrollTop = 70;
+  });
+  const retry = page.getByRole("button", { name: "重试加载更早消息" });
+  await retry.waitFor();
+  const initial = await page.evaluate(() => {
+    window.anchor = window.S.items[0].el;
+    return window.anchor.getBoundingClientRect().top;
+  });
+  await retry.evaluate(btn => btn.click());
+  await page.waitForFunction(() => window.S.items.length === 80);
+  assert.ok(Math.abs(initial - await page.evaluate(() => window.anchor.getBoundingClientRect().top)) < 2);
+  assert.equal(await page.evaluate(() => window.S.items[40].el === window.anchor), true);
+  assert.equal(await page.evaluate(() => window.S.items[0].text), "消息 1120");
+  assert.equal(pages, 2);
+  const waiting = page.waitForRequest(req => req.url().includes("before=1120"));
+  await page.evaluate(() => { window.ui.messages.scrollTop = 40; });
+  await waiting;
+  await page.evaluate(() => window.messages.newDraft());
+  release();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await page.evaluate(() => window.S.items.length), 0);
+});
+
+test("频道向上翻页保留回复节点并补上跨页引用", async t => {
+  const page = await fixture(t, { width: 390, height: 800 });
+  const channel = { id: "paged", name: "讨论", bots: [], userCount: 1, botCount: 0 };
+  const records = Array.from({ length: 90 }, (_, i) => ({ id: "m" + i, seq: i + 1, authorKind: i % 2 ? "bot" : "user",
+    authorName: i % 2 ? "助手" : "用户", status: "done", text: "频道消息 " + i, createdAt: i + 1 }));
+  records[10].replyToId = "m0";
+  await page.route("**/api/channels/paged", route => route.fulfill({ json: { channel, messages: records.slice(10), pending: [], hasMore: true } }));
+  await page.route("**/api/channels/paged/messages?beforeSeq=11&limit=50", route => route.fulfill({ json: { messages: records.slice(0, 10), hasMore: false } }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("paged"));
+  const area = page.locator(".ch-messages");
+  await page.waitForFunction(() => document.querySelector(".ch-messages").scrollTop > 200);
+  await area.evaluate(el => {
+    window.channelAnchor = el.querySelector('[data-msg-id="m10"]');
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -200 }));
+    el.scrollTop = 80;
+  });
+  await area.locator('[data-msg-id="m0"]').waitFor();
+  assert.equal(await area.locator("[data-msg-id]").count(), 90);
+  assert.equal(await area.locator(".history-more").count(), 0);
+  assert.equal(await area.locator('[data-msg-id="m10"]').evaluate(el => el === window.channelAnchor), true);
+  assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：频道消息 0");
 });

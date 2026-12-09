@@ -1,3 +1,4 @@
+import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
 // Bot 频道前端视图：
 //   - 侧栏「频道」固定分区 + 新建频道弹窗；
 //   - 多 Bot 统一消息时间线（流式输出、思考过程折叠、附件上传预览、回复引用、审批/提问卡内嵌）；
@@ -6,8 +7,8 @@
 import { api } from "../lib/api.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
-import { closeMenu, confirmDialog, modal, placePopover, showMenu, showPopover } from "../lib/overlay.js";
-import { clockTime, relTime, setServerTime, tidyFooter } from "../lib/time.js";
+import { closeMenu, confirmDialog, placePopover, showMenu, showPopover } from "../lib/overlay.js";
+import { relTime, setServerTime } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
 import { desktop, S, setContentHash, ui } from "../state.js";
 import { createAvatarControl, renderBotAvatar } from "./bots.js";
@@ -21,12 +22,13 @@ import {
 } from "./chat-primitives.js";
 import { changeCwd } from "./conv-actions.js";
 import { linkReplyFiles } from "./file-preview.js";
+import { renderReplyActions } from "./reply-actions.js";
 import { renderInteraction } from "./interaction.js";
 import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
 import { renderTopbar, renderUsageBlock } from "./topbar.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 
-import { focusSheetPage, leaveSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
+import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
 
 let showArchived = false;
 
@@ -540,6 +542,7 @@ function mountChannelShell() {
   C.timelineEl.addEventListener("keydown", (e) => {
     if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(e.key)) channelUserScrolled();
   });
+  watchEarlierMessages(C.timelineEl, C.timelineInnerEl, () => C.follow);
   C.timelineEl.addEventListener("scroll", updateChannelToBottomBtn, { passive: true });
 
   mountChannelComposer();
@@ -739,6 +742,7 @@ async function channelSessionAction(ch, action) {
     if (C.id !== ch.id) return;
     C.detail = data;
     C.messages = data.messages ?? [];
+    C.hasMore = !!data.hasMore;
     renderTimeline();
     scrollTimelineToBottom();
     toast(action === "reset" ? "已开启新对话" : `已压缩 ${data.compactedCount ?? 0} 条消息`);
@@ -839,20 +843,6 @@ function markLatestChannelAi() {
   }
 }
 
-function renderChannelAiActions(m) {
-  const working = m.status === "streaming";
-  if (working) return null;
-  const hasBody = !!m.text;
-  const note = [m.createdAt ? clockTime(m.createdAt) : "", tidyFooter(m.footer)].filter(Boolean).join("　");
-  if (!hasBody && !note) return null;
-  return h(
-    "div",
-    { class: "ai-actions" },
-    hasBody ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")) : null,
-    note ? h("span", { class: "footer-note" }, note) : null,
-  );
-}
-
 function patchChannelAi(entry) {
   const m = entry.m;
   const v = entry.v;
@@ -914,10 +904,13 @@ function patchChannelAi(entry) {
     v.cancelled = null;
   }
 
-  const actionsKey = working ? "working" : `${m.status}|${m.text.length}|${m.footer ?? ""}`;
-  if (v.actionsKey !== actionsKey) {
-    v.actionsKey = actionsKey;
-    v.actions = renderChannelAiActions(m);
+  if (working) {
+    v.actions = null;
+  } else if (!v.actions || v.actionsText !== m.text || v.actionsFooter !== m.footer || v.actionsAt !== m.createdAt) {
+    v.actionsText = m.text;
+    v.actionsFooter = m.footer;
+    v.actionsAt = m.createdAt;
+    v.actions = renderReplyActions(m.text, m.createdAt, m.footer);
   }
 
   placeChildren(entry.root, [v.head, v.replyQuote, v.steps, v.body, v.atts, v.thinking, v.error, v.cancelled, v.actions]);
@@ -1080,32 +1073,26 @@ function renderTimeline() {
   C.dirtyMsgs.clear();
   const nodes = [];
   if (C.hasMore && C.messages.length) {
-    nodes.push(
-      h(
-        "button",
-        {
-          type: "button",
-          class: "btn ghost small ch-load-more",
-          onclick: async (e) => {
-            const btn = e.currentTarget;
-            btn.disabled = true;
-            try {
-              const firstSeq = C.messages[0]?.seq;
-              const data = await api(`/api/channels/${encodeURIComponent(C.id)}/messages?beforeSeq=${firstSeq}&limit=50`);
-              C.messages = [...(data.messages ?? []), ...C.messages];
-              C.hasMore = !!data.hasMore;
-              const prevHeight = C.timelineEl.scrollHeight;
-              renderTimeline();
-              C.timelineEl.scrollTop = C.timelineEl.scrollHeight - prevHeight;
-              updateChannelToBottomBtn();
-            } catch (err) {
-              toast(err.message);
-            }
-          },
-        },
-        "加载更早消息",
-      ),
-    );
+    nodes.push(earlierMessagesButton(C.timelineEl, {
+      stopFollowing: channelUserScrolled,
+      read: () => api(`/api/channels/${encodeURIComponent(C.id)}/messages?beforeSeq=${C.messages[0].seq}&limit=50`),
+      insert(page, btn) {
+        const older = page.messages.filter(m => !C.msgViews.has(m.id));
+        C.messages.unshift(...older);
+        const entries = older.map(buildMessageEntry);
+        const ids = new Set(older.map(m => m.id));
+        for (const entry of C.msgViews.values()) {
+          if (ids.has(entry.m.id) || !ids.has(entry.m.replyToId)) continue;
+          if (entry.kind === "ai") patchChannelAi(entry);
+          else if (entry.kind === "user") entry.root.prepend(renderReplyQuote(entry.m.replyToId, true));
+        }
+        btn.after(...entries.map(e => e.root));
+        clampChannelUsers(entries);
+        markLatestChannelAi();
+        C.hasMore = !!page.hasMore;
+        return C.hasMore;
+      },
+    }));
   }
   if (!C.messages.length) {
     const welcome = renderWelcomeCard();
@@ -2252,19 +2239,19 @@ function renderDrawerMembers() {
 
 // ---------- 新建频道弹窗 ----------
 
-export function openCreateChannelModal() {
+export function openCreateChannelModal(opener) {
   const bots = S.personalBots ?? [];
   const availableBots = bots.filter((b) => !b.unavailable);
   const selectedIds = new Set(availableBots.length ? [availableBots[0].id] : []);
   let leadId = availableBots[0]?.id ?? "";
 
-  const nameIn = h("input", { type: "text", maxlength: "60", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
-  const titleIn = h("input", { type: "text", maxlength: "160", placeholder: "一句话说明这个频道专门做什么" });
+  const nameIn = h("input", { type: "text", maxlength: "60", required: true, pattern: ".*\\S.*", title: "请填写频道名称", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
+  const titleIn = h("textarea", { rows: 2, maxlength: "160", placeholder: "一句话说明这个频道专门做什么" });
   const instIn = h("textarea", {
     rows: 3,
     placeholder: "填写频道专属指令（例如：本频道专门负责某仓库开发与维护，默认工作目录为 …）",
   });
-  const iconCtrl = createAvatarControl("", false, null, "频道图标");
+  const iconCtrl = createAvatarControl("", false, renderChannelBadge({ icon: "#" }, "sheet-avatar"), "频道图标");
   const cwdCtrl = createCwdPickerControl({
     value: "",
     placeholder: "点击选择目录（留空使用工作区默认）",
@@ -2324,65 +2311,43 @@ export function openCreateChannelModal() {
     : h("div", { class: "ch-hint-text" }, "还没有创建 Bot，可以先建空频道稍后再添加 Bot。");
   syncLeadSelect();
 
-  const body = h(
-    "div",
-    { class: "modal-body" },
-    h("label", { class: "field" }, h("span", {}, "频道名称"), nameIn),
-    h("label", { class: "field" }, h("span", {}, "频道简介"), titleIn),
-    h("div", { class: "field" }, h("span", {}, "图标"), iconCtrl.el),
-    h("label", { class: "field" }, h("span", {}, "频道专属指令"), instIn),
-    h("div", { class: "field" }, h("span", {}, "默认工作目录（可选）"), cwdCtrl.el),
-    h("div", { class: "field" }, h("span", {}, "加入频道的 Bot（可多选）"), botChecks),
-    leadField,
-    h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离频道记忆", h("small", {}, "频道内学到的记忆仅留在本频道"))),
-    h("label", { class: "ch-check" }, routeIn, h("span", {}, "启用多 Bot 智能路由", h("small", {}, "负责人可根据分工自动转交或拆分任务"))),
-  );
-
-  const submit = h("button", { type: "button", class: "btn primary" }, "创建频道");
-  const cancel = h("button", { type: "button", class: "btn ghost" }, "取消");
-  const close = modal({
+  openCreationSheet({
+    opener,
     title: "新建 Bot 频道",
-    className: "ch-modal",
-    body,
-    foot: h("div", { class: "modal-foot" }, cancel, submit),
-  });
-
-  cancel.onclick = () => close();
-  submit.onclick = async () => {
-    const name = nameIn.value.trim();
-    if (!name) {
-      nameIn.focus();
-      return toast("请填写频道名称");
-    }
-    submit.disabled = true;
-    try {
-      const avatar = iconCtrl.getValue();
+    submitText: "创建频道",
+    fields: [iconCtrl.el, sheetField("频道名称", nameIn), sheetField("频道简介", titleIn)],
+    groups: [
+      { label: "成员 Bot", icon: "spark", summary: () => `${selectedIds.size} 个 Bot`, fields: [
+        h("div", { class: "field" }, h("span", {}, "加入频道的 Bot（可多选）"), botChecks), leadField,
+      ] },
+      { label: "协作规则", icon: "shield", summary: () => routeIn.checked ? "自动路由已开启" : "自动路由已关闭", fields: [
+        sheetField("频道专属指令", instIn),
+        h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离频道记忆", h("small", {}, "频道内学到的记忆仅留在本频道"))),
+        h("label", { class: "ch-check" }, routeIn, h("span", {}, "启用多 Bot 智能路由", h("small", {}, "负责人可根据分工自动转交或拆分任务"))),
+      ] },
+      { label: "工作目录", icon: "folder", summary: () => cwdCtrl.getValue() || "工作区默认目录", fields: [
+        h("div", { class: "field" }, h("span", {}, "默认工作目录"), cwdCtrl.el),
+      ] },
+    ],
+    create: async () => {
+      const avatar = await iconCtrl.readValue();
       const cwd = cwdCtrl.getValue();
-      const res = await api("/api/channels", {
+      return api("/api/channels", {
         method: "POST",
         body: {
-          name,
-          title: titleIn.value.trim(),
-          instructions: instIn.value.trim(),
-          icon: "#",
-          ...(avatar ? { avatar } : {}),
-          ...(cwd ? { cwd } : {}),
-          botIds: [...selectedIds],
-          ...(leadId ? { leadBotId: leadId } : {}),
-          isolated: isoIn.checked,
-          autoRoute: routeIn.checked,
+          name: nameIn.value.trim(), title: titleIn.value.trim(), instructions: instIn.value.trim(), icon: "#",
+          ...(avatar ? { avatar } : {}), ...(cwd ? { cwd } : {}),
+          botIds: [...selectedIds], ...(leadId ? { leadBotId: leadId } : {}),
+          isolated: isoIn.checked, autoRoute: routeIn.checked,
         },
       });
-      close();
+    },
+    onCreated: async ({ channel }) => {
       await reloadBotChannels();
-      await openChannel(res.channel.id);
-      toast(`已创建频道「#${res.channel.name}」`);
-    } catch (err) {
-      toast(err.message);
-      submit.disabled = false;
-    }
-  };
-  setTimeout(() => nameIn.focus(), 30);
+      await openChannel(channel.id);
+      toast(`已创建频道「#${channel.name}」`);
+    },
+  });
 }
 
 // ---------- WebSocket 实时事件处理 ----------

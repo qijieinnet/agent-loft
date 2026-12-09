@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   expert_id TEXT NOT NULL,
+  engine TEXT,
+  tools_cfg TEXT,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   avatar TEXT,

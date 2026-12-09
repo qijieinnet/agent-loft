@@ -5,13 +5,13 @@ import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { changeCwd } from "./conv-actions.js";
-import { expertChoices, expertIcon } from "./experts.js";
+import { expertIcon } from "./experts.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
 import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
 import { selectRightPanel } from "./workspace-entry.js";
 
-import { focusSheetPage, leaveSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
+import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
 
 const D = {
   open: false,
@@ -193,17 +193,24 @@ export function createAvatarControl(initialValue, disabled = false, fallback = n
   const paint = () => {
     fill(preview, value ? h("img", { src: value, alt: "", draggable: "false" }) : fallback ?? icon("plus"));
   };
+  let pending;
   fileIn.onchange = async () => {
     const f = fileIn.files?.[0];
     fileIn.value = "";
     if (!f) return;
+    const upload = fileToAvatarDataUrl(f);
+    pending = upload;
     try {
-      value = await fileToAvatarDataUrl(f);
+      const image = await upload;
+      if (pending !== upload) return;
+      value = image;
       dirty = true;
       paint();
       preview.dispatchEvent(new Event("change", { bubbles: true }));
     } catch (err) {
       toast(err.message);
+    } finally {
+      if (pending === upload) pending = null;
     }
   };
   paint();
@@ -211,6 +218,7 @@ export function createAvatarControl(initialValue, disabled = false, fallback = n
     el: h("div", { class: "avatar-field" }, preview, fileIn,
       fallback && !disabled ? h("span", { class: "sheet-avatar-pencil", "aria-hidden": "true" }, icon("edit")) : null),
     getValue: () => value,
+    readValue: async () => pending ?? value,
     isDirty: () => dirty,
   };
 }
@@ -389,8 +397,8 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
         e.stopPropagation();
         if (ui.menu?.anchor === addBtn) return closeMenu();
         showMenu(addBtn, [
-          { label: "新建 Bot", onclick: () => openCreateBotModal() },
-          ...(onCreateChannel ? [{ label: "新建频道", onclick: () => onCreateChannel() }] : []),
+          { label: "新建 Bot", onclick: () => openCreateBotModal(addBtn) },
+          ...(onCreateChannel ? [{ label: "新建频道", onclick: () => onCreateChannel(addBtn) }] : []),
         ]);
         if (ui.menu) ui.menu.anchor = addBtn;
       },
@@ -576,37 +584,92 @@ const BOT_TEMPLATES = [
   },
 ];
 
-export function openCreateBotModal() {
-  const choices = expertChoices();
-  if (!choices.length) return toast("当前没有可用的专家或引擎，请先在设置里启用引擎");
+function botEngines() {
+  return S.agents.filter(a => a.enabled && a.allowed !== false)
+    .map(a => ({ id: a.id, engine: a.id, name: a.label || a.id, builtin: true }));
+}
 
-  const expertSel = h(
+function botToolsControl(engine, initial) {
+  const mode = h("select", { "aria-label": "工具加载方式" },
+    h("option", { value: "default", selected: !initial }, "跟随账号的引擎设置"),
+    h("option", { value: "custom", selected: !!initial }, "为这个 Bot 指定"));
+  const body = h("div");
+  const selected = { skills: new Set(initial?.skills), mcp: new Set(initial?.mcp) };
+  let catalog, loading;
+  function checklist(label, items, ids) {
+    const options = [...items];
+    for (const id of ids) if (!options.some(item => item.id === id)) options.push({ id, name: id + "（暂不可用）" });
+    return h("div", { class: "field", role: "group", "aria-label": label }, h("span", {}, label),
+      options.length ? options.map(item => h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: ids.has(item.id), onchange: e => {
+          if (e.target.checked) ids.add(item.id); else ids.delete(item.id);
+        } }), item.name)) : h("small", { class: "muted" }, "暂无可选项"));
+  }
+  async function render() {
+    if (mode.value !== "custom") { fill(body); return; }
+    if (!catalog) {
+      fill(body, h("span", { class: "spinner", "aria-label": "加载可用工具" }));
+      try {
+        loading ??= api("/api/agents/defaults");
+        catalog = await loading;
+      } catch (err) {
+        loading = null;
+        if (mode.value === "custom") fill(body, h("span", { class: "error-text" }, err.message),
+          h("button", { type: "button", class: "btn small", onclick: render }, "重试"));
+        return;
+      }
+    }
+    if (mode.value !== "custom") return;
+    const machine = (catalog.machineMcp?.[engine.value] ?? []).map(name => ({ id: catalog.machinePrefix + name, name: name + "（本机）" }));
+    fill(body, checklist("技能", catalog.skills ?? [], selected.skills),
+      engine.value === "trae" ? h("small", { class: "muted" }, "TRAE 使用原生工具，不加载 Loft MCP。")
+        : checklist("MCP 服务", [...(catalog.mcp ?? []), ...machine], selected.mcp),
+      h("small", { class: "muted" }, "只加载勾选的技能和 MCP，可全部取消。系统工具仍按现有权限提供。"));
+  }
+  engine.addEventListener("change", render);
+  mode.addEventListener("change", render);
+  void render();
+  return { el: h("div", {}, sheetField("工具加载方式", mode), body), summary: () => mode.value === "custom" ? "指定加载" : "跟随引擎设置", value() {
+    if (mode.value === "default") return null;
+    if (!catalog) throw new Error("请先加载可用工具");
+    return { skills: [...selected.skills], mcp: engine.value === "trae" ? [] : [...selected.mcp] };
+  } };
+}
+
+export function openCreateBotModal(opener) {
+  const choices = botEngines();
+  if (!choices.length) return toast("当前没有可用的引擎，请先在设置里启用引擎");
+
+  const engineSel = h(
     "select",
     {},
-    choices.map((e) => h("option", { value: e.id }, `${e.name}（${e.engine}）`)),
+    choices.map((e) => h("option", { value: e.id }, e.name)),
   );
-  const expertPolicyNote = h("div", { class: "muted", hidden: true });
-  const syncExpertPolicyNote = () => {
-    const picked = choices.find((e) => e.id === expertSel.value);
+  const engineAvatar = h("span", { class: "sheet-avatar" });
+  const enginePolicyNote = h("div", { class: "muted", hidden: true });
+  const syncEnginePolicyNote = () => {
+    const picked = choices.find((e) => e.id === engineSel.value);
+    fill(engineAvatar, expertIcon(picked));
     if (picked?.engine === "agy") {
-      expertPolicyNote.textContent = "提示：Antigravity（agy）仅限本人私有使用，不支持多人共享，也不支持直接开启周期巡检或事件 AI 自动分析（创建后可另配其他 Scout 引擎）。";
-      expertPolicyNote.hidden = false;
+      enginePolicyNote.textContent = "提示：Antigravity（agy）仅限本人私有使用，不支持多人共享，也不支持直接开启周期巡检或事件 AI 自动分析（创建后可另配其他 Scout 引擎）。";
+      enginePolicyNote.hidden = false;
     } else if (picked?.engine === "trae") {
-      expertPolicyNote.textContent = "提示：TRAE 仅限个人绑定账号使用，不支持多人共享。";
-      expertPolicyNote.hidden = false;
+      enginePolicyNote.textContent = "提示：TRAE 仅限个人绑定账号使用，不支持多人共享。";
+      enginePolicyNote.hidden = false;
     } else {
-      expertPolicyNote.hidden = true;
+      enginePolicyNote.hidden = true;
     }
   };
-  expertSel.onchange = syncExpertPolicyNote;
-  syncExpertPolicyNote();
-  const nameInput = h("input", { type: "text", maxlength: "40", placeholder: "留空默认沿用所选专家名称" });
-  const descInput = h("input", { type: "text", maxlength: "120", placeholder: "一句话说明这个 Bot 做什么（可选）" });
-  const avatarCtrl = createAvatarControl("");
+  engineSel.onchange = syncEnginePolicyNote;
+  syncEnginePolicyNote();
+  const nameInput = h("input", { type: "text", maxlength: "40", placeholder: "留空默认沿用所选引擎名称" });
+  const descInput = h("textarea", { rows: 2, maxlength: "120", placeholder: "一句话说明这个 Bot 做什么（可选）" });
+  const avatarCtrl = createAvatarControl("", false, engineAvatar);
   const cwdCtrl = createBotCwdControl({ value: "", placeholder: "点击选择工作目录（留空使用默认目录）" });
   const soulInput = h("textarea", { rows: 4, maxlength: "4000", placeholder: "补充这个人设的职责、沟通风格和主动提醒边界（可选）" });
   const primaryCheck = h("input", { type: "checkbox" });
 
+  const tools = botToolsControl(engineSel, null);
   const presetChips = [];
   const presetBar = h(
     "div",
@@ -626,6 +689,7 @@ export function openCreateBotModal() {
               nameInput.value = tpl.name;
               descInput.value = tpl.description;
               soulInput.value = tpl.soul;
+              chip.dispatchEvent(new Event("change", { bubbles: true }));
             },
           },
           `${tpl.avatar} ${tpl.name}`,
@@ -636,53 +700,41 @@ export function openCreateBotModal() {
     ),
   );
 
-  const body = h(
-    "div",
-    { class: "modal-body" },
-    presetBar,
-    h("label", { class: "field" }, h("span", {}, "绑定专家（决定引擎、权限上限与工具）"), expertSel),
-    expertPolicyNote,
-    h("label", { class: "field" }, h("span", {}, "Bot 名称"), nameInput),
-    h("label", { class: "field" }, h("span", {}, "简介"), descInput),
-    h("div", { class: "field" }, h("span", {}, "头像"), avatarCtrl.el),
-    h("div", { class: "field" }, h("span", {}, "工作目录（可选）"), cwdCtrl.el),
-    h("label", { class: "field" }, h("span", {}, "补充人设与职责（Soul）"), soulInput),
-    h("label", { class: "check" }, primaryCheck, h("span", {}, "设为主 Bot（便于统筹调度其他 Bot 协作）")),
-  );
-
-  const submit = h("button", { class: "btn primary" }, "创建 Bot");
-  const close = modal({
+  openCreationSheet({
+    opener,
     title: "新建 Bot",
-    className: "bot-modal",
-    body,
-    foot: h("div", { class: "modal-foot" }, h("button", { class: "btn ghost", onclick: () => close() }, "取消"), submit),
-  });
-
-  submit.onclick = async () => {
-    submit.disabled = true;
-    try {
-      const { bot } = await api("/api/bots", {
-        method: "POST",
-        body: {
-          expertId: expertSel.value,
-          name: nameInput.value.trim() || undefined,
-          description: descInput.value.trim(),
-          avatar: avatarCtrl.getValue() || undefined,
-          cwd: cwdCtrl.getValue() || undefined,
-          soul: soulInput.value.trim(),
-          isPrimary: primaryCheck.checked,
-        },
-      });
-      close();
+    submitText: "创建 Bot",
+    fields: [avatarCtrl.el, sheetField("Bot 名称", nameInput), sheetField("简介", descInput)],
+    groups: [
+      { label: "引擎与人设", icon: "spark", summary: () => engineSel.selectedOptions[0]?.textContent, fields: [
+        presetBar, sheetField("绑定引擎", engineSel), enginePolicyNote, sheetField("补充人设与职责", soulInput),
+        h("label", { class: "check" }, primaryCheck, h("span", {}, "设为主 Bot（统筹其他 Bot 协作）")),
+      ] },
+      { label: "加载工具", icon: "plug", summary: tools.summary, fields: [tools.el] },
+      { label: "工作目录", icon: "folder", summary: () => cwdCtrl.getValue() || "使用默认目录", fields: [
+        h("div", { class: "field" }, h("span", {}, "工作目录"), cwdCtrl.el),
+      ] },
+    ],
+    create: async () => api("/api/bots", {
+      method: "POST",
+      body: {
+        engine: engineSel.value,
+        tools: tools.value(),
+        name: nameInput.value.trim() || undefined,
+        description: descInput.value.trim(),
+        avatar: await avatarCtrl.readValue() || undefined,
+        cwd: cwdCtrl.getValue() || undefined,
+        soul: soulInput.value.trim(),
+        isPrimary: primaryCheck.checked,
+      },
+    }),
+    onCreated: async ({ bot }) => {
       await reloadPersonalBots();
       closeSide();
       await openConversation(bot.defaultConvKey);
       toast(`已创建 Bot「${bot.name}」`);
-    } catch (err) {
-      toast(`创建失败：${err.message}`);
-      submit.disabled = false;
-    }
-  };
+    },
+  });
 }
 
 // ---------- 右侧 Bot 设置抽屉 ----------
@@ -771,7 +823,7 @@ async function loadDetail(botId, background = false) {
 }
 
 const botPageNames = {
-  overview: "Bot 信息", identity: "专家与人设", runner: "后台巡检", ops: "自动化与滚存",
+  overview: "Bot 信息", identity: "引擎与工具", runner: "后台巡检", ops: "自动化与滚存",
   notebook: "工作状态本", routines: "例行与监听", requests: "请求", activity: "活动",
   memory: "通知与记忆", members: "共享成员",
 };
@@ -863,21 +915,18 @@ function renderBotNotebook(bot) {
 }
 
 function renderBotIdentity(bot) {
-  // 基础身份配置（Owner 可编辑，Member 只读）
-  const choices = expertChoices();
-  const expertSel = h(
-    "select",
-    { disabled: !bot.isOwner },
-    !choices.some((e) => e.id === bot.expertId) ? h("option", { value: bot.expertId, selected: true, disabled: true }, bot.expert?.name || bot.expertId) : null,
-    choices.map((e) => {
-      const blocked = bot.isShared && (e.engine === "agy" || e.engine === "trae") && e.id !== bot.expertId;
-      return h(
-        "option",
-        { value: e.id, selected: e.id === bot.expertId, disabled: blocked },
-        `${e.name}（${e.engine}${blocked ? "，个人专属不可用于共享 Bot" : ""}）`,
-      );
-    }),
-  );
+  const choices = botEngines();
+  const legacy = !bot.engine && bot.expertId && bot.expertId !== bot.agent;
+  const current = legacy ? "" : bot.engine || bot.agent || bot.expertId;
+  const engineSel = h("select", { disabled: !bot.isOwner },
+    legacy ? h("option", { value: "", selected: true }, "沿用旧专家：" + (bot.expert?.name || bot.expertId)) : null,
+    current && !choices.some(e => e.id === current) ? h("option", { value: current, selected: true, disabled: true }, current) : null,
+    choices.map(e => h("option", { value: e.id, selected: e.id === current,
+      disabled: bot.isShared && ["agy", "trae"].includes(e.id) && current !== e.id }, e.name)));
+  const tools = bot.isOwner ? botToolsControl(engineSel, bot.tools) : null;
+  const syncTools = () => { if (tools) tools.el.hidden = !engineSel.value; };
+  engineSel.addEventListener("change", syncTools);
+  syncTools();
   const cwdCtrl = createBotCwdControl({
     value: bot.cwd ?? "",
     placeholder: "点击选择工作目录（留空使用默认目录）",
@@ -892,7 +941,7 @@ function renderBotIdentity(bot) {
     const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH",
       body: {
-        expertId: expertSel.value,
+        ...(engineSel.value ? { engine: engineSel.value, tools: tools.value() } : {}),
         ...(cwdChanged ? { cwd: cwdCtrl.getValue() || null } : {}),
         soul: soulArea.value,
         isPrimary: primaryCb.checked,
@@ -904,11 +953,13 @@ function renderBotIdentity(bot) {
         if (cv) cv.cwd = res.bot.cwd;
       }
     }
-    toast(cwdChanged ? "身份与工作目录已保存（下条消息将开启新会话）" : "身份设置已保存");
+    toast(cwdChanged ? "身份与工作目录已保存（下条消息将开启新会话）" : "Bot 运行设置已保存");
     await reloadPersonalBots();
   };
   fill(ui.botDrawerBody, sheetForm([
-    h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
+    h("label", { class: "field" }, h("span", {}, "绑定引擎"), engineSel),
+    legacy ? h("small", { class: "muted" }, "选择引擎并保存后，此 Bot 将使用自己的工具和人设。原专家的提示词和权限限制将停止应用。") : null,
+    tools?.el,
     h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
     h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),
     h("label", { class: "check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
@@ -921,7 +972,7 @@ function renderBotRunner(bot) {
   const scoutAgentSel = h(
     "select",
     { disabled: !bot.isOwner },
-    h("option", { value: "", selected: !bot.scoutAgent }, bot.agent === "agy" ? "不单独指定（AGY 不支持后台巡检/事件分析）" : "跟随主专家引擎"),
+    h("option", { value: "", selected: !bot.scoutAgent }, bot.agent === "agy" ? "不单独指定（AGY 不支持后台巡检/事件分析）" : "跟随 Bot 主引擎"),
     enabledAgents.map((a) => h("option", { value: a.id, selected: a.id === bot.scoutAgent }, a.label)),
   );
   const scoutListId = `scout-models-${bot.id}`;

@@ -27,6 +27,8 @@ for (const width of [390, 1280]) {
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
       const cfg = { agents: { trae: { enabled: false, path: "traecli", models: [] }, agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
       Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
+      let cliChecked = 0;
+      const cliInstalls = [];
       let sdkVersion;
       let sdkUpdate;
       let rejectToggle = false;
@@ -54,12 +56,18 @@ for (const width of [390, 1280]) {
         }
         if (url.pathname === "/api/bootstrap") return route.fulfill({ json: { agents: [], bots: [], servers: [] } });
         if (url.pathname === "/api/experts") return route.fulfill({ json: { expertOrder: [], experts: [], builtin: [{ id: "claude", name: "Claude Code", engine: "claude" }, { id: "codex", name: "Codex", engine: "codex" }], engines: ["claude", "codex"], templates: [], access: [], skills: [], mcp: [], limits: {} } });
+        if (url.pathname.startsWith("/api/engine-packages/codex")) {
+          if (url.pathname.endsWith("/check")) cliChecked++;
+          if (url.pathname.endsWith("/install")) cliInstalls.push(route.request().postDataJSON().version);
+          return route.fulfill({ json: { current: cliInstalls.at(-1) ?? "1.9.9", latest: cliChecked ? "2.0.0" : undefined,
+            checkedAt: cliChecked ? Date.now() : undefined, updateAvailable: cliChecked > 0 && !cliInstalls.length, restart: !!cliInstalls.length } });
+        }
         if (url.pathname.startsWith("/api/engine-packages/")) {
           if (url.pathname.endsWith("/install")) sdkVersion = route.request().postDataJSON().version;
           if (url.pathname.endsWith("/check")) sdkUpdate = "0.3.303";
           return route.fulfill({ json: { current: sdkVersion, baseline: "0.3.302", latest: sdkUpdate, size: "测试下载体积" } });
         }
-        if (url.pathname === "/api/agents/health") return route.fulfill({ json: { agents: [] } });
+        if (url.pathname === "/api/agents/health") return route.fulfill({ json: { agents: [{ id: "codex", label: "Codex", enabled: true, installed: true, loggedIn: true }] } });
         if (["/api/agents/pi/providers", "/api/agents/pi/custom"].includes(url.pathname)) return route.fulfill({ json: { providers: [] } });
         if (/\/api\/agents\/\w+\/models/.test(url.pathname)) catalogReads.push(url.pathname);
         if (url.pathname === "/api/agents/trae/models") {
@@ -109,6 +117,14 @@ for (const width of [390, 1280]) {
         await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/codex-sandbox"));
         await page.waitForFunction(() => document.activeElement?.dataset.section === "codex-sandbox");
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
+        const cliEnv = page.getByRole("tabpanel", { name: "Codex" }).getByRole("region", { name: "运行环境" });
+        const update = cliEnv.getByRole("button", { name: "更新到 2.0.0" });
+        await update.waitFor();
+        assert.equal(cliChecked, 1);
+        assert.deepEqual(cliInstalls, []);
+        await update.click();
+        await cliEnv.getByRole("button", { name: "重启生效" }).waitFor();
+        assert.deepEqual(cliInstalls, ["2.0.0"]);
         await tabs.getByRole("tab", { name: "Antigravity" }).press("Enter");
         const agy = page.locator('[data-agent="agy"]');
         const enable = page.getByRole("tabpanel", { name: "Antigravity" }).locator(":scope > :first-child")
@@ -174,6 +190,7 @@ for (const width of [390, 1280]) {
         assert.deepEqual(effortState, ["", true, [""]]);
         await page.evaluate(async () => (await import("/settings/index.js")).openAssistants());
       } else {
+        assert.equal(cliChecked, 0);
         // 成员没有 Agent 页，「Agent」打开的是专家页
         await page.locator(".experts-page .expert-sort-card").first().waitFor();
         assert.equal(await nav.getByRole("button", { name: "Agent", exact: true }).count(), 0);

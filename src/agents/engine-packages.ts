@@ -20,7 +20,7 @@ const base = path.join(home, "engine-packages");
 const running = new Map<PackageEngine, string>();
 const jobs = new Map<PackageEngine, Promise<void>>();
 const errors = new Map<PackageEngine, string>();
-const latest = new Map<PackageEngine, string>();
+const latest = new Map<PackageEngine, { version: string; checkedAt: number }>();
 type Selection = { selected: string; previous?: string };
 const directory = (id: PackageEngine) => path.join(base, id);
 
@@ -97,7 +97,7 @@ export function packageStatus(id: PackageEngine) {
   const current = packageVersion(id);
   const selected = state ? sdkVersion(slotRoot(id, state.selected), id) : current;
   return { current, selected, previous: state?.previous && sdkVersion(slotRoot(id, state.previous), id),
-    latest: latest.get(id), baseline: engineSpecs[id].baseline, size: engineSpecs[id].size,
+    latest: latest.get(id)?.version, checkedAt: latest.get(id)?.checkedAt, baseline: engineSpecs[id].baseline, size: engineSpecs[id].size,
     busy: jobs.has(id), error: errors.get(id), restart: current !== selected };
 }
 
@@ -113,7 +113,7 @@ export async function checkPackages(id: PackageEngine) {
   const version = lists[0]?.filter(v => lists.every(list => list.includes(v)))
     .sort((a, b) => Number(b.split(".")[2]) - Number(a.split(".")[2]))[0];
   if (!version) throw new Error("没有适配当前驱动的正式版本");
-  latest.set(id, version);
+  latest.set(id, { version, checkedAt: Date.now() });
   return packageStatus(id);
 }
 

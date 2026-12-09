@@ -2,7 +2,7 @@
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
-import { ENGINES, resolveMcp, type Engine } from "./experts.js";
+import { ENGINES, resolveMcp, type Engine, type ExpertTools } from "./experts.js";
 import { canUseMcp, getMcp, isMachineId, machineName } from "./mcp.js";
 import { activeSkills } from "./skills.js";
 import { sessionSkills } from "./skill-runtime.js";
@@ -109,12 +109,12 @@ export function setBuiltinAgentDefaults(owner: string, patch: unknown): Defaults
   return next;
 }
 
-export function builtinAgentSession(owner: string | undefined, engine: Engine): Pick<SessionOptions, "skills" | "builtinMcp"> {
+export function builtinAgentSession(owner: string | undefined, engine: Engine, bot?: { id: string; owner: string; tools: ExpertTools | null }): Pick<SessionOptions, "skills" | "builtinMcp"> {
   if (!owner || !getUser(owner)) return {};
-  const prefs = builtinAgentDefaults(owner)[engine];
-  const resolved = resolveMcp({ owner, engine, mcp: prefs.mcp ?? [] }, getUser(owner)?.role === "admin");
+  const prefs = bot?.tools ? { ...bot.tools, machineSkills: false } : builtinAgentDefaults(owner)[engine];
+  const resolved = resolveMcp({ owner, engine, mcp: prefs.mcp ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
   return {
-    skills: sessionSkills(owner, prefs.skills ?? undefined, prefs.machineSkills, `builtin-${engine}`),
+    skills: sessionSkills(owner, prefs.skills ?? undefined, prefs.machineSkills, bot?.tools ? bot.id : `builtin-${engine}`),
     builtinMcp: { mcp: resolved.mcp, askMcp: resolved.ask, machineMcp: resolved.machine, inheritMachine: prefs.mcp === null },
   };
 }

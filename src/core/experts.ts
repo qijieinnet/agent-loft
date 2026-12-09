@@ -245,9 +245,7 @@ export function expertTools(owner: string, expert: Expert): ExpertTools {
   return { skills: expert.skills.filter((id) => active.has(id)), mcp: expert.mcp.filter((id) => !isMachineId(id) && canUseMcp(owner, id)) };
 }
 
-export function setExpertTools(owner: string, id: string, input: unknown): ExpertTools {
-  const expert = getExpert(id);
-  if (!expert || !canUseExpert(owner, id)) throw new Error("这个专家不存在或已取消共享");
+export function validateToolSelection(owner: string, input: unknown): ExpertTools {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("工具配置格式不对");
   const raw = input as Record<string, unknown>;
   const selection = (value: unknown): string[] => {
@@ -266,6 +264,13 @@ export function setExpertTools(owner: string, id: string, input: unknown): Exper
     if (names.has(name!)) throw new Error(`MCP 服务名重复：${name}`);
     names.add(name!);
   }
+  return next;
+}
+
+export function setExpertTools(owner: string, id: string, input: unknown): ExpertTools {
+  const expert = getExpert(id);
+  if (!expert || !canUseExpert(owner, id)) throw new Error("这个专家不存在或已取消共享");
+  const next = validateToolSelection(owner, input);
   if (expert.owner === owner) {
     updateExpert(owner, id, next);
   } else {

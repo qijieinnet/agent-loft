@@ -14,7 +14,7 @@ const { getConversation, isExpired, updateAgentBinding } = await import("../src/
 const { canSeeConv } = await import("../src/channels/web/access.js");
 const { addMemoryEntry, setMemoryOptions } = await import("../src/core/memory.js");
 const { sessionMemory } = await import("../src/core/personal.js");
-const { createBot, deleteBot } = await import("../src/core/bots.js");
+const { createBot, deleteBot, updateBot } = await import("../src/core/bots.js");
 const { hub } = await import("../src/core/hub.js");
 const {
   addBotToChannel,
@@ -586,4 +586,16 @@ test("无目录锁的频道连发消息按 Bot 串行排队不串流，支持打
     deleteBotChannel(alice.id, ch.id);
     stopBotChannelOrchestrator();
   }
+});
+
+
+test("修改 Bot 引擎同步已有频道会话并保留频道工作目录", () => {
+  const bot = createBot(alice.id, { engine: "claude", name: "引擎测试" }, ["claude"]);
+  const channel = createBotChannel(alice.id, { name: "引擎测试", cwd: projDir, botIds: [bot.id] }, ["claude"]);
+  const key = getChannelBot(channel.id, bot.id)!.convKey;
+  updateBot(alice.id, bot.id, { engine: "codex", tools: { skills: [], mcp: [] } }, ["codex"]);
+  const conv = getConversation(key)!;
+  assert.equal(conv.agent, "codex");
+  assert.equal(conv.expert, undefined);
+  assert.equal(conv.cwd, projDir);
 });

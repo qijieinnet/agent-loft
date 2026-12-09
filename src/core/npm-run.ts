@@ -13,7 +13,7 @@ export function npmEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}` };
 }
 
-export function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number; out: string }> {
+export function run(cmd: string, args: string[], timeoutMs: number, env = npmEnv()): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
     let out = "";
     const npmCli = path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
@@ -21,7 +21,7 @@ export function run(cmd: string, args: string[], timeoutMs: number): Promise<{ c
       args = [npmCli, ...args];
       cmd = process.execPath;
     }
-    const child = spawn(cmd, args, { env: npmEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
     child.stdout.on("data", (d) => (out = (out + d).slice(-8000)));

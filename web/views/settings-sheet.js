@@ -1,11 +1,11 @@
-import { h, icon, toast } from "../lib/dom.js";
+import { fill, h, icon, toast } from "../lib/dom.js";
 import { confirmDialog } from "../lib/overlay.js";
 
-export function sheetHeader(title, { back, close, refresh }) {
+export function sheetHeader(title, { back, backLabel = "返回设置", close, refresh }) {
   const action = (label, glyph, onclick) =>
     h("button", { class: "icon-btn", type: "button", "aria-label": label, title: label, onclick }, icon(glyph));
   const head = h("header", { class: "sheet-head" },
-    h("div", {}, back ? action("返回设置", "back", back) : null),
+    h("div", {}, back ? action(backLabel, "back", back) : null),
     h("h3", { tabindex: "-1" }, title),
     h("div", {}, refresh ? action("刷新", "refresh", refresh) : null, action("关闭", "x", close)),
   );
@@ -46,6 +46,62 @@ export function sheetGroup(title, ...rows) {
 
 export function sheetField(label, control) {
   return h("label", { class: "field" }, h("span", {}, label), control);
+}
+
+// Creation has a single draft. Keep the original controls when navigating so uploads,
+// directory pickers and values filled by a template survive the round trip.
+export function openCreationSheet({ title, submitText, fields, groups, create, onCreated, opener = document.activeElement }) {
+  const app = document.getElementById("app");
+  const wasInert = app.inert;
+  const header = h("div");
+  const body = h("div", { class: "sheet-body" });
+  const submit = h("button", { type: "submit", class: "btn primary" }, submitText);
+  const footer = h("footer", { class: "sheet-create-foot" }, submit);
+  const form = h("form", { class: "sheet-form sheet-create-form" }, body, footer);
+  let current;
+  const close = () => {
+    layer.remove();
+    app.inert = wasInert;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+  };
+  const dismiss = () => leaveSheet(panel, close);
+  const back = () => show(null);
+  const panel = h("aside", {
+    class: "settings-sheet", role: "dialog", "aria-modal": "true", "aria-label": title,
+    onkeydown: (e) => sheetKeydown(e, current && back, dismiss),
+  }, header, form);
+  const layer = h("div", { class: "sheet-create-layer" }, sheetBackdrop(dismiss), panel);
+  function show(group) {
+    const previous = current;
+    current = group;
+    fill(header, sheetHeader(group?.label ?? title, { back: group && back, backLabel: "返回新建", close: dismiss }));
+    fill(body, h("div", { class: "sheet-form" }, group?.fields ?? fields),
+      group ? null : sheetGroup("配置", groups.map((item) =>
+        sheetRow(item.label, item.icon, item.summary(), () => show(item)))));
+    footer.hidden = !!group;
+    body.scrollTop = 0;
+    focusSheetPage(panel, !group && previous?.label);
+  }
+  const markDirty = () => { form.dataset.dirty = ""; };
+  form.addEventListener("input", markDirty);
+  form.addEventListener("change", markDirty);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (current || form.inert) return;
+    form.inert = true;
+    try {
+      const result = await create();
+      close();
+      await onCreated(result);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      form.inert = false;
+    }
+  };
+  document.body.append(layer);
+  app.inert = true;
+  show(null);
 }
 
 export function sheetForm(fields, save) {
@@ -100,7 +156,7 @@ export function sheetKeydown(e, back, close) {
     e.stopPropagation();
     (back || close)();
   }
-  if (e.key === "Tab" && matchMedia("(max-width: 768px)").matches) {
+  if (e.key === "Tab" && (e.currentTarget.getAttribute("aria-modal") === "true" || matchMedia("(max-width: 768px)").matches)) {
     const items = [...e.currentTarget.querySelectorAll("button, input, select, textarea, a[href], [tabindex='0']")]
       .filter((el) => !el.disabled && el.getClientRects().length);
     const first = items[0], last = items.at(-1);

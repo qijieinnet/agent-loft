@@ -1,7 +1,7 @@
 // Bot 一等实体与多人共享模型（支持个人私有 Bot + 站内成员共享 Bot）。
 //
 // 核心分层：
-//   - Expert（专家）：无状态能力蓝图（引擎、基础提示词、权限上限、Skills、MCP）；
+//   - 新 Bot 直接绑定引擎，独立选择技能与 MCP；旧自定义专家绑定保留到所有者主动切换。
 //   - Bot（本模块）：有状态数字联系人（身份、soul 人设、Notebook 工作状态本、固定主对话、可选共享对话与成员私聊、
 //     Scout 低成本模型、Heartbeat 配置、通知策略与安静时段）；
 //   - Conversation（store.ts）：底层消息流，通过 botId / botRole 归属到 Bot，复用全部 Hub/引擎/审批/前端渲染。
@@ -15,11 +15,12 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
 import { sql, transaction } from "./db.js";
-import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin } from "./experts.js";
+import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin, validateToolSelection, type Engine, type ExpertTools } from "./experts.js";
 import {
   agentBinding,
   ensureConversation,
   flushStore,
+  listConversations,
   getConversation,
   updateAgentBinding,
   updateConversation,
@@ -74,7 +75,9 @@ export type BotAutomationConfig = {
 export type Bot = {
   id: string;
   owner: string;
-  expertId: string;
+  expertId: string; // 兼容旧调用方，直接绑定时等于 engine
+  engine?: Engine;
+  tools: ExpertTools | null;
   name: string;
   description: string;
   avatar?: string;
@@ -157,6 +160,8 @@ type BotRow = {
   id: string;
   owner: string;
   expert_id: string;
+  engine: Engine | null;
+  tools_cfg: string | null;
   name: string;
   description?: string | null;
   avatar: string | null;
@@ -268,7 +273,9 @@ function rowToBot(row: BotRow): Bot {
   return {
     id: row.id,
     owner: row.owner,
-    expertId: row.expert_id,
+    expertId: row.engine ?? row.expert_id,
+    engine: row.engine ?? (isBuiltin(row.expert_id) ? row.expert_id : undefined),
+    tools: row.tools_cfg ? JSON.parse(row.tools_cfg) : null,
     name: row.name,
     description: row.description ?? "",
     ...(row.avatar ? { avatar: row.avatar } : {}),
@@ -342,24 +349,25 @@ function resolveExpertEngine(userId: string, expertId: string): { engine: string
 }
 
 /** 解析 Bot 主引擎 id */
-export function botEngineOf(bot: Pick<Bot, "expertId" | "mainConvKey">): string | undefined {
+export function botEngineOf(bot: Pick<Bot, "engine" | "expertId" | "mainConvKey">): string | undefined {
+  if (bot.engine) return bot.engine;
   const mainConv = getConversation(bot.mainConvKey);
   if (mainConv?.agent) return mainConv.agent;
   return isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine;
 }
 
 /** 解析 Bot 后台巡检 / 事件分析实际使用的引擎（优先 Scout，否则跟随主引擎） */
-export function botAnalysisEngineOf(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): string | undefined {
+export function botAnalysisEngineOf(bot: Pick<Bot, "engine" | "expertId" | "mainConvKey" | "scoutAgent">): string | undefined {
   return bot.scoutAgent || botEngineOf(bot);
 }
 
 /** Bot 是否绑定了个人账号专属引擎（如 agy / trae），禁止多人共享 */
-export function isBotSharingBlocked(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): boolean {
+export function isBotSharingBlocked(bot: Pick<Bot, "engine" | "expertId" | "mainConvKey" | "scoutAgent">): boolean {
   return accountBoundEngine(botEngineOf(bot)) || accountBoundEngine(bot.scoutAgent);
 }
 
 /** Bot 当前后台监控/分析引擎是否为 agy（禁止高频自动监控分析） */
-export function isAgyMonitoringRestricted(bot: Pick<Bot, "expertId" | "mainConvKey" | "scoutAgent">): boolean {
+export function isAgyMonitoringRestricted(bot: Pick<Bot, "engine" | "expertId" | "mainConvKey" | "scoutAgent">): boolean {
   return botAnalysisEngineOf(bot) === "agy";
 }
 
@@ -367,11 +375,12 @@ export function isAgyMonitoringRestricted(bot: Pick<Bot, "expertId" | "mainConvK
 export function botUnavailableReason(bot: Bot, enabledAgents?: readonly string[]): string | undefined {
   const owner = getUser(bot.owner);
   if (!owner || owner.disabled) return "Bot 所有者账号已停用";
-  if (!canUseExpert(bot.owner, bot.expertId)) return "所绑定的专家已删除、取消共享或失去使用权限，请重新选择专家";
-  const engine = isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine;
+  if (bot.engine && !canUseExpert(bot.owner, bot.engine)) return "没有使用所选引擎的权限";
+  if (!bot.engine && !canUseExpert(bot.owner, bot.expertId)) return "旧专家已删除、取消共享或失去使用权限，请在 Bot 设置中选择引擎";
+  const engine = bot.engine ?? getExpert(bot.expertId)?.engine;
   if (!engine) return "所绑定的专家配置已失效";
   const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
-  if (!enabled.includes(engine)) return `所绑定的引擎（${engine}）已被停用，请先启用引擎或在 Bot 设置中更换专家`;
+  if (!enabled.includes(engine)) return `所绑定的引擎（${engine}）已被停用，请先启用引擎或在 Bot 设置中更换引擎`;
   return undefined;
 }
 
@@ -490,7 +499,9 @@ export function defaultConvKeyForMember(bot: Bot, membership: BotMember): string
 // ---------- 创建、更新、删除 ----------
 
 export type CreateBotInput = {
-  expertId: string;
+  engine?: string;
+  tools?: unknown;
+  expertId?: string;
   name?: string;
   description?: string;
   avatar?: string;
@@ -511,7 +522,12 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
   const ownedCount = (sql("SELECT COUNT(*) AS n FROM bots WHERE owner = ? AND archived_at IS NULL").get(ownerId) as { n: number }).n;
   if (ownedCount >= BOT_LIMITS.perUser) throw new Error(`每人最多创建 ${BOT_LIMITS.perUser} 个 Bot`);
 
-  const resolved = resolveExpertEngine(ownerId, input.expertId);
+  if (input.engine !== undefined && !isBuiltin(input.engine)) throw new Error("请选择有效的引擎");
+  const binding = input.engine ?? input.expertId ?? "";
+  const resolved = resolveExpertEngine(ownerId, binding);
+  const tools = input.tools == null ? null : validateToolSelection(ownerId, input.tools);
+  if (tools && !isBuiltin(binding)) throw new Error("请先为 Bot 选择引擎");
+  if (tools?.mcp.length && binding === "trae") throw new Error("TRAE 不支持加载 MCP");
   const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
   if (!enabled.includes(resolved.engine)) throw new Error(`引擎 ${resolved.engine} 未启用，无法创建 Bot`);
 
@@ -568,13 +584,15 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
 
     sql(`
       INSERT INTO bots (
-        id, owner, expert_id, name, description, avatar, soul, main_conv_key, shared_conv_key,
+        id, owner, expert_id, engine, tools_cfg, name, description, avatar, soul, main_conv_key, shared_conv_key,
         is_primary, scout_agent, scout_model, notify_policy, heartbeat_cfg, auto_rollover_cfg, automation_cfg, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       ownerId,
-      input.expertId,
+      binding,
+      isBuiltin(binding) ? binding : null,
+      tools ? JSON.stringify(tools) : null,
       name,
       description,
       avatar ?? null,
@@ -608,6 +626,8 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
 }
 
 export type UpdateBotInput = {
+  engine?: string;
+  tools?: unknown;
   name?: string;
   description?: string;
   avatar?: string | null;
@@ -631,22 +651,24 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
 
   // 普通成员只能改自己的个人通知与安静时段策略
   if (membership.role !== "owner") {
-    if (patch.notifyPolicy === undefined) throw new Error("只有 Bot 所有者可以修改该设置");
+    if (patch.engine !== undefined || patch.tools !== undefined || patch.expertId !== undefined || patch.notifyPolicy === undefined) throw new Error("只有 Bot 所有者可以修改该设置");
     const nextPolicy = normalizeNotifyPolicy(patch.notifyPolicy, membership.notifyPolicy);
     sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
     botEvents.emit("changed", [actorId], botId);
     return bot;
   }
 
+  if (patch.engine !== undefined && !isBuiltin(patch.engine)) throw new Error("请选择有效的引擎");
+  const binding = patch.engine ?? patch.expertId;
   let nextExpertId = bot.expertId;
   let nextEngine: string | undefined;
   let nextCustomExpert: string | undefined;
   let resolvedExpertCwd: string | undefined;
-  if (patch.expertId !== undefined && patch.expertId !== bot.expertId) {
-    const resolved = resolveExpertEngine(actorId, patch.expertId);
+  if (binding !== undefined && binding !== bot.expertId) {
+    const resolved = resolveExpertEngine(actorId, binding);
     const enabled = enabledAgents ?? Object.entries(config().agents).filter(([, c]) => c.enabled).map(([id]) => id);
     if (!enabled.includes(resolved.engine)) throw new Error(`引擎 ${resolved.engine} 未启用`);
-    nextExpertId = patch.expertId;
+    nextExpertId = binding;
     nextEngine = resolved.engine;
     nextCustomExpert = resolved.expert;
     resolvedExpertCwd = resolved.cwd;
@@ -690,6 +712,9 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   const nextAutoRollover = patch.autoRollover !== undefined ? normalizeAutoRollover(patch.autoRollover, bot.autoRollover) : bot.autoRollover;
   const nextAutomation = patch.automation !== undefined ? normalizeAutomation(patch.automation, bot.automation) : bot.automation;
 
+  const tools = patch.tools === undefined ? bot.tools : patch.tools === null ? null : validateToolSelection(actorId, patch.tools);
+  if (tools && !isBuiltin(nextExpertId)) throw new Error("请先为 Bot 选择引擎");
+  if (tools?.mcp.length && nextExpertId === "trae") throw new Error("TRAE 不支持加载 MCP");
   const effectiveEngine = nextEngine ?? botEngineOf(bot);
   const isShared = members.length > 1 || !!bot.sharedConvKey;
   if (nextScoutAgent === "agy") {
@@ -698,6 +723,9 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   if (nextScoutAgent && accountBoundEngine(nextScoutAgent) && !canUseExpert(bot.owner, nextScoutAgent)) {
     throw new Error("无权将此个人账号绑定引擎设为后台引擎");
   }
+  if ((accountBoundEngine(effectiveEngine) || accountBoundEngine(nextScoutAgent)) && sql(
+    "SELECT 1 FROM bot_channel_bots b JOIN bot_channel_users u ON u.channel_id = b.channel_id WHERE b.bot_id = ? GROUP BY b.channel_id HAVING COUNT(*) > 1",
+  ).get(botId)) throw new Error("已加入共享频道的 Bot 不能使用个人账号绑定引擎");
   if (isShared && accountBoundEngine(effectiveEngine)) {
     throw new Error("已开启多人共享的 Bot 不能切换到个人账号绑定引擎（如 Antigravity），请新建个人 Bot 使用");
   }
@@ -723,12 +751,14 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     }
     sql(`
       UPDATE bots
-      SET expert_id = ?, name = ?, description = ?, avatar = ?, soul = ?, is_primary = ?,
+      SET expert_id = ?, engine = ?, tools_cfg = ?, name = ?, description = ?, avatar = ?, soul = ?, is_primary = ?,
           scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?,
           auto_rollover_cfg = ?, automation_cfg = ?, updated_at = ?
       WHERE id = ?
     `).run(
       nextExpertId,
+      isBuiltin(nextExpertId) ? nextExpertId : null,
+      tools ? JSON.stringify(tools) : null,
       nextName,
       nextDescription,
       nextAvatar ?? null,
@@ -767,6 +797,13 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
       }
       updateConversation(key, convPatch);
     };
+    if (nextEngine) {
+      for (const conv of listConversations()) {
+        if (conv.botId === bot.id && conv.botRole === "channel") {
+          updateConversation(conv.key, { agent: nextEngine, expert: nextCustomExpert });
+        }
+      }
+    }
     syncConv(bot.mainConvKey);
     syncConv(bot.sharedConvKey, "共享");
     for (const m of members) {
@@ -844,7 +881,7 @@ export function addBotMember(ownerId: string, botId: string, targetUserId: strin
         key: sharedKey,
         channel: "web",
         channelId: "web",
-        agent: mainConv?.agent ?? resolved.engine,
+        agent: bot.engine ?? mainConv?.agent ?? resolved.engine,
         ...(mainConv?.expert ? { expert: mainConv.expert } : resolved.expert ? { expert: resolved.expert } : {}),
         ...(mainConv?.cwd ? { cwd: mainConv.cwd } : resolved.cwd ? { cwd: resolved.cwd } : {}),
         owner: ownerId,
@@ -896,7 +933,7 @@ export function ensureMemberDmConv(botId: string, userId: string): string {
   }
 
   const mainConv = getConversation(bot.mainConvKey);
-  const engine = mainConv?.agent ?? (isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine ?? "claude");
+  const engine = bot.engine ?? mainConv?.agent ?? (isBuiltin(bot.expertId) ? bot.expertId : getExpert(bot.expertId)?.engine ?? "claude");
   if (accountBoundEngine(engine)) {
     throw new Error("个人账号绑定引擎（如 Antigravity）的 Bot 仅限绑定账号本人使用");
   }

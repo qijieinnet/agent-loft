@@ -84,6 +84,8 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
   return {
     id: bot.id,
     owner: bot.owner,
+    engine: bot.engine,
+    ...(membership.role === "owner" ? { tools: bot.tools } : {}),
     expertId: bot.expertId,
     expert,
     name: bot.name,
@@ -173,7 +175,8 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       const bot = createBot(
         user.id,
         {
-          expertId: String(body.expertId ?? ""),
+          engine: String(body.engine ?? body.expertId ?? ""),
+          tools: body.tools,
           name: typeof body.name === "string" ? body.name : undefined,
           description: typeof body.description === "string" ? body.description : undefined,
           avatar: typeof body.avatar === "string" ? body.avatar : undefined,
@@ -269,7 +272,9 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           ...(body.description !== undefined ? { description: String(body.description) } : {}),
           ...(body.avatar !== undefined ? { avatar: body.avatar === null ? null : String(body.avatar) } : {}),
           ...(body.soul !== undefined ? { soul: String(body.soul) } : {}),
-          ...(body.expertId !== undefined ? { expertId: String(body.expertId) } : {}),
+          ...(body.engine !== undefined || (body.expertId !== undefined && body.expertId !== bot.expertId)
+            ? { engine: String(body.engine ?? body.expertId) } : {}),
+          ...(body.tools !== undefined ? { tools: body.tools } : {}),
           ...(body.cwd !== undefined ? { cwd: body.cwd === null ? null : String(body.cwd) } : {}),
           ...(body.isPrimary !== undefined ? { isPrimary: body.isPrimary === true } : {}),
           ...(body.scoutAgent !== undefined ? { scoutAgent: body.scoutAgent === null ? null : String(body.scoutAgent) } : {}),

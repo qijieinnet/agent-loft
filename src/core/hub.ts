@@ -77,7 +77,7 @@ import { clearConversationToolAllows, listConversationToolAllows } from "./appro
 import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-prompt.js";
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
-import { botEvents, botPromptBlock } from "./bots.js";
+import { botEvents, botPromptBlock, getBot } from "./bots.js";
 import { channelPromptBlock } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
@@ -840,6 +840,8 @@ class Hub extends EventEmitter<{
     const driver = this.requireDriver(conv);
     // 撤回共享后，即使上一轮还在运行，也不能把新输入交给缓存着的会话。
     if (!canUseExpert(memoryOwnerOf(conv), conv.expert ?? conv.agent)) throw new Error("这条对话用的专家或 Agent 已删除、取消共享或未获授权。新开一个对话，换个专家吧。");
+    const bot = conv.botId ? getBot(conv.botId) : undefined;
+    if (bot?.engine && !canUseExpert(bot.owner, bot.engine)) throw new Error("Bot 所有者已无权使用绑定的引擎");
     const existing = this.live.get(key);
     if (existing && existing.agent === conv.agent && existing.cwd === conv.cwd && !opts.resumeId) {
       this.liveUsedAt.set(existing.id, Date.now());
@@ -877,7 +879,7 @@ class Hub extends EventEmitter<{
     const taskOwner = memoryOwnerOf(conv);
     // 技能也跟着主人走：他启用的技能、填的变量；成员看不到机器上原有的技能（见 skill-runtime.ts）。
     // 自定义专家只给它选中的
-    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent) : {};
+    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, bot) : {};
     const skills = expert ? sessionSkills(taskOwner, expert.skills) : builtin.skills;
     const permission = this.effectivePermission(conv);
     const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
@@ -1531,7 +1533,7 @@ class Hub extends EventEmitter<{
     // 只有内置的 Claude Code 专家读机器上的技能；自定义专家的技能白名单里只有它选的
     if (!conv || conv.agent !== "claude" || conv.expert) return null;
     const owner = memoryOwnerOf(conv);
-    if (!owner || (getUser(owner)?.role === "admin" && builtinAgentDefaults(owner).claude.machineSkills)) return null;
+    if (!owner || (getUser(owner)?.role === "admin" && !(conv.botId && getBot(conv.botId)?.tools) && builtinAgentDefaults(owner).claude.machineSkills)) return null;
     const driver = this.enabledAgents().find((d) => d.id === conv.agent);
     if (!driver?.commands) return null;
     const native = await withTimeout(driver.commands(conv.cwd), "读取命令列表").catch(() => [] as AgentCommand[]);

@@ -79,7 +79,7 @@ export function listDelegatableBots(userId: string, excludeBotId: string): Deleg
     if (botUnavailableReason(bot, enabled)) continue;
     const ex = isBuiltin(bot.expertId) ? undefined : getExpert(bot.expertId);
     const expertName = ex ? ex.name : hub.label(bot.expertId);
-    const accessLabel = ex ? ACCESS_LABEL[ex.access] : "内置完整能力";
+    const accessLabel = ex ? ACCESS_LABEL[ex.access] : bot.tools ? "Bot 指定的技能与 MCP" : "引擎默认配置";
     const readableMemos: string[] = [];
     const writableMemos: string[] = [];
     for (const s of sources) {
@@ -186,7 +186,7 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
   } else {
     const baseConv = getConversation(target.mainConvKey);
     const ex = isBuiltin(target.expertId) ? undefined : getExpert(target.expertId);
-    const engine = baseConv?.agent ?? (ex ? ex.engine : target.expertId);
+    const engine = target.engine ?? baseConv?.agent ?? ex?.engine ?? target.expertId;
     targetConvKey = `web:bot-dlg-${crypto.randomBytes(6).toString("hex")}`;
     // 隔离委托会话归属发起用户（保证授权卡与可见性正确）；如果是共享 Bot 且非所有者调用，后续记忆层会按共享隔离处理
     ensureConversation({

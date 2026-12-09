@@ -170,6 +170,10 @@ test("专家撤权与引擎停用检测（禁止静默换引擎）+ 删号转让
   updateExpert(admin.id, sharedEx.id, { shared: false });
   assert.ok(botUnavailableReason(bobBot, ["claude"])?.includes("取消共享"));
 
+  const detached = updateBot(bob.id, bobBot.id, { engine: "claude", tools: { skills: [], mcp: [] } }, ["claude"]);
+  assert.equal(detached.engine, "claude");
+  assert.equal(botUnavailableReason(detached, ["claude"]), undefined);
+  assert.equal(getConversation(detached.mainConvKey)?.expert, undefined);
   // 删号时：共享 Bot 自动转让给活跃成员，私人 Bot 自动清理
   const tempOwner = createUser({ name: "temp-owner", password: "password-1" });
   const ownShared = createBot(tempOwner.id, { expertId: "claude", name: "待转让 Bot" }, ["claude"]);

@@ -28,14 +28,6 @@ export function formatDuration(ms: number): string {
 // 空白全去掉：实时的 result 和落盘的记录在换行、空格上可能不完全一致
 const squash = (text: string): string => text.replace(/\s+/g, "");
 
-/**
- * Claude 的 result 只是这一轮最后一段文字，而记录里同一轮的多段文字会拼在一起，
- * 所以比的是「记录里的正文以它结尾」。
- */
-function endsWithTail(text: string, tail: string): boolean {
-  return squash(text).endsWith(tail);
-}
-
 /** 记一轮的脚注，返回这一行的编号（这一轮改了什么要等快照做完才知道，到时候用 setFooterChanges 补上）。没记就是 undefined */
 export function recordFooter(sessionId: string | undefined, text: string, footer: string, changes?: TurnChanges): number | undefined {
   const t = squash(text).slice(-TAIL);
@@ -75,12 +67,18 @@ export function attachFooters(sessionId: string, messages: HistoryMessage[]): Hi
   let next = 0;
   return messages.map((m) => {
     if (m.role !== "assistant" || next >= entries.length) return m;
-    if (!m.text.trim()) return m;
-    const found = entries.findIndex((e, i) => i >= next && endsWithTail(m.text, e.t));
-    if (found < 0) return m;
-    next = found + 1;
-    const changes = changesOf(entries[found]!);
-    return { ...m, footer: entries[found]!.f, ...(changes ? { changes } : {}) };
+    // 记录会合并同一轮的多段文字，只用正文末尾匹配。旧消息可能没有脚注，
+    // 每条正文只去一次空白，再与剩余的短尾串比较。
+    const tail = squash(m.text).slice(-TAIL);
+    if (!tail) return m;
+    for (let i = next; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (!tail.endsWith(entry.t)) continue;
+      next = i + 1;
+      const changes = changesOf(entry);
+      return { ...m, footer: entry.f, ...(changes ? { changes } : {}) };
+    }
+    return m;
   });
 }
 

@@ -41,7 +41,7 @@ import { hub, type EventEnvelope } from "./hub.js";
 import { ensureConversation, flushStore, getConversation, updateAgentBinding, updateConversation } from "./store.js";
 import { isSilentReply, SILENT_MARK, stripSilentMark } from "./task-prompt.js";
 import { formatDateTime, serverTimeZone } from "./task-schedule.js";
-import { isBuiltin, getExpert } from "./experts.js";
+import { getExpert } from "./experts.js";
 
 const TICK_MS = 15_000;
 const LEASE_MS = 120_000;
@@ -91,12 +91,12 @@ export function buildHeartbeatPrompt(bot: Bot, notebook: string, recentEventCoun
 
 function resolveRunnerEngine(bot: Bot): { agent: string; expert?: string; model?: string } {
   const enabled = hub.enabledAgents().map((d) => d.id);
-  // 优先用 Scout 低成本引擎/模型，但仅当其已启用时；否则使用 Bot 绑定专家的引擎
+  // 优先用 Scout 低成本引擎/模型，但仅当其已启用时；否则使用 Bot 的主引擎
   if (bot.scoutAgent && enabled.includes(bot.scoutAgent)) {
     return { agent: bot.scoutAgent, ...(bot.scoutModel ? { model: bot.scoutModel } : {}) };
   }
-  const ex = isBuiltin(bot.expertId) ? undefined : getExpert(bot.expertId);
-  const agent = ex ? ex.engine : bot.expertId;
+  const ex = bot.engine ? undefined : getExpert(bot.expertId);
+  const agent = bot.engine ?? ex?.engine ?? bot.expertId;
   return {
     agent,
     ...(ex ? { expert: ex.id } : {}),

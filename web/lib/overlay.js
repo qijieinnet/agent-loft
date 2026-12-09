@@ -31,9 +31,10 @@ export function showMenu(anchor, items) {
   menu.style.top = `${Math.max(8, Math.min(r.bottom + (anchor instanceof Element ? 4 : 0), innerHeight - menu.offsetHeight - 8))}px`;
   menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - w - 8))}px`;
   ui.menu = menu;
+  document.addEventListener("keydown", onMenuKey);
   setTimeout(() => {
+    if (ui.menu !== menu) return;
     document.addEventListener("pointerdown", onOutsideMenu);
-    document.addEventListener("keydown", onMenuKey);
     addEventListener("blur", closeMenu);
   }, 0);
 }

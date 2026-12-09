@@ -32,7 +32,7 @@ import {
   type Role,
   type User,
 } from "../../core/users.js";
-import type { AttachmentInfo, SavedAttachment } from "../../core/types.js";
+import type { AttachmentInfo, HistoryMessage, SavedAttachment } from "../../core/types.js";
 import { transaction } from "../../core/db.js";
 import { dailyUsage } from "../../core/usage.js";
 import { localUsage } from "../../core/local-usage.js";
@@ -74,6 +74,7 @@ import { WORKBUDDY_ENVIRONMENTS } from "../../agents/workbuddy/sdk.js";
 import { listProviders as piProviders, removeCredential as piRemoveCredential, setApiKey as piSetApiKey } from "../../agents/pi/sdk.js";
 import { CUSTOM_APIS as PI_CUSTOM_APIS, deleteCustom as piDeleteCustom, discoverModels as piDiscoverModels, listCustom as piListCustom, saveCustom as piSaveCustom } from "../../agents/pi/custom.js";
 import { answerOAuth as piAnswerOAuth, cancelOAuth as piCancelOAuth, oauthState as piOAuthState, startOAuth as piStartOAuth } from "../../agents/pi/oauth.js";
+import { beginCliUpdate, checkCliUpdate, cliStatus, cliUpdating, type CliEngine } from "../../agents/cli-updates.js";
 import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage, type PackageEngine } from "../../agents/engine-packages.js";
 import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
 import { feishuBots } from "../feishu/index.js";
@@ -257,13 +258,14 @@ function serveUpload(res: ServerResponse, user: User, requested: string, downloa
 // ---------- agent 回复里提到的文件 ----------
 
 /** 每条会话 agent 回复的全文（从 agent 记录里读，比较慢）：缓存一会儿，一屏好几张图不用每张都读一遍 */
-const replyTextCache = new Map<string, { at: number; text: string }>();
+type HistorySnapshot = { seq: number; messages: WeakRef<HistoryMessage[]> };
+const replyTextCache = new Map<string, { at: number; text: string; snapshot?: HistorySnapshot }>();
 const replyTextInflight = new Map<string, Promise<string>>();
 
-function cacheReplyText(key: string, messages: { role: string; text: string }[]): string {
+function cacheReplyText(key: string, messages: HistoryMessage[], snapshot?: HistorySnapshot): string {
   const text = messages.filter((m) => m.role === "assistant").map((m) => m.text).join("\n");
   replyTextCache.delete(key);
-  replyTextCache.set(key, { at: Date.now(), text });
+  replyTextCache.set(key, { at: Date.now(), text, snapshot });
   // 只留最近的几十条会话
   for (const k of replyTextCache.keys()) {
     if (replyTextCache.size <= 50) break;
@@ -283,6 +285,20 @@ function historyReplyText(key: string): Promise<string> {
     });
   replyTextInflight.set(key, job);
   return job;
+}
+
+// Cursor points to the first already delivered message. Appends keep it valid;
+// rewinds or session switches that move the boundary require a fresh first page.
+function historyCursor(messages: HistoryMessage[], index: number) {
+  const m = messages[index];
+  if (!m) return null;
+  const digest = crypto.createHash("sha256").update(JSON.stringify([m.role, m.anchor, m.ts, m.question?.id, m.text])).digest("hex").slice(0, 24);
+  return index + "." + digest;
+}
+
+function historyPage(messages: HistoryMessage[], end: number, limit: number) {
+  const start = Math.max(0, end - limit);
+  return { messages: messages.slice(start, end), before: start ? historyCursor(messages, start) : null };
 }
 
 /** 这条会话的 agent 回复里写没写过这个路径。缓存里没有、缓存又不是刚读的，就重读一次再说 */
@@ -1349,6 +1365,20 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return;
     }
     if (sub === "history" && method === "GET") {
+      const paged = url.searchParams.has("limit");
+      const limit = Number(url.searchParams.get("limit"));
+      if (paged && (!Number.isInteger(limit) || limit < 1 || limit > 100)) throw new HttpError(400, "历史分页大小无效");
+      const before = url.searchParams.get("before");
+      if (before !== null) {
+        if (!paged || !/^[1-9]\d{0,9}\.[a-f0-9]{24}$/.test(before)) throw new HttpError(400, "历史分页位置无效");
+        const end = Number(before.split(".")[0]);
+        const cached = replyTextCache.get(key)?.snapshot;
+        const same = cached && hub.eventsSince(key, cached.seq)?.length === 0;
+        const records = (same ? cached.messages.deref() : undefined) ?? await hub.history(key);
+        if (before !== historyCursor(records, end)) throw new HttpError(409, "会话历史已变化，请重新加载");
+        sendJson(res, 200, historyPage(records, end, limit));
+        return;
+      }
       // 读历史是异步的。要保证「历史快照 + 进行中这一轮的事件 + 之后的补发」首尾相接、
       // 不重不漏，只在两种情况下接受这次读到的快照：
       //   a) 读的过程中这条会话没有任何新事件；
@@ -1388,11 +1418,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           messages = messages.slice(0, lastUser);
         }
       }
-      cacheReplyText(key, messages);
+      const page = paged ? historyPage(messages, messages.length, limit) : { messages };
+      cacheReplyText(key, messages, paged && messages.length > limit ? { seq, messages: new WeakRef(messages) } : undefined);
+      const lastTodoEvent = paged && messages.findLast(m => m.role === "user" || m.todos !== undefined);
       setServerTiming(res, { read: readMs, total: performance.now() - startedAt });
       sendJson(res, 200, {
         info: hub.info(key),
-        messages,
+        ...page,
+        ...(paged ? { todos: (lastTodoEvent && lastTodoEvent.todos) || null } : {}),
         live,
         // 进行中这一轮弹过的卡（已经处理了的也要）：重放到 ix 事件时放回原位
         interactions: live.flatMap((e) => (e.ev.type === "ix" ? [interactions.get(e.ev.id)].filter((i) => !!i) : [])),
@@ -1624,7 +1657,38 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }));
     return;
   }
-  const sdkRoute = /^\/api\/engine-packages\/(claude|pi|workbuddy)(?:\/(check|install|rollback|restart))?$/.exec(p);
+  const restartEngine = /^\/api\/engine-packages\/(claude|pi|workbuddy|codex|agy|dsh|trae)\/restart$/.exec(p);
+  if (restartEngine && method === "POST") {
+    const id = restartEngine[1]!;
+    const state = engineIds.includes(id as PackageEngine) ? packageStatus(id as PackageEngine) : cliStatus(id as CliEngine);
+    if (!state.restart) throw new HttpError(400, "当前引擎没有等待生效的版本");
+    if (!serviceManager()) throw new HttpError(400, "请在任务完成后手动重启前台服务");
+    if (upgradeStatus().upgrading || cliUpdating() || engineIds.some(e => packageStatus(e).busy)
+      || listConversations().some(c => hub.liveInUse(c.key))) {
+      throw new HttpError(400, "仍有对话、通话或安装在进行，请等结束后重试");
+    }
+    res.once("finish", () => process.kill(process.pid, "SIGTERM"));
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  const cliRoute = /^\/api\/engine-packages\/(codex|agy|dsh|trae)(?:\/(check|install))?$/.exec(p);
+  if (cliRoute) {
+    const id = cliRoute[1] as CliEngine;
+    try {
+      if (!cliRoute[2] && method === "GET") sendJson(res, 200, cliStatus(id));
+      else if (cliRoute[2] === "check" && method === "POST") sendJson(res, 200, await checkCliUpdate(id));
+      else if (cliRoute[2] === "install" && method === "POST") {
+        const body = await readJsonBody<{ version: string }>(req);
+        beginCliUpdate(id, body.version, invalidateHealth);
+        sendJson(res, 202, cliStatus(id));
+      } else throw new HttpError(405, "请求方法无效");
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  const sdkRoute = /^\/api\/engine-packages\/(claude|pi|workbuddy)(?:\/(check|install|rollback))?$/.exec(p);
   if (sdkRoute) {
     const id = sdkRoute[1] as PackageEngine;
     const action = sdkRoute[2];
@@ -1641,15 +1705,6 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       } else if (action === "rollback" && method === "POST") {
         await rollbackPackage(id);
         sendJson(res, 200, packageStatus(id));
-      } else if (action === "restart" && method === "POST") {
-        if (!packageStatus(id).restart) throw new Error("当前引擎没有等待生效的版本");
-        if (!serviceManager()) throw new Error("请在任务完成后手动重启前台服务");
-        if (upgradeStatus().upgrading || engineIds.some(e => packageStatus(e).busy)
-          || listConversations().some(c => hub.liveInUse(c.key))) {
-          throw new Error("仍有对话、通话或安装在进行，请等结束后重试");
-        }
-        res.once("finish", () => process.kill(process.pid, "SIGTERM"));
-        sendJson(res, 200, { ok: true });
       } else throw new HttpError(405, "请求方法无效");
     } catch (err) {
       if (err instanceof HttpError) throw err;

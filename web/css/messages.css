@@ -56,6 +56,11 @@
   gap: 4px;
 }
 
+.history-more {
+  align-self: center;
+  margin-bottom: 6px;
+}
+
 .empty {
   margin: auto;
   text-align: center;

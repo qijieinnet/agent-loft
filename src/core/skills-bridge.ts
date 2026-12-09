@@ -9,6 +9,7 @@ import { hub } from "./hub.js";
 import { interactions } from "./interactions.js";
 import { config } from "./config.js";
 import { TASK_TOOL_TIMEOUT_SEC } from "./tasks-mcp.js";
+import { getBot } from "./bots.js";
 import { builtinAgentDefaults } from "./builtin-agents.js";
 import { expertTools, getExpert, isBuiltin } from "./experts.js";
 import { getConversation } from "./store.js";
@@ -93,7 +94,8 @@ export function skillScope(userId: string, convKey: string): Set<string> | undef
       return ids;
     }
     if (isBuiltin(conv.agent)) {
-      const picked = builtinAgentDefaults(userId)[conv.agent].skills;
+      const bot = conv.botId ? getBot(conv.botId) : undefined;
+      const picked = bot?.tools?.skills ?? builtinAgentDefaults(userId)[conv.agent].skills;
       return picked ? new Set(picked) : undefined;
     }
   } catch {

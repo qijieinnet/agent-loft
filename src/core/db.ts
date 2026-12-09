@@ -292,6 +292,19 @@ export function database(): DatabaseSync {
       }
     }
   }
+  for (const col of ["engine", "tools_cfg"]) {
+    if (botColumns.some(c => c.name === col)) continue;
+    try {
+      opened.exec(`ALTER TABLE bots ADD COLUMN ${col} TEXT`);
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  // 内置标识本身就是引擎 ID；旧自定义专家由所有者在设置中切换。
+  if (!opened.prepare("SELECT 1 FROM migrations WHERE name = 'bot-engine-binding'").get()) {
+    opened.exec("UPDATE bots SET engine = expert_id WHERE engine IS NULL AND expert_id IN ('claude','codex','workbuddy','pi','dsh','agy','trae')");
+    opened.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES ('bot-engine-binding', ?)").run(Date.now());
+  }
   // 一次性清理 v0.2.145 移除 Web Bot 时遗留的废弃表
   if (!opened.prepare("SELECT 1 FROM migrations WHERE name = ?").get(LEGACY_BOT_CLEANUP_MIGRATION)) {
     opened.exec(LEGACY_BOT_DROP_SQL);
