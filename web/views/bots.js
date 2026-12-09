@@ -11,6 +11,8 @@ import { closeSide, scheduleSidebar } from "./sidebar.js";
 import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
 import { selectRightPanel } from "./workspace-entry.js";
 
+import { focusSheetPage, leaveSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
+
 const D = {
   open: false,
   botId: null,
@@ -176,20 +178,20 @@ function isAvatarImage(val) {
   return typeof val === "string" && (val.startsWith("data:image/") || val.startsWith("/") || /^https?:\/\//i.test(val));
 }
 
-function createAvatarControl(initialValue, disabled = false) {
+export function createAvatarControl(initialValue, disabled = false, fallback = null, label = "头像") {
   let value = isAvatarImage(initialValue) ? initialValue : "";
   let dirty = false;
   const fileIn = h("input", { type: "file", accept: "image/*", hidden: true, disabled });
   const preview = h("button", {
     type: "button",
     class: "avatar-preview",
-    title: disabled ? "Bot 头像" : "上传头像",
-    "aria-label": disabled ? "Bot 头像" : "上传头像",
+    title: disabled ? label : `更换${label}`,
+    "aria-label": disabled ? label : `更换${label}`,
     disabled,
     onclick: () => fileIn.click(),
   });
   const paint = () => {
-    fill(preview, value ? h("img", { src: value, alt: "", draggable: "false" }) : icon("plus"));
+    fill(preview, value ? h("img", { src: value, alt: "", draggable: "false" }) : fallback ?? icon("plus"));
   };
   fileIn.onchange = async () => {
     const f = fileIn.files?.[0];
@@ -199,13 +201,15 @@ function createAvatarControl(initialValue, disabled = false) {
       value = await fileToAvatarDataUrl(f);
       dirty = true;
       paint();
+      preview.dispatchEvent(new Event("change", { bubbles: true }));
     } catch (err) {
       toast(err.message);
     }
   };
   paint();
   return {
-    el: h("div", { class: "avatar-field" }, preview, fileIn),
+    el: h("div", { class: "avatar-field" }, preview, fileIn,
+      fallback && !disabled ? h("span", { class: "sheet-avatar-pencil", "aria-hidden": "true" }, icon("edit")) : null),
     getValue: () => value,
     isDirty: () => dirty,
   };
@@ -233,6 +237,7 @@ function createBotCwdControl({ value = "", placeholder = "点击选择工作目�
               cwd = next;
               dirty = true;
               paint();
+              pickBtn.dispatchEvent(new Event("change", { bubbles: true }));
             }
           },
         });
@@ -254,6 +259,7 @@ function createBotCwdControl({ value = "", placeholder = "点击选择工作目�
           cwd = "";
           dirty = true;
           paint();
+          clearBtn.dispatchEvent(new Event("change", { bubbles: true }));
         }
       },
     },
@@ -317,7 +323,7 @@ export async function reloadPersonalBots() {
     S.personalBots = data.bots ?? [];
     scheduleSidebar();
     if (D.open && D.botId) {
-      if (findPersonalBot(D.botId)) void loadDetail(D.botId);
+      if (findPersonalBot(D.botId)) void loadDetail(D.botId, true);
       else closeBotDrawer();
     }
     document.dispatchEvent(new Event("aim:bots"));
@@ -683,17 +689,20 @@ export function openCreateBotModal() {
 
 function ensureDrawer() {
   if (ui.botDrawer) return;
-  ui.botDrawerHead = h("div", { class: "bot-drawer-head" });
-  ui.botDrawerTabs = h("div", { class: "engine-tabs bot-drawer-tabs", role: "tablist" });
-  ui.botDrawerBody = h("div", { class: "bot-drawer-body" });
-  ui.botDrawer = h(
-    "aside",
-    { class: "bot-drawer", hidden: true, "aria-label": "Bot 设置" },
-    ui.botDrawerHead,
-    h("div", { class: "bot-drawer-tabs-wrap" }, ui.botDrawerTabs),
-    ui.botDrawerBody,
-  );
-  ui.layout?.append(ui.botDrawer);
+  ui.botDrawerHead = h("div");
+  ui.botDrawerBody = h("div", { class: "bot-drawer-body sheet-body" });
+  ui.botDrawer = h("aside", {
+    class: "bot-drawer settings-sheet", hidden: true, "aria-label": "Bot 设置",
+    onkeydown: (e) => sheetKeydown(e, D.tab === "overview" ? null : () => goBotPage("overview"), dismissBotSheet),
+  }, ui.botDrawerHead, ui.botDrawerBody);
+  ui.layout?.append(sheetBackdrop(dismissBotSheet), ui.botDrawer);
+}
+
+function dismissBotSheet() {
+  return leaveSheet(ui.botDrawer, () => {
+    closeBotDrawer();
+    ui.topbar?.querySelector(".top-more")?.focus();
+  });
 }
 
 export function closeBotDrawer() {
@@ -711,15 +720,18 @@ export function openBotDrawer(botId, tab) {
 
   D.open = true;
   D.botId = botId;
-  if (tab) D.tab = tab === "tasks" || tab === "triggers" ? "routines" : tab;
+  D.tab = tab === "tasks" || tab === "triggers" ? "routines" : tab || "overview";
+  ui.botDrawerBody.scrollTop = 0;
   ui.botDrawer.hidden = false;
   renderDrawerShell();
-  void loadDetail(botId);
+  if (D.detail?.bot.id === botId) renderDrawerBody();
+  focusSheetPage(ui.botDrawer);
+  void loadDetail(botId, true);
   document.dispatchEvent(new Event("aim:bots"));
 }
 
 export function toggleBotDrawer(botId) {
-  if (isBotDrawerOpen() && D.botId === botId) closeBotDrawer();
+  if (isBotDrawerOpen() && D.botId === botId) void dismissBotSheet();
   else openBotDrawer(botId);
 }
 
@@ -737,64 +749,51 @@ export function syncBotDrawer() {
   }
 }
 
-async function loadDetail(botId) {
+async function loadDetail(botId, background = false) {
   const tk = ++D.token;
   D.loading = true;
   if (!D.detail || D.detail.bot?.id !== botId) renderDrawerBody();
   try {
     const data = await api(`/api/bots/${encodeURIComponent(botId)}`);
     if (tk !== D.token) return;
+    const keepForm = background && D.detail?.bot?.id === botId && D.detail.bot.isOwner === data.bot.isOwner
+      && ui.botDrawerBody.querySelector(".sheet-form:is([data-dirty], :focus-within)");
     D.detail = data;
     D.loading = false;
-    renderDrawerShell();
+    if (keepForm) return;
     renderDrawerBody();
   } catch (err) {
     if (tk !== D.token) return;
     D.loading = false;
+    if (background && D.detail?.bot?.id === botId) return;
     fill(ui.botDrawerBody, h("div", { class: "bot-alert" }, `加载失败：${err.message}`));
   }
 }
 
-const TABS = [
-  ["overview", "概览"],
-  ["routines", "例行与监听"],
-  ["requests", "请求"],
-  ["activity", "活动"],
-  ["memory", "通知与记忆"],
-  ["members", "成员"],
-];
+const botPageNames = {
+  overview: "Bot 信息", identity: "专家与人设", runner: "后台巡检", ops: "自动化与滚存",
+  notebook: "工作状态本", routines: "例行与监听", requests: "请求", activity: "活动",
+  memory: "通知与记忆", members: "共享成员",
+};
+
+function goBotPage(page) {
+  return leaveSheet(ui.botDrawer, () => {
+    const previous = D.tab;
+    D.tab = page;
+    renderDrawerShell();
+    renderDrawerBody();
+    ui.botDrawerBody.scrollTop = 0;
+    focusSheetPage(ui.botDrawer, page === "overview" && botPageNames[previous]);
+  });
+}
 
 function renderDrawerShell() {
   if (!ui.botDrawer) return;
-  const bot = D.detail?.bot?.id === D.botId ? D.detail.bot : findPersonalBot(D.botId);
-  const openReqs = bot?.openRequestCount ?? (D.detail?.requests ?? []).filter((r) => r.state === "open").length;
-  fill(
-    ui.botDrawerHead,
-    bot ? renderBotAvatar(bot, "in-drawer") : null,
-    h("span", { class: "bot-drawer-title" }, bot?.name ?? "Bot 设置"),
-    h("button", { class: "icon-btn", title: "刷新", onclick: () => D.botId && void loadDetail(D.botId) }, icon("refresh")),
-    h("button", { class: "icon-btn", title: "关闭", onclick: closeBotDrawer }, icon("x")),
-  );
-  fill(
-    ui.botDrawerTabs,
-    TABS.map(([id, label]) =>
-      h(
-        "button",
-        {
-          type: "button",
-          role: "tab",
-          "aria-selected": String(D.tab === id),
-          onclick: () => {
-            D.tab = id;
-            renderDrawerShell();
-            renderDrawerBody();
-          },
-        },
-        label,
-        id === "requests" && openReqs > 0 ? h("span", { class: "bot-badge-count" }, String(openReqs)) : null,
-      ),
-    ),
-  );
+  fill(ui.botDrawerHead, sheetHeader(botPageNames[D.tab], {
+    back: D.tab === "overview" ? null : () => goBotPage("overview"),
+    close: dismissBotSheet,
+    refresh: D.tab === "overview" ? () => leaveSheet(ui.botDrawer, () => loadDetail(D.botId)) : null,
+  }));
 }
 
 function renderDrawerBody() {
@@ -803,7 +802,11 @@ function renderDrawerBody() {
     fill(ui.botDrawerBody, h("p", { class: "muted", style: { margin: "4px 2px" } }, D.loading ? "加载中…" : "暂无数据"));
     return;
   }
-  if (D.tab === "overview") return renderOverviewTab(D.detail);
+  if (D.tab === "overview") return renderBotInfo(D.detail);
+  if (D.tab === "identity") return renderBotIdentity(D.detail.bot);
+  if (D.tab === "notebook") return renderBotNotebook(D.detail.bot);
+  if (D.tab === "runner") return renderBotRunner(D.detail.bot);
+  if (D.tab === "ops") return renderBotAutomation(D.detail.bot);
   if (D.tab === "routines") return renderRoutinesTab(D.detail);
   if (D.tab === "requests") return renderRequestsTab(D.detail);
   if (D.tab === "activity") return renderActivityTab(D.detail);
@@ -813,74 +816,59 @@ function renderDrawerBody() {
 
 // ---------- Tab 1: 概览、Notebook、滚存、Heartbeat 与基本配置 ----------
 
-function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
-  const parts = [];
-  if (bot.unavailable) {
-    parts.push(h("div", { class: "bot-alert" }, `⚠️ ${bot.unavailable}`));
-  }
+function renderBotInfo({ bot, requests, boundFeishuBots, weixinBinding }) {
+  const readOnly = !bot.isOwner;
+  const avatar = createAvatarControl(bot.avatar, readOnly, renderBotAvatar(bot, "sheet-avatar"));
+  const name = h("input", { value: bot.name, maxlength: 40, required: true, disabled: readOnly });
+  const desc = h("textarea", { rows: 2, maxlength: 120, placeholder: "一句话介绍这个 Bot", disabled: readOnly }, bot.description);
+  const profile = sheetForm([avatar.el, sheetField("名称", name), sheetField("简介", desc)], readOnly ? null : async () => {
+    if (!name.value.trim()) throw new Error("Bot 名称不能为空");
+    await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "PATCH", body: {
+      name: name.value.trim(), description: desc.value.trim(), ...(avatar.isDirty() ? { avatar: avatar.getValue() } : {}),
+    } });
+    toast("Bot 资料已保存");
+    await reloadPersonalBots();
+  });
+  const row = (page, glyph, detail) => sheetRow(botPageNames[page], glyph, detail, () => goBotPage(page));
+  const bindings = [...(boundFeishuBots ?? []).map((fb) => fb.name), ...(weixinBinding?.bound ? ["微信 ClawBot"] : [])];
+  fill(ui.botDrawerBody, bot.unavailable ? h("div", { class: "bot-alert" }, bot.unavailable) : null,
+    profile,
+    sheetGroup("运行设置", row("identity", "spark", [bot.expert?.name || bot.expertId, bot.cwd].filter(Boolean).join(" · ")),
+      row("runner", "gauge", bot.heartbeat?.enabled ? `每 ${bot.heartbeat.intervalMin} 分钟` : "未启用"),
+      row("ops", "terminal", bot.autoRollover?.enabled ? "已开启自动滚存" : "手动滚存")),
+    sheetGroup("工作与记录", row("notebook", "notebook", bot.notebook?.updatedAt && relTime(bot.notebook.updatedAt)),
+      row("routines", "clock", `${bot.taskCount ?? 0} 个定时任务 · ${bot.triggerCount ?? 0} 个事件监听`),
+      row("requests", "inbox", `${bot.openRequestCount ?? (requests ?? []).filter((r) => r.state === "open").length} 个待处理`),
+      row("activity", "outline")),
+    sheetGroup("共享与通知", row("members", "chat", bot.isShared ? `${bot.members.length} 位成员` : "个人私有"),
+      row("memory", "bookmark", bindings.join("、"))),
+    bot.isOwner ? sheetGroup(null, sheetRow("删除 Bot", "trash", null, () => deleteBot(bot), true)) : null);
+}
 
-  parts.push(
-    h(
-      "div",
-      { class: "bot-stats-bar" },
-      h("span", { class: "status-tag" }, bot.isShared ? `多人共享 · ${bot.members.length} 人` : "个人私有"),
-      h("span", { class: "status-tag" }, `定时任务 ${bot.taskCount}`),
-      h("span", { class: "status-tag" }, `事件监听 ${bot.triggerCount}`),
-      (boundFeishuBots ?? []).length
-        ? h("span", { class: "status-tag ok" }, `飞书专属：${boundFeishuBots.map((b) => b.name).join("、")}`)
-        : null,
-      weixinBinding?.bound
-        ? h("span", { class: "status-tag ok" }, "微信 ClawBot 已绑定")
-        : null,
-    ),
-  );
-
+function renderBotNotebook(bot) {
   // 工作状态本（Notebook）—— 所有成员可查看和协同编辑
   const nbArea = h("textarea", { rows: 5, maxlength: "4000", placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文（Bot 和你都能直接读写）…" });
   nbArea.value = bot.notebook?.content ?? "";
-  const nbSave = h("button", { class: "btn primary small" }, "保存状态本");
-  nbSave.onclick = async () => {
-    nbSave.disabled = true;
-    try {
-      const { notebook } = await api(`/api/bots/${encodeURIComponent(bot.id)}/notebook`, {
-        method: "PUT",
-        body: { content: nbArea.value, rev: bot.notebook?.rev },
-      });
-      D.detail.bot.notebook = notebook;
-      toast(`工作状态本已保存（rev ${notebook.rev}）`);
-      renderDrawerBody();
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      nbSave.disabled = false;
-    }
-  };
-  const rolloverBtn = h("button", { class: "btn small", title: "保留聊天记录与状态本，开启全新上下文窗口以节省 Token", onclick: () => void rolloverBotConv(bot, S.current) }, "开启新话题");
+  const revision = bot.notebook?.updatedAt ? `rev ${bot.notebook.rev} · ${relTime(bot.notebook.updatedAt)}` : "空白";
+  const form = sheetForm([sheetField("工作状态本", nbArea), h("small", { class: "muted" }, revision)], async () => {
+    const { notebook } = await api(`/api/bots/${encodeURIComponent(bot.id)}/notebook`, {
+      method: "PUT", body: { content: nbArea.value, rev: bot.notebook?.rev },
+    });
+    bot.notebook = notebook;
+    if (D.detail?.bot?.id === bot.id) D.detail.bot.notebook = notebook;
+    toast(`工作状态本已保存（rev ${notebook.rev}）`);
+    if (form.isConnected) renderDrawerBody();
+  });
+  fill(ui.botDrawerBody, form, sheetGroup(null, sheetRow("开启新话题", "chat", "保留聊天记录和状态本", () => leaveSheet(ui.botDrawer, () => rolloverBotConv(bot, S.current)))));
+}
 
-  parts.push(
-    h(
-      "section",
-      { class: "section" },
-      h(
-        "h4",
-        {},
-        "工作状态本（Notebook）",
-        h("span", { class: "grow" }),
-        h("small", {}, bot.notebook?.updatedAt ? `rev ${bot.notebook.rev} · ${relTime(bot.notebook.updatedAt)}` : "空白"),
-      ),
-      h("label", { class: "field" }, nbArea),
-      h("div", { class: "row" }, nbSave, rolloverBtn),
-    ),
-  );
-
+function renderBotIdentity(bot) {
   // 基础身份配置（Owner 可编辑，Member 只读）
   const choices = expertChoices();
-  const nameIn = h("input", { type: "text", value: bot.name, maxlength: "40", disabled: !bot.isOwner });
-  const descIn = h("input", { type: "text", value: bot.description ?? "", maxlength: "120", disabled: !bot.isOwner, placeholder: "一句话说明这个 Bot 做什么（显示在侧栏名称后）" });
-  const editAvatar = createAvatarControl(bot.avatar ?? "", !bot.isOwner);
   const expertSel = h(
     "select",
     { disabled: !bot.isOwner },
+    !choices.some((e) => e.id === bot.expertId) ? h("option", { value: bot.expertId, selected: true, disabled: true }, bot.expert?.name || bot.expertId) : null,
     choices.map((e) => {
       const blocked = bot.isShared && (e.engine === "agy" || e.engine === "trae") && e.id !== bot.expertId;
       return h(
@@ -899,55 +887,35 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   soulArea.value = bot.soul ?? "";
   const primaryCb = h("input", { type: "checkbox", checked: !!bot.isPrimary, disabled: !bot.isOwner });
 
-  const saveIdentity = h("button", { class: "btn primary small" }, "保存身份设置");
-  saveIdentity.onclick = async () => {
-    saveIdentity.disabled = true;
-    try {
-      const cwdChanged = cwdCtrl.isDirty();
-      const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
-        method: "PATCH",
-        body: {
-          name: nameIn.value.trim(),
-          description: descIn.value.trim(),
-          ...(editAvatar.isDirty() ? { avatar: editAvatar.getValue() || null } : {}),
-          expertId: expertSel.value,
-          ...(cwdChanged ? { cwd: cwdCtrl.getValue() || null } : {}),
-          soul: soulArea.value,
-          isPrimary: primaryCb.checked,
-        },
-      });
-      if (cwdChanged && res?.bot?.cwd) {
-        for (const k of [res.bot.mainConvKey, res.bot.sharedConvKey, res.bot.dmConvKey]) {
-          const cv = k ? S.convs.get(k) : null;
-          if (cv) cv.cwd = res.bot.cwd;
-        }
+  const save = async () => {
+    const cwdChanged = cwdCtrl.isDirty();
+    const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH",
+      body: {
+        expertId: expertSel.value,
+        ...(cwdChanged ? { cwd: cwdCtrl.getValue() || null } : {}),
+        soul: soulArea.value,
+        isPrimary: primaryCb.checked,
+      },
+    });
+    if (cwdChanged && res?.bot?.cwd) {
+      for (const k of [res.bot.mainConvKey, res.bot.sharedConvKey, res.bot.dmConvKey]) {
+        const cv = k ? S.convs.get(k) : null;
+        if (cv) cv.cwd = res.bot.cwd;
       }
-      toast(cwdChanged ? "身份与工作目录已保存（下条消息将开启新会话）" : "身份设置已保存");
-      await reloadPersonalBots();
-      await loadDetail(bot.id);
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      saveIdentity.disabled = false;
     }
+    toast(cwdChanged ? "身份与工作目录已保存（下条消息将开启新会话）" : "身份设置已保存");
+    await reloadPersonalBots();
   };
+  fill(ui.botDrawerBody, sheetForm([
+    h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
+    h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
+    h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),
+    h("label", { class: "check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
+  ], bot.isOwner ? save : null));
+}
 
-  parts.push(
-    h(
-      "section",
-      { class: "section" },
-      h("h4", {}, "身份与人设"),
-      h("label", { class: "field" }, h("span", {}, "名称"), nameIn),
-      h("label", { class: "field" }, h("span", {}, "简介"), descIn),
-      h("div", { class: "field" }, h("span", {}, "头像"), editAvatar.el),
-      h("label", { class: "field" }, h("span", {}, "绑定专家"), expertSel),
-      h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
-      h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),
-      h("label", { class: "check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
-      bot.isOwner ? h("div", { class: "row" }, saveIdentity) : h("div", { class: "muted" }, "仅 Bot 所有者可修改身份与人设"),
-    ),
-  );
-
+function renderBotRunner(bot) {
   // 后台巡检与低成本 Scout 模型（Owner 可编辑，Heartbeat 勾选时才展开详细项）
   const enabledAgents = S.agents.filter((a) => a.enabled && a.id !== "agy" && !(bot.isShared && a.id === "trae"));
   const scoutAgentSel = h(
@@ -994,48 +962,34 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   hbEnabled.onchange = () => { hbExtra.hidden = !hbEnabled.checked; };
   syncScoutHints();
 
-  const saveRunner = h("button", { class: "btn primary small" }, "保存巡检设置");
-  saveRunner.onclick = async () => {
-    saveRunner.disabled = true;
-    try {
-      await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
-        method: "PATCH",
-        body: {
-          scoutAgent: scoutAgentSel.value || null,
-          scoutModel: scoutModelIn.value.trim() || null,
-          heartbeat: {
-            enabled: hbEnabled.checked,
-            intervalMin: Number(hbInterval.value) || 60,
-            prompt: hbPrompt.value,
-          },
+  const save = async () => {
+    await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH",
+      body: {
+        scoutAgent: scoutAgentSel.value || null,
+        scoutModel: scoutModelIn.value.trim() || null,
+        heartbeat: {
+          enabled: hbEnabled.checked,
+          intervalMin: Number(hbInterval.value) || 60,
+          prompt: hbPrompt.value,
         },
-      });
-      toast("后台巡检设置已保存");
-      await reloadPersonalBots();
-      await loadDetail(bot.id);
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      saveRunner.disabled = false;
-    }
+      },
+    });
+    toast("后台巡检设置已保存");
+    await reloadPersonalBots();
   };
+  fill(ui.botDrawerBody, sheetForm([
+    h("div", { class: "muted" }, "用于事件分析与周期自主巡检（无新事项时 0 Token 自动跳过）。"),
+    h("label", { class: "field" }, h("span", {}, "Scout 引擎"), scoutAgentSel),
+    h("label", { class: "field" }, h("span", {}, "Scout 模型（可选）"), scoutModelIn, scoutDatalist),
+    h("div", { class: "bot-divider" }),
+    h("label", { class: "check" }, hbEnabled, h("span", {}, "启用周期自主巡检（Heartbeat）")),
+    hbNotice,
+    hbExtra,
+  ], bot.isOwner ? save : null));
+}
 
-  parts.push(
-    h(
-      "section",
-      { class: "section" },
-      h("h4", {}, "后台巡检与低成本模型"),
-      h("div", { class: "muted" }, "用于事件分析与周期自主巡检（无新事项时 0 Token 自动跳过）。"),
-      h("label", { class: "field" }, h("span", {}, "Scout 引擎"), scoutAgentSel),
-      h("label", { class: "field" }, h("span", {}, "Scout 模型（可选）"), scoutModelIn, scoutDatalist),
-      h("div", { class: "bot-divider" }),
-      h("label", { class: "check" }, hbEnabled, h("span", {}, "启用周期自主巡检（Heartbeat）")),
-      hbNotice,
-      hbExtra,
-      bot.isOwner ? h("div", { class: "row" }, saveRunner) : h("div", { class: "muted" }, "仅 Bot 所有者可修改巡检配置"),
-    ),
-  );
-
+function renderBotAutomation(bot) {
   // 自动上下文滚存 & 本机脚本自动化（Owner 可编辑）
   const arEnabled = h("input", { type: "checkbox", checked: !!bot.autoRollover?.enabled, disabled: !bot.isOwner });
   const arThreshold = h("input", { type: "number", min: "50", max: "95", value: String(bot.autoRollover?.thresholdPct ?? 85), disabled: !bot.isOwner });
@@ -1071,80 +1025,50 @@ function renderOverviewTab({ bot, boundFeishuBots, weixinBinding }) {
   );
   autoEnabled.onchange = () => { autoExtra.hidden = !autoEnabled.checked; };
 
-  const saveOps = h("button", { class: "btn primary small" }, "保存自动化设置");
-  saveOps.onclick = async () => {
-    saveOps.disabled = true;
-    try {
-      await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
-        method: "PATCH",
-        body: {
-          autoRollover: {
-            enabled: arEnabled.checked,
-            thresholdPct: Number(arThreshold.value) || 85,
-            summarize: arSummarize.checked,
-          },
-          automation: {
-            enabled: autoEnabled.checked,
-            runsPerHour: Number(autoRate.value) || 30,
-          },
+  const save = async () => {
+    await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH",
+      body: {
+        autoRollover: {
+          enabled: arEnabled.checked,
+          thresholdPct: Number(arThreshold.value) || 85,
+          summarize: arSummarize.checked,
         },
-      });
-      toast("自动化与滚存设置已保存");
-      await reloadPersonalBots();
-      await loadDetail(bot.id);
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      saveOps.disabled = false;
-    }
+        automation: {
+          enabled: autoEnabled.checked,
+          runsPerHour: Number(autoRate.value) || 30,
+        },
+      },
+    });
+    toast("自动化与滚存设置已保存");
+    await reloadPersonalBots();
   };
+  fill(ui.botDrawerBody, sheetForm([
+    h("label", { class: "check" }, arEnabled, h("span", {}, "上下文超阈值时自动滚存（空闲时静默执行）")),
+    arExtra,
+    h("div", { class: "bot-divider" }),
+    h("label", { class: "check" }, autoEnabled, h("span", {}, "允许本机脚本 / CLI 调用（仅回环 127.0.0.1）")),
+    h("div", { class: "muted" }, "开启后可用 `agent-loft bot run` 从终端、CI 或本地脚本向该 Bot 派活并等待结果；Agent 无法自行开关此项。"),
+    autoExtra,
+  ], bot.isOwner ? save : null));
+}
 
-  parts.push(
-    h(
-      "section",
-      { class: "section" },
-      h("h4", {}, "自动滚存与本机脚本"),
-      h("label", { class: "check" }, arEnabled, h("span", {}, "上下文超阈值时自动滚存（空闲时静默执行）")),
-      arExtra,
-      h("div", { class: "bot-divider" }),
-      h("label", { class: "check" }, autoEnabled, h("span", {}, "允许本机脚本 / CLI 调用（仅回环 127.0.0.1）")),
-      h("div", { class: "muted" }, "开启后可用 `agent-loft bot run` 从终端、CI 或本地脚本向该 Bot 派活并等待结果；Agent 无法自行开关此项。"),
-      autoExtra,
-      bot.isOwner ? h("div", { class: "row" }, saveOps) : null,
-    ),
-  );
-
-  if (bot.isOwner) {
-    const delBtn = h("button", { class: "btn danger small" }, "删除 Bot");
-    delBtn.onclick = async () => {
-      const ok = await confirmDialog({
-        title: `删除 Bot「${bot.name}」？`,
-        message: "将吊销所有事件监听凭据、清理事件记录并解除共享成员关系；已有聊天记录和定时任务仍会保留。",
-        confirmText: "删除",
-        danger: true,
-      });
-      if (!ok) return;
-      try {
-        await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
-        closeBotDrawer();
-        await reloadPersonalBots();
-        toast("已删除 Bot");
-      } catch (err) {
-        toast(err.message);
-      }
-    };
-    parts.push(
-      h(
-        "section",
-        { class: "section danger-zone" },
-        h("h4", {}, "危险操作"),
-        h("div", { class: "muted" }, "删除后无法恢复该 Bot 的监听密钥和共享关系，但历史对话与任务记录会保留。"),
-        h("div", { class: "row" }, delBtn),
-      ),
-    );
+async function deleteBot(bot) {
+  const ok = await confirmDialog({
+    title: `删除 Bot「${bot.name}」？`,
+    message: "将吊销所有事件监听凭据、清理事件记录并解除共享成员关系；已有聊天记录和定时任务仍会保留。",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
+    closeBotDrawer();
+    await reloadPersonalBots();
+    toast("已删除 Bot");
+  } catch (err) {
+    toast(err.message);
   }
-
-  fill(ui.botDrawerBody, ...parts);
 }
 
 // ---------- Tab 2: 统一例行与监听（Routines + 一句话创建 + 事件收件箱） ----------
@@ -1333,12 +1257,8 @@ function renderRoutinesTab({ bot, tasks, triggers, events, routines, isAdmin: is
       actions.push(
         h("button", {
           class: "btn small",
-          onclick: () => {
-            D.tab = "overview";
-            renderDrawerShell();
-            renderDrawerBody();
-          },
-        }, "在概览配置"),
+          onclick: () => goBotPage("runner"),
+        }, "配置后台巡检"),
       );
     }
 

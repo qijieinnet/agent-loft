@@ -1576,3 +1576,110 @@ test("AGY 问答卡点选时提交问题和选项序号", async t => {
   await page.getByRole("button", { name: "梨", exact: true }).click();
   assert.deepEqual(await page.evaluate(() => window.submittedQuestion), { t: "ix", id: "req_agy", op: "select", q: 0, o: 1, v: true });
 });
+
+for (const mobile of [false, true]) {
+  test(`Bot 与频道设置 · ${mobile ? "手机底部浮层" : "桌面侧面板"}`, async (t) => {
+    const { page } = await fixture(t, { mobile });
+    page.setDefaultTimeout(6000);
+    if (mobile) await page.evaluate(async () => (await import("/views/sidebar.js")).closeSide());
+    const bot = { id: "b1", name: "瓦力", description: "生活助手", avatar: "🤖", agent: "codex", expertId: "codex",
+      isOwner: true, members: [], mainConvKey: "web:1", defaultConvKey: "web:1" };
+    const channel = { id: "c1", name: "开发协作", title: "项目讨论与任务", icon: "#", isOwner: true,
+      folders: [], bots: [], botCount: 0, userCount: 1, isolated: true, autoRoute: true };
+    let patch;
+    let rejectPatch = false;
+    await page.route("**/api/bots", (route) => route.fulfill({ json: { bots: [bot] } }));
+    await page.route("**/api/bots/b1", (route) => {
+      if (route.request().method() === "PATCH") {
+        patch = route.request().postDataJSON();
+        Object.assign(bot, patch);
+      }
+      return route.fulfill({ json: { bot, requests: [], members: [], tasks: [], routines: [], memories: [] } });
+    });
+    await page.route("**/api/channels", (route) => route.fulfill({ json: { channels: [channel] } }));
+    await page.route("**/api/channels/c1", (route) => {
+      if (route.request().method() === "PATCH") {
+        if (rejectPatch) return route.fulfill({ status: 409, json: { error: "保存失败，请重试" } });
+        patch = route.request().postDataJSON();
+        Object.assign(channel, patch);
+      }
+      return route.fulfill({ json: { channel, messages: [], pending: [], members: [], feishuBots: [] } });
+    });
+    await page.evaluate(async (bot) => {
+      S.personalBots = [bot];
+      S.convs.get("web:1").botId = bot.id;
+      (await import("/views/topbar.js")).renderTopbar();
+    }, bot);
+    await page.locator(".top-more").click();
+    await page.getByRole("button", { name: "Bot 设置", exact: true }).click();
+    const panel = page.locator(".settings-sheet:visible");
+    const save = panel.getByRole("button", { name: "保存更改" });
+    const name = panel.getByLabel("名称", { exact: true });
+    assert.equal(await name.inputValue(), bot.name);
+    const box = await panel.boundingBox();
+    assert.ok(mobile ? box.y > 50 : box.x > 600);
+    assert.equal(await page.locator(".sheet-backdrop:visible").count(), mobile ? 1 : 0);
+    if (mobile) {
+      const viewport = page.viewportSize();
+      assert.equal(box.x, 0);
+      assert.equal(box.width, viewport.width);
+      assert.equal(box.y + box.height, viewport.height);
+      await page.evaluate(() => document.documentElement.style.setProperty("--kb-inset", "300px"));
+      const keyboardBox = await panel.boundingBox();
+      assert.equal(keyboardBox.y + keyboardBox.height, viewport.height - 300);
+      await page.evaluate(() => document.documentElement.style.removeProperty("--kb-inset"));
+    }
+    await name.fill("瓦力助手");
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.deepEqual(patch, { name: "瓦力助手", description: "生活助手" });
+    await panel.getByRole("button", { name: /后台巡检/ }).click();
+    await panel.getByLabel(/启用周期自主巡检/).check();
+    await panel.getByLabel(/巡检间隔/).fill("90");
+    await panel.getByRole("button", { name: "返回设置" }).click();
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    assert.equal(await panel.getByLabel(/巡检间隔/).inputValue(), "90");
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.equal(patch.heartbeat.intervalMin, 90);
+    await panel.getByRole("button", { name: "返回设置" }).click();
+    await name.fill("草稿");
+    await panel.getByRole("button", { name: "关闭", exact: true }).click();
+    await page.getByRole("button", { name: "不保存", exact: true }).click();
+    await panel.waitFor({ state: "hidden" });
+
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
+    await page.locator(".top-more").click();
+    await page.getByRole("button", { name: "频道设置", exact: true }).click();
+    await panel.getByLabel("频道简介").fill("日常开发");
+    rejectPatch = true;
+    await save.click();
+    await page.getByText("保存失败，请重试", { exact: true }).waitFor();
+    assert.equal(await panel.getByLabel("频道简介").inputValue(), "日常开发");
+    rejectPatch = false;
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.deepEqual(patch, { name: channel.name, title: "日常开发" });
+    await panel.locator('input[type="file"]').setInputFiles({
+      name: "avatar.png", mimeType: "image/png", buffer: await fs.readFile(new URL("web/apple-touch-icon.png", root)),
+    });
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.match(patch.avatar, /^data:image\//);
+    await panel.getByRole("button", { name: /协作规则/ }).click();
+    await panel.getByLabel(/多 Bot 自动路由/).uncheck();
+    await save.click();
+    await save.waitFor({ state: "hidden" });
+    assert.deepEqual(patch, { instructions: "", isolated: true, autoRoute: false });
+    await panel.getByRole("button", { name: "返回设置" }).click();
+    await panel.getByRole("button", { name: "删除频道", exact: true }).click();
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await panel.getByRole("button", { name: "关闭", exact: true }).click();
+    channel.isOwner = false;
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
+    await page.locator(".top-more").click();
+    await page.getByRole("button", { name: "频道设置", exact: true }).click();
+    assert.equal(await panel.getByLabel("频道名称").isDisabled(), true);
+    assert.equal(await panel.getByRole("button", { name: "删除频道" }).count(), 0);
+  });
+}

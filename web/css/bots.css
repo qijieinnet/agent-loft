@@ -90,23 +90,6 @@
   line-height: 1;
 }
 
-/* 抽屉顶栏里的 Bot 头像 */
-.bot-avatar.in-drawer {
-  width: 22px;
-  height: 22px;
-}
-.bot-avatar.in-drawer.is-emoji,
-.bot-avatar.in-drawer .expert-emoji {
-  font-size: 18px;
-}
-.bot-avatar.in-drawer .agent-icon,
-.bot-avatar.in-drawer svg,
-.bot-avatar.in-drawer .expert-avatar,
-.bot-avatar.in-drawer .expert-avatar img {
-  width: 20px;
-  height: 20px;
-}
-
 /* 顶栏按钮里的 Bot 头像：与 .topbar .conv-expert-icon 的专家头像尺寸一致（切勿使用 .topbar 避免撞名顶栏样式） */
 .topbar .conv-expert-icon .bot-avatar.in-topbar {
   width: 18px;
@@ -201,82 +184,9 @@
   --link: var(--fg);
   accent-color: var(--fg);
 }
-
-.bot-drawer {
-  width: min(440px, 44vw);
-  min-width: 320px;
-  border-left: 1px solid var(--border);
-  background: var(--bg);
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-  flex-shrink: 0;
-  z-index: 7;
-}
-.bot-drawer[hidden] {
-  display: none;
-}
-
-/* 对齐 .ws-head */
-.bot-drawer-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: calc(10px + env(safe-area-inset-top)) 8px 8px 14px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.bot-drawer-title {
-  font-weight: 600;
-  font-size: 15px;
-  color: var(--fg);
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 顶部 Tab：直接沿用 settings.css 的 .engine-tabs 分段控件风格 */
-.bot-drawer-tabs-wrap {
-  padding: 10px 14px 4px;
-  flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.bot-drawer-tabs-wrap::-webkit-scrollbar {
-  display: none;
-}
-.bot-drawer-tabs {
-  flex-wrap: nowrap;
-  width: max-content;
-  min-width: 100%;
-}
-.bot-drawer-tabs button {
-  flex: 1 0 auto;
-  justify-content: center;
-  min-height: 32px;
-  padding: 0 10px;
-  font-size: 13px;
-}
-
-.bot-drawer-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 14px calc(22px + env(safe-area-inset-bottom));
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 /* 抽屉和弹窗内复用 .section / .field，但适配紧凑抽屉内边距与下拉高度 */
 .bot-drawer .section {
   background: var(--bg);
-}
-.bot-drawer .section.danger-zone {
-  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
 }
 .bot-drawer .section h4 small {
   font-weight: 400;
@@ -320,12 +230,6 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.bot-stats-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .bot-divider {
@@ -550,23 +454,12 @@
   display: none;
 }
 
-/* ---------- 移动端：全屏抽屉与防放大 ---------- */
+/* 移动端表单尺寸 */
 
 @media (max-width: 768px) {
   .bot-cwd-btn {
     height: 44px;
   }
-  .bot-drawer {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    min-width: 0;
-    height: calc(100% - var(--kb-inset, 0px));
-    border-left: none;
-    /* 与 ws-panel 一致：盖过手机侧栏(30)，低于弹窗/确认框(40) */
-    z-index: 35;
-  }
-
   /* 小于 16px 的输入框 iOS 聚焦时会放大页面 */
   .bot-drawer .field input:not([type="checkbox"]):not([type="radio"]),
   .bot-drawer .field select,
