@@ -1,9 +1,9 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
-import { remoteTabs, S, setContentHash, ui } from "../state.js";
+import { contentHash, remoteTabs, S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { closeSide, renderSidebar } from "./sidebar.js";
 import { renderTopbar } from "./topbar.js";
-import { openLibraryView, openMemosView, openTasksView } from "./layout.js";
+import { openChannelView, openLibraryView, openMemosView, openTasksView } from "./layout.js";
 
 // ---------- 远程控制 ----------
 // 侧栏「定时任务」下面的入口：上面切「桌面 / 终端」，下面是对应的那一块。
@@ -57,8 +57,10 @@ export async function openRemote(tab) {
   if (!tabs.length) return toast("没有可用的远程控制");
   ensurePane();
   if (S.view !== "remote") {
-    R.before = S.view;
+    const before = { view: S.view, hash: contentHash() };
     R.scroll = ui.messages.scrollTop;
+    document.dispatchEvent(new Event("aim:leave-view"));
+    R.before = before;
   }
   S.view = "remote";
   ui.main.classList.add("remote-view");
@@ -96,9 +98,10 @@ export function leaveRemote() {
   hidePane();
   const before = R.before;
   R.before = null;
-  if (before === "tasks") return openTasksView();
-  if (before === "memos") return openMemosView();
-  if (before === "library") return openLibraryView();
+  if (before?.view === "tasks") return openTasksView();
+  if (before?.view === "memos") return openMemosView(before.hash.slice(1));
+  if (before?.view === "library") return openLibraryView();
+  if (before?.view === "channel") return openChannelView(decodeURIComponent(before.hash.slice("#channel/".length)));
   setContentHash(S.current ? `#${encodeURIComponent(S.current)}` : "");
   // 对话区藏着的时候滚动位置没了：放回原处
   ui.messages.scrollTop = R.scroll ?? ui.messages.scrollTop;

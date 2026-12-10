@@ -382,6 +382,23 @@ test("侧栏时钟：专用对话和当前聊天关联的定时任务均显示�
 });
 
 for (const mobile of [false, true]) {
+  test(`${mobile ? "触屏" : "桌面"}从频道进入远程控制时工具栏紧贴顶栏，退出后回到频道`, async (t) => {
+    const remote = { allowed: true, desktop: { allowed: true, available: true }, terminal: { allowed: true } };
+    const { page } = await fixture(t, { mobile, bootstrap: { remote } });
+    await page.route("**/vendor/novnc/core/rfb.js", route => route.fulfill({ contentType: "text/javascript", body: "export default class RFB {}" }));
+    const channel = { id: "c1", name: "讨论", bots: [] };
+    await page.route("**/api/channels/c1", route => route.fulfill({ json: { channel, messages: [], pending: [] } }));
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
+    await page.evaluate(async () => (await import("/views/remote.js")).openRemote("desktop"));
+    await page.getByRole("button", { name: "连接桌面", exact: true }).last().waitFor();
+    const top = await page.locator(".topbar").boundingBox();
+    const head = await page.locator(".remote-head").boundingBox();
+    assert.ok(Math.abs(head.y - top.y - top.height) <= 2, `顶栏下沿 ${top.y + top.height}，工具栏顶部 ${head.y}`);
+    await page.evaluate(async () => (await import("/views/remote.js")).leaveRemote());
+    await page.waitForURL("**/#channel/c1");
+    assert.equal(await page.locator(".ch-shell").isVisible(), true);
+  });
+
   for (const existing of [false, true]) {
     test(`${mobile ? "触屏" : "桌面"}终端${existing ? "有后台会话" : "无后台会话"}：进入和刷新不连接，点击后连接，切回保留`, async (t) => {
       const { page } = await fixture(t, { mobile });

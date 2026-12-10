@@ -33,22 +33,16 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  margin-top: calc(52px + env(safe-area-inset-top));
 }
 
 .remote-pane[hidden] {
   display: none;
 }
 
-/* iOS 主屏 PWA 里顶栏是 sticky 的、本来就占位置 */
-@media (display-mode: standalone) and (max-width: 768px) {
-  .remote-pane {
-    margin-top: 0;
-  }
-}
-
 /* 顶栏下沿的渐变、模糊是给滚动的聊天内容用的：远程控制页下面是工具栏，会被它盖住一截 */
 .main.remote-view .topbar {
+  position: sticky;
+  flex-shrink: 0;
   padding-bottom: 8px;
   background: var(--bg);
 }
