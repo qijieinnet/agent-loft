@@ -1,4 +1,4 @@
-import { h, icon } from "../lib/dom.js";
+import { h, icon, ICON } from "../lib/dom.js";
 import { copyText } from "../lib/markdown.js";
 import { closeMenu, showMenu } from "../lib/overlay.js";
 import { clockTime, tidyFooter } from "../lib/time.js";
@@ -6,15 +6,16 @@ import { ui } from "../state.js";
 import { saveMessageToMemo } from "./memo-chat-bridge.js";
 
 export function renderReplyActions(text, at, footer, fork) {
-  const actions = [];
-  if (text) actions.push({ label: "保存到备忘录", onclick: () => saveMessageToMemo(text) });
-  if (fork) actions.push({ label: "从这里分叉成新对话", onclick: fork });
   const note = [at ? clockTime(at) : "", tidyFooter(footer)].filter(Boolean).join("　");
-  if (!actions.length && !note) return null;
+  if (!text && !fork && !note) return null;
 
   const openMore = (e) => {
     const button = e.currentTarget;
     if (ui.menu?.anchor === button) return closeMenu();
+    const label = (name, title) => [h("span", { class: "brand-icon", "aria-hidden": "true", html: ICON[name] }), title];
+    const actions = [];
+    if (text) actions.push({ label: label("notebook", "保存到备忘录"), onclick: () => saveMessageToMemo(text) });
+    if (fork) actions.push({ label: label("fork", "从这里分叉成新对话"), onclick: fork });
     showMenu(button, actions);
     const menu = ui.menu;
     menu.anchor = button;
@@ -27,6 +28,6 @@ export function renderReplyActions(text, at, footer, fork) {
   };
   return h("div", { class: "ai-actions" },
     text ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(text) }, icon("copy")) : null,
-    actions.length ? h("button", { type: "button", class: "icon-btn", title: "更多", "aria-expanded": "false", onclick: openMore }, icon("more")) : null,
+    text || fork ? h("button", { type: "button", class: "icon-btn", title: "更多", "aria-expanded": "false", onclick: openMore }, icon("more")) : null,
     note ? h("span", { class: "footer-note" }, note) : null);
 }

@@ -973,6 +973,8 @@ test("草稿的快速模式应用于第一轮，下一条新对话默认关闭",
 
 test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作对应当前回复", async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 });
+  const userActions = page.locator(".msg-user-group").filter({ has: page.getByText("active", { exact: true }) }).locator(".user-actions button");
+  assert.deepEqual(await userActions.evaluateAll(els => els.map(el => el.title)), ["复制", "回退到此处"]);
   await page.route("**/api/memos/sources", route => route.fulfill({ json: [] }));
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: text => { window.copied = text; } } });
@@ -1000,6 +1002,7 @@ test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作�
     const more = bar.getByRole("button", { name: "更多" });
     await more.click();
     const menu = page.locator(".menu");
+    assert.equal(await menu.locator("button > :first-child svg:visible").count(), kind === "普通会话" ? 2 : 1);
     assert.equal(await menu.getByText("从这里分叉成新对话").count(), kind === "普通会话" ? 1 : 0);
     await menu.getByRole("button", { name: "保存到备忘录" }).click();
     const dialog = page.getByRole("dialog", { name: "保存到备忘录" });

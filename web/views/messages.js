@@ -17,7 +17,6 @@ import { setTodos } from "./todos.js";
 import { expertIcon, findExpert, setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
 import { renderReplyActions } from "./reply-actions.js";
-import { saveMessageToMemo } from "./memo-chat-bridge.js";
 import { confirmDialog } from "../lib/overlay.js";
 import {
   clampUserBubbles,
@@ -664,7 +663,6 @@ function renderItem(item) {
         hasActions
           ? h("div", { class: "user-actions", hidden: item.queued },
               displayText ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(displayText) }, icon("copy")) : null,
-              displayText ? h("button", { class: "icon-btn", title: "保存到备忘录", onclick: () => void saveMessageToMemo(displayText) }, icon("notebook")) : null,
               canRewind ? editButton(item) : null,
             )
           : null,
