@@ -151,7 +151,13 @@ test("模型 id：ACP 的 JSON 数组 ↔ 服务商/模型", () => {
   assert.deepEqual(runtimeOf(opts), { model: "deepseek-official/deepseek-v4-flash", effort: "high" });
 });
 
-test("MCP：记忆 / 任务 / 技能挂上，命令换成绝对路径，调用前询问和 SSE 的不挂", () => {
+test("MCP 直连：命令换成绝对路径，调用前询问和 SSE 的不挂", (t) => {
+  const previous = process.env.AGENT_LOFT_MCP_HUB;
+  process.env.AGENT_LOFT_MCP_HUB = "0";
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_LOFT_MCP_HUB;
+    else process.env.AGENT_LOFT_MCP_HUB = previous;
+  });
   const base = { cwd: "/tmp", uploadsDir: "/tmp/u" };
   const { servers, skipped } = mcpServersOf({
     ...base,
@@ -169,7 +175,7 @@ test("MCP：记忆 / 任务 / 技能挂上，命令换成绝对路径，调用�
         missing: { type: "stdio", command: "no-such-command-xyz", args: [], env: {} },
       },
     },
-  } as never);
+  });
   const names = servers.map((s) => s.name);
   assert.deepEqual(names.slice(0, 3), ["agent_loft_memory", "agent_loft_tasks", "agent_loft_skills"]);
   assert.ok(names.includes("search") && names.includes("local"));
@@ -180,6 +186,20 @@ test("MCP：记忆 / 任务 / 技能挂上，命令换成绝对路径，调用�
   const search = servers.find((s) => s.name === "search") as { type: string; headers: unknown };
   assert.equal(search.type, "http");
   assert.deepEqual(search.headers, [{ name: "Authorization", value: "x" }]);
+});
+
+test("dsh 通过网关发现与调用需要审批的 SSE 工具", () => {
+  const opts = {
+    cwd: "/tmp", uploadsDir: "/tmp/u", tasks: { userId: "u1", convKey: "web:1" },
+    builtinMcp: {
+      inheritMachine: false, machineMcp: [], askMcp: ["legacy"],
+      mcp: { legacy: { type: "sse" as const, url: "https://example.com/sse", headers: {} } },
+    },
+  };
+  const { servers, skipped } = mcpServersOf(opts);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(servers.map((server) => server.name), ["agent_loft_tasks", "agent_loft_skills", "agent_loft_memos", "agent_loft_mcp_hub"]);
+  assert.match(appendPrompt(opts), /legacy（调用前需确认）/);
 });
 
 test("追加的系统提示：记忆、计划模式", () => {

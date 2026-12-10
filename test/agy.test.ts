@@ -18,11 +18,29 @@ const { config, saveConfig } = await import("../src/core/config.js");
 const { createUser, getUser } = await import("../src/core/users.js");
 const { canUseExpert } = await import("../src/core/experts.js");
 const { AgyDriver } = await import("../src/agents/agy/driver.js");
+const { appendPrompt, mcpServersOf } = await import("../src/agents/acp/context.js");
 const { hub } = await import("../src/core/hub.js");
 const { canSeeConv } = await import("../src/channels/web/access.js");
 const driver = new AgyDriver();
 hub.registerDriver(driver);
 after(async () => { await hub.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
+
+test("Antigravity 挂载网关，将需要审批的 SSE 服务留给主进程", () => {
+  const opts = {
+    cwd: root, uploadsDir: root, tasks: { userId: "u1", convKey: "web:agy" },
+    builtinMcp: {
+      inheritMachine: false, machineMcp: [], askMcp: ["legacy"], mcpDescriptions: { legacy: "日历工具" },
+      mcp: { legacy: { type: "sse" as const, url: "https://example.com/sse", headers: {} } },
+    },
+  };
+  const { servers, skipped } = mcpServersOf(opts, "agy");
+  assert.deepEqual(skipped, []);
+  const gateway = servers.find((server) => server.name === "agent_loft_mcp_hub");
+  assert.ok(gateway && "env" in gateway);
+  assert.ok(gateway.env.some(({ name, value }) => name === "AGENT_LOFT_TOOLSET" && value === "mcp_hub"));
+  assert.ok(!servers.some(({ name }) => name === "legacy"));
+  assert.match(appendPrompt(opts, "agy"), /legacy · 日历工具（调用前需确认）/);
+});
 
 test("Antigravity requires the bound Loft user even for other admins, ownerless chats and native history", async () => {
   const owner = createUser({ name: "owner", role: "admin", password: "test-password" });

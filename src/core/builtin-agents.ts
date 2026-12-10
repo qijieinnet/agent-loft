@@ -109,13 +109,18 @@ export function setBuiltinAgentDefaults(owner: string, patch: unknown): Defaults
   return next;
 }
 
+export function resolveBuiltinMcp(owner: string, engine: Engine, bot?: { owner: string; tools: ExpertTools | null }) {
+  const picked = bot?.tools ? bot.tools.mcp : builtinAgentDefaults(owner)[engine].mcp;
+  return resolveMcp({ owner, engine, mcp: picked ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
+}
+
 export function builtinAgentSession(owner: string | undefined, engine: Engine, bot?: { id: string; owner: string; tools: ExpertTools | null }): Pick<SessionOptions, "skills" | "builtinMcp"> {
   if (!owner || !getUser(owner)) return {};
   const prefs = bot?.tools ? { ...bot.tools, machineSkills: false } : builtinAgentDefaults(owner)[engine];
-  const resolved = resolveMcp({ owner, engine, mcp: prefs.mcp ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
+  const resolved = resolveBuiltinMcp(owner, engine, bot);
   return {
     skills: sessionSkills(owner, prefs.skills ?? undefined, prefs.machineSkills, bot?.tools ? bot.id : `builtin-${engine}`),
-    builtinMcp: { mcp: resolved.mcp, askMcp: resolved.ask, machineMcp: resolved.machine, inheritMachine: prefs.mcp === null },
+    builtinMcp: { mcp: resolved.mcp, mcpDescriptions: resolved.descriptions, askMcp: resolved.ask, machineMcp: resolved.machine, inheritMachine: prefs.mcp === null },
   };
 }
 

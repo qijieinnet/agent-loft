@@ -14,7 +14,7 @@ import fs from "node:fs";
 import type { McpServerConfig, Message, PermissionMode, PermissionResult, SessionOptions as SdkSessionOptions, UserMessage } from "@tencent-ai/agent-sdk";
 import { RICH_REPLY_LINES } from "../../core/expert-prompt.js";
 import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
+import { directMcpOf, MCP_HUB_NAME, MCP_HUB_TOOLS, mcpHubPrompt, mcpHubSpawn, shouldUseMcpHub, MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import type { PermissionLevel } from "../../core/permission.js";
 import { codexSkillLines } from "../../core/skill-runtime.js";
 import { describeAttachments } from "../../core/uploads.js";
@@ -91,7 +91,7 @@ export function sessionOptions(opts: SessionOptions): Partial<SdkSessionOptions>
   const memory = opts.memory;
   const skills = opts.skills;
   const mcpServers: Record<string, McpServerConfig> = {
-    ...(opts.builtinMcp?.mcp as Record<string, McpServerConfig> | undefined),
+    ...directMcpOf(opts),
     ...(memory
       ? { [MEMORY_MCP_NAME]: { type: "stdio", ...memoryMcpSpawn(memory.userId, "workbuddy", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) } }
       : {}),
@@ -104,12 +104,15 @@ export function sessionOptions(opts: SessionOptions): Partial<SdkSessionOptions>
               ...(opts.tasks.channelId ? { channelId: opts.tasks.channelId } : {}),
             }),
           },
+          ...(shouldUseMcpHub(opts) ? {
+            [MCP_HUB_NAME]: { type: "stdio", ...mcpHubSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
+          } : {}),
           [SKILLS_MCP_NAME]: { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
           [MEMOS_MCP_NAME]: { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "workbuddy") },
         }
       : {}),
   };
-  const append = [RICH_REPLY_LINES.join("\n"), memory?.prompt, codexSkillLines(skills).join("\n"), opts.memoPrompt].filter(Boolean).join("\n\n");
+  const append = [RICH_REPLY_LINES.join("\n"), memory?.prompt, codexSkillLines(skills).join("\n"), opts.memoPrompt, mcpHubPrompt(opts)].filter(Boolean).join("\n\n");
   // SDK 默认什么本地配置都不读。管理员（或没主人的对话）读全部，和直接用 CLI 一样；
   // 成员只读项目里的 —— 机器主人的 ~/.codebuddy 里的 MCP、技能、规则不给成员用（和 Claude 那边一致）
   const machine = !skills || (skills.admin && skills.machineSkills !== false);
@@ -333,7 +336,7 @@ export class WorkBuddySession implements AgentSession {
 
   private async canUseTool(toolName: string, input: Record<string, unknown>): Promise<PermissionResult> {
     if (MEMORY_TOOLS.has(toolName) && this.opts.memory) return { behavior: "allow", updatedInput: input };
-    if ((TASK_TOOLS.has(toolName) || SKILL_TOOLS.has(toolName) || MEMO_TOOL_NAMES.has(toolName)) && this.opts.tasks) return { behavior: "allow", updatedInput: input };
+    if ((TASK_TOOLS.has(toolName) || SKILL_TOOLS.has(toolName) || MEMO_TOOL_NAMES.has(toolName) || MCP_HUB_TOOLS.has(toolName)) && this.opts.tasks) return { behavior: "allow", updatedInput: input };
     const mcp = /^mcp__(.+?)__/.exec(toolName)?.[1];
     const builtin = this.opts.builtinMcp;
     const configured = !!builtin && !!mcp && mcp in builtin.mcp;

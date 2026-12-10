@@ -298,7 +298,7 @@ export type SessionOptions = {
   /** 这条对话主人的技能（core/skill-runtime.ts）。没主人的对话不给：机器上的技能照旧，没有 agent-loft 的技能 */
   skills?: SessionSkills;
   /** 内置 Agent 的个人 MCP 选择；不给时沿用 CLI 原配置。 */
-  builtinMcp?: Pick<ExpertRuntime, "mcp" | "askMcp" | "machineMcp"> & { inheritMachine: boolean };
+  builtinMcp?: Pick<ExpertRuntime, "mcp" | "mcpDescriptions" | "askMcp" | "machineMcp"> & { inheritMachine: boolean };
 };
 
 export type SessionSkills = {

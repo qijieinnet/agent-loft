@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "loft-workbuddy-"));
 process.env.CODEBUDDY_CONFIG_DIR = root;
 
 const { listSessionFiles, readHistoryFile, sessionFile, sessionTitleOf } = await import("../src/agents/workbuddy/history.js");
-const { modeOf, sessionOptions } = await import("../src/agents/workbuddy/session.js");
+const { modeOf, sessionOptions, WorkBuddySession } = await import("../src/agents/workbuddy/session.js");
 const { modelOf } = await import("../src/agents/workbuddy/sdk.js");
 
 const ID = "01a1b07e-c1de-72a7-9464-cbfb358835a8";
@@ -20,6 +20,31 @@ function write(dir: string, id: string, records: unknown[]): void {
   fs.mkdirSync(path.join(root, "projects", dir), { recursive: true });
   fs.writeFileSync(path.join(root, "projects", dir, `${id}.jsonl`), records.map((r) => JSON.stringify(r)).join("\n") + "\n{\"type\":");
 }
+
+test("WorkBuddy 只挂外接 MCP 网关并保留机器继承设置", () => {
+  const opts = {
+    cwd: root, uploadsDir: root, tasks: { userId: "u1", convKey: "web:workbuddy" },
+    builtinMcp: {
+      mcp: { docs: { type: "http" as const, url: "https://example.com/mcp", headers: {} } },
+      mcpDescriptions: { docs: "文档" }, askMcp: ["docs"], machineMcp: [], inheritMachine: true,
+    },
+  };
+  const active = sessionOptions(opts);
+  assert.equal(active.strictMcpConfig, undefined);
+  assert.ok(active.mcpServers && typeof active.mcpServers !== "string" && active.mcpServers.agent_loft_mcp_hub);
+  assert.ok(!Object.hasOwn(active.mcpServers, "docs"));
+  assert.match(JSON.stringify(active.systemPrompt), /docs · 文档（调用前需确认）/);
+  const fallback = sessionOptions({ ...opts, tasks: undefined });
+  assert.ok(fallback.mcpServers && typeof fallback.mcpServers !== "string" && Object.hasOwn(fallback.mcpServers, "docs"));
+});
+
+test("WorkBuddy 的网关工具使用主进程审批", async () => {
+  const session = new WorkBuddySession({
+    cwd: root, uploadsDir: root, tasks: { userId: "u1", convKey: "web:workbuddy" },
+  }, {} as never, async () => { throw new Error("网关审批应由主进程处理"); });
+  const result = await (session as any).canUseTool("mcp__agent_loft_mcp_hub__call_mcp_tool", {});
+  assert.equal(result.behavior, "allow");
+});
 
 write("home-u-proj", ID, [
   { id: "u1", timestamp: 1000, type: "message", role: "user", content: [{ type: "input_text", text: "看看这个目录" }], sessionId: ID, cwd: "/home/u/proj" },

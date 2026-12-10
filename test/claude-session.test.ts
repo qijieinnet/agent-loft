@@ -7,7 +7,7 @@ import type { ModelUsage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvents, InteractionSpec, SessionOptions, TokenUsage, TurnResult } from "../src/core/types.js";
 
 process.env.AGENT_LOFT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aim-claude-session-"));
-const { ClaudeSession } = await import("../src/agents/claude/session.js");
+const { ClaudeSession, expertOptions } = await import("../src/agents/claude/session.js");
 const { recordUsage, usageOf } = await import("../src/core/usage.js");
 const { closeDatabaseForTest } = await import("../src/core/db.js");
 after(() => closeDatabaseForTest());
@@ -38,6 +38,33 @@ function makeSession(opts: Partial<SessionOptions> = {}) {
   });
   return { results, usages, errors, cumulativeFlags, result };
 }
+
+test("Claude 专家的外接 MCP 走网关，保留机器 MCP 和子智能体 MCP", () => {
+  const remote = { type: "sse" as const, url: "https://example.com/sse", headers: {} };
+  const local = { type: "stdio" as const, command: "node", args: ["mcp.js"], env: {} };
+  const opts: SessionOptions = {
+    cwd: "/tmp", uploadsDir: "/tmp", tasks: { userId: "u1", convKey: "web:claude" },
+    expert: {
+      id: "e1", rev: 1, name: "测试专家", prompt: "", basePrompt: "lean", access: "web", webSearch: false, webFetch: false,
+      skills: [], mcp: { remote }, mcpDescriptions: { remote: "外接工具" }, askMcp: ["remote"], machineMcp: [], codexTools: [], memory: false,
+      subagents: [{ name: "子智能体", key: "sub", description: "测试", prompt: "", access: "web", webSearch: false, webFetch: false, skills: [], mcp: { sub_mcp: local } }],
+    },
+  };
+  const active = expertOptions(opts);
+  assert.ok(active.mcpServers?.agent_loft_mcp_hub);
+  assert.equal(active.mcpServers?.remote, undefined);
+  assert.ok(Array.isArray(active.tools) && !active.tools.includes("ToolSearch"));
+  assert.match(JSON.stringify(active.systemPrompt), /remote · 外接工具（调用前需确认）/);
+  assert.deepEqual(active.agents?.sub?.mcpServers, [{ sub_mcp: local }]);
+
+  const builtin = expertOptions({ ...opts, expert: undefined, builtinMcp: {
+    mcp: { machine: local, remote }, mcpDescriptions: { remote: "外接工具" }, askMcp: [], machineMcp: [], inheritMachine: false,
+  } });
+  assert.deepEqual(builtin.mcpServers?.machine, local);
+  assert.ok(builtin.mcpServers?.agent_loft_mcp_hub);
+  assert.equal(builtin.strictMcpConfig, true);
+  assert.deepEqual(expertOptions({ ...opts, tasks: undefined }).mcpServers?.remote, remote);
+});
 
 test("Claude 回复同时保留费用和本轮 Token，包含全部模型及缓存，推理不重复算", () => {
   const s = makeSession();
@@ -107,6 +134,12 @@ function permissionSession(opts: Partial<SessionOptions> = {}, settlement: "deny
 }
 
 const askMcpConfig = { mcp: { guarded: { type: "http" as const, url: "https://x.example", headers: {} } }, askMcp: ["guarded"], machineMcp: [], inheritMachine: false };
+
+test("Claude 的网关工具由主进程审批", async () => {
+  const s = permissionSession({ builtinMcp: askMcpConfig, tasks: { userId: "u1", convKey: "web:claude" } });
+  assert.equal((await s.use("mcp__agent_loft_mcp_hub__call_mcp_tool")).behavior, "allow");
+  assert.equal(s.asked.length, 0);
+});
 
 test("完全允许：不弹授权；提问和标了「调用前询问」的 MCP 照常问", async () => {
   const s = permissionSession({ permission: "full", builtinMcp: askMcpConfig }, "deny");

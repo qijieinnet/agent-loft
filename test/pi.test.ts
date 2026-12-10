@@ -82,6 +82,25 @@ test("OpenAI 请求里的 166 个工具压到 128 个，保留内置工具和最
   assert.equal(limited?.evicted.has(reloaded.name), false);
 });
 
+test("Pi 通过固定网关挂载外接 MCP，继续兼容原有的模型侧按需加载", () => {
+  const opts = {
+    cwd: "/w", uploadsDir: "/u", tasks: { userId: "u1", convKey: "web:pi" },
+    builtinMcp: {
+      inheritMachine: false, machineMcp: [], askMcp: ["z_docs"], mcpDescriptions: { z_docs: "文档", a_path: "" },
+      mcp: {
+        z_docs: { type: "http" as const, url: "https://example.com/mcp", headers: {} },
+        a_path: { type: "stdio" as const, command: "node", args: ["mcp.js"], env: {} },
+      },
+    },
+  };
+  const servers = mcpServers(opts);
+  const gateway = servers.find(({ name }) => name === "agent_loft_mcp_hub");
+  assert.equal(gateway?.config.timeout, 120 * 60);
+  assert.ok(servers.every(({ name, config }) => config.exposure === "direct" && !Object.hasOwn(opts.builtinMcp.mcp, name)));
+  assert.match(appendPrompt(opts), /a_path\n- z_docs · 文档（调用前需确认）/);
+  assert.equal(mcpServers({ ...opts, tasks: undefined }).filter(({ config }) => config.exposure === "deferred").length, 2);
+});
+
 test("报错翻译 / 后台调用抠 JSON", () => {
   assert.equal(diagnose(new Error("401 Unauthorized: invalid api key")).kind, "auth_missing");
   assert.equal(diagnose(new Error("429 rate limit")).kind, "rate_limit");

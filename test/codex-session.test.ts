@@ -130,6 +130,33 @@ test("内置 Agent 的个人 MCP 保留调用前审批", async () => {
   await session.dispose();
 });
 
+test("Codex 线程只挂外接 MCP 网关，保留机器服务器及上下文指引", async () => {
+  calls.length = 0;
+  const { session } = makeSession({
+    tasks: { userId: "u1", convKey: "web:codex" },
+    builtinMcp: {
+      inheritMachine: false, machineMcp: ["machine"], askMcp: ["remote"], mcpDescriptions: { remote: "检索资料" },
+      mcp: { remote: { type: "http", url: "https://example.com/mcp", headers: {} } },
+    },
+  });
+  session.send({ text: "查询", attachments: [] });
+  await tick();
+  const start = take("thread/start");
+  assert.equal(start.params.config["mcp_servers.machine.enabled"], true);
+  assert.equal(start.params.config["mcp_servers.remote.enabled"], false);
+  assert.equal(start.params.config["mcp_servers.remote"], undefined);
+  const gateway = start.params.config["mcp_servers.agent_loft_mcp_hub"];
+  assert.equal(gateway.default_tools_approval_mode, "approve");
+  assert.equal(gateway.tool_timeout_sec, 120 * 60);
+  assert.equal(gateway.env.AGENT_LOFT_TOOLSET, "mcp_hub");
+  start.resolve({ thread: { id: "gateway-config" } });
+  await tick();
+  const turn = take("turn/start");
+  assert.match(turn.params.input[0].text, /remote · 检索资料（调用前需确认）/);
+  turn.resolve({ turn: { id: "gateway-turn" } });
+  await disposeRunning(session);
+});
+
 test("MCP 调用审批：允许、拒绝、取消和超时按协议返回；每次询问不沿用命令授权", async () => {
   const seen: InteractionSpec[] = [];
   const decisions: Settlement[] = ["allow-once", "deny", "cancelled", "timeout"];

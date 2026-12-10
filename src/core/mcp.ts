@@ -1,8 +1,8 @@
 // MCP 服务：由 agent-loft 按人管理，专家（core/experts.ts）勾选了哪些，开会话时就挂哪些。
 //
-// 两种：
+// 传输方式：
 //   - stdio：本机起一个进程（command + args + 环境变量）；
-//   - http：连一个地址（url + 请求头）。
+//   - http / sse：连一个地址（url + 请求头）。
 // 环境变量和请求头可以标成密钥：网页上不回显，只说填没填。值只交给 MCP 进程 / 请求头，不进 agent 的提示词。
 // 和技能一样是「信任型」的：能执行命令的专家读得到 data/ 下的文件，包括这里的值。
 //
@@ -23,7 +23,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 import { MEMORY_MCP_NAME } from "./memory-mcp.js";
-import { MEMOS_MCP_NAME, SKILLS_MCP_NAME, TASKS_MCP_NAME } from "./tasks-mcp.js";
+import { MCP_HUB_NAME, MEMOS_MCP_NAME, SKILLS_MCP_NAME, TASKS_MCP_NAME } from "./tasks-mcp.js";
 import { getUser, listUsers } from "./users.js";
 
 export type McpPair = { name: string; value: string; secret: boolean };
@@ -34,7 +34,7 @@ export type McpServer = {
   /** 服务名：工具在 agent 里叫 mcp__<name>__<工具>，同一个人的不能重名 */
   name: string;
   description: string;
-  type: "stdio" | "http";
+  type: "stdio" | "http" | "sse";
   command?: string;
   args?: string[];
   url?: string;
@@ -53,11 +53,11 @@ export type McpServer = {
 /** 开会话时交给 agent 的样子（Claude 的 McpServerConfig 同形） */
 export type McpSpec =
   | { type: "stdio"; command: string; args: string[]; env: Record<string, string> }
-  | { type: "http"; url: string; headers: Record<string, string> };
+  | ({ type: "http" } | { type: "sse" }) & { url: string; headers: Record<string, string> };
 
 export const MCP_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const PAIR_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-const RESERVED = new Set([MEMORY_MCP_NAME, TASKS_MCP_NAME, SKILLS_MCP_NAME, MEMOS_MCP_NAME]);
+const RESERVED = new Set([MEMORY_MCP_NAME, TASKS_MCP_NAME, SKILLS_MCP_NAME, MEMOS_MCP_NAME, MCP_HUB_NAME]);
 export const MACHINE_PREFIX = "machine:";
 
 export const MCP_LIMITS = { perUser: 50, description: 500, command: 1000, args: 50, arg: 2000, pairs: 30, value: 4000, url: 2000 };
@@ -215,8 +215,8 @@ function validate(owner: string, input: McpInput, prev?: McpServer): Omit<McpSer
   if (!MCP_NAME.test(name)) throw new Error("名字只能用小写字母、数字、- 和 _，以字母或数字开头，最长 32 个字");
   if (RESERVED.has(name)) throw new Error(`「${name}」是 agent-loft 自己用的名字`);
   if (!prev && listMcp(owner).some((s) => s.name === name)) throw new Error(`已经有一个叫「${name}」的 MCP 了`);
-  const type = input.type === undefined && prev ? prev.type : input.type === "http" ? "http" : input.type === "stdio" ? "stdio" : null;
-  if (!type) throw new Error("类型只能是 stdio 或 http");
+  const type = input.type === undefined ? prev?.type : input.type;
+  if (type !== "stdio" && type !== "http" && type !== "sse") throw new Error("类型只能是 stdio、http 或 sse");
   const description = input.description === undefined && prev ? prev.description : str(input.description, MCP_LIMITS.description, "说明");
   const ask = input.ask === undefined && prev ? prev.ask : input.ask === true;
   const shared = input.shared === undefined && prev ? prev.shared === true : input.shared === true;
@@ -317,7 +317,7 @@ export function specOf(s: McpServer, user: string = s.owner): McpSpec {
   const value = (p: McpPair) => (own && p.secret ? (own[p.name] ?? "") : p.value);
   return s.type === "stdio"
     ? { type: "stdio", command: s.command ?? "", args: s.args ?? [], env: Object.fromEntries(s.env.filter((p) => !own || !p.secret || value(p) !== "").map((p) => [p.name, value(p)])) }
-    : { type: "http", url: s.url ?? "", headers: Object.fromEntries(s.headers.filter((p) => value(p) !== "").map((p) => [p.name, value(p)])) };
+    : { type: s.type, url: s.url ?? "", headers: Object.fromEntries(s.headers.filter((p) => value(p) !== "").map((p) => [p.name, value(p)])) };
 }
 
 // ---------- 机器上原有的 ----------
@@ -326,10 +326,10 @@ export function specOf(s: McpServer, user: string = s.owner): McpSpec {
  * Claude 机器级（用户范围）的 MCP：~/.claude.json 顶层的 mcpServers（设了 CLAUDE_CONFIG_DIR 就在那下面）。
  * 项目范围、插件带的不列。只认 stdio / http / sse 三种。
  */
-export function claudeMachineMcp(): Record<string, McpSpec | { type: "sse"; url: string; headers: Record<string, string> }> {
+export function claudeMachineMcp(): Record<string, McpSpec> {
   const dir = process.env.CLAUDE_CONFIG_DIR || os.homedir();
   const raw = readJson<{ mcpServers?: Record<string, Record<string, unknown>> }>(path.join(dir, ".claude.json"), {});
-  const out: Record<string, McpSpec | { type: "sse"; url: string; headers: Record<string, string> }> = {};
+  const out: Record<string, McpSpec> = Object.create(null);
   for (const [name, cfg] of Object.entries(raw.mcpServers ?? {})) {
     if (!cfg || typeof cfg !== "object" || RESERVED.has(name)) continue;
     const headers = (cfg.headers && typeof cfg.headers === "object" ? cfg.headers : {}) as Record<string, string>;

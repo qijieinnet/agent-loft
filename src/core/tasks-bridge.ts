@@ -15,11 +15,12 @@ import { config } from "./config.js";
 import { hub } from "./hub.js";
 import { PERMISSION_LABEL, type PermissionLevel } from "./permission.js";
 import { interactions } from "./interactions.js";
+import { closeMcpHub, mcpHubToolCall } from "./mcp-hub.js";
 import { memoryOwnerOf } from "./personal.js";
 import { expertIdOf, getConversation } from "./store.js";
 import { forgetTask } from "./task-runner.js";
 import { describeSchedule, formatDateTime, nextRun, normalizeSchedule, parseLocalDateTime, serverTimeZone, type TaskSchedule } from "./task-schedule.js";
-import { TASK_TOOL_TIMEOUT_SEC, tasksSocketPath, verifyTaskCaller } from "./tasks-mcp.js";
+import { MCP_HUB_TOOL_NAMES, TASK_TOOL_TIMEOUT_SEC, tasksSocketPath, verifyTaskCaller } from "./tasks-mcp.js";
 import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS, taskPush, TASKS_PER_USER, updateTask, updateTaskGoal, type PushChannel, type Task, type TaskInput } from "./tasks.js";
 import { getUser } from "./users.js";
 import { SKILL_TOOL_NAMES, skillToolCall } from "./skills-bridge.js";
@@ -144,6 +145,7 @@ function card(fields: { schedule?: TaskSchedule; notify?: string; push?: PushCha
 }
 
 async function call(userId: string, convKey: string, tool: string, args: Record<string, unknown>): Promise<Reply> {
+  if (MCP_HUB_TOOL_NAMES.includes(tool)) return mcpHubToolCall(userId, convKey, tool, args);
   if (MEMO_TOOLS.some(t => t.name === tool)) {
     try { return { text: JSON.stringify(await memoToolCall(userId, convKey, tool, args)) }; }
     catch (err) { return fail(err instanceof Error ? err.message : "备忘录操作失败"); }
@@ -819,8 +821,9 @@ export function startTasksBridge(): void {
   });
 }
 
-export function stopTasksBridge(): void {
+export function stopTasksBridge(): Promise<void> {
   server?.close();
   server = null;
   fs.rmSync(tasksSocketPath, { force: true });
+  return closeMcpHub();
 }

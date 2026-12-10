@@ -359,7 +359,7 @@ function openEditor(data, e, reload, preset) {
     const machine = (data.machineMcp?.[eng] ?? []).map((n) => ({ id: `${data.machinePrefix}${n}`, label: `${n}（本机）`, hint: "机器上配的 MCP，只有管理员能选" }));
     const keep = mcp.value();
     mcp = checkList(
-      [...data.mcp.map((m) => ({ id: m.id, label: m.name, hint: m.description || (m.type === "http" ? "HTTP" : "本机进程") })), ...machine],
+      [...data.mcp.map((m) => ({ id: m.id, label: m.name, hint: m.description || mcpTypeLabel(m.type) })), ...machine],
       keep,
       "还没有 MCP（设置 → 助手 → MCP 里添加）",
     );
@@ -611,6 +611,10 @@ export async function mcpTab(panel) {
   await load();
 }
 
+function mcpTypeLabel(type) {
+  return type === "stdio" ? "本机进程" : type.toUpperCase();
+}
+
 /** 这个账号能不能添加本机进程（stdio）MCP：只有管理员 */
 let canStdio = true;
 
@@ -653,8 +657,8 @@ function renderMcp(box, data, reload) {
                 "div",
                 { class: "task-meta" },
                 s.mine ? (s.shared ? h("span", {}, "已共享给所有人") : null) : h("span", {}, `${s.ownerName} 共享`),
-                h("span", {}, s.type === "http" ? "HTTP" : "本机进程"),
-                h("span", { class: "mono" }, s.type === "http" ? s.url : [s.command, ...s.args].join(" ")),
+                h("span", {}, mcpTypeLabel(s.type)),
+                h("span", { class: "mono" }, s.type === "stdio" ? [s.command, ...s.args].join(" ") : s.url),
                 !s.runnable ? h("span", { class: "skill-warn" }, "已停用：本机进程只有管理员能用，请改用 HTTP 或删除") : null,
                 missing ? h("span", { class: "skill-warn" }, "密钥没填") : null,
                 s.ask || !s.mine ? h("span", {}, "调用前询问") : null,
@@ -749,6 +753,7 @@ function openMcpEditor(s, reload) {
     { disabled: !!s },
     canStdio || s?.type === "stdio" ? h("option", { value: "stdio", selected: (s?.type ?? (canStdio ? "stdio" : "http")) === "stdio" }, "本机进程（stdio）") : null,
     h("option", { value: "http", selected: (s?.type ?? (canStdio ? "stdio" : "http")) === "http" }, "HTTP 地址"),
+    h("option", { value: "sse", selected: s?.type === "sse" }, "SSE 地址"),
   );
   const command = h("input", { value: s?.command ?? "", placeholder: "比如 npx、python、/usr/local/bin/xxx-mcp", spellcheck: "false" });
   const args = h("textarea", { rows: 3, placeholder: "一行一个参数，比如：\n-y\n@modelcontextprotocol/server-fetch", spellcheck: "false" });
@@ -762,7 +767,7 @@ function openMcpEditor(s, reload) {
   const httpPart = h("div", { class: "field-group" }, field("地址", url), field("请求头", headers.el, "比如 Authorization: Bearer xxx。标成密钥的网页上不回显"));
   const sync = () => {
     stdioPart.hidden = type.value !== "stdio";
-    httpPart.hidden = type.value !== "http";
+    httpPart.hidden = type.value === "stdio";
   };
   type.onchange = sync;
   sync();

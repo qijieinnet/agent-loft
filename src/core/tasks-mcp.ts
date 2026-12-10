@@ -10,9 +10,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { home } from "../home.js";
+import { MCP_HUB_DEFINITIONS } from "../mcp/hub-tools.js";
 import { tsxLoader, type StdioSpawn } from "./memory-mcp.js";
+import type { SessionOptions } from "./types.js";
 
 export const TASKS_MCP_NAME = "agent_loft_tasks";
+export const MCP_HUB_NAME = "agent_loft_mcp_hub";
+export const MCP_HUB_TOOL_NAMES = MCP_HUB_DEFINITIONS.map(({ name }) => name);
+export const MCP_HUB_TOOLS = new Set(MCP_HUB_TOOL_NAMES.map((name) => `mcp__${MCP_HUB_NAME}__${name}`));
 
 const serverPath = fileURLToPath(new URL("../mcp/tasks-server.ts", import.meta.url));
 
@@ -52,6 +57,38 @@ export function memosMcpSpawn(userId: string, convKey: string, via: string): Std
 export function skillsMcpSpawn(userId: string, convKey: string, via: string): StdioSpawn {
   const base = tasksMcpSpawn(userId, convKey, via);
   return { ...base, env: { ...base.env, AGENT_LOFT_TOOLSET: "skills" } };
+}
+
+export function mcpHubSpawn(userId: string, convKey: string, via: string): StdioSpawn {
+  const base = tasksMcpSpawn(userId, convKey, via);
+  return { ...base, env: { ...base.env, AGENT_LOFT_TOOLSET: "mcp_hub" } };
+}
+
+function externalNames(opts: SessionOptions): string[] {
+  const selected = opts.expert ?? opts.builtinMcp;
+  return Object.keys(selected?.mcp ?? {}).filter((name) => !selected?.mcpDescriptions || Object.hasOwn(selected.mcpDescriptions, name));
+}
+
+export function shouldUseMcpHub(opts: SessionOptions): boolean {
+  return process.env.AGENT_LOFT_MCP_HUB !== "0" && !!opts.tasks && externalNames(opts).length > 0;
+}
+
+export function directMcpOf(opts: SessionOptions) {
+  const selected = opts.expert ?? opts.builtinMcp;
+  const mcp = selected?.mcp ?? {};
+  if (!shouldUseMcpHub(opts)) return mcp;
+  const descriptions = selected?.mcpDescriptions;
+  return descriptions ? Object.fromEntries(Object.entries(mcp).filter(([name]) => !Object.hasOwn(descriptions, name))) : {};
+}
+
+export function mcpHubPrompt(opts: SessionOptions): string | undefined {
+  if (!shouldUseMcpHub(opts)) return undefined;
+  const selected = opts.expert ?? opts.builtinMcp;
+  const directory = externalNames(opts).sort().map((name) => {
+    const description = selected?.mcpDescriptions?.[name]?.replace(/\s+/g, " ").replaceAll("<", "‹").replaceAll(">", "›").trim().slice(0, 160);
+    return `- ${name}${description ? ` · ${description}` : ""}${selected?.askMcp.includes(name) ? "（调用前需确认）" : ""}`;
+  });
+  return ["## 外接 MCP", "先用 search_mcp_tools 查找工具和参数，再用 call_mcp_tool 按服务名和工具名调用。", ...directory].join("\n");
 }
 
 export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts: { botId?: string; channelId?: string } = {}): StdioSpawn {

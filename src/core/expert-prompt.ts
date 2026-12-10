@@ -127,11 +127,12 @@ export function contextBlock(
   memory: string | undefined,
   skills: string[] = [],
   memoPrompt?: string,
+  mcpPrompt?: string,
 ): string {
   const head = expert
     ? [...persona(expert.prompt), "", "## 你能做什么（agent-loft 按这个专家的配置生成）", "", ...capabilityLines(expert.prompt, searchLabel("codex", expert.prompt), expert.cwd)]
     : [];
-  const sections = [head, RICH_REPLY_LINES, [`今天是 ${today()}。`], memory ? [memory] : [], skills, memoPrompt ? [memoPrompt] : []].filter((s) => s.length > 0);
+  const sections = [head, RICH_REPLY_LINES, [`今天是 ${today()}。`], memory ? [memory] : [], skills, memoPrompt ? [memoPrompt] : [], mcpPrompt ? [mcpPrompt] : []].filter((s) => s.length > 0);
   return wrapContext(sections.flatMap((s, i) => (i ? ["", ...s] : s)));
 }
 

@@ -1,7 +1,7 @@
 import { RICH_REPLY_LINES, today } from "../../core/expert-prompt.js";
 import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
 import { codexSkillLines } from "../../core/skill-runtime.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
+import { directMcpOf, MCP_HUB_NAME, mcpHubPrompt, mcpHubSpawn, shouldUseMcpHub, MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import { resolveCommand } from "./which.js";
 import type { SessionOptions } from "../../core/types.js";
 import type { McpServer } from "./connection.js";
@@ -23,6 +23,7 @@ export function appendPrompt(opts: SessionOptions, engine: "dsh" | "agy" | "trae
     opts.memory?.prompt,
     opts.memoPrompt,
     codexSkillLines(opts.skills).join("\n"),
+    engine === "trae" ? undefined : mcpHubPrompt(opts),
     opts.plan ? PLAN_LINES.join("\n") : "",
   ]
     .filter(Boolean)
@@ -50,10 +51,11 @@ export function mcpServersOf(opts: SessionOptions, engine: "agy" | "dsh" = "dsh"
     );
     stdio(SKILLS_MCP_NAME, skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine));
     stdio(MEMOS_MCP_NAME, memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, engine));
+    if (shouldUseMcpHub(opts)) stdio(MCP_HUB_NAME, mcpHubSpawn(opts.tasks.userId, opts.tasks.convKey, engine));
   }
   const builtin = opts.builtinMcp;
-  for (const [name, spec] of Object.entries(builtin?.mcp ?? {})) {
-    if (builtin!.askMcp.includes(name) || spec.type === "sse") {
+  for (const [name, spec] of Object.entries(directMcpOf(opts))) {
+    if ((opts.expert ?? builtin)?.askMcp.includes(name) || spec.type === "sse") {
       skipped.push(name);
       continue;
     }

@@ -5,7 +5,7 @@
 // 计划模式、提问卡 pi 也没有，用两个自定义工具补上：exit_plan_mode（交方案给用户批）、ask_user（问用户）。
 //
 // 消息先留在本地排队，上一轮跑完才交给 pi（prompt() 跑完一整轮才返回）—— 停止时排着的能一起丢掉。
-// 内置 MCP 直接给模型，个人 MCP 由 pi 的 tool_search 按需加载。
+// 内置 MCP 直接给模型，外接 MCP 走统一网关，直连时沿用 pi 的 tool_search。
 // 凭据、会话记录都在 data/pi/ 下（见 sdk.ts），不读机器上的 ~/.pi；项目里的 .pi/ 扩展一律不加载（会执行代码）。
 import fs from "node:fs";
 import path from "node:path";
@@ -17,7 +17,7 @@ import { ACCESS_LEVELS, type ExpertAccess } from "../../core/experts.js";
 import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
 import type { PermissionLevel } from "../../core/permission.js";
 import { codexSkillLines } from "../../core/skill-runtime.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASK_TOOL_TIMEOUT_SEC, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
+import { directMcpOf, MCP_HUB_NAME, mcpHubPrompt, mcpHubSpawn, shouldUseMcpHub, MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASK_TOOL_TIMEOUT_SEC, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import { describeAttachments, inlineTextBlocks, readTextAttachments } from "../../core/uploads.js";
 import type {
   AgentEvents,
@@ -61,7 +61,7 @@ export function userMcp(opts: Pick<SessionOptions, "expert" | "builtinMcp">): { 
   return opts.builtinMcp ? { mcp: opts.builtinMcp.mcp, askMcp: opts.builtinMcp.askMcp } : undefined;
 }
 
-const AGENT_LOFT_MCP = new Set([MEMORY_MCP_NAME, TASKS_MCP_NAME, SKILLS_MCP_NAME, MEMOS_MCP_NAME]);
+const AGENT_LOFT_MCP = new Set([MEMORY_MCP_NAME, TASKS_MCP_NAME, SKILLS_MCP_NAME, MEMOS_MCP_NAME, MCP_HUB_NAME]);
 
 /** 长会话反复发现工具、或恢复旧分支时，仍要遵守 OpenAI 的请求上限。 */
 export function limitOpenAITools(api: string | undefined, payload: unknown, activeTools: readonly string[] = []) {
@@ -185,7 +185,7 @@ export function buildPrompt(input: UserInput, images: boolean, plan: boolean, no
  */
 export function promptParts(opts: SessionOptions): { system?: string; append: string } {
   const e = opts.expert;
-  const skills = [...codexSkillLines(opts.skills), opts.memoPrompt].filter(Boolean).join("\n");
+  const skills = [...codexSkillLines(opts.skills), opts.memoPrompt, mcpHubPrompt(opts)].filter(Boolean).join("\n");
   const join = (parts: (string | undefined)[]) => parts.filter(Boolean).join("\n\n");
   if (!e) return { append: join([RICH_REPLY_LINES.join("\n"), opts.memory?.prompt, skills]) };
   // pi 没有联网搜索 / 读网页的工具（要联网就给专家挂 MCP）
@@ -203,7 +203,7 @@ type McpEntry = { name: string; config: Record<string, unknown>; source: string;
 export function mcpServers(opts: SessionOptions): McpEntry[] {
   const out: McpEntry[] = [];
   const add = (name: string, spec: object, exposure: "direct" | "deferred" = "direct") => out.push({ name, config: { ...spec, exposure }, source: "agent-loft", scope: "extension" });
-  for (const [name, spec] of Object.entries(userMcp(opts)?.mcp ?? {})) add(name, spec, "deferred");
+  for (const [name, spec] of Object.entries(directMcpOf(opts))) add(name, spec, "deferred");
   const memory = opts.memory;
   if (memory) add(MEMORY_MCP_NAME, { type: "stdio", ...memoryMcpSpawn(memory.userId, "pi", { search: !!memory.search, ...(memory.convKey ? { convKey: memory.convKey } : {}), ...(memory.botId ? { botId: memory.botId } : {}), ...(memory.sharedBot ? { sharedBot: true } : {}) }) });
   if (opts.tasks) {
@@ -215,6 +215,9 @@ export function mcpServers(opts: SessionOptions): McpEntry[] {
       }),
       timeout: TASK_TOOL_TIMEOUT_SEC,
     });
+    if (shouldUseMcpHub(opts)) {
+      add(MCP_HUB_NAME, { type: "stdio", ...mcpHubSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
+    }
     add(SKILLS_MCP_NAME, { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
     add(MEMOS_MCP_NAME, { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "pi"), timeout: TASK_TOOL_TIMEOUT_SEC });
   }

@@ -23,7 +23,7 @@ import { usageOf } from "../../core/usage.js";
 import { expertAppend, expertSystemPrompt, RICH_REPLY_LINES, searchLabel } from "../../core/expert-prompt.js";
 import { ACCESS_LEVELS, type ExpertAccess } from "../../core/experts.js";
 import { MEMORY_MCP_NAME, memoryMcpSpawn } from "../../core/memory-mcp.js";
-import { MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASK_TOOL_TIMEOUT_SEC, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
+import { directMcpOf, MCP_HUB_NAME, MCP_HUB_TOOLS, mcpHubPrompt, mcpHubSpawn, shouldUseMcpHub, MEMOS_MCP_NAME, memosMcpSpawn, SKILLS_MCP_NAME, skillsMcpSpawn, TASK_TOOL_TIMEOUT_SEC, TASKS_MCP_NAME, tasksMcpSpawn } from "../../core/tasks-mcp.js";
 import type { PermissionLevel } from "../../core/permission.js";
 import { PLUGIN_NAME, projectCommandNames } from "../../core/skill-runtime.js";
 import { describeAttachments, inlineTextBlocks, readTextAttachments } from "../../core/uploads.js";
@@ -232,6 +232,9 @@ function loftMcp(opts: SessionOptions): Record<string, McpServerConfig> {
             }),
             timeout: TASK_TOOL_TIMEOUT_SEC * 1000,
           },
+          ...(shouldUseMcpHub(opts) ? {
+            [MCP_HUB_NAME]: { type: "stdio", ...mcpHubSpawn(opts.tasks.userId, opts.tasks.convKey, "claude"), timeout: TASK_TOOL_TIMEOUT_SEC * 1000 },
+          } : {}),
           [SKILLS_MCP_NAME]: { type: "stdio", ...skillsMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "claude"), timeout: TASK_TOOL_TIMEOUT_SEC * 1000 },
           [MEMOS_MCP_NAME]: { type: "stdio", ...memosMcpSpawn(opts.tasks.userId, opts.tasks.convKey, "claude"), timeout: TASK_TOOL_TIMEOUT_SEC * 1000 },
         }
@@ -260,9 +263,11 @@ export function expertOptions(opts: SessionOptions): Partial<Options> {
   const memory = opts.memory;
   const skills = opts.skills;
   const expert = opts.expert;
+  const directMcp = directMcpOf(opts);
+  const hubPrompt = mcpHubPrompt(opts);
   if (!expert) {
-    const mcpServers = { ...opts.builtinMcp?.mcp, ...loftMcp(opts) };
-    const append = [RICH_REPLY_LINES.join("\n"), memory?.prompt, skills?.prompt, opts.memoPrompt].filter(Boolean).join("\n\n");
+    const mcpServers = { ...directMcp, ...loftMcp(opts) };
+    const append = [RICH_REPLY_LINES.join("\n"), memory?.prompt, skills?.prompt, opts.memoPrompt, hubPrompt].filter(Boolean).join("\n\n");
     return {
       systemPrompt: { type: "preset", preset: "claude_code", append, snapshot: false },
       ...(opts.builtinMcp && !opts.builtinMcp.inheritMachine ? { strictMcpConfig: true, mcpServers } : Object.keys(mcpServers).length ? { mcpServers } : {}),
@@ -273,20 +278,20 @@ export function expertOptions(opts: SessionOptions): Partial<Options> {
 
   const search = searchLabel("claude", expert);
   const skillNames = (skills?.list ?? []).map((s) => `${PLUGIN_NAME}:${s.name}`);
-  const mcpServers: Record<string, McpServerConfig> = { ...(expert.mcp as Record<string, McpServerConfig>), ...loftMcp(opts) };
+  const mcpServers: Record<string, McpServerConfig> = { ...directMcp, ...loftMcp(opts) };
   const subagents = expert.subagents;
   const needsSkills = skillNames.length > 0 || subagents.some((sub) => sub.skills.length > 0);
-  const plan = expertTools(expert, { skill: needsSkills, agent: subagents.length > 0, mcp: Object.keys(expert.mcp).length > 0 });
+  const plan = expertTools(expert, { skill: needsSkills, agent: subagents.length > 0, mcp: Object.keys(directMcp).length > 0 });
   const prompt = { ...expert, subagents };
   const systemPrompt: Options["systemPrompt"] =
     expert.basePrompt === "claude_code"
       ? {
           type: "preset",
           preset: "claude_code",
-          append: [expertAppend(prompt, search, opts.cwd), memory?.prompt, skills?.prompt, opts.memoPrompt].filter(Boolean).join("\n\n"),
+          append: [expertAppend(prompt, search, opts.cwd), memory?.prompt, skills?.prompt, opts.memoPrompt, hubPrompt].filter(Boolean).join("\n\n"),
           snapshot: false,
         }
-      : { type: "custom", prompt: expertSystemPrompt(prompt, search, opts.cwd, [memory?.prompt, skills?.prompt, opts.memoPrompt].filter(Boolean).join("\n\n") || undefined), snapshot: false };
+      : { type: "custom", prompt: expertSystemPrompt(prompt, search, opts.cwd, [memory?.prompt, skills?.prompt, opts.memoPrompt, hubPrompt].filter(Boolean).join("\n\n") || undefined), snapshot: false };
   return {
     systemPrompt,
     ...plan,
@@ -584,7 +589,7 @@ export class ClaudeSession implements AgentSession {
     // 自家的记忆工具，以及自定义专家配好的联网工具、MCP（没标「调用前询问」的）：不问。
     // 不用 allowedTools 放行 —— SDK 会对每个会话打一条「canUseTool 被绕过」的警告
     if (MEMORY_TOOLS.has(toolName) && this.opts.memory) return { behavior: "allow", updatedInput: input };
-    if ((TASK_TOOLS.has(toolName) || SKILL_TOOLS.has(toolName) || MEMO_TOOL_NAMES.has(toolName)) && this.opts.tasks) return { behavior: "allow", updatedInput: input };
+    if ((TASK_TOOLS.has(toolName) || SKILL_TOOLS.has(toolName) || MEMO_TOOL_NAMES.has(toolName) || MCP_HUB_TOOLS.has(toolName)) && this.opts.tasks) return { behavior: "allow", updatedInput: input };
     if (this.expertPreApproved(toolName)) return { behavior: "allow", updatedInput: input };
 
     // 提问不是授权：它问的是「你选哪个」

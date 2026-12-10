@@ -460,8 +460,8 @@ export function purgeUserExperts(owner: string): void {
 
 // ---------- 开会话时 ----------
 
-/** sse 只有 Claude 机器上的配置里会出现 */
-export type ResolvedMcp = McpSpec | { type: "sse"; url: string; headers: Record<string, string> };
+/** 驱动拿到的 MCP 启动参数 */
+export type ResolvedMcp = McpSpec;
 
 /** 一个子智能体（只有 Claude） */
 export type SubagentRuntime = {
@@ -493,6 +493,8 @@ export type ExpertRuntime = {
   skills: string[];
   /** 选中的 MCP：服务名 → 启动参数 */
   mcp: Record<string, ResolvedMcp>;
+  /** 外接 MCP 的说明（可以为空）；机器 MCP 不在这里。 */
+  mcpDescriptions?: Record<string, string>;
   /** 调用前要询问的 MCP 服务名 */
   askMcp: string[];
   /** 选中的机器上的 MCP 名字（Codex：除了这些，机器上的都关掉） */
@@ -504,9 +506,10 @@ export type ExpertRuntime = {
 };
 
 /** 专家选中的 MCP 解析成启动参数。机器上的：Claude 读 ~/.claude.json，Codex 只要名字（由它自己按 config.toml 起） */
-export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, admin: boolean): { mcp: Record<string, ResolvedMcp>; ask: string[]; machine: string[] } {
-  const mcp: Record<string, ResolvedMcp> = {};
-  const ask: string[] = [];
+export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, admin: boolean) {
+  const mcp = new Map<string, ResolvedMcp>();
+  const descriptions = new Map<string, string>();
+  const ask = new Set<string>();
   const machine: string[] = [];
   const claudeMachine = admin && expert.engine === "claude" && expert.mcp.some(isMachineId) ? claudeMachineMcp() : {};
   for (const id of expert.mcp) {
@@ -514,17 +517,23 @@ export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, adm
       if (!admin) continue;
       const name = machineName(id);
       if (expert.engine === "codex") machine.push(name);
-      else if (claudeMachine[name]) mcp[name] = claudeMachine[name]!;
+      else if (Object.hasOwn(claudeMachine, name)) {
+        mcp.set(name, claudeMachine[name]!);
+        descriptions.delete(name);
+        ask.delete(name);
+      }
       continue;
     }
     // expert.owner 在这里是用这个专家的人（见 expertRuntime）
     const s = getMcp(id);
     if (!s || !canUseMcp(expert.owner, s)) continue;
-    mcp[s.name] = specOf(s, expert.owner);
+    mcp.set(s.name, specOf(s, expert.owner));
+    descriptions.set(s.name, s.description ?? "");
     // 别人共享的：调用前一律先问
-    if (s.ask || s.owner !== expert.owner) ask.push(s.name);
+    if (s.ask || s.owner !== expert.owner) ask.add(s.name);
+    else ask.delete(s.name);
   }
-  return { mcp, ask, machine };
+  return { mcp: Object.fromEntries(mcp), ask: [...ask], machine, descriptions: Object.fromEntries(descriptions) };
 }
 
 /** 专家名转成子智能体的短名：Agent 工具里模型用它来点名 */
@@ -550,7 +559,7 @@ export function expertRuntime(expert: Expert, subPrompt: (sub: Expert, access: E
   const tools = expertTools(owner, expert);
   const admin = getUser(owner)?.role === "admin";
   const active = new Map(activeSkills(owner).map((s) => [s.id, s]));
-  const { mcp, ask, machine } = resolveMcp({ owner, engine: expert.engine, mcp: tools.mcp }, admin);
+  const { mcp, ask, machine, descriptions } = resolveMcp({ owner, engine: expert.engine, mcp: tools.mcp }, admin);
   const taken = new Set<string>();
   const subagents: SubagentRuntime[] = [];
   if (expert.engine === "claude") {
@@ -587,6 +596,7 @@ export function expertRuntime(expert: Expert, subPrompt: (sub: Expert, access: E
     webFetch: expert.webFetch,
     skills: tools.skills.filter((id) => active.has(id)),
     mcp,
+    mcpDescriptions: descriptions,
     askMcp: ask,
     machineMcp: machine,
     subagents,

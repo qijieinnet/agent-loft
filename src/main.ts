@@ -163,7 +163,7 @@ async function main(): Promise<void> {
     await hub.shutdown().catch(() => {});
     // hub 收尾时会把正在跑的定时任务记成中断，所以放在它后面
     stopTaskRunner();
-    stopTasksBridge();
+    await stopTasksBridge();
     flushStore();
     process.exit(0);
   };

@@ -1,4 +1,5 @@
 import { MEMO_TOOLS } from "./memo-tools.js";
+import { MCP_HUB_DEFINITIONS } from "./hub-tools.js";
 // 定时任务工具的 MCP 服务（stdio）：给 agent 用的 list / create / update / delete。
 // 环境变量 AGENT_LOFT_TOOLSET=skills 时换成技能工具（list / get / create / update_skill），走同一条通道。
 //
@@ -540,7 +541,7 @@ const CHANNEL_TOOLS = [
 ];
 
 const toolset = process.env.AGENT_LOFT_TOOLSET;
-const ACTIVE =
+const ACTIVE = toolset === "mcp_hub" ? MCP_HUB_DEFINITIONS :
   toolset === "memos"
     ? MEMO_TOOLS
     : toolset === "skills"
