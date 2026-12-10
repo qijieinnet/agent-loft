@@ -19,31 +19,6 @@
   flex-wrap: wrap;
 }
 
-.lib-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 3px;
-  background: var(--bg-soft);
-  border-radius: 10px;
-}
-
-.lib-tab {
-  padding: 5px 12px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--fg-soft);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.lib-tab.active {
-  background: var(--bg);
-  color: var(--fg);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-}
-
 .lib-search {
   flex: 1;
   min-width: 160px;

@@ -34,7 +34,8 @@
   }
 
   .top-actions .conv-expert-icon,
-  .top-actions .top-more {
+  .top-actions .top-more,
+  .memo-top-actions .icon-btn {
     order: 0;
     margin: 0;
     width: 44px;
@@ -52,29 +53,29 @@
     font-weight: 600;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon) {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn) {
     transition: scale 120ms ease;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon):active {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):active {
     scale: 0.96;
   }
 
-  .top-actions :is(.top-more, .conv-expert-icon):is(:hover, :active, :focus) {
+  .top-actions :is(.top-more, .conv-expert-icon, .memo-top-actions .icon-btn):is(:hover, :active, :focus) {
     background: transparent;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon):focus-visible {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .topbar :is(.menu-btn, .top-more, .conv-expert-icon) {
+    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn) {
       transition: none;
     }
 
-    .topbar :is(.menu-btn, .top-more, .conv-expert-icon):active {
+    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):active {
       scale: none;
     }
   }

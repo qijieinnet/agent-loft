@@ -32,6 +32,7 @@ import {
   memoAccessSettings,
   openFileMenu,
   openFolderMenu,
+  openLibraryActions,
   openLibraryMenu,
   openMemoSyncDialog,
   shareMemoSource,
@@ -342,22 +343,21 @@ function notebook(initialTarget = null) {
     editor.focus();
   }
 
-  const modeButton = button("编辑", () => {
+  function toggleMode() {
     if (busy) return;
-    if (unborn && !dirty && !saving) { backToList(); return; }
     switchMode(!preview);
     if (preview) void saveNow().catch(() => {});
-  });
-  const splitButton = button("分屏预览", toggleSplitMode, "panel");
-  splitButton.classList.add("memo-desktop");
-  const askAiButton = button("围绕此笔记对话", () => void startChatWithNote(), "chat");
+  }
+  const modeButton = button("编辑", toggleMode, "edit");
 
   const narrow = matchMedia("(max-width: 768px)");
   function setTreeOpen(open) {
     root.classList.toggle("show-list", open);
+    placeHeaderControls();
   }
   const onScreenChange = () => {
     closeMenu();
+    placeHeaderControls();
     if (narrow.matches && splitMode) { splitMode = false; modes(); }
     editor?.measure();
     restorePosition();
@@ -378,8 +378,7 @@ function notebook(initialTarget = null) {
     setTreeOpen(true);
     list.focusOrigin();
   }
-  const openTree = button("返回列表", backToList, "back");
-  openTree.classList.add("memo-mobile");
+  const openTree = button("返回列表", backToList, "reply");
   openTree.setAttribute("aria-controls", "memo-side");
   const foldTree = button("收起文件树", () => {
     const collapsed = !root.classList.contains("tree-collapsed");
@@ -402,14 +401,40 @@ function notebook(initialTarget = null) {
   const pathLabel = h("strong", { class: "memo-breadcrumb" });
   const entryButton = button("连接笔记库", addSource);
   entryButton.classList.add("primary");
-  const choose = h("button", { type: "button", class: "memo-library-button", "aria-label": "切换笔记库", onclick: libraryMenu });
+  const choose = h("button", { type: "button", class: "memo-library-button", "aria-label": "切换笔记库", onclick: e => libraryMenu(e.currentTarget) });
+  const libraryMore = button("笔记库更多操作", libraryActions, "more");
+  const homeMore = button("笔记库更多操作", libraryActions, "more");
   const more = button("更多", e => fileMenu(e.currentTarget, path), "more");
   const handle = h("div", { class: "memo-divider", role: "separator", tabindex: 0, "aria-label": "文件树宽度",
     "aria-controls": tree.id, "aria-orientation": "vertical", title: "拖动调整文件树宽度，双击恢复默认" });
   const widthObserver = bindTreeWidth(root, handle, "aim.memoTreeWidth." + owner);
-  const newNote = h("button", { type: "button", class: "btn primary", "aria-label": "新建笔记",
-    onclick: () => run(() => create(false)) }, icon("compose"), "新建");
+  const newNote = button("新建笔记", () => run(() => create(false)), "compose");
+  const listBar = h("div", { class: "memo-list-bar" }, choose);
+  const topActions = h("div", { class: "top-actions memo-top-actions", role: "group", "aria-label": "笔记库操作", hidden: true });
+  const topTitle = h("div", { class: "memo-top-title" });
+  const libraryTitle = h("span", { class: "conv-name" }, "备忘录");
   const readOnly = () => source?.permission === "read";
+
+  function placeHeaderControls() {
+    const mobile = narrow.matches;
+    const inNote = !!path && !root.classList.contains("show-list");
+    const noteHeader = mobile && inNote;
+    topActions.hidden = !mobile || !source;
+    topActions.setAttribute("aria-label", inNote ? "笔记操作" : "笔记库操作");
+    modeButton.hidden = readOnly() || imageFile(path);
+    if (noteHeader) {
+      fill(topTitle, pathLabel, presenceBadge);
+      fill(topActions, openTree, modeButton, more);
+    } else {
+      fill(topTitle, libraryTitle);
+      fill(toolbar, foldTree, pathLabel, presenceBadge, modeButton, more);
+      if (mobile) fill(topActions, list.searchBar, newNote, libraryMore);
+      else {
+        listBar.append(newNote, libraryMore);
+        listBar.after(list.searchBar);
+      }
+    }
+  }
   function endpoint(action, file = "", cursor = "") {
     return "/api/memos/" + action + "?" + new URLSearchParams({ source: source.id, path: file,
       ...(source.sharedBy ? { owner: source.sharedBy.id } : {}), ...(action === "file" ? { collab: "1" } : {}), ...(cursor ? { cursor } : {}) });
@@ -596,11 +621,10 @@ function notebook(initialTarget = null) {
       e.preventDefault();
       setCollapsed(false);
       setTreeOpen(true);
-      list.query.focus();
+      list.openSearch();
     } else if (mod && e.key.toLowerCase() === "e" && editor && !readOnly()) {
       e.preventDefault();
-      switchMode(!preview);
-      if (preview) void saveNow().catch(() => {});
+      toggleMode();
     } else if (mod && e.key === "\\" && editor && !readOnly() && !narrow.matches && markdown(path)) {
       e.preventDefault();
       toggleSplitMode();
@@ -735,6 +759,8 @@ function notebook(initialTarget = null) {
         toast(added ? "已收藏" : "已取消收藏");
       },
       onOutline: current && (preview || splitMode) && outline.available() ? () => outline.open(anchor) : null,
+      splitMode,
+      onSplit: current && editor && !readOnly() && !narrow.matches && markdown(file) ? toggleSplitMode : null,
       onHistory: current && editor ? () => run(openHistory) : null,
       onAskAi: current && editor ? () => void startChatWithNote() : null,
       onCopyLink: () => {
@@ -753,11 +779,10 @@ function notebook(initialTarget = null) {
     retryButton.disabled = busy || !!saving;
     status.title = saveError;
     modeButton.disabled = busy;
-    splitButton.disabled = busy;
+    newNote.disabled = homeMore.disabled = libraryMore.disabled = busy;
     choose.setAttribute("aria-disabled", String(busy));
     more.setAttribute("aria-disabled", String(busy));
     more.hidden = unborn;
-    askAiButton.hidden = unborn || !editor;
     copyButton.hidden = !conflict || readOnly();
     mergeButton.hidden = !conflict || readOnly() || unborn;
     const state = conflict || saveError ? "error" : saving ? "saving" : dirty ? "pending" : unborn ? "blank" : "saved";
@@ -771,7 +796,8 @@ function notebook(initialTarget = null) {
     }
   }
   function showEmptyPane() {
-    fill(pane, h("div", { class: "memo-empty" }, icon("notebook"),
+    if (source && !path) setTreeOpen(true);
+    fill(pane, source ? h("div", { class: "memo-home-bar" }, homeMore) : null, h("div", { class: "memo-empty" }, icon("notebook"),
       source ? h("h2", {}, "选择一篇笔记") : entryButton));
   }
   async function run(fn) {
@@ -846,7 +872,7 @@ function notebook(initialTarget = null) {
     setTreeOpen(true);
     if (s) localStorage.setItem(chooseKey, s.id);
     fillChoices();
-    modeButton.hidden = newNote.hidden = readOnly();
+    newNote.hidden = readOnly();
     side.hidden = !s;
     root.classList.toggle("no-source", !s);
     if (!s) {
@@ -913,13 +939,22 @@ function notebook(initialTarget = null) {
       connectSource(async s => { sources.push(s); await run(() => select(s)); });
     });
   }
-  function libraryMenu() {
+  function libraryMenu(anchor) {
     if (busy || !source) return;
-    openLibraryMenu(choose, {
+    openLibraryMenu(anchor, {
+      align: narrow.matches ? "right" : "left",
       source, sources,
       onSelect: selected => run(async () => {
         if (selected.id !== source.id && await discardable()) await select(selected);
       }),
+    });
+  }
+  function libraryActions(event) {
+    if (busy || !source) return;
+    const anchor = event.currentTarget;
+    openLibraryActions(anchor, {
+      onSwitch: narrow.matches ? () => libraryMenu(anchor) : null,
+      treeActions: list.treeActions(),
       onDailyNote: readOnly() ? null : () => run(openDailyNote),
       onTemplate: readOnly() ? null : () => run(createFromTemplate),
       onConnect: addSource,
@@ -955,15 +990,12 @@ function notebook(initialTarget = null) {
   }
 
   function modes() {
-    const mode = preview ? "编辑" : "完成";
-    modeButton.textContent = mode;
+    const mode = preview ? "编辑" : "预览";
+    fill(modeButton, icon(preview ? "edit" : "eye"));
     modeButton.title = `${mode}（Ctrl/⌘+E）`;
     modeButton.setAttribute("aria-label", mode);
     const showSplit = !preview && splitMode && !narrow.matches && markdown(path);
     root.classList.toggle("memo-split", showSplit);
-    splitButton.hidden = readOnly() || !markdown(path);
-    splitButton.classList.toggle("active", showSplit);
-    splitButton.setAttribute("aria-pressed", String(showSplit));
     formatBar.hidden = preview || readOnly() || !markdown(path);
     if (!formatBar.hidden) fmt.syncState();
     else { slashMenu.close(); selToolbar.hide(); }
@@ -1088,7 +1120,6 @@ function notebook(initialTarget = null) {
     root.classList.add("has-file");
     updatePath(file);
     editorHost.classList.toggle("memo-prose", markdown(file));
-    fill(toolbar, openTree, foldTree, pathLabel, presenceBadge, askAiButton, splitButton, modeButton, more);
     fill(workspace, editorHost, reading);
     fill(footer, status, mergeButton, copyButton, retryButton);
     fill(pane, toolbar, formatBar, workspace, footer);
@@ -1096,6 +1127,11 @@ function notebook(initialTarget = null) {
     updatePresence(session?.collaborators);
     editor = await createEditor({
       parent: editorHost,
+      liveMarkdown: markdown(file),
+      imageUrl: ref => {
+        const local = relativePath(file, ref);
+        return local && imageFile(local) ? endpoint("image", local) : null;
+      },
       readOnly: readOnly(),
       collaboration: session,
       text: session ? original : draft?.text ?? original,
@@ -1153,7 +1189,6 @@ function notebook(initialTarget = null) {
     path = file;
     root.classList.add("has-file");
     updatePath(file);
-    fill(toolbar, openTree, foldTree, pathLabel, more);
     rememberFile(shelfKey(), file);
     const src = endpoint("image", file);
     const img = h("img", {
@@ -1453,8 +1488,8 @@ function notebook(initialTarget = null) {
     void uploadImages(files);
   });
 
-  fill(side, h("div", { class: "memo-list-bar" }, choose, newNote),
-    list.searchBar, list.viewTabs, list.section, tree, handle);
+  fill(side, listBar, list.viewTabs, list.section, tree, handle);
+  placeHeaderControls();
   fill(root, side, pane);
 
   async function openTarget(target) {
@@ -1500,7 +1535,7 @@ function notebook(initialTarget = null) {
     }
   }
   return {
-    owner, root, enter, reloadSources, persistDraft, savePosition, pausePoll, resumePoll,
+    owner, root, topTitle, topActions, enter, reloadSources, persistDraft, savePosition, pausePoll, resumePoll,
     flush: () => { if (!busy && !conflict) void saveNow().catch(() => {}); },
     pending: () => dirty || busy || !!saving,
     destroy: () => {
@@ -1539,10 +1574,12 @@ export function openMemos(target = null) {
   ui.follow = false;
   ui.main.classList.add("tasks-view");
   closeSide();
-  renderTopbar();
   renderSidebar();
   if (page?.owner !== S.user.id) { page?.destroy(); page = notebook(parsed); }
   else { page.enter(parsed); void page.reloadSources().catch(err => toast(err.message)); }
+  ui.memoTopTitle = page.topTitle;
+  ui.memoTopActions = page.topActions;
+  renderTopbar();
   fill(ui.msgInner, page.root);
   page.measure();
   page.resumePoll();

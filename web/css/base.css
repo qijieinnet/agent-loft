@@ -87,6 +87,31 @@ select {
   color: inherit;
 }
 
+.segmented-control {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  background: var(--bg-soft);
+  border-radius: 10px;
+}
+
+.segmented-control > button {
+  padding: 5px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-soft);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.segmented-control > button.active {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
 /* 开屏与等待远端首屏共用这个节点，切换时动画接着播放。 */
 .boot {
   display: none;

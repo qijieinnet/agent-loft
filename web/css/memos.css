@@ -33,15 +33,18 @@
 }
 .memo-folder-link { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .memo-library-button:hover, .memo-folder-link:hover { background: var(--bg-hover); }
-.memo-page .icon-btn { width: 32px; height: 32px; flex: none; }
+.memo-list-bar .icon-btn, .memo-bar .icon-btn, .memo-home-bar .icon-btn { width: 36px; height: 36px; }
 .memo-page svg, .memo-settings svg, .memo-dialog .memo-row svg { width: 17px; height: 17px; }
+.memo-list-bar .icon-btn svg, .memo-bar .icon-btn svg, .memo-home-bar .icon-btn svg { width: 18px; height: 18px; }
 .memo-library-button svg { width: 13px; height: 13px; color: var(--fg-soft); }
 .memo-search-bar { padding: 4px 12px 8px; }
+.memo-search-toggle { display: none; }
 .memo-search-bar label { position: relative; flex: 1; min-width: 0; }
 .memo-search-bar label > span { position: absolute; inset-inline-start: 10px; top: 50%; transform: translateY(-50%); color: var(--fg-soft); pointer-events: none; }
 .memo-search-bar input { padding: 7px 10px; padding-inline-start: 34px; font-size: 14px; }
 .memo-search-bar > button, .memo-folder-link { font-size: 13px; color: var(--fg-soft); }
 .memo-list-heading { padding: 7px 12px; min-height: 38px; }
+.memo-list-heading:empty { display: none; }
 .memo-list-heading h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; color: var(--fg-soft); }
 .memo-folder-link { padding: 4px 6px; border-radius: 5px; }
 .memo-tree { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 16px; display: flex; flex-direction: column; }
@@ -152,8 +155,11 @@
 .memo-fields .memo-expert-access { display: grid; grid-template-columns: minmax(0, 1fr) minmax(8em, 40%); align-items: center; overflow-wrap: anywhere; }
 .memo-fields .btn { align-self: flex-end; }
 .memo-error { color: var(--danger); }
-.memo-page [hidden], .memo-fields[hidden], .memo-page .memo-mobile { display: none; }
+.memo-top-actions[hidden], .memo-top-actions > [hidden], .memo-page [hidden], .memo-fields[hidden] { display: none; }
+.memo-home-bar { display: none; }
 @media (min-width: 769px) {
+  .memo-home-bar { display: flex; justify-content: flex-end; align-items: center; min-height: 50px; padding-inline: 12px; }
+  .memo-page:not(.has-file) .memo-list-bar > :last-child { display: none; }
   .topbar.memo-topbar { display: none; }
   .memo-page { padding-top: env(safe-area-inset-top); }
   .in-desktop :is(.memo-list-bar, .memo-bar) { -webkit-app-region: drag; }
@@ -170,12 +176,25 @@
   .memo-side { border: 0; background: var(--bg); }
   .memo-page.show-list .memo-side:not([hidden]) { display: flex; }
   .memo-page.show-list:not(.no-source) .memo-pane { display: none; }
-  .memo-page .memo-mobile { display: inline-grid; }
   .memo-page .icon-btn, .memo-bar .btn, .memo-list-bar .btn, .memo-folder-link, .memo-library-button, .memo-search-bar > button { min-width: 44px; min-height: 44px; }
-  .memo-list-bar, .memo-bar { padding: 3px 10px; }
+  .memo-list-bar, .memo-bar, .memo-note-title { display: none; }
+  .memo-top-title { display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; }
+  .memo-top-title .memo-breadcrumb { font-size: 16px; }
+  .memo-top-title .memo-presence { max-width: 38%; flex-shrink: 0; }
   .memo-list-heading { padding: 0 16px; }
   .memo-tree { padding-inline: 12px; }
-  .memo-search-bar { padding-inline: 16px; }
+  .memo-side .memo-search-body { display: none; }
+  .memo-top-actions .memo-search-bar { padding: 0; gap: 0; }
+  .memo-top-actions .memo-search-toggle { display: inline-grid; }
+  .memo-top-actions .memo-search-bar:not(.is-searching) > label,
+  .memo-top-actions .memo-search-bar.is-searching > .memo-search-toggle,
+  .memo-top-actions .memo-search-bar.is-searching ~ button,
+  .memo-topbar:has(.memo-top-actions .is-searching) .top-title { display: none; }
+  .memo-top-actions:has(.memo-search-bar.is-searching), .memo-top-actions .memo-search-bar.is-searching { flex: 1; min-width: 0; }
+  .memo-top-actions .memo-search-bar label > span { display: inline-grid; inset-inline-start: 14px; }
+  .memo-top-actions .memo-search-bar label svg { width: 18px; height: 18px; }
+  .memo-top-actions .memo-search-bar input { height: 44px; padding-inline-start: 40px; border: 0; border-radius: 999px; background: transparent; }
+  .memo-top-actions .memo-search-bar > button:not(.icon-btn) { padding-inline: 10px 14px; }
   .memo-search-bar input, .memo-fields input, .memo-editor { font-size: 16px; }
   .memo-row { min-height: 49px; font-size: 16px; }
   .memo-tree-row { min-height: 44px; font-size: 15px; }
@@ -189,7 +208,7 @@
 .memo-result.active, .memo-result:hover { background: var(--bg-soft); }
 .memo-found { flex: 1; min-width: 0; display: grid; text-align: start; padding: 4px 8px; overflow-wrap: anywhere; }
 .memo-found small { color: var(--fg-soft); }
-.memo-paper input[type=checkbox]:enabled { accent-color: var(--link); cursor: pointer; }
+.memo-paper input[type=checkbox]:enabled, .memo-live input[type=checkbox]:enabled { accent-color: var(--link); cursor: pointer; }
 
 ::highlight(memo-search) { background: #fee184; color: #241c0b; }
 
@@ -201,10 +220,11 @@ dialog.memo-dialog[open] {
 dialog.memo-dialog::backdrop { background: transparent; overflow: hidden; overscroll-behavior: contain; }
 
 /* View tabs (最近 / 文件夹 / 标签 / 待办), breadcrumbs, tag cloud, global tasks */
-.memo-view-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 0 12px 6px; flex: none; }
-.memo-tab { padding: 5px 4px; font-size: 12px; border-radius: 6px; color: var(--fg-soft); text-align: center; background: transparent; }
-.memo-tab:hover { background: var(--bg-hover); color: var(--fg); }
-.memo-tab.active { background: var(--bg-hover); color: var(--fg); font-weight: 600; }
+.memo-view-tabs { margin: 0 12px 6px; flex: none; }
+.memo-view-tabs > button { flex: 1; min-width: 0; padding-inline: 2px; white-space: nowrap; }
+@media (max-width: 768px) {
+  .memo-view-tabs { margin-inline: 16px; }
+}
 .memo-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px 6px 6px; font-size: 12px; color: var(--fg-soft); }
 .memo-crumb { padding: 2px 5px; border-radius: 4px; color: inherit; font-size: 12px; }
 .memo-crumb:hover { background: var(--bg-hover); color: var(--fg); }
@@ -226,19 +246,17 @@ dialog.memo-dialog::backdrop { background: transparent; overflow: hidden; oversc
 .memo-page.memo-split .memo-editor { border-right: 1px solid var(--border); }
 .memo-page.memo-split .memo-prose .cm-content { padding-inline: clamp(16px, 4%, 36px); }
 .memo-page .icon-btn.active { background: var(--bg-hover); color: var(--link); }
-.memo-format-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; align-items: center; gap: 3px; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--bg-side); flex: none; scrollbar-width: thin; }
-.memo-fmt-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; white-space: nowrap; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--fg-soft); min-height: 28px; }
+.memo-format-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; align-items: center; gap: 3px; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--bg); flex: none; scrollbar-width: thin; }
+.memo-fmt-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; white-space: nowrap; padding: 4px 6px; min-width: 32px; border-radius: 6px; font-size: 14px; font-weight: 500; color: var(--fg-soft); min-height: 32px; }
 .memo-fmt-btn:hover { background: var(--bg-hover); color: var(--fg); }
 .memo-fmt-btn.active { background: var(--bg-hover); color: var(--link); font-weight: 600; }
-.memo-fmt-btn.fmt-bold { font-weight: 800; min-width: 28px; }
-.memo-fmt-btn.fmt-italic { font-style: italic; font-family: Georgia, serif; min-width: 28px; }
 .memo-fmt-btn.fmt-strike { text-decoration: line-through; min-width: 28px; }
-.memo-fmt-select { flex: none; height: 28px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font-size: 12px; cursor: pointer; }
+.memo-fmt-select { flex: none; height: 32px; padding: 0 5px; border-radius: 6px; border: 0; background: var(--bg); color: var(--fg); font-size: 12px; cursor: pointer; }
 .memo-fmt-sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 
 /* Floating selection toolbar & Notion-style / slash menu */
-.memo-sel-bar { position: absolute; z-index: 14; display: flex; align-items: center; gap: 2px; padding: 3px 5px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
-.memo-slash-pop { position: absolute; z-index: 15; width: 268px; max-height: 280px; overflow: auto; padding: 5px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); box-shadow: 0 10px 28px rgba(0,0,0,.18); display: grid; gap: 2px; }
+.memo-sel-bar { position: absolute; z-index: 14; display: flex; align-items: center; gap: 2px; padding: 3px 5px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.memo-slash-pop { position: absolute; z-index: 15; width: 268px; max-height: 280px; overflow: auto; padding: 5px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow); display: grid; gap: 2px; }
 .memo-slash-opt { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 7px; text-align: start; color: var(--fg); font-size: 13px; }
 .memo-slash-opt.active, .memo-slash-opt:hover { background: var(--bg-hover); }
 .memo-slash-ico { width: 28px; height: 28px; flex: none; display: inline-grid; place-items: center; border-radius: 6px; background: var(--bg-soft); color: var(--fg); font-size: 12px; font-weight: 700; }
@@ -280,3 +298,36 @@ dialog.memo-dialog::backdrop { background: transparent; overflow: hidden; oversc
 .memo-diff-box { max-height: 42vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-soft); font-size: 12px; }
 .memo-merge-text { font-family: var(--mono); font-size: 13px; min-height: 120px; resize: vertical; }
 .memo-conflict-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
+
+/* Document formatting in the editable CodeMirror surface. */
+.memo-prose .cm-editor.memo-live { color: var(--fg); }
+.memo-live .cm-line span { color: inherit; }
+.memo-live .memo-live-h1 { font-size: clamp(26px, 2.6vw, 36px); }
+.memo-live .memo-live-h2 { font-size: 1.25em; }
+.memo-live .memo-live-h3 { font-size: 1.1em; }
+.memo-live :is(.memo-live-h1, .memo-live-h2, .memo-live-h3, .memo-live-h4, .memo-live-h5, .memo-live-h6) {
+  font-weight: 650; line-height: 1.4; letter-spacing: -.02em;
+}
+/* CodeMirror underlines headings in source mode. Keep just the explicit link/strike marks in prose. */
+.memo-live :is(.memo-live-h1, .memo-live-h2, .memo-live-h3, .memo-live-h4, .memo-live-h5, .memo-live-h6) span:not(.memo-live-link, .memo-live-strike) {
+  text-decoration: none;
+}
+.memo-live .memo-live-strong, .memo-live .memo-live-th { font-weight: 700; }
+.memo-live .memo-live-em { font-style: italic; }
+.memo-live .memo-live-strike { text-decoration: line-through; }
+.memo-live .cm-line .memo-live-link { color: var(--link); text-decoration: underline; text-underline-offset: .15em; }
+.memo-live .memo-live-code, .memo-live .memo-live-code-line { font-family: var(--mono); background: var(--bg-soft); }
+.memo-live .memo-live-code { border-radius: 4px; padding: .05em .2em; }
+.memo-live .memo-live-code-line { padding-inline: .6em; }
+.memo-live .memo-live-quote { border-inline-start: 3px solid var(--border); margin-inline-end: .55em; }
+.memo-live .memo-live-rule { display: inline-block; width: 100%; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.memo-live .memo-live-image { max-width: 100%; max-height: 320px; object-fit: contain; vertical-align: middle; }
+.memo-live .memo-live-table-row { line-height: 1.55; }
+.memo-live :is(.memo-live-th, .memo-live-td) { display: inline-block; width: calc(100% / var(--memo-columns)); border-bottom: 1px solid var(--border); vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memo-live .memo-live-table-divider { font-size: 1px; line-height: 1px; }
+@media (max-width: 768px) {
+  .memo-format-bar { padding: 2px 6px; gap: 1px; }
+  .memo-format-bar .memo-fmt-btn, .memo-format-bar .memo-fmt-select { min-height: 44px; }
+  .memo-format-bar .memo-fmt-btn { min-width: clamp(36px, 11vw, 44px); }
+  .memo-format-bar .memo-fmt-sep { margin-inline: 2px; }
+}

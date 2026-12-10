@@ -32,7 +32,7 @@ export function renderTopbar() {
     h(
       "div",
       { class: "top-title" },
-      isChannel
+      S.view === "memos" ? ui.memoTopTitle : isChannel
         ? renderChannelTopbar()
         : viewTitle
           ? h("span", { class: "conv-name" }, viewTitle)
@@ -40,6 +40,7 @@ export function renderTopbar() {
             ? h("span", { class: "conv-name", title: convTitle(c) }, convTitle(c))
             : null,
     ),
+    S.view === "memos" ? ui.memoTopActions : null,
     isChannel
       ? renderChannelTopActions()
       : showExpert || showMore

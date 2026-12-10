@@ -3,7 +3,8 @@
 // 2. Visual dialogs for links, tables (interactive grid picker), code blocks, and shortcut help
 // 3. Notion-style `/` slash insert menu (Chinese + English/pinyin search)
 // 4. Floating selection toolbar when highlighting text
-import { fill, h } from "../lib/dom.js";
+import { fill, h, icon } from "../lib/dom.js";
+import { actionMenu } from "./memo-dialogs.js";
 import { memoModal as modal } from "./memo-modal.js";
 
 function todayDate() {
@@ -201,9 +202,9 @@ export function createFormatBar({ getEditor, isBusy, onUploadImage }) {
     h("option", { value: "3" }, "小标题"),
   );
 
-  const btn = (label, title, action, extraClass = "") => h("button", {
+  const btn = (label, title, action) => h("button", {
     type: "button",
-    class: "memo-fmt-btn" + (extraClass ? " " + extraClass : ""),
+    class: "memo-fmt-btn",
     title,
     "aria-label": title,
     onmousedown: e => e.preventDefault(),
@@ -212,38 +213,38 @@ export function createFormatBar({ getEditor, isBusy, onUploadImage }) {
 
   const sep = () => h("span", { class: "memo-fmt-sep", "aria-hidden": "true" });
 
-  const taskBtn = btn("☑ 待办", "待办清单（Ctrl/⌘+Shift+9）", ed => ed.toggleBlockList("task"));
-  const ulBtn = btn("• 列表", "无序列表（Ctrl/⌘+Shift+8）", ed => ed.toggleBlockList("ul"));
-  const olBtn = btn("1. 编号", "有序列表（Ctrl/⌘+Shift+7）", ed => ed.toggleBlockList("ol"));
-  const quoteBtn = btn("❝ 引用", "引用说明", ed => ed.toggleBlockList("quote"));
+  const taskBtn = btn(icon("taskBox"), "待办清单（Ctrl/⌘+Shift+9）", ed => ed.toggleBlockList("task"));
+  const ulBtn = btn(icon("bullets"), "无序列表（Ctrl/⌘+Shift+8）", ed => ed.toggleBlockList("ul"));
+  const more = btn(icon("more"), "更多排版操作", ed => {
+    const item = (label, symbol, action) => ({ label, symbol, action: () => runCmd(action) });
+    actionMenu(more, "更多排版操作", "right", [
+      item("撤销", "undo", ed => ed.undo()),
+      item("重做", "redo", ed => ed.redo()),
+      "separator",
+      item("删除线", "minus", ed => ed.toggleInline("~~", "~~", "删除线")),
+      item("行内代码", "terminal", ed => ed.toggleInline("`", "`", "代码")),
+      item("有序列表", "outline", ed => ed.toggleBlockList("ol")),
+      item("引用", "reply", ed => ed.toggleBlockList("quote")),
+      "separator",
+      item("插入图片", "library", onUploadImage),
+      item("插入表格", "panel", openTableDialog),
+      item("插入代码块", "terminal", openCodeBlockDialog),
+      item("插入分割线", "minus", ed => ed.insertBlock("---")),
+      item("插入折叠块", "down", insertCollapsibleBlock),
+      item("关联其他笔记", "link", ed => ed.insertAtSelection("[[")),
+      item("插入标签", "bookmark", ed => ed.toggleInline("#", " ", "标签名")),
+      item("插入今天日期", "clock", ed => ed.insertAtSelection(todayDate())),
+      "separator",
+      item(ed.isLiveMarkdown() ? "编辑 Markdown 原文" : "返回排版编辑", "file", ed => ed.toggleLiveMarkdown()),
+      item("快捷操作指南", "help", openEditorHelpDialog),
+    ]);
+  });
 
-  fill(bar,
-    btn("↩", "撤销（Ctrl/⌘+Z）", ed => ed.undo()),
-    btn("↪", "重做（Ctrl/⌘+Shift+Z）", ed => ed.redo()),
-    sep(),
-    headingSelect,
-    sep(),
-    btn("B", "加粗（Ctrl/⌘+B）", ed => ed.toggleInline("**", "**", "加粗文字"), "fmt-bold"),
-    btn("I", "斜体（Ctrl/⌘+I）", ed => ed.toggleInline("*", "*", "斜体文字"), "fmt-italic"),
-    btn("S", "删除线（Ctrl/⌘+Shift+X）", ed => ed.toggleInline("~~", "~~", "删除线"), "fmt-strike"),
-    btn("</>", "行内代码", ed => ed.toggleInline("`", "`", "代码")),
-    sep(),
-    taskBtn,
-    ulBtn,
-    olBtn,
-    quoteBtn,
-    sep(),
-    btn("链接", "插入链接（Ctrl/⌘+K）", ed => openLinkDialog(ed)),
-    btn("图片", "选择并插入图片", () => onUploadImage()),
-    btn("表格", "可视化插入表格", ed => openTableDialog(ed)),
-    btn("代码块", "插入代码块", ed => openCodeBlockDialog(ed)),
-    btn("分割线", "插入分割线", ed => ed.insertBlock("---")),
-    btn("折叠", "插入可折叠详情块", ed => insertCollapsibleBlock(ed)),
-    btn("双链", "关联其他笔记（[[）", ed => ed.insertAtSelection("[[")),
-    btn("#标签", "插入标签", ed => ed.toggleInline("#", " ", "标签名")),
-    btn("日期", "插入今天日期", ed => ed.insertAtSelection(todayDate())),
-    sep(),
-    btn("?", "快捷操作指南（编辑时输入 / 也可快速插入）", () => openEditorHelpDialog()),
+  fill(bar, headingSelect, sep(),
+    btn(icon("bold"), "加粗（Ctrl/⌘+B）", ed => ed.toggleInline("**", "**", "加粗文字")),
+    btn(icon("italic"), "斜体（Ctrl/⌘+I）", ed => ed.toggleInline("*", "*", "斜体文字")),
+    btn(icon("link"), "插入链接（Ctrl/⌘+K）", openLinkDialog),
+    sep(), ulBtn, taskBtn, more,
   );
 
   function syncState() {
@@ -256,8 +257,8 @@ export function createFormatBar({ getEditor, isBusy, onUploadImage }) {
     }
     taskBtn.classList.toggle("active", info.listType === "task");
     ulBtn.classList.toggle("active", info.listType === "ul");
-    olBtn.classList.toggle("active", info.listType === "ol");
-    quoteBtn.classList.toggle("active", info.listType === "quote");
+    taskBtn.setAttribute("aria-pressed", String(info.listType === "task"));
+    ulBtn.setAttribute("aria-pressed", String(info.listType === "ul"));
   }
 
   return { el: bar, syncState };
@@ -280,11 +281,11 @@ export function createSelectionToolbar({ pane, getEditor, isActive }) {
   }, label);
 
   fill(pop,
-    act("B", "加粗", ed => ed.toggleInline("**", "**", "加粗文字"), "fmt-bold"),
-    act("I", "斜体", ed => ed.toggleInline("*", "*", "斜体文字"), "fmt-italic"),
+    act(icon("bold"), "加粗", ed => ed.toggleInline("**", "**", "加粗文字")),
+    act(icon("italic"), "斜体", ed => ed.toggleInline("*", "*", "斜体文字")),
     act("S", "删除线", ed => ed.toggleInline("~~", "~~", "删除线"), "fmt-strike"),
     act("</>", "行内代码", ed => ed.toggleInline("`", "`", "代码")),
-    act("链接", "转为超链接", ed => openLinkDialog(ed)),
+    act(icon("link"), "转为超链接", ed => openLinkDialog(ed)),
     act("标题", "设为中标题", ed => ed.setHeading(2)),
   );
   pane.append(pop);

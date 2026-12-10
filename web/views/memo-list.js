@@ -26,10 +26,17 @@ export function createMemoList({
   onMoveItem,
   onEnableIndex,
 }) {
-  const query = h("input", { type: "search", class: "input", placeholder: "搜索笔记", "aria-label": "搜索笔记", maxlength: 512 });
+  const query = h("input", {
+    id: "memo-query", type: "text", role: "searchbox", enterkeyhint: "search", class: "input",
+    placeholder: "搜索笔记", "aria-label": "搜索笔记", maxlength: 512,
+  });
+  const searchToggle = h("button", {
+    type: "button", class: "icon-btn memo-search-toggle", title: "搜索笔记", "aria-label": "搜索笔记",
+    "aria-expanded": "false", "aria-controls": "memo-query", onclick: openSearch,
+  }, icon("search"));
   const cancel = h("button", { type: "button", hidden: true, "aria-label": "取消搜索", onclick: stopSearch }, "取消");
-  const searchBar = h("div", { class: "memo-search-bar" }, h("label", {}, icon("search"), query), cancel);
-  const viewTabs = h("div", { class: "memo-view-tabs", role: "group", "aria-label": "浏览方式" });
+  const searchBar = h("div", { class: "memo-search-bar" }, searchToggle, h("label", {}, icon("search"), query), cancel);
+  const viewTabs = h("div", { class: "memo-view-tabs segmented-control", role: "group", "aria-label": "浏览方式" });
   const section = h("div", { class: "memo-list-heading" });
   const rootDrop = h("div", { class: "memo-root-drop", hidden: true }, icon("folder"), h("span", {}, "移至根目录"));
   const entries = h("div", { class: "memo-entries" });
@@ -76,13 +83,24 @@ export function createMemoList({
 
   // ---------- 搜索 ----------
 
+  function setSearching(active) {
+    searchBar.classList.toggle("is-searching", active);
+    searchToggle.setAttribute("aria-expanded", String(active));
+    cancel.hidden = !active;
+  }
+
+  function openSearch() {
+    startSearch();
+    query.focus({ preventScroll: true });
+  }
+
   function startSearch() {
     if (search) return;
     restoreTop = tree.scrollTop;
     search = createMemoSearch({ endpoint, key: shelfKey(), query, onOpen: pick, onEnableIndex });
     viewTabs.hidden = section.hidden = entries.hidden = true;
     rootDrop.hidden = true;
-    cancel.hidden = false;
+    setSearching(true);
     tree.append(search.root);
     tree.scrollTop = 0;
   }
@@ -94,9 +112,10 @@ export function createMemoList({
     search = null;
     query.value = "";
     viewTabs.hidden = section.hidden = entries.hidden = false;
-    cancel.hidden = true;
+    setSearching(false);
     render(restoreTop);
-    section.querySelector("button")?.focus({ preventScroll: true });
+    const target = searchToggle.getClientRects().length ? searchToggle : section.querySelector("button");
+    target?.focus({ preventScroll: true });
   }
 
   query.addEventListener("focus", startSearch);
@@ -447,31 +466,27 @@ export function createMemoList({
     return out;
   }
 
-  function renderTreeHeading() {
-    const sortBtn = h("button", {
-      type: "button", class: "memo-folder-link", title: "切换排序方式",
-      onclick: () => { sortBy = sortBy === "name" ? "mtime" : "name"; drawTree(); },
-    }, sortBy === "name" ? "按名称" : "按时间");
-    const collapseBtn = expanded.size ? h("button", {
-      type: "button", class: "icon-btn", title: "折叠全部文件夹", "aria-label": "折叠全部文件夹",
-      onclick: () => {
+  function treeActions() {
+    if (mode !== "tree" || search) return [];
+    return [
+      { label: "新建文件夹", symbol: "folderPlus", action: canWrite() ? onNewFolder : null },
+      { label: sortBy === "name" ? "按修改时间排序" : "按名称排序", symbol: "outline", action: () => {
+        sortBy = sortBy === "name" ? "mtime" : "name";
+        drawTree();
+      } },
+      { label: "折叠全部文件夹", symbol: "shrink", action: expanded.size ? () => {
         expanded.clear();
         activeDir = "";
         saveExpandedState();
         drawTree();
-      },
-    }, icon("shrink")) : null;
-    const newFolderBtn = canWrite() ? h("button", {
-      type: "button", class: "icon-btn", title: activeDir ? `在「${activeDir}」下新建文件夹` : "新建文件夹",
-      "aria-label": "新建文件夹", onclick: () => onNewFolder?.(),
-    }, icon("folderPlus")) : null;
-    fill(section, h("h2", {}, "文件"), sortBtn, collapseBtn, newFolderBtn);
+      } : null },
+    ];
   }
 
   function drawTree() {
     if (mode !== "tree" || search) return;
     const prevTop = tree.scrollTop;
-    renderTreeHeading();
+    fill(section);
     entries.classList.add("is-tree");
     fill(entries, buildTreeNodes("", 0));
     highlight();
@@ -756,7 +771,7 @@ export function createMemoList({
     search?.root.remove();
     search = null;
     query.value = "";
-    cancel.hidden = true;
+    setSearching(false);
     viewTabs.hidden = section.hidden = entries.hidden = false;
     rootDrop.hidden = true;
     positions.clear();
@@ -771,7 +786,7 @@ export function createMemoList({
   }
 
   return {
-    tree, viewTabs, section, searchBar, query, focusOrigin, highlight, destroy,
+    treeActions, tree, viewTabs, section, searchBar, openSearch, focusOrigin, highlight, destroy,
     refresh: () => { if (search) search.refresh(true); else render(tree.scrollTop, true); },
     refreshFavorites: () => {
       if (search) search.refresh();

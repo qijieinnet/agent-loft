@@ -110,7 +110,7 @@ export function createMemoSearch({ endpoint, key, query, onOpen, trash = false, 
   const list = h("div", { class: "memo-results" });
   const status = h("small", { role: "status" });
   const section = h("strong", { class: "memo-search-heading" }, "收藏");
-  const searchBody = h("button", { type: "button", class: "btn", onclick: () => void findInBody(false) }, "搜索正文");
+  const searchBody = h("button", { type: "button", class: "btn memo-search-body", onclick: () => void findInBody(false) }, "搜索正文");
   const enableIndexBtn = h("button", {
     type: "button", class: "btn small", hidden: true,
     onclick: async () => {

@@ -50,7 +50,7 @@ function browser({ pick = false, onChange } = {}) {
   const grid = h("div", { class: "lib-grid" });
   const moreBtn = h("button", { class: "btn ghost lib-more", hidden: true, onclick: () => void load(true) }, "加载更多");
   const status = h("div", { class: "lib-status" });
-  const tabs = h("div", { class: "lib-tabs" });
+  const tabs = h("div", { class: "lib-tabs segmented-control" });
   let searchTimer = 0;
   const search = h("input", {
     class: "input lib-search",

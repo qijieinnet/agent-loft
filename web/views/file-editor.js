@@ -100,6 +100,8 @@ export async function createEditor({
   onCursorChange,
   onLinkShortcut,
   collaboration,
+  liveMarkdown = false,
+  imageUrl,
   readOnly = false,
 }) {
   const CM = await loadCodeMirror();
@@ -109,7 +111,9 @@ export async function createEditor({
   const themeOf = () => (dark.matches ? CM.oneDark : []);
   let eol = collaboration ? (collaboration.crlf ? "crlf" : "mixed") : detectEol(text);
   const editorText = value => collaboration?.crlf ? value.replace(/\r\n/g, "\n") : value;
-  const language = languageFor(name, CM);
+  const liveSlot = new CM.Compartment();
+  const liveExtension = liveMarkdown ? CM.memoLiveMarkdown(imageUrl) : [];
+  const language = liveMarkdown ? CM.markdown({ base: CM.markdownLanguage }) : languageFor(name, CM);
   const isMd = isMarkdownFile(name);
   // 混用换行符的文件：只认 \n，\r 留在文字里（显示成特殊字符），存回去一字不差
   const separator = new CM.Compartment();
@@ -165,6 +169,13 @@ export async function createEditor({
     return lines;
   }
 
+  function applyLinePrefixes(edits) {
+    const changes = view.state.changes(edits);
+    // A caret on an empty paragraph belongs after its new (visually hidden) prefix.
+    view.dispatch({ changes, selection: view.state.selection.map(changes, 1) });
+    view.focus();
+  }
+
   function setHeading(level) {
     if (!view || readOnly) return;
     const lines = selectedLines();
@@ -176,8 +187,7 @@ export async function createEditor({
       const next = allSame || level === 0 ? "" : targetPrefix;
       return { from: line.from, to: line.from + existingLen, insert: next };
     });
-    view.dispatch({ changes });
-    view.focus();
+    applyLinePrefixes(changes);
   }
 
   function toggleBlockList(kind) {
@@ -201,8 +211,7 @@ export async function createEditor({
       const nextPrefix = kind === "ul" ? "- " : kind === "ol" ? `${idx + 1}. ` : kind === "task" ? "- [ ] " : "> ";
       return { from: line.from + indent.length, to: line.from + indent.length + existingLen, insert: nextPrefix };
     });
-    view.dispatch({ changes });
-    view.focus();
+    applyLinePrefixes(changes);
   }
 
   function insertBlock(blockText, selectRange = null) {
@@ -316,6 +325,7 @@ export async function createEditor({
         ]),
         collaborationSlot.of(collaboration ? CM.collab(collaboration) : []),
         ...(readOnly ? [CM.EditorState.readOnly.of(true), CM.EditorView.editable.of(false)] : []),
+        liveSlot.of(liveExtension),
         CM.basicSetup,
         CM.EditorView.lineWrapping,
         theme.of(themeOf()),
@@ -361,6 +371,12 @@ export async function createEditor({
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || "");
 
   return {
+    isLiveMarkdown: () => liveMarkdown,
+    toggleLiveMarkdown() {
+      liveMarkdown = !liveMarkdown;
+      view.dispatch({ effects: liveSlot.reconfigure(liveMarkdown ? liveExtension : []) });
+      view.focus();
+    },
     get collaboration() { return collaboration && shared; },
     joinCollaboration(config) {
       collaboration = config;

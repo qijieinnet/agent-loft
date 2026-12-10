@@ -9,7 +9,7 @@ import { api } from "../lib/api.js";
 import { memoAccessSelect } from "../lib/memo-access.js";
 import { vaultFiles } from "./memo-find.js";
 
-function actionMenu(anchor, label, align, items) {
+export function actionMenu(anchor, label, align, items) {
   if (ui.menu?.anchor === anchor) { closeMenu(); return; }
   const menu = showPopover(anchor, { place: "below", align });
   menu.classList.add("memo-settings");
@@ -57,10 +57,11 @@ function actionMenu(anchor, label, align, items) {
   (menu.querySelector("[aria-current]") || menu.querySelector("button"))?.focus();
 }
 
-export function openFileMenu(anchor, { favorite, onFavorite, onOutline, onHistory, onAskAi, onCopyLink, onExportMd, onExportHtml, onOrganize }) {
+export function openFileMenu(anchor, { favorite, onFavorite, onOutline, onHistory, splitMode, onSplit, onAskAi, onCopyLink, onExportMd, onExportHtml, onOrganize }) {
   const items = [
     { label: favorite ? "取消收藏" : "收藏", symbol: "bookmark", action: onFavorite },
     { label: "文章目录", symbol: "outline", action: onOutline },
+    { label: splitMode ? "关闭分屏预览" : "分屏预览", symbol: "panel", action: onSplit },
     { label: "版本历史", symbol: "clock", action: onHistory },
     { label: "围绕此笔记对话", symbol: "chat", action: onAskAi },
     "separator",
@@ -90,14 +91,20 @@ export function openFolderMenu(anchor, { onNewNote, onNewFolder, onImport, onRen
   actionMenu(anchor, "文件夹操作", "right", items);
 }
 
-export function openLibraryMenu(anchor, { source, sources, onSelect, onConnect, onDailyNote, onTemplate, onTrash, onManage }) {
+export function openLibraryMenu(anchor, { source, sources, onSelect, align }) {
   const items = sources.map(s => ({
     label: s.sharedBy
       ? s.name + " · " + s.sharedBy.name + "共享（" + (s.permission === "read" ? "只读" : "读写") + "）"
       : s.name,
     symbol: "notebook", current: s.id === source.id, action: () => onSelect(s),
   }));
-  items.push(
+  actionMenu(anchor, "笔记库", align, items);
+}
+
+export function openLibraryActions(anchor, { onSwitch, treeActions, onConnect, onDailyNote, onTemplate, onTrash, onManage }) {
+  actionMenu(anchor, "笔记库操作", "right", [
+    { label: "切换笔记库", symbol: "notebook", action: onSwitch },
+    ...treeActions,
     "separator",
     { label: "今日日记", symbol: "compose", action: onDailyNote },
     { label: "从模板新建", symbol: "clipboard", action: onTemplate },
@@ -105,8 +112,7 @@ export function openLibraryMenu(anchor, { source, sources, onSelect, onConnect, 
     { label: "连接笔记库", symbol: "plus", action: onConnect },
     { label: "回收站", symbol: "trash", action: onTrash },
     { label: "管理当前库", symbol: "gear", action: onManage },
-  );
-  actionMenu(anchor, "笔记库", "left", items);
+  ]);
 }
 
 export function manageMemoSource(source, { onEdit, onSync, onAccess, onShare, onImport, onExportZip, onDisconnect }) {
