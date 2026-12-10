@@ -164,6 +164,33 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
 
 const groupOrder = (page) => page.locator(".conv-list .proj-row").evaluateAll((rows) => rows.map((row) => row.dataset.group));
 
+test("首页优先定位最近活跃的运行中对话，指定会话链接优先", async (t) => {
+  const idle = { key: "web:1", agent: "codex", channel: "web", cwd: "/workspace", activeAt: 100 };
+  const running = { ...idle, key: "web:running", activeAt: 20, busy: true };
+  const { page } = await fixture(t, { bootstrap: { conversations: [
+    idle, { ...running, key: "web:older", activeAt: 10 }, running,
+    { ...running, key: "web:hidden", hidden: true, activeAt: 200 },
+    { ...running, key: "web:internal", botId: "bot", botRole: "delegation", activeAt: 300 },
+  ] } });
+  assert.equal(await page.evaluate(() => S.current), idle.key);
+  await page.evaluate(() => history.replaceState(null, "", "/"));
+  await page.reload();
+  await page.waitForFunction(() => window.booted);
+  assert.equal(await page.evaluate(() => S.current), running.key);
+
+  const targets = await page.evaluate(async () => {
+    const { latestLandingTarget } = await import("/views/messages.js");
+    const channel = { id: "team", updatedAt: 30, busy: true };
+    S.botChannels = [channel, { id: "archived", updatedAt: 400, busy: true, archivedAt: 500 }];
+    const busyChannel = latestLandingTarget();
+    channel.busy = false;
+    const busyChat = latestLandingTarget();
+    for (const conv of S.convs.values()) conv.busy = false;
+    return [busyChannel.id, busyChat.key, latestLandingTarget().key];
+  });
+  assert.deepEqual(targets, ["team", running.key, idle.key]);
+});
+
 test("未读回复：后台完成显示灰点，授权优先，查看正文或同账号回执后清除", async (t) => {
   const { page } = await fixture(t, { mobile: true });
   await page.evaluate(async () => {

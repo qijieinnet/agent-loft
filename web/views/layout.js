@@ -198,7 +198,7 @@ export async function boot() {
   if (srv && srv !== HOME) routeToServer(srv, decodeURIComponent(landing.hash.slice(1)));
   const restoreSettings = /^#(settings|assistants)(?:\/(.*))?$/.exec(location.hash);
   const fromHash = decodeURIComponent(contentHash().slice(1));
-  // 地址里带了会话/视图就打开它；否则打开最近活跃的最后一个用户可见会话（普通会话、Bot、频道或其它渠道），没有才进新对话页
+  // 地址里指定的会话或视图优先；首页优先打开正在运行的对话。
   const landingTarget = latestLandingTarget();
   const fallbackConv = latestConversation();
   const fromHashChannel = channelIdFromTarget(fromHash);

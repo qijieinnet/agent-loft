@@ -107,22 +107,26 @@ export function latestConversation(channel) {
     .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0))[0];
 }
 
-/**
- * 页面刚打开时默认定位的最后一个活跃会话：
- * 在所有用户可见会话（普通会话、Bot 对话、飞书/微信等其它渠道）和未归档 Bot 频道中按最近活跃时间统一取最新一条，
- * 严禁命中跨 Bot 协助（delegation）、后台分析（analysis）等不可见内部会话。
- */
+/** 首页优先打开最近活跃的运行中会话或频道；都空闲时按最近活跃时间选。 */
 export function latestLandingTarget() {
-  const conv = latestConversation();
-  let best = conv ? { kind: "conv", key: conv.key, activeAt: conv.activeAt ?? 0 } : null;
+  let latest = null;
+  let running = null;
+  function consider(target, busy) {
+    if (!latest || target.activeAt > latest.activeAt) latest = target;
+    if (busy && (!running || target.activeAt > running.activeAt)) running = target;
+  }
+  const botKeys = visibleBotConvKeys();
+  for (const conv of S.convs.values()) {
+    if (isUserFacingConversation(conv, botKeys)) {
+      consider({ kind: "conv", key: conv.key, activeAt: conv.activeAt ?? 0 }, conv.busy);
+    }
+  }
   for (const ch of S.botChannels ?? []) {
     if (ch.archivedAt) continue;
     const at = Math.max(ch.lastMessage?.createdAt ?? 0, ch.updatedAt ?? 0, ch.createdAt ?? 0);
-    if (!best || at > best.activeAt) {
-      best = { kind: "channel", id: ch.id, activeAt: at };
-    }
+    consider({ kind: "channel", id: ch.id, activeAt: at }, ch.busy);
   }
-  return best;
+  return running ?? latest;
 }
 
 export function newDraft({ inheritLatest = false, cwd = null } = {}) {
