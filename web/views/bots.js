@@ -258,8 +258,9 @@ function createBotCwdControl({ value = "", placeholder = "点击选择工作目�
     "button",
     {
       type: "button",
-      class: "btn ghost small",
-      title: "恢复默认工作目录",
+      class: "bot-cwd-clear",
+      "aria-label": "清除工作目录",
+      title: "清除后使用默认工作目录",
       disabled,
       hidden: !cwd,
       onclick: () => {
@@ -267,11 +268,12 @@ function createBotCwdControl({ value = "", placeholder = "点击选择工作目�
           cwd = "";
           dirty = true;
           paint();
+          pickBtn.focus({ preventScroll: true });
           clearBtn.dispatchEvent(new Event("change", { bubbles: true }));
         }
       },
     },
-    "恢复默认",
+    icon("x"),
   );
 
   const paint = () => {
@@ -593,17 +595,22 @@ function botToolsControl(engine, initial) {
   const mode = h("select", { "aria-label": "工具加载方式" },
     h("option", { value: "default", selected: !initial }, "跟随账号的引擎设置"),
     h("option", { value: "custom", selected: !!initial }, "为这个 Bot 指定"));
-  const body = h("div");
+  const body = h("div", { class: "bot-tool-groups" });
   const selected = { skills: new Set(initial?.skills), mcp: new Set(initial?.mcp) };
   let catalog, loading;
   function checklist(label, items, ids) {
     const options = [...items];
     for (const id of ids) if (!options.some(item => item.id === id)) options.push({ id, name: id + "（暂不可用）" });
-    return h("div", { class: "field", role: "group", "aria-label": label }, h("span", {}, label),
-      options.length ? options.map(item => h("label", { class: "check" },
-        h("input", { type: "checkbox", checked: ids.has(item.id), onchange: e => {
-          if (e.target.checked) ids.add(item.id); else ids.delete(item.id);
-        } }), item.name)) : h("small", { class: "muted" }, "暂无可选项"));
+    const count = h("small", {}, `已选 ${ids.size}`);
+    const rows = options.map(item => h("label", { class: "bot-tool-option", title: item.description },
+      h("span", {}, item.name),
+      h("input", { type: "checkbox", checked: ids.has(item.id), onchange: e => {
+        if (e.target.checked) ids.add(item.id); else ids.delete(item.id);
+        count.textContent = `已选 ${ids.size}`;
+      } })));
+    return h("section", { class: "sheet-group", role: "group", "aria-label": label },
+      h("h4", {}, label, rows.length ? count : null),
+      rows.length ? h("div", { class: "sheet-list" }, rows) : h("small", { class: "muted" }, "暂无可选项"));
   }
   async function render() {
     if (mode.value !== "custom") { fill(body); return; }
@@ -844,7 +851,6 @@ function renderDrawerShell() {
   fill(ui.botDrawerHead, sheetHeader(botPageNames[D.tab], {
     back: D.tab === "overview" ? null : () => goBotPage("overview"),
     close: dismissBotSheet,
-    refresh: D.tab === "overview" ? () => leaveSheet(ui.botDrawer, () => loadDetail(D.botId)) : null,
   }));
 }
 

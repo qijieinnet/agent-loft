@@ -81,6 +81,23 @@
 .sheet-row:focus-visible { outline: 2px solid var(--fg-soft); outline-offset: -3px; }
 .sheet-form { display: grid; gap: 18px; }
 .sheet-form .field { min-width: 0; gap: 0; }
+.bot-tool-groups:not(:empty) { display: grid; gap: 16px; margin-top: 16px; }
+.bot-tool-groups h4 { display: flex; align-items: baseline; justify-content: space-between; }
+.bot-tool-groups h4 small { color: var(--fg-soft); font-weight: 400; }
+.bot-tool-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  padding: 8px 14px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.bot-tool-option + .bot-tool-option { border-top: 1px solid var(--border); }
+.bot-tool-option input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--fg); cursor: inherit; }
+.bot-tool-option:has(:focus-visible) { outline: 2px solid var(--fg-soft); outline-offset: -2px; }
+@media (hover: hover) { .bot-tool-option:hover { background: var(--bg-hover); } }
 .sheet-form > .btn { justify-self: end; border-radius: 999px; padding-inline: 18px; }
 .settings-sheet .section, .settings-sheet .ch-card {
   padding: 0;

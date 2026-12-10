@@ -417,9 +417,9 @@
 
 /* 工作目录选择行（与频道设置目录选择器风格统一） */
 .bot-cwd-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
   min-width: 0;
 }
 .bot-cwd-btn {
@@ -450,8 +450,30 @@
   font-size: 13.5px;
   color: var(--fg-faint);
 }
-.bot-cwd-row .btn[hidden] {
-  display: none;
+.settings-sheet .bot-cwd-btn:has(+ .bot-cwd-clear:not([hidden])) {
+  padding-inline-end: 48px;
+}
+.bot-cwd-clear {
+  position: absolute;
+  inset-inline-end: 2px;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--fg-soft);
+  border-radius: 12px;
+}
+.bot-cwd-clear svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+  padding: 3px;
+  border-radius: 50%;
+  background: var(--bg-hover);
+}
+.bot-cwd-clear:is(:hover, :focus-visible) { color: var(--fg); }
+@media (hover: hover) and (pointer: fine) {
+  .bot-cwd-row:not(:hover):not(:focus-within) .bot-cwd-clear { visibility: hidden; }
 }
 
 /* 移动端表单尺寸 */

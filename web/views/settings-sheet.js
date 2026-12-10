@@ -1,13 +1,13 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { confirmDialog } from "../lib/overlay.js";
 
-export function sheetHeader(title, { back, backLabel = "返回设置", close, refresh }) {
+export function sheetHeader(title, { back, backLabel = "返回设置", close }) {
   const action = (label, glyph, onclick) =>
     h("button", { class: "icon-btn", type: "button", "aria-label": label, title: label, onclick }, icon(glyph));
   const head = h("header", { class: "sheet-head" },
     h("div", {}, back ? action(backLabel, "back", back) : null),
     h("h3", { tabindex: "-1" }, title),
-    h("div", {}, refresh ? action("刷新", "refresh", refresh) : null, action("关闭", "x", close)),
+    h("div", {}, action("关闭", "x", close)),
   );
   let start;
   head.addEventListener("touchstart", (e) => {

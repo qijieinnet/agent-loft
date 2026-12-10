@@ -1599,7 +1599,7 @@ for (const mobile of [false, true]) {
     const { page } = await fixture(t, { mobile });
     page.setDefaultTimeout(6000);
     if (mobile) await page.evaluate(async () => (await import("/views/sidebar.js")).closeSide());
-    const bot = { id: "b1", name: "瓦力", description: "生活助手", avatar: "🤖", agent: "codex", expertId: "codex",
+    const bot = { id: "b1", name: "瓦力", description: "生活助手", avatar: "🤖", agent: "codex", expertId: "codex", cwd: "/workspace/bot",
       isOwner: true, members: [], mainConvKey: "web:1", defaultConvKey: "web:1" };
     const channel = { id: "c1", name: "开发协作", title: "项目讨论与任务", icon: "#", isOwner: true,
       folders: [], bots: [], botCount: 0, userCount: 1, isolated: true, autoRoute: true };
@@ -1633,6 +1633,7 @@ for (const mobile of [false, true]) {
     const save = panel.getByRole("button", { name: "保存更改" });
     const name = panel.getByLabel("名称", { exact: true });
     assert.equal(await name.inputValue(), bot.name);
+    assert.equal(await panel.getByRole("button", { name: "刷新" }).count(), 0);
     const box = await panel.boundingBox();
     assert.ok(mobile ? box.y > 50 : box.x > 600);
     assert.equal(await page.locator(".sheet-backdrop:visible").count(), mobile ? 1 : 0);
@@ -1654,13 +1655,45 @@ for (const mobile of [false, true]) {
     await save.click();
     await save.waitFor({ state: "hidden" });
     assert.deepEqual(patch, { name: "瓦力助手", description: "生活助手" });
-    await page.route("**/api/agents/defaults", route => route.fulfill({ json: { skills: [], mcp: [{ id: "notes", name: "笔记服务" }] } }));
+    await page.route("**/api/agents/defaults", route => route.fulfill({ json: {
+      skills: [{ id: "organize", name: "整理技能" }], mcp: [{ id: "notes", name: "笔记服务" }],
+    } }));
     await panel.getByRole("button", { name: /引擎与工具/ }).click();
     await panel.getByLabel("工具加载方式").selectOption("custom");
-    await panel.getByLabel("笔记服务").check();
+    const skills = panel.getByRole("group", { name: "技能", exact: true });
+    const mcp = panel.getByRole("group", { name: "MCP 服务" });
+    await skills.getByText("整理技能").click();
+    await mcp.getByText("笔记服务").click();
+    assert.equal(await mcp.getByRole("checkbox").isChecked(), true);
+    await skills.getByRole("checkbox").press("Space");
+    assert.equal(await skills.getByRole("checkbox").isChecked(), false);
+    await skills.getByText("已选 0").waitFor();
+    await mcp.getByText("已选 1").waitFor();
+    const directory = panel.getByRole("button", { name: "/workspace/bot", exact: true });
+    const clearDirectory = panel.getByRole("button", { name: "清除工作目录" });
+    if (!mobile) {
+      await page.mouse.move(0, 0);
+      assert.equal(await clearDirectory.isVisible(), false);
+      await directory.hover();
+    }
+    await clearDirectory.waitFor();
+    const fieldBox = await directory.boundingBox();
+    const clearBox = await clearDirectory.boundingBox();
+    assert.ok(clearBox.x > fieldBox.x + fieldBox.width / 2 && clearBox.x + clearBox.width <= fieldBox.x + fieldBox.width);
+    if (mobile) await clearDirectory.tap();
+    else {
+      await page.mouse.move(0, 0);
+      await directory.focus();
+      await page.keyboard.press("Tab");
+      assert.ok(await clearDirectory.evaluate(el => el === document.activeElement));
+      await page.keyboard.press("Enter");
+    }
+    await clearDirectory.waitFor({ state: "hidden" });
+    await panel.getByRole("button", { name: /点击选择工作目录/ }).waitFor();
     await save.click();
     await save.waitFor({ state: "hidden" });
     assert.equal(patch.engine, "codex");
+    assert.equal(patch.cwd, null);
     assert.deepEqual(patch.tools, { skills: [], mcp: ["notes"] });
     await panel.getByRole("button", { name: "返回设置" }).click();
     await panel.getByRole("button", { name: /后台巡检/ }).click();
