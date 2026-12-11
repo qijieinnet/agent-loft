@@ -23,6 +23,7 @@ const serverPath = fileURLToPath(new URL("../mcp/tasks-server.ts", import.meta.u
 
 /** unix socket 路径有长度限制（macOS 104 字节）：家目录太深就放到临时目录 */
 export const tasksSocketPath = (() => {
+  if (process.platform === "win32") return "\\\\.\\pipe\\agent-loft-tasks-" + crypto.randomUUID();
   const inHome = path.join(home, "run", "tasks.sock");
   if (inHome.length < 100) return inHome;
   const tag = crypto.createHash("sha256").update(home).digest("hex").slice(0, 12);

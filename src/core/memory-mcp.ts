@@ -1,6 +1,6 @@
 // 怎么拉起记忆工具的 MCP 服务（mcp/memory-server.ts）：Claude 和 Codex 的配置共用这一份。
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { home } from "../home.js";
 
 /** MCP 服务名。Claude 里工具全名是 mcp__<名>__remember，Codex 里按它自己的规则拼 */
@@ -13,7 +13,7 @@ export const tsxLoader = (() => {
   const require = createRequire(import.meta.url);
   // tsx/esm 的导出只有 import 条件，require.resolve 解不到；从包目录拼出来
   const pkg = require.resolve("tsx/package.json");
-  return new URL("./dist/esm/index.mjs", `file://${pkg}`).href;
+  return new URL("./dist/esm/index.mjs", pathToFileURL(pkg)).href;
 })();
 
 export type StdioSpawn = { command: string; args: string[]; env: Record<string, string> };

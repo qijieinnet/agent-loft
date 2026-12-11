@@ -1,4 +1,5 @@
 // agent-loft doctor：配置 / agent / 飞书连通性体检。
+import { codexExecutable } from "../agents/codex/executable.js";
 import { spawnSync } from "node:child_process";
 import { config, loadConfig } from "../core/config.js";
 import { packageVersion } from "../agents/engine-packages.js";
@@ -24,7 +25,7 @@ if (cfg.agents.claude.enabled) {
   else warn("没找到 claude 命令（SDK 自带运行时，通常不影响；登录态需要先在终端 claude 里登录过）");
 } else warn("Claude 未启用");
 if (cfg.agents.codex.enabled) {
-  const r = spawnSync(cfg.agents.codex.path, ["--version"], { encoding: "utf8" });
+  const r = spawnSync(codexExecutable(cfg.agents.codex.path).file, ["--version"], { encoding: "utf8" });
   if (r.status === 0) ok(`Codex ${r.stdout.trim()}（沙箱 ${cfg.agents.codex.sandbox}）`);
   else bad(`找不到 ${cfg.agents.codex.path}，到设置里填 codex 的绝对路径`);
 } else warn("Codex 未启用");

@@ -15,7 +15,7 @@ let allowlist: string[] | null = null;
 const NEVER_REMEMBER = new Set(["AskUserQuestion", "ExitPlanMode"]);
 
 export function isRememberable(toolName: string): boolean {
-  return !NEVER_REMEMBER.has(toolName);
+  return toolName.toLowerCase() !== "powershell" && !NEVER_REMEMBER.has(toolName);
 }
 
 /** 按目录记的签名，目录必须是绝对路径；老版本因读错参数名记下的「NotebookEdit:.」之类一律作废 */
@@ -206,9 +206,9 @@ export function alwaysLabelOf(toolName: string, signature: string): string {
 }
 
 export function describeToolCall(toolName: string, input: Record<string, unknown>): string {
-  if (toolName === "Bash") {
+  if (toolName === "Bash" || toolName.toLowerCase() === "powershell") {
     const desc = typeof input.description === "string" ? `${input.description}\n\n` : "";
-    return `${desc}\`\`\`bash\n${String(input.command ?? "")}\n\`\`\``;
+    return `${desc}\`\`\`${toolName.toLowerCase()}\n${String(input.command ?? "")}\n\`\`\``;
   }
   if (toolName === "Edit" || toolName === "Write") {
     return `**文件**：\`${String(input.file_path ?? "")}\``;

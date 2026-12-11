@@ -1,0 +1,46 @@
+name: Windows native server
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-server.yml'
+      - 'bin/windows-*.mjs'
+      - 'desktop/src/windows-server.js'
+      - 'desktop/scripts/windows-bundle.mjs'
+      - 'scripts/windows-server-smoke.mjs'
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: desktop
+      - run: npm test
+        working-directory: desktop
+      - run: npm run dist:win
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Install the server from the packaged resources
+        shell: pwsh
+        run: |
+          $bundle = Resolve-Path desktop/dist/win-unpacked/resources/windows-server
+          $node = Join-Path $bundle 'runtime/node.exe'
+          $prefix = Join-Path $env:ProgramData 'Agent Loft CI Server'
+          $env:Path = (Join-Path $bundle 'runtime') + ';' + $env:Path
+          & $node "$bundle/runtime/node_modules/npm/bin/npm-cli.js" install -g --prefix $prefix "$bundle/agent-loft.tgz" --no-fund --no-audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $node scripts/windows-server-smoke.mjs "$prefix/node_modules/agent-loft/bin/cli.js"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Agent-Loft-Windows-x64
+          path: desktop/dist/Agent-Loft-Setup-*-x64.exe
+          if-no-files-found: error

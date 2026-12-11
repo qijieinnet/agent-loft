@@ -2,6 +2,7 @@
 //
 // 和旧桥接器的 .env 不同，这里的配置在运行中会变（Web 上改完立即生效），
 // 所以对外是「读当前值 + 订阅变化」，而不是一个启动时冻结的常量。
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -181,7 +182,7 @@ export const AGENT_IDS = ["claude", "codex", "workbuddy", "pi", "dsh", "agy", "t
 
 export function defaultConfig(): AppConfig {
   return {
-    workspaceRoot: process.env.HOME ? path.join(process.env.HOME, "project") : process.cwd(),
+    workspaceRoot: process.env.HOME ? path.join(process.env.HOME, "project") : process.platform === "win32" ? path.join(os.homedir(), "project") : process.cwd(),
     approvalTimeoutMs: 30 * 60 * 1000,
     sessionTtlMs: 12 * 60 * 60 * 1000,
     agents: {
@@ -310,7 +311,10 @@ export function loadConfig(): AppConfig {
   normalizeCommands(merged);
   normalizeServers(merged);
   current = merged;
-  if (!raw) writeJsonAtomic(configPath, merged);
+  if (!raw) {
+    if (process.platform === "win32") fs.mkdirSync(merged.workspaceRoot, { recursive: true });
+    writeJsonAtomic(configPath, merged);
+  }
   watchExternalEdits();
   return current;
 }

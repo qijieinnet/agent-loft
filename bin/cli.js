@@ -7,8 +7,12 @@ import { fileURLToPath } from "node:url";
 import { register } from "tsx/esm/api";
 
 // 监督进程被强制终止时，试运行的子进程也应释放端口。
-if (process.env.AGENT_LOFT_UPGRADE_TRIAL && process.connected) {
-  process.once("disconnect", () => process.kill(process.pid, "SIGTERM"));
+if (process.connected && (process.env.AGENT_LOFT_UPGRADE_TRIAL || process.env.AGENT_LOFT_WINDOWS_TASK)) {
+  const shutdown = () => {
+    if (!process.emit("SIGTERM", "SIGTERM")) process.exit(0);
+  };
+  process.on("message", message => { if (message?.type === "loft-shutdown") shutdown(); });
+  process.once("disconnect", shutdown);
 }
 
 const COMMANDS = {

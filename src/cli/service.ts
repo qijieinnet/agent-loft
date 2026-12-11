@@ -99,7 +99,9 @@ function run(cmd: string, args: string[]): void {
 const sub = process.argv[2] ?? "status";
 fs.mkdirSync(logsDir, { recursive: true });
 
-if (process.platform === "darwin") {
+if (process.platform === "win32") {
+  run(process.execPath, [path.join(path.dirname(entry), "windows-service.mjs"), sub, home, entry]);
+} else if (process.platform === "darwin") {
   const uid = process.getuid?.() ?? 0;
   if (sub === "install") {
     removeLegacyService();

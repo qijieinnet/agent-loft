@@ -33,7 +33,11 @@ async function tryRelease(store: string, pending: Release): Promise<boolean> {
   let ready = false;
   let stopping = false;
   let failure = "新版进程在验证前退出";
-  const stop = (signal: NodeJS.Signals) => { stopping = true; child.kill(signal); };
+  function stopChild(signal: NodeJS.Signals) {
+    if (process.platform === "win32" && child.connected) child.send({ type: "loft-shutdown" }, () => {});
+    else child.kill(signal);
+  }
+  const stop = (signal: NodeJS.Signals) => { stopping = true; stopChild(signal); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   const timer = setTimeout(() => { failure = "启动验证超时"; child.kill("SIGKILL"); }, 120_000);
@@ -43,7 +47,7 @@ async function tryRelease(store: string, pending: Release): Promise<boolean> {
       if (ready || stopping || result?.type !== "upgrade-health") return;
       if (result.version !== pending.version || result.error) {
         failure = result.error || "运行版本不匹配";
-        child.kill("SIGTERM");
+        stopChild("SIGTERM");
         return;
       }
       try {
@@ -54,7 +58,7 @@ async function tryRelease(store: string, pending: Release): Promise<boolean> {
         console.log(`[升级] 已验证并启用 ${pending.version}`);
       } catch (err) {
         failure = String(err);
-        child.kill("SIGTERM");
+        stopChild("SIGTERM");
       }
     });
     const code = await new Promise<number>((resolve) => {

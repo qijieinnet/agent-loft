@@ -1667,7 +1667,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       || listConversations().some(c => hub.liveInUse(c.key))) {
       throw new HttpError(400, "仍有对话、通话或安装在进行，请等结束后重试");
     }
-    res.once("finish", () => process.kill(process.pid, "SIGTERM"));
+    res.once("finish", () => process.emit("SIGTERM", "SIGTERM"));
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -2457,7 +2457,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     if (!process.env.INVOCATION_ID) throw new HttpError(400, "当前不是以系统服务运行，重启后不会自动拉起。请在终端里手动重启。");
     sendJson(res, 200, { ok: true });
     setTimeout(() => {
-      process.kill(process.pid, "SIGTERM");
+      process.emit("SIGTERM", "SIGTERM");
     }, 300);
     return;
   }

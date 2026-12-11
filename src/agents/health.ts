@@ -2,6 +2,7 @@
 //
 // 修复办法只给命令（给人看、给人复制），这里不替人执行：安装要联网、登录要在浏览器里点，
 // 都得在用户眼皮底下的终端里做。
+import { codexExecutable } from "./codex/executable.js";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -117,7 +118,7 @@ async function codexHealth(): Promise<AgentHealth> {
   const cfg = config().agents.codex;
   const base = { id: "codex" as const, label: "Codex", enabled: cfg.enabled };
   const env = { ...process.env, ...(cfg.home ? { CODEX_HOME: cfg.home } : {}) };
-  const ver = await run(cfg.path, ["--version"], 10_000, env);
+  const ver = await run(codexExecutable(cfg.path).file, ["--version"], 10_000, env);
   if (ver.code !== 0) {
     return {
       ...base,
@@ -133,7 +134,7 @@ async function codexHealth(): Promise<AgentHealth> {
     };
   }
   const version = ver.out.split("\n")[0]?.trim();
-  const st = await run(cfg.path, ["login", "status"], 10_000, env);
+  const st = await run(codexExecutable(cfg.path).file, ["login", "status"], 10_000, env);
   const loggedIn = st.code === 0 && !/not logged in/i.test(st.out);
   return {
     ...base,

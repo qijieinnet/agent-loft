@@ -137,12 +137,12 @@ Logo 是白底的三向汇合：橘红、暖橙和珊瑚红三个单元，表达
 
 ## 安装
 
-需要 Linux 或 macOS，Node.js 22.13 及以上。
+支持 Linux、macOS 和原生 Windows x64。命令行安装建议使用 Node.js 24 LTS。Windows 桌面安装包自带本机服务所需的 Node.js 和 npm。
 
 ```bash
 npm install -g agent-loft         # 或者在仓库里 npm install 后用 node bin/cli.js
 agent-loft start                  # 前台运行，日志里会打印首次登录用的设置码
-agent-loft service install        # 注册为开机自启服务（systemd / launchd），日志在 ~/.agent-loft/logs/
+agent-loft service install        # 注册为开机自启服务（Windows 系统启动任务 / systemd / launchd），日志在 ~/.agent-loft/logs/
 ```
 
 打开 `http://<机器 IP>:8800`（本机用 `http://localhost:8800`）：第一次需要输入日志里的设置码，然后建一个管理员账号（用户名默认 `admin`）。设置码找不到的话，直接运行 `agent-loft passwd` 设密码。
@@ -161,13 +161,19 @@ agent-loft service install        # 注册为开机自启服务（systemd / laun
 - **Windows**：`Agent-Loft-Setup-*-x64.exe`，装在用户目录里，不用管理员权限。没有代码签名，SmartScreen 拦的话点「更多信息 → 仍要运行」。
 - **Linux**：Debian / Ubuntu 用 deb（`sudo apt install ./agent-loft-desktop_*_amd64.deb`），其他发行版用 AppImage（需要 libfuse2）；ARM 选 arm64。App 内一键更新只支持 AppImage。GNOME 要装 AppIndicator 扩展才看得到托盘图标。
 
+**Windows 无人登录时从手机连接**
+
+1. 在 Windows 桌面端选「这台电脑也作为服务端」。向导安装依赖，请保持联网。Windows 会请求管理员授权，并提示输入运行服务的 Windows 账号密码（Windows Hello PIN 无法用于后台登录）。任务以该用户的普通权限运行。账号需要允许批处理登录，修改 Windows 密码后请卸载并重新注册启动任务。
+2. 在向导里创建 Agent Loft 管理员密码。把家庭网络设为「专用」，手机连接同一局域网，在浏览器打开 `http://电脑的局域网IP:8800`，使用 Agent Loft 账号登录。安装器只对专用网络、本地子网、当前 Node 程序和配置端口创建防火墙规则。手机使用蜂窝网络时需要已有的 VPN 或受保护的 HTTPS 入口。
+3. 重启电脑并停在 Windows 登录界面，用手机刷新验证。电脑需保持唤醒且能在登录前联网。修改 Web 端口或 Windows 密码后，可通过 `agent-loft service uninstall` 和 `agent-loft service install` 重新注册；桌面端设置也能卸载、重装。卸载启动任务会移除对应防火墙规则，保留会话与配置。
+
 下面以 macOS 为例，Windows / Linux 上「菜单栏」是托盘、`⌘` 是 `Ctrl`：
 
 - 同时连多台服务器，顶部标签栏切换、拖动排序；每台各自登录，切走了也在后台连着，回复完成、需要授权时弹系统通知，程序坞图标显示未读数。
 - 菜单栏图标：悬停看各服务器的 Claude / Codex 额度、待处理和运行中的会话；双击打开主窗口。同一个账号的额度只查一次。（Windows 上点托盘图标弹出；Linux 上在托盘菜单里点「额度和待处理」。）
 - 菜单栏图标可以换成额度条：Claude、Codex 各是一只像素小宠物，看样子就知道是谁，身子是 5 小时额度，下面一条是周额度。桌面端设置 → 额度显示 →「菜单栏显示额度」，选所有服务器合起来（取最高），或者按服务器分别选 Claude / Codex（图标上不写服务器名）；都不选就只显示图标。「额度条显示」选实心表示剩余额度（默认，像电池）还是已用额度。只有 macOS 有，Windows / Linux 的托盘图标太小放不下。
 - 支持前面挡着 Cloudflare Access 的服务器：验证页直接在窗口里完成，过期会提醒；也可以配 Service Token 免验证。
-- 首次打开可以选「这台 Mac 也作为服务端」：一键在终端里安装 agent-loft（没有 Node.js 会先用 Homebrew 装）并开机自启，装好自动连上；设置里可以改成「只在桌面端运行时运行」（不开机自启，打开桌面端时启动、退出时停止）。Linux 上一样（需要先装好 Node.js 22.13+，开机自启用 systemd 用户服务）；Windows 上服务端还没有开机自启，可以在 WSL 里装，桌面端会自动检测到 `127.0.0.1` 上的它。防休眠：本机有会话在跑时不休眠；另有永不休眠、定时休眠（设休眠时段，时段外不休眠，时段内本机没有会话在跑、屏幕锁上后让 Mac 睡下去）和合盖不休眠（macOS，第一次开关要输管理员密码，之后不用；开着时闲置也不睡，定时休眠到点会临时关掉它让 Mac 睡下去，醒来再打开）。
+- 首次打开可以选「这台 Mac 也作为服务端」：一键在终端里安装 agent-loft（没有 Node.js 会先用 Homebrew 装）并开机自启，装好自动连上；设置里可以改成「只在桌面端运行时运行」（不开机自启，打开桌面端时启动、退出时停止）。Linux 上一样（需要先装好 Node.js 22.13+，开机自启用 systemd 用户服务）；Windows 选择「这台电脑也作为服务端」会注册系统启动任务，退出桌面、注销、重启后停在登录界面时均可运行。防休眠：本机有会话在跑时不休眠；另有永不休眠、定时休眠（设休眠时段，时段外不休眠，时段内本机没有会话在跑、屏幕锁上后让 Mac 睡下去）和合盖不休眠（macOS，第一次开关要输管理员密码，之后不用；开着时闲置也不睡，定时休眠到点会临时关掉它让 Mac 睡下去，醒来再打开）。
 - macOS 从系统菜单「显示 → 用量汇总」（`⌘⇧U`）打开汇总页，Windows / Linux 也可点顶栏服务器标签后面的用量按钮（柱状图图标）：从所有已添加服务器拉取 token 和费用，包括各服务器本机直接使用的 Claude Code、Codex 桌面端和 CLI（仅管理员可见）。按日 / 月 / 年统计，和网页设置 → 对话 → 用量一样有柱状图和按 agent、模型、用户的分项，另外多一栏按服务器来源。采集在各服务端完成：读取运行服务的系统用户下 `~/.claude/projects`、`~/.codex/sessions` 和 `archived_sessions`（支持 `CLAUDE_CONFIG_DIR` / `CODEX_HOME`），按服务器时区记日期，并跳过 Agent Loft 已记账的会话。桌面端不再扫描本机文件；这台电脑的直接用量也需要添加本机服务端才能统计。不在线、没登录或缺少用量接口的服务器不计入，页面上会注明；有旧版用量接口但不支持本机采集的，会提示升级。
 - macOS 从系统菜单「Agent Loft → 设置…」（`⌘,`）打开桌面端设置，Windows / Linux 也可点顶栏设置按钮。在服务器列表里展开某台服务器，能看它的 Agent 环境和版本，有新版本时点「升级服务端」；桌面端自己的更新在同一页的「更新」里点「更新并重启」。
 

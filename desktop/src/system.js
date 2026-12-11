@@ -12,6 +12,7 @@ import {
   openLogs,
   restartLocal,
   runInTerminal,
+  serverHome,
   setLocalAutostart,
   stopLocal,
   uninstallLocal,
@@ -86,7 +87,7 @@ async function busy(action, fn) {
 }
 
 /** 设置里的「只在桌面端运行时运行」：开着时不开机自启，打开桌面端时启动、退出时停止 */
-const withDesktop = () => store.prefs().localWithDesktop && !localUnsupported();
+const withDesktop = () => process.platform !== "win32" && store.prefs().localWithDesktop && !localUnsupported();
 
 export const local = {
   /** 在终端里一键安装（最多 15 分钟），脚本成功后再等服务启动 */
@@ -99,12 +100,12 @@ export const local = {
     }),
   restart: () =>
     busy("restart", async () => {
-      restartLocal({ autostart: !withDesktop() });
+      await restartLocal({ autostart: !withDesktop() });
       if (!(await waitUntilUp(60_000))) throw new Error("服务端重启后没有响应，看一下日志");
     }),
   stop: () =>
     busy("stop", async () => {
-      stopLocal();
+      await stopLocal();
       // bootout 返回时进程可能还没退干净：等端口不再响应，状态才准
       const until = Date.now() + 10_000;
       while (Date.now() < until && (await localStatus()).running) await new Promise((r) => setTimeout(r, 500));
@@ -112,6 +113,7 @@ export const local = {
   uninstall: () => busy("uninstall", async () => uninstallLocal()),
   /** 切换「只在桌面端运行时运行」：只改开机自启，现在跑没跑不动。没装服务的，装好时再按设置来 */
   setWithDesktop(on) {
+    if (process.platform === "win32") return;
     state.localError = null;
     try {
       if (localServiceInstalled()) setLocalAutostart(!on);
@@ -157,7 +159,8 @@ export const local = {
  * claude 的路径（本机服务端报的），也要核对确实是磁盘上一个叫 claude 的文件。
  * @param {string | null} sdkClaude
  */
-export function loginAgent(agent, sdkClaude) {
+export async function loginAgent(agent, sdkClaude) {
+  if (process.platform === "win32") return (await import("./windows-server.js")).login(agent, sdkClaude, serverHome());
   if (agent === "codex") {
     return runInTerminal(
       "login-codex",

@@ -1,5 +1,6 @@
 // Update the executable used by this instance. The client selects a checked version,
 // never a command, installation directory, download URL or npm package.
+import { codexExecutable } from "./codex/executable.js";
 import fs from "node:fs";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -83,7 +84,7 @@ async function releaseVersion(url: string) {
 }
 
 async function check(id: CliEngine, configured: string): Promise<Plan> {
-  const executable = executablePath(configured);
+  const executable = executablePath(id === "codex" ? codexExecutable(configured).file : configured);
   const realPath = fs.realpathSync(executable);
   const current = await currentVersion(executable, id);
   let command = executable, args = ["update"], latest: string;
@@ -107,7 +108,7 @@ async function check(id: CliEngine, configured: string): Promise<Plan> {
     args = ["upgrade", "--cask", "codex"];
   } else {
     const name = id === "codex" ? "@openai/codex" : "@deepseek-ai/dsh";
-    const prefix = npmPrefix(executable, name, id);
+    const prefix = (id === "codex" && codexExecutable(configured).npmPrefix) || npmPrefix(executable, name, id);
     const result = await output(npmBin(), ["view", name + "@latest", "version", "--loglevel=error"]);
     latest = result.split(/\s+/).find(v => stable.test(v)) ?? "";
     if (prefix) {
@@ -157,12 +158,12 @@ export function beginCliUpdate(id: CliEngine, version: string, done: () => void)
   jobs.add(id);
   delete state.error;
   void (async () => {
-    if (executablePath(state.path) !== plan.executable || fs.realpathSync(plan.executable) !== plan.realPath
+    if (executablePath(id === "codex" ? codexExecutable(state.path).file : state.path) !== plan.executable || fs.realpathSync(plan.executable) !== plan.realPath
       || await currentVersion(plan.executable, id) !== plan.current || stateFor(id) !== state) {
       throw new Error("引擎路径或版本已变更，请重新检查");
     }
     await output(plan.command, plan.args, 10 * 60_000, id);
-    plan.current = await currentVersion(executablePath(state.path), id);
+    plan.current = await currentVersion(executablePath(id === "codex" ? codexExecutable(state.path).file : state.path), id);
     if (available(version, plan.current)) throw new Error("升级后引擎仍报告 " + plan.current + "，请检查安装路径和写入权限");
     state.restart = true;
   })().catch(err => { state.error = String(err.message ?? err); })

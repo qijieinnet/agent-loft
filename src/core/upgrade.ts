@@ -2,6 +2,7 @@
 //
 // 只支持 npm 全局安装（npm install -g agent-loft）：从源码跑的（git clone）该用 git pull，
 // 别的装法不知道怎么升级，都不碰。
+import { codexExecutable } from "../agents/codex/executable.js";
 import { npmBin, npmEnv, run } from "./npm-run.js";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -21,7 +22,8 @@ export const RUNNING_VERSION = readPackage().version;
 const NAME = readPackage().name;
 
 /** 由谁托管：launchd 会把标签放进 XPC_SERVICE_NAME，systemd 会设 INVOCATION_ID */
-export function serviceManager(): "launchd" | "systemd" | null {
+export function serviceManager(): "launchd" | "systemd" | "windows-task" | null {
+  if (process.platform === "win32" && process.env.AGENT_LOFT_WINDOWS_TASK === "1") return "windows-task";
   const xpc = process.env.XPC_SERVICE_NAME ?? "";
   if (/^com\.(agent-loft|im-agent)/.test(xpc)) return "launchd";
   if (process.env.INVOCATION_ID) return "systemd";
@@ -86,7 +88,7 @@ export type VersionInfo = {
   latestError?: string;
   updateAvailable: boolean;
   installKind: "npm-global" | "source" | "unknown";
-  service: "launchd" | "systemd" | null;
+  service: "launchd" | "systemd" | "windows-task" | null;
   canUpgrade: boolean;
   /** 不能在线升级时说明原因和手动办法 */
   reason?: string;
@@ -166,7 +168,7 @@ export async function upgrade(): Promise<{ from: string; to: string; restarting:
     if (restarting) {
       console.log(`[升级] 已准备 ${version}，重启后验证`);
       setTimeout(() => {
-        process.exit(0);
+        process.emit("SIGTERM", "SIGTERM");
       }, 1500).unref();
     }
     return { from: RUNNING_VERSION, to: version, restarting, output: output.slice(-2000) };
@@ -194,7 +196,7 @@ export async function installCodex(): Promise<{ ok: boolean; via: string; output
  */
 export function useInstalledCodex(): void {
   const cfg = config();
-  if (spawnSync(cfg.agents.codex.path, ["--version"], { env: npmEnv(), timeout: 10_000 }).status === 0) return;
+  if (spawnSync(codexExecutable(cfg.agents.codex.path).file, ["--version"], { env: npmEnv(), timeout: 10_000 }).status === 0) return;
   const found = [path.join(path.dirname(process.execPath), "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].find((p) => fs.existsSync(p));
   if (!found) return;
   const next = structuredClone(cfg);

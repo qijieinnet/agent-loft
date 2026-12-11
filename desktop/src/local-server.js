@@ -1,8 +1,7 @@
 // 本机服务端：桌面端不带服务端，只负责「检测 / 一键安装 / 重启 / 停止」这台电脑上的 agent-loft。
 //
 // 安装用 npm --prefix ~/.local install -g agent-loft + ~/.local/bin/agent-loft service install
-// （macOS 是 launchd，Linux 是 systemd 用户服务，开机自启）。Windows 上服务端还没有开机自启，
-// 只能检测、连接已经在跑的（比如 WSL 里的）。
+// Windows 使用当前用户的系统启动任务，在登录前运行。
 // 默认退出桌面端不影响它，手机、飞书照常能用；设置里开了「只在桌面端运行时运行」的话取消开机自启，
 // 打开桌面端时启动、退出时停止（见 setLocalAutostart）。升级由服务端自己做（设置里「升级」，或桌面端里点）。
 import { execFile, spawn, spawnSync } from "node:child_process";
@@ -11,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 const MAC = process.platform === "darwin";
+const win = process.platform === "win32" ? await import("./windows-server.js") : null;
 const LINUX = process.platform === "linux";
 /** agent-loft service install 用的 launchd 标签 / systemd 单元名 */
 const LABEL = "com.agent-loft";
@@ -23,8 +23,7 @@ const uid = process.getuid?.() ?? 0;
 
 /** 这个平台上不能一键安装 / 重启 / 停止本机服务端的原因；能的话是 null */
 export function localUnsupported() {
-  if (MAC || LINUX) return null;
-  return "Windows 上还不能一键安装本机服务端（服务端的开机自启目前只支持 macOS 和 Linux）。可以在 WSL 里执行 npm install -g agent-loft && agent-loft service install，这里会自动检测到它。";
+  return MAC || LINUX || win ? null : "此平台不支持安装本机服务端";
 }
 
 /** 和服务端 src/home.ts 的判断一致：AGENT_LOFT_HOME 优先，默认 ~/.agent-loft，只有旧的 ~/.im-agent 时沿用旧的 */
@@ -75,7 +74,7 @@ async function ping() {
  */
 /** 装了开机自启的服务定义（launchd / systemd） */
 export function localServiceInstalled() {
-  return !localUnsupported() && fs.existsSync(serviceFile);
+  return win ? win.taskInstalled(serverHome()) : !localUnsupported() && fs.existsSync(serviceFile);
 }
 
 export async function localStatus() {
@@ -136,6 +135,7 @@ function systemctl(...args) {
  *   - Linux：systemctl --user disable，只去掉开机启动，start / stop 照常能用。
  */
 export function setLocalAutostart(on) {
+  if (win) throw new Error("Windows 本机服务端使用系统启动任务");
   const problem = localUnsupported();
   if (problem) throw new Error(problem);
   const r = MAC ? launchctl(on ? "enable" : "disable", `gui/${uid}/${LABEL}`) : systemctl(on ? "enable" : "disable", UNIT);
@@ -148,6 +148,7 @@ export function setLocalAutostart(on) {
  * 被 disable 了（只随桌面端运行）的话 bootstrap 会失败，先 enable，装好后按 autostart 再关回去
  */
 export function restartLocal({ autostart = true } = {}) {
+  if (win) return win.restart(serverHome());
   const problem = localUnsupported();
   if (problem) throw new Error(problem);
   if (MAC && launchctl("print", `gui/${uid}/${LABEL}`).status !== 0) {
@@ -167,6 +168,7 @@ export function restartLocal({ autostart = true } = {}) {
  * macOS 的服务配了 KeepAlive，单杀进程会被 launchd 拉回来，所以把服务从 launchd 卸下（bootout）
  */
 export function stopLocal() {
+  if (win) return win.stop(serverHome());
   const problem = localUnsupported();
   if (problem) throw new Error(problem);
   const r = MAC ? launchctl("bootout", `gui/${uid}/${LABEL}`) : systemctl("stop", UNIT);
@@ -179,6 +181,7 @@ export function stopLocal() {
 
 /** 停掉并取消开机自启（和 agent-loft service uninstall 一样；npm 装的程序和 ~/.agent-loft 里的东西都不动） */
 export function uninstallLocal() {
+  if (win) return win.uninstall(serverHome());
   const problem = localUnsupported();
   if (problem) throw new Error(problem);
   if (MAC) {
@@ -359,6 +362,7 @@ export async function waitForInstallResult(resultFile, { timeoutMs = 15 * 60_000
 
 /** 等到安装脚本结束，再由调用方检查服务启动。每次安装用独立的结果文件。 */
 export async function installLocalInTerminal() {
+  if (win) return win.install(serverHome());
   const problem = localUnsupported();
   if (problem) throw new Error(problem);
   // 以前开过「只随桌面端运行」又卸载了的，launchd 里可能还留着 disable，service install 的 bootstrap 会失败

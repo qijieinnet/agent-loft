@@ -12,6 +12,7 @@
 // 多路复用的。给每条飞书会话各拉一个进程也能跑，但那样一个群开几个话题就是
 // 几个常驻进程；共用一个进程只需要自己按 threadId 分发，便宜得多。
 // 代价是单点故障，由下面的自动重连 + onRestart 兜住。
+import { codexExecutable } from "./executable.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import fs from "node:fs";
@@ -96,7 +97,7 @@ export class AppServer {
   }
 
   private async spawnAndInitialize(): Promise<InitializeResult> {
-    const child = spawn(config().agents.codex.path, ["app-server"], {
+    const child = spawn(codexExecutable(config().agents.codex.path).file, ["app-server"], {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...agentEnvironment(),

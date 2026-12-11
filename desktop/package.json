@@ -17,7 +17,7 @@
     "bridge": "zsh bridge/build.sh",
     "dist": "npm run bridge && electron-builder --mac --arm64 --x64 --publish never",
     "dist:mac": "npm run bridge && electron-builder --mac --arm64 --x64 --publish never",
-    "dist:win": "electron-builder --win --x64 --publish never",
+    "dist:win": "node scripts/windows-bundle.mjs && electron-builder --win --x64 --publish never",
     "dist:linux": "electron-builder --linux --x64 --arm64 --publish never"
   },
   "devDependencies": {
@@ -66,6 +66,20 @@
       "icon": "build/icon.png",
       "target": [
         "nsis"
+      ],
+      "extraResources": [
+        {
+          "from": "windows-server-bundle",
+          "to": "windows-server"
+        },
+        {
+          "from": "../bin",
+          "to": "windows-server/bin",
+          "filter": [
+            "windows-host.mjs",
+            "windows-task.mjs"
+          ]
+        }
       ]
     },
     "nsis": {

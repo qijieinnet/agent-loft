@@ -47,8 +47,7 @@ function renderAgentEnv() {
     );
     return;
   }
-  // Windows 上本机的服务端跑在 WSL 之类的地方，桌面端没法替它开终端登录：和远程服务器一样给出命令
-  const isLocal = agentEnv.id === state.localId && !state.system.localUnsupported;
+  const isLocal = agentEnv.id === state.localId && !state.system.localUnsupported && (PLATFORM !== "win32" || state.system.local?.service);
   const where = agentEnv.id === state.localId ? "登录要在运行 agent-loft 的地方（比如 WSL）执行上面的命令" : "登录要在那台服务器上进行（SSH 上去执行上面的命令）";
   fill(el, 
     ...agentEnv.data.map((a) => agentRow(a, isLocal)),
@@ -131,6 +130,7 @@ function agentRow(a, isLocal) {
 
 /** 「一键安装本机服务端」怎么做的，向导和设置页共用 */
 function localInstallText() {
+  if (PLATFORM === "win32") return "安装时需管理员确认并输入当前 Windows 账号的密码。重启后无需登录，同一专用局域网里的手机就能连接。";
   if (IS_MAC) return "一键将 agent-loft 安装到用户目录 ~/.local，无需管理员权限；需要 Node.js 22.13 以上，缺少时会先用 Homebrew 安装，开机自动运行。";
   return "一键将 agent-loft 安装到用户目录 ~/.local，无需管理员权限；需要 Node.js 22.13 以上，注册成 systemd 用户服务开机自动运行。";
 }
@@ -160,7 +160,6 @@ function wizardChoose() {
       { class: "choices" },
       h(
         "button",
-        // Windows 上不能一键安装：没检测到在跑的就点不了，说明写在下面
         { class: "choice", disabled: !L || (!running && !!state.system.localUnsupported), onclick: () => startLocal(running) },
         h("div", { class: "choice-title" }, running ? `连接${THIS_PC}上的 agent-loft` : `${THIS_PC}也作为服务端`),
         h(
@@ -195,7 +194,7 @@ function wizardWorking() {
   return [
     h("div", { class: "spinner-lg" }),
     h("h1", {}, installing ? "正在安装本机服务端…" : "正在连接…"),
-    h("p", { class: "muted" }, installing ? "安装在「终端」窗口里进行，可以看到每一步。装好后这里会自动继续。" : "稍等一下。"),
+    h("p", { class: "muted" }, installing && PLATFORM === "win32" ? "正在准备运行环境。出现 Windows 提示时，确认管理员授权并输入账号密码。" : installing ? "安装在「终端」窗口里进行，可以看到每一步。装好后这里会自动继续。" : "稍等一下。"),
   ];
 }
 
@@ -295,7 +294,7 @@ function renderLocalCard(el) {
   const L = state.system.local;
   const busy = state.system.localBusy;
   const localServer = state.servers.find((s) => s.id === state.localId);
-  const withDesktop = state.prefs.localWithDesktop;
+  const withDesktop = PLATFORM !== "win32" && state.prefs.localWithDesktop;
   const autoText = withDesktop ? "随桌面端运行" : "开机自动运行";
   let title;
   let sub;
@@ -316,9 +315,8 @@ function renderLocalCard(el) {
   if (!L) {
     [title, sub, dot] = ["检测中…", "", "unknown"];
   } else if (busy === "install") {
-    [title, sub, dot] = ["正在安装…", "安装在「终端」窗口里进行，装好后会自动加到顶栏。", "unknown"];
+    [title, sub, dot] = ["正在安装…", PLATFORM === "win32" ? "请按 Windows 提示完成授权。" : "安装在「终端」窗口里进行，装好后会自动加到顶栏。", "unknown"];
   } else if (L.running) {
-    // Windows 上看不到服务端是怎么跑的（多半在 WSL 里），不下结论
     title =
       busy === "restart" ? "正在重启…" : busy === "stop" ? "正在停止…" : busy === "uninstall" ? "正在卸载…" : state.system.localUnsupported ? "运行中" : L.service ? `运行中 · ${autoText}` : "运行中（手动启动的，没有开机自启）";
     sub = L.url;
@@ -341,7 +339,7 @@ function renderLocalCard(el) {
   const rows = [
     h("div", { class: "row" }, h("span", { class: `dot ${dot}` }), h("div", { class: "grow" }, h("div", { class: "name" }, title), h("div", { class: "sub wrap" }, sub)), h("div", { class: "actions" }, actions)),
   ];
-  if (L?.service) {
+  if (L?.service && PLATFORM !== "win32") {
     rows.push(
       h(
         "div",

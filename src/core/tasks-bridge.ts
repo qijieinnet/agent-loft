@@ -775,9 +775,10 @@ let server: net.Server | null = null;
 
 export function startTasksBridge(): void {
   if (server) return;
-  fs.mkdirSync(path.dirname(tasksSocketPath), { recursive: true, mode: 0o700 });
-  // 上次没收拾干净留下的 socket 文件：不删的话 listen 会报 EADDRINUSE
-  fs.rmSync(tasksSocketPath, { force: true });
+  if (process.platform !== "win32") {
+    fs.mkdirSync(path.dirname(tasksSocketPath), { recursive: true, mode: 0o700 });
+    fs.rmSync(tasksSocketPath, { force: true });
+  }
   server = net.createServer((sock) => {
     let buf = "";
     sock.setEncoding("utf8");
@@ -813,6 +814,7 @@ export function startTasksBridge(): void {
   });
   server.on("error", (err) => console.error(`[定时任务] 工具通道出错（agent 暂时用不了定时任务工具）：${err.message}`));
   server.listen(tasksSocketPath, () => {
+    if (process.platform === "win32") return;
     try {
       fs.chmodSync(tasksSocketPath, 0o600);
     } catch {
@@ -824,6 +826,6 @@ export function startTasksBridge(): void {
 export function stopTasksBridge(): Promise<void> {
   server?.close();
   server = null;
-  fs.rmSync(tasksSocketPath, { force: true });
+  if (process.platform !== "win32") fs.rmSync(tasksSocketPath, { force: true });
   return closeMcpHub();
 }
