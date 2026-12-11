@@ -19,5 +19,7 @@ test("Windows Codex npm installation initializes its native app-server", {
     const { appServer } = await import("../src/agents/codex/app-server.js");
     try { assert.ok(await appServer.start()); }
     finally { await appServer.stop(); }
+    assert.equal(appServer.running, false);
+    setTimeout(() => console.error("Windows test still has active resources:", process.getActiveResourcesInfo()), 8000).unref();
   } finally { fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
 });

@@ -13,7 +13,7 @@
 // 几个常驻进程；共用一个进程只需要自己按 threadId 分发，便宜得多。
 // 代价是单点故障，由下面的自动重连 + onRestart 兜住。
 import { codexExecutable } from "./executable.js";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import fs from "node:fs";
 import path from "node:path";
@@ -305,9 +305,39 @@ export class AppServer {
     return (await this.request(method, params)) as T;
   }
 
+  private async stopProcess(child: ChildProcessWithoutNullStreams | null): Promise<void> {
+    if (!child) return;
+    if (process.platform !== "win32") {
+      child.kill();
+      return;
+    }
+    // Codex may have helpers inheriting stdio. Let app-server see EOF and
+    // release them before falling back to terminating the live process tree.
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        child.off("close", finish);
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          const taskkill = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+          spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"], { timeout: 1500, windowsHide: true, stdio: "ignore" });
+          child.kill();
+        }
+        finish();
+      }, 3000);
+      child.once("close", finish);
+      child.stdin.end();
+    });
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
-    this.child?.kill();
+    await this.stopProcess(this.child);
     this.child = null;
     this.ready = null;
   }
@@ -320,7 +350,7 @@ export class AppServer {
     this.ready = null;
     // 旧进程的 exit 不能再触发自动重连，否则会把新拉起的连接冲掉
     child?.removeAllListeners("exit");
-    child?.kill();
+    await this.stopProcess(child);
     this.failAllPending(new Error(reason));
     // 主动重启同样是「旧连接失效」：在途轮次要收尾、thread 要标记为待恢复
     for (const handler of this.exitHandlers) {
