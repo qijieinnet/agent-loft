@@ -357,7 +357,7 @@ test("不支持回退的引擎或无锚点历史消息不显示回退按钮，�
   assert.equal(await queuedRow.getByRole("button", { name: "撤销并编辑", exact: true }).count(), 1);
 });
 
-for (const width of [1280, 390]) for (const scheme of ["light", "dark"]) test(`预览布局：图片、Mermaid 和 chart 的悬浮控件不遮挡画面（${width}px ${scheme}）`, async (t) => {
+for (const width of [1280, 390]) for (const scheme of ["light", "dark"]) test(`预览布局：照片画布、Mermaid 和 chart 的全屏控件（${width}px ${scheme}）`, async (t) => {
   const page = await fixture(t, { width, height: 800 });
   await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
   for (const type of ["image", "mermaid", "chart"]) {
@@ -386,12 +386,19 @@ for (const width of [1280, 390]) for (const scheme of ["light", "dark"]) test(`�
     const viewer = page.getByRole("dialog");
     await page.waitForFunction(() => document.querySelector(".diagram-stage img")?.style.width);
     const dialog = await viewer.boundingBox(), stage = await viewer.locator(".diagram-stage").boundingBox();
-    const toolbar = await viewer.getByRole("toolbar", { name: "缩放控制" }).boundingBox();
+    const toolbar = type === "image" ? await viewer.locator(".photo-bar").boundingBox() : await viewer.getByRole("toolbar", { name: "缩放控制" }).boundingBox();
     const close = viewer.getByRole("button", { name: /关闭.*预览/ });
     const closeBox = await close.boundingBox();
     assert.ok(dialog.x === 0 && dialog.y === 0 && dialog.width === width && dialog.height === 800, "画布铺满窗口");
-    assert.ok(stage.y + stage.height <= toolbar.y, "悬浮工具栏不遮挡适应窗口的画面");
-    assert.ok(toolbar.x >= 8 && toolbar.x + toolbar.width <= width - 8 && toolbar.y + toolbar.height <= 800 - 12, "窄屏控件完整可见");
+    if (type === "image") {
+      assert.deepEqual(stage, dialog, "照片画布占满窗口，控件叠在画布上");
+      await viewer.locator(".photo-stage").click();
+      await viewer.locator(".photo-chrome").waitFor({ state: "hidden" });
+      await page.keyboard.press("Space");
+      await close.waitFor();
+    } else assert.ok(stage.y + stage.height <= toolbar.y, "图表工具栏避开适应窗口后的画面");
+    assert.ok(toolbar.x >= 0 && toolbar.x + toolbar.width <= width && toolbar.y + toolbar.height <= 800, "窄屏控件完整可见");
+    if (type === "image") assert.equal(await viewer.locator(".photo-tools").isVisible(), false);
     assert.ok(closeBox.x >= 0 && closeBox.x + closeBox.width <= width && closeBox.height >= (width === 390 ? 44 : 36), "关闭按钮始终可见，触屏可点击");
     assert.equal(await viewer.locator(".diagram-viewer-controls button").count(), 4, "只保留缩小、比例、放大和适应窗口");
     assert.equal(await viewer.locator(".diagram-viewer-hint").count(), 0, "省去常驻的操作说明条");
@@ -424,6 +431,7 @@ for (const width of [1280, 390]) test(`普通图片预览：关闭、缩放、�
   const image = viewer.locator("img"), stage = viewer.locator(".diagram-stage");
   const initial = await image.boundingBox(), bounds = await stage.boundingBox();
   assert.ok(initial.width <= bounds.width + 1 && initial.height <= bounds.height + 1);
+  await viewer.getByRole("button", { name: "更多操作" }).click();
   const download = new URL(await viewer.getByRole("link", { name: "下载" }).getAttribute("href"), page.url());
   assert.equal(download.searchParams.get("path"), "/tmp/large.svg");
   assert.equal(download.searchParams.get("download"), "1");
@@ -444,7 +452,10 @@ for (const width of [1280, 390]) test(`普通图片预览：关闭、缩放、�
   const after = await image.boundingBox();
   assert.ok(Math.abs(after.x - before.x - 30) < 1 && Math.abs(after.y - before.y - 20) < 1);
   assert.equal(await viewer.isVisible(), true, "图片操作不会误关预览");
+  await viewer.getByRole("button", { name: "更多操作" }).click();
   await viewer.getByRole("button", { name: "适应窗口" }).click();
+  await page.keyboard.press("Escape");
+  assert.equal(await viewer.locator(".photo-tools").isVisible(), false);
   assert.ok(Math.abs((await image.boundingBox()).width - initial.width) < 1);
   await close.click();
   await viewer.waitFor({ state: "detached" });
@@ -740,15 +751,18 @@ test("相册：流式半段 JSON 不加载图片，完整后渲染；预览失�
   assert.equal(await box.locator("img").count(), 0);
   assert.equal(await page.locator(".album-pending").textContent(), "正在整理相册…");
   await page.evaluate(() => window.patchAlbum('```album\n' + JSON.stringify({ title: '<img src=x onerror="alert(1)">', items: [{ src: "/tmp/thumb.webp", preview: "/tmp/preview.jpg", name: "照片" }] }) + '\n```'));
-  assert.equal(await page.locator(".album-slide img").count(), 1);
-  assert.equal(await page.locator(".album-head img").count(), 0, "标题作为文字显示");
-  await page.getByRole("button", { name: "放大第 1 张：照片", exact: true }).click();
+  assert.equal(await page.locator(".photo-print img").count(), 1);
+  assert.equal(await page.locator(".photo-legend img").count(), 0, "标题作为文字显示");
+  await page.locator(".photo-cover").click();
   await page.waitForFunction(() => document.querySelector(".photo-status")?.textContent === "预览不可用，显示缩略图");
   assert.equal(new URL(await page.locator(".photo-stage img").getAttribute("src"), page.url()).searchParams.get("path"), "/tmp/thumb.webp");
+  const tools = page.getByRole("button", { name: "更多操作" });
+  await tools.click();
+  assert.equal(new URL(await page.getByRole("link", { name: "下载", exact: true }).getAttribute("href"), page.url()).searchParams.get("path"), "/tmp/thumb.webp");
   await page.evaluate(() => window.patchAlbum("改为普通文字"));
   assert.equal(await page.locator(".photo-viewer").count(), 0);
   await page.evaluate(() => window.patchAlbum('```album\n{"items":[{"src":"https://remote.example/photo.jpg"}]}\n```'));
-  assert.equal(await page.locator(".album-track").count(), 0);
+  assert.equal(await page.locator(".photo-cover").count(), 0);
   assert.equal(await page.locator(".album-error").textContent(), "相册图片需要使用已下载的本地绝对路径");
   assert.match(await page.locator("pre code.language-album").textContent(), /remote\.example/);
   await page.evaluate(() => window.patchAlbum('```album\n{"items":[]}\n```'));
@@ -756,100 +770,76 @@ test("相册：流式半段 JSON 不加载图片，完整后渲染；预览失�
 });
 
 for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
-  test(`${viewport.width}px：相册轮播、滑动、缩略图跳转和可缩放预览，更新保留当前照片`, async (t) => {
+  test(`${viewport.width}px：照片堆叠封面与全屏翻页、跳转、缩放及焦点恢复`, async (t) => {
     const page = await fixture(t, viewport);
     const previews = new Set();
     await page.route("**/api/conversations/*/file?*", (route) => {
       const path = new URL(route.request().url()).searchParams.get("path");
-      if (path.includes("预览")) previews.add(path);
-      return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1200"><defs><linearGradient id="s" x2="0" y2="1"><stop stop-color="#567881"/><stop offset="1" stop-color="#d6c9b2"/></linearGradient></defs><rect width="1800" height="1200" fill="url(#s)"/><circle cx="1280" cy="290" r="100" fill="#eadbc0"/><path d="M0 1000 550 420 1100 1040 1500 550 1800 900V1200H0" fill="#435c56"/><path d="M0 1150 500 850 950 1100 1450 800 1800 1100V1200H0" fill="#293d3b"/></svg>' });
+      if (path.startsWith("/tmp/preview")) previews.add(path);
+      const colors = ["#718da3", "#748e72", "#cf966f"];
+      const color = colors[Number(path.match(/\d+/)[0]) % colors.length];
+      return route.fulfill({ contentType: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1200"><rect width="100%" height="100%" fill="${color}"/></svg>` });
     });
     await page.evaluate(() => {
-      const items = Array.from({ length: 29 }, (_, i) => ({ src: `/tmp/家庭 ${i}.webp`, preview: `/tmp/预览 ${i}.jpg`, name: `家庭相片 ${i + 1}`, date: "2025-11-07 10:19", caption: "一起走过的秋天" }));
-      window.albumItem = window.messages.addItem({ type: "ai", steps: [], committed: '```album\n' + JSON.stringify({ title: "那年今日 · 11月7日", total: 120, items }) + '\n```', partial: "", done: true });
+      const items = Array.from({ length: 29 }, (_, i) => ({
+        src: `/tmp/thumb-${i}.webp`, preview: `/tmp/preview-${i}.jpg`, name: `照片 ${i + 1}`,
+      }));
+      window.albumItem = window.messages.addItem({ type: "ai", steps: [], committed: '```album\n' + JSON.stringify({ total: 120, items }) + '\n```', partial: "", done: true });
     });
-    const album = page.locator(".photo-album"), track = album.locator(".album-track"), thumbs = album.locator(".album-thumb");
-    await album.scrollIntoViewIfNeeded();
-    await page.waitForFunction(() => document.querySelector(".album-slide img")?.naturalWidth);
-    assert.equal(await thumbs.count(), 29);
-    assert.equal(await album.getByText("已载入 29 / 共 120 张").isVisible(), true);
-    assert.equal(await thumbs.first().locator("img").getAttribute("loading"), "lazy");
-    assert.ok(previews.size <= 2, "首次只加载当前及相邻大图");
-    assert.equal(await album.locator(".album-count").textContent(), "1 / 29");
-    assert.equal(await album.getByRole("button", { name: "上一张照片" }).isDisabled(), true);
-    await album.getByRole("button", { name: "下一张照片" }).click();
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent === "2 / 29");
-    await track.evaluate((el) => el.scrollTo({ left: el.clientWidth * 3, behavior: "instant" }));
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent === "4 / 29");
-    await track.focus();
-    await page.keyboard.press("Home");
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent === "1 / 29");
-    await page.waitForFunction(() => document.querySelector(".album-track").scrollLeft < 2);
-    // 在 Chromium 中发送真实触摸事件，验证原生滚动与 snap 的左右滑动。
-    const touch = await page.context().newCDPSession(page);
-    const bounds = await track.boundingBox();
-    const y = Math.max(10, bounds.y) + Math.min(bounds.height / 2, 120);
-    const x = bounds.x + bounds.width * 0.8;
-    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-    for (let step = 1; step <= 6; step++) await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x - bounds.width * 0.6 * step / 6, y }] });
-    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent !== "1 / 29");
-    await touch.detach();
-    await thumbs.nth(12).click();
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent === "13 / 29" && Math.abs(document.querySelector(".album-track").scrollLeft / document.querySelector(".album-track").clientWidth - 12) < 0.01);
-    assert.equal(await thumbs.nth(12).getAttribute("aria-pressed"), "true");
-    await page.evaluate(() => { window.albumItem.committed += "\n\n这是相册之后的新文字。"; window.messages.updateItem(window.albumItem); });
-    await page.getByText("这是相册之后的新文字。", { exact: true }).waitFor();
-    assert.equal(await album.locator(".album-count").textContent(), "13 / 29");
-    if (process.env.AGENT_LOFT_UI_SCREENSHOTS) {
-      await album.evaluate((el) => {
-        const host = document.createElement("div");
-        host.id = "album-design-preview";
-        host.className = "md";
-        host.style.cssText = `position:fixed;inset:0;z-index:99999;overflow:auto;background:var(--bg);width:${el.clientWidth + 2}px;margin:auto`;
-        const copy = el.cloneNode(true);
-        host.append(copy);
-        document.body.append(host);
-        for (const cls of [".album-track", ".album-filmstrip"]) copy.querySelector(cls).scrollLeft = el.querySelector(cls).scrollLeft;
-      });
-      await page.locator("#album-design-preview .photo-album").screenshot({ path: `/tmp/album-carousel-${viewport.width}.png` });
-      await page.locator("#album-design-preview").evaluate((el) => el.remove());
-    }
-    await album.locator(".album-open").click();
+    const cover = page.locator(".photo-cover");
+    await cover.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => [...document.querySelectorAll(".photo-print img")].every((img) => img.naturalWidth));
+    assert.equal(await cover.locator(".photo-print").count(), 3);
+    assert.equal(await cover.textContent(), "已载入 29 / 共 120 张");
+    assert.equal(previews.size, 0, "打开前只取封面的缩略图");
+    const layers = await cover.locator(".photo-print").evaluateAll((els) => els.map((el) => {
+      const box = el.getBoundingClientRect();
+      return { left: box.left, right: box.right, matrix: getComputedStyle(el).transform };
+    }));
+    assert.ok(layers.every((l) => l.left < layers[0].right && l.right > layers[0].left));
+    assert.equal(new Set(layers.map((l) => l.matrix)).size, 3);
+    assert.ok(layers[0].left < layers[1].left && layers[1].left < layers[2].left, "封面由前向后逐层收窄");
+    if (process.env.AGENT_LOFT_UI_SCREENSHOTS) await cover.screenshot({ path: `/tmp/photo-stack-${viewport.width}.png` });
+    await cover.click();
     const viewer = page.getByRole("dialog", { name: "照片预览" });
-    await page.waitForFunction(() => document.querySelector(".photo-stage img")?.style.visibility === "");
-    assert.equal(await viewer.locator(".photo-count").textContent(), "13 / 29");
-    assert.equal(new URL(await viewer.locator("img").getAttribute("src"), page.url()).searchParams.get("path"), "/tmp/预览 12.jpg");
-    await page.keyboard.press("ArrowRight");
-    assert.equal(await viewer.locator(".photo-count").textContent(), "14 / 29");
+    const count = viewer.locator(".photo-count");
+    const stage = viewer.locator(".photo-stage");
+    await page.waitForFunction(() => document.querySelector(".photo-stage img")?.naturalWidth);
+    assert.equal(await count.textContent(), "1 / 29");
+    assert.equal(await viewer.getByRole("button", { name: "上一张照片" }).isDisabled(), true);
+    if (process.env.AGENT_LOFT_UI_SCREENSHOTS) await page.screenshot({ path: `/tmp/photo-preview-${viewport.width}.png` });
+    await page.keyboard.press("End");
+    assert.equal(await count.textContent(), "29 / 29");
+    await viewer.getByRole("combobox", { name: "跳至照片" }).selectOption({ index: 12 });
+    assert.equal(await count.textContent(), "13 / 29");
+    const box = await stage.boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
     await page.waitForFunction(() => document.querySelector(".photo-stage img").style.visibility === "");
-    const stage = await viewer.locator(".photo-stage").boundingBox();
-    const cx = stage.x + stage.width * 0.7, cy = stage.y + stage.height / 2;
-    await page.mouse.move(cx, cy);
-    await page.mouse.down();
-    await page.mouse.move(cx - 100, cy, { steps: 4 });
-    await page.mouse.up();
-    assert.equal(await viewer.locator(".photo-count").textContent(), "15 / 29", "适应窗口时可滑动切换");
+    const touch = await page.context().newCDPSession(page);
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x - 100, y }] });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await touch.detach();
+    assert.equal(await count.textContent(), "14 / 29");
     await page.waitForFunction(() => document.querySelector(".photo-stage img").style.visibility === "");
+    await viewer.getByRole("button", { name: "更多操作" }).click();
     await viewer.getByRole("button", { name: "原始大小" }).click();
-    await viewer.getByRole("button", { name: "放大照片" }).click();
-    assert.equal(await viewer.locator("output").textContent(), "125%");
-    await page.mouse.move(cx, cy);
+    await page.mouse.move(x, y);
     await page.mouse.down();
-    await page.mouse.move(cx - 100, cy, { steps: 4 });
+    await page.mouse.move(x - 100, y);
     await page.mouse.up();
-    assert.equal(await viewer.locator(".photo-count").textContent(), "15 / 29", "放大后拖动不误切换照片");
+    assert.equal(await count.textContent(), "14 / 29", "放大后拖动不翻页");
+    await stage.click();
+    await viewer.locator(".photo-chrome").waitFor({ state: "hidden" });
+    await stage.click();
+    await viewer.locator(".photo-chrome").waitFor({ state: "visible" });
     await viewer.getByRole("button", { name: "关闭照片预览" }).click();
     await viewer.waitFor({ state: "detached" });
-    assert.equal(await album.locator(".album-count").textContent(), "15 / 29", "预览和卡片同步当前位置");
-    assert.equal(await album.locator(".album-open").evaluate((el) => document.activeElement === el), true);
-    await track.focus();
-    await page.keyboard.press("End");
-    await page.waitForFunction(() => document.querySelector(".album-count").textContent === "29 / 29");
-    assert.equal(await album.getByRole("button", { name: "下一张照片" }).isDisabled(), true);
-    assert.ok(await album.evaluate((el) => el.scrollWidth <= el.clientWidth), "窄屏相册不横向溢出");
-    await page.setViewportSize({ width: viewport.width === 390 ? 700 : 900, height: viewport.height });
-    await page.waitForFunction(() => Math.abs(document.querySelector(".album-track").scrollLeft / document.querySelector(".album-track").clientWidth - 28) < 0.01);
+    assert.equal(await cover.evaluate((el) => document.activeElement === el), true);
+    await page.evaluate(() => { window.albumItem.committed += "\n\n后续文字"; window.messages.updateItem(window.albumItem); });
+    await page.getByText("后续文字").waitFor();
+    await cover.click();
+    assert.equal(await count.textContent(), "14 / 29", "再次打开可继续查看");
   });
 
   test(`${viewport.width}px：排队保持当前轮定位，回复继续跟随，开始下一轮才切换`, async (t) => {
@@ -1269,4 +1259,47 @@ test("频道向上翻页保留回复节点并补上跨页引用", async t => {
   assert.equal(await area.locator(".history-more").count(), 0);
   assert.equal(await area.locator('[data-msg-id="m10"]').evaluate(el => el === window.channelAnchor), true);
   assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：频道消息 0");
+});
+
+test("回复中的连续 Markdown 图片组成相册，正文与链接保留各自的位置", async (t) => {
+  const page = await fixture(t, { width: 390, height: 844 });
+  await page.route("**/api/conversations/*/file?*", (route) => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"/>',
+  }));
+  await page.evaluate(() => window.messages.addItem({
+    type: "ai", steps: [], done: true, partial: "",
+    committed: "![第一张](/tmp/a.png)\n\n![第二张](/tmp/b.png)\n![第三张](/tmp/c.png)\n\n照片说明\n\n![独立照片](/tmp/d.png)\n\n[![有链接的图片](/tmp/e.png)](https://example.org/)",
+  }));
+  const album = page.locator(".photo-album");
+  assert.equal(await album.locator(".photo-print").count(), 3);
+  await album.locator(".photo-cover").click();
+  const viewer = page.getByRole("dialog");
+  await viewer.getByRole("button", { name: "下一张照片" }).click();
+  await viewer.getByRole("button", { name: "更多操作" }).click();
+  assert.equal(new URL(await viewer.getByRole("link", { name: "下载" }).getAttribute("href"), page.url()).searchParams.get("path"), "/tmp/b.png");
+  await viewer.getByRole("button", { name: "关闭照片预览" }).click();
+  await page.getByRole("img", { name: "独立照片" }).click();
+  await viewer.getByRole("button", { name: "关闭图片预览" }).click();
+  assert.equal(await page.getByRole("link", { name: "有链接的图片" }).getAttribute("href"), "https://example.org/");
+});
+
+test("多图附件堆叠，打开后能切换并下载当前图片", async (t) => {
+  const page = await fixture(t, { width: 390, height: 844 });
+  await page.route("**/api/file?*", (route) => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="600"/>',
+  }));
+  await page.evaluate(() => window.messages.addItem({
+    type: "user", text: "附件",
+    files: [...["一", "二", "三"].map((name) => ({ kind: "image", name, path: `/tmp/${name}.png` })),
+      { kind: "file", name: "说明.txt", path: "/tmp/说明.txt" }],
+  }));
+  assert.equal(await page.locator(".msg-atts .att-file").count(), 1);
+  const cover = page.locator(".msg-atts .photo-cover");
+  assert.equal(await cover.locator(".photo-print").count(), 3);
+  await cover.click();
+  const viewer = page.getByRole("dialog");
+  assert.equal(await viewer.locator(".photo-count").textContent(), "1 / 3");
+  await viewer.getByRole("button", { name: "下一张照片" }).click();
+  await viewer.getByRole("button", { name: "更多操作" }).click();
+  assert.equal(new URL(await viewer.getByRole("link", { name: "下载" }).getAttribute("href"), page.url()).searchParams.get("path"), "/tmp/二.png");
 });

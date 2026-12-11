@@ -1,6 +1,7 @@
 // 普通聊天与 Bot 频道共用的消息/附件/步骤/输入框展示原语。
 import { h, starsLoader } from "../lib/dom.js";
 import { liveDuration, serverNow } from "../lib/time.js";
+import { renderAlbum } from "../lib/albums.js";
 import { openImageViewer } from "../lib/image-viewer.js";
 
 /** 普通图片预览：显式关闭按钮，支持缩放和拖动，保留下载入口。 */
@@ -47,20 +48,25 @@ export function renderFileCard(f, gone = false) {
  */
 export function renderAttachmentList(files, { align = "end" } = {}) {
   if (!files?.length) return null;
+  const photos = files.filter((f) => f.kind === "image");
+  const gallery = photos.map((f) => ({ src: uploadFileUrl(f), title: f.name, download: uploadFileUrl(f, true) }));
+  const attrs = { class: `msg-atts${align === "start" ? " align-start" : ""}` };
   return h(
-    "div",
-    { class: `msg-atts${align === "start" ? " align-start" : ""}` },
+    "div", attrs,
     files.map((f) => {
       if (typeof f === "string") {
         return h("span", { class: "att-file gone" }, h("span", { class: "att-meta" }, h("span", { class: "att-name" }, f)));
       }
       if (f.kind !== "image") return renderFileCard(f);
+      if (photos.length > 1) return f === photos[0] ? renderAlbum("", gallery) : null;
       const url = uploadFileUrl(f);
       const box = h("button", {
         type: "button",
         class: "att-img",
         title: f.name,
-        onclick: () => openLightbox(url, f.name, uploadFileUrl(f, true)),
+        onclick: () => openImageViewer(document.body, url, f.name, box, {
+          kind: "图片", download: uploadFileUrl(f, true),
+        }),
       });
       const img = h("img", { src: url, alt: f.name, loading: "lazy" });
       // 文件已经被清理：退回成「已删除」的文件卡片

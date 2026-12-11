@@ -21,7 +21,7 @@ export function renderMarkdown(text, opts) {
  * enhance(box, { final })：每块画好后再加工一下（比如把文件路径变成链接、完整相册块变成网格）。
  * 按块拼起来和整段解析的结果一样（marked 的 parser 本来就是逐块拼接的）。
  */
-export function patchMarkdown(div, text, { live = false, enhance, prepare, sanitizeOptions } = {}) {
+export function patchMarkdown(div, text, { live = false, enhance, prepare, sanitizeOptions, groupImages = false } = {}) {
   const tokens = marked.lexer(text ?? "");
   const links = JSON.stringify(tokens.links ?? {});
   // 引用式链接的定义可能在后面才出现（流式输出时地址还会一点点变长），会影响前面的块：定义变了就整个重画
@@ -32,8 +32,21 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
   }
   // HTML 块（<details>、<div align> 之类）的开闭标签常常不在同一块里，分开解析会被浏览器提前补上结束标签：
   // 从第一个 HTML 块起到结尾合成一块
-  const cut = tokens.findIndex((t) => t.type === "html");
-  const chunks = cut < 0 ? tokens.map((t) => [t]) : [...tokens.slice(0, cut).map((t) => [t]), tokens.slice(cut)];
+  const chunks = [];
+  for (let i = 0; i < tokens.length;) {
+    let end = i + 1;
+    if (tokens[i].type === "html") end = tokens.length;
+    else if (groupImages && imageParagraph(tokens[i])) {
+      // 空行分隔的纯图片段落也共用一个相册；文字、带链接的图片和列表仍保留各自的位置。
+      while (end < tokens.length) {
+        const next = tokens[end].type === "space" ? end + 1 : end;
+        if (!imageParagraph(tokens[next])) break;
+        end = next + 1;
+      }
+    }
+    chunks.push(tokens.slice(i, end));
+    i = end;
+  }
   const raws = chunks.map((c) => c.map((t) => t.raw).join(""));
   const blocks = (div._blocks ??= []);
   const last = chunks.length - 1;
@@ -69,6 +82,11 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
     offset += raws[i].length;
     blocks.push({ raw: raws[i], final, nodes, end: offset });
   }
+}
+
+function imageParagraph(token) {
+  return token?.type === "paragraph" && token.tokens.some((node) => node.type === "image") &&
+    token.tokens.every((node) => node.type === "image" || node.type === "br" || (node.type === "text" && !node.raw.trim()));
 }
 
 /** 链接新窗口打开；代码块加上语言 + 复制按钮的头，滚到附近了再高亮；```chart / ```mermaid 画成图 */

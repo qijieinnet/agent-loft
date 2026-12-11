@@ -5,7 +5,8 @@ import { h, icon, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { S } from "../state.js";
-import { mountAlbums } from "../lib/albums.js";
+import { openImageViewer } from "../lib/image-viewer.js";
+import { mountAlbums, renderAlbum } from "../lib/albums.js";
 import { csvDelimiter, parseCsv } from "../lib/csv.js";
 import { openWorkspaceFile } from "./workspace-entry.js";
 
@@ -82,10 +83,29 @@ function fileLink(key, p, ...children) {
   );
 }
 
+function replyPhoto(img, key) {
+  const raw = img.getAttribute("src");
+  const path = hrefPath(raw);
+  if (!path && !/^https?:\/\//i.test(raw)) return null;
+  const src = path ? fileUrl(key, path) : raw;
+  return { src, fallback: src, title: img.alt || path?.split(/[\\/]/).pop() || "图片",
+    detail: "", download: path ? fileUrl(key, path, "&download=1") : undefined };
+}
+
+function groupReplyPhotos(box, key) {
+  const images = box.querySelectorAll("img[src]");
+  if (images.length < 2 || box.textContent.trim()) return;
+  if (![...box.children].every((p) => p.tagName === "P" &&
+    [...p.children].every((el) => el.matches("img[src], br")))) return;
+  const gallery = [...images].map((img) => replyPhoto(img, key));
+  if (gallery.every(Boolean)) box.replaceChildren(renderAlbum("", gallery));
+}
+
 /** patchMarkdown 的 enhance：把一块回复里的文件路径（链接、行内代码、正文里的绝对路径、图片）变成能点开的 */
 export function linkReplyFiles(box, { final = true, convKey } = {}) {
   const key = convKey ?? S.current;
   if (!key) return;
+  groupReplyPhotos(box, key);
   mountAlbums(box, key, final);
   embedVisualizations(box, key);
   for (const a of box.querySelectorAll("a[href]")) {
@@ -100,15 +120,23 @@ export function linkReplyFiles(box, { final = true, convKey } = {}) {
     if (p) code.replaceWith(fileLink(key, p, code.cloneNode(true)));
   }
   for (const img of box.querySelectorAll("img[src]")) {
-    if (img.closest(".photo-album")) continue;
-    const p = hrefPath(img.getAttribute("src"));
-    if (!p) continue;
-    const alt = img.getAttribute("alt") || p.split("/").pop();
-    const pic = h("img", { src: fileUrl(key, p), alt, loading: "lazy" });
-    const link = fileLink(key, p, pic);
-    link.classList.add("file-img");
-    // 打不开（文件没了、不能看）：退回成一个文字链接，点了会说明原因
-    pic.onerror = () => link.replaceChildren(alt);
+    if (img.closest(".photo-album, .diagram")) continue;
+    const item = replyPhoto(img, key);
+    if (!item) continue;
+    const pic = h("img", { src: item.src, alt: item.title, loading: "lazy" });
+    if (img.closest("a")) {
+      img.replaceWith(pic);
+      continue;
+    }
+    const link = h("a", {
+      class: "file-link file-img", href: item.src, target: "_blank", rel: "noopener",
+      onclick: (e) => {
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        openImageViewer(link.closest(".md") || document.body, item.src, item.title, link, { kind: "图片", download: item.download });
+      },
+    }, pic);
+    pic.onerror = () => link.replaceChildren(item.title);
     img.replaceWith(link);
   }
   linkTextPaths(box, key);

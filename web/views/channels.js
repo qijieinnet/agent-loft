@@ -940,7 +940,7 @@ function patchChannelAi(entry) {
   const enhance = m.convKey ? (box, opts) => linkReplyFiles(box, { ...opts, convKey: m.convKey }) : undefined;
   if (m.text) {
     if (!v.body) v.body = h("div", { class: "md" });
-    patchMarkdown(v.body, m.text, { live: working, enhance });
+    patchMarkdown(v.body, m.text, { live: working, enhance, groupImages: !!enhance });
   } else {
     v.body = null;
   }

@@ -1691,23 +1691,11 @@ a.att-file:hover {
 }
 @supports (background: color-mix(in srgb, white 90%, transparent)) {
   .diagram-viewer { --viewer-surface: color-mix(in srgb, var(--bg) 92%, transparent); }
-  .diagram-viewer-controls, .diagram-viewer .viewer-prev, .diagram-viewer .viewer-next { backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+  .diagram-viewer-controls { backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
 }
 .diagram-viewer .viewer-original { width: 64px; border-radius: 999px; }
 .diagram-scale { font-size: 12px; font-variant-numeric: tabular-nums; }
 .viewer-divider { width: 1px; height: 18px; margin: 0 4px; background: var(--border); }
-.diagram-viewer .viewer-prev, .diagram-viewer .viewer-next {
-  position: absolute;
-  z-index: 2;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 40px;
-  height: 40px;
-  background: var(--viewer-surface);
-}
-.diagram-viewer .viewer-prev { left: max(16px, env(safe-area-inset-left)); }
-.diagram-viewer .viewer-next { right: max(16px, env(safe-area-inset-right)); }
-.viewer-next svg { transform: rotate(180deg); }
 .diagram-stage[data-loading="true"]::after {
   content: "";
   position: absolute;
@@ -1730,8 +1718,6 @@ a.att-file:hover {
   .diagram-viewer .viewer-original { width: 64px; }
   .diagram-stage { inset: 80px 12px 104px; }
   .diagram-viewer-controls { bottom: max(20px, env(safe-area-inset-bottom)); padding: 4px; gap: 0; }
-  .diagram-viewer .viewer-prev { left: 8px; }
-  .diagram-viewer .viewer-next { right: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .diagram-viewer[open], .diagram-stage[data-loading="true"]::after { animation: none; }
