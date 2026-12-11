@@ -2,7 +2,6 @@
 // in interactively. Only the human credential prompt is replaced in this test.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
@@ -36,6 +35,11 @@ try {
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ web: { port }, workspaceRoot: home, agents: { codex: { enabled: false }, claude: { enabled: false } } }));
   const sid = ps(pw + "\n(New-LocalUser -Name " + q(user) + " -Password $secret).SID.Value", password);
   created = true;
+  // The runner's checkout is private to its build account. This fixture
+  // represents files installed by the task owner in a normal user profile.
+  execFileSync("icacls.exe", [path.dirname(node), "/grant", "*" + sid + ":(OI)(CI)RX"]);
+  execFileSync("icacls.exe", [path.resolve(path.dirname(entry), "../../.."), "/grant", "*" + sid + ":(OI)(CI)RX"]);
+  execFileSync("icacls.exe", [dir, "/grant", "*" + sid + ":(OI)(CI)RX"]);
   execFileSync("icacls.exe", [home, "/grant", "*" + sid + ":(OI)(CI)M"]);
   const creds = "function Get-Credential { param($UserName, $Message) [PSCredential]::new($UserName, $secret) }";
   ps([pw, creds, registrationScript({ home, node, host, entry, port, sid })].join("\n"), password);
@@ -44,17 +48,19 @@ try {
   assert.match(policy, /^Password,Limited,MSFT_TaskBootTrigger,PT0S$/);
   assert.equal(ps("Get-NetFirewallRule -Name " + q(name) + " | Select-Object -ExpandProperty Profile"), "Private");
 
-  const lan = Object.values(os.networkInterfaces()).flat().find(a => a?.family === "IPv4" && !a.internal).address;
+  const lan = ps("$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1; (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex | Select-Object -First 1).IPAddress");
   const url = `http://${lan}:${port}`;
   async function waitForWeb() {
-    for (let i = 0; i < 90; i++) {
+    const until = Date.now() + 60_000;
+    while (Date.now() < until) {
       try {
         const r = await fetch(url + "/api/me", { signal: AbortSignal.timeout(1500) });
         if (r.ok) return await r.json();
       } catch { /* startup */ }
-      await delay(1000);
+      await delay(500);
     }
-    throw new Error("Windows batch-logon server did not listen on the LAN interface");
+    const loopback = await fetch(`http://127.0.0.1:${port}/api/me`, { signal: AbortSignal.timeout(2000) }).then(r => r.status).catch(() => "offline");
+    throw new Error("LAN endpoint unavailable. Loopback: " + loopback);
   }
   assert.equal((await waitForWeb()).needsSetup, true);
   const token = fs.readFileSync(path.join(home, "data/web-setup-token"), "utf8").trim();
@@ -69,6 +75,14 @@ try {
   assert.doesNotMatch(fs.readFileSync(path.join(home, "logs/err.log"), "utf8"), /工具通道出错/);
   console.log("Boot trigger, noninteractive account, scoped firewall, LAN setup, graceful restart and stop passed.");
 } catch (err) {
+  if (registered) console.error(ps(`
+$t = Get-ScheduledTask -TaskName ${q(name)}
+$i = Get-ScheduledTaskInfo -InputObject $t
+"Task state $($t.State); result 0x$($i.LastTaskResult.ToString('X')); working directory $($t.Actions[0].WorkingDirectory)"
+Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+  Where-Object { $_.Message -like ('*' + ${q(name)} + '*') } | Select-Object -First 6 -ExpandProperty Message
+`));
+  console.error("Host registration file exists:", fs.existsSync(path.join(home, "run/windows-host.json")));
   for (const f of ["out.log","err.log"]) {
     const log = path.join(home, "logs", f);
     if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8").split("\n").filter(line => !/设置码|setup.token|密码|password/i.test(line)).slice(-16).join("\n"));

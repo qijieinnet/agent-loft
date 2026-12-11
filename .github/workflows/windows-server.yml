@@ -34,10 +34,12 @@ jobs:
         shell: pwsh
         run: |
           $bundle = Resolve-Path desktop/dist/win-unpacked/resources/windows-server
-          $node = Join-Path $bundle 'runtime/node.exe'
+          $runtime = Join-Path $env:ProgramData 'Agent Loft CI Runtime'
+          Copy-Item "$bundle/runtime" $runtime -Recurse
+          $node = Join-Path $runtime 'node.exe'
           $prefix = Join-Path $env:ProgramData 'Agent Loft CI Server'
-          $env:Path = (Join-Path $bundle 'runtime') + ';' + $env:Path
-          & $node "$bundle/runtime/node_modules/npm/bin/npm-cli.js" install -g --prefix $prefix "$bundle/agent-loft.tgz" --no-fund --no-audit
+          $env:Path = $runtime + ';' + $env:Path
+          & $node "$runtime/node_modules/npm/bin/npm-cli.js" install -g --prefix $prefix "$bundle/agent-loft.tgz" --no-fund --no-audit
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $node scripts/windows-server-smoke.mjs "$prefix/node_modules/agent-loft/bin/cli.js"
           exit $LASTEXITCODE
