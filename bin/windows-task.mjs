@@ -69,7 +69,8 @@ try {
   $task.SetSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;$($sid.Value))", 0)
   New-NetFirewallRule -Name $name -DisplayName "Agent Loft ($name)" -Direction Inbound -Program ${psLiteral(node)} -Protocol TCP -LocalPort ${port} -RemoteAddress LocalSubnet -Profile Private -Action Allow | Out-Null
   $rule = $true
-  Start-ScheduledTask -TaskName $name -TaskPath '\\'
+  $running = $task.Run($null)
+  if (!$running) { throw 'Windows did not start the task. Verify the account password and its batch logon right.' }
 } catch {
   if ($registered) { Unregister-ScheduledTask -TaskName $name -TaskPath '\\' -Confirm:$false }
   if ($rule) { Remove-NetFirewallRule -Name $name }

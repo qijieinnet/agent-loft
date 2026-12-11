@@ -31,10 +31,12 @@ const pw = '$secret = ConvertTo-SecureString ([Console]::In.ReadToEnd()) -AsPlai
 let created = false;
 let registered = false;
 try {
+  execFileSync("wevtutil.exe", ["sl", "Microsoft-Windows-TaskScheduler/Operational", "/e:true"]);
   fs.mkdirSync(home);
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ web: { port }, workspaceRoot: home, agents: { codex: { enabled: false }, claude: { enabled: false } } }));
   const sid = ps(pw + "\n(New-LocalUser -Name " + q(user) + " -Password $secret).SID.Value", password);
   created = true;
+  ps("Add-LocalGroupMember -SID S-1-5-32-545 -Member " + q(user));
   // The runner's checkout is private to its build account. This fixture
   // represents files installed by the task owner in a normal user profile.
   execFileSync("icacls.exe", [path.dirname(node), "/grant", "*" + sid + ":(OI)(CI)RX"]);
@@ -75,13 +77,16 @@ try {
   assert.doesNotMatch(fs.readFileSync(path.join(home, "logs/err.log"), "utf8"), /工具通道出错/);
   console.log("Boot trigger, noninteractive account, scoped firewall, LAN setup, graceful restart and stop passed.");
 } catch (err) {
-  if (registered) console.error(ps(`
+  if (registered) try { console.error(ps(`
 $t = Get-ScheduledTask -TaskName ${q(name)}
 $i = Get-ScheduledTaskInfo -InputObject $t
 "Task state $($t.State); result 0x$($i.LastTaskResult.ToString('X')); working directory $($t.Actions[0].WorkingDirectory)"
 Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
-  Where-Object { $_.Message -like ('*' + ${q(name)} + '*') } | Select-Object -First 6 -ExpandProperty Message
-`));
+  Where-Object { $_.Message -like ('*' + ${q(name)} + '*') } | Select-Object -First 10 -ExpandProperty Message
+Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+  Where-Object { $_.Properties[5].Value -eq ${q(user)} } | ForEach-Object { "Failed logon: $($_.Properties[7].Value) $($_.Properties[9].Value)" }
+exit 0
+`)); } catch (diag) { console.error(diag.stdout || "Scheduler diagnostics unavailable"); }
   console.error("Host registration file exists:", fs.existsSync(path.join(home, "run/windows-host.json")));
   for (const f of ["out.log","err.log"]) {
     const log = path.join(home, "logs", f);
