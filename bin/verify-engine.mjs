@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 const [, , root, engine] = process.argv;
 const require = createRequire(import.meta.url);
 async function check(name, methods) {
-  const dir = path.join(root, "node_modules", name);
+  const dir = path.resolve(root, "node_modules", name);
   const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
   const entry = path.join(dir, pkg.main);
   const sdk = engine === "claude" ? require(entry) : await import(pathToFileURL(entry).href);

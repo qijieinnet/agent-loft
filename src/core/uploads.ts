@@ -22,11 +22,16 @@ export function ensureUploadsDir(key: string): string {
 
 /** 去掉路径分隔符和控制字符，防止文件名把文件写到目录外面去。 */
 export function safeName(name: string): string {
-  const cleaned = path
+  let cleaned = path
     .basename(name)
     .replace(/[\u0000-\u001f/\\]/g, "_")
     .trim();
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned.slice(0, 120) : "file";
+  cleaned = cleaned.slice(0, 120);
+  if (process.platform === "win32") {
+    cleaned = cleaned.replace(/[<>:"|?*]/g, "_").replace(/[. ]+$/, "");
+    if (/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i.test(cleaned)) cleaned = "_" + cleaned;
+  }
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "file";
 }
 
 /** 按文件头判断类型。飞书给的图片没有文件名，扩展名只能靠这个。 */

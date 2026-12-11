@@ -10,7 +10,7 @@ switch (action) {
     if (taskInstalled(home)) { startTask(home); break; }
     const config = path.join(home, "config.json");
     const port = fs.existsSync(config) ? (JSON.parse(fs.readFileSync(config, "utf8")).web?.port ?? 8800) : 8800;
-    registerTask({ home, entry, node: process.execPath, host: fileURLToPath(new URL("./windows-host.mjs", import.meta.url)), port });
+    await registerTask({ home, entry, node: process.execPath, host: fileURLToPath(new URL("./windows-host.mjs", import.meta.url)), port });
     console.log("Windows 启动任务已注册。日志：" + path.join(home, "logs"));
     break;
   }
@@ -22,7 +22,7 @@ switch (action) {
     break;
   case "uninstall":
     await controlHost(home, "stop");
-    unregisterTask(home);
+    await unregisterTask(home);
     break;
   case "status":
     console.log(taskInstalled(home) ? "已注册 Windows 开机启动任务" : "没有注册 Windows 开机启动任务");

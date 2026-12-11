@@ -55,7 +55,7 @@ export async function restart(home) {
 export const stop = home => controlHost(home, "stop");
 export async function uninstall(home) {
   await stop(home);
-  unregisterTask(home);
+  await unregisterTask(home);
 }
 
 export function login(agent, sdkClaude, home) {

@@ -54,7 +54,7 @@ export function systemState() {
     local: state.local,
     localBusy: state.localBusy,
     localError: state.localError,
-    /** 这个平台不能一键安装 / 重启 / 停止本机服务端的原因（Windows），能的话是 null */
+    /** 这个平台不能一键安装 / 重启 / 停止本机服务端的原因，能的话是 null */
     localUnsupported: localUnsupported(),
     update: state.update,
     selfUpdateProblem: canSelfUpdate(),
@@ -152,7 +152,7 @@ export const local = {
   },
 };
 
-// ---------- Agent 登录（只在本机，打开终端；Windows 上不支持） ----------
+// ---------- Agent 登录（只在本机，打开终端） ----------
 
 /**
  * 在「终端」里登录。命令写死在这里，不执行服务器传来的命令；唯一用到的服务器数据是 SDK 自带的

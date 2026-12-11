@@ -34,3 +34,11 @@ test("resolveUploadFile 只放行上传目录里的文件", () => {
   assert.equal(resolveUploadFile("/etc/passwd"), undefined);
   assert.equal(resolveUploadFile(path.dirname(a.path)), undefined);
 });
+
+test("Windows 附件名可以实际落盘", { skip: process.platform !== "win32" }, () => {
+  for (const name of ["NUL.txt", "管道|报告?.txt", "notes.txt:stream", "名字. "]) {
+    const a = saveBuffer({ key: "win", data: Buffer.from(name), name });
+    assert.equal(fs.readFileSync(a.path, "utf8"), name);
+    assert.equal(resolveUploadFile(a.path), fs.realpathSync(a.path));
+  }
+});

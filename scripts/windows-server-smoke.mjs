@@ -8,13 +8,13 @@ import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { powershell, encoded, psLiteral as q, registrationScript, removalScript, taskName } from "../bin/windows-task.mjs";
+import { powershell, encoded, systemModules, psLiteral as q, registrationScript, removalScript, taskName } from "../bin/windows-task.mjs";
 import { controlHost } from "../bin/windows-host.mjs";
 
 if (process.platform !== "win32") throw new Error("Requires Windows");
 function ps(script, input) {
-  return execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-    encoded("$ErrorActionPreference='Stop'\n" + script)], { encoding: "utf8", input, windowsHide: true }).trim();
+  return execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand",
+    encoded(systemModules + "$ErrorActionPreference='Stop'\n" + script)], { encoding: "utf8", input, windowsHide: true }).trim();
 }
 const user = "LoftCI" + randomUUID().slice(0, 8);
 const password = randomUUID() + "aB!";

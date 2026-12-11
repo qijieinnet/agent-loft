@@ -2,7 +2,7 @@
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*album[ \t]*\r?\n([\s\S]*?)\r?\n {0,3}\1[ \t]*$/gim;
 type Photo = { src: string; preview?: string; name?: string; date?: string; caption?: string };
 type Album = { title?: string; total: number; items: Photo[] };
-const localPath = (p: unknown): p is string => typeof p === "string" && p.startsWith("/") && !p.startsWith("//") && !/[\0\r\n]/.test(p);
+const localPath = (p: unknown): p is string => typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || (p.startsWith("/") && !p.startsWith("//"))) && !/[\0\r\n]/.test(p);
 const str = (v: unknown): string | undefined => typeof v === "string" ? v : undefined;
 
 function parseAlbum(json: string): Album | undefined {

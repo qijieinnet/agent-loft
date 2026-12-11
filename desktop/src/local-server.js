@@ -21,7 +21,7 @@ const serviceFile = MAC
   : path.join(os.homedir(), ".config/systemd/user", `${UNIT}.service`);
 const uid = process.getuid?.() ?? 0;
 
-/** 这个平台上不能一键安装 / 重启 / 停止本机服务端的原因；能的话是 null */
+/** 这个平台上不能管理本机服务端的原因；能的话是 null */
 export function localUnsupported() {
   return MAC || LINUX || win ? null : "此平台不支持安装本机服务端";
 }

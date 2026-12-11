@@ -8,6 +8,8 @@ on:
       - 'desktop/src/windows-server.js'
       - 'desktop/scripts/windows-bundle.mjs'
       - 'scripts/windows-server-smoke.mjs'
+      - 'src/agents/codex/executable.ts'
+      - 'test/windows-engine.test.ts'
 jobs:
   native:
     runs-on: windows-latest
@@ -38,6 +40,20 @@ jobs:
           & $node "$bundle/runtime/node_modules/npm/bin/npm-cli.js" install -g --prefix $prefix "$bundle/agent-loft.tgz" --no-fund --no-audit
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $node scripts/windows-server-smoke.mjs "$prefix/node_modules/agent-loft/bin/cli.js"
+          exit $LASTEXITCODE
+      - name: Exercise the Windows MCP pipe and the native engine entry points
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:LOFT_TEST_CODEX_PREFIX = Join-Path $env:RUNNER_TEMP 'Loft Codex'
+          npm install -g --prefix $env:LOFT_TEST_CODEX_PREFIX @openai/codex --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node bin/verify-engine.mjs . claude
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --import tsx --test --test-timeout=60000 test/windows-engine.test.ts test/uploads.test.ts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --import tsx --test --test-timeout=60000 --test-name-pattern="MCP" test/tasks.test.ts
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7
         with:

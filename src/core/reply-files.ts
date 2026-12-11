@@ -36,10 +36,15 @@ function sensitiveName(name: string): boolean {
 }
 
 function within(file: string, dir: string): boolean {
+  if (process.platform === "win32") {
+    file = file.toLowerCase();
+    dir = dir.toLowerCase();
+  }
   return file === dir || file.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
 }
 
 export function isSensitivePath(file: string): boolean {
+  if (process.platform === "win32" && (!/^[a-z]:[\\/]/i.test(file) || file.slice(2).includes(":"))) return true;
   const parts = file.split(path.sep);
   // 不分大小写的文件系统（macOS、Windows）上 .SSH 就是 .ssh
   if (parts.some((p) => SENSITIVE_DIRS.has(p.toLowerCase()))) return true;

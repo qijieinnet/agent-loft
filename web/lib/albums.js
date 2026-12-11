@@ -4,7 +4,7 @@ import { openImageViewer } from "./image-viewer.js";
 // 相册只接收本地文件路径，沿用会话文件接口的授权、敏感路径检查；不接收远程地址或 HTML。
 const MAX_ITEMS = 200;
 const fileUrl = (key, path) => `/api/conversations/${encodeURIComponent(key)}/file?path=${encodeURIComponent(path)}`;
-const localPath = (p) => typeof p === "string" && p.startsWith("/") && !p.startsWith("//") && !/[\0\r\n]/.test(p);
+const localPath = (p) => typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || (p.startsWith("/") && !p.startsWith("//"))) && !/[\0\r\n]/.test(p);
 const text = (v) => typeof v === "string" ? v : "";
 
 function parseAlbum(source) {

@@ -1,7 +1,7 @@
 // Windows Task Scheduler runs the server at boot using the installing user's
 // batch logon token. Only registration and the LAN firewall rule need elevation.
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import path from "node:path";
 
 const system32 = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32");
@@ -22,19 +22,26 @@ export function startTask(home) {
   execFileSync(scheduler, ["/Run", "/TN", taskName(home)], { windowsHide: true });
 }
 
-function elevated(script) {
-  const inner = encoded("$ErrorActionPreference='Stop'\ntry {\n" + script +
+// Ignore module search paths inherited from PowerShell 7, third-party tools or
+// the user's profile, including in the elevated registration process.
+export const systemModules = "$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')\n";
+
+async function elevated(script) {
+  const inner = encoded(systemModules + "$ErrorActionPreference='Stop'\ntry {\n" + script +
     "\n} catch { Write-Host $_ -ForegroundColor Red; if ([Environment]::UserInteractive) { Read-Host 'Press Enter to close' }; exit 1 }");
   // The payload is fixed before UAC. Password entry occurs only in the
   // elevated Windows credential prompt and never in process arguments/files.
-  const launch = "$ErrorActionPreference='Stop'; $p=Start-Process -Verb RunAs -Wait -PassThru " +
-    "-FilePath " + psLiteral(powershell) + " -ArgumentList '-NoLogo','-NoProfile','-EncodedCommand','" + inner + "'; exit $p.ExitCode";
-  execFileSync(powershell, ["-NoLogo", "-NoProfile", "-EncodedCommand", encoded(launch)], { windowsHide: true });
+  const launch = systemModules + "$ErrorActionPreference='Stop'; $p=Start-Process -Verb RunAs -Wait -PassThru " +
+    "-FilePath " + psLiteral(powershell) + " -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','RemoteSigned','-EncodedCommand','" + inner + "'; exit $p.ExitCode";
+  await new Promise((resolve, reject) => {
+    execFile(powershell, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encoded(launch)],
+      { windowsHide: true }, err => err ? reject(new Error("Windows 授权或任务注册操作未完成，请查看 Windows 提示后重试。")) : resolve());
+  });
 }
 
 export function registerTask(options) {
   const sid = execFileSync(powershell, ["-NoProfile", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], { encoding: "utf8", windowsHide: true }).trim();
-  elevated(registrationScript({ ...options, sid }));
+  return elevated(registrationScript({ ...options, sid }));
 }
 
 export function registrationScript({ home, node, host, entry, port, sid }) {
@@ -72,7 +79,7 @@ try {
 }
 
 export function unregisterTask(home) {
-  elevated(removalScript(home));
+  return elevated(removalScript(home));
 }
 
 export function removalScript(home) {

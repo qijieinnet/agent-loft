@@ -34,8 +34,12 @@ async function tryRelease(store: string, pending: Release): Promise<boolean> {
   let stopping = false;
   let failure = "新版进程在验证前退出";
   function stopChild(signal: NodeJS.Signals) {
-    if (process.platform === "win32" && child.connected) child.send({ type: "loft-shutdown" }, () => {});
-    else child.kill(signal);
+    if (process.platform === "win32" && child.connected) {
+      child.send({ type: "loft-shutdown" }, () => {});
+      const force = setTimeout(() => child.kill("SIGKILL"), 12_000);
+      force.unref();
+      child.once("close", () => clearTimeout(force));
+    } else child.kill(signal);
   }
   const stop = (signal: NodeJS.Signals) => { stopping = true; stopChild(signal); };
   process.on("SIGINT", stop);
