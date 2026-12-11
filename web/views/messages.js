@@ -1,5 +1,6 @@
 import { fill, h, icon, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
+import { NEW_DRAFT, conversationDraftKey } from "../lib/drafts.js";
 import { serverNow, setServerTime } from "../lib/time.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { S, setContentHash, ui } from "../state.js";
@@ -7,7 +8,7 @@ import { WS } from "../lib/ws.js";
 import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
 import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
 import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
-import { renderChips, setBusy, updateSendBtn } from "./composer.js";
+import { replaceComposerUploads, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
 import { renderScheduled } from "./schedule.js";
 import { changeCwd, doAction, forkConversation } from "./conv-actions.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -150,7 +151,6 @@ export function newDraft({ inheritLatest = false, cwd = null } = {}) {
   S.items = [];
   S.turnAi = null;
   turnStartAt = null;
-  S.uploads = [];
   S.pinNext = false;
   ui.pinEl = null;
   ui.follow = true;
@@ -161,7 +161,7 @@ export function newDraft({ inheritLatest = false, cwd = null } = {}) {
   WS.presence();
   renderTopbar();
   renderEmpty();
-  renderChips();
+  switchComposerDraft(NEW_DRAFT);
   renderSidebar();
   scheduleNav();
   if (!isTouch) ui.input?.focus();
@@ -184,11 +184,11 @@ export function renderEmpty() {
   const fillPrompt = (text) => {
     if (!ui.input) return;
     ui.input.value = text;
-    ui.input.dispatchEvent(new Event("input"));
     ui.input.focus();
     // 填空题（___）：把光标放到空上
     const blank = text.indexOf("___");
     if (blank >= 0) ui.input.setSelectionRange(blank, blank + 3);
+    ui.input.dispatchEvent(new Event("input"));
   };
   fill(ui.msgInner,
     h(
@@ -233,12 +233,11 @@ export async function openConversation(key) {
   S.items = [];
   S.turnAi = null;
   turnStartAt = null;
-  S.uploads = [];
   S.pinNext = false;
   ui.pinEl = null;
   ui.follow = true;
   setTodos(null);
-  renderChips();
+  switchComposerDraft(conversationDraftKey(key));
   renderScheduled();
   setContentHash(`#${encodeURIComponent(key)}`);
   WS.presence();
@@ -577,18 +576,16 @@ async function editUserMessage(item, queued, button) {
       confirmText: "确认回退",
       danger: true,
     });
-    if (!sure || S.current !== key) return;
+    if (!sure || S.view || S.current !== key) return;
     const result = await api(`/api/conversations/${encodeURIComponent(key)}/${queued ? "cancel-queued" : "rewind"}`, {
       method: "POST",
       body: { id: item.id, anchor: item.anchor, sessionId },
     });
-    if (S.current !== key) return;
+    if (S.view || S.current !== key) return;
     if (!queued && !result.queued) await openConversation(key);
-    if (S.current !== key) return;
-    for (const upload of S.uploads) if (upload.url) URL.revokeObjectURL(upload.url);
-    S.uploads = result.draft.uploads;
+    if (S.view || S.current !== key) return;
+    replaceComposerUploads(result.draft.uploads);
     ui.input.value = result.draft.text;
-    renderChips();
     ui.input.dispatchEvent(new Event("input", { bubbles: true }));
     ui.input.focus();
     if (result.draft.missing) toast("部分附件已被清理，请重新添加");
@@ -740,7 +737,7 @@ function renderAiActions(item, body) {
   if (!item.done || item.segment || !(body || item.footer)) return null;
   const key = S.current;
   const fork = item.anchor && S.convs.get(key)?.canFork ? () => forkConversation(item.anchor, key) : null;
-  return renderReplyActions(body, item.at, item.footer, fork);
+  return renderReplyActions(body, item.at, item.footer, { fork });
 }
 
 /**
@@ -772,12 +769,8 @@ export function applyEvent(env) {
     }
     case "history_reset": {
       if (S.editingMessage === env.key) return;
-      const uploads = S.uploads;
-      void openConversation(env.key).then(() => {
-        if (S.current !== env.key) return;
-        S.uploads = uploads;
-        renderChips();
-      });
+      // 重载原会话会保留输入框及附件，历史请求完成时无需再写回旧的附件数组。
+      void openConversation(env.key);
       return;
     }
     case "user": {

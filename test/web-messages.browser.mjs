@@ -7,6 +7,7 @@ import fs from "node:fs/promises";
 const { chromium } = await import(process.env.AGENT_LOFT_PLAYWRIGHT || "playwright-core");
 const root = new URL("../", import.meta.url);
 const conv = { key: "web:1", channel: "web", channelId: "1", agent: "claude", title: "Test", cwd: "/tmp", activeAt: 1, busy: false, canRewind: true };
+const otherConv = { ...conv, key: "web:2", channelId: "2", title: "Other" };
 const vendor = {
   "/vendor/marked.js": "node_modules/marked/lib/marked.esm.js",
   "/vendor/purify.js": "node_modules/dompurify/dist/purify.es.mjs",
@@ -18,7 +19,7 @@ const vendor = {
 };
 const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
 
-async function fixture(t, viewport) {
+async function fixture(t, viewport, { drafts = false } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
@@ -38,10 +39,15 @@ async function fixture(t, viewport) {
       let data = { ok: true };
       if (url.pathname === "/api/me") data = { authed: true, user: { id: "u1", role: "admin" } };
       if (url.pathname === "/api/bootstrap") data = {
-        user: { id: "u1", role: "admin" }, agents: [], bots: [], pending: [], conversations: [conv],
+        user: { id: "u1", role: "admin" },
+        agents: drafts ? [{ id: "claude", enabled: true, available: true }] : [],
+        bots: [], pending: [], conversations: drafts ? [conv, otherConv] : [conv],
         workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
       };
-      if (url.pathname.endsWith("/history")) data = { info: conv, allowedAgents: [], messages: [], live: [], pending: [], seq: 0 };
+      if (url.pathname.endsWith("/history")) {
+        const info = decodeURIComponent(url.pathname.split("/")[3]) === otherConv.key ? otherConv : conv;
+        data = { info, allowedAgents: [], messages: [], live: [], pending: [], seq: 0 };
+      }
       return route.fulfill({ json: data });
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
@@ -60,6 +66,7 @@ async function fixture(t, viewport) {
   });
   await page.goto("https://host.example.test/#web%3A1");
   await page.waitForFunction(() => window.booted && window.S.current === "web:1" && window.ui.msgInner.querySelector(".empty"));
+  if (drafts) return page;
   await page.evaluate(() => {
     window.emit = (ev) => window.messages.applyEvent({ key: window.S.current, seq: (window.S.seq.get(window.S.current) ?? 0) + 1, ts: Date.now(), ev });
     window.send = (id, queued = false) => {
@@ -78,6 +85,186 @@ async function fixture(t, viewport) {
   await page.waitForTimeout(600);
   return page;
 }
+
+test("普通会话草稿保存选区，重载和上传回调只更新原会话", { timeout: 60000 }, async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const uploadStarted = Promise.withResolvers();
+  await page.route("**/api/conversations/web%3A1/upload?*", async (route) => {
+    uploadStarted.resolve();
+    await release.promise;
+    return route.fulfill({ json: { id: "upload-a", kind: "image", name: "draft.png" } });
+  });
+  const input = page.locator(".composer textarea");
+  const row = page.locator('.conv-item[data-key="web:1"]').first();
+  await input.fill("第一行草稿\n第二行草稿");
+  await input.evaluate((el) => el.setSelectionRange(2, 4));
+  await page.locator(".composer input[type=file]").setInputFiles({ name: "draft.png", mimeType: "image/png", buffer: Buffer.from("image") });
+  await uploadStarted.promise;
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  assert.equal(await input.inputValue(), "第一行草稿\n第二行草稿");
+  assert.equal(await page.locator(".chip-img.uploading").count(), 1);
+  await page.evaluate(() => window.messages.openConversation("web:2"));
+  assert.equal(await input.inputValue(), "");
+  await input.fill("另一条草稿");
+  await row.locator(".draft-pill").waitFor();
+  assert.match(await row.getAttribute("title"), /草稿：第一行草稿$/);
+  release.resolve();
+  await page.waitForFunction(async () => (await import("/views/drafts.js")).drafts.getUploads("conv:web:1")[0]?.id === "upload-a");
+  assert.equal(await page.locator(".composer .chip-img").count(), 0);
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  assert.deepEqual(await input.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["第一行草稿\n第二行草稿", 2, 4]);
+  assert.match(await page.locator(".chip-img img").getAttribute("src"), /^blob:/);
+  await page.reload();
+  await page.waitForFunction(() => window.booted);
+  assert.deepEqual(await input.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["第一行草稿\n第二行草稿", 2, 4]);
+  assert.equal(await page.locator(".composer .chip-img").count(), 0);
+});
+
+test("新会话创建期间切走时迁移原草稿，发送确认保留另一条会话的输入", { timeout: 60000 }, async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  const created = { ...conv, key: "web:created", channelId: "created" };
+  const creating = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  await page.route("**/api/conversations", async (route) => {
+    creating.resolve();
+    await release.promise;
+    return route.fulfill({ json: created });
+  });
+  await page.route("**/api/conversations/web%3Acreated/history?*", (route) =>
+    route.fulfill({ json: { info: created, allowedAgents: [], messages: [], live: [], pending: [], seq: 0 } }));
+  await page.route("**/api/conversations/web%3Acreated/attach", (route) =>
+    route.fulfill({ json: { uploads: [{ id: "from-library", name: "资料.txt", kind: "file" }] } }));
+  const input = page.locator(".composer textarea");
+  await page.evaluate(() => window.messages.newDraft());
+  await input.fill("随新会话迁移");
+  await page.evaluate(async () => {
+    const composer = await import("/views/composer.js");
+    window.attached = composer.attachLibraryFiles(["library-file"]);
+  });
+  await creating.promise;
+  await page.evaluate(() => window.messages.openConversation("web:2"));
+  await input.fill("当前会话输入");
+  release.resolve();
+  await page.evaluate(() => window.attached);
+  assert.equal(await input.inputValue(), "当前会话输入");
+  assert.equal(await page.locator(".composer .chip").count(), 0);
+  await page.evaluate(() => window.messages.newDraft());
+  assert.equal(await input.inputValue(), "");
+  await page.evaluate(() => window.messages.openConversation("web:created"));
+  assert.equal(await input.inputValue(), "随新会话迁移");
+  await page.locator(".composer .chip").getByText("资料.txt").waitFor();
+
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    WS.request = (payload) => new Promise((resolve) => {
+      window.sentDraft = payload;
+      window.ackDraft = () => resolve({});
+    });
+  });
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.waitForFunction(() => window.sentDraft);
+  assert.deepEqual(await page.evaluate(() => window.sentDraft), {
+    t: "send", key: "web:created", text: "随新会话迁移", uploads: ["from-library"],
+  });
+  await page.evaluate(() => window.messages.openConversation("web:2"));
+  assert.equal(await input.getAttribute("readonly"), null);
+  await page.evaluate(() => window.ackDraft());
+  assert.equal(await input.inputValue(), "当前会话输入");
+  await page.evaluate(() => window.messages.openConversation("web:created"));
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await page.locator(".composer .chip").count(), 0);
+});
+
+test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离", { timeout: 60000 }, async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  const id = "channel-1";
+  const bots = [{ botId: "b1", name: "成员一" }, { botId: "b2", name: "成员二" }];
+  const channel = { id, name: "测试频道", isOwner: true, bots, botCount: 2, latestSeq: 0, unreadCount: 3 };
+  let deleted = false;
+  await page.route("**/api/channels", (route) => route.fulfill({ json: { channels: deleted ? [] : [channel] } }));
+  const message = { id: "ref", authorKind: "user", authorName: "发言者", text: "原消息", status: "done", createdAt: 1 };
+  await page.route(`**/api/channels/${id}`, (route) => {
+    if (route.request().method() === "DELETE") {
+      deleted = true;
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({ json: { channel, messages: [message], pending: [] } });
+  });
+  const releaseUpload = Promise.withResolvers();
+  const releaseSend = Promise.withResolvers();
+  t.after(() => { releaseUpload.resolve(); releaseSend.resolve(); });
+  const uploading = Promise.withResolvers();
+  const sending = Promise.withResolvers();
+  await page.route(`**/api/channels/${id}/upload?*`, async (route) => {
+    uploading.resolve();
+    await releaseUpload.promise;
+    return route.fulfill({ json: { id: "image-a", kind: "image", name: "channel.png" } });
+  });
+  await page.route(`**/api/channels/${id}/messages`, async (route) => {
+    sending.resolve(route.request().postDataJSON());
+    await releaseSend.promise;
+    return route.fulfill({ json: {} });
+  });
+  const open = () => page.evaluate(async (id) => (await import("/views/channels.js")).openChannel(id), id);
+  const convInput = page.locator(".main > .composer-wrap textarea");
+  const channelInput = page.locator(".ch-composer textarea");
+  await page.evaluate(() => window.messages.newDraft());
+  await convInput.fill("保留新对话草稿");
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  await convInput.fill("普通会话里写的内容");
+  await open();
+  assert.equal(await channelInput.inputValue(), "");
+  await page.getByText("原消息", { exact: true }).hover();
+  await page.getByRole("button", { name: "引用回复" }).click();
+  await page.getByRole("button", { name: "@成员一", exact: true }).click();
+  await page.getByRole("button", { name: "@成员二", exact: true }).click();
+  await channelInput.fill("频道里写的内容");
+  await channelInput.evaluate((el) => el.setSelectionRange(2, 4));
+  await page.locator(".ch-composer input[type=file]").setInputFiles({ name: "channel.png", mimeType: "image/png", buffer: Buffer.from("image") });
+  await uploading.promise;
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  assert.equal(await convInput.inputValue(), "普通会话里写的内容");
+  const row = page.locator(`.ch-side-item[data-channel-id="${id}"]`);
+  await row.locator(".draft-pill").waitFor();
+  await row.locator(".ch-unread-pill").waitFor();
+  releaseUpload.resolve();
+  await page.waitForFunction(async () => (await import("/views/drafts.js")).drafts.getUploads("channel:channel-1")[0]?.id === "image-a");
+  await open();
+  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["频道里写的内容", 2, 4]);
+  assert.match(await page.locator(".ch-reply-bar-text").textContent(), /发言者：原消息/);
+  assert.equal(await page.locator(".ch-composer .chip-img").count(), 1);
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    for (const version of ["1.0", "1.1"]) {
+      WS.sock.onmessage({ data: JSON.stringify({ t: "hello", epoch: "test", version }) });
+    }
+  });
+  await page.getByRole("button", { name: "服务端已升级到 1.1，点这里刷新页面" }).waitFor();
+  assert.equal(await channelInput.inputValue(), "频道里写的内容");
+  bots.pop();
+  await page.reload();
+  await page.waitForFunction(() => window.booted);
+  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["频道里写的内容", 2, 4]);
+  assert.match(await page.locator(".ch-reply-bar-text").textContent(), /发言者：原消息/);
+  assert.equal(await page.locator(".ch-composer .chip-img").count(), 0);
+  await page.locator(".ch-composer .send-btn").click();
+  assert.deepEqual(await sending.promise, { text: "频道里写的内容", uploads: [], replyToId: "ref", targetBotIds: ["b1"] });
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  releaseSend.resolve();
+  await page.waitForFunction(async () => !(await import("/views/drafts.js")).drafts.hasDraft("channel:channel-1"));
+  assert.equal(await convInput.inputValue(), "普通会话里写的内容");
+  await open();
+  await channelInput.fill("随频道删除的内容");
+  await row.click({ button: "right" });
+  await page.getByRole("button", { name: "删除频道…", exact: true }).click();
+  await page.getByRole("button", { name: "删除", exact: true }).click();
+  await page.waitForURL("**/#new");
+  assert.equal(await convInput.inputValue(), "保留新对话草稿");
+  assert.equal(await page.evaluate(async () => (await import("/views/drafts.js")).drafts.hasDraft("channel:channel-1")), false);
+});
 
 test("打断并发送保留旧回复和中断提示，选中的消息单独开一轮", async (t) => {
   const page = await fixture(t, { width: 390, height: 844 });
@@ -1002,8 +1189,9 @@ test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作�
     const more = bar.getByRole("button", { name: "更多" });
     await more.click();
     const menu = page.locator(".menu");
-    assert.equal(await menu.locator("button > :first-child svg:visible").count(), kind === "普通会话" ? 2 : 1);
+    assert.equal(await menu.locator("button > :first-child svg:visible").count(), kind === "Bot" ? 1 : 2);
     assert.equal(await menu.getByText("从这里分叉成新对话").count(), kind === "普通会话" ? 1 : 0);
+    assert.equal(await menu.getByText("引用回复").count(), kind === "频道" ? 1 : 0);
     await menu.getByRole("button", { name: "保存到备忘录" }).click();
     const dialog = page.getByRole("dialog", { name: "保存到备忘录" });
     assert.equal(await dialog.locator("textarea").inputValue(), text);

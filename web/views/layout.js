@@ -25,7 +25,9 @@ import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
-import { bindFileDrop, renderComposer } from "./composer.js";
+import { bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
+import { saveChannelDraft } from "./channels.js";
+import { drafts, initDrafts } from "./drafts.js";
 import { openSearch } from "./conv-search.js";
 import { createNav } from "./msg-nav.js";
 import { deleteProject, renameConv } from "./conv-actions.js";
@@ -37,6 +39,18 @@ import { openSettings } from "../settings/index.js";
 import "../lib/keyboard.js";
 
 export { openSettings };
+
+function flushDrafts() {
+  saveComposerDraft();
+  saveChannelDraft();
+  drafts.flush();
+}
+
+window.addEventListener("beforeunload", flushDrafts);
+window.addEventListener("pagehide", (event) => {
+  flushDrafts();
+  if (!event.persisted) drafts.releaseUploads();
+});
 
 // ---------- 主界面 ----------
 
@@ -171,6 +185,7 @@ export async function boot() {
   S.resultReads.clear();
   S.displayedResult = null;
   S.user = data.user ?? me.user ?? null;
+  initDrafts(S.user?.id);
   S.agents = data.agents;
   S.bots = data.bots;
   S.workspaceRoot = data.workspaceRoot;

@@ -3,7 +3,7 @@
 // 2. @mention memo notes inside the chat composer to inject note content as context.
 import { api } from "../lib/api.js";
 import { fill, h, toast } from "../lib/dom.js";
-import { ui } from "../state.js";
+import { S, ui } from "../state.js";
 import { memoModal as modal } from "./memo-modal.js";
 
 function suggestFilename(text) {
@@ -179,13 +179,12 @@ function mentionMatch() {
 }
 
 export function closeMemoMention() {
-  if (!mention.open) return;
+  mention.token++;
   mention.open = false;
   mention.items = [];
   mention.index = 0;
   mention.range = null;
-  mention.token++;
-  if (ui.slashMenu && !ui.slashMenu.dataset.mode || ui.slashMenu?.dataset.mode === "memo") {
+  if (ui.slashMenu?.dataset.mode === "memo") {
     ui.slashMenu.hidden = true;
     delete ui.slashMenu.dataset.mode;
   }
@@ -237,12 +236,15 @@ async function pickMention(item) {
   const range = mention.range;
   closeMemoMention();
   if (!ui.input || !range) return;
+  const key = S.current;
+  const input = ui.input;
+  const val = input.value;
   try {
     const data = await api("/api/memos/file?" + new URLSearchParams({ source: item.source, path: item.path, collab: "0" }));
+    if (S.view || S.current !== key || ui.input !== input || input.value !== val) return;
     const raw = data.text ?? "";
     const excerpt = raw.length > 6000 ? raw.slice(0, 6000) + "\n…（已截断）" : raw;
     const block = `\n> 引用备忘录：${item.library} / ${item.path}\n\`\`\`markdown\n${excerpt}\n\`\`\`\n`;
-    const val = ui.input.value;
     ui.input.value = val.slice(0, range.from) + block + val.slice(range.to);
     const caret = range.from + block.length;
     ui.input.setSelectionRange(caret, caret);

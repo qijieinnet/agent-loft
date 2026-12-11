@@ -1,10 +1,12 @@
 // 个人与共享常驻 Bot 的侧栏固定分区、创建弹窗、顶栏控件与右侧抽屉（概览/状态本、任务、事件监听、记忆/通知、成员共享）。
 import { api } from "../lib/api.js";
+import { conversationDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { changeCwd } from "./conv-actions.js";
+import { draftIndicator } from "./drafts.js";
 import { expertIcon } from "./experts.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
@@ -444,6 +446,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
     const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey].filter(Boolean);
     const isPrimaryActive = !S.view && !ui.settings && S.current === bot.defaultConvKey;
     const isAnyActive = !S.view && !ui.settings && keys.includes(S.current);
+    const active = bot.isShared ? isPrimaryActive : isAnyActive;
     const activeConv = S.convs.get(bot.defaultConvKey);
     const tip = [
       bot.name,
@@ -454,6 +457,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
     ]
       .filter(Boolean)
       .join("\n");
+    const draft = draftIndicator(bot.defaultConvKey && conversationDraftKey(bot.defaultConvKey), active, tip);
 
     const expertInfo = bot.expert ?? {
       id: bot.expertId || bot.agent || "claude",
@@ -464,14 +468,15 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
       h(
         "button",
         {
-          class: `conv-item sub bot-conv-item${(!bot.isShared && isAnyActive) || (bot.isShared && isPrimaryActive) ? " active" : ""}`,
+          class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
           "data-key": bot.defaultConvKey,
           "data-personal-bot": bot.id,
-          title: tip,
+          title: draft.title,
           onclick: () => void openBotConv(bot.defaultConvKey),
         },
         renderBotAvatar(bot),
         h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
+        draft.pill,
         h("span", { class: "expert-mark", title: `智能体：${expertInfo.name || bot.agent || ""}` }, expertIcon(expertInfo, "expert-mark-icon")),
         bot.openRequestCount > 0 ? h("span", { class: "bot-badge-count", title: `${bot.openRequestCount} 条待处理请求` }, String(bot.openRequestCount)) : null,
         bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
@@ -484,18 +489,22 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
       const otherIsDm = bot.defaultConvKey === bot.sharedConvKey;
       const subKey = otherIsDm ? dmKey : bot.sharedConvKey;
       const subLabel = otherIsDm ? "我的私聊" : "共享对话";
+      const subActive = !S.view && !ui.settings && subKey && S.current === subKey;
+      const subDraft = draftIndicator(subKey && conversationDraftKey(subKey), subActive, subLabel);
       rows.push(
         h(
           "button",
           {
-            class: `conv-item sub bot-sub-row${!S.view && !ui.settings && subKey && S.current === subKey ? " active" : ""}`,
+            class: `conv-item sub bot-sub-row${subActive ? " active" : ""}`,
             "data-key": subKey || undefined,
+            title: subDraft.title,
             onclick: () => {
               if (subKey) return void openBotConv(subKey);
               return void openSharedBotDm(bot);
             },
           },
           h("span", { class: "title" }, subLabel),
+          subDraft.pill,
           subKey && status ? status([subKey], S.convs.get(subKey)) : null,
         ),
       );

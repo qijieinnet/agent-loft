@@ -333,6 +333,28 @@ button.conv-group:hover {
   margin-left: auto;
 }
 
+.draft-pill {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--fg-faint) 12%, transparent);
+  color: var(--fg-soft);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.conv-item > .draft-pill ~ :is(.dot, .conv-spin, .expert-mark, .task-mark, .ch-side-meta) {
+  margin-left: 0;
+}
+
+@media (hover: hover) {
+  .ch-side-item:hover > .ch-bot-stack ~ .draft-pill {
+    margin-left: 0;
+  }
+}
+
 .conv-item .badge {
   font-size: 11px;
   color: var(--fg-faint);

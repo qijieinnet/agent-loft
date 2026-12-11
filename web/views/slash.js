@@ -3,7 +3,7 @@ import { api } from "../lib/api.js";
 import { S, ui } from "../state.js";
 import { agentLabel } from "./sidebar.js";
 import { currentCwd, usableAgents } from "./topbar.js";
-import { autosize, hideKeyboardForMenu, sendMessage, updateSendBtn } from "./composer.js";
+import { autosize, hideKeyboardForMenu, saveComposerDraft, sendMessage, updateSendBtn } from "./composer.js";
 
 // ---------- 斜杠命令补全 ----------
 //
@@ -202,6 +202,7 @@ async function pickSlash(c, fillOnly) {
     ui.input.value = `/${c.name}${c.args ? " " : ""}`;
     closeSlashMenu();
     autosize();
+    saveComposerDraft();
     updateSendBtn();
     ui.input.focus();
     return;

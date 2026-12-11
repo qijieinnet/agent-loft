@@ -1,5 +1,6 @@
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
+import { conversationDraftKey } from "../lib/drafts.js";
 import { contentHash, desktop, S, ui } from "../state.js";
 import { baseName } from "./topbar.js";
 import { newDraft, openConversation } from "./messages.js";
@@ -10,6 +11,8 @@ import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
 import { openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
+import { discardConversationDraft } from "./composer.js";
+import { draftIndicator } from "./drafts.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
 
@@ -461,6 +464,7 @@ export function forgetProject(dir, keys) {
   sideState.forkFolded = sideState.forkFolded.filter((key) => !removed.has(key));
   saveSideState();
   for (const key of removed) {
+    discardConversationDraft(key);
     const c = S.convs.get(key);
     if (c) c.hidden = true;
   }
@@ -630,23 +634,28 @@ export function renderSidebar() {
   };
   // 一行会话。orphan：是分叉出来的、但父对话不在这一组里（删了 / 在别的目录），没有连线可画，用图标标一下。
   // fold：有分叉的主对话，标题后面挂三角；折叠着时分叉的状态也显示在这一行
-  const convRow = (c, cls, detail, orphan, fold) =>
-    h(
+  const convRow = (c, cls, detail, orphan, fold) => {
+    const active = c.key === S.current && !S.view && !ui.settings;
+    const title = `${convTitle(c)}${forkNote(c)}${c.worktree ? `\n隔离工作树：${c.worktree.branch}` : ""}\n${detail}\n双击重命名，右键更多操作`;
+    const draft = draftIndicator(conversationDraftKey(c.key), active, title);
+    return h(
       "button",
       {
-        class: `conv-item${cls}${c.key === S.current && !S.view && !ui.settings ? " active" : ""}`,
+        class: `conv-item${cls}${active ? " active" : ""}`,
         "data-key": c.key,
-        title: `${convTitle(c)}${forkNote(c)}${c.worktree ? `\n隔离工作树：${c.worktree.branch}` : ""}\n${detail}\n双击重命名，右键更多操作`,
+        title: draft.title,
         onclick: () => open(c.key),
       },
       orphan ? h("span", { class: "brand-icon lead fork-mark", html: ICON.fork }) : null,
       c.worktree && !orphan ? h("span", { class: "brand-icon lead wt-mark", title: `隔离工作树：${c.worktree.branch}`, html: ICON.fork }) : null,
       h("span", { class: "title" }, convTitle(c)),
       fold ? caret(fold.folded, fold.toggle) : null,
+      draft.pill,
       convExpertMark(c),
       c.taskId || c.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
       status(fold?.folded ? fold.keys : [c.key], c),
     );
+  };
 
   // 切到 IM 会话时展开所属分组一次，之后仍可手动收起。
   if ((cur?.channel === "feishu" || cur?.channel === "weixin") && cur.key !== autoOpenedFor) {

@@ -1,6 +1,8 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { contentHash, remoteTabs, S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
+import { NEW_DRAFT, conversationDraftKey } from "../lib/drafts.js";
+import { switchComposerDraft } from "./composer.js";
 import { closeSide, renderSidebar } from "./sidebar.js";
 import { renderTopbar } from "./topbar.js";
 import { openChannelView, openLibraryView, openMemosView, openTasksView } from "./layout.js";
@@ -102,7 +104,8 @@ export function leaveRemote() {
   if (before?.view === "memos") return openMemosView(before.hash.slice(1));
   if (before?.view === "library") return openLibraryView();
   if (before?.view === "channel") return openChannelView(decodeURIComponent(before.hash.slice("#channel/".length)));
-  setContentHash(S.current ? `#${encodeURIComponent(S.current)}` : "");
+  setContentHash(S.current ? `#${encodeURIComponent(S.current)}` : "#new");
+  switchComposerDraft(S.current ? conversationDraftKey(S.current) : NEW_DRAFT);
   // 对话区藏着的时候滚动位置没了：放回原处
   ui.messages.scrollTop = R.scroll ?? ui.messages.scrollTop;
   renderTopbar();

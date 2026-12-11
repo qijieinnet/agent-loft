@@ -3,7 +3,7 @@ import { api } from "../lib/api.js";
 import { S, ui } from "../state.js";
 import { quotaState } from "./quota.js";
 import { modal } from "../lib/overlay.js";
-import { autosize, ensureConversation, updateSendBtn } from "./composer.js";
+import { clearScheduledDraftText, ensureConversation } from "./composer.js";
 import { currentAgentId, oneLine } from "./slash.js";
 
 // ---------- 定时发送 ----------
@@ -97,19 +97,16 @@ export function openSchedule(edit) {
     if (!Number.isFinite(at)) return toast("选一下发送时间");
     if (at <= Date.now()) return toast("发送时间要在现在之后");
     go.disabled = true;
+    const submitted = text.value;
     try {
       const key = await ensureConversation();
       // 先排新的再删旧的：中途失败也不会把原来那条弄丢
-      const info = await api(`/api/conversations/${encodeURIComponent(key)}/scheduled`, { method: "POST", body: { text: text.value, at } });
+      const info = await api(`/api/conversations/${encodeURIComponent(key)}/scheduled`, { method: "POST", body: { text: submitted, at } });
       S.convs.set(info.key, info);
       if (edit) await cancelScheduled(edit.id, true);
       renderScheduled();
       // 用的是输入框里的草稿：排好了就清掉
-      if (!edit && text.value === ui.input.value) {
-        ui.input.value = "";
-        autosize();
-        updateSendBtn();
-      }
+      if (!edit) clearScheduledDraftText(key, submitted);
       close();
       toast(`已排好，${fmtWhen(at)} 发送`);
     } catch (err) {

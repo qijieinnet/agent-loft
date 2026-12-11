@@ -2,7 +2,8 @@ import { assertDraftBranchReady } from "./draft-git.js";
 import { openModelPicker } from "./composer-models.js";
 import { fill, h, icon, ICON, isTouch, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { desktop, S, ui } from "../state.js";
+import { NEW_DRAFT, conversationDraftKey } from "../lib/drafts.js";
+import { desktop, S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { agentLabel, renderSidebar } from "./sidebar.js";
 import { draftPick, renderContext, renderTopbar, sentKeys, updateCtxVisibility } from "./topbar.js";
@@ -15,6 +16,7 @@ import { callButton, canCall } from "./voice-call.js";
 import { closeSlashMenu, commandUsage, oneLine, slashKeydown, updateSlashMenu } from "./slash.js";
 import { closeMemoMention, memoMentionKeydown, updateMemoMention } from "./memo-chat-bridge.js";
 import { doAction, openSessions } from "./conv-actions.js";
+import { drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
 // ---------- 输入框 ----------
 
@@ -23,6 +25,71 @@ import { doAction, openSessions } from "./conv-actions.js";
  * 菜单留着，点一条就选；想接着打字筛选就点一下输入框，点别处菜单关掉
  */
 let keepMenus = false;
+let composerTarget = null;
+const sendingDrafts = new Set();
+
+export function saveComposerDraft() {
+  if (!composerTarget || !ui.input) return;
+  drafts.setUploads(composerTarget, S.uploads);
+  drafts.save(composerTarget, inputDraftState(ui.input));
+}
+
+export function switchComposerDraft(target) {
+  if (composerTarget === target) return;
+  saveComposerDraft();
+  drafts.flush();
+  cancelVoice();
+  keepMenus = false;
+  closeSlashMenu();
+  closeMemoMention();
+  composerTarget = target;
+  S.sending = sendingDrafts.has(target);
+  const draft = drafts.get(target);
+  restoreDraftInput(ui.input, draft);
+  S.uploads = draft.uploads;
+  autosize();
+  renderChips();
+}
+
+document.addEventListener("aim:leave-view", () => switchComposerDraft(null));
+
+export function discardConversationDraft(key) {
+  const target = conversationDraftKey(key);
+  drafts.clear(target);
+  if (composerTarget === target) {
+    cancelVoice();
+    closeSlashMenu();
+    closeMemoMention();
+    restoreDraftInput(ui.input, {});
+    autosize();
+    refreshComposerUploads(target);
+  }
+  drafts.flush();
+}
+
+export function replaceComposerUploads(uploads) {
+  drafts.setUploads(composerTarget, uploads);
+  refreshComposerUploads(composerTarget);
+}
+
+function refreshComposerUploads(target) {
+  if (composerTarget !== target) return;
+  S.uploads = drafts.getUploads(target);
+  renderChips();
+}
+
+export function clearScheduledDraftText(key, text) {
+  const target = conversationDraftKey(key);
+  if (composerTarget === target) saveComposerDraft();
+  if (drafts.get(target).text !== text) return;
+  drafts.save(target, { text: "" });
+  drafts.flush();
+  if (composerTarget === target) {
+    ui.input.value = "";
+    ui.input.dispatchEvent(new Event("input"));
+  }
+}
+
 export function hideKeyboardForMenu() {
   if (!isTouch || document.activeElement !== ui.input) return;
   keepMenus = true;
@@ -43,9 +110,12 @@ export function renderComposer() {
       // 识别过程中用户自己动了输入框，以用户为准，停掉识别
       cancelVoice();
       autosize();
+      saveComposerDraft();
       void updateSlashMenu();
       void updateMemoMention();
     },
+    onselect: saveComposerDraft,
+    onselectionchange: saveComposerDraft,
     onfocus: () => (keepMenus = false),
     onblur: () =>
       setTimeout(() => {
@@ -161,6 +231,8 @@ function hasDraft() {
 
 export function updateSendBtn() {
   if (!ui.sendBtn) return;
+  ui.input.readOnly = !!S.sending;
+  ui.input.classList.toggle("sending", !!S.sending);
   // 最右侧共用一个位置：空闲且没有草稿时通话，有文字/附件时发送；回复中仍保留停止。
   const draft = hasDraft();
   const editing = S.editingMessage === S.current && !!S.current;
@@ -193,20 +265,34 @@ export function setBusy(busy) {
 
 export function renderChips() {
   if (!ui.chips) return;
+  if (composerTarget) drafts.setUploads(composerTarget, S.uploads);
   const remove = (u) => {
-    S.uploads = S.uploads.filter((x) => x !== u);
-    if (u.url) URL.revokeObjectURL(u.url);
-    renderChips();
+    replaceDraftUpload(composerTarget, u);
+    refreshComposerUploads(composerTarget);
   };
   fill(ui.chips, ...renderUploadChipNodes(S.uploads, { onRemove: remove }));
   updateSendBtn();
 }
 
+let creatingConversation;
+
 export async function ensureConversation() {
+  if (!composerTarget) throw new Error("请先打开对话");
   if (S.current) return S.current;
+  if (!creatingConversation) {
+    creatingConversation = createConversation().finally(() => { creatingConversation = null; });
+  }
+  return creatingConversation;
+}
+
+async function createConversation() {
   assertDraftBranchReady();
   if (!S.draftAgent) throw new Error("没有可用的 agent");
-  let info;
+  saveComposerDraft();
+  const cwd = S.draftCwd;
+  const expert = S.draftExpert ?? S.draftAgent;
+  // 权限只对这一条新对话有效，不留给下一条（不放进按专家记住的 draftPick）
+  const pick = { ...draftPick(), fastModel: S.draftFastModel, permission: S.draftPermission, plan: S.draftPlan ? "on" : null };
   const worktree = S.draftWorktree
     ? S.draftWorktreeBranch.trim() || S.draftWorktreeBase.trim()
       ? {
@@ -215,28 +301,20 @@ export async function ensureConversation() {
         }
       : true
     : undefined;
+  let info;
   try {
     info = await api("/api/conversations", {
       method: "POST",
-      body: { expert: S.draftExpert ?? S.draftAgent, cwd: S.draftCwd ?? undefined, ...(worktree ? { worktree } : {}) },
+      body: { expert, cwd: cwd ?? undefined, ...(worktree ? { worktree } : {}) },
     });
   } catch (err) {
     // 选的目录没了（被删、或工作区改了）：恢复自动目录，让用户重新确认
-    if (err.status === 400 && S.draftCwd && !worktree) {
+    if (err.status === 400 && composerTarget === NEW_DRAFT && cwd && S.draftCwd === cwd && !worktree) {
       S.draftCwd = null;
       renderEmpty();
     }
     throw err;
   }
-  S.draftWorktree = false;
-  S.draftWorktreeBranch = "";
-  S.draftWorktreeBase = "";
-  // 新对话里选过模型 / 思考程度：建好会话后先切过去再发消息
-  // 权限只对这一条新对话有效，不留给下一条（不放进按专家记住的 draftPick）
-  const pick = { ...draftPick(), fastModel: S.draftFastModel, permission: S.draftPermission, plan: S.draftPlan ? "on" : null };
-  S.draftPermission = null;
-  S.draftPlan = false;
-  S.draftFastModel = null;
   const FAILED = { model: "切换模型", effort: "切换思考程度", fastModel: "开启快速模式", permission: "设置权限", plan: "打开计划模式" };
   for (const [action, value] of [["model", pick.model], ["effort", pick.effort], ["fastModel", pick.fastModel], ["permission", pick.permission], ["plan", pick.plan]]) {
     if (!value) continue;
@@ -248,14 +326,31 @@ export async function ensureConversation() {
     }
   }
   S.convs.set(info.key, info);
-  S.current = info.key;
-  S.allowedAgents = S.agents.filter((a) => a.enabled).map((a) => a.id);
-  S.seq.set(info.key, 0);
-  history.replaceState(history.state, "", `#${encodeURIComponent(info.key)}`);
-  WS.presence();
-  fill(ui.msgInner, );
-  WS.subscribe(info.key, 0);
-  renderTopbar();
+  const target = conversationDraftKey(info.key);
+  const stillNew = composerTarget === NEW_DRAFT;
+  if (stillNew) saveComposerDraft();
+  drafts.move(NEW_DRAFT, target);
+  drafts.flush();
+  if (sendingDrafts.delete(NEW_DRAFT)) sendingDrafts.add(target);
+  if (S.draftPermission === pick.permission) S.draftPermission = null;
+  if (pick.plan) S.draftPlan = false;
+  if (S.draftFastModel === pick.fastModel) S.draftFastModel = null;
+  if (stillNew) {
+    S.draftWorktree = false;
+    S.draftWorktreeBranch = "";
+    S.draftWorktreeBase = "";
+    S.current = info.key;
+    composerTarget = target;
+    S.sending = sendingDrafts.has(target);
+    refreshComposerUploads(target);
+    S.allowedAgents = S.agents.filter((a) => a.enabled).map((a) => a.id);
+    S.seq.set(info.key, 0);
+    setContentHash(`#${encodeURIComponent(info.key)}`);
+    WS.presence();
+    fill(ui.msgInner);
+    WS.subscribe(info.key, 0);
+    renderTopbar();
+  }
   renderSidebar();
   return info.key;
 }
@@ -270,13 +365,18 @@ export async function attachLibraryFiles(ids) {
     toast(err.message);
     return;
   }
+  const target = conversationDraftKey(key);
+  const pending = { name: ids.length === 1 ? "资料库文件" : `资料库文件（${ids.length}）`, kind: "file", uploading: true };
+  drafts.setUploads(target, [...drafts.getUploads(target), pending]);
+  refreshComposerUploads(target);
   try {
     const res = await api(`/api/conversations/${encodeURIComponent(key)}/attach`, { method: "POST", body: { ids } });
-    for (const u of res.uploads) S.uploads.push({ id: u.id, name: u.name, kind: u.kind, serverName: u.name, ...(u.url ? { url: u.url } : {}) });
+    replaceDraftUpload(target, pending, res.uploads.map((u) => ({ ...u, serverName: u.name })));
   } catch (err) {
+    replaceDraftUpload(target, pending);
     toast(`添加失败：${err.message}`);
   }
-  renderChips();
+  refreshComposerUploads(target);
 }
 
 async function addFiles(files) {
@@ -288,81 +388,79 @@ async function addFiles(files) {
     toast(err.message);
     return;
   }
-  for (const file of files) {
-    const u = { name: file.name || "粘贴的图片.png", kind: file.type.startsWith("image/") ? "image" : "file", uploading: true };
-    // 图片用本地文件直接做缩略图，不用等上传完、也不用再从服务器取
-    if (u.kind === "image") u.url = URL.createObjectURL(file);
-    S.uploads.push(u);
-    renderChips();
-    try {
-      const res = await api(`/api/conversations/${encodeURIComponent(key)}/upload?name=${encodeURIComponent(u.name)}`, {
-        method: "POST",
-        body: file,
-        headers: { "Content-Type": file.type || "application/octet-stream" },
-      });
-      Object.assign(u, { id: res.id, kind: res.kind, uploading: false, serverName: res.name });
-      if (u.kind !== "image" && u.url) (URL.revokeObjectURL(u.url), delete u.url);
-    } catch (err) {
-      S.uploads = S.uploads.filter((x) => x !== u);
-      if (u.url) URL.revokeObjectURL(u.url);
-      toast(`${u.name} 上传失败：${err.message}`);
-    }
-    renderChips();
-  }
-}
-
-/** 发送中：按钮转圈、输入框只读（确认后要清空它，期间再打的字会丢） */
-function setSending(on) {
-  S.sending = on;
-  if (ui.input) {
-    ui.input.readOnly = on;
-    ui.input.classList.toggle("sending", on);
-  }
-  updateSendBtn();
+  await uploadDraftFiles(conversationDraftKey(key), files, (file, name) =>
+    api(`/api/conversations/${encodeURIComponent(key)}/upload?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+    }), refreshComposerUploads);
 }
 
 export async function sendMessage() {
-  if (S.sending) return;
+  const originalTarget = composerTarget;
+  if (!originalTarget || S.sending) return;
   cancelVoice();
   const text = ui.input.value;
-  if (!text.trim() && S.uploads.length === 0) return;
-  if (S.uploads.some((u) => u.uploading)) {
+  const uploads = S.uploads;
+  if (!text.trim() && uploads.length === 0) return;
+  if (uploads.some((u) => u.uploading)) {
     toast("附件还在上传，稍等");
     return;
   }
   closeSlashMenu();
+  closeMemoMention();
+  saveComposerDraft();
   let key;
+  let target = originalTarget;
   let res;
-  setSending(true);
-  // 记录本页发送：普通消息回显后定位到顶部，排队消息等开始回复时再定位（见 applyEvent）。
-  S.pinNext = true;
+  sendingDrafts.add(target);
+  S.sending = true;
+  updateSendBtn();
   try {
     key = await ensureConversation();
+    target = conversationDraftKey(key);
+    // 普通消息回显后定位到顶部，排队消息等开始回复时再定位（见 applyEvent）。
+    if (composerTarget === target) S.pinNext = true;
     if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission();
     // 命令（比如 /status 要现读额度）可能比普通发送慢，多给点时间
-    res = await WS.request({ t: "send", key, text, uploads: S.uploads.map((u) => u.id) }, 45000);
+    res = await WS.request({ t: "send", key, text, uploads: uploads.map((u) => u.id) }, 45000);
   } catch (err) {
-    S.pinNext = false;
+    if (composerTarget === target) S.pinNext = false;
     toast(err.message);
     return;
   } finally {
-    setSending(false);
+    sendingDrafts.delete(target);
+    S.sending = sendingDrafts.has(composerTarget);
+    updateSendBtn();
   }
+  if (composerTarget === target) saveComposerDraft();
+  const draft = drafts.get(target);
+  const remaining = draft.uploads.filter((upload) => !uploads.includes(upload));
+  const sentText = (draft.text ?? "") === text;
+  if (sentText && !remaining.length) drafts.clear(target);
+  else {
+    if (sentText) drafts.save(target, { text: "" });
+    drafts.setUploads(target, remaining);
+  }
+  drafts.flush();
   if (!res?.reply) {
     sentKeys.add(key);
     updateCtxVisibility();
   }
-  ui.input.value = "";
-  autosize();
-  for (const u of S.uploads) if (u.url) URL.revokeObjectURL(u.url);
-  S.uploads = [];
-  renderChips();
-  updateSendBtn();
+  if (composerTarget !== target) {
+    if (res?.info) S.convs.set(res.info.key, res.info);
+    return;
+  }
+  if (sentText) {
+    ui.input.value = "";
+    autosize();
+  }
+  refreshComposerUploads(target);
   if (res?.reply) {
     // 命令不进会话记录，没有回显：直接贴到底看结果
     S.pinNext = false;
-    await showCommandReply(text.trim(), res.reply, res.info);
-    scrollToBottom();
+    await showCommandReply(key, text.trim(), res.reply, res.info);
+    if (composerTarget === target) scrollToBottom();
   } else if (!ui.pinEl) ui.follow = true;
 }
 
@@ -370,11 +468,14 @@ export async function sendMessage() {
 const RELOADING_COMMANDS = new Set(["new", "fork", "resume", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae", "cd"]);
 
 /** agent-loft 命令的结果：只显示给发命令的这个页面，不进会话记录 */
-async function showCommandReply(text, reply, info) {
+async function showCommandReply(key, text, reply, info) {
   if (info) S.convs.set(info.key, info);
   renderTopbar();
   const head = text.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "";
-  if (RELOADING_COMMANDS.has(head) && S.current) await openConversation(S.current);
+  if (RELOADING_COMMANDS.has(head)) {
+    await openConversation(key);
+    if (S.view || S.current !== key) return;
+  }
   const note = (md) => addItem({ type: "notice", text: md });
   switch (reply.type) {
     case "text":

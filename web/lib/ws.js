@@ -14,7 +14,7 @@ import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
 import { reloadPersonalBots } from "../views/bots.js";
-import { currentChannelSummary, onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
+import { currentChannelSummary, hasActiveChannelInput, onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
 
 function activeViewingKey() {
   if (ui.settings) return "";
@@ -363,7 +363,7 @@ function checkServerVersion(version) {
   if (!loadedServerVersion) loadedServerVersion = version;
   if (version === loadedServerVersion) return false;
   // 输入框里有没发出去的字：别直接刷掉，提示一下让用户自己点
-  if (ui.input?.value.trim()) {
+  if ((!S.view && (ui.input?.value.trim() || S.uploads.length)) || hasActiveChannelInput()) {
     setConnBanner(`服务端已升级到 ${version}，点这里刷新页面`, () => location.reload());
     return false;
   }

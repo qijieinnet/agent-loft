@@ -8,6 +8,7 @@ import { closeMenu, confirmDialog, modal, placePopover, showPopover } from "../l
 import { newDraft, openConversation, renderEmpty } from "./messages.js";
 import { setDraftExpert } from "./experts.js";
 import { preloadCommands } from "./slash.js";
+import { discardConversationDraft } from "./composer.js";
 import { fullWarningFor, permissionDescription, PERMISSIONS, permissionsUpTo, PLAN_INFO } from "../lib/permission.js";
 
 // ---------- 会话操作 ----------
@@ -520,6 +521,7 @@ export async function deleteConv(key = S.current) {
   }
   const doDelete = async (query) => {
     await api(`/api/conversations/${encodeURIComponent(key)}${query}`, { method: "DELETE" });
+    discardConversationDraft(key);
     if (c) c.hidden = true;
     if (key === S.current) newDraft();
     else renderSidebar();

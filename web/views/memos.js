@@ -608,9 +608,9 @@ function notebook(initialTarget = null) {
     newDraft({ inheritLatest: true });
     if (ui.input) {
       ui.input.value = `请结合我的备忘录「${source.name} / ${path}」协助我：\n\n---\n${excerpt}\n---\n\n`;
-      ui.input.dispatchEvent(new Event("input", { bubbles: true }));
       ui.input.focus();
       ui.input.setSelectionRange(ui.input.value.length, ui.input.value.length);
+      ui.input.dispatchEvent(new Event("input", { bubbles: true }));
     }
   }
 

@@ -1,6 +1,6 @@
 import { toast } from "../lib/dom.js";
 import { ui } from "../state.js";
-import { autosize, updateSendBtn } from "./composer.js";
+import { autosize, saveComposerDraft, updateSendBtn } from "./composer.js";
 
 // ---------- 语音输入（浏览器自带 Web Speech API） ----------
 // Chrome / Edge 走各自厂商的在线识别服务，Safari 走系统识别；Firefox 没有这个 API，按钮直接不显示。
@@ -40,6 +40,7 @@ function startVoice(opts) {
   voice.btn = opts?.btn ?? ui.micBtn;
   voice.onChange = opts?.onChange ?? (() => {
     autosize();
+    saveComposerDraft();
     updateSendBtn();
   });
   voice.before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
