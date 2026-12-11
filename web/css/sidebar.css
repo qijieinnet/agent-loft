@@ -334,15 +334,19 @@ button.conv-group:hover {
 }
 
 .draft-pill {
+  display: inline-grid;
+  place-items: center;
   flex-shrink: 0;
+  width: 14px;
+  height: 14px;
   margin-left: auto;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--fg-faint) 12%, transparent);
   color: var(--fg-soft);
-  font-size: 11px;
-  line-height: 1.45;
-  white-space: nowrap;
+}
+
+.draft-pill svg {
+  display: block;
+  width: 14px;
+  height: 14px;
 }
 
 .conv-item > .draft-pill ~ :is(.dot, .conv-spin, .expert-mark, .task-mark, .ch-side-meta) {

@@ -108,7 +108,8 @@ test("普通会话草稿保存选区，重载和上传回调只更新原会话",
   await page.evaluate(() => window.messages.openConversation("web:2"));
   assert.equal(await input.inputValue(), "");
   await input.fill("另一条草稿");
-  await row.locator(".draft-pill").waitFor();
+  await row.locator(".draft-pill svg").waitFor();
+  assert.equal(await row.locator(".draft-pill").textContent(), "");
   assert.match(await row.getAttribute("title"), /草稿：第一行草稿$/);
   release.resolve();
   await page.waitForFunction(async () => (await import("/views/drafts.js")).drafts.getUploads("conv:web:1")[0]?.id === "upload-a");

@@ -1,5 +1,5 @@
 import { createDraftStore } from "../lib/drafts.js";
-import { h, toast } from "../lib/dom.js";
+import { h, ICON, toast } from "../lib/dom.js";
 import { scheduleSidebar } from "./sidebar.js";
 
 export let drafts = createDraftStore();
@@ -27,7 +27,7 @@ export function draftIndicator(key, active, title) {
   const label = preview ? `草稿：${preview}` : "草稿";
   return {
     title: title ? `${title}\n${label}` : label,
-    pill: h("span", { class: "draft-pill", title: label }, "草稿"),
+    pill: h("span", { class: "draft-pill", role: "img", "aria-label": label, title: label, html: ICON.edit }),
   };
 }
 

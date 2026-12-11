@@ -1811,6 +1811,20 @@ for (const mobile of [false, true]) {
     assert.equal(box.y + box.height, page.viewportSize().height);
     assert.ok(mobile ? box.x === 0 && box.y > 0 : box.x > 0 && box.y === 0);
     await panel.getByRole("button", { name: /引擎与人设/ }).click();
+    if (!mobile) {
+      const regions = await page.evaluate(() => {
+        document.documentElement.classList.add("in-desktop");
+        const style = (sel) => getComputedStyle(document.querySelector(sel)).appRegion;
+        const result = {
+          topbar: style(".topbar"),
+          layer: style(".sheet-create-layer"),
+          back: style('.sheet-create-layer .sheet-head button[aria-label="返回新建"]'),
+        };
+        document.documentElement.classList.remove("in-desktop");
+        return result;
+      });
+      assert.deepEqual(regions, { topbar: "no-drag", layer: "no-drag", back: "no-drag" });
+    }
     await panel.getByRole("button", { name: /代码巡检员/ }).click();
     await panel.getByLabel(/设为主 Bot/).check();
     await panel.getByRole("button", { name: "返回新建" }).click();
