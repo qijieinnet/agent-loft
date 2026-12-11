@@ -77,7 +77,8 @@
           "to": "windows-server/bin",
           "filter": [
             "windows-host.mjs",
-            "windows-task.mjs"
+            "windows-task.mjs",
+            "windows-batch-logon.ps1"
           ]
         }
       ]

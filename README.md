@@ -163,7 +163,7 @@ agent-loft service install        # 注册为开机自启服务（Windows 系统
 
 **Windows 无人登录时从手机连接**
 
-1. 在 Windows 桌面端选「这台电脑也作为服务端」。向导安装依赖，请保持联网。Windows 会请求管理员授权，并提示输入运行服务的 Windows 账号密码（Windows Hello PIN 无法用于后台登录）。任务以该用户的普通权限运行。账号需要允许批处理登录，修改 Windows 密码后请卸载并重新注册启动任务。
+1. 在 Windows 桌面端选「这台电脑也作为服务端」。向导安装依赖，请保持联网。Windows 会请求管理员授权，并提示输入运行服务的 Windows 账号密码（Windows Hello PIN 无法用于后台登录）。任务以该用户的普通权限运行。向导会验证批处理登录，缺少时给当前账号添加这项本地权限；域策略明确禁止时会报错。修改 Windows 密码后请卸载并重新注册启动任务。
 2. 在向导里创建 Agent Loft 管理员密码。把家庭网络设为「专用」，手机连接同一局域网，在浏览器打开 `http://电脑的局域网IP:8800`，使用 Agent Loft 账号登录。安装器只对专用网络、本地子网、当前 Node 程序和配置端口创建防火墙规则。手机使用蜂窝网络时需要已有的 VPN 或受保护的 HTTPS 入口。
 3. 重启电脑并停在 Windows 登录界面，用手机刷新验证。电脑需保持唤醒且能在登录前联网。修改 Web 端口或 Windows 密码后，可通过 `agent-loft service uninstall` 和 `agent-loft service install` 重新注册；桌面端设置也能卸载、重装。卸载启动任务会移除对应防火墙规则，保留会话与配置。
 

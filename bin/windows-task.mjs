@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import path from "node:path";
+import fs from "node:fs";
 
 const system32 = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32");
 export const powershell = path.win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -34,7 +35,7 @@ async function elevated(script) {
   const launch = systemModules + "$ErrorActionPreference='Stop'; $p=Start-Process -Verb RunAs -Wait -PassThru " +
     "-FilePath " + psLiteral(powershell) + " -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','RemoteSigned','-EncodedCommand','" + inner + "'; exit $p.ExitCode";
   await new Promise((resolve, reject) => {
-    execFile(powershell, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encoded(launch)],
+    execFile(powershell, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-Command", launch],
       { windowsHide: true }, err => err ? reject(new Error("Windows 授权或任务注册操作未完成，请查看 Windows 提示后重试。")) : resolve());
   });
 }
@@ -58,9 +59,17 @@ $cred = Get-Credential -UserName $user -Message 'Start Agent Loft before Windows
 if (!$cred -or $cred.UserName -ne $user) { throw 'Windows account confirmation was cancelled or the account changed.' }
 $action = New-ScheduledTaskAction -Execute ${psLiteral(node)} -Argument ${psLiteral(args)} -WorkingDirectory ${psLiteral(home)}
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1)
+${fs.readFileSync(new URL("./windows-batch-logon.ps1", import.meta.url), "utf8")}
+$addedRight = $false
 $registered = $false
 $rule = $false
 try {
+  $check = [LoftBatchLogon]::Check($cred.GetNetworkCredential())
+  if ($check -eq 1385) {
+    $addedRight = [LoftBatchLogon]::SetRight($sid, $true)
+    $check = [LoftBatchLogon]::Check($cred.GetNetworkCredential())
+  }
+  if ($check -ne 0) { throw "Windows batch logon failed ($check). Check the account password and local or domain policy." }
   Register-ScheduledTask -TaskName $name -TaskPath '\\' -Trigger (New-ScheduledTaskTrigger -AtStartup) -Action $action -Settings $settings -User $user -Password $cred.GetNetworkCredential().Password -RunLevel Limited -ErrorAction Stop | Out-Null
   $registered = $true
   $schedule = New-Object -ComObject 'Schedule.Service'
@@ -70,10 +79,21 @@ try {
   New-NetFirewallRule -Name $name -DisplayName "Agent Loft ($name)" -Direction Inbound -Program ${psLiteral(node)} -Protocol TCP -LocalPort ${port} -RemoteAddress LocalSubnet -Profile Private -Action Allow | Out-Null
   $rule = $true
   $running = $task.Run($null)
-  if (!$running) { throw 'Windows did not start the task. Verify the account password and its batch logon right.' }
+  if (!$running) { throw 'Windows did not start the task.' }
+  $until = (Get-Date).AddSeconds(25)
+  $marker = ${psLiteral(path.win32.join(home, "run", "windows-host.json"))}
+  do {
+    if (Test-Path -LiteralPath $marker) {
+      $state = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ((Get-Process -Id $state.pid -ErrorAction SilentlyContinue) -and (Get-ScheduledTask -TaskName $name -TaskPath '\\').State -eq 'Running') { break }
+    }
+    if ((Get-Date) -gt $until) { throw 'Task registered but failed to start. Check Windows Task Scheduler history.' }
+    Start-Sleep -Milliseconds 250
+  } while ($true)
 } catch {
   if ($registered) { Unregister-ScheduledTask -TaskName $name -TaskPath '\\' -Confirm:$false }
   if ($rule) { Remove-NetFirewallRule -Name $name }
+  if ($addedRight) { [void][LoftBatchLogon]::SetRight($sid, $false) }
   throw
 } finally { $cred = $null }
 `;

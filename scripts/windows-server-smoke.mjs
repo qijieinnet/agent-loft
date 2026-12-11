@@ -77,10 +77,9 @@ try {
   assert.doesNotMatch(fs.readFileSync(path.join(home, "logs/err.log"), "utf8"), /工具通道出错/);
   console.log("Boot trigger, noninteractive account, scoped firewall, LAN setup, graceful restart and stop passed.");
 } catch (err) {
-  if (registered) try { console.error(ps(`
-$t = Get-ScheduledTask -TaskName ${q(name)}
-$i = Get-ScheduledTaskInfo -InputObject $t
-"Task state $($t.State); result 0x$($i.LastTaskResult.ToString('X')); working directory $($t.Actions[0].WorkingDirectory)"
+  if (created) try { console.error(ps(`
+$t = Get-ScheduledTask -TaskName ${q(name)} -ErrorAction SilentlyContinue
+if ($t) { $i = Get-ScheduledTaskInfo -InputObject $t; "Task state $($t.State); result 0x$($i.LastTaskResult.ToString('X'))" }
 Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
   Where-Object { $_.Message -like ('*' + ${q(name)} + '*') } | Select-Object -First 10 -ExpandProperty Message
 Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
