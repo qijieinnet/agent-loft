@@ -274,6 +274,59 @@ test("触屏头像单击查看信息，双击沿用当前配置打开新会话",
   assert.equal(await page.locator(".conv-list .recent[data-key=\"web:new\"]").count(), 1);
 });
 
+for (const mobile of [false, true]) {
+  test(`Bot 与频道头像双击执行当前会话的操作 · ${mobile ? "触屏" : "鼠标"}`, async (t) => {
+    const bot = { id: "b1", name: "瓦力", agent: "codex", members: [], defaultConvKey: "web:1", mainConvKey: "web:1" };
+    const conv = { key: "web:1", botId: bot.id, channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1 };
+    const channel = { id: "c1", name: "开发协作", bots: [], botCount: 0, userCount: 1, folders: [] };
+    const { page } = await fixture(t, { mobile, bootstrap: { personalBots: [bot], conversations: [conv], botChannels: [channel] } });
+    page.setDefaultTimeout(6000);
+    if (mobile) await page.evaluate(async () => (await import("/views/sidebar.js")).closeSide());
+    const avatar = page.locator(".topbar .conv-expert-icon");
+    const doubleClick = async () => {
+      if (!mobile) return avatar.dblclick();
+      const { x, y, width, height } = await avatar.boundingBox();
+      const tap = () => page.touchscreen.tap(x + width / 2, y + height / 2);
+      await tap();
+      await page.evaluate(async () => (await import("/views/topbar.js")).renderTopbar());
+      await tap();
+    };
+    const rollovers = [];
+    await page.route("**/api/bots/b1/rollover", route => {
+      rollovers.push(route.request().postDataJSON());
+      return route.fulfill({ json: {} });
+    });
+    await doubleClick();
+    const confirm = page.getByRole("button", { name: "滚存上下文", exact: true });
+    await confirm.waitFor();
+    assert.deepEqual(rollovers, []);
+    await confirm.click();
+    await page.getByText(/已滚存上下文，下一条消息/).waitFor();
+    assert.deepEqual(rollovers, [{ convKey: conv.key }]);
+
+    const detail = { channel, messages: [], pending: [], members: [] };
+    let resets = 0;
+    await page.route("**/api/channels/c1", route => route.fulfill({ json: detail }));
+    await page.route("**/api/channels/c1/reset", route => {
+      resets++;
+      return route.fulfill({ json: detail });
+    });
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
+    if (mobile) await avatar.tap();
+    else await avatar.click();
+    await page.locator(".expert-card").waitFor();
+    assert.equal(resets, 0);
+    await doubleClick();
+    await page.getByText("已开启新对话", { exact: true }).waitFor();
+    assert.equal(resets, 1);
+    assert.equal(await page.locator(".expert-card").count(), 0);
+    await page.locator(".top-more").click();
+    const items = page.locator(".top-menu button");
+    assert.equal(await items.count(), 6);
+    assert.equal(await items.locator("svg").count(), 6);
+  });
+}
+
 for (const colorScheme of ["light", "dark"]) {
   test(`触屏 ${colorScheme}：折叠项目首次显示和重开侧栏时，运行及待处理图标不与新建按钮重叠`, async (t) => {
     const conv = { key: "web:1", channel: "web", channelId: "web", agent: "claude", title: "当前会话", cwd: "/workspace", activeAt: 1, busy: false };

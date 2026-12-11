@@ -79,6 +79,23 @@ document.addEventListener("pointerdown", (e) => {
   if (avatarTap && !e.target.closest?.(".topbar .conv-expert-icon")) cancelAvatarTap();
 }, true);
 
+export function handleAvatarClick(e, key, toggleCard, doubleAction) {
+  const doubleTap = avatarTap?.key === key;
+  cancelAvatarTap();
+  if (!doubleAction || (e.detail === 0 && e.pointerType !== "touch")) {
+    return toggleCard(e.currentTarget, e.detail === 0);
+  }
+  if (doubleTap || e.detail === 2) {
+    closeMenu();
+    return doubleAction();
+  }
+  // 顶栏可能在两次点击之间重绘，按会话识别双击，单击时取最新的头像。
+  avatarTap = { key, timer: setTimeout(() => {
+    avatarTap = null;
+    toggleCard(ui.topbar.querySelector(".conv-expert-icon"), false);
+  }, DOUBLE_TAP_MS) };
+}
+
 function toggleExpertCard(anchor, key, keyboard) {
   if (!anchor?.isConnected || S.current !== key || S.view) return;
   // 已经是悬停弹出来的：点一下就钉住，不随鼠标离开收起
@@ -99,18 +116,10 @@ function expertAvatarButton(c) {
       "aria-label": bot ? `Bot：${bot.name}` : `专家：${c.expert?.name ?? agentLabel(c.agent)}`,
       onclick: (e) => {
         clearTimeout(hoverCard.timer);
-        const doubleTap = avatarTap?.key === c.key;
-        cancelAvatarTap();
-        if (mobileTopbar.matches && !desktop && (e.detail > 0 || e.pointerType === "touch")) {
-          if (doubleTap) return void newConversationFrom(c.key);
-          // 顶栏可能在两次点击之间因会话状态更新而重绘，按会话识别双击。
-          avatarTap = { key: c.key, timer: setTimeout(() => {
-            avatarTap = null;
-            toggleExpertCard(ui.topbar.querySelector(".conv-expert-icon"), c.key, false);
-          }, DOUBLE_TAP_MS) };
-        } else {
-          toggleExpertCard(btn, c.key, e.detail === 0);
-        }
+        const doubleAction = c.botId
+          ? botMenuItems(c).find(item => item.id === "bot-rollover")?.onclick
+          : mobileTopbar.matches && !desktop && (() => newConversationFrom(c.key));
+        handleAvatarClick(e, c.key, (anchor, keyboard) => toggleExpertCard(anchor, c.key, keyboard), doubleAction);
       },
       onpointerenter: (e) => {
         if (e.pointerType !== "mouse") return;
@@ -228,13 +237,13 @@ function topMenuItems() {
 }
 
 /** 顶栏右上角「更多」：当前会话的操作菜单。 */
-function openTopMore(anchor) {
+export function openTopMore(anchor, items = topMenuItems()) {
   if (ui.menu?.anchor === anchor) return closeMenu();
   const pop = showPopover(anchor, { place: "below", align: "right" });
   pop.classList.add("top-menu");
   fill(
     pop,
-    topMenuItems().map((it) =>
+    items.map((it) =>
       it === "sep"
         ? h("div", { class: "sep" })
         : it.children

@@ -27,7 +27,7 @@ import { newDraft } from "./messages.js";
 import { renderReplyActions } from "./reply-actions.js";
 import { renderInteraction } from "./interaction.js";
 import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
-import { renderTopbar, renderUsageBlock } from "./topbar.js";
+import { handleAvatarClick, openTopMore, renderTopbar, renderUsageBlock } from "./topbar.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { draftIndicator, drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
@@ -753,21 +753,24 @@ function openChannelInfoCard(anchor, ch, pinned) {
     .catch(() => {});
 }
 
-function channelAvatarButton(ch) {
+function channelAvatarButton(ch, reset) {
   const btn = h(
     "button",
     {
       type: "button",
       class: "conv-expert-icon",
       "aria-label": `频道：${ch.name}`,
-      onclick: () => {
+      onclick: (e) => {
         clearTimeout(chHoverCard.timer);
-        if (ui.menu?.dataset.for === "channel-info" && !chHoverCard.pinned) {
-          chHoverCard.pinned = true;
-          return;
-        }
-        if (ui.menu?.dataset.for === "channel-info") return closeMenu();
-        openChannelInfoCard(btn, ch, true);
+        handleAvatarClick(e, `channel:${ch.id}`, (anchor) => {
+          if (S.view !== "channel" || C.id !== ch.id) return;
+          if (ui.menu?.dataset.for === "channel-info" && !chHoverCard.pinned) {
+            chHoverCard.pinned = true;
+            return;
+          }
+          if (ui.menu?.dataset.for === "channel-info") return closeMenu();
+          openChannelInfoCard(anchor, ch, true);
+        }, reset);
       },
       onpointerenter: (e) => {
         if (e.pointerType !== "mouse") return;
@@ -809,10 +812,11 @@ async function channelSessionAction(ch, action) {
 export function renderChannelTopActions() {
   const ch = currentChannelSummary();
   if (!ch) return null;
+  const reset = () => channelSessionAction(ch, "reset");
   return h(
     "div",
     { class: "top-actions", role: "group", "aria-label": "频道操作" },
-    channelAvatarButton(ch),
+    channelAvatarButton(ch, reset),
     h(
       "button",
       {
@@ -821,14 +825,14 @@ export function renderChannelTopActions() {
         title: "更多",
         "aria-label": "更多",
         onclick: (e) => {
-          showMenu(e.currentTarget, [
-            { label: "开启新对话", onclick: () => void channelSessionAction(ch, "reset") },
-            { label: "压缩上下文", onclick: () => void channelSessionAction(ch, "compact") },
+          openTopMore(e.currentTarget, [
+            { label: "开启新对话", icon: "chat", onclick: reset },
+            { label: "压缩上下文", icon: "outline", onclick: () => void channelSessionAction(ch, "compact") },
             "sep",
-            { label: C.drawerOpen ? "收起频道设置" : "频道设置", onclick: () => toggleChannelDrawer(C.drawerOpen ? false : true, "settings") },
-            { label: "成员 Bot", onclick: () => toggleChannelDrawer(true, "bots") },
-            { label: "状态本与记忆", onclick: () => toggleChannelDrawer(true, "memory") },
-            { label: "定时与任务", onclick: () => toggleChannelDrawer(true, "tasks") },
+            { label: C.drawerOpen ? "收起频道设置" : "频道设置", icon: "gear", onclick: () => toggleChannelDrawer(!C.drawerOpen, "settings") },
+            { label: "成员 Bot", icon: "spark", onclick: () => toggleChannelDrawer(true, "bots") },
+            { label: "状态本与记忆", icon: "notebook", onclick: () => toggleChannelDrawer(true, "memory") },
+            { label: "定时与任务", icon: "clock", onclick: () => toggleChannelDrawer(true, "tasks") },
           ]);
         },
       },

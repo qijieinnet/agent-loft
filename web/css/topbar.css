@@ -163,6 +163,7 @@
 }
 
 .topbar .conv-expert-icon {
+  touch-action: manipulation;
   order: -1;
   margin-right: -4px;
   display: inline-grid;
