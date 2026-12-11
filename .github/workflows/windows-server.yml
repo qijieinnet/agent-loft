@@ -43,22 +43,39 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $node scripts/windows-server-smoke.mjs "$prefix/node_modules/agent-loft/bin/cli.js"
           exit $LASTEXITCODE
-      - name: Exercise the Windows MCP pipe and the native engine entry points
-        shell: pwsh
-        run: |
-          npm ci
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:LOFT_TEST_CODEX_PREFIX = Join-Path $env:RUNNER_TEMP 'Loft Codex'
-          npm install -g --prefix $env:LOFT_TEST_CODEX_PREFIX @openai/codex --no-audit --no-fund
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node bin/verify-engine.mjs . claude
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --import tsx --test --test-timeout=60000 test/windows-engine.test.ts test/uploads.test.ts
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --import tsx --test --test-timeout=60000 --test-name-pattern="MCP" test/tasks.test.ts
-          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7
         with:
           name: Agent-Loft-Windows-x64
           path: desktop/dist/Agent-Loft-Setup-*-x64.exe
           if-no-files-found: error
+
+  engines:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install locked server and SDK dependencies
+        run: npm ci --no-audit --no-fund
+        timeout-minutes: 10
+      - name: Verify the packaged Claude binary
+        run: node bin/verify-engine.mjs . claude
+        timeout-minutes: 2
+      - name: Verify signed MCP tools through a Windows named pipe
+        run: node --import tsx --test --test-timeout=60000 --test-name-pattern="MCP" test/tasks.test.ts
+        timeout-minutes: 2
+      - name: Install the upstream Codex CLI
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'Loft Codex'
+          "LOFT_TEST_CODEX_PREFIX=$prefix" >> $env:GITHUB_ENV
+          npm install -g --prefix $prefix @openai/codex --no-audit --no-fund
+        timeout-minutes: 4
+      - name: Verify native Codex handshake and file uploads
+        run: node --import tsx --test --test-timeout=60000 test/windows-engine.test.ts test/uploads.test.ts
+        timeout-minutes: 2
