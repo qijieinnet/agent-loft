@@ -164,3 +164,42 @@ test("聊天草稿储存异常时仍可使用内存，其他标签页的独立�
   assert.doesNotThrow(() => blocked.flush());
   assert.equal(blocked.draftPreview("conv:a"), "保留在内存");
 });
+
+test("引用协议保留嵌套符号、空行和缩进，不拆普通文本和 Markdown", async () => {
+  // @ts-expect-error 前端模块没有类型声明
+  const { formatQuote, parseQuote } = await import("../web/lib/quote.js");
+  const quote = { text: "  第一行\n\n> 引用\n    return 42;", authorName: "小明" };
+  const text = "这是什么意思？\n\n> 补充";
+  const encoded = formatQuote(text, quote);
+  assert.match(encoded, /^> 【引用】 小明\n>   第一行/);
+  assert.deepEqual(parseQuote(encoded.replaceAll("\n", "\r\n")), { quote, text });
+  assert.deepEqual(parseQuote(formatQuote("", { text: "只有附件" }).trim()), { text: "", quote: { text: "只有附件" } });
+  for (const plain of [text, "> 普通引用\n> 内容\n\n问题", "> 【引用】\n没有前缀\n\n问题", "普通\n多行"]) {
+    assert.equal(formatQuote(plain), plain);
+    assert.deepEqual(parseQuote(plain), { text: plain });
+  }
+});
+
+test("无正文的引用随新对话迁移，替换选段、频道局部引用和取消会落盘", () => {
+  const options = { storage: fakeStorage(), userId: "q" };
+  const drafts = createDraftStore(options);
+  const conv = conversationDraftKey("q");
+  const channel = channelDraftKey("q");
+  const quote = { text: "引用\n缩进", authorName: "Bot" };
+  drafts.save(NEW_DRAFT, { quote });
+  drafts.flush();
+  assert.deepEqual(createDraftStore(options).get(NEW_DRAFT).quote, quote);
+  drafts.move(NEW_DRAFT, conv);
+  drafts.save(conv, { quote: { ...quote, text: "新选段" } });
+  const replyTo = { id: "ref", authorName: "Bot", text: "完整消息", quoteText: "完整" };
+  drafts.save(channel, { replyTo });
+  drafts.save(channel, { replyTo: { ...replyTo, quoteText: "消息" } });
+  drafts.flush();
+  const restored = createDraftStore(options);
+  assert.equal(restored.hasDraft(NEW_DRAFT), false);
+  assert.equal(restored.get(conv).quote.text, "新选段");
+  assert.equal(restored.get(channel).replyTo.quoteText, "消息");
+  restored.save(conv, { quote: null });
+  restored.flush();
+  assert.equal(createDraftStore(options).hasDraft(conv), false);
+});

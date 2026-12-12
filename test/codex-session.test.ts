@@ -1029,3 +1029,50 @@ test("一次性跨 Bot 协助会话通过 thread/start.developerInstructions 传
   start.reject(new Error("disposed"));
   await tick();
 });
+
+test("快速提问仅转发临时 Codex 线程的正文，停止时中断并退订", async t => {
+  t.mock.method(appServer, "call", (method: string, params: unknown) =>
+    new Promise((resolve, reject) => calls.push({ method, params, resolve, reject })));
+  for (const stop of [false, true]) {
+    calls.length = 0;
+    const controller = new AbortController();
+    const deltas: string[] = [];
+    const result = new CodexDriver().quickAsk({ system: "只读", prompt: "解释" }, delta => deltas.push(delta), controller.signal);
+    take("model/list").resolve({ data: [{ model: "test-mini" }] });
+    await tick();
+    take("config/read").resolve({ config: { mcp_servers: { private: {} } } });
+    await tick();
+    const start = take("thread/start");
+    assert.equal(start.params.model, "test-mini");
+    assert.equal(start.params.ephemeral, true);
+    assert.equal(start.params.approvalPolicy, "never");
+    assert.equal(start.params.sandbox, "read-only");
+    assert.equal(start.params.config["mcp_servers.private.enabled"], false);
+    assert.equal(start.params.config["features.shell_tool"], false);
+    const threadId = "quick";
+    start.resolve({ thread: { id: threadId } });
+    await tick();
+    const turn = take("turn/start");
+    assert.equal(turn.params.effort, "low");
+    assert.equal(turn.params.outputSchema, undefined);
+    turn.resolve({ turn: { id: "turn" } });
+    await tick();
+    notify("item/started", { threadId, item: { type: "agentMessage", id: "note", phase: "commentary" } });
+    notify("item/agentMessage/delta", { threadId: "main", delta: "无关" });
+    notify("item/agentMessage/delta", { threadId, itemId: "note", delta: "过程" });
+    notify("item/agentMessage/delta", { threadId, itemId: "answer", delta: "答案" });
+    assert.deepEqual(deltas, ["答案"]);
+    if (stop) {
+      controller.abort();
+      await assert.rejects(result, { name: "AbortError" });
+      const cancel = take("turn/interrupt");
+      assert.deepEqual(cancel.params, { threadId, turnId: "turn" });
+      cancel.resolve({});
+    } else {
+      notify("item/completed", { threadId, item: { type: "agentMessage", text: "答案" } });
+      notify("turn/completed", { threadId, turn: { status: "completed" } });
+      assert.equal((await result).text, "答案");
+    }
+    take("thread/unsubscribe").resolve({});
+  }
+});

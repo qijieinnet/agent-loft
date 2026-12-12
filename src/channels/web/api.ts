@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { AGENT_IDS, accountBoundEngine, config, listWorkspaceDirs, resolveWorkspacePath, saveConfig, type AppConfig } from "../../core/config.js";
 import { expandHomePath } from "../../core/paths.js";
 import { cleanCustomCommands } from "../../core/command-catalog.js";
+import { quickAskApi } from "./quick-ask.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
 import { approve, listApproved, listPending, revoke } from "../../core/pairing.js";
@@ -779,6 +780,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/account/links" || p.startsWith("/api/account/links/")) return linksAccountApi(req, res, p, user);
   if (p === "/api/account/memory/sync" || p.startsWith("/api/account/memory/sync/")) return syncApi(req,res,p,user.id);
   if (p === "/api/account/memos/sync" || p.startsWith("/api/account/memos/sync/")) return memoSyncApi(req, res, p, user.id);
+  if (p === "/api/quick-ask" && method === "POST") return quickAskApi(req, res, user);
   if (p === "/api/bots" || p.startsWith("/api/bots/")) return handleBotsApi(req, res, url, user);
   if (p === "/api/channels" || p.startsWith("/api/channels/")) return handleBotChannelsApi(req, res, url, user);
   const admin = isAdmin(user);

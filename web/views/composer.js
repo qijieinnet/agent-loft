@@ -1,3 +1,6 @@
+import { formatQuote } from "../lib/quote.js";
+import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
+import { closeSelectionActions } from "./selection-actions.js";
 import { assertDraftBranchReady } from "./draft-git.js";
 import { openModelPicker } from "./composer-models.js";
 import { fill, h, icon, ICON, isTouch, toast } from "../lib/dom.js";
@@ -27,15 +30,31 @@ import { drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadD
 let keepMenus = false;
 let composerTarget = null;
 const sendingDrafts = new Set();
+let composerQuote = null;
+
+function showQuote(quote) {
+  composerQuote = quote ?? null;
+  renderQuoteBar(ui.quoteBar, composerQuote, () => quoteInComposer(null));
+  updateSendBtn();
+}
+
+export function quoteInComposer(quote, question) {
+  if (!composerTarget || S.sending) return false;
+  showQuote(quote);
+  appendQuestion(ui.input, question);
+  saveComposerDraft();
+  return true;
+}
 
 export function saveComposerDraft() {
   if (!composerTarget || !ui.input) return;
   drafts.setUploads(composerTarget, S.uploads);
-  drafts.save(composerTarget, inputDraftState(ui.input));
+  drafts.save(composerTarget, { ...inputDraftState(ui.input), quote: composerQuote });
 }
 
 export function switchComposerDraft(target) {
   if (composerTarget === target) return;
+  closeSelectionActions();
   saveComposerDraft();
   drafts.flush();
   cancelVoice();
@@ -45,6 +64,7 @@ export function switchComposerDraft(target) {
   composerTarget = target;
   S.sending = sendingDrafts.has(target);
   const draft = drafts.get(target);
+  showQuote(draft.quote);
   restoreDraftInput(ui.input, draft);
   S.uploads = draft.uploads;
   autosize();
@@ -60,6 +80,7 @@ export function discardConversationDraft(key) {
     cancelVoice();
     closeSlashMenu();
     closeMemoMention();
+    showQuote(null);
     restoreDraftInput(ui.input, {});
     autosize();
     refreshComposerUploads(target);
@@ -82,7 +103,7 @@ export function clearScheduledDraftText(key, text) {
   const target = conversationDraftKey(key);
   if (composerTarget === target) saveComposerDraft();
   if (drafts.get(target).text !== text) return;
-  drafts.save(target, { text: "" });
+  drafts.save(target, { text: "", quote: drafts.get(target).quote });
   drafts.flush();
   if (composerTarget === target) {
     ui.input.value = "";
@@ -160,6 +181,7 @@ export function renderComposer() {
   ui.modelSlot = h("span", { class: "model-slot" });
   ui.permSlot = h("span", { class: "perm-slot" });
   ui.ctxRing = h("span", { class: "ctx-ring-slot" });
+  ui.quoteBar = h("div", { class: "ch-reply-bar", hidden: true });
   ui.chips = h("div", { class: "chips" });
   ui.schedBar = h("div", { class: "sched-bar", hidden: true });
   ui.todoBar = h("div", { class: "todo-bar", hidden: true });
@@ -168,6 +190,7 @@ export function renderComposer() {
     "div",
     { class: "composer" },
     ui.slashMenu,
+    ui.quoteBar,
     ui.chips,
     ui.input,
     h(
@@ -236,7 +259,7 @@ export function updateSendBtn() {
   // 最右侧共用一个位置：空闲且没有草稿时通话，有文字/附件时发送；回复中仍保留停止。
   const draft = hasDraft();
   const editing = S.editingMessage === S.current && !!S.current;
-  const showCall = canCall() && !draft && !S.busy && !S.sending && !editing;
+  const showCall = canCall() && !composerQuote && !draft && !S.busy && !S.sending && !editing;
   if (ui.callBtn) ui.callBtn.hidden = !showCall;
   ui.sendBtn.hidden = showCall;
   if (editing) {
@@ -253,7 +276,7 @@ export function updateSendBtn() {
   }
   const stop = S.busy && !draft;
   ui.sendBtn.innerHTML = stop ? ICON.stop : ICON.send;
-  ui.sendBtn.title = stop ? "停止" : "发送";
+  ui.sendBtn.title = stop ? "停止" : composerQuote && !draft ? "输入正文或添加附件后发送" : "发送";
   ui.sendBtn.disabled = !stop && !draft;
 }
 
@@ -400,9 +423,10 @@ export async function sendMessage() {
   const originalTarget = composerTarget;
   if (!originalTarget || S.sending) return;
   cancelVoice();
-  const text = ui.input.value;
+  const body = ui.input.value;
+  const text = formatQuote(body, composerQuote);
   const uploads = S.uploads;
-  if (!text.trim() && uploads.length === 0) return;
+  if (!body.trim() && uploads.length === 0) return;
   if (uploads.some((u) => u.uploading)) {
     toast("附件还在上传，稍等");
     return;
@@ -436,7 +460,7 @@ export async function sendMessage() {
   if (composerTarget === target) saveComposerDraft();
   const draft = drafts.get(target);
   const remaining = draft.uploads.filter((upload) => !uploads.includes(upload));
-  const sentText = (draft.text ?? "") === text;
+  const sentText = formatQuote(draft.text ?? "", draft.quote) === text;
   if (sentText && !remaining.length) drafts.clear(target);
   else {
     if (sentText) drafts.save(target, { text: "" });
@@ -452,6 +476,7 @@ export async function sendMessage() {
     return;
   }
   if (sentText) {
+    showQuote(null);
     ui.input.value = "";
     autosize();
   }

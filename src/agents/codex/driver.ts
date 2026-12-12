@@ -14,6 +14,7 @@ import type {
   AgentEvents,
   AgentSession,
   CompleteRequest,
+  QuickAskRequest,
   HistoryMessage,
   InteractionHost,
   ModelInfo,
@@ -308,7 +309,11 @@ export class CodexDriver implements AgentDriver {
    * 只读沙箱，思考程度 low，用 outputSchema 拿 JSON。
    */
   async complete(req: CompleteRequest): Promise<unknown> {
-    const signal = AbortSignal.timeout(req.timeoutMs ?? 120_000);
+    return JSON.parse(await this.isolatedTurn(req, AbortSignal.timeout(req.timeoutMs ?? 120_000)));
+  }
+
+  private async isolatedTurn(req: CompleteRequest | QuickAskRequest, signal: AbortSignal, onDelta?: (delta: string) => void) {
+    signal.throwIfAborted();
     const cwd = os.tmpdir();
     const overrides = await isolatedCompletionConfig(cwd);
     signal.throwIfAborted();
@@ -318,6 +323,7 @@ export class CodexDriver implements AgentDriver {
     });
     const threadId = res.thread.id;
     let text = "";
+    const commentary = new Set<string>();
     let turnId: string | undefined;
     let unsubscribe = () => {};
     let onExit = () => {};
@@ -334,9 +340,11 @@ export class CodexDriver implements AgentDriver {
       };
       onExit = appServer.onExit(reason => reject(new Error(reason)));
       unsubscribe = appServer.onNotification((method, params) => {
-        const p = params as { threadId?: string; item?: { type?: string; text?: string; phase?: string | null };
+        const p = params as { threadId?: string; delta?: string; itemId?: string; item?: { id?: string; type?: string; text?: string; phase?: string | null };
           turn?: { status?: string; error?: { message?: string } } };
         if (p.threadId !== threadId) return;
+        if (method === "item/started" && p.item?.phase === "commentary" && p.item.id) commentary.add(p.item.id);
+        if (method === "item/agentMessage/delta" && p.delta && !commentary.has(p.itemId ?? "")) onDelta?.(p.delta);
         if (method === "item/completed" && p.item?.type === "agentMessage" && p.item.phase !== "commentary") text = p.item.text ?? text;
         if (method === "turn/completed") {
           if (p.turn?.status === "completed") resolve();
@@ -350,18 +358,27 @@ export class CodexDriver implements AgentDriver {
       signal.throwIfAborted();
       const started = await appServer.call<{ turn: { id: string } }>("turn/start", {
         threadId, input: [{ type: "text", text: req.prompt, text_elements: [] }],
-        effort: "low", outputSchema: req.schema,
+        effort: "low", ...("schema" in req ? { outputSchema: req.schema } : {}),
       });
       turnId = started.turn.id;
       if (cancelRequested || signal.aborted) cancel();
       await done;
-      return JSON.parse(text);
+      return text;
     } finally {
       unsubscribe();
       onExit();
       signal.removeEventListener("abort", onAbort);
       void appServer.call("thread/unsubscribe", { threadId }).catch(() => {});
     }
+  }
+
+  async quickAsk(req: QuickAskRequest, onDelta: (delta: string) => void, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    // 只用当前账号列出的轻量模型，兼容没有 mini 的自定义提供商。
+    const model = req.model || (await this.listModels().catch(() => [])).find(m =>
+      /(?:^|[-.])mini(?:[-.]|$)/i.test(m.id) && (!m.efforts || m.efforts.includes("low")))?.id;
+    const text = await this.isolatedTurn({ ...req, model }, signal ?? AbortSignal.timeout(120_000), onDelta);
+    return { text, by: model ? `${this.label} · ${model}` : this.label };
   }
 
   diagnose(err: unknown) {

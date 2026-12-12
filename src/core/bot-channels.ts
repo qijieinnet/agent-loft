@@ -94,6 +94,7 @@ export type BotChannelMessage = {
   text: string;
   attachments: AttachmentInfo[];
   replyToId?: string;
+  quoteText?: string;
   targetBotIds: string[];
   taskId?: string;
   convKey?: string;
@@ -234,6 +235,7 @@ type ChannelMessageRow = {
   text: string;
   attachments_json: string;
   reply_to_id: string | null;
+  quote_text: string | null;
   target_bot_ids_json: string;
   task_id: string | null;
   conv_key: string | null;
@@ -350,6 +352,7 @@ function rowToMessage(r: ChannelMessageRow): BotChannelMessage {
     authorName: r.author_name,
     text: r.text,
     attachments: parseJson<AttachmentInfo[]>(r.attachments_json, []),
+    ...(r.quote_text ? { quoteText: r.quote_text } : {}),
     ...(r.reply_to_id ? { replyToId: r.reply_to_id } : {}),
     targetBotIds: parseJson<string[]>(r.target_bot_ids_json, []),
     ...(r.task_id ? { taskId: r.task_id } : {}),
@@ -1177,6 +1180,7 @@ export type AppendChannelMessageInput = {
   text: string;
   attachments?: AttachmentInfo[];
   replyToId?: string;
+  quoteText?: string;
   targetBotIds?: string[];
   taskId?: string;
   convKey?: string;
@@ -1193,9 +1197,9 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
   sql(
     `INSERT INTO bot_channel_messages (
       id, channel_id, author_kind, author_id, author_name, text,
-      attachments_json, reply_to_id, target_bot_ids_json, task_id, conv_key,
+      attachments_json, reply_to_id, quote_text, target_bot_ids_json, task_id, conv_key,
       status, steps_json, footer, changes_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.channelId,
@@ -1205,6 +1209,7 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     text,
     JSON.stringify(input.attachments ?? []),
     input.replyToId ?? null,
+    input.quoteText?.slice(0, BOT_CHANNEL_LIMITS.messageText) || null,
     JSON.stringify(input.targetBotIds ?? []),
     input.taskId ?? null,
     input.convKey ?? null,

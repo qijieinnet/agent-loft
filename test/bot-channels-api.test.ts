@@ -26,6 +26,9 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const base = `http://127.0.0.1:${port}`;
   saveConfig({ ...structuredClone(config()), workspaceRoot: root, web: { ...config().web, host: "127.0.0.1", port, quotaEnabled: false } });
 
+  let resolveCancel!: () => void;
+  const cancelled = new Promise<void>(resolve => { resolveCancel = resolve; });
+  let quickPrompt = "";
   let holdApiTurn = false;
   let releaseApiTurn: (() => void) | null = null;
   hub.registerDriver({
@@ -34,6 +37,17 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
     capabilities: { effort: false, fork: false, cost: false, streaming: true },
     start: async () => {},
     stop: async () => {},
+    async quickAsk(req, delta, signal) {
+      quickPrompt = req.prompt;
+      const { question } = JSON.parse(quickPrompt);
+      delta("第");
+      if (question === "出错") throw new Error("internal details");
+      if (question === "取消") await new Promise<void>(resolve => {
+        signal!.addEventListener("abort", () => { resolveCancel(); resolve(); });
+      });
+      delta("二");
+      return { text: "第二", by: "FakeClaude" };
+    },
     createSession: (_opts, events) => ({
       sessionId: "fake-api-sid",
       send(input) {
@@ -88,6 +102,34 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
 
+  await t.test("快速提问检查登录、输入、截断、SSE 正常及失败结束、客户端取消", async () => {
+    const ask = (body: unknown, cookie = adminCookie) => req("POST", "/api/quick-ask", body, cookie);
+    const valid = { selectedText: "摘录", question: "解释" };
+    assert.equal((await ask(valid, "")).status, 401);
+    for (const body of [null, {}, { ...valid, selectedText: " " }, { ...valid, question: 42 },
+      { ...valid, history: [{ role: "system", text: "恶意" }] }]) {
+      assert.equal((await ask(body)).status, 400);
+    }
+    assert.equal((await ask({ ...valid, convKey: "missing" })).status, 403);
+    const response = await ask({ ...valid, selectedText: "字".repeat(4500), surroundingText: "文".repeat(4800),
+      history: Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: String(i) })) });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type")!, /text\/event-stream/);
+    assert.equal(await response.text(), 'event: delta\ndata: {"delta":"第"}\n\nevent: delta\ndata: {"delta":"二"}\n\nevent: done\ndata: {"text":"第二","by":"FakeClaude"}\n\n');
+    const prompt = JSON.parse(quickPrompt);
+    assert.equal(prompt.selectedText.length, 4000);
+    assert.equal(prompt.surroundingText.length, 4000);
+    assert.equal(prompt.history.length, 6);
+    assert.equal(prompt.history[0].text, "2");
+    const failed = await (await ask({ ...valid, question: "出错" })).text();
+    assert.match(failed, /event: error/);
+    assert.doesNotMatch(failed, /internal details|event: done/);
+    const reader = (await ask({ ...valid, question: "取消" })).body!.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /event: delta/);
+    await reader.cancel();
+    await cancelled;
+  });
+
   // 1. 先创建两个 Bot
   const b1 = ((await (await req("POST", "/api/bots", { expertId: "claude", name: "架构师" })).json()) as { bot: { id: string } }).bot;
   const b2 = ((await (await req("POST", "/api/bots", { expertId: "claude", name: "测试员" })).json()) as { bot: { id: string } }).bot;
@@ -111,6 +153,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   // 3. 未邀请时，member 无权查看或发消息
   assert.equal((await req("GET", `/api/channels/${channel.id}`, undefined, memberCookie)).status, 404);
   assert.equal((await req("POST", `/api/channels/${channel.id}/messages`, { text: "hi" }, memberCookie)).status, 400);
+
+  assert.equal((await req("POST", "/api/quick-ask", { selectedText: "摘录", question: "解释", channelId: channel.id }, memberCookie)).status, 403);
 
   // 4. 添加第二个 Bot 到频道
   const addBotRes = await req("POST", `/api/channels/${channel.id}/bots`, { botId: b2.id, roleNote: "负责回归测试" });
@@ -177,9 +221,13 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal(firstRes.status, 200);
   await new Promise((r) => setTimeout(r, 25));
 
-  const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 待撤销排队" });
+  const first = await firstRes.json() as { userMessage: { id: string } };
+  const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, {
+    text: "@架构师 待撤销排队", replyToId: first.userMessage.id, quoteText: "占位",
+  });
   assert.equal(cancelTargetRes.status, 200);
-  const cancelTarget = (await cancelTargetRes.json()) as { userMessage: { id: string; status: string } };
+  const cancelTarget = (await cancelTargetRes.json()) as { userMessage: { id: string; status: string; quoteText: string } };
+  assert.equal(cancelTarget.userMessage.quoteText, "占位");
   assert.equal(cancelTarget.userMessage.status, "queued");
 
   const jumpTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 待插队执行" });
@@ -189,7 +237,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
 
   const canceledRes = await req("POST", `/api/channels/${channel.id}/messages/${cancelTarget.userMessage.id}/cancel-queued`, {});
   assert.equal(canceledRes.status, 200);
-  const canceledBody = (await canceledRes.json()) as { ok: boolean; draft: { text: string } };
+  const canceledBody = (await canceledRes.json()) as { ok: boolean; draft: { text: string; quoteText: string } };
+  assert.equal(canceledBody.draft.quoteText, "占位");
   assert.equal(canceledBody.draft.text, "@架构师 待撤销排队");
 
   holdApiTurn = false;

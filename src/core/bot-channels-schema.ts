@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS bot_channel_messages (
   text TEXT NOT NULL,
   attachments_json TEXT NOT NULL DEFAULT '[]',
   reply_to_id TEXT,
+  quote_text TEXT,
   target_bot_ids_json TEXT NOT NULL DEFAULT '[]',
   task_id TEXT,
   conv_key TEXT,

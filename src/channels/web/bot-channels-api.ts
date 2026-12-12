@@ -416,6 +416,7 @@ export async function handleBotChannelsApi(
         attachments,
         ...(targetBotIds?.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId } : {}),
+        ...(typeof body.quoteText === "string" ? { quoteText: body.quoteText } : {}),
       });
       sendJson(res, 200, resData);
     } catch (err) {

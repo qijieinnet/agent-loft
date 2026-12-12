@@ -3,6 +3,7 @@
 // 会话怎么跑见 session.ts；会话列表 / 历史是读 CLI 的记录文件（history.ts），SDK 没提供这些接口。
 // 分叉、回退暂不支持：CLI 的记录格式没有公开，自己拼一条新记录风险太大。
 import os from "node:os";
+import { streamSdkAnswer } from "../quick-ask.js";
 import type { AgentCommand } from "../../core/command-catalog.js";
 import { config } from "../../core/config.js";
 import type {
@@ -10,6 +11,7 @@ import type {
   AgentEvents,
   AgentSession,
   CompleteRequest,
+  QuickAskRequest,
   HistoryMessage,
   InteractionHost,
   ModelInfo,
@@ -149,6 +151,14 @@ export class WorkBuddyDriver implements AgentDriver {
       clearTimeout(timer);
       abort.abort();
     }
+  }
+
+  async quickAsk(req: QuickAskRequest, onDelta: (delta: string) => void, signal?: AbortSignal) {
+    const { query } = await loadSdk();
+    const text = await streamSdkAnswer(req, onDelta, signal, opts => query({
+      prompt: req.prompt, options: { ...baseOptions(), ...opts },
+    }));
+    return { text, by: this.label };
   }
 
   diagnose(err: unknown) {

@@ -19,14 +19,14 @@ const vendor = {
 };
 const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
 
-async function fixture(t, viewport, { drafts = false, pending = [] } = {}) {
+async function fixture(t, viewport, { drafts = false, pending = [], touch = false } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
     args: ["--no-sandbox"],
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport, serviceWorkers: "block" });
+  const page = await browser.newPage({ viewport, hasTouch: touch, serviceWorkers: "block" });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, []));
@@ -1423,4 +1423,151 @@ test("多图附件堆叠，打开后能切换并下载当前图片", async (t) =
   await viewer.getByRole("button", { name: "下一张照片" }).click();
   await viewer.getByRole("button", { name: "更多操作" }).click();
   assert.equal(new URL(await viewer.getByRole("link", { name: "下载" }).getAttribute("href"), page.url()).searchParams.get("path"), "/tmp/二.png");
+});
+
+async function selectMessageText(locator, end) {
+  await locator.evaluate((el, end) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    if (end) range.setEnd(el.firstChild, end);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  }, end);
+}
+
+for (const width of [1280, 390]) test(`划词操作：清理代码、追问、保留草稿并转入对话（${width}px）`, async t => {
+  const page = await fixture(t, { width, height: 800 }, { drafts: true, touch: width === 390 });
+  page.setDefaultTimeout(6000);
+  await page.emulateMedia({ colorScheme: width === 390 ? "dark" : "light", reducedMotion: "reduce" });
+  const requests = [];
+  await page.route("**/api/quick-ask", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ contentType: "text/event-stream", body:
+      'event: delta\ndata: {"delta":"这是"}\n\nevent: done\ndata: {"text":"这是 **回答**","by":"测试引擎"}\n\n' });
+  });
+  await page.evaluate(async () => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: text => { window.copied = text; } } });
+    const { WS } = await import("/lib/ws.js");
+    WS.request = async data => { window.sent = data; return {}; };
+    window.messages.addItem({ type: "ai", committed: "示例代码\n\n```js\n  const a = 1;\n```", steps: [], done: true });
+  });
+  const main = page.locator(".composer textarea");
+  const bar = page.locator(".selection-actions");
+  const code = page.locator(".msg-ai pre");
+  await main.fill("原有草稿");
+  await selectMessageText(code);
+  await bar.waitFor();
+  const rect = await bar.boundingBox();
+  assert.ok(rect.x >= 8 && rect.x + rect.width <= width - 8);
+  await bar.getByText("复制").click();
+  assert.equal((await page.evaluate(() => window.copied)).trimEnd(), "  const a = 1;");
+  await selectMessageText(code);
+  await bar.getByText("快速提问").click();
+  const card = page.locator(".quick-ask");
+  assert.equal(await card.locator(".quick-chips button").count(), 3);
+  const box = await card.boundingBox();
+  if (width === 390) {
+    assert.equal(box.width, width);
+    assert.equal(box.y + box.height, 800);
+    assert.ok(await bar.count() === 0);
+  } else assert.equal(box.width, 400);
+  await card.getByText("解释这段代码").click();
+  await card.locator("strong").waitFor();
+  assert.equal(requests[0].convKey, "web:1");
+  assert.doesNotMatch(requests[0].surroundingText, /复制/);
+  await page.mouse.click(4, 4);
+  assert.ok(await card.isVisible());
+  await card.locator("textarea").fill("能举例吗");
+  await card.locator("textarea").press("Enter");
+  await card.locator("strong").nth(1).waitFor();
+  assert.equal(requests[1].history.length, 2);
+  await card.getByText("转入当前对话").last().click();
+  assert.equal(await main.inputValue(), "原有草稿\n能举例吗");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".ch-reply-bar:visible").count(), 0);
+  await selectMessageText(code);
+  await bar.getByText("引用").click();
+  await page.locator(".composer .send-btn:visible").click();
+  await page.waitForFunction(() => window.sent);
+  assert.match(await page.evaluate(() => window.sent.text), /^> 【引用】.*\n>   const a = 1;[\s\S]*原有草稿\n能举例吗$/);
+  await page.evaluate(() => window.messages.addItem({ type: "user", text: window.sent.text }));
+  assert.match(await page.locator(".msg-quote").textContent(), /const a/);
+  assert.equal(await page.locator(".msg-user").textContent(), "原有草稿\n能举例吗");
+});
+
+test("频道划词引用：定位源消息、恢复局部引用并携带原消息 ID", async t => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  page.setDefaultTimeout(6000);
+  const channel = { id: "review", name: "讨论", bots: [], userCount: 1, botCount: 0 };
+  await page.route("**/api/channels/review", route => route.fulfill({ json: { channel, pending: [], messages: [
+    { id: "src", authorKind: "bot", authorId: "bot", authorName: "助手", text: "频道回复", status: "done", createdAt: 1 },
+    { id: "ref", authorKind: "user", authorName: "小王", text: "展开说说", replyToId: "src", quoteText: "回复", status: "done", createdAt: 2 },
+  ] } }));
+  let sent;
+  await page.route("**/api/channels/review/messages", route => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ json: {} });
+  });
+  const open = () => page.evaluate(async () => (await import("/views/channels.js")).openChannel("review"));
+  await open();
+  await page.getByText("回复 助手：回复", { exact: true }).click();
+  await page.locator(".ch-msg-ai.quote-highlight").waitFor();
+  await selectMessageText(page.locator(".ch-msg-ai .md p"), 2);
+  await page.locator(".selection-actions").getByText("引用").click();
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  await open();
+  assert.equal(await page.locator(".ch-composer .ch-reply-bar-text").textContent(), "引用 助手：频道");
+  await page.locator(".ch-composer textarea").fill("请解释");
+  await page.locator(".ch-composer .send-btn").click();
+  assert.equal(sent.replyToId, "src");
+  assert.equal(sent.quoteText, "频道");
+});
+
+test("划词浮条随滚动消失，问答卡支持拖动、停止与主动关闭", async t => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  page.setDefaultTimeout(6000);
+  await page.evaluate(() => {
+    window.messages.addItem({ type: "user", text: "测试摘录" });
+    const fetch = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url !== "/api/quick-ask") return fetch(url, opts);
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('event: delta\ndata: {"delta":"**部分内容**"}\n\n'));
+          opts.signal.addEventListener("abort", () => {
+            window.stopped = true;
+            controller.error(opts.signal.reason);
+          });
+        },
+      });
+      return Promise.resolve(new Response(stream));
+    };
+  });
+  const message = page.locator(".msg-user");
+  const bar = page.locator(".selection-actions");
+  await selectMessageText(message);
+  await bar.waitFor();
+  await page.locator(".messages").dispatchEvent("scroll");
+  await bar.waitFor({ state: "hidden" });
+  await selectMessageText(message, 2);
+  await bar.getByText("快速提问").click();
+  const card = page.locator(".quick-ask");
+  await page.mouse.click(4, 4);
+  await card.waitFor({ state: "hidden" });
+  await selectMessageText(message);
+  await bar.getByText("快速提问").click();
+  await card.locator("header").hover();
+  const box = await card.boundingBox();
+  await page.mouse.down();
+  await page.mouse.move(box.x + 120, box.y + 125, { steps: 5 });
+  await page.mouse.up();
+  assert.ok((await card.boundingBox()).y > box.y + 60);
+  await card.getByText("解释一下").click();
+  await card.locator("strong").waitFor();
+  await page.mouse.click(4, 4);
+  await card.getByRole("button", { name: "停止" }).click();
+  await page.waitForFunction(() => window.stopped);
+  await card.getByText("已停止").waitFor();
+  await page.keyboard.press("Escape");
+  await card.waitFor({ state: "hidden" });
 });

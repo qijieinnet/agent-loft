@@ -249,6 +249,13 @@ export function database(): DatabaseSync {
   opened.exec(syncSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
+  if (!opened.prepare("PRAGMA table_info(bot_channel_messages)").all().some(c => c.name === "quote_text")) {
+    try {
+      opened.exec("ALTER TABLE bot_channel_messages ADD COLUMN quote_text TEXT");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
   opened.exec(memoSyncSchema);
   const memoDocColumns = opened.prepare("PRAGMA table_info(memo_documents)").all() as { name: string }[];
   for (const [col, def] of [

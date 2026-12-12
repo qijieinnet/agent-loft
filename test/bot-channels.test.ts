@@ -8,7 +8,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-bot-channels-"));
 process.env.AGENT_LOFT_HOME = home;
 
 const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
-const { database } = await import("../src/core/db.js");
+const { database, closeDatabaseForTest } = await import("../src/core/db.js");
 const { createUser, getUser } = await import("../src/core/users.js");
 const { getConversation, isExpired, updateAgentBinding } = await import("../src/core/store.js");
 const { canSeeConv } = await import("../src/channels/web/access.js");
@@ -21,6 +21,7 @@ const {
   addChannelMemory,
   addChannelUser,
   appendChannelMessage,
+  botChannelEvents,
   archiveBotChannel,
   canAccessBotChannel,
   channelPromptBlock,
@@ -166,6 +167,20 @@ test("Bot 频道数据库表正确初始化", () => {
   }
 });
 
+test("旧频道表兼容新增 quote_text，已有消息仍可读，重复启动安全", () => {
+  database().exec(`ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
+    INSERT INTO bot_channel_messages (id,channel_id,seq,author_kind,author_id,author_name,text,status,created_at,updated_at)
+    VALUES ('legacy','old',-1,'user','u','用户','原消息','completed',1,1)`);
+  closeDatabaseForTest();
+  for (let i = 0; i < 2; i++) {
+    assert.ok(database().prepare("PRAGMA table_info(bot_channel_messages)").all().some(c => c.name === "quote_text"));
+    const msg = listChannelMessages("old")[0]!;
+    assert.equal(msg.text, "原消息");
+    assert.equal(msg.quoteText, undefined);
+    closeDatabaseForTest();
+  }
+});
+
 test("频道 CRUD、成员 Bot 管理、共享目录、飞书绑定与底层隐藏会话豁免过期", () => {
   const ch = createBotChannel(
     alice.id,
@@ -280,7 +295,7 @@ test("频道记忆隔离、多人共享隐私边界与系统提示拼装", () =>
   deleteBotChannel(alice.id, ch.id);
 });
 
-test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文重置与压缩", async () => {
+test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文重置与压缩", { timeout: 5000 }, async t => {
   const ch = createBotChannel(
     alice.id,
     {
@@ -304,6 +319,14 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   assert.deepEqual(rLead.botIds, [beBot.id]);
   assert.equal(rLead.reason, "lead");
 
+  // 订阅完成事件，避免并发测试下靠固定延时猜测派发结束时间。
+  const completed = new Promise<void>(resolve => {
+    const listener = (id: string, message: import("../src/core/bot-channels.js").BotChannelMessage) => {
+      if (id === ch.id && message.authorId === feBot.id && message.status === "completed") resolve();
+    };
+    botChannelEvents.on("message", listener);
+    t.after(() => { botChannelEvents.off("message", listener); });
+  });
   // 发送一条消息给前端专家，并验证流式完成与增量同步
   const sent = await sendChannelMessage({
     channelId: ch.id,
@@ -313,7 +336,7 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   assert.deepEqual(sent.dispatchedBotIds, [feBot.id]);
 
   // 等待 FakeClaude 完成回复
-  await new Promise((r) => setTimeout(r, 80));
+  await completed;
   const msgsAfter = listChannelMessages(ch.id);
   assert.ok(msgsAfter.some((m) => m.authorKind === "bot" && m.authorId === feBot.id && m.status === "completed"));
 
@@ -330,6 +353,20 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   });
   assert.match(deltaPrompt, /<channel-recent-messages>/);
   assert.match(deltaPrompt, /前端专家/);
+
+  const ref = msgsAfter.find(m => m.authorKind === "bot" && m.authorId === feBot.id)!;
+  const excerpt = appendChannelMessage({
+    channelId: ch.id, authorKind: "user", authorId: alice.id, authorName: "alice",
+    text: "请解释", replyToId: ref.id, quoteText: "导航栏",
+  });
+  assert.equal(excerpt.quoteText, "导航栏");
+  const precise = buildChannelTurnPrompt({
+    channel: ch, cb: beCb, upToSeq: excerpt.seq, triggerMsg: excerpt,
+    directInstruction: excerpt.text, senderLabel: "alice", isLeadRouting: false,
+  });
+  assert.ok(precise.includes(`> 引用片段 [${ref.id} · ${ref.authorName}]：导航栏`));
+  assert.doesNotMatch(precise, /> 引用消息/);
+  assert.deepEqual(resolveChannelRecipients({ channel: ch, channelBots: bots, text: excerpt.text, replyToId: ref.id }).botIds, [feBot.id]);
 
   // 压缩上下文：写入摘要并滚存会话
   updateAgentBinding(beCb.convKey, "claude", { sessionId: "old-session-1" });

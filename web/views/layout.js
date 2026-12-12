@@ -4,6 +4,7 @@ import { contentHash, desktop, desktopMenu, desktopQuota, desktopSettings, frame
 import { clearAppNotifications, WS } from "../lib/ws.js";
 import { showAuth } from "./auth.js";
 import {
+  agentLabel,
   applyBootstrap,
   bootstrapQuery,
   closeSide,
@@ -26,7 +27,8 @@ import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
-import { bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
+import { registerSelectionActions } from "./selection-actions.js";
+import { quoteInComposer, bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
 import { currentChannelSummary, saveChannelDraft } from "./channels.js";
 import { createApprovalTray } from "./approval-tray.js";
 import { drafts, initDrafts } from "./drafts.js";
@@ -360,6 +362,15 @@ function renderLayout() {
   ui.messages = h("div", { class: "messages", tabindex: "-1" }, ui.msgInner, ui.spacer);
   ui.toBottom = h("button", { class: "to-bottom", title: "回到底部", hidden: true, onclick: () => scrollToBottom() }, icon("down"));
   ui.follow = true;
+  registerSelectionActions(ui.messages, root => {
+    const conv = S.convs.get(S.current);
+    const bot = conv?.botId && S.personalBots?.find(b => b.id === conv.botId);
+    const authorName = root.dataset.author || bot?.name || (conv && agentLabel(conv.agent)) || "AI";
+    return {
+      convKey: S.current, authorName,
+      quote: (text, question) => quoteInComposer({ text, authorName }, question),
+    };
+  });
   bindScrollWatch();
   ui.composerWrap = h("div", { class: "composer-wrap" });
   ui.main = h("main", { class: "main" }, ui.topbar, ui.messages, createNav(), ui.composerWrap);

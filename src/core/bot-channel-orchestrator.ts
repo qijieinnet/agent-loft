@@ -381,7 +381,9 @@ export function buildChannelTurnPrompt(params: {
 
   if (triggerMsg?.replyToId) {
     const ref = getChannelMessage(triggerMsg.replyToId);
-    if (ref) {
+    if (ref?.channelId === channel.id && triggerMsg.quoteText) {
+      parts.push(`> 引用片段 [${ref.id} · ${ref.authorName}]：${triggerMsg.quoteText.replace(/\n/g, "\n> ")}`);
+    } else if (ref?.channelId === channel.id) {
       parts.push(`> 引用消息 [${ref.id} · ${ref.authorName}]：${ref.text.slice(0, 400)}`);
     }
   }
@@ -646,6 +648,7 @@ export async function sendChannelMessage(params: {
   attachments?: SavedAttachment[];
   targetBotIds?: string[];
   replyToId?: string;
+  quoteText?: string;
   authorNameOverride?: string;
 }): Promise<{ userMessage: BotChannelMessage; dispatchedBotIds: string[]; taskIds: string[] }> {
   const { channelId, userId, attachments = [], targetBotIds, replyToId, authorNameOverride } = params;
@@ -655,6 +658,7 @@ export async function sendChannelMessage(params: {
   if (channel.archivedAt) throw new Error("该频道已归档，请先恢复后再发送消息");
   if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该频道发送消息");
 
+  if (replyToId && getChannelMessage(replyToId)?.channelId !== channelId) throw new Error("引用消息不在当前频道");
   const text = String(params.text ?? "").trim();
   if (!text && !attachments.length) throw new Error("消息内容不能为空");
 
@@ -697,6 +701,7 @@ export async function sendChannelMessage(params: {
     text,
     attachments: attachmentInfos,
     ...(replyToId ? { replyToId } : {}),
+    ...(replyToId && params.quoteText?.trim() ? { quoteText: params.quoteText } : {}),
     targetBotIds: resolved.botIds,
     status: canStartAnyNow ? "completed" : "queued",
   });
@@ -825,7 +830,7 @@ export function cancelQueuedChannelMessage(
   actorId: string,
   channelId: string,
   messageId: string,
-): { text: string; replyToId?: string; targetBotIds: string[] } {
+): { text: string; replyToId?: string; quoteText?: string; targetBotIds: string[] } {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
   if (!channel) throw new Error("频道不存在");
@@ -860,6 +865,7 @@ export function cancelQueuedChannelMessage(
   return {
     text: msg.text,
     ...(msg.replyToId ? { replyToId: msg.replyToId } : {}),
+    ...(msg.quoteText ? { quoteText: msg.quoteText } : {}),
     targetBotIds: msg.targetBotIds,
   };
 }

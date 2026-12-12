@@ -10,6 +10,7 @@ import type {
   AgentEvents,
   AgentSession,
   CompleteRequest,
+  QuickAskRequest,
   HistoryMessage,
   InteractionHost,
   ModelInfo,
@@ -185,6 +186,25 @@ export class PiDriver implements AgentDriver {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async quickAsk(req: QuickAskRequest, onDelta: (delta: string) => void, signal?: AbortSignal) {
+    const rt = await modelRuntime();
+    const model = await pickModel(req.model || config().agents.pi.defaultModel || undefined);
+    if (!model) throw new Error(NO_PROVIDER);
+    signal?.throwIfAborted();
+    const stream = rt.streamSimple(model,
+      { systemPrompt: req.system, messages: [{ role: "user", content: req.prompt, timestamp: Date.now() }] },
+      { signal, ...(model.reasoning ? { reasoning: "minimal" as const } : {}) });
+    let text = "";
+    for await (const event of stream) {
+      if (event.type === "error") throw new Error("快速提问失败");
+      if (event.type === "text_delta") {
+        text += event.delta;
+        onDelta(event.delta);
+      }
+    }
+    return { text, by: `pi · ${model.id}` };
   }
 
   diagnose(err: unknown) {

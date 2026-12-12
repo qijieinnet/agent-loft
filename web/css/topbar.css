@@ -374,8 +374,8 @@
 .in-desktop .topbar :is(button, a, input, select, textarea, label, .conv-name),
 .in-desktop .side-top :is(button, a, input, select, textarea, label),
 .in-desktop #app[inert] :is(.topbar, .side-top, .memo-list-bar, .memo-bar),
-.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu),
-.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu) :is(button, a, input, select, textarea, label) {
+.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
+.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
   -webkit-app-region: no-drag;
 }
 

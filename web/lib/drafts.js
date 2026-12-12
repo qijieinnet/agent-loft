@@ -16,14 +16,18 @@ function recordOf(key, data, updatedAt) {
     const reply = data.replyTo;
     record.replyTo = typeof reply?.id === "string" && reply.id ? {
       id: reply.id,
+      ...(typeof reply.quoteText === "string" && reply.quoteText.trim() ? { quoteText: reply.quoteText } : {}),
       authorName: typeof reply.authorName === "string" ? reply.authorName : "",
       text: typeof reply.text === "string" ? reply.text.replace(/\s+/g, " ").trim().slice(0, 70) : "",
     } : null;
     record.selectedBots = Array.isArray(data.selectedBots)
       ? [...new Set(data.selectedBots.filter((id) => typeof id === "string" && id))]
       : [];
+  } else if (typeof data.quote?.text === "string" && data.quote.text.trim()) {
+    record.quote = { text: data.quote.text };
+    if (typeof data.quote.authorName === "string" && data.quote.authorName) record.quote.authorName = data.quote.authorName;
   }
-  return text || record.replyTo || record.selectedBots?.length ? record : null;
+  return text || record.quote || record.replyTo || record.selectedBots?.length ? record : null;
 }
 
 function trimRecords(records, now) {
@@ -41,6 +45,9 @@ function sameContent(previous, next) {
   return previous.text === next.text
     && previous.selectionStart === next.selectionStart
     && previous.selectionEnd === next.selectionEnd
+    && previous.quote?.text === next.quote?.text
+    && previous.quote?.authorName === next.quote?.authorName
+    && previous.replyTo?.quoteText === next.replyTo?.quoteText
     && previous.replyTo?.id === next.replyTo?.id
     && previous.replyTo?.authorName === next.replyTo?.authorName
     && previous.replyTo?.text === next.replyTo?.text
@@ -207,7 +214,7 @@ export function createDraftStore({
   function draftPreview(key) {
     const record = getRecord(key);
     const line = record?.text.trim().split(/\r?\n/, 1)[0].trim();
-    const summary = line || (record?.replyTo && `回复 ${record.replyTo.authorName}`)
+    const summary = line || (record?.quote && `引用 ${record.quote.text.trim()}`) || (record?.replyTo && `回复 ${record.replyTo.authorName}`)
       || (record?.selectedBots?.length && "[已选择 Bot]") || (uploads.has(key) && "[附件]") || "";
     const chars = Array.from(summary);
     return chars.length > 60 ? `${chars.slice(0, 60).join("")}…` : summary;

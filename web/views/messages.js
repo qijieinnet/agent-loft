@@ -8,7 +8,8 @@ import { WS } from "../lib/ws.js";
 import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
 import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
 import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
-import { replaceComposerUploads, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
+import { parseQuote } from "../lib/quote.js";
+import { quoteInComposer, replaceComposerUploads, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
 import { renderScheduled } from "./schedule.js";
 import { changeCwd, doAction, forkConversation } from "./conv-actions.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -585,7 +586,9 @@ async function editUserMessage(item, queued, button) {
     if (!queued && !result.queued) await openConversation(key);
     if (S.view || S.current !== key) return;
     replaceComposerUploads(result.draft.uploads);
-    ui.input.value = result.draft.text;
+    const restored = parseQuote(result.draft.text);
+    ui.input.value = restored.text;
+    quoteInComposer(restored.quote);
     ui.input.dispatchEvent(new Event("input", { bubbles: true }));
     ui.input.focus();
     if (result.draft.missing) toast("部分附件已被清理，请重新添加");
@@ -651,15 +654,18 @@ function renderItem(item) {
         : item.origin && item.origin.channel !== "web" && item.origin.channel !== "voice"
           ? `来自${item.origin.name ?? item.origin.channel}`
           : "";
+      const { text: body, quote } = parseQuote(displayText);
       const canRewind = !!(curConv?.canRewind && (item.anchor || item.id));
       const hasActions = !!(displayText || canRewind);
       return h(
         "div",
-        { class: "msg-user-group" },
+        { class: "msg-user-group", "data-msg-id": item.id ?? item.anchor, "data-author": speaker || S.user?.name || "我" },
+        quote ? h("div", { class: "msg-quote ch-reply-quote is-user", title: quote.text },
+          `引用${quote.authorName ? " " + quote.authorName : ""}：${quote.text}`) : null,
         // 只发了附件、没有文字：「来自飞书 / 成员名」挂在附件上面
-        !displayText && origin ? h("span", { class: "origin" }, origin) : null,
+        !body && origin ? h("span", { class: "origin" }, origin) : null,
         renderAttachmentList(item.files),
-        displayText ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, displayText)) : null,
+        body ? (item.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, body)) : null,
         (item.queueEl = item.queued ? queueNote(item, "queued") : null),
         hasActions
           ? h("div", { class: "user-actions", hidden: item.queued },
@@ -690,7 +696,7 @@ const SILENT_MARK = "[[静默]]";
  */
 function renderAi(item) {
   item.v = {};
-  item.el = h("div", { class: "msg-ai" });
+  item.el = h("div", { class: "msg-ai", "data-msg-id": item.id ?? item.anchor });
   patchAi(item);
   return item.el;
 }

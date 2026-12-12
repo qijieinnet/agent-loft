@@ -396,7 +396,11 @@ export interface AgentDriver {
    * 用最便宜的模型。不支持的 agent 不实现。
    */
   complete?(req: CompleteRequest): Promise<unknown>;
+  /** 只读、无工具、无会话的临时问答。 */
+  quickAsk?(req: QuickAskRequest, onDelta: (delta: string) => void, signal?: AbortSignal): Promise<{ text: string; by?: string }>;
 }
+
+export type QuickAskRequest = Pick<CompleteRequest, "system" | "prompt" | "model">;
 
 export type CompleteRequest = {
   system: string;

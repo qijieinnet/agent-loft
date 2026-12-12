@@ -1,3 +1,5 @@
+import { closeSelectionActions, registerSelectionActions } from "./selection-actions.js";
+import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
 // Bot 频道前端视图：
 //   - 侧栏「频道」固定分区 + 新建频道弹窗；
@@ -385,6 +387,7 @@ export function renderChannelSidebarItems() {
 // ---------- 进入与退出频道视图 ----------
 
 function cleanupChannelDom() {
+  closeSelectionActions();
   saveChannelDraft();
   drafts.flush();
   cancelVoice();
@@ -578,7 +581,15 @@ function mountChannelShell() {
   C.timelineInnerEl = h("div", { class: "messages-inner ch-messages-inner" }, h("div", { class: "empty" }, starsLoader("lg")));
   C.ixWrapEl = h("div", { class: "ch-ix-wrap" });
   C.spacerEl = h("div", { class: "messages-spacer", "aria-hidden": "true" });
-  C.timelineEl = h("div", { class: "messages ch-messages" }, C.timelineInnerEl, C.ixWrapEl, C.spacerEl);
+  C.timelineEl = h("div", { class: "messages ch-messages ch-timeline" }, C.timelineInnerEl, C.ixWrapEl, C.spacerEl);
+  registerSelectionActions(C.timelineEl, root => {
+    const message = C.msgViews.get(root.dataset.msgId)?.m;
+    if (!message) return;
+    return {
+      channelId: C.id, authorName: message.authorName,
+      quote: (text, question) => quoteChannelMessage(message, text, question),
+    };
+  });
   C.timelineEl.addEventListener("wheel", channelUserScrolled, { passive: true });
   C.timelineEl.addEventListener("touchmove", channelUserScrolled, { passive: true });
   C.timelineEl.addEventListener("pointerdown", (e) => e.target === C.timelineEl && channelUserScrolled());
@@ -867,13 +878,14 @@ function toggleTargetBot(botId) {
   C.textareaEl?.focus();
 }
 
-function quoteChannelMessage(message) {
-  if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return;
+function quoteChannelMessage(message, quoteText, question) {
+  if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return false;
   const { id, authorName, text } = message;
-  C.replyTo = { id, authorName, text };
+  C.replyTo = { id, authorName, text, quoteText };
   saveChannelDraft();
   syncChannelReplyBar();
-  C.textareaEl.focus();
+  appendQuestion(C.textareaEl, question);
+  return true;
 }
 
 // ---------- 时间线渲染 ----------
@@ -890,12 +902,26 @@ function renderWelcomeCard() {
   );
 }
 
-function renderReplyQuote(replyToId, isUser = false) {
+function renderReplyQuote({ replyToId, quoteText }, isUser = false) {
   if (!replyToId) return null;
-  const ref = C.messages.find((x) => x.id === replyToId);
-  if (!ref) return null;
-  const snippet = (ref.text || "").replace(/\s+/g, " ").trim().slice(0, 80) || (ref.attachments?.length ? "[附件]" : "");
-  return h("div", { class: `ch-reply-quote${isUser ? " is-user" : ""}` }, `回复 ${ref.authorName}：${snippet}`);
+  const source = C.msgViews.get(replyToId);
+  const ref = source?.m ?? C.messages.find(x => x.id === replyToId);
+  if (!ref && !quoteText) return null;
+  const snippet = (quoteText || ref?.text || "").replace(/\s+/g, " ").trim().slice(0, 160) || "[附件]";
+  const label = ref ? `回复 ${ref.authorName}` : "引用";
+  return h(ref ? "button" : "div", {
+    class: `ch-reply-quote${isUser ? " is-user" : ""}`,
+    title: ref ? "定位原消息" : "原消息尚未加载",
+    onclick: ref ? () => {
+      const target = C.msgViews.get(replyToId)?.root;
+      if (!target) return;
+      channelUserScrolled();
+      target.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      target.classList.add("quote-highlight");
+      clearTimeout(target.highlightTimer);
+      target.highlightTimer = setTimeout(() => target.classList.remove("quote-highlight"), 1600);
+    } : null,
+  }, `${label}：${snippet}`);
 }
 
 function markLatestChannelAi() {
@@ -933,7 +959,7 @@ function patchChannelAi(entry) {
     );
   }
 
-  v.replyQuote = renderReplyQuote(m.replyToId, false);
+  v.replyQuote = renderReplyQuote(m, false);
 
   syncStepsView(v, m.steps, {
     working,
@@ -1003,22 +1029,30 @@ async function jumpQueuedChannelMessage(msgId, btn) {
 
 async function cancelQueuedChannelMsg(m, btn) {
   if (!C.id || !m?.id) return;
+  const channelId = C.id;
   const sure = await confirmDialog({
     title: "撤销排队并编辑这条消息？",
     message: "这条消息会从排队中移出，文字会放回输入框，方便修改后重新发送。",
     confirmText: "撤销并编辑",
   });
-  if (!sure) return;
+  if (!sure || C.id !== channelId) return;
   if (btn) btn.disabled = true;
   try {
-    const res = await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(m.id)}/cancel-queued`, {
+    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued`, {
       method: "POST",
       body: {},
     });
     const text = res?.draft?.text ?? m.text ?? "";
+    if (C.id !== channelId) return;
     if (C.textareaEl && text) {
+      if (m.replyToId) {
+        const ref = C.msgViews.get(m.replyToId)?.m;
+        C.replyTo = { id: m.replyToId, text: ref?.text, authorName: ref?.authorName, quoteText: m.quoteText };
+        syncChannelReplyBar();
+      }
       C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
       autosizeChannelInput();
+      saveChannelDraft();
       syncChannelSendBtn();
       C.textareaEl.focus();
     }
@@ -1104,7 +1138,7 @@ function buildMessageEntry(m) {
       "div",
       { class: "msg-user-group ch-msg-user", "data-msg-id": m.id },
       !m.text && origin ? h("span", { class: "origin" }, origin) : null,
-      renderReplyQuote(m.replyToId, true),
+      renderReplyQuote(m, true),
       renderAttachmentList(m.attachments, { align: "end" }),
       bubble,
       queueNoteEl,
@@ -1153,7 +1187,10 @@ function renderTimeline() {
         for (const entry of C.msgViews.values()) {
           if (ids.has(entry.m.id) || !ids.has(entry.m.replyToId)) continue;
           if (entry.kind === "ai") patchChannelAi(entry);
-          else if (entry.kind === "user") entry.root.prepend(renderReplyQuote(entry.m.replyToId, true));
+          else if (entry.kind === "user") {
+            entry.root.querySelector(".ch-reply-quote")?.remove();
+            entry.root.prepend(renderReplyQuote(entry.m, true));
+          }
         }
         btn.after(...entries.map(e => e.root));
         clampChannelUsers(entries);
@@ -1242,33 +1279,13 @@ function syncChannelSendBtn() {
 
 function syncChannelReplyBar() {
   if (!C.replyBarEl) return;
-  if (!C.replyTo) {
-    C.replyBarEl.hidden = true;
-    fill(C.replyBarEl);
-    return;
-  }
-  const snippet = (C.replyTo.text || "").replace(/\s+/g, " ").trim().slice(0, 70) || "[附件]";
-  C.replyBarEl.hidden = false;
-  fill(
-    C.replyBarEl,
-    h("span", { class: "ch-reply-bar-text" }, `正在回复 ${C.replyTo.authorName}：${snippet}`),
-    h(
-      "button",
-      {
-        type: "button",
-        class: "icon-btn ch-reply-close",
-        title: "取消回复",
-        "aria-label": "取消回复",
-        onclick: () => {
-          if (sendingChannels.has(C.id)) return;
-          C.replyTo = null;
-          saveChannelDraft();
-          syncChannelReplyBar();
-        },
-      },
-      icon("x"),
-    ),
-  );
+  renderQuoteBar(C.replyBarEl, C.replyTo, () => {
+    if (sendingChannels.has(C.id)) return;
+    C.replyTo = null;
+    saveChannelDraft();
+    syncChannelReplyBar();
+    C.textareaEl.focus();
+  });
 }
 
 function syncChannelChips() {
@@ -1605,7 +1622,7 @@ async function sendCurrentChannelMessage() {
         text,
         uploads: uploadIds,
         ...(targetBotIds.length ? { targetBotIds } : {}),
-        ...(replyToId ? { replyToId } : {}),
+        ...(replyToId ? { replyToId, quoteText: C.replyTo.quoteText } : {}),
       },
     });
     discardChannelDraft(id);

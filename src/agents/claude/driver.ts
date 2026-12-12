@@ -5,6 +5,7 @@ import { claudeSdk } from "../engine-packages.js";
 // 不再自己去扒 ~/.claude/projects 下的 jsonl —— 那是 CLI 的内部约定，SDK 才是公开接口。
 import { agentEnvironment } from "../../core/agent-env.js";
 import os from "node:os";
+import { streamSdkAnswer } from "../quick-ask.js";
 import type { AgentCommand } from "../../core/command-catalog.js";
 import { splitAttachmentNote } from "../../core/uploads.js";
 import { stripContext } from "../../core/expert-prompt.js";
@@ -14,6 +15,7 @@ import type {
   AgentEvents,
   AgentSession,
   CompleteRequest,
+  QuickAskRequest,
   HistoryMessage,
   InteractionHost,
   ModelInfo,
@@ -361,6 +363,15 @@ export class ClaudeDriver implements AgentDriver {
       signal.removeEventListener("abort", cancel);
       abort.abort();
     }
+  }
+
+  async quickAsk(req: QuickAskRequest, onDelta: (delta: string) => void, signal?: AbortSignal) {
+    const model = req.model || "haiku";
+    const text = await streamSdkAnswer(req, onDelta, signal, opts => claudeSdk().query({
+      prompt: req.prompt,
+      options: { ...opts, env: agentEnvironment(), model, skills: [], thinking: { type: "disabled" } },
+    }));
+    return { text, by: `Claude · ${model}` };
   }
 
   diagnose(err: unknown) {

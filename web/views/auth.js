@@ -3,11 +3,13 @@ import { api } from "../lib/api.js";
 import { S } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { boot } from "./layout.js";
+import { closeSelectionActions } from "./selection-actions.js";
 import { mountSwitcher } from "../lib/shell.js";
 
 // ---------- 登录 ----------
 
 export async function showAuth() {
+  closeSelectionActions();
   WS.stopped = true;
   WS.sock?.close();
   let me = { needsSetup: false };

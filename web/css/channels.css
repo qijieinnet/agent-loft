@@ -402,9 +402,29 @@
 }
 .ch-reply-bar-text {
   min-width: 0;
+  border-left: 2px solid var(--fg-faint);
+  padding-left: 9px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.quote-source {
+  font-weight: 500;
+  color: var(--fg);
+}
+button.ch-reply-quote {
+  text-align: left;
+}
+button.ch-reply-quote:hover {
+  color: var(--fg);
+  border-color: currentColor;
+}
+.quote-highlight {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border-radius: var(--radius);
+  outline: 4px solid color-mix(in srgb, var(--accent) 9%, transparent);
 }
 .ch-reply-close {
   width: 24px !important;
