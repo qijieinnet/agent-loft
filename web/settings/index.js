@@ -51,7 +51,7 @@ export async function openSettings(requested, area = "settings") {
   }
 
   const panel = h("div", { class: "settings-body" });
-  const search = h("input", { type: "search", "aria-label": "搜索设置和工具", placeholder: "搜索设置和工具", oninput: drawNav });
+  const search = h("input", { type: "search", autocomplete: "off", enterkeyhint: "go", "aria-label": "搜索设置和工具", placeholder: "搜索设置和工具", oninput: drawNav });
   const status = h("span", { class: "settings-sr", role: "status" });
   const list = h("div", { class: "settings-links" });
   const nav = h("nav", { class: "settings-nav", "aria-label": "设置目录" }, h("label", { class: "settings-search" }, icon("search"), search), status, list);
@@ -88,7 +88,12 @@ export async function openSettings(requested, area = "settings") {
     const index = hits.indexOf(event.target);
     if (event.key === "Escape") {
       event.preventDefault();
-      showDirectory(false);
+      event.stopPropagation();
+      if (search.value) {
+        search.value = "";
+        drawNav();
+        search.focus();
+      } else showDirectory(false);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const next = index + (event.key === "ArrowDown" ? 1 : -1);
@@ -124,7 +129,8 @@ export async function openSettings(requested, area = "settings") {
     const title = mainPages.find(p => p.id === root).label;
     const available = usable();
     const choices = item.id === "defaults" ? available : engineIds;
-    const tabs = pages.filter(p => (p.parent || p.id) === root && p.tab &&
+    // 专家列表还没有选中引擎，不能在这里显示指向任意默认引擎的标签。
+    const tabs = pages.filter(p => (p.parent || p.id) === root && p.tab && (!p.engine || engine) &&
       (p.id !== "defaults" || available.includes(engine)));
     const picker = engine && h("select", { "aria-label": "选择引擎", onchange: e => {
       const next = e.target.value;
@@ -179,14 +185,18 @@ export async function openSettings(requested, area = "settings") {
       } else section ||= engine;
     }
     const next = [item.id, section].filter(Boolean).join("/");
-    if (mode === "tab" && next === trail.at(-1)?.route) return goBack();
+    if ((mode === "tab" || mode === "follow") && next === trail.at(-1)?.route) return goBack();
     if (item === active && page && engine === activeEngine && mode !== "retry" &&
         (!section || section === engine || page.querySelector('[data-section="' + section + '"]'))) {
       if (mode === "root") trail.length = 0;
+      if (mode === "tab" && next === currentRoute) return;
       showDirectory(false);
       currentRoute = next;
       route(item.id, section);
-      reveal(section);
+      if (!reveal(section) && mode === "root") {
+        panel.scrollTop = 0;
+        panel.querySelector(".settings-page-title")?.focus({ preventScroll: true });
+      }
       return;
     }
     if (!(await leaveOk()) || !pane.isConnected) {
@@ -236,7 +246,7 @@ export async function openSettings(requested, area = "settings") {
         const target = source.focus && [...content.querySelectorAll("button")].find(el =>
           (el.getAttribute("aria-label") || el.textContent) === source.focus);
         target?.focus({ preventScroll: true });
-      } else if (section === engine || !reveal(section)) panel.scrollTop = shelf.get(next) || 0;
+      } else if (!section || section === engine || !reveal(section)) panel.scrollTop = shelf.get(next) || 0;
     } catch (err) {
       if (content.isConnected) fill(content, h("p", { class: "error-text", role: "alert" }, err.message),
         h("button", { class: "btn", onclick: () => select(next, "retry") }, "重试"));
@@ -261,7 +271,7 @@ export async function openSettings(requested, area = "settings") {
     if (settingsRoute.test(location.hash)) return;
     if (!closing) {
       const overlay = [...document.querySelectorAll("body > .overlay:not(.leaving)")].at(-1);
-      if (overlay || (directoryOpen() && active) || trail.length || isDirty()) {
+      if (overlay || (directoryOpen() && active) || trail.length || isDirty() || page?.querySelector("[data-saving]")) {
         // 浏览器已回到来源页；先恢复当前地址，再处理最上层的编辑/确认。
         history.pushState({ ...history.state, settingsEntry: true, settingsReturnHash: returnHash }, "", lastUrl);
         if (overlay) {

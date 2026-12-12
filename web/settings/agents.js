@@ -677,7 +677,7 @@ async function piOAuthFlow(panel, provider, after) {
 /** 账号额度：侧栏底部、/status、桌面端显示的 Claude / Codex 订阅额度，查不查、多久查一次 */
 function quotaSection(cfg) {
   const quotaOn = h("input", { type: "checkbox", checked: cfg.web?.quotaEnabled !== false });
-  const quotaMin = h("input", { type: "number", min: 0, max: 1440, value: cfg.web?.quotaRefreshMin ?? 10 });
+  const quotaMin = h("input", { type: "number", required: true, min: 0, max: 1440, value: cfg.web?.quotaRefreshMin ?? 10 });
   const minField = field(
     "自动刷新间隔（分钟）",
     quotaMin,
@@ -685,7 +685,10 @@ function quotaSection(cfg) {
       ? "在桌面端里额度由桌面端统一刷新，以桌面端设置里的间隔为准；这里只对浏览器打开的页面生效"
       : "侧栏底部的额度，空闲时多久刷新一次；0 表示不自动刷新（跑完一轮、点击额度区域仍会刷新）",
   );
-  const sync = () => (minField.hidden = !quotaOn.checked);
+  const sync = () => {
+    minField.hidden = !quotaOn.checked;
+    quotaMin.disabled = !quotaOn.checked;
+  };
   quotaOn.addEventListener("change", sync);
   sync();
   return h(
@@ -697,7 +700,7 @@ function quotaSection(cfg) {
     h(
       "div",
       { class: "row" },
-      saveButton(() => saveConfig(cfg, { web: { quotaRefreshMin: Number(quotaMin.value), quotaEnabled: quotaOn.checked } }), "保存额度设置"),
+      saveButton(() => saveConfig(cfg, { web: { quotaRefreshMin: quotaOn.checked ? Number(quotaMin.value) : (cfg.web?.quotaRefreshMin ?? 10), quotaEnabled: quotaOn.checked } }), "保存额度设置"),
     ),
   );
 }

@@ -79,10 +79,12 @@ function groupBy(rows, keyOf) {
 export async function usageTab(panel) {
   let unit = "month";
   let anchor = new Date();
+  let request = 0;
   const box = h("div", { class: "section usage-stats" });
   fill(panel, box);
 
   const render = async () => {
+    const turn = ++request;
     const period = periodOf(unit, anchor);
     const isCurrent = period.to >= ymd(new Date());
     const seg = h(
@@ -92,7 +94,7 @@ export async function usageTab(panel) {
         h(
           "button",
           {
-            class: u === unit ? "on" : "",
+            class: u === unit ? "on" : "", "aria-pressed": String(u === unit),
             onclick: () => {
               if (u === unit) return;
               unit = u;
@@ -123,9 +125,12 @@ export async function usageTab(panel) {
     try {
       data = await api(`/api/usage?from=${period.from}&to=${period.to}`);
     } catch (err) {
-      fill(box, head, h("div", { class: "error-text" }, err.message));
+      if (turn !== request) return;
+      fill(box, head, h("div", { class: "error-text", role: "alert" }, err.message),
+        h("button", { class: "btn", onclick: render }, "重试"));
       return;
     }
+    if (turn !== request) return;
     const rows = data.rows;
     const total = sum(rows);
     const tokens = tokensOf(total);

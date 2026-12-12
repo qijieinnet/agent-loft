@@ -1,10 +1,11 @@
 import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
+import { confirmDialog } from "../lib/overlay.js";
 import { copyText } from "../lib/markdown.js";
 import { isAdmin, S } from "../state.js";
 import { dropPushSub } from "../lib/push.js";
-import { field, markClean, saveButton } from "./common.js";
+import { field, loadError, markClean, saveButton } from "./common.js";
 
 /** 设置 → 个人 → 账号与设备。管理员可在「成员与权限」查看他人的设备 */
 export async function accountTab(page) {
@@ -21,9 +22,9 @@ export async function accountTab(page) {
       logout.disabled = false;
     }
   };
-  const old = h("input", { type: "password", autocomplete: "current-password" });
-  const pw = h("input", { type: "password", autocomplete: "new-password" });
-  const name = h("input", { value: S.user?.name ?? "", autocomplete: "username", autocapitalize: "off", spellcheck: "false", maxlength: "32" });
+  const old = h("input", { type: "password", required: true, autocomplete: "current-password" });
+  const pw = h("input", { type: "password", required: true, minlength: 8, autocomplete: "new-password" });
+  const name = h("input", { value: S.user?.name ?? "", required: true, autocomplete: "username", autocapitalize: "off", spellcheck: "false", maxlength: "32" });
   const currentName = h("span", {}, S.user?.name ?? "");
   const devicesBox = h("div", { class: "section", "data-section": "devices" }, h("h4", {}, "已登录的设备"), h("span", { class: "spinner" }));
   const nameForm = h("div", { class: "account-edit", "data-form": "", hidden: true });
@@ -34,14 +35,23 @@ export async function accountTab(page) {
     markClean(nameForm);
     markClean(passwordForm);
   };
-  const rename = h("button", { class: "btn small", onclick: () => {
+  const switchForm = async (target, input) => {
+    if (!target.hidden) { input.focus(); return false; }
+    if (page.querySelector("[data-saving]")) return false;
+    if (page.querySelector("[data-dirty]") && !(await confirmDialog({
+      title: "有修改还没保存", message: "切换后将丢弃当前表单的修改。", confirmText: "不保存", danger: true,
+    }))) return false;
     hideForms();
+    return true;
+  };
+  const rename = h("button", { class: "btn small", "data-section": "rename", onclick: async () => {
+    if (!(await switchForm(nameForm, name))) return;
     name.value = S.user?.name ?? "";
     nameForm.hidden = false;
     name.focus();
   } }, "修改名称");
-  const password = h("button", { class: "btn small", onclick: () => {
-    hideForms();
+  const password = h("button", { class: "btn small", "data-section": "password", onclick: async () => {
+    if (!(await switchForm(passwordForm, old))) return;
     passwordForm.hidden = false;
     old.focus();
   } }, "修改密码");
@@ -80,7 +90,7 @@ export async function accountTab(page) {
     try {
       sessions = await api("/api/web-sessions");
     } catch (err) {
-      fill(devicesBox, h("h4", {}, "已登录的设备"), h("div", { class: "error-text" }, err.message));
+      fill(devicesBox, h("h4", {}, "已登录的设备"), loadError(err, loadDevices));
       return;
     }
     // 管理员拿到的是所有人的：这里只放自己的（以前单用户时登录的设备没有主人，也算管理员自己的）
@@ -90,10 +100,10 @@ export async function accountTab(page) {
   await loadDevices();
 }
 
-export function bindingsTab(page) {
-  const feishu = feishuLinkSection();
-  feishu.dataset.section = "feishu";
-  page.append(feishu);
+export async function bindingsTab(page) {
+  const box = h("div", { class: "section", "data-section": "feishu" });
+  page.append(box);
+  await loadFeishuLinks(box);
 }
 
 /** 登录设备列表，每台一个「下线」。showOwner：标上是谁的（管理员看所有人时） */
@@ -101,14 +111,15 @@ export function deviceList(sessions, { showOwner = false, onChange }) {
   if (!sessions.length) return h("div", { class: "muted" }, "没有");
   return sessions
     .slice()
-    .sort((a, b) => b.lastSeen - a.lastSeen)
+    .sort((a, b) => Number(!!b.current) - Number(!!a.current) || b.lastSeen - a.lastSeen)
     .map((s) => {
       const off = h("button", { class: "btn small danger" }, "下线");
       off.onclick = async () => {
+        if (!await confirmDialog({ title: "让这台设备下线？", message: `${s.userAgent.slice(0, 80) || "未知设备"}（${s.ip}）需要重新登录。`, confirmText: "确认下线", danger: true })) return;
         off.disabled = true;
         try {
-          await api("/api/web-sessions/revoke", { method: "POST", body: { id: s.id } });
-          toast("已下线");
+          const result = await api("/api/web-sessions/revoke", { method: "POST", body: { id: s.id } });
+          toast(result.ok ? "已下线" : "设备已不在登录列表中");
           onChange();
         } catch (err) {
           toast(err.message);
@@ -117,31 +128,31 @@ export function deviceList(sessions, { showOwner = false, onChange }) {
       };
       return h(
         "div",
-        { class: "list-item" },
+        { class: "list-item session-device" },
         h(
           "div",
           { class: "grow" },
-          h("div", { class: "t" }, s.userAgent.slice(0, 80) || "未知设备"),
+          h("div", { class: "t", title: s.userAgent }, s.userAgent.slice(0, 80) || "未知设备"),
           h("div", { class: "s" }, `${showOwner ? `${s.userName ?? "已删除的用户"} · ` : ""}${s.ip} · 最近活动 ${relTime(s.lastSeen)}`),
         ),
-        off,
+        s.current ? h("span", { class: "status-tag" }, "当前设备") : off,
       );
     });
 }
 
 /** 「账号」页里的飞书绑定：Web 上生成绑定码，再在飞书私聊里发 /bind，两边都证明是本人 */
-function feishuLinkSection() {
-  const box = h("div", { class: "section" });
+async function loadFeishuLinks(box) {
   const load = async () => {
+    fill(box, h("h4", {}, "飞书账号"), h("span", { class: "spinner", role: "status", "aria-label": "加载绑定" }));
     let data;
     try {
       data = await api("/api/account/feishu");
     } catch (err) {
-      fill(box, h("h4", {}, "飞书账号"), h("div", { class: "error-text" }, err.message));
+      fill(box, h("h4", {}, "飞书账号"), loadError(err, load));
       return;
     }
-    // 没有飞书机器人、也没绑过：整节不显示
-    if (!data.bots.length && !data.links.length) return fill(box, h("p", { class: "muted" }, "当前实例还没有可绑定的飞书机器人。"));
+    if (!data.bots.length && !data.links.length) return fill(box, h("h4", {}, "飞书账号"),
+      h("div", { class: "muted" }, isAdmin() ? "请先在「机器人管理」添加飞书应用，再回来生成个人绑定码。" : "当前还没有可绑定的飞书机器人，请联系管理员添加。"));
     const codeBox = h("div");
     const gen = h("button", { class: "btn" }, data.links.length ? "再绑一个" : "生成绑定码");
     gen.onclick = async () => {
@@ -177,6 +188,7 @@ function feishuLinkSection() {
       data.links.map((l) => {
         const rm = h("button", { class: "btn small danger" }, "解除绑定");
         rm.onclick = async () => {
+          if (!await confirmDialog({ title: "解除飞书绑定？", message: `「${l.botName}」的这条私聊将不再使用你的记忆和工具。`, confirmText: "解除绑定", danger: true })) return;
           rm.disabled = true;
           try {
             await api("/api/account/feishu", { method: "DELETE", body: { botId: l.botId, openId: l.openId } });
@@ -197,6 +209,5 @@ function feishuLinkSection() {
       codeBox,
     );
   };
-  void load();
-  return box;
+  await load();
 }

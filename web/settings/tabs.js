@@ -96,7 +96,7 @@ export function resolvePage(name, isAdmin, remembered) {
 
 export const sections = {
   service: [["backup", "数据库备份", "备份整个实例"]],
-  account: [["devices", "登录设备", "下线设备"]],
+  account: [["rename", "修改账号名称", "改名 用户名"], ["password", "修改密码", "改密码 登录密码"], ["devices", "登录设备", "下线设备"]],
   notifications: [["bots", "Bot 通知与安静时段", "消息渠道 免打扰"], ["tasks", "定时任务投递", "任务通知 提醒渠道"]],
   bindings: [["feishu", "飞书个人账号绑定码", "飞书账号 绑定飞书 生成绑定码"]],
   weixin: [["bot", "微信绑定 Bot", "微信 Bot 解绑 切换 Bot ClawBot"]],

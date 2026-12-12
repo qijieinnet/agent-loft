@@ -113,9 +113,9 @@ for (const width of [390, 1280]) {
         assert.equal(shareSaves, 3);
       } else {
         await page.getByRole("button", { name: "共享技能 1", exact: true }).click();
-        await page.getByPlaceholder("搜索名字、说明").fill("找不到的技能");
+        await page.getByRole("searchbox", { name: "搜索技能" }).fill("找不到的技能");
         await page.getByText("没有找到", { exact: true }).waitFor();
-        await page.getByPlaceholder("搜索名字、说明").fill("发布者");
+        await page.getByRole("searchbox", { name: "搜索技能" }).fill("发布者");
         await page.getByRole("button", { name: "shared-demo", exact: true }).click();
         await page.getByRole("heading", { name: "操作说明", exact: true }).waitFor();
         await page.getByRole("button", { name: "scripts/demo.sh 9 B", exact: true }).click();
@@ -128,7 +128,7 @@ for (const width of [390, 1280]) {
         await page.getByRole("button", { name: "关闭", exact: true }).click();
         assert.equal(installs, 1);
         await page.getByText("已安装", { exact: true }).waitFor();
-        await page.getByPlaceholder("搜索名字、说明").fill("");
+        await page.getByRole("searchbox", { name: "搜索技能" }).fill("");
         await page.getByRole("button", { name: "我的技能 1", exact: true }).click();
         await page.getByRole("button", { name: "更多", exact: true }).click();
         assert.equal(await page.getByRole("button", { name: "共享…", exact: true }).count(), 0);

@@ -10,12 +10,17 @@ export async function saveConfig(cfg, patch) {
   try {
     const next = await api("/api/config", { method: "PUT", body: patch });
     Object.assign(cfg, next);
-    toast("已保存");
     // 默认模型 / 可选模型可能改了：模型列表和默认值重新拿
     catalogCache.clear();
     catalogLoaded.clear();
     catalogDefaults.clear();
-    const boot2 = await api("/api/bootstrap");
+    // 配置已经写入。刷新失败时不能把提交标成失败、让用户重复提交。
+    const boot2 = await api("/api/bootstrap").catch(() => null);
+    if (!boot2) {
+      toast("设置已保存，界面刷新失败。请稍后刷新页面。", 5000);
+      return true;
+    }
+    toast("已保存");
     S.agents = boot2.agents;
     S.bots = boot2.bots;
     S.workspaceRoot = boot2.workspaceRoot;
@@ -68,6 +73,15 @@ export function saveButton(onSave, label = "保存") {
   const btn = h("button", { class: "btn primary save-btn", disabled: true }, label);
   btn.onclick = async () => {
     const form = btn.closest("[data-form]");
+    const invalid = [...(form?.querySelectorAll("input:invalid, select:invalid, textarea:invalid") ?? [])]
+      .find(el => el.closest("[data-form]") === form && !el.closest("[data-nodirty]"));
+    if (invalid) {
+      for (let el = invalid.parentElement; el; el = el.parentElement) {
+        if (el.tagName === "DETAILS") el.open = true;
+      }
+      invalid.reportValidity();
+      return;
+    }
     btn.disabled = true;
     if (form) {
       form.dataset.saving = "";
@@ -87,6 +101,17 @@ export function saveButton(onSave, label = "保存") {
     else btn.disabled = false;
   };
   return btn;
+}
+
+/** 保留其余表单，只替换失败区块。重试期间避免重复发请求。 */
+export function loadError(err, retry) {
+  const button = h("button", { class: "btn small" }, "重试");
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await retry(); }
+    finally { button.disabled = false; }
+  };
+  return [h("div", { class: "error-text", role: "alert" }, err.message), button];
 }
 
 export function settingsLink(route, label) {

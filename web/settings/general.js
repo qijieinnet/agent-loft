@@ -1,13 +1,13 @@
 import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { contentHash, desktop } from "../state.js";
-import { field, saveButton, saveConfig, settingsLink } from "./common.js";
+import { field, loadError, saveButton, saveConfig, settingsLink } from "./common.js";
 
 /** 设置 → 实例管理 → 会话规则：所有会话共用的规矩——在哪个目录、多久算新会话、授权卡等多久、Claude 的「总是允许」 */
 export async function conversationTab(cfg, page) {
   const root = h("input", { "data-section": "workspace", value: cfg.workspaceRoot });
-  const ttl = h("input", { type: "number", min: 0, value: Math.round(cfg.sessionTtlMs / 3600000) });
-  const approval = h("input", { type: "number", "data-section": "approval", min: 1, value: Math.round(cfg.approvalTimeoutMs / 60000) });
+  const ttl = h("input", { type: "number", required: true, min: 0, value: Math.round(cfg.sessionTtlMs / 3600000) });
+  const approval = h("input", { type: "number", required: true, "data-section": "approval", min: 1, value: Math.round(cfg.approvalTimeoutMs / 60000) });
   const allowBox = h("div", { class: "section", "data-section": "allowlist", "data-form": "" }, h("h4", {}, "Claude「总是允许」名单"), h("span", { class: "spinner" }));
   page.append(
     h(
@@ -33,8 +33,19 @@ export async function conversationTab(cfg, page) {
       saveButton(() => saveConfig(cfg, { approvalTimeoutMs: Number(approval.value) * 60000 }), "保存授权等待时间")),
     allowBox,
   );
-  const allowlist = await api("/api/claude/allowlist");
-  const allowText = h("textarea", { class: "input", rows: 8 });
+  await loadAllowlist(allowBox);
+}
+
+async function loadAllowlist(allowBox) {
+  let allowlist;
+  try {
+    allowlist = await api("/api/claude/allowlist");
+  } catch (err) {
+    fill(allowBox, h("h4", {}, "Claude「总是允许」名单"),
+      loadError(err, () => loadAllowlist(allowBox)));
+    return;
+  }
+  const allowText = h("textarea", { class: "input", rows: 8, "aria-label": "Claude 总是允许名单" });
   allowText.value = allowlist.join("\n");
   fill(
     allowBox,
@@ -57,17 +68,17 @@ export function remoteTab(cfg, page) {
   const r = cfg.remote ?? {};
   const termOn = h("input", { type: "checkbox", checked: r.terminal !== false });
   const deskOn = h("input", { type: "checkbox", checked: r.desktop !== false });
-  const keep = h("input", { type: "number", min: 1, max: 1440, value: r.keepAliveMin ?? 30 });
+  const keep = h("input", { type: "number", required: true, min: 1, max: 1440, value: r.keepAliveMin ?? 30 });
   const source = h(
     "select",
     {},
-    h("option", { value: "auto" }, "共享这台机器当前的桌面（Linux，用 x11vnc）"),
-    h("option", { value: "vnc" }, "连已有的 VNC 服务（macOS 屏幕共享等）"),
+    h("option", { value: "auto" }, "共享本机桌面（Linux）"),
+    h("option", { value: "vnc" }, "连接已有 VNC 服务"),
   );
   source.value = r.desktopSource ?? "auto";
   const display = h("input", { value: r.display ?? "", placeholder: "留空自动找，如 :0", autocapitalize: "off", spellcheck: "false" });
   const host = h("input", { value: r.vncHost ?? "127.0.0.1", autocapitalize: "off", spellcheck: "false" });
-  const port = h("input", { type: "number", min: 1, max: 65535, value: r.vncPort ?? 5900 });
+  const port = h("input", { type: "number", required: true, min: 1, max: 65535, value: r.vncPort ?? 5900 });
   const username = h("input", { value: r.vncUsername ?? "", placeholder: "留空用 VNC 密码", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
   const password = h("input", { type: "password", value: r.vncPassword ?? "", autocomplete: "new-password", placeholder: "VNC 密码" });
   const syncPassword = () => (password.placeholder = username.value.trim() ? "Mac 的登录密码" : "VNC 密码");
@@ -96,6 +107,7 @@ export function remoteTab(cfg, page) {
     autoBox.hidden = source.value !== "auto";
     vncBox.hidden = source.value !== "vnc";
     deskBox.hidden = !deskOn.checked;
+    port.disabled = deskBox.hidden || vncBox.hidden;
   };
   source.addEventListener("change", sync);
   deskOn.addEventListener("change", sync);
@@ -143,7 +155,7 @@ export function remoteTab(cfg, page) {
               desktopSource: source.value,
               display: display.value.trim(),
               vncHost: host.value.trim(),
-              vncPort: Number(port.value),
+              vncPort: port.disabled ? (cfg.remote?.vncPort ?? 5900) : Number(port.value),
               vncUsername: username.value.trim(),
               vncPassword: password.value,
             },
@@ -174,7 +186,7 @@ function networkSection(cfg) {
   const net = cfg.network ?? { lan: [], local: true, listening: null };
   const box = h("div", { class: "section", "data-form": "" });
   const lanOn = h("input", { "data-section": "lan", type: "checkbox", checked: !loopbackHost(cfg.web.host) });
-  const port = h("input", { type: "number", min: 1, max: 65535, "data-section": "port", value: cfg.web.port });
+  const port = h("input", { type: "number", required: true, min: 1, max: 65535, "data-section": "port", value: cfg.web.port });
   const hint = h("small", {});
   // 现在这个页面是不是直接连的这个端口（不是经由反代 / 隧道）
   const pagePort = Number(location.port || (location.protocol === "https:" ? 443 : 80));

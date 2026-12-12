@@ -75,7 +75,7 @@ for (const width of [390, 1280]) {
         if (p === "/api/account/weixin") return route.fulfill({ json: { linked: true, status: { state: "connected" }, wechatShort: "test…", boundAt: Date.now(), expert: "claude", experts: [{ id: "claude", label: "Claude Code" }, { id: "codex", label: "Codex" }] } });
         if (p === "/") return route.fulfill({ contentType: "text/html", body: `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${styles}
           <div id="app" style="height:100vh;overflow:auto;padding:16px"><div id="panel"></div></div><script type="module">
-            import { S } from '/state.js'; import { usersTab } from '/settings/users.js'; import { accountTab, bindingsTab, weixinTab } from '/settings/security.js';
+            import { S } from '/state.js'; import { usersTab } from '/settings/users.js'; import { accountTab, bindingsTab } from '/settings/security.js'; import { weixinTab } from '/settings/weixin.js';
             import { markDirty } from '/settings/common.js';
             S.user = { id: '${tab === "users" ? "u_admin" : "u_member"}', name: '${tab === "users" ? "admin" : "家人"}', role: '${tab === "users" ? "admin" : "member"}' };
             window.testState = S;
@@ -110,6 +110,7 @@ for (const width of [390, 1280]) {
         await devices.getByText('Member browser', { exact: true }).waitFor();
         assert.equal(await devices.getByText('Admin browser', { exact: true }).count(), 0);
         await devices.getByRole('button', { name: '下线', exact: true }).click();
+        await page.getByRole("button", { name: "确认下线" }).click();
         await devices.getByText('已登录的设备（0）', { exact: true }).waitFor();
         assert.equal(sessions.length, 1);
         await devices.getByRole('button', { name: '关闭', exact: true }).click();
@@ -143,6 +144,9 @@ for (const width of [390, 1280]) {
         assert.equal(await page.getByRole("textbox", { name: /^账号名称/ }).isVisible(), false);
         await page.getByRole("button", { name: "修改名称", exact: true }).click();
         await page.getByRole("textbox", { name: /^账号名称/ }).fill(" 新的名字 ");
+        await page.getByRole("button", { name: "修改密码", exact: true }).click();
+        await page.locator(".confirm-dialog").getByRole("button", { name: "取消" }).click();
+        assert.equal(await page.getByRole("textbox", { name: /^账号名称/ }).inputValue(), " 新的名字 ");
         await page.getByRole("button", { name: "保存账号名称", exact: true }).click();
         await page.waitForFunction(() => window.testState.user.name === "新的名字");
         assert.equal(renames, 1);

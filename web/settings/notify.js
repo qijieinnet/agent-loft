@@ -5,7 +5,7 @@ import { currentPushSub, disableWorkbenchPush, enablePush, pushSupport } from ".
 import { refreshShellPush } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { S, ui } from "../state.js";
-import { settingsLink } from "./common.js";
+import { loadError, settingsLink } from "./common.js";
 
 // 通知策略仍由对应的 Bot 或任务编辑器保存，设置页只负责找到它。
 function deliverySettings() {
@@ -44,11 +44,12 @@ export async function notifyTab(panel) {
   const box = h("div", { class: "section" }, h("h4", {}, "系统通知"), h("span", { class: "spinner" }));
   panel.append(box, ...deliverySettings());
   const render = async () => {
-    let data = { subscriptions: [] };
+    let data;
+    const blocked = support.ok && Notification.permission === "denied";
     try {
       data = await api("/api/push");
     } catch (err) {
-      fill(box, h("h4", {}, "系统通知"), h("div", { class: "error-text" }, err.message));
+      fill(box, h("h4", {}, "系统通知"), loadError(err, render));
       return;
     }
     const mine = data.subscriptions.length ? await currentPushSub() : null;
@@ -86,7 +87,7 @@ export async function notifyTab(panel) {
       h("h4", {}, "系统通知"),
       h("div", { class: "muted" }, "Web 对话里 agent 回复完成、出错、需要授权或向你提问时，推送到开启了通知的设备。本设备的应用在前台时不推送，打开或切回应用会清除本应用的历史通知和角标。飞书对话由飞书自己提醒。"),
       support.ok
-        ? h("div", { class: "row" }, here ? offBtn : onBtn, data.subscriptions.length ? testBtn : null)
+        ? h("div", { class: "row" }, here ? offBtn : blocked ? null : onBtn, data.subscriptions.length ? testBtn : null)
         : support.framed
           ? [h("div", { class: "muted" }, support.why), data.subscriptions.length ? h("div", { class: "row" }, testBtn) : null]
           : h("div", { class: "error-text" }, support.why),
@@ -103,8 +104,8 @@ export async function notifyTab(panel) {
             h("span", { class: "muted" }, "页面开着、但你在看别的窗口时，需要授权会弹出浏览器提醒"),
           )
         : null,
-      support.ok && Notification.permission === "denied"
-        ? h("div", { class: "error-text" }, "这个设备的通知权限已被拒绝，需要到系统设置（iPhone：设置 → 通知 → Agent Loft）里重新打开。")
+      blocked
+        ? h("div", { class: "error-text" }, "通知已被阻止。请在浏览器的网站权限或系统通知设置中允许 Agent Loft 发送通知，再重新打开此页。")
         : null,
       h("h4", {}, "已开启通知的设备"),
       data.subscriptions.length === 0

@@ -5,7 +5,7 @@ import { relTime } from "../lib/time.js";
 import { agentCatalog } from "../views/topbar.js";
 import { expertChoices } from "../views/experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
-import { field, saveButton } from "./common.js";
+import { field, loadError, markClean, markDirty, saveButton } from "./common.js";
 
 // ---------- 记忆（每个人自己的） ----------
 
@@ -228,7 +228,8 @@ export async function memoryTab(panel) {
     status.textContent = ["跨实例同步", mode, state.error && "同步异常",
       state.conflicts?.length ? state.conflicts.length + " 个冲突" : null].filter(Boolean).join(" · ");
   }, () => { status.textContent = "跨实例同步 · 状态暂不可用"; });
-  await loadMemory(panel, false, (...args) => renderItems(...args, shortcut));
+  const edits = new Map();
+  await loadMemory(panel, false, (...args) => renderItems(...args, shortcut, edits));
 }
 export const memoryDataTab = panel => loadMemory(panel, false, (el, mem, reload) => fill(el, dataSection(mem, reload)));
 export const memoryPrefsTab = panel => loadMemory(panel, false, renderPreferences);
@@ -242,7 +243,7 @@ async function loadMemory(panel, refresh, render) {
     mem = await api("/api/account/memory");
   } catch (err) {
     if (refresh) toast(err.message);
-    else fill(box, h("h4", {}, "记忆"), h("div", { class: "error-text" }, err.message));
+    else fill(box, h("h4", {}, "记忆"), loadError(err, () => loadMemory(panel, false, render)));
     return;
   }
   const reload = () => loadMemory(panel, true, render);
@@ -263,12 +264,17 @@ async function loadMemory(panel, refresh, render) {
 async function renderPreferences(panel, mem, reload, run) {
   const enabled = h("input", { type: "checkbox", checked: mem.enabled });
   enabled.onchange = async () => {
+    enabled.disabled = true;
     try {
       await api("/api/account/memory", { method: "PUT", body: { enabled: enabled.checked } });
+      mem.enabled = enabled.checked;
+      refreshActions();
       toast(enabled.checked ? "记忆已开启" : "记忆已关闭，已有的内容保留");
     } catch (err) {
       enabled.checked = !enabled.checked;
       toast(err.message);
+    } finally {
+      enabled.disabled = false;
     }
   };
 
@@ -276,12 +282,15 @@ async function renderPreferences(panel, mem, reload, run) {
   const toggle = (key, label, on, off) => {
     const box = h("input", { type: "checkbox", checked: mem[key] });
     box.onchange = async () => {
+      box.disabled = true;
       try {
         await api("/api/account/memory", { method: "PUT", body: { [key]: box.checked } });
         toast(box.checked ? on : off);
       } catch (err) {
         box.checked = !box.checked;
         toast(err.message);
+      } finally {
+        box.disabled = false;
       }
     };
     return h("label", { class: "check" }, box, label);
@@ -307,6 +316,7 @@ async function renderPreferences(panel, mem, reload, run) {
     toast("已保存，之后的对话会用上");
   }, "保存自我介绍");
 
+  const { box: curate, refreshActions } = curateSection(mem, reload);
   const draft = panel.querySelector('[data-section="about"][data-dirty]');
   fill(
     panel,
@@ -330,7 +340,7 @@ async function renderPreferences(panel, mem, reload, run) {
       { class: "section", "data-section": "automatic" },
       h("h4", {}, "自动整理与聊天历史"),
       h("p", { class: "settings-note" }, "开关和整理选项立即生效。自我介绍需单独保存。"),
-      curateSection(mem, reload),
+      curate,
       toggle("chatHistory", "参考以前的聊天", "已开启：agent 能搜你以前的聊天了", "已关闭：agent 不再搜以前的聊天"),
       h(
         "div",
@@ -343,12 +353,29 @@ async function renderPreferences(panel, mem, reload, run) {
   );
 }
 
-function renderItems(panel, mem, reload, run, shortcut) {
-  const newItem = h("input", { class: "input", maxlength: mem.limits.item, style: { flex: "1", minWidth: "0" }, placeholder: "手动加一条，比如：我的软路由是 iStoreOS，地址 192.168.8.2" });
+function renderItems(panel, mem, reload, run, shortcut, edits) {
+  const newItem = h("input", { class: "input", maxlength: mem.limits.item, style: { flex: "1", minWidth: "0" }, placeholder: "手动加一条记忆" });
   const addBtn = h("button", { class: "btn" }, "添加");
+  const addRow = h("div", { class: "row memory-add", "data-form": "" }, newItem, addBtn);
+  newItem.dataset.nodirty = "";
+  newItem.setAttribute("aria-label", "添加记忆");
+  newItem.value = panel.querySelector(".memory-add input")?.value ?? "";
+  newItem.oninput = () => {
+    addBtn.disabled = !newItem.value.trim();
+    if (addBtn.disabled) markClean(addRow);
+    else markDirty(addRow);
+  };
+  newItem.oninput();
   addBtn.onclick = run(addBtn, async () => {
     if (!newItem.value.trim()) return false;
-    await api("/api/account/memory/items", { method: "POST", body: { text: newItem.value } });
+    newItem.readOnly = true;
+    try {
+      await api("/api/account/memory/items", { method: "POST", body: { text: newItem.value } });
+      newItem.value = "";
+      markClean(addRow);
+    } finally {
+      newItem.readOnly = false;
+    }
   });
   newItem.onkeydown = (e) => {
     if (e.key === "Enter" && !e.isComposing) addBtn.click();
@@ -369,22 +396,47 @@ function renderItems(panel, mem, reload, run, shortcut) {
       .join(" · ");
   };
   const itemRow = (it) => {
-    const edit = h("button", { class: "memory-text", "aria-label": "编辑：" + it.text }, it.text);
+    const edit = h("button", { class: "memory-text", "data-memory": it.id, "aria-label": "编辑：" + it.text }, it.text);
     const body = h("div", { class: "grow", "data-form": "" }, edit, h("div", { class: "s" }, itemMeta(it)));
     const more = h("button", { class: "icon-btn", "aria-label": "更多操作", onclick: () => showMenu(more, [
       { label: it.tier === "core" ? "取消置顶" : "置顶", onclick: run(more, () => patchItem(it, { tier: it.tier === "core" ? "active" : "core" })) },
       { label: "归档", onclick: run(more, () => patchItem(it, { tier: "archive" })) },
       { label: "删除", danger: true, onclick: run(more, () => api("/api/account/memory/items/" + it.id, { method: "DELETE" })) },
     ]) }, icon("more"));
-    edit.onclick = () => {
+    const showEditor = (focus) => {
       more.hidden = true;
       const input = h("textarea", { class: "input", rows: 2, maxlength: mem.limits.item });
-      input.value = it.text;
+      input.setAttribute("aria-label", "编辑记忆");
+      input.value = edits.get(it.id) ?? it.text;
+      input.dataset.nodirty = "";
       const ok = h("button", { class: "btn small primary" }, "保存");
-      ok.onclick = run(ok, () => patchItem(it, { text: input.value }));
-      fill(body, input, h("div", { class: "row" }, ok, h("button", { class: "btn small", onclick: reload }, "取消")));
-      input.focus();
+      input.oninput = () => {
+        edits.set(it.id, input.value);
+        ok.disabled = !input.value.trim() || input.value === it.text;
+        if (input.value === it.text) markClean(body);
+        else markDirty(body);
+      };
+      input.oninput();
+      const cancel = h("button", { class: "btn small", onclick: () => {
+        edits.delete(it.id);
+        renderList();
+        listBox.querySelector('[data-memory="' + CSS.escape(it.id) + '"]')?.focus({ preventScroll: true });
+      } }, "取消");
+      ok.onclick = run(ok, async () => {
+        input.readOnly = cancel.disabled = true;
+        try {
+          await patchItem(it, { text: input.value });
+          edits.delete(it.id);
+          markClean(body);
+        } finally {
+          input.readOnly = cancel.disabled = false;
+        }
+      });
+      fill(body, input, h("div", { class: "row" }, ok, cancel));
+      if (focus) input.focus();
     };
+    edit.onclick = () => showEditor(true);
+    if (edits.has(it.id)) showEditor(false);
     return h("div", { class: "list-item memory-item" }, body, more);
   };
 
@@ -395,9 +447,13 @@ function renderItems(panel, mem, reload, run, shortcut) {
   const renderList = () => {
     const q = filter.value.trim().toLowerCase();
     const hit = q ? items.filter((it) => it.text.toLowerCase().includes(q)) : items;
+    // 搜索和分页只筛选普通条目，尚未提交的编辑器始终可见。
+    const visible = hit.slice(0, listState.shown);
+    const pinned = items.filter(it => edits.has(it.id) && !visible.includes(it));
     fill(
       listBox,
-      hit.length ? hit.slice(0, listState.shown).map(itemRow) : h("div", { class: "muted" }, q ? "没有匹配的。" : "还没有。聊天时说「记住……」，或者在上面手动加。"),
+      pinned.map(itemRow),
+      hit.length ? visible.map(itemRow) : h("div", { class: "muted" }, q ? "没有匹配的。" : "还没有。聊天时说「记住……」，或者在上面手动加。"),
       hit.length > listState.shown ? h("button", { class: "btn small", onclick: () => ((listState.shown += PAGE), renderList()) }, `再显示一些（还有 ${hit.length - listState.shown} 条）`) : null,
     );
   };
@@ -431,9 +487,9 @@ function renderItems(panel, mem, reload, run, shortcut) {
       "div",
       { class: "section" },
       h("h4", {}, `记住的事（${items.length}）`),
-      h("div", { class: "muted" }, "「长期」和置顶的一直放在系统提示里；其余的按最近动过的时间放，放不下的 agent 需要时能搜到。满了会把最久没动过的挪到归档，不会删掉。你加的、你让记的、置顶的，自动整理都不会动。"),
-      h("div", { class: "row" }, newItem, addBtn),
-      items.length > 8 ? h("div", { class: "row" }, filter) : null,
+      h("div", { class: "muted" }, "点击条目可编辑，用更多菜单置顶、归档或删除。长期和置顶条目会随每次对话发送。自动整理会保留手动添加、明确要求记住和置顶的条目。"),
+      addRow,
+      items.length > 8 || filter.value ? h("div", { class: "row" }, filter) : null,
       listBox,
     ),
     otherItemsSection("归档", "archive", mem.counts?.archive ?? 0, "过时了的事。不放进系统提示，agent 问到以前的情况时能搜到。", reload, run),
@@ -454,6 +510,7 @@ function renderItems(panel, mem, reload, run, shortcut) {
 function curateSection(mem, reload) {
   const c = { ...mem.curate };
   const box = h("div");
+  let refreshActions;
   const save = async (patch) => {
     try {
       await api("/api/account/memory", { method: "PUT", body: { curate: patch } });
@@ -476,9 +533,9 @@ function curateSection(mem, reload) {
     const when = select(
       c.when,
       [
-        ["daily", "每天一次，把当天聊过的合起来整理（推荐）"],
+        ["daily", "每天汇总一次（推荐）"],
         ["idle", "每段对话聊完后就整理"],
-        ["manual", "只在我点「现在整理」时"],
+        ["manual", "仅手动整理"],
         ["off", "不整理"],
       ],
       (v) => save({ when: v }),
@@ -547,8 +604,9 @@ function curateSection(mem, reload) {
             return field("模型", sel, "整理只是读一遍对话、改几条记忆，用便宜的模型就够了；贵的模型会多占订阅额度");
           })();
 
-    const nowBtn = h("button", { class: "btn small", disabled: c.when === "off" || !mem.enabled }, "现在整理");
+    const nowBtn = h("button", { class: "btn small" }, "现在整理");
     nowBtn.onclick = async () => {
+      nowBtn.setAttribute("aria-busy", "true");
       nowBtn.disabled = true;
       nowBtn.textContent = "整理中…";
       try {
@@ -560,10 +618,12 @@ function curateSection(mem, reload) {
               ? `整理了 ${r.conversations} 段对话：新增 ${r.added.length}、更新 ${r.updated.length}、移走 ${r.removed}`
               : "没有需要整理的对话（正在回复的那段先不整理）",
         );
-        reload();
+        await reload();
       } catch (err) {
         toast(err.message);
-        nowBtn.disabled = false;
+      } finally {
+        nowBtn.removeAttribute("aria-busy");
+        refreshActions();
         nowBtn.textContent = "现在整理";
       }
     };
@@ -601,8 +661,14 @@ function curateSection(mem, reload) {
               .catch(() => sel.append(h("option", { value: "", disabled: true }, "（这个 agent 没启用，读不到模型列表）")));
             return field("整顿用模型", sel, "整顿频率低，需要跨条目发现重复和矛盾，可以单独选更强一点的模型");
           })();
-    const consolidateBtn = h("button", { class: "btn small", disabled: !mem.enabled }, "现在整顿");
+    const consolidateBtn = h("button", { class: "btn small" }, "现在整顿");
+    refreshActions = () => {
+      nowBtn.disabled = c.when === "off" || !mem.enabled || nowBtn.hasAttribute("aria-busy");
+      consolidateBtn.disabled = !mem.enabled || consolidateBtn.hasAttribute("aria-busy");
+    };
+    refreshActions();
     consolidateBtn.onclick = async () => {
+      consolidateBtn.setAttribute("aria-busy", "true");
       consolidateBtn.disabled = true;
       consolidateBtn.textContent = "整顿中…";
       try {
@@ -617,10 +683,12 @@ function curateSection(mem, reload) {
                 ? `整顿完成（${r.before} → ${r.after} 条）：合并 ${r.merged} 组、更新 ${r.updated}、归档 ${r.archived}、移除 ${r.removed}`
                 : `整顿完成：现有 ${r.before} 条记忆已经很干净，没有需要调整的`,
         );
-        reload();
+        await reload();
       } catch (err) {
         toast(err.message);
-        consolidateBtn.disabled = false;
+      } finally {
+        consolidateBtn.removeAttribute("aria-busy");
+        refreshActions();
         consolidateBtn.textContent = "现在整顿";
       }
     };
@@ -649,7 +717,7 @@ function curateSection(mem, reload) {
       c.when === "off" ? null : field("用哪个 agent", agent),
       c.when === "off" ? null : model,
       h("div", { class: "row", style: { alignItems: "center", gap: "10px" } }, nowBtn, h("span", { class: "muted" }, `${mem.pending ? `有 ${mem.pending} 段对话等着整理。` : ""}${lastText}`)),
-      h("div", { class: "muted" }, "整理时会对照现有记忆补充、更新、归档过时的条目，顺带给每段对话写摘要。你加的、你让记的、置顶的它不会动；改错了可以在下面的「改动记录」里撤销。"),
+      h("div", { class: "muted" }, "整理时会对照现有记忆补充、更新、归档过时的条目，顺带给每段对话写摘要。你加的、你让记的、置顶的它不会动；需要撤销时，请到「记忆条目」查看改动记录。"),
       field("定期整顿存量记忆", consolidateWhen),
       h(
         "div",
@@ -662,5 +730,5 @@ function curateSection(mem, reload) {
     );
   };
   render();
-  return box;
+  return { box, refreshActions: () => refreshActions() };
 }

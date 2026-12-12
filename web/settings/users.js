@@ -2,7 +2,7 @@ import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
-import { field, markDirty, saveButton, settingsLink } from "./common.js";
+import { field, loadError, markDirty, saveButton, settingsLink } from "./common.js";
 import { deviceList } from "./security.js";
 
 /** null 沿用全部；指定列表可以全部取消，新增资源不会自动加入。 */
@@ -44,7 +44,7 @@ export async function usersTab(page) {
   try {
     data = await api("/api/users");
   } catch (err) {
-    fill(box, h("h4", {}, "用户"), h("div", { class: "error-text" }, err.message));
+    fill(box, h("h4", {}, "用户"), loadError(err, reload));
     return;
   }
   /** 菜单里的一项：做完重新拉一遍；fn 返回 false = 取消了 */
@@ -57,23 +57,36 @@ export async function usersTab(page) {
   };
   const patch = (u, body) => api(`/api/users/${encodeURIComponent(u.id)}`, { method: "PATCH", body });
 
-  const permissionsRow = (u, holder) => {
+  const canSwitch = async holder => {
+    if (holder.querySelector("[data-saving]")) return false;
+    if (!holder.querySelector("[data-dirty]")) return true;
+    return confirmDialog({ title: "有修改还没保存", message: "切换后将丢弃这位成员的修改。", confirmText: "不保存", danger: true });
+  };
+  const permissionsRow = async (u, holder) => {
+    const existing = holder.querySelector(".user-permissions");
+    if (existing) { existing.querySelector("select")?.focus(); return; }
+    if (!(await canSwitch(holder))) return;
     const picker = permissionFields(data.resources, u.permissions);
     const save = saveButton(async () => {
       await patch(u, { permissions: picker.value() });
+      u.permissions = picker.value();
       toast(`已更新「${u.name}」的使用权限`);
-      reload();
+      fill(holder);
     }, "保存使用权限");
     fill(holder, h("div", { "data-form": "" }, h("h4", {}, "使用权限"), picker.el,
       h("div", { class: "row" }, save, h("button", { class: "btn", onclick: () => fill(holder) }, "取消"))));
   };
 
   /** 重置密码：就地展开一个输入框 */
-  const resetRow = (u, holder) => {
-    const pw = h("input", { type: "password", autocomplete: "new-password", placeholder: "新密码（至少 8 位）" });
+  const resetRow = async (u, holder) => {
+    const current = holder.querySelector(".user-reset input");
+    if (current) { current.focus(); return; }
+    if (!(await canSwitch(holder))) return;
+    const pw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 8, "aria-label": "重置密码", placeholder: "新密码（至少 8 位）" });
     const ok = h("button", { class: "btn small primary" }, "确定");
     const cancel = h("button", { class: "btn small", onclick: () => fill(holder) }, "取消");
     ok.onclick = async () => {
+      if (!pw.reportValidity()) return;
       ok.disabled = true;
       try {
         await patch(u, { password: pw.value });
@@ -85,7 +98,7 @@ export async function usersTab(page) {
       }
     };
     pw.onkeydown = (e) => e.key === "Enter" && !e.isComposing && ok.click();
-    fill(holder, h("div", { class: "row user-reset" }, pw, ok, cancel));
+    fill(holder, h("div", { class: "row user-reset", "data-form": "" }, pw, ok, cancel));
     pw.focus();
   };
 
@@ -221,8 +234,9 @@ export async function usersTab(page) {
     h("div", { class: "muted" }, "每个人只看得到自己的对话、授权和通知。管理员能改所有设置，还能看到飞书机器人的对话。"),
     h(
       "div",
-      { class: "error-text" },
-      "注意：账号不是安全隔离。所有 agent 都以服务器上的同一个系统用户运行，任何用户都能让 agent 读到这台机器上的文件（包括别人的对话记录和配置里的密钥），用的也是同一个 Claude / Codex 订阅。只把账号给你信任的人。",
+      { class: "settings-warning", role: "note" },
+      h("strong", {}, "仅给信任的人开通账号。"),
+      "所有智能体共用服务器上的系统用户及模型订阅。成员可能通过智能体读取其他人的对话记录和配置密钥。",
     ),
     h("div", { class: "settings-related" }, settingsLink("remote", "终端与桌面总开关")),
     data.users.map((u) => {
@@ -260,8 +274,8 @@ export async function usersTab(page) {
   const openAddUser = () => {
     const addBox = h("div", { class: "modal-body settings-stack", "data-form": "" });
     for (const event of ["input", "change"]) addBox.addEventListener(event, () => markDirty(addBox));
-    const name = h("input", { autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "登录用的名字" });
-    const pw = h("input", { type: "password", autocomplete: "new-password", placeholder: "至少 8 位" });
+    const name = h("input", { autocomplete: "off", autocapitalize: "off", spellcheck: "false", required: true, maxlength: 32, placeholder: "登录用的名字" });
+    const pw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 8, placeholder: "至少 8 位" });
     const role = h("select", {}, h("option", { value: "member" }, "成员"), h("option", { value: "admin" }, "管理员"));
     const permissions = permissionFields(data.resources);
     const remote = h("input", { type: "checkbox" });
@@ -315,7 +329,7 @@ export async function usersTab(page) {
         const mine = sessions.filter((session) => session.userId === user.id || (!session.userId && user.id === data.me));
         fill(body, h("div", { class: "muted" }, `已登录的设备（${mine.length}）`), deviceList(mine, { onChange: load }));
       } catch (err) {
-        fill(body, h("div", { class: "error-text" }, err.message), h("button", { class: "btn", onclick: load }, "重试"));
+        fill(body, loadError(err, load));
       }
     };
     void load();
@@ -327,13 +341,19 @@ export async function systemTab(page) {
   const sysBox = h("div", { class: "section" }, h("h4", {}, "服务端", h("span", { class: "grow" }), h("span", { class: "spinner" })));
   page.append(sysBox);
 
+  let restarting = false;
   const restart = async () => {
+    if (restarting) return;
     if (!(await confirmDialog({ title: "重启 agent-loft？", message: "进行中的对话会被中断。", confirmText: "重启", danger: true }))) return;
     try {
+      restarting = true;
+      render();
       await api("/api/system/restart", { method: "POST" });
       toast("正在重启…");
       setTimeout(() => location.reload(), 5000);
     } catch (err) {
+      restarting = false;
+      render();
       toast(err.message);
     }
   };
@@ -383,7 +403,7 @@ export async function systemTab(page) {
         upgradeBtn,
         recheck,
         h("span", { class: "grow" }),
-        h("button", { class: "btn small", disabled: !sys.underSystemd, title: sys.underSystemd ? "" : "前台运行时请在终端里重启", onclick: () => void restart() }, "重启服务"),
+        h("button", { class: "btn small", disabled: restarting || !sys.underSystemd, title: sys.underSystemd ? "" : "前台运行时请在终端里重启", onclick: () => void restart() }, restarting ? "正在重启…" : "重启服务"),
       ),
     );
   };

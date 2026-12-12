@@ -123,6 +123,7 @@ body:has(.settings) > :is(.overlay, .menu) {
   border-radius: 8px;
   font-size: 14px;
 }
+.settings-nav-link > span { min-width: 0; overflow-wrap: anywhere; }
 .settings-nav-link small { display: block; color: var(--fg-soft); font-weight: normal; }
 .settings-nav-link:hover, .settings-nav-link[aria-current="page"] { background: var(--bg-hover); }
 .settings-nav-link[aria-current="page"] { font-weight: 650; box-shadow: inset 2px 0 var(--fg); }
@@ -137,6 +138,8 @@ body:has(.settings) > :is(.overlay, .menu) {
   gap: 10px;
 }
 .settings-page-title { margin: 0; font-size: 22px; line-height: 1.4; }
+/* 页标题只接收程序化焦点。键盘实际落在选择框或操作按钮时仍显示焦点环。 */
+.settings .settings-page-title:focus { outline: none; }
 .settings-title-row .agent-icon { display: inline-flex; width: 22px; height: 22px; }
 .settings-title-row select {
   cursor: pointer;
@@ -164,6 +167,14 @@ body:has(.settings) > :is(.overlay, .menu) {
 .settings-tabs button[aria-pressed=true] { color: var(--fg); font-weight: 600; border-color: currentColor; }
 .settings-tabs button:hover, .settings-crumb:hover { color: var(--fg); }
 .settings-related { gap: 8px; }
+.settings-warning {
+  background: var(--bg-soft);
+  border-inline-start: 3px solid #be862a;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 10px 12px;
+}
 .settings-page [data-section]:focus-visible { outline: 2px solid var(--fg-soft); outline-offset: 2px; }
 .settings-page .field, .settings-page select { min-width: 0; max-width: 100%; }
 .settings-page .settings-related .btn { white-space: normal; }
@@ -260,6 +271,11 @@ body:has(.settings) > :is(.overlay, .menu) {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.user-entry-head :is(.t, .s), .session-device .s {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .user-entry-head > .row {

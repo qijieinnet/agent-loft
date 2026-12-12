@@ -4,7 +4,7 @@ import { api } from "../lib/api.js";
 import { agentLabel } from "../views/sidebar.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { clearCommandCache, commandUsage, oneLine, preloadCommands } from "../views/slash.js";
-import { field, markDirty, saveButton, saveConfig } from "./common.js";
+import { field, loadError, markDirty, saveButton, saveConfig } from "./common.js";
 
 /**
  * 默认模型 + 默认思考程度的联动下拉框。
@@ -143,9 +143,9 @@ export async function commandsTab(cfg, page, agent) {
   const search = h("input", {
     class: "input",
     "data-nodirty": "",
-    placeholder: "筛选命令（只影响显示，排序仍按整张表）",
+    type: "search", "aria-label": "筛选命令", placeholder: "搜索名称或说明",
     oninput: () => {
-      filter = search.value.trim().toLowerCase();
+      filter = search.value.trim().replace(/^[/／]/, "").toLowerCase();
       renderList();
     },
   });
@@ -162,14 +162,22 @@ export async function commandsTab(cfg, page, agent) {
   const renderList = () => {
     const rows = list
       .map((c, i) => ({ c, i }))
-      .filter(({ c }) => !filter || c.name.toLowerCase().includes(filter) || c.description.toLowerCase().includes(filter));
+      .filter(({ c }) => !filter || c.name.toLowerCase().includes(filter) || (c.description || c.prompt || "").toLowerCase().includes(filter));
     fill(
       listBox,
+      !rows.length && (filter
+        ? h("div", { class: "row" }, h("span", { class: "muted", role: "status" }, "没有匹配的命令"),
+          h("button", { class: "btn small", onclick: () => {
+            filter = search.value = "";
+            renderList();
+            search.focus();
+          } }, "清除筛选"))
+        : h("div", { class: "muted" }, "还没有命令，可以添加自定义命令。")),
       ...rows.map(({ c, i }) => {
         const shown = h("input", {
           type: "checkbox",
           checked: !c.hidden,
-          title: "在「/」列表里显示",
+          title: "在「/」列表里显示", "aria-label": "显示 /" + c.name,
           onchange: () => {
             c.hidden = !shown.checked;
             row.classList.toggle("off", c.hidden);
@@ -238,6 +246,7 @@ export async function commandsTab(cfg, page, agent) {
 
   const stage = rows => {
     list = rows;
+    filter = search.value = "";
     renderList();
     markDirty(form);
     return true;
@@ -267,12 +276,15 @@ export async function commandsTab(cfg, page, agent) {
 
   async function load() {
     fill(listBox, h("span", { class: "spinner" }));
+    const tools = form.querySelectorAll(".cmd-tools input, .cmd-tools button, .cmd-reset");
+    for (const el of tools) el.disabled = true;
     try {
       const data = await api(`/api/agents/${agent}/commands`);
       list = data.commands;
       renderList();
+      for (const el of tools) el.disabled = false;
     } catch (err) {
-      fill(listBox, h("div", { class: "error-text" }, err.message));
+      fill(listBox, loadError(err, load));
     }
   }
 
@@ -283,7 +295,7 @@ export async function commandsTab(cfg, page, agent) {
     h(
       "div",
       { class: "muted" },
-      "在输入框里打「/」时弹出的命令，按这里的顺序排列；保存后会自动同步到飞书机器人的指令面板（同步状态在「飞书」里看）。取消勾选的不会出现在列表里，但照样可以手动输入。带 agent 名标记的是 agent 自己的命令（skills 等），默认不勾选，需要的话勾上并保存；它们会原样转给 agent。",
+      "勾选要在「/」菜单显示的命令。隐藏后仍可手动输入。拖动或用更多菜单调整完整列表的顺序，保存后自动同步到飞书。",
     ),
     h("button", { class: "btn small", onclick: () => ui.settings.follow("feishu/slash") }, "查看飞书同步状态"),
     h("div", { class: "row cmd-tools" }, search, h("button", { class: "btn", onclick: () => addCustom() }, icon("plus"), "添加命令")),
@@ -295,7 +307,7 @@ export async function commandsTab(cfg, page, agent) {
       h(
         "button",
         {
-          class: "btn",
+          class: "btn cmd-reset",
           onclick: async () => {
             if (!(await confirmDialog({ title: "恢复默认？", message: `把 ${agentLabel(agent)} 的命令顺序和显示恢复成默认（自定义命令保留）。`, confirmText: "恢复默认" }))) return;
             const selected = agent;

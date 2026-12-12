@@ -1949,7 +1949,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   if (p === "/api/web-sessions" && method === "GET") {
     // 管理员看所有人的设备，成员只看自己的
-    sendJson(res, 200, listWebSessions(admin ? undefined : user.id));
+    sendJson(res, 200, listWebSessions(admin ? undefined : user.id, cookies(req)[COOKIE]));
     return;
   }
   if (p === "/api/web-sessions/revoke" && method === "POST") {

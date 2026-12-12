@@ -215,17 +215,18 @@ export function destroySession(token: string | undefined): void {
   });
 }
 
-export type SessionView = WebSession & { id: string; userId?: string; userName?: string };
+export type SessionView = WebSession & { id: string; current?: boolean; userId?: string; userName?: string };
 
 /** 已登录的设备。给了 userId 就只列这个用户的 */
-export function listSessions(userId?: string): SessionView[] {
+export function listSessions(userId?: string, currentToken?: string): SessionView[] {
+  const current = currentToken && sha256(currentToken);
   return transaction(() => {
     return Object.entries(loadSessions())
       .filter(([, s]) => !userId || ownerOf(s) === userId)
       .map(([id, s]) => {
         const owner = ownerOf(s);
         const name = getUser(owner)?.name;
-        return { ...s, id: id.slice(0, 12), ...(owner ? { userId: owner } : {}), ...(name ? { userName: name } : {}) };
+        return { ...s, id: id.slice(0, 12), ...(id === current ? { current: true } : {}), ...(owner ? { userId: owner } : {}), ...(name ? { userName: name } : {}) };
       });
   });
 }

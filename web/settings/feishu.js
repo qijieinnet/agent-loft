@@ -3,20 +3,20 @@ import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { confirmDialog, modal } from "../lib/overlay.js";
-import { field, markDirty, saveButton, saveConfig } from "./common.js";
+import { field, loadError, markDirty, saveButton, saveConfig } from "./common.js";
 
 /**
  * 设置 → 飞书：机器人、谁能用（配对请求、已配对的人）、指令面板同步，都是飞书这一侧的事，放在一页。
  * 每个机器人一张表单各自保存；存了一个，其它机器人没保存的改动原样留着（表单按机器人缓存，不重建）。
  */
-export async function feishuTab(cfg, page) {
+export async function feishuTab(cfg, page, section) {
   let shared;
   let personalBots = [];
   try {
     shared = (await api("/api/experts/brief")).experts.filter((e) => e.shared);
     personalBots = (await api("/api/bots")).bots ?? [];
   } catch (err) {
-    page.append(h("div", { class: "error-text" }, `无法加载共享专家或 Bot 列表：${err.message}`));
+    fill(page, loadError(new Error(`无法加载共享专家或 Bot 列表，${err.message}`), () => feishuTab(cfg, page, section)));
     return;
   }
   const choices = [...S.agents.map((a) => ({ id: a.id, label: a.label, engine: a.id })), ...shared.map((e) => ({ id: e.id, label: `${e.name}（共享）`, engine: e.engine }))];
@@ -40,6 +40,8 @@ export async function feishuTab(cfg, page) {
     if (!(await saveConfig(cfg, { feishu: { bots: next } }))) return false;
     refresh();
     void loadStatus();
+    void loadPairing();
+    void loadSlash();
     return true;
   };
 
@@ -262,6 +264,7 @@ export async function feishuTab(cfg, page) {
               refresh();
               void loadStatus();
               void loadPairing();
+              void loadSlash();
               return;
             }
             state.textContent = { access_denied: "已拒绝授权", expired: "二维码已过期", timeout: "超时了" }[r.status] ?? `出错：${r.message ?? r.status}`;
@@ -296,11 +299,12 @@ export async function feishuTab(cfg, page) {
     try {
       pairs = await api("/api/pairing");
     } catch (err) {
-      fill(pairBox, h("div", { class: "section" }, h("h4", {}, "配对请求"), h("div", { class: "error-text" }, err.message)));
+      fill(pairBox, h("div", { class: "section" }, h("h4", {}, "配对请求"), loadError(err, loadPairing)));
       return;
     }
     // 没有机器人、也没有配对过的人：这两节用不上
-    if (!cfg.feishu.bots.length && !pairs.pending.length && !pairs.approved.length) return fill(pairBox);
+    if (!cfg.feishu.bots.length && !pairs.pending.length && !pairs.approved.length) return fill(pairBox, section === "pair" ?
+      h("div", { class: "section" }, h("h4", {}, "配对请求"), h("div", { class: "muted" }, "先添加飞书机器人。收到访客的配对请求后，可在这里批准。")) : null);
     const botName = (id) => S.bots.find((b) => b.id === id)?.name ?? cfg.feishu.bots.find((b) => b.id === id)?.name ?? id;
     /** fn 返回 false = 没做（比如取消了确认），不用重新拉 */
     const act = (btn, fn) => async () => {
@@ -369,14 +373,18 @@ export async function feishuTab(cfg, page) {
     return "等待首次同步";
   };
   const loadSlash = async () => {
-    if (!cfg.feishu.bots.length) return fill(slashBox);
+    clearTimeout(slashTimer);
+    if (!cfg.feishu.bots.length) return fill(slashBox, section === "slash" ?
+      h("div", { class: "section" }, h("h4", {}, "指令面板"), h("div", { class: "muted" }, "添加飞书机器人后，这里会显示每个机器人的命令同步状态。")) : null);
     const list = h("div", {}, h("span", { class: "spinner" }));
     const syncBtn = h("button", { class: "btn small" }, "立即同步");
     syncBtn.onclick = async () => {
+      syncBtn.disabled = true;
       try {
         await api("/api/feishu/slash/sync", { method: "POST" });
-        setTimeout(() => void loadSlash(), 500);
+        slashTimer = setTimeout(() => slashBox.isConnected && void loadSlash(), 500);
       } catch (err) {
+        syncBtn.disabled = false;
         toast(err.message);
       }
     };
@@ -398,7 +406,7 @@ export async function feishuTab(cfg, page) {
     try {
       data = await api("/api/feishu/slash");
     } catch (err) {
-      fill(list, h("div", { class: "error-text" }, err.message));
+      fill(list, loadError(err, loadSlash));
       return;
     }
     fill(
@@ -411,9 +419,7 @@ export async function feishuTab(cfg, page) {
     slashTimer = data.bots.some((b) => b.status.state === "syncing") ? setTimeout(() => slashBox.isConnected && void loadSlash(), 2000) : null;
   };
 
-  page.append(pairBox, botsBox, slashBox);
+  fill(page, pairBox, botsBox, slashBox);
   render();
-  void loadStatus();
-  void loadPairing();
-  void loadSlash();
+  await Promise.all([loadStatus(), loadPairing(), loadSlash()]);
 }

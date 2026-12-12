@@ -1,6 +1,6 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { canFrame, openForAuth } from "../lib/shell.js";
-import { field, markDirty, saveButton, saveConfig, settingsLink } from "./common.js";
+import { markDirty, saveButton, saveConfig, settingsLink } from "./common.js";
 
 // ---------- 设置 → 服务器 ----------
 // 左上角切换到别的 agent-loft（lib/shell.js、服务端 core/servers.ts）。两件事：
@@ -18,12 +18,18 @@ export function serversTab(cfg, panel) {
 /** 这台能切到哪几台 */
 function listSection(cfg) {
   const box = h("div", { class: "section", "data-form": "" });
-  const selfIcon = h("input", { class: "srv-emoji", value: cfg.servers.selfIcon, placeholder: "🖥️", maxlength: 16 });
-  const selfName = h("input", { value: cfg.servers.selfName, placeholder: "空着用主机名" });
+  const selfIcon = h("input", { class: "srv-emoji", "aria-label": "本机图标", value: cfg.servers.selfIcon, placeholder: "🖥️", maxlength: 16 });
+  const selfName = h("input", { "aria-label": "本机名称", value: cfg.servers.selfName, placeholder: "空着用主机名" });
   const rows = h("div", { class: "srv-rows" });
-  let list = cfg.servers.list.map((s) => ({ ...s }));
+  const list = cfg.servers.list.map((s) => ({ ...s }));
+  const opened = new Set();
+  const records = new WeakMap();
 
   const render = () => {
+    for (const el of rows.children) {
+      if (el.open) opened.add(records.get(el));
+      else opened.delete(records.get(el));
+    }
     fill(
       rows,
       list.length === 0
@@ -36,15 +42,18 @@ function listSection(cfg) {
               title: saved ? "在新标签页打开那台，允许这台嵌入" : "先保存",
               onclick: () => saved && openForAuth(saved),
             }, "授权");
-            const em = h("input", { class: "srv-emoji", value: s.icon, placeholder: "🗄️", maxlength: 16, oninput: () => (s.icon = em.value) });
-            const name = h("input", { value: s.name, placeholder: "名称", oninput: () => (s.name = name.value) });
+            const summary = h("summary", {}, s.name || s.url || "新服务器");
+            const syncTitle = () => { summary.textContent = s.name.trim() || s.url.trim() || "新服务器"; };
+            const em = h("input", { class: "srv-emoji", "aria-label": "服务器图标", value: s.icon, placeholder: "🗄️", maxlength: 16, oninput: () => (s.icon = em.value) });
+            const name = h("input", { "aria-label": "服务器名称", value: s.name, placeholder: "名称", oninput: () => { s.name = name.value; syncTitle(); } });
             const url = h("input", {
-              value: s.url,
+              "aria-label": "服务器地址", value: s.url,
               placeholder: "https://nas.example.com",
               autocapitalize: "off",
               spellcheck: "false",
               oninput: () => {
                 s.url = url.value;
+                syncTitle();
                 saved = cfg.servers.list.find((x) => x.id === s.id && x.url === s.url);
                 authorize.disabled = !saved;
                 authorize.title = saved ? "在新标签页打开那台，允许这台嵌入" : "先保存";
@@ -54,17 +63,18 @@ function listSection(cfg) {
               [list[i], list[i + d]] = [list[i + d], list[i]];
               markDirty(box);
               render();
+              rows.children[i + d].querySelector("summary").focus();
             };
-            return h(
+            const details = h(
               "details",
-              { class: "srv-edit", open: !s.id },
-              h("summary", {}, s.name || s.url || "新服务器"),
+              { class: "srv-edit", open: opened.has(s) },
+              summary,
               h("div", { class: "srv-edit-fields" }, em, name, url),
               h(
                 "div",
                 { class: "srv-edit-actions" },
-                h("button", { class: "btn small", disabled: i === 0, title: "上移", onclick: move(-1) }, "↑"),
-                h("button", { class: "btn small", disabled: i === list.length - 1, title: "下移", onclick: move(1) }, "↓"),
+                h("button", { class: "btn small", disabled: i === 0, title: "上移", "aria-label": "上移服务器", onclick: move(-1) }, "↑"),
+                h("button", { class: "btn small", disabled: i === list.length - 1, title: "下移", "aria-label": "下移服务器", onclick: move(1) }, "↓"),
                 // 没保存的地址先别去授权：那边确认后会通知这边重新加载，这边得已经有它
                 authorize,
                 h(
@@ -82,6 +92,8 @@ function listSection(cfg) {
                 ),
               ),
             );
+            records.set(details, s);
+            return details;
           }),
     );
   };
@@ -92,7 +104,9 @@ function listSection(cfg) {
     {
       class: "btn",
       onclick: () => {
-        list.push({ id: "", name: "", icon: "", url: "" });
+        const server = { id: "", name: "", icon: "", url: "" };
+        list.push(server);
+        opened.add(server);
         markDirty(box);
         render();
         rows.querySelectorAll(".srv-edit-fields input:nth-child(3)")[list.length - 1]?.focus();
@@ -112,8 +126,7 @@ function listSection(cfg) {
     if (!ok) return false;
     // 新加的地址要刷新页面才嵌得进来（页面的 CSP 是加载时按旧列表出的）
     if (cfg.servers.list.some((s) => !canFrame(s.url))) {
-      toast("已保存，刷新页面后生效…");
-      setTimeout(() => location.reload(), 900);
+      toast("服务器已保存。请先保存其他修改，再刷新页面以使用新地址。", 6000);
     }
     box.replaceWith(listSection(cfg));
     return true;
@@ -124,7 +137,8 @@ function listSection(cfg) {
     h("h4", {}, "切换服务器"),
     h("div", { class: "muted" }, HINT),
     h("div", { class: "settings-related" }, "需要同步数据？", settingsLink("links", "设置跨实例同步")),
-    field("这台", h("div", { class: "srv-edit-fields self" }, selfIcon, selfName), "左上角列表里这台的图标（一个 emoji）和名字"),
+    h("div", { class: "field", role: "group", "aria-label": "这台服务器" }, h("span", {}, "这台"),
+      h("div", { class: "srv-edit-fields self" }, selfIcon, selfName), h("small", {}, "左上角列表里这台的图标（一个 emoji）和名字")),
     h("div", { class: "field" }, h("span", {}, "其他服务器"), rows),
     h("div", { class: "row" }, add, saveButton(save, "保存服务器列表")),
   );
@@ -136,7 +150,7 @@ function embeddersSection(cfg) {
   const box = h("div", { class: "section", "data-section": "embed", "data-form": "" });
   let list = [...cfg.servers.embedders];
   const rows = h("div", {});
-  const input = h("input", { class: "input grow", placeholder: "https://loft.example.com", autocapitalize: "off", spellcheck: "false" });
+  const input = h("input", { class: "input grow", "aria-label": "允许嵌入的地址", placeholder: "https://loft.example.com", autocapitalize: "off", spellcheck: "false" });
 
   const render = () => {
     fill(
@@ -171,24 +185,30 @@ function embeddersSection(cfg) {
     if (!v) return;
     let origin;
     try {
-      origin = new URL(/^[a-z]+:\/\//i.test(v) ? v : `https://${v}`).origin;
+      const url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(v) ? v : `https://${v}`);
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password ||
+          url.pathname !== "/" || url.search || url.hash) throw new Error();
+      origin = url.origin;
     } catch {
-      toast("地址不对");
-      return;
+      toast("只填服务器域名和端口，请移除路径、参数和账号密码");
+      input.focus();
+      return false;
     }
     if (!list.includes(origin)) list.push(origin);
     input.value = "";
     markDirty(box);
     render();
+    return true;
   };
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
       addOne();
     }
   });
 
   const save = async () => {
+    if (input.value.trim() && !addOne()) return false;
     const ok = await saveConfig(cfg, { servers: { embedders: list } });
     if (ok) box.replaceWith(embeddersSection(cfg));
     return ok;

@@ -636,7 +636,13 @@ test("编辑自定义命令和顺序只在提交当前引擎时写配置", async
   ] } }));
   await page.route("**/api/bootstrap", route => route.fulfill({ json: { agents: [], bots: [] } }));
   await page.evaluate(async () => (await import("/settings/index.js")).openSettings("commands"));
-  await page.locator(".cmd-row input").uncheck();
+  const search = page.getByRole("searchbox", { name: "筛选命令" });
+  await search.fill("/help");
+  await page.getByRole("checkbox", { name: "显示 /help" }).uncheck();
+  await search.fill("／missing");
+  await page.getByText("没有匹配的命令").waitFor();
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  assert.equal(await page.getByRole("checkbox", { name: "显示 /help" }).isChecked(), false);
   await page.getByRole("button", { name: "添加命令" }).click();
   await page.getByPlaceholder("比如 review").fill("review");
   await page.locator(".modal textarea").fill("检查改动");
@@ -761,7 +767,7 @@ test("通知页直达 Bot，两个微信入口共用切换确认，刷新后保�
       current = choices.find(b => b.convKey === writes.at(-1).convKey);
       return r.fulfill({ json: { message: "已保存" } });
     }
-    return r.fulfill({ json: { ...binding(), status: { state: "running" }, boundAt: Date.now(), experts: [], bots: choices } });
+    return r.fulfill({ json: { ...binding(), status: { state: "running" }, boundAt: Date.now(), expert: "claude", experts: [{ id: "claude", label: "Claude" }, { id: "codex", label: "Codex" }], bots: choices } });
   });
   await page.evaluate(async bot => {
     const { S } = await import("/state.js");
@@ -783,11 +789,17 @@ test("通知页直达 Bot，两个微信入口共用切换确认，刷新后保�
   await unbind.waitFor();
   assert.equal(await quiet.isChecked(), true);
   await page.evaluate(async () => (await import("/settings/index.js")).openSettings("weixin/bot"));
+  const expert = page.getByLabel("微信专家", { exact: true });
+  await expert.selectOption("codex");
   await page.getByLabel("微信绑定 Bot", { exact: true }).selectOption("bot:dm");
   await page.getByRole("button", { name: "保存绑定" }).click();
   await page.locator(".confirm-dialog").getByText(/生活助手.*私聊/).waitFor();
   await page.getByRole("button", { name: "切换绑定", exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('[aria-label="微信绑定 Bot"]').disabled);
+  assert.equal(await expert.inputValue(), "codex");
+  assert.equal(await page.locator(".settings-page [data-dirty]").count(), 1);
+  await expert.selectOption("claude");
+  assert.equal(await page.locator(".settings-page [data-dirty]").count(), 0);
   await page.getByRole("button", { name: "返回原页面" }).click();
   await unbind.click();
   await bind.waitFor();
@@ -913,4 +925,151 @@ test("旧组名、中文书签和额度入口按权限解析，成员无法借�
     await page.waitForURL(role === "admin" ? "**/#settings/network" : "**/#settings/weixin");
     assert.equal(reads.length, role === "admin" ? 1 : 0);
   }
+});
+
+test("允许名单失败时仍可编辑会话规则，重试保留工作区，空时长不会当成零提交", async t => {
+  const { page } = await fixture(t, 390, "light", "admin");
+  const writes = [];
+  await page.route("**/api/config", route => {
+    if (route.request().method() === "PUT") writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { workspaceRoot: "/demo", sessionTtlMs: 3600000, approvalTimeoutMs: 60000, web: {} } });
+  });
+  await page.route("**/api/bootstrap", r => r.fulfill({ json: { agents: [], bots: [] } }));
+  let attempt = 0;
+  await page.route("**/api/claude/allowlist", r => r.fulfill(++attempt === 1
+    ? { status: 503, json: { error: "加载失败" } } : { json: ["Edit:/demo"] }));
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("sessions"));
+  const root = page.locator("input[data-section=workspace]");
+  await root.fill("/draft");
+  await page.getByRole("button", { name: "重试" }).click();
+  assert.equal(await page.getByLabel("Claude 总是允许名单").inputValue(), "Edit:/demo");
+  assert.equal(await root.inputValue(), "/draft");
+  const ttl = page.getByRole("spinbutton", { name: /闲置/ });
+  const save = page.getByRole("button", { name: "保存会话设置" });
+  await ttl.fill("");
+  await save.click();
+  assert.equal(await ttl.evaluate(el => el.matches(":invalid") && document.activeElement === el), true);
+  assert.deepEqual(writes, []);
+  await ttl.fill("0");
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector(".settings-page [data-dirty]"));
+  assert.deepEqual(writes, [{ workspaceRoot: "/draft", sessionTtlMs: 0 }]);
+});
+
+test("快速切换用量周期时较慢的旧请求不能覆盖新周期", async t => {
+  const { page } = await fixture(t, 320, "dark");
+  let first = true;
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/usage?*", async r => {
+    if (first) {
+      first = false;
+      await wait;
+      return r.fulfill({ status: 503, json: { error: "先前月份请求已过期" } });
+    }
+    return r.fulfill({ json: { rows: [] } });
+  });
+  const opening = page.evaluate(async () => (await import("/settings/index.js")).openSettings("usage"));
+  await page.getByRole("button", { name: "按年" }).click();
+  await page.locator(".us-empty").waitFor();
+  release();
+  await opening;
+  assert.equal(await page.locator(".usage-stats [aria-pressed=true]").textContent(), "按年");
+  assert.equal(await page.locator(".usage-stats [role=alert]").count(), 0);
+  assert.equal(await page.locator(".us-empty").count(), 1);
+});
+
+test("记忆筛选、置顶与取消编辑不会覆盖其他草稿", async t => {
+  const { page } = await fixture(t, 390, "light");
+  const add = page.getByLabel("添加记忆", { exact: true });
+  const filter = page.getByPlaceholder("筛选记住的事");
+  const editor = page.getByLabel("编辑记忆", { exact: true });
+  await add.fill("未提交的新条目");
+  await page.locator(".memory-text").first().click();
+  await editor.fill("正在编辑的草稿");
+  await filter.fill("条目 30");
+  assert.equal(await editor.inputValue(), "正在编辑的草稿");
+  await page.locator(".memory-item").filter({ hasText: "条目 30" }).getByRole("button", { name: "更多操作" }).click();
+  await page.locator(".menu").getByRole("button", { name: "置顶", exact: true }).click();
+  await page.getByText(/已置顶/).first().waitFor();
+  assert.equal(await editor.inputValue(), "正在编辑的草稿");
+  await page.locator(".memory-item").getByRole("button", { name: "取消" }).click();
+  assert.equal(await add.inputValue(), "未提交的新条目");
+  assert.equal(await editor.count(), 0);
+});
+
+test("生成连入配对码不会清空正在填写的对端地址", async t => {
+  const { page } = await fixture(t, 390, "light");
+  await page.route("**/api/account/links", r => r.fulfill({ json: {
+    selfName: "本机", availableScopes: [{ id: "memory-sync", label: "记忆同步" }], outbound: [], inbound: [],
+  } }));
+  await page.route("**/api/account/links/invite", r => r.fulfill({ json: { code: "test-only", scopes: ["memory-sync"] } }));
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("links"));
+  const address = page.getByPlaceholder("https://loft.example.com");
+  await address.fill("https://second.example.com");
+  await page.getByRole("button", { name: "生成配对码" }).click();
+  assert.equal(await page.getByLabel("一次性配对码", { exact: true }).inputValue(), "test-only");
+  assert.equal(await address.inputValue(), "https://second.example.com");
+  assert.equal(await page.locator("form[data-dirty]").count(), 1);
+});
+
+test("服务器编辑标题跟随输入，移动后保留展开，保存授权会处理尚未添加的地址", async t => {
+  const { page } = await fixture(t, 320, "dark", "admin");
+  const writes = [];
+  const servers = { selfIcon: "", selfName: "", list: [{ id: "a", name: "家庭", icon: "", url: "https://home.example.com" }], embedders: [] };
+  await page.route("**/api/config", r => {
+    if (r.request().method() === "PUT") {
+      writes.push(r.request().postDataJSON());
+      Object.assign(servers, writes.at(-1).servers);
+    }
+    return r.fulfill({ json: { servers, web: {} } });
+  });
+  await page.route("**/api/bootstrap", r => r.fulfill({ json: { agents: [], bots: [] } }));
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("servers"));
+  await page.getByRole("button", { name: "添加服务器" }).click();
+  await page.locator(".srv-edit[open]").getByLabel("服务器名称").fill("工作");
+  await page.getByRole("button", { name: "上移服务器" }).click();
+  assert.equal(await page.locator(".srv-edit").first().locator("summary").innerText(), "工作");
+  assert.equal(await page.locator(".srv-edit").first().evaluate(el => el.open), true);
+  await page.getByLabel("允许嵌入的地址").fill("work.example.com");
+  await page.getByRole("button", { name: "保存嵌入授权" }).click();
+  await page.getByText("https://work.example.com", { exact: true }).waitFor();
+  assert.deepEqual(writes, [{ servers: { embedders: ["https://work.example.com"] } }]);
+  assert.equal(await page.locator(".srv-edit[open]").getByLabel("服务器名称").inputValue(), "工作");
+});
+
+test("记忆开关立即更新手动整理按钮，并保留自我介绍草稿", async t => {
+  const { page, mem } = await fixture(t, 320, "dark");
+  await page.route("**/api/account/memory", r => {
+    if (r.request().method() === "PUT") Object.assign(mem, r.request().postDataJSON());
+    return r.fulfill({ json: mem });
+  });
+  await page.getByRole("button", { name: "记忆偏好", exact: true }).click();
+  const enabled = page.getByRole("checkbox", { name: "开启", exact: true });
+  const draft = page.locator('[data-section="about"] textarea');
+  await draft.fill("未提交的自我介绍");
+  for (const value of [false, true]) {
+    await enabled.setChecked(value);
+    await page.waitForFunction(() => !document.querySelector(".settings-page h4 input[type=checkbox]").disabled);
+    assert.equal(mem.enabled, value);
+    for (const name of ["现在整理", "现在整顿"]) {
+      assert.equal(await page.getByRole("button", { name, exact: true }).isEnabled(), value);
+    }
+    assert.equal(await draft.inputValue(), "未提交的自我介绍");
+  }
+});
+
+test("命令加载失败时禁止覆盖现有配置，原地重试成功后才能编辑", async t => {
+  const { page } = await fixture(t, 390, "light", "admin");
+  let calls = 0;
+  await page.route("**/api/agents/claude/commands", r => r.fulfill(++calls === 1
+    ? { status: 503, json: { error: "暂时读不到命令" } }
+    : { json: { commands: [{ name: "help", source: "agent-loft" }] } }));
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("commands/claude"));
+  const add = page.getByRole("button", { name: "添加命令" });
+  assert.equal(await add.isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "恢复默认" }).isDisabled(), true);
+  await page.getByRole("button", { name: "重试" }).click();
+  await page.getByRole("checkbox", { name: "显示 /help" }).waitFor();
+  assert.equal(await add.isEnabled(), true);
 });

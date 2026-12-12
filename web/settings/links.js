@@ -125,7 +125,7 @@ function outboundCard(link, scopesMeta, refresh) {
 
   return h(
     "div",
-    { class: "sync-group link-card" },
+    { class: "sync-group link-card", "data-channel": link.id },
     h(
       "div",
       { class: "list-item memory-item" },
@@ -251,7 +251,7 @@ function inboundPeerItem(peer, scopesMeta, refresh) {
 
   return h(
     "div",
-    { class: "sync-group" },
+    { class: "sync-group", "data-channel": peer.device },
     h(
       "div",
       { class: "list-item memory-item" },
@@ -312,9 +312,25 @@ export async function linksTab(panel, _section, inviteState = null) {
         : hint("还没有其他实例连入本机。"),
     );
 
+    // 测试连通性、生成配对码或保存别的通道时，保留仍在编辑的表单和展开状态。
+    const key = el => [el.closest("[data-section]").dataset.section,
+      el.closest("[data-channel]")?.dataset.channel, el.getAttribute("aria-label")].join("/");
+    const drafts = new Map([...panel.querySelectorAll("form[data-dirty]:not([data-saving])")].map(el => [key(el), el]));
+    for (const section of [outboundSection, inboundSection]) {
+      for (const fresh of section.querySelectorAll("form")) {
+        const draft = drafts.get(key(fresh));
+        if (!draft) continue;
+        fresh.replaceWith(draft);
+        for (let node = draft.parentElement; node && node !== section; node = node.parentElement) {
+          if (node.tagName === "DETAILS") node.open = true;
+        }
+      }
+    }
     fill(panel, outboundSection, inboundSection);
     if (codeInput) codeInput.select();
   } catch (err) {
-    fill(panel, h("div", { class: "error-text", role: "alert" }, err.message));
+    if (panel.querySelector("[data-form]")) toast("刷新实例通道失败，" + err.message);
+    else fill(panel, h("div", { class: "error-text", role: "alert" }, err.message),
+      h("button", { class: "btn small", onclick: () => refresh(inviteState) }, "重试"));
   }
 }

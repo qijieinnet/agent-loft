@@ -4,7 +4,7 @@ import { expertMemoField } from "../lib/memo-access.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { isAdmin, S, ui } from "../state.js";
 import { checkList, machineTools } from "../lib/tool-picker.js";
-import { settingsLink } from "./common.js";
+import { loadError, settingsLink } from "./common.js";
 import { engineLabels } from "./tabs.js";
 import { expertIcon, reloadExperts, sortExperts } from "../views/experts.js";
 import { baseName } from "../views/topbar.js";
@@ -45,7 +45,7 @@ export async function expertsTab(panel) {
     try {
       data = await api("/api/experts");
     } catch (err) {
-      fill(box, h("div", { class: "error-text" }, err.message));
+      fill(box, loadError(err, load));
       return;
     }
     if (!box.isConnected) return;
@@ -151,7 +151,7 @@ function render(box, data, reload) {
       h(
         "p",
         { class: "skill-note" },
-        "拖动卡片左侧手柄调整顺序，自动保存并用于选择智能体。专家决定引擎、提示词和能力。共享给所有账号后，设定由创建者维护，每个人的记忆、技能和 MCP 仍各自独立；点「我的工具」选择自己要用的工具。内置专家的「设置」可调整个人默认。",
+        "拖动左侧手柄排序，顺序自动保存。内置专家点「设置」调整默认值。共享专家由创建者维护，个人记忆和工具相互独立。",
       ),
       h("div", { class: "skill-head-btns" }, add),
     ),
@@ -597,7 +597,7 @@ export async function mcpTab(panel) {
     try {
       data = await api("/api/mcp");
     } catch (err) {
-      fill(box, h("div", { class: "error-text" }, err.message));
+      fill(box, loadError(err, load));
       return;
     }
     if (!box.isConnected) return;
@@ -623,7 +623,7 @@ function renderMcp(box, data, reload) {
       h(
         "p",
         { class: "skill-note" },
-        "MCP 服务提供查数据、调接口等工具。添加后，到「专家与引擎」选择加载服务的专家。可以把自己的 MCP 共享给所有账号：别人拿到的是地址、命令这些设置，标成密钥的项各自填自己的值，你的密钥不会给出去；别人用共享的 MCP 时，调用工具前都会先询问。" +
+        "添加服务后，在「专家与引擎」选择使用它的专家。共享时会公开地址和命令，标为密钥的值由每人单独填写。其他人调用共享工具前需要确认。" +
           (canStdio ? "" : "本机进程（stdio）会在服务器上直接执行命令，只有管理员能添加。"),
       ),
       h("div", { class: "skill-head-btns" }, settingsLink("experts", "选择加载的专家"), h("button", { class: "btn primary", onclick: () => openMcpEditor(null, reload) }, icon("plus"), "添加")),

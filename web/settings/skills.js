@@ -1,5 +1,5 @@
 import { fill, h, icon, starsLoader, toast } from "../lib/dom.js";
-import { settingsLink } from "./common.js";
+import { loadError, settingsLink } from "./common.js";
 import { api } from "../lib/api.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
@@ -31,7 +31,7 @@ async function reload() {
     K.data = data;
     render();
   } catch (err) {
-    if (my === K.token && showing()) fill(K.box, h("div", { class: "error-text" }, err.message));
+    if (my === K.token && showing()) fill(K.box, loadError(err, reload));
   }
 }
 
@@ -51,7 +51,7 @@ function shared() {
 
 function matches(s) {
   const q = K.query.trim().toLowerCase();
-  return !q || s.name.includes(q) || s.description.toLowerCase().includes(q) || (s.ownerName ?? "").toLowerCase().includes(q);
+  return !q || s.name.toLowerCase().includes(q) || (s.description ?? "").toLowerCase().includes(q) || (s.ownerName ?? "").toLowerCase().includes(q);
 }
 
 function render() {
@@ -60,7 +60,7 @@ function render() {
     ["shared", `共享技能 ${shared().length}`],
     ...(K.data.machine ? [["machine", `本机技能 ${K.data.machine.length}`]] : []),
   ];
-  const search = h("input", { class: "skill-search", type: "search", placeholder: "搜索名字、说明", value: K.query });
+  const search = h("input", { class: "skill-search", type: "search", "aria-label": "搜索技能", placeholder: "搜索名称、说明或作者", value: K.query });
   search.oninput = () => {
     K.query = search.value;
     fill(listBox, renderList());
@@ -74,7 +74,7 @@ function render() {
       h(
         "p",
         { class: "skill-note" },
-        "技能是一份写给 agent 的做事方法（SKILL.md），可以带脚本和资料，Claude 和 Codex 都能用。自己建的技能可共享给指定用户或所有人；别人共享的技能安装后可用，变量由每个人自己填写。内置专家默认使用你启用的技能，自定义专家只用它选中的（设置 → 智能体 → 专家与引擎）。",
+        "新建、上传或安装共享技能。共享技能的变量由每人单独填写。在「专家与引擎」中选择每个专家加载的技能。",
       ),
       h(
         "div",
@@ -99,8 +99,11 @@ function render() {
                   "aria-pressed": String(K.tab === id),
                   class: K.tab === id ? "on" : "",
                   onclick: () => {
+                    if (K.tab === id) return;
                     K.tab = id;
+                    K.query = "";
                     render();
+                    K.box.querySelector(".seg [aria-pressed=true]")?.focus({ preventScroll: true });
                   },
                 },
                 label,
