@@ -109,7 +109,7 @@ import {
 import { canSeeConv, pushOwnedBy, sessionVisibleTo } from "./access.js";
 import { clampLimit, dirsOf, inDir, pageOf, parseCursor, recentPageOf, searchConvs } from "./conv-pages.js";
 import { clientIp, cookies, HttpError, isHttps, readBody, readJsonBody, SECURITY_HEADERS, sendJson, setServerTiming } from "./http.js";
-import { INSTANCE_LINK_V1, MEMO_SYNC_V1, MEMORY_SYNC_V1, SERVICE_API_ROOT } from "../../core/service-paths.js";
+import { INSTANCE_LINK_V1, MEMO_SYNC_V1, MEMO_SYNC_V2, MEMORY_SYNC_V1, SERVICE_API_ROOT } from "../../core/service-paths.js";
 import { linksAccountApi, linksServiceApi } from "./links-api.js";
 import { syncApi } from "./memory-sync-api.js";
 import { memoSyncApi } from "./memo-sync-api.js";
@@ -717,7 +717,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     if (p === INSTANCE_LINK_V1 + "/pair" || p === INSTANCE_LINK_V1 + "/ping" || p === MEMORY_SYNC_V1 + "/pair")
       return linksServiceApi(req, res, p);
     if (p === MEMORY_SYNC_V1 + "/push" || p === MEMORY_SYNC_V1 + "/pull") return syncApi(req, res, p);
-    if (p === MEMO_SYNC_V1 + "/push" || p === MEMO_SYNC_V1 + "/pull") return memoSyncApi(req, res, p);
+    if (p === MEMO_SYNC_V1 + "/push" || p === MEMO_SYNC_V1 + "/pull" ||
+        p === MEMO_SYNC_V2 + "/push" || p === MEMO_SYNC_V2 + "/pull" || p === MEMO_SYNC_V2 + "/catalog")
+      return memoSyncApi(req, res, p);
     throw new HttpError(404, "服务接口不存在");
   }
   const user = currentUser(req);

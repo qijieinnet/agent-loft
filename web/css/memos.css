@@ -331,3 +331,19 @@ dialog.memo-dialog::backdrop { background: transparent; overflow: hidden; oversc
   .memo-format-bar .memo-fmt-btn { min-width: clamp(36px, 11vw, 44px); }
   .memo-format-bar .memo-fmt-sep { margin-inline: 2px; }
 }
+
+.memo-fields .memo-sync-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.memo-sync-choice input[type="checkbox"] { width: 17px; height: 17px; margin: 2px 0; }
+.memo-sync-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.memo-sync-link > div { min-width: 0; flex: 1 1 160px; overflow-wrap: anywhere; }
+.memo-fields .sync-group .row { flex-wrap: wrap; }

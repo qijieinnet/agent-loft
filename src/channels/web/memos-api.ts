@@ -35,7 +35,7 @@ import {
   type MemoAccess,
   type MemoSource,
 } from "../../core/memo-sources.js";
-import { scheduleLocalMemoSync } from "../../core/memo-sync.js";
+import { hasMemoSyncConflict, scheduleLocalMemoSync } from "../../core/memo-sync.js";
 import { memoVersions, memoVersionText, moveMemoFolderVersions, moveMemoVersions } from "../../core/memo-versions.js";
 import { getMemoPrefs, setMemoPrefs } from "../../core/ui-prefs.js";
 import { sniff } from "../../core/uploads.js";
@@ -211,6 +211,8 @@ export async function handleMemosApi(req: IncomingMessage, res: ServerResponse, 
     return sendJson(res, 200, { ok: true });
   }
   if (action === "sources" && method === "DELETE") {
+    if (source.kind === "local" && source.syncKey && hasMemoSyncConflict(user.id, source.syncKey))
+      throw new HttpError(409, "这个库还有未解决的同步冲突，请先在「跨设备同步」中处理。");
     clearMemoIndex(user.id, source.id);
     const removed = removeMemoSource(user.id, source.id);
     if (removed?.kind === "local") scheduleLocalMemoSync(user.id);

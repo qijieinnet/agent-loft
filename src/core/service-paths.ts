@@ -3,3 +3,5 @@ export const SERVICE_API_ROOT = "/api/services";
 export const INSTANCE_LINK_V1 = SERVICE_API_ROOT + "/link/v1";
 export const MEMORY_SYNC_V1 = SERVICE_API_ROOT + "/memory-sync/v1";
 export const MEMO_SYNC_V1 = SERVICE_API_ROOT + "/memo-sync/v1";
+// V2 carries directory entries, selected vaults and a deletion precondition.
+export const MEMO_SYNC_V2 = SERVICE_API_ROOT + "/memo-sync/v2";

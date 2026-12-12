@@ -1,3 +1,4 @@
+import { readFileSync, renameSync } from "node:fs";
 // Local directories, WebDAV collections, and S3 prefixes all expose one directory level at a time.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -277,7 +278,13 @@ export class MemoStorage {
       const tmp = `${full}.${randomUUID()}.tmp`;
       await fs.writeFile(tmp, bytes, { mode: 0o600 });
       try {
-        await fs.rename(tmp, full);
+        // A sync pull can run while the temporary file is being written. Compare
+        // and rename without yielding, just like the local sync writer.
+        let current: Buffer | null = null;
+        try { current = readFileSync(full); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+        if (existing ? !current?.equals(existing) : current !== null) throw conflict();
+        renameSync(tmp, full);
       } catch (err) {
         await fs.rm(tmp, { force: true }).catch(() => {});
         throw err;

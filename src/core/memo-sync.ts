@@ -1,41 +1,47 @@
-// Cross-device sync for built-in local memo vaults, reusing instance-links (scope: "memo-sync").
-import { createHash, randomBytes } from "node:crypto";
-import fs from "node:fs";
+import { onLocalMemoChange } from "../channels/web/memo-file.js";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { invalidateMemo } from "../channels/web/memo-collab.js";
-import { onLocalMemoChange } from "../channels/web/memo-file.js";
-import { editable, IMAGE_LIMIT, TEXT_LIMIT } from "../channels/web/memo-storage.js";
+import { IMAGE_LIMIT } from "../channels/web/memo-storage.js";
+import { clearMemoIndex } from "./memo-index.js";
+import {
+  ensureLocalSourceBySyncKey,
+  localMemoDir,
+  memoHistoryKey,
+  removeMemoSource,
+  updateMemoSource,
+} from "./memo-sources.js";
+import { memoSyncTables } from "./memo-sync-schema.js";
+import {
+  applyBytesToLocalVault,
+  folderHash,
+  isTextBytes,
+  randomOp,
+  readLocal,
+  safeLocalFilePath,
+  sha256,
+  validSyncPath,
+  vaultHash,
+  walkLocalFiles,
+} from "./memo-sync-files.js";
+import { localVaults, routes, saveSelection, selectedKeys, validKey, type Route } from "./memo-sync-routes.js";
 import { sql, transaction } from "./db.js";
 import {
   ensureIdentity,
   getIdentity,
   getOutboundLink,
   linkPost,
+  ServiceHttpError,
   listInboundPeers,
   listOutboundLinks,
   registerLinkConsumer,
   touchInboundPeer,
 } from "./instance-links.js";
-import { indexSavedMemo, removeMemoIndexEntry } from "./memo-index.js";
-import {
-  ensureLocalSourceBySyncKey,
-  localMemoDir,
-  memoHistoryKey,
-  memoSources,
-  removeMemoSource,
-  validMemoPath,
-  type MemoSource,
-} from "./memo-sources.js";
-import { rememberMemoVersion } from "./memo-versions.js";
-import { MEMO_SYNC_V1 } from "./service-paths.js";
+import { MEMO_SYNC_V2 } from "./service-paths.js";
 import { getUser } from "./users.js";
 
-const TRASH_PREFIX = ".agent-loft-trash";
 const BATCH_ITEMS = 16;
 const BATCH_BYTES = 4 * 1024 * 1024;
-const randomOp = () => randomBytes(16).toString("hex");
-const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const active = (u: string) => {
   const user = getUser(u);
   return !!user && !user.disabled;
@@ -67,7 +73,7 @@ type SyncDocRow = {
   user_id: string;
   vault_key: string;
   rel_path: string;
-  kind: "vault" | "file";
+  kind: "vault" | "file" | "folder";
   deleted: number;
   hash: string | null;
   revision: string;
@@ -81,8 +87,9 @@ export type MemoSyncChange = {
   op: string;
   vaultKey: string;
   relPath: string;
-  kind: "vault" | "file";
+  kind: "vault" | "file" | "folder";
   deleted: boolean;
+  baseCursor?: number;
   baseHash: string | null;
   baseRevision: string | null;
   hash: string | null;
@@ -95,7 +102,7 @@ export type MemoSyncDocPayload = {
   seq: number;
   vaultKey: string;
   relPath: string;
-  kind: "vault" | "file";
+  kind: "vault" | "file" | "folder";
   deleted: boolean;
   hash: string | null;
   revision: string;
@@ -121,263 +128,151 @@ const account = (u: string) => sql("SELECT * FROM memo_sync_account WHERE user_i
 
 registerLinkConsumer("memo-sync", {
   label: "备忘录同步",
-  usesOutbound: (u, linkId) => account(u)?.link_id === linkId,
+  usesOutbound: (u, linkId) => routes(u).some((r) => r.linkId === linkId),
   onOutboundRemoved: (u, linkId) => {
-    if (account(u)?.link_id === linkId) resetMemoSync(u);
+    const all = routes(u);
+    const removed = all.find((r) => r.linkId === linkId);
+    if (!removed) return;
+    if (all.length === 1) return resetMemoSync(u);
+    progress.delete(u);
+    running.delete(u);
+    for (const key of removed.keys ?? []) clearVault(u, key);
+    sql("DELETE FROM memo_sync_route WHERE user_id=? AND link_id=?").run(u, linkId);
+    const next = all.find((r) => r.linkId !== linkId)!;
+    sql("UPDATE memo_sync_account SET link_id=?,relay=?,cursor=? WHERE user_id=?").run(
+      next.linkId,
+      getOutboundLink(u, next.linkId)?.remoteDevice ?? null,
+      next.cursor,
+      u,
+    );
   },
 });
 
-function collabKeyForLocal(ownerId: string, source: MemoSource, relPath: string) {
-  const encoded = relPath.split("/").map(s => encodeURIComponent(s).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase())).join("/");
-  const lockKey = `http://local.memo/${encodeURIComponent(ownerId)}/${encodeURIComponent(source.id)}/${encoded}`;
-  return createHash("sha256").update(JSON.stringify([source.kind, lockKey, source.username, source.secret])).digest("hex");
+const findVault = (u: string, key: string) => localVaults(u).find((v) => v.syncKey === key);
+const stateRow = (u: string, key: string, rel: string) =>
+  sql("SELECT * FROM memo_sync_state WHERE user_id=? AND vault_key=? AND rel_path=?").get(u, key, rel) as
+    SyncStateRow | undefined;
+const docRow = (u: string, key: string, rel: string) =>
+  sql("SELECT * FROM memo_sync_doc WHERE user_id=? AND vault_key=? AND rel_path=?").get(u, key, rel) as
+    SyncDocRow | undefined;
+
+function saveState(
+  u: string,
+  key: string,
+  rel: string,
+  hash: string | null,
+  rev: string | null,
+  info = { mtime: 0, size: 0 },
+  dirty = false,
+) {
+  sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
+       VALUES(?,?,?,?,?,?,?,?)`).run(u, key, rel, hash, rev, info.mtime, info.size, Number(dirty));
 }
 
-function safeLocalFilePath(root: string, relPath: string): string {
-  if (!validMemoPath(relPath)) throw new Error("路径无效");
-  const full = path.resolve(root, ...relPath.split("/"));
-  if (full !== root && !full.startsWith(root + path.sep)) throw new Error("路径无效");
-  return full;
-}
-
-function isTextBytes(relPath: string, bytes: Buffer): boolean {
-  if (!editable(relPath) || bytes.length > TEXT_LIMIT) return false;
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    return !text.includes("\0");
-  } catch {
-    return false;
+function clearVault(u: string, key: string) {
+  for (const table of ["memo_sync_state", "memo_sync_conflict", "memo_sync_skip"]) {
+    sql(`DELETE FROM ${table} WHERE user_id=? AND vault_key=?`).run(u, key);
   }
 }
 
-function walkLocalFiles(root: string): Map<string, { full: string; mtime: number; size: number }> {
-  const found = new Map<string, { full: string; mtime: number; size: number }>();
-  if (!fs.existsSync(root)) return found;
-  const stack: string[] = [""];
-  while (stack.length) {
-    const dir = stack.pop()!;
-    const abs = dir ? path.join(root, ...dir.split("/")) : root;
-    let dirents: fs.Dirent[];
-    try { dirents = fs.readdirSync(abs, { withFileTypes: true }); }
-    catch { continue; }
-    for (const d of dirents) {
-      if (d.isSymbolicLink() || d.name.endsWith(".tmp")) continue;
-      const rel = dir ? `${dir}/${d.name}` : d.name;
-      if (rel === TRASH_PREFIX || !validMemoPath(rel)) continue;
-      const full = path.join(abs, d.name);
-      try {
-        const st = fs.lstatSync(full);
-        if (st.isSymbolicLink()) continue;
-        if (st.isDirectory()) stack.push(rel);
-        else if (st.isFile() && st.size <= IMAGE_LIMIT) {
-          found.set(rel, { full, mtime: Math.floor(st.mtimeMs), size: st.size });
-        }
-      } catch { /* ignore transient file */ }
-    }
-  }
-  return found;
-}
-
-/** Detect local changes across all built-in local vaults and mark them dirty in memo_sync_state. */
 export function scanLocalVaultsForSync(u: string) {
   if (!account(u)) return;
-  const localVaults = memoSources(u).filter(s => s.kind === "local" && s.syncKey);
-  const activeVaultKeys = new Set(localVaults.map(v => v.syncKey!));
-  const existingRows = sql("SELECT * FROM memo_sync_state WHERE user_id=?").all(u) as SyncStateRow[];
-  const byKey = new Map<string, SyncStateRow>();
-  for (const r of existingRows) byKey.set(`${r.vault_key}\0${r.rel_path}`, r);
-
+  const selected = selectedKeys(u);
+  const removed = new Set(
+    sql("SELECT vault_key FROM memo_sync_state WHERE user_id=? AND rel_path='' AND (hash IS NOT NULL OR dirty=1)")
+      .all(u)
+      .map((r) => String(r.vault_key)),
+  );
   transaction(() => {
-    for (const vault of localVaults) {
-      const vaultKey = vault.syncKey!;
-      const vaultHash = sha256(Buffer.from(JSON.stringify({ name: vault.name, deleted: false })));
-      const prevVault = byKey.get(`${vaultKey}\0`);
-      if (!prevVault) {
-        sql("INSERT INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty) VALUES(?,?,?,?,?,?,?,1)")
-          .run(u, vaultKey, "", null, null, Date.now(), 0);
-      } else if (prevVault.hash !== vaultHash && !prevVault.dirty) {
-        sql("UPDATE memo_sync_state SET dirty=1, mtime=? WHERE user_id=? AND vault_key=? AND rel_path=''")
-          .run(Date.now(), u, vaultKey);
+    for (const vault of localVaults(u)) {
+      const key = vault.syncKey!;
+      removed.delete(key);
+      if (selected && !selected.has(key)) continue;
+      const root = localMemoDir(u, vault.id);
+      const { found, skipped } = walkLocalFiles(root);
+      sql("DELETE FROM memo_sync_skip WHERE user_id=? AND vault_key=?").run(u, key);
+      for (const [rel, reason] of skipped) {
+        sql("INSERT INTO memo_sync_skip VALUES(?,?,?,?)").run(u, key, rel, reason);
       }
-
-      const root = path.resolve(localMemoDir(u, vault.id));
-      const diskFiles = walkLocalFiles(root);
-      const seenPaths = new Set<string>();
-
-      for (const [relPath, info] of diskFiles) {
-        seenPaths.add(relPath);
-        const prev = byKey.get(`${vaultKey}\0${relPath}`);
-        if (prev && !prev.dirty && prev.hash !== null && prev.mtime === info.mtime && prev.size === info.size) {
-          continue;
-        }
-        let bytes: Buffer;
-        try { bytes = fs.readFileSync(info.full); } catch { continue; }
-        const h = sha256(bytes);
-        if (!prev) {
-          sql("INSERT INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty) VALUES(?,?,?,?,?,?,?,1)")
-            .run(u, vaultKey, relPath, null, null, info.mtime, info.size);
-        } else if (prev.hash !== h) {
-          sql("UPDATE memo_sync_state SET dirty=1, mtime=?, size=? WHERE user_id=? AND vault_key=? AND rel_path=?")
-            .run(info.mtime, info.size, u, vaultKey, relPath);
-        } else if (prev.mtime !== info.mtime || prev.size !== info.size) {
-          sql("UPDATE memo_sync_state SET mtime=?, size=? WHERE user_id=? AND vault_key=? AND rel_path=?")
-            .run(info.mtime, info.size, u, vaultKey, relPath);
-        }
+      const rows = sql("SELECT * FROM memo_sync_state WHERE user_id=? AND vault_key=?").all(u, key) as SyncStateRow[];
+      const old = new Map(rows.map((r) => [r.rel_path, r]));
+      function observe(rel: string, hash: string | null, info = { mtime: 0, size: 0 }) {
+        const prev = old.get(rel);
+        const dirty = hash !== (prev?.hash ?? null);
+        if (!prev || prev.dirty !== Number(dirty) || prev.mtime !== info.mtime || prev.size !== info.size)
+          saveState(u, key, rel, prev?.hash ?? null, prev?.revision ?? null, info, dirty);
       }
-
-      // Detect deletions of previously synced files
-      for (const row of existingRows) {
-        if (row.vault_key !== vaultKey || !row.rel_path) continue;
-        if (row.hash !== null && !seenPaths.has(row.rel_path) && !row.dirty) {
-          sql("UPDATE memo_sync_state SET dirty=1, mtime=? WHERE user_id=? AND vault_key=? AND rel_path=?")
-            .run(Date.now(), u, vaultKey, row.rel_path);
-        }
+      observe("", vaultHash(vault.name));
+      for (const [rel, info] of found) {
+        const prev = old.get(rel);
+        // Editor saves may replace the inode within the same millisecond.
+        if (prev && !prev.dirty && prev.hash && prev.mtime === info.mtime && prev.size === info.size) continue;
+        observe(rel, readLocal(info.full, rel).hash, info);
+      }
+      for (const row of rows) {
+        const rel = row.rel_path;
+        if (!rel || found.has(rel) || skipped.has(rel)) continue;
+        if (skipped.size && [...skipped.keys()].some((k) => rel.startsWith(k + "/"))) continue;
+        observe(rel, null);
       }
     }
-
-    // Detect removed local vaults
-    for (const row of existingRows) {
-      if (row.rel_path === "" && !activeVaultKeys.has(row.vault_key) && row.hash !== null && !row.dirty) {
-        sql("UPDATE memo_sync_state SET dirty=1, mtime=? WHERE user_id=? AND vault_key=? AND rel_path=''")
-          .run(Date.now(), u, row.vault_key);
-      }
+    for (const key of removed) {
+      if (!selected || selected.has(key))
+        sql("UPDATE memo_sync_state SET dirty=1 WHERE user_id=? AND vault_key=? AND rel_path=''").run(u, key);
     }
   });
 }
 
-function buildDirtyBatch(u: string): MemoSyncChange[] {
-  const rows = sql("SELECT * FROM memo_sync_state WHERE user_id=? AND dirty=1 ORDER BY CASE WHEN rel_path='' THEN 0 ELSE 1 END, mtime ASC LIMIT ?")
-    .all(u, BATCH_ITEMS * 2) as SyncStateRow[];
-  const localByKey = new Map(memoSources(u).filter(s => s.kind === "local" && s.syncKey).map(s => [s.syncKey!, s]));
+const pendingQuery = `FROM memo_sync_state s WHERE s.user_id=? AND s.dirty=1
+  AND NOT EXISTS (SELECT 1 FROM memo_sync_conflict c WHERE c.user_id=s.user_id AND c.vault_key=s.vault_key
+    AND (c.rel_path=s.rel_path OR c.rel_path=''))
+  AND NOT EXISTS (SELECT 1 FROM memo_sync_skip x WHERE x.user_id=s.user_id AND x.vault_key=s.vault_key
+    AND (x.rel_path=s.rel_path OR instr(s.rel_path,x.rel_path||'/')=1))`;
+
+function buildDirtyBatch(u: string, keys: string[] | null, cursor: number): MemoSyncChange[] {
+  const rows = sql(`SELECT s.* ${pendingQuery}
+    AND (? IS NULL OR s.vault_key IN (SELECT value FROM json_each(?)))
+    ORDER BY CASE WHEN s.rel_path='' THEN 0 WHEN substr(s.rel_path,-1)='/' THEN 2 ELSE 1 END,
+      length(s.rel_path) DESC,s.mtime,s.rel_path LIMIT ?`).all(
+    u,
+    keys && JSON.stringify(keys),
+    keys && JSON.stringify(keys),
+    BATCH_ITEMS,
+  ) as SyncStateRow[];
+  const vaults = new Map(localVaults(u).map((v) => [v.syncKey!, v]));
   const batch: MemoSyncChange[] = [];
-  let bytesBudget = 0;
-
+  let budget = 0;
   for (const row of rows) {
-    if (batch.length >= BATCH_ITEMS) break;
-    // Skip files with unresolved conflicts until resolved by the user.
-    const hasConflict = sql("SELECT 1 FROM memo_sync_conflict WHERE user_id=? AND vault_key=? AND rel_path=?")
-      .get(u, row.vault_key, row.rel_path);
-    if (hasConflict) continue;
-
-    const vault = localByKey.get(row.vault_key);
-    if (row.rel_path === "") {
-      if (!vault) {
-        batch.push({
-          op: randomOp(),
-          vaultKey: row.vault_key,
-          relPath: "",
-          kind: "vault",
-          deleted: true,
-          baseHash: row.hash,
-          baseRevision: row.revision,
-          hash: null,
-          mtime: Date.now(),
-        });
-      } else {
-        const h = sha256(Buffer.from(JSON.stringify({ name: vault.name, deleted: false })));
-        batch.push({
-          op: randomOp(),
-          vaultKey: row.vault_key,
-          relPath: "",
-          kind: "vault",
-          deleted: false,
-          baseHash: row.hash,
-          baseRevision: row.revision,
-          hash: h,
-          mtime: Date.now(),
-          vaultName: vault.name,
-        });
-      }
+    const { vault_key: vaultKey, rel_path: relPath } = row;
+    const vault = vaults.get(vaultKey);
+    if (relPath && !vault) {
+      sql("UPDATE memo_sync_state SET dirty=0 WHERE user_id=? AND vault_key=? AND rel_path<>''").run(u, vaultKey);
       continue;
     }
-
-    if (!vault) {
-      // Vault itself was removed; clear orphan file dirty flag.
-      sql("UPDATE memo_sync_state SET dirty=0, hash=NULL WHERE user_id=? AND vault_key=? AND rel_path=?")
-        .run(u, row.vault_key, row.rel_path);
-      continue;
-    }
-    const root = path.resolve(localMemoDir(u, vault.id));
-    let full: string;
-    try { full = safeLocalFilePath(root, row.rel_path); } catch { continue; }
-    if (!fs.existsSync(full)) {
+    const meta = { op: randomOp(), vaultKey, relPath, baseHash: row.hash, baseRevision: row.revision, mtime: Date.now() };
+    if (!relPath) {
       batch.push({
-        op: randomOp(),
-        vaultKey: row.vault_key,
-        relPath: row.rel_path,
-        kind: "file",
-        deleted: true,
-        baseHash: row.hash,
-        baseRevision: row.revision,
-        hash: null,
-        mtime: Date.now(),
+        ...meta,
+        kind: "vault",
+        deleted: !vault,
+        hash: vault ? vaultHash(vault.name) : null,
+        vaultName: vault?.name,
+        baseCursor: cursor,
       });
       continue;
     }
-    let bytes: Buffer;
-    let mtime = Date.now();
-    try {
-      const st = fs.lstatSync(full);
-      if (!st.isFile() || st.isSymbolicLink() || st.size > IMAGE_LIMIT) continue;
-      bytes = fs.readFileSync(full);
-      mtime = Math.floor(st.mtimeMs);
-    } catch { continue; }
-    if (batch.length > 0 && bytesBudget + bytes.length > BATCH_BYTES) break;
-    bytesBudget += bytes.length;
+    const file = readLocal(safeLocalFilePath(localMemoDir(u, vault!.id), relPath), relPath);
+    if (batch.length && budget + file.size > BATCH_BYTES) break;
+    budget += file.size;
     batch.push({
-      op: randomOp(),
-      vaultKey: row.vault_key,
-      relPath: row.rel_path,
-      kind: "file",
-      deleted: false,
-      baseHash: row.hash,
-      baseRevision: row.revision,
-      hash: sha256(bytes),
-      mtime,
-      bodyBase64: bytes.toString("base64"),
+      ...meta,
+      kind: relPath.endsWith("/") ? "folder" : "file",
+      deleted: file.hash === null,
+      hash: file.hash,
+      bodyBase64: file.bytes?.toString("base64"),
     });
   }
   return batch;
-}
-
-function applyBytesToLocalVault(u: string, vault: MemoSource, relPath: string, bytes: Buffer | null, actor: string) {
-  const root = path.resolve(localMemoDir(u, vault.id));
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const full = safeLocalFilePath(root, relPath);
-  const key = collabKeyForLocal(u, vault, relPath);
-  if (bytes === null) {
-    if (fs.existsSync(full)) {
-      try {
-        const prev = fs.readFileSync(full);
-        if (isTextBytes(relPath, prev)) rememberMemoVersion(u, memoHistoryKey(vault), relPath, prev, actor);
-      } catch { /* ignore */ }
-      fs.rmSync(full, { force: true });
-    }
-    invalidateMemo(key);
-    removeMemoIndexEntry(u, vault.id, relPath);
-    return { mtime: Date.now(), size: 0 };
-  }
-  fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
-  if (fs.existsSync(full)) {
-    try {
-      const prev = fs.readFileSync(full);
-      if (!prev.equals(bytes) && isTextBytes(relPath, prev)) {
-        rememberMemoVersion(u, memoHistoryKey(vault), relPath, prev, actor);
-      }
-    } catch { /* ignore */ }
-  }
-  const tmp = `${full}.${randomOp()}.tmp`;
-  fs.writeFileSync(tmp, bytes, { mode: 0o600 });
-  fs.renameSync(tmp, full);
-  const st = fs.statSync(full);
-  invalidateMemo(key);
-  if (isTextBytes(relPath, bytes)) {
-    indexSavedMemo(u, vault.id, relPath, bytes.toString("utf8"), "sha256:" + sha256(bytes), {
-      mtime: Math.floor(st.mtimeMs),
-      fingerprint: `${Math.floor(st.mtimeMs)}:${st.size}`,
-    });
-  }
-  return { mtime: Math.floor(st.mtimeMs), size: st.size };
 }
 
 function recordConflict(
@@ -390,7 +285,8 @@ function recordConflict(
   localBytes: Buffer | null,
   remoteBytes: Buffer | null,
 ) {
-  const isText = (localBytes ? isTextBytes(relPath, localBytes) : true) && (remoteBytes ? isTextBytes(relPath, remoteBytes) : true);
+  const isText =
+    (localBytes ? isTextBytes(relPath, localBytes) : true) && (remoteBytes ? isTextBytes(relPath, remoteBytes) : true);
   sql(`INSERT OR REPLACE INTO memo_sync_conflict(user_id,vault_key,rel_path,local_hash,remote_hash,remote_revision,local_body,remote_body,is_text,created_at)
        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
     u,
@@ -406,191 +302,379 @@ function recordConflict(
   );
 }
 
-function commitToRelayDoc(u: string, change: MemoSyncChange, actor: string): { accepted: boolean; remote?: SyncDocRow } {
-  const existing = sql("SELECT * FROM memo_sync_doc WHERE user_id=? AND vault_key=? AND rel_path=?")
-    .get(u, change.vaultKey, change.relPath) as SyncDocRow | undefined;
+type Peer = { user_id: string; device: string; name?: string };
+type Rejection = {
+  vaultKey: string;
+  relPath: string;
+  remoteHash: string | null;
+  remoteRevision: string;
+  remoteBodyBase64?: string;
+  vaultName?: string;
+};
 
-  if (change.kind === "vault") {
-    const hash = change.deleted ? null : sha256(Buffer.from(JSON.stringify({ name: change.vaultName || "本地笔记", deleted: false })));
-    sql("DELETE FROM memo_sync_doc WHERE user_id=? AND vault_key=? AND rel_path=''").run(u, change.vaultKey);
-    sql(`INSERT INTO memo_sync_doc(user_id,vault_key,rel_path,kind,deleted,hash,revision,mtime,vault_name)
-         VALUES(?,?,?,'vault',?,?,?,?,?)`).run(
-      u, change.vaultKey, "", change.deleted ? 1 : 0, hash, change.op, change.mtime, change.vaultName ?? existing?.vault_name ?? "本地笔记",
-    );
-    if (change.deleted) {
-      const local = memoSources(u).find(s => s.kind === "local" && s.syncKey === change.vaultKey);
-      if (local) removeMemoSource(u, local.id, true);
+function rejectChange(doc: SyncDocRow): Rejection {
+  return {
+    vaultKey: doc.vault_key,
+    relPath: doc.rel_path,
+    remoteHash: doc.hash,
+    remoteRevision: doc.revision,
+    remoteBodyBase64: doc.body ? gunzipSync(doc.body).toString("base64") : undefined,
+    vaultName: doc.vault_name ?? undefined,
+  };
+}
+
+function bytesOf(doc: MemoSyncChange | MemoSyncDocPayload) {
+  if (doc.deleted) return null;
+  if (doc.kind === "folder") return Buffer.alloc(0);
+  if (typeof doc.bodyBase64 !== "string") throw new Error("同步文件缺少正文");
+  const bytes = Buffer.from(doc.bodyBase64, "base64");
+  if (bytes.length > IMAGE_LIMIT || sha256(bytes) !== doc.hash) throw new Error("同步文件超限或校验失败");
+  return bytes;
+}
+
+function validateDoc(doc: MemoSyncChange | MemoSyncDocPayload) {
+  if (
+    !doc ||
+    !validKey(doc.vaultKey) ||
+    typeof doc.deleted !== "boolean" ||
+    !Number.isSafeInteger(doc.mtime) ||
+    (doc.deleted && doc.hash !== null)
+  )
+    throw new Error("无效的备忘录同步变更");
+  if (doc.kind === "vault") {
+    if (
+      doc.relPath !== "" ||
+      (!doc.deleted &&
+        (typeof doc.vaultName !== "string" ||
+          !doc.vaultName.trim() ||
+          doc.vaultName.length > 100 ||
+          vaultHash(doc.vaultName) !== doc.hash))
+    )
+      throw new Error("笔记库元数据无效");
+  } else if (
+    (doc.kind !== "file" && doc.kind !== "folder") ||
+    !validSyncPath(doc.relPath) ||
+    (doc.kind === "folder") !== doc.relPath.endsWith("/") ||
+    (doc.kind === "folder" && !doc.deleted && doc.hash !== folderHash)
+  )
+    throw new Error("备忘录同步路径无效");
+}
+
+function commitToRelayDoc(u: string, change: MemoSyncChange, peer?: Peer): Rejection | undefined {
+  validateDoc(change);
+  const { vaultKey: key, relPath: rel, deleted, hash, op } = change;
+  const existing = docRow(u, key, rel);
+  const meta = rel ? docRow(u, key, "") : existing;
+  const vault = findVault(u, key);
+  if (peer) {
+    const allowed = selectedKeys(u);
+    if (allowed && !allowed.has(key)) {
+      if (meta || vault || rel || deleted) throw new Error("该库未在中转端启用同步");
+      sql("UPDATE memo_sync_route SET vaults=? WHERE user_id=? AND link_id=''").run(JSON.stringify([...allowed, key]), u);
+    }
+    if (meta?.deleted && (rel || !deleted)) return rejectChange(meta);
+    if (rel && (!meta || !vault)) throw new Error("同步前请先建立笔记库");
+    if (!rel && deleted && meta && !meta.deleted) {
+      const latest = Number(
+        sql("SELECT max(seq) AS seq FROM memo_sync_doc WHERE user_id=? AND vault_key=?").get(u, key)?.seq,
+      );
+      if (
+        !Number.isSafeInteger(change.baseCursor) ||
+        meta.revision !== change.baseRevision ||
+        latest > (change.baseCursor ?? -1) ||
+        sql("SELECT 1 FROM memo_sync_skip WHERE user_id=? AND vault_key=?").get(u, key)
+      )
+        return rejectChange(meta);
+    }
+    if (
+      existing &&
+      existing.hash !== hash &&
+      existing.revision !== change.baseRevision &&
+      existing.hash !== change.baseHash
+    )
+      return rejectChange(existing);
+  }
+  let info = { mtime: 0, size: 0 };
+  let body: Buffer | null = null;
+  if (!rel) {
+    if (deleted) {
+      if (vault) {
+        removeMemoSource(u, vault.id, true);
+        clearMemoIndex(u, vault.id);
+      }
+      clearVault(u, key);
+      sql("DELETE FROM memo_sync_doc WHERE user_id=? AND vault_key=?").run(u, key);
+    } else if (peer) ensureLocalSourceBySyncKey(u, key, change.vaultName!);
+  } else {
+    const bytes = bytesOf(change);
+    if (!vault) throw new Error("笔记库已移除");
+    if (peer) {
+      info = applyBytesToLocalVault(u, vault, rel, bytes, "同步:" + (peer.name || peer.device.slice(0, 8)));
     } else {
-      ensureLocalSourceBySyncKey(u, change.vaultKey, change.vaultName || existing?.vault_name || "本地笔记");
+      const current = readLocal(safeLocalFilePath(localMemoDir(u, vault.id), rel), rel);
+      if (current.hash !== hash) throw new Error("文件正在变更，将重试");
+      info = current;
     }
-    sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-         VALUES(?,?,'',?,?,?,0,0)`).run(u, change.vaultKey, hash, change.op, change.mtime);
-    return { accepted: true };
+    if (bytes && change.kind === "file") body = gzipSync(bytes, { level: 1 });
   }
-
-  const bytes = change.deleted ? null : Buffer.from(change.bodyBase64 ?? "", "base64");
-  if (bytes && bytes.length > IMAGE_LIMIT) throw new Error("同步文件超出大小限制");
-  const nextHash = bytes ? sha256(bytes) : null;
-
-  // Idempotent / fast-forward check
-  if (existing && existing.hash !== nextHash) {
-    const baseMatches =
-      existing.revision === change.baseRevision ||
-      (change.baseHash !== null && existing.hash === change.baseHash) ||
-      (existing.deleted === 1 && change.baseHash === null);
-    if (!baseMatches) {
-      return { accepted: false, remote: existing };
-    }
-  }
-
-  const gzipped = bytes ? gzipSync(bytes, { level: 1 }) : null;
-  sql("DELETE FROM memo_sync_doc WHERE user_id=? AND vault_key=? AND rel_path=?").run(u, change.vaultKey, change.relPath);
-  sql(`INSERT INTO memo_sync_doc(user_id,vault_key,rel_path,kind,deleted,hash,revision,mtime,body)
-       VALUES(?,?,?,'file',?,?,?,?,?)`).run(
-    u, change.vaultKey, change.relPath, change.deleted ? 1 : 0, nextHash, change.op, change.mtime, gzipped,
+  sql(`INSERT OR REPLACE INTO memo_sync_doc(user_id,vault_key,rel_path,kind,deleted,hash,revision,mtime,vault_name,body)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+    u,
+    key,
+    rel,
+    change.kind,
+    Number(deleted),
+    hash,
+    op,
+    change.mtime,
+    rel ? null : (change.vaultName ?? meta?.vault_name ?? null),
+    body,
   );
-
-  // Apply onto relay's own local vault so relay device stays in sync too.
-  const vaultRow = sql("SELECT vault_name FROM memo_sync_doc WHERE user_id=? AND vault_key=? AND rel_path=''").get(u, change.vaultKey) as { vault_name?: string } | undefined;
-  const vault = ensureLocalSourceBySyncKey(u, change.vaultKey, vaultRow?.vault_name || "本地笔记");
-  const applied = applyBytesToLocalVault(u, vault, change.relPath, bytes, actor);
-  sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-       VALUES(?,?,?,?,?,?,?,0)`).run(u, change.vaultKey, change.relPath, nextHash, change.op, applied.mtime, applied.size);
-  return { accepted: true };
+  saveState(u, key, rel, hash, op, info);
 }
 
-function flushRelay(u: string): boolean {
+function flushRelay(u: string) {
   scanLocalVaultsForSync(u);
-  const batch = buildDirtyBatch(u);
-  if (!batch.length) return false;
-  transaction(() => {
-    for (const change of batch) {
-      commitToRelayDoc(u, change, "本机");
-    }
-  });
-  return true;
+  // Drain all local edits before testing an incoming deletion against the feed.
+  for (;;) {
+    const batch = buildDirtyBatch(u, null, 0);
+    if (!batch.length) break;
+    for (const change of batch) transaction(() => commitToRelayDoc(u, change));
+  }
 }
 
-export function serveMemoPush(peer: { user_id: string; device: string; name?: string }, changes: MemoSyncChange[]) {
-  const a = account(peer.user_id);
-  if (!a || a.link_id) throw new Error("目标实例未启用备忘录同步中转模式");
-  // First commit relay's own local changes so relay's current state is up-to-date before conflict detection.
-  flushRelay(peer.user_id);
-  const actor = peer.name ? `同步:${peer.name}` : `同步:${peer.device.slice(0, 8)}`;
-  const conflicts: { vaultKey: string; relPath: string; remoteHash: string | null; remoteRevision: string; remoteBodyBase64?: string }[] = [];
+function requireRelay(u: string) {
+  const a = account(u);
+  if (!a || a.link_id || !active(u)) throw new Error("目标实例未启用备忘录同步中转模式");
+}
 
-  transaction(() => {
-    for (const change of changes) {
-      if (!change || typeof change.op !== "string" || !change.vaultKey || (change.kind !== "vault" && change.kind !== "file")) {
-        throw new Error("无效的备忘录同步变更");
-      }
-      if (change.kind === "file" && !validMemoPath(change.relPath)) throw new Error("备忘录同步路径无效");
-      const seen = sql("SELECT 1 FROM memo_sync_receipt WHERE user_id=? AND device=? AND op=?")
-        .get(peer.user_id, peer.device, change.op);
-      if (seen) continue;
-      const result = commitToRelayDoc(peer.user_id, change, actor);
-      if (result.accepted) {
-        sql("INSERT OR IGNORE INTO memo_sync_receipt(user_id,device,op) VALUES(?,?,?)").run(peer.user_id, peer.device, change.op);
-      } else if (result.remote) {
-        const remoteBytes = result.remote.body ? gunzipSync(result.remote.body) : null;
-        conflicts.push({
-          vaultKey: change.vaultKey,
-          relPath: change.relPath,
-          remoteHash: result.remote.hash,
-          remoteRevision: result.remote.revision,
-          ...(remoteBytes ? { remoteBodyBase64: remoteBytes.toString("base64") } : {}),
-        });
-      }
-    }
-  });
-
-  const now = Date.now();
-  touchInboundPeer(peer.user_id, peer.device);
-  sql("UPDATE memo_sync_account SET last_sync=? WHERE user_id=?").run(now, peer.user_id);
+export function serveMemoPush(peer: Peer, changes: MemoSyncChange[]) {
+  const u = peer.user_id;
+  requireRelay(u);
+  flushRelay(u);
+  const conflicts: Rejection[] = [];
+  for (const change of changes) {
+    if (!change || typeof change.op !== "string" || !change.op) throw new Error("无效的备忘录同步变更");
+    if (conflicts.some((c) => c.vaultKey === change.vaultKey && !c.relPath)) continue;
+    transaction(() => {
+      if (sql("SELECT 1 FROM memo_sync_receipt WHERE user_id=? AND device=? AND op=?").get(u, peer.device, change.op))
+        return;
+      const rejected = commitToRelayDoc(u, change, peer);
+      if (rejected) conflicts.push(rejected);
+      else sql("INSERT INTO memo_sync_receipt VALUES(?,?,?)").run(u, peer.device, change.op);
+    });
+  }
+  touchInboundPeer(u, peer.device);
+  sql(`INSERT INTO memo_sync_peer(user_id,device,pushed) VALUES(?,?,?)
+       ON CONFLICT(user_id,device) DO UPDATE SET pushed=excluded.pushed`).run(u, peer.device, Date.now());
   return { ok: true, conflicts };
 }
 
-export function serveMemoPull(peer: { user_id: string; device: string }, cursor: number) {
-  const a = account(peer.user_id);
-  if (!a || a.link_id) throw new Error("目标实例未启用备忘录同步中转模式");
-  flushRelay(peer.user_id);
-  const rows = sql("SELECT * FROM memo_sync_doc WHERE user_id=? AND seq>? ORDER BY seq ASC LIMIT ?")
-    .all(peer.user_id, cursor, BATCH_ITEMS) as SyncDocRow[];
+export function serveMemoPull(peer: Peer, cursor: number, requested?: string[] | null) {
+  const u = peer.user_id;
+  requireRelay(u);
+  flushRelay(u);
+  const allowed = selectedKeys(u);
+  // A shared cursor must not move past temporarily hidden changes.
+  if (allowed && requested?.some((k) => !allowed.has(k) && (docRow(u, k, "") || findVault(u, k))))
+    throw new Error("中转已暂停部分笔记库，请在中转恢复或调整本机同步范围");
+  const keys = requested ? requested.filter((k) => !allowed || allowed.has(k)) : allowed ? [...allowed] : null;
+  const filter = keys && JSON.stringify(keys);
+  const rows = sql(`SELECT d.*,v.vault_name AS current_name FROM memo_sync_doc d
+    JOIN memo_sync_doc v ON v.user_id=d.user_id AND v.vault_key=d.vault_key AND v.rel_path=''
+    WHERE d.user_id=? AND d.seq>? AND (v.deleted=0 OR d.rel_path='')
+    AND (? IS NULL OR d.vault_key IN (SELECT value FROM json_each(?))) ORDER BY d.seq LIMIT ?`).all(
+    u,
+    cursor,
+    filter,
+    filter,
+    BATCH_ITEMS,
+  ) as (SyncDocRow & { current_name: string })[];
   const docs: MemoSyncDocPayload[] = [];
-  let nextCursor = cursor;
-  let bytesBudget = 0;
-
+  let nextCursor = cursor,
+    size = 0;
   for (const row of rows) {
-    const rawBytes = row.body ? gunzipSync(row.body) : null;
-    if (docs.length > 0 && rawBytes && bytesBudget + rawBytes.length > BATCH_BYTES) break;
-    if (rawBytes) bytesBudget += rawBytes.length;
+    const bytes = row.body ? gunzipSync(row.body) : null;
+    if (docs.length && bytes && size + bytes.length > BATCH_BYTES) break;
+    size += bytes?.length ?? 0;
     docs.push({
       seq: row.seq,
       vaultKey: row.vault_key,
       relPath: row.rel_path,
       kind: row.kind,
-      deleted: row.deleted === 1,
+      deleted: !!row.deleted,
       hash: row.hash,
       revision: row.revision,
       mtime: row.mtime,
-      ...(row.vault_name ? { vaultName: row.vault_name } : {}),
-      ...(rawBytes ? { bodyBase64: rawBytes.toString("base64") } : {}),
+      vaultName: row.current_name,
+      bodyBase64: bytes?.toString("base64"),
     });
     nextCursor = row.seq;
   }
-
-  const now = Date.now();
-  touchInboundPeer(peer.user_id, peer.device);
-  sql("UPDATE memo_sync_account SET last_sync=? WHERE user_id=?").run(now, peer.user_id);
+  touchInboundPeer(u, peer.device);
+  sql(`INSERT INTO memo_sync_peer(user_id,device,pulled,cursor) VALUES(?,?,?,?)
+       ON CONFLICT(user_id,device) DO UPDATE SET pulled=excluded.pulled,cursor=excluded.cursor`).run(
+    u,
+    peer.device,
+    Date.now(),
+    cursor,
+  );
   return { docs, cursor: nextCursor };
 }
 
-function applyPulledDocs(u: string, docs: MemoSyncDocPayload[], nextCursor: number) {
-  transaction(() => {
-    for (const doc of docs) {
-      if (doc.kind === "vault") {
-        if (doc.deleted) {
-          const existing = memoSources(u).find(s => s.kind === "local" && s.syncKey === doc.vaultKey);
-          if (existing) removeMemoSource(u, existing.id, true);
-        } else {
-          ensureLocalSourceBySyncKey(u, doc.vaultKey, doc.vaultName || "本地笔记");
-        }
-        sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-             VALUES(?,?,'',?,?,?,0,0)`).run(u, doc.vaultKey, doc.hash, doc.revision, doc.mtime);
-        continue;
+export function memoCatalog(u: string, relay = false) {
+  if (relay) requireRelay(u);
+  const selected = selectedKeys(u);
+  return localVaults(u)
+    .filter((v) => !relay || !selected || selected.has(v.syncKey!))
+    .map((v) => {
+      const { found, skipped } = walkLocalFiles(localMemoDir(u, v.id));
+      const files = [...found].filter(([p]) => !p.endsWith("/"));
+      const reusable =
+        !relay &&
+        !found.size &&
+        !skipped.size &&
+        !Object.keys(v.sharedWith ?? {}).length &&
+        !sql("SELECT 1 FROM memo_versions WHERE owner=? AND source=?").get(u, memoHistoryKey(v)) &&
+        !sql("SELECT 1 FROM memo_sync_state WHERE user_id=? AND vault_key=?").get(u, v.syncKey!);
+      return {
+        key: v.syncKey!,
+        name: v.name,
+        reusable,
+        files: files.length,
+        bytes: files.reduce((n, [, f]) => n + f.size, 0),
+        skipped: skipped.size,
+      };
+    });
+}
+
+async function memoPost<T extends Record<string, unknown>>(
+  u: string,
+  linkId: string,
+  action: "push" | "pull" | "catalog",
+  body: unknown,
+) {
+  try {
+    return await linkPost<T>(u, linkId, MEMO_SYNC_V2 + "/" + action, body);
+  } catch (e) {
+    if (e instanceof ServiceHttpError && e.status === 404)
+      throw new Error("中转未提供新版备忘录同步，请确认两端均已升级并检查服务路径");
+    throw e;
+  }
+}
+
+export async function previewMemoSync(u: string, linkId: string) {
+  const local = memoCatalog(u);
+  if (!linkId) return { local, remote: [] };
+  if (!getOutboundLink(u, linkId)?.scopes.includes("memo-sync")) throw new Error("请先刷新通道权限");
+  const data = await memoPost<{ vaults: ReturnType<typeof memoCatalog> }>(u, linkId, "catalog", {});
+  if (!Array.isArray(data.vaults) || data.vaults.some((v) => !validKey(v.key) || typeof v.name !== "string"))
+    throw new Error("中转返回了无效的笔记库列表");
+  return { local, remote: data.vaults };
+}
+
+function vaultConflict(u: string, key: string, hash: string | null, revision: string, name?: string) {
+  const vault = findVault(u, key);
+  recordConflict(
+    u,
+    key,
+    "",
+    vault ? vaultHash(vault.name) : null,
+    hash,
+    revision,
+    vault ? Buffer.from(vault.name) : null,
+    hash && name ? Buffer.from(name) : null,
+  );
+}
+
+function applyPulledDoc(u: string, doc: MemoSyncDocPayload) {
+  validateDoc(doc);
+  const { vaultKey: key, relPath: rel, hash, revision } = doc;
+  const vault = findVault(u, key);
+  const base = stateRow(u, key, "");
+  if (sql("SELECT 1 FROM memo_sync_conflict WHERE user_id=? AND vault_key=? AND rel_path=''").get(u, key)) return;
+  if (!rel) {
+    const local = vault ? vaultHash(vault.name) : null;
+    if (doc.deleted && vault) {
+      // Re-scan after the network wait, including changes made since push.
+      scanLocalVaultsForSync(u);
+      if (
+        !base?.hash ||
+        sql(`SELECT 1 FROM memo_sync_state WHERE user_id=? AND vault_key=? AND dirty=1
+        UNION ALL SELECT 1 FROM memo_sync_skip WHERE user_id=? AND vault_key=?
+        UNION ALL SELECT 1 FROM memo_sync_conflict WHERE user_id=? AND vault_key=? LIMIT 1`).get(u, key, u, key, u, key)
+      )
+        return vaultConflict(u, key, null, revision);
+      removeMemoSource(u, vault.id, true);
+      clearMemoIndex(u, vault.id);
+    } else if (!doc.deleted) {
+      if (local !== hash && (base ? local !== base.hash : !!vault)) {
+        if (base?.hash === hash) return;
+        return vaultConflict(u, key, hash, revision, doc.vaultName);
       }
-
-      if (!validMemoPath(doc.relPath)) continue;
-      const vault = ensureLocalSourceBySyncKey(u, doc.vaultKey, doc.vaultName || "本地笔记");
-      const root = path.resolve(localMemoDir(u, vault.id));
-      const full = safeLocalFilePath(root, doc.relPath);
-      const state = sql("SELECT * FROM memo_sync_state WHERE user_id=? AND vault_key=? AND rel_path=?")
-        .get(u, doc.vaultKey, doc.relPath) as SyncStateRow | undefined;
-      const remoteBytes = doc.deleted ? null : Buffer.from(doc.bodyBase64 ?? "", "base64");
-      const remoteHash = remoteBytes ? sha256(remoteBytes) : null;
-
-      let localBytes: Buffer | null = null;
-      if (fs.existsSync(full)) {
-        try { localBytes = fs.readFileSync(full); } catch { localBytes = null; }
-      }
-      const localHash = localBytes ? sha256(localBytes) : null;
-
-      // Check if local has an unpushed divergent edit
-      const localDiverged =
-        localHash !== remoteHash &&
-        ((state && state.dirty === 1 && localHash !== state.hash) || (!state && localHash !== null));
-
-      if (localDiverged) {
-        recordConflict(u, doc.vaultKey, doc.relPath, localHash, remoteHash, doc.revision, localBytes, remoteBytes);
-        continue;
-      }
-
-      const applied = applyBytesToLocalVault(u, vault, doc.relPath, remoteBytes, "同步");
-      sql("DELETE FROM memo_sync_conflict WHERE user_id=? AND vault_key=? AND rel_path=?").run(u, doc.vaultKey, doc.relPath);
-      sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-           VALUES(?,?,?,?,?,?,?,0)`).run(u, doc.vaultKey, doc.relPath, remoteHash, doc.revision, applied.mtime, applied.size);
+      ensureLocalSourceBySyncKey(u, key, doc.vaultName!);
     }
-    sql("UPDATE memo_sync_account SET cursor=? WHERE user_id=?").run(nextCursor, u);
+    if (doc.deleted) clearVault(u, key);
+    saveState(u, key, "", hash, revision);
+    return;
+  }
+  if (!vault && base) {
+    if (base.hash) vaultConflict(u, key, base.hash, base.revision!, doc.vaultName);
+    return;
+  }
+  // Files can precede their vault metadata on a cursor replay after a rename.
+  const target = vault ?? ensureLocalSourceBySyncKey(u, key, doc.vaultName || "本地笔记");
+  const full = safeLocalFilePath(localMemoDir(u, target.id), rel);
+  const local = readLocal(full, rel);
+  const state = stateRow(u, key, rel);
+  const bytes = bytesOf(doc);
+  if (local.hash !== hash && local.hash !== (state?.hash ?? null)) {
+    if (state && hash === state.hash) {
+      // This is the echo of an earlier upload. Keep the newer local edit dirty.
+      saveState(u, key, rel, hash, revision, local, true);
+    } else recordConflict(u, key, rel, local.hash, hash, revision, local.bytes, bytes);
+    return;
+  }
+  const info = local.hash === hash ? local : applyBytesToLocalVault(u, target, rel, bytes, "同步");
+  sql("DELETE FROM memo_sync_conflict WHERE user_id=? AND vault_key=? AND rel_path=?").run(u, key, rel);
+  saveState(u, key, rel, hash, revision, info);
+}
+
+export function configureMemoSync(
+  u: string,
+  linkId: string,
+  keys: unknown,
+  reuse?: { local: string; remote: string; name: string }[],
+) {
+  if (running.has(u)) throw new Error("同步进行中，请稍后调整范围");
+  transaction(() => {
+    const a = account(u);
+    if (!a) {
+      if (linkId) connectMemoLink(u, linkId);
+      else enableMemoRelay(u);
+    } else if (!!a.link_id !== !!linkId) throw new Error("请先重置同步模式");
+    const replacements = (reuse ?? []).map((pair) => {
+      const vault = findVault(u, pair.local);
+      if (
+        !linkId ||
+        !vault ||
+        vault.name !== pair.name ||
+        findVault(u, pair.remote) ||
+        !Array.isArray(keys) ||
+        !keys.includes(pair.remote) ||
+        keys.includes(pair.local) ||
+        !memoCatalog(u).find((v) => v.key === pair.local)?.reusable
+      )
+        throw new Error("同名库已变化，请重新预览");
+      return { ...vault, syncKey: pair.remote };
+    });
+    if (
+      new Set(replacements.map((v) => v.syncKey)).size !== replacements.length ||
+      new Set(replacements.map((v) => v.id)).size !== replacements.length
+    )
+      throw new Error("不能重复绑定同一个库");
+    saveSelection(u, linkId, keys);
+    for (const v of replacements) updateMemoSource(u, v.id, v);
   });
 }
 
@@ -619,37 +703,52 @@ export function connectMemoLink(u: string, linkId: string) {
       throw new Error("当前已启用备忘录同步，请先重置同步模式再更换通道");
     }
     const device = ensureIdentity(u);
-    sql("INSERT INTO memo_sync_account(user_id,device,relay,link_id) VALUES(?,?,?,?)").run(u, device, link.remoteDevice || null, linkId);
+    sql("INSERT INTO memo_sync_account(user_id,device,relay,link_id) VALUES(?,?,?,?)").run(
+      u,
+      device,
+      link.remoteDevice || null,
+      linkId,
+    );
   });
 }
 
 export function resetMemoSync(u: string) {
   transaction(() => {
-    for (const table of ["memo_sync_account", "memo_sync_doc", "memo_sync_state", "memo_sync_receipt", "memo_sync_conflict"]) {
+    for (const table of memoSyncTables) {
       sql(`DELETE FROM ${table} WHERE user_id=?`).run(u);
     }
   });
   running.delete(u);
+  progress.delete(u);
 }
 
 export function memoSyncConflicts(u: string): MemoSyncConflictInfo[] {
-  const vaults = new Map(memoSources(u).filter(s => s.kind === "local" && s.syncKey).map(s => [s.syncKey!, s.name]));
+  const vaults = new Map(localVaults(u).map((s) => [s.syncKey!, s.name]));
   const rows = sql("SELECT * FROM memo_sync_conflict WHERE user_id=? ORDER BY created_at DESC, id DESC").all(u) as {
-    id: number; vault_key: string; rel_path: string; local_hash: string | null; remote_hash: string | null;
-    local_body: Uint8Array | null; remote_body: Uint8Array | null; is_text: number; created_at: number;
+    id: number;
+    vault_key: string;
+    rel_path: string;
+    local_hash: string | null;
+    remote_hash: string | null;
+    local_body: Uint8Array | null;
+    remote_body: Uint8Array | null;
+    is_text: number;
+    created_at: number;
   }[];
-  return rows.map(r => {
+  return rows.map((r) => {
     const localBuf = r.local_body ? gunzipSync(r.local_body) : null;
     const remoteBuf = r.remote_body ? gunzipSync(r.remote_body) : null;
     return {
       id: r.id,
       vaultKey: r.vault_key,
-      vaultName: vaults.get(r.vault_key) ?? "本地笔记库",
+      vaultName: vaults.get(r.vault_key) ?? ((!r.rel_path && remoteBuf?.toString()) || "本地笔记库"),
       relPath: r.rel_path,
       localHash: r.local_hash,
       remoteHash: r.remote_hash,
       isText: r.is_text === 1,
-      ...(r.is_text === 1 ? { localText: localBuf ? localBuf.toString("utf8") : "", remoteText: remoteBuf ? remoteBuf.toString("utf8") : "" } : {}),
+      ...(r.is_text === 1
+        ? { localText: localBuf ? localBuf.toString("utf8") : "", remoteText: remoteBuf ? remoteBuf.toString("utf8") : "" }
+        : {}),
       createdAt: r.created_at,
     };
   });
@@ -661,65 +760,127 @@ export function resolveMemoSyncConflict(
   choice: "local" | "remote" | "merged" | "copy",
   mergedText?: string,
 ) {
-  const row = sql("SELECT * FROM memo_sync_conflict WHERE user_id=? AND id=?").get(u, conflictId) as {
-    id: number; vault_key: string; rel_path: string; local_hash: string | null; remote_hash: string | null;
-    remote_revision: string; local_body: Uint8Array | null; remote_body: Uint8Array | null; is_text: number;
-  } | undefined;
-  if (!row) throw new Error("冲突记录不存在或已解决");
-  const vault = ensureLocalSourceBySyncKey(u, row.vault_key, "本地笔记");
-  const localBytes = row.local_body ? gunzipSync(row.local_body) : null;
-  const remoteBytes = row.remote_body ? gunzipSync(row.remote_body) : null;
-
-  transaction(() => {
-    if (choice === "remote") {
-      const applied = applyBytesToLocalVault(u, vault, row.rel_path, remoteBytes, "同步解决冲突");
-      sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-           VALUES(?,?,?,?,?,?,?,0)`).run(u, row.vault_key, row.rel_path, row.remote_hash, row.remote_revision, applied.mtime, applied.size);
-    } else if (choice === "local") {
-      // Keep local file on disk, advance base revision to remote so next push commits cleanly.
-      sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-           VALUES(?,?,?,?,?,?,?,1)`).run(u, row.vault_key, row.rel_path, row.remote_hash, row.remote_revision, Date.now(), localBytes?.length ?? 0);
-    } else if (choice === "merged") {
-      if (typeof mergedText !== "string") throw new Error("请提供合并后的正文");
-      const bytes = Buffer.from(mergedText, "utf8");
-      const applied = applyBytesToLocalVault(u, vault, row.rel_path, bytes, "合并冲突");
-      sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-           VALUES(?,?,?,?,?,?,?,1)`).run(u, row.vault_key, row.rel_path, row.remote_hash, row.remote_revision, applied.mtime, applied.size);
-    } else if (choice === "copy") {
-      // Save local version as a conflict copy and accept remote version at original path.
-      if (localBytes) {
-        const extIdx = row.rel_path.lastIndexOf(".");
-        const slashIdx = row.rel_path.lastIndexOf("/");
-        const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-");
-        const copyPath = extIdx > slashIdx
-          ? `${row.rel_path.slice(0, extIdx)} (冲突副本 ${stamp})${row.rel_path.slice(extIdx)}`
-          : `${row.rel_path} (冲突副本 ${stamp})`;
-        const copied = applyBytesToLocalVault(u, vault, copyPath, localBytes, "冲突副本");
-        sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-             VALUES(?,?,?,NULL,NULL,?,?,1)`).run(u, row.vault_key, copyPath, copied.mtime, copied.size);
+  const row = sql("SELECT * FROM memo_sync_conflict WHERE user_id=? AND id=?").get(u, conflictId) as
+    | {
+        vault_key: string;
+        rel_path: string;
+        local_hash: string | null;
+        remote_hash: string | null;
+        remote_revision: string;
+        remote_body: Uint8Array | null;
+        is_text: number;
       }
-      const applied = applyBytesToLocalVault(u, vault, row.rel_path, remoteBytes, "同步解决冲突");
-      sql(`INSERT OR REPLACE INTO memo_sync_state(user_id,vault_key,rel_path,hash,revision,mtime,size,dirty)
-           VALUES(?,?,?,?,?,?,?,0)`).run(u, row.vault_key, row.rel_path, row.remote_hash, row.remote_revision, applied.mtime, applied.size);
-    } else {
-      throw new Error("无效的冲突解决方式");
-    }
+    | undefined;
+  if (!row) throw new Error("冲突已更新，请刷新后重试");
+  if (running.has(u)) throw new Error("正在同步，请稍后处理冲突");
+  const { vault_key: key, rel_path: rel, remote_hash: hash, remote_revision: rev } = row;
+  const vault = findVault(u, key);
+  const remote = row.remote_body ? gunzipSync(row.remote_body) : null;
+  if (!rel) {
+    transaction(() => {
+      if (hash && choice === "remote") {
+        // Cancel a stale deletion (or accept a remote rename), replay the whole
+        // feed for this route without discarding other vaults' baselines.
+        ensureLocalSourceBySyncKey(u, key, remote?.toString() || vault?.name || "本地笔记");
+        if (!vault) clearVault(u, key);
+        saveState(u, key, "", hash, rev);
+        const route = routes(u).find((r) => !r.keys || r.keys.includes(key));
+        if (route) {
+          sql("UPDATE memo_sync_route SET cursor=0 WHERE user_id=? AND link_id=?").run(u, route.linkId);
+          sql("UPDATE memo_sync_account SET cursor=0 WHERE user_id=? AND link_id=?").run(u, route.linkId);
+        }
+      } else if (!hash && choice === "copy" && vault) {
+        // The remote key is tombstoned. Fork the local changes under a fresh
+        // identity and leave that copy outside the sync selection.
+        const next = { ...vault, syncKey: randomUUID(), name: vault.name.slice(0, 88) + "（本机保留）" };
+        const before = memoHistoryKey(vault);
+        updateMemoSource(u, vault.id, next);
+        sql("UPDATE memo_versions SET source=? WHERE owner=? AND source=?").run(memoHistoryKey(next), u, before);
+        clearVault(u, key);
+        const route = routes(u).find((r) => !r.keys || r.keys.includes(key));
+        if (route)
+          saveSelection(
+            u,
+            route.linkId,
+            (route.keys ?? localVaults(u).map((v) => v.syncKey!)).filter((k) => k !== next.syncKey && k !== key),
+          );
+      } else throw new Error("请选择恢复中转库或保留本机副本");
+      sql("DELETE FROM memo_sync_conflict WHERE user_id=? AND id=?").run(u, conflictId);
+    });
+    return;
+  }
+  if (!vault) throw new Error("本地笔记库已删除，请先刷新");
+  const root = localMemoDir(u, vault.id);
+  const local = readLocal(safeLocalFilePath(root, rel), rel);
+  if (local.hash !== row.local_hash) {
+    recordConflict(u, key, rel, local.hash, hash, rev, local.bytes, remote);
+    throw new Error("本机内容再次变化，请查看最新差异后重新选择");
+  }
+  return transaction(() => {
+    let copyPath: string | undefined;
+    if (choice === "local") {
+      saveState(u, key, rel, hash, rev, local, true);
+    } else if (choice === "merged") {
+      if (!row.is_text || typeof mergedText !== "string" || !isTextBytes(rel, Buffer.from(mergedText)))
+        throw new Error("合并正文无效或超过 2 MiB");
+      const applied = applyBytesToLocalVault(u, vault, rel, Buffer.from(mergedText), "合并冲突");
+      saveState(u, key, rel, hash, rev, applied, true);
+    } else if (choice === "remote" || choice === "copy") {
+      if (choice === "copy") {
+        if (!local.bytes || !remote) throw new Error("一侧已删除，请直接选择要保留的版本");
+        const ext = path.posix.extname(rel);
+        copyPath = rel.slice(0, rel.length - ext.length) + " (冲突副本 " + randomOp().slice(0, 10) + ")" + ext;
+        const copied = applyBytesToLocalVault(u, vault, copyPath, local.bytes, "冲突副本");
+        saveState(u, key, copyPath, null, null, copied, true);
+      }
+      const applied = applyBytesToLocalVault(u, vault, rel, remote, "同步解决冲突");
+      saveState(u, key, rel, hash, rev, applied);
+    } else throw new Error("无效的冲突解决方式");
     sql("DELETE FROM memo_sync_conflict WHERE user_id=? AND id=?").run(u, conflictId);
+    return copyPath;
   });
+}
+
+const running = new Map<string, Promise<void>>();
+const progress = new Map<string, { sent: number; received: number }>();
+const debounceTimers = new Map<string, NodeJS.Timeout>();
+
+export function hasMemoSyncConflict(u: string, key: string) {
+  return !!sql("SELECT 1 FROM memo_sync_conflict WHERE user_id=? AND vault_key=?").get(u, key);
+}
+
+export function memoTransferStatus(u: string, id: string, rel: string, version: string) {
+  const key = localVaults(u).find((v) => v.id === id)?.syncKey;
+  const target = key && routes(u).find((r) => !r.keys || r.keys.includes(key));
+  if (!key || !target) return { message: "已保存到本机" };
+  if (sql("SELECT 1 FROM memo_sync_conflict WHERE user_id=? AND vault_key=? AND rel_path IN ('',?)").get(u, key, rel))
+    return { message: "已保存到本机 · 同步冲突", warning: true };
+  if (target.error) return { message: "已保存到本机 · 同步失败", warning: true };
+  const state = stateRow(u, key, rel);
+  if (!state || state.dirty || "sha256:" + state.hash !== version)
+    return { message: "已保存到本机 · 待同步", pending: true };
+  return { message: target.linkId ? "已送达中转" : "中转已记录" };
 }
 
 export function memoSyncStatus(u: string) {
   const a = account(u);
-  const bound = a?.link_id ? getOutboundLink(u, a.link_id) : undefined;
-  const availableLinks = listOutboundLinks(u)
-    .filter(l => l.scopes.includes("memo-sync"))
-    .map(l => ({ id: l.id, name: l.name, url: l.url, accessConfigured: l.accessConfigured, lastError: l.lastError }));
+  const targets = routes(u);
+  const links = listOutboundLinks(u).map((l) => ({
+    id: l.id,
+    name: l.name,
+    url: l.url,
+    accessConfigured: l.accessConfigured,
+    lastError: l.lastError,
+    authorized: l.scopes.includes("memo-sync"),
+  }));
+  const bound = links.find((l) => l.id === a?.link_id);
   const peers = listInboundPeers(u)
-    .filter(p => p.scopes.includes("memo-sync"))
-    .map(p => ({ device: p.device, name: p.name, last_sync: p.lastSeen }));
-  const localVaults = memoSources(u)
-    .filter(s => s.kind === "local")
-    .map(s => ({ id: s.id, name: s.name, syncKey: s.syncKey }));
+    .filter((p) => p.scopes.includes("memo-sync"))
+    .map((p) => {
+      const info = sql("SELECT pushed,pulled,cursor FROM memo_sync_peer WHERE user_id=? AND device=?").get(u, p.device);
+      return { device: p.device, name: p.name, pushed: info?.pushed, pulled: info?.pulled, cursor: info?.cursor };
+    });
+  const local = localVaults(u).map((s) => ({ id: s.id, name: s.name, syncKey: s.syncKey }));
   return {
     device: a?.device ?? getIdentity(u),
     mode: a ? (a.link_id ? "client" : "relay") : "off",
@@ -727,77 +888,129 @@ export function memoSyncStatus(u: string) {
     linkName: bound?.name,
     url: bound?.url,
     accessConfigured: bound?.accessConfigured ?? false,
-    lastSync: a?.last_sync,
+    lastSync: a?.link_id ? a.last_sync : undefined,
+    lastScan: a && !a.link_id ? a.last_sync : undefined,
     error: a?.error,
-    pending: Number(sql("SELECT count(*) AS n FROM memo_sync_state WHERE user_id=? AND dirty=1").get(u)?.n ?? 0),
-    localVaults,
+    pending: Number(sql("SELECT count(*) AS n " + pendingQuery).get(u)?.n ?? 0),
+    localVaults: local,
     peers,
-    availableLinks,
+    links,
+    availableLinks: links.filter((l) => l.authorized),
+    routes: targets,
     conflicts: memoSyncConflicts(u),
+    progress: progress.get(u),
+    skipped: sql("SELECT vault_key AS vaultKey,rel_path AS path,reason FROM memo_sync_skip WHERE user_id=?").all(u),
   };
 }
 
-const running = new Map<string, Promise<void>>();
-const debounceTimers = new Map<string, NodeJS.Timeout>();
+async function exchangeRoute(u: string, route: Route, current: () => boolean, counts: { sent: number; received: number }) {
+  const { linkId, keys } = route;
+  let cursor = route.cursor;
+  for (let round = 0; round < 64 && current(); round++) {
+    const batch = buildDirtyBatch(u, keys, cursor);
+    if (batch.length) {
+      const ack = await memoPost<{ ok?: boolean; conflicts?: Rejection[] }>(u, linkId, "push", { changes: batch });
+      if (!current()) return;
+      if (ack.ok !== true) throw new Error("中转未确认备忘录写入");
+      const rejected = ack.conflicts ?? [];
+      transaction(() => {
+        for (const ch of batch) {
+          const { vaultKey: key, relPath: rel } = ch;
+          const failure = rejected.find((c) => c.vaultKey === key && (!c.relPath || c.relPath === rel));
+          if (failure) {
+            if (!failure.relPath) vaultConflict(u, key, failure.remoteHash, failure.remoteRevision, failure.vaultName);
+            else {
+              const vault = findVault(u, key);
+              const local = vault && readLocal(safeLocalFilePath(localMemoDir(u, vault.id), rel), rel);
+              recordConflict(
+                u,
+                key,
+                rel,
+                local?.hash ?? null,
+                failure.remoteHash,
+                failure.remoteRevision,
+                local?.bytes ?? null,
+                failure.remoteBodyBase64 !== undefined ? Buffer.from(failure.remoteBodyBase64, "base64") : null,
+              );
+            }
+          } else {
+            if (!rel && ch.deleted) clearVault(u, key);
+            // Force the next scan to compare the live file to the acknowledged bytes.
+            saveState(u, key, rel, ch.hash, ch.op);
+            counts.sent++;
+          }
+        }
+      });
+    }
+    const page = await memoPost<{ docs: MemoSyncDocPayload[]; cursor: number }>(u, linkId, "pull", { cursor, keys });
+    if (!current()) return;
+    if (
+      !Array.isArray(page.docs) ||
+      !Number.isSafeInteger(page.cursor) ||
+      (page.docs.length ? page.cursor <= cursor : page.cursor !== cursor)
+    )
+      throw new Error("中转游标无效");
+    if (page.docs.length) {
+      for (const doc of page.docs) {
+        if (!Number.isSafeInteger(doc.seq) || doc.seq <= cursor || doc.seq > page.cursor) throw new Error("变更顺序无效");
+        if (!keys || keys.includes(doc.vaultKey)) {
+          transaction(() => applyPulledDoc(u, doc));
+          counts.received++;
+        }
+        cursor = doc.seq;
+      }
+      if (cursor !== page.cursor) throw new Error("中转游标与变更不匹配");
+      sql("UPDATE memo_sync_route SET cursor=? WHERE user_id=? AND link_id=?").run(cursor, u, linkId);
+      sql("UPDATE memo_sync_account SET cursor=? WHERE user_id=? AND link_id=?").run(cursor, u, linkId);
+    }
+    if (!batch.length && !page.docs.length) return;
+  }
+  if (current()) throw new Error("还有变更未处理，将在下一轮继续同步");
+}
 
 async function exchangeMemos(u: string) {
   const a = account(u);
   if (!a || !active(u)) return;
-  const current = () => active(u) && account(u)?.device === a.device && account(u)?.link_id === a.link_id;
+  const counts = { sent: 0, received: 0 };
+  progress.set(u, counts);
+  const current = () => active(u) && progress.get(u) === counts;
   try {
-    if (!a.link_id) {
-      while (current() && flushRelay(u)) await new Promise(r => setImmediate(r));
-      sql("UPDATE memo_sync_account SET last_sync=?,error=NULL WHERE user_id=? AND device=?").run(Date.now(), u, a.device);
-      return;
-    }
-    scanLocalVaultsForSync(u);
-    let cursor = a.cursor;
-    for (let rounds = 0; rounds < 64 && current(); rounds++) {
-      const batch = buildDirtyBatch(u);
-      if (batch.length) {
-        const ack = await linkPost<{
-          ok?: boolean;
-          conflicts?: { vaultKey: string; relPath: string; remoteHash: string | null; remoteRevision: string; remoteBodyBase64?: string }[];
-        }>(u, a.link_id, MEMO_SYNC_V1 + "/push", { changes: batch });
+    if (!a.link_id) flushRelay(u);
+    else {
+      if (routes(u).every((r) => r.keys?.length === 0)) return;
+      scanLocalVaultsForSync(u);
+      const errors: string[] = [];
+      for (const route of routes(u)) {
         if (!current()) return;
-        if (ack.ok !== true) throw new Error("中转未确认备忘录写入");
-        const conflictMap = new Map((ack.conflicts ?? []).map(c => [`${c.vaultKey}\0${c.relPath}`, c]));
-        transaction(() => {
-          for (const ch of batch) {
-            const c = conflictMap.get(`${ch.vaultKey}\0${ch.relPath}`);
-            if (c) {
-              const localBytes = ch.deleted ? null : Buffer.from(ch.bodyBase64 ?? "", "base64");
-              const remoteBytes = c.remoteBodyBase64 ? Buffer.from(c.remoteBodyBase64, "base64") : null;
-              recordConflict(u, ch.vaultKey, ch.relPath, ch.hash, c.remoteHash, c.remoteRevision, localBytes, remoteBytes);
-            } else {
-              sql("UPDATE memo_sync_state SET hash=?, revision=?, dirty=0 WHERE user_id=? AND vault_key=? AND rel_path=?")
-                .run(ch.hash, ch.op, u, ch.vaultKey, ch.relPath);
-            }
-          }
-        });
+        if (route.keys?.length === 0) continue;
+        try {
+          await exchangeRoute(u, route, current, counts);
+          if (!current()) return;
+          sql("UPDATE memo_sync_route SET last_sync=?,error=NULL WHERE user_id=? AND link_id=?").run(
+            Date.now(),
+            u,
+            route.linkId,
+          );
+        } catch (e) {
+          if (!current()) return;
+          const error = e instanceof Error ? e.message : "同步失败";
+          sql("UPDATE memo_sync_route SET error=? WHERE user_id=? AND link_id=?").run(error, u, route.linkId);
+          errors.push((getOutboundLink(u, route.linkId)?.name ?? "通道") + " · " + error);
+        }
       }
-      const page = await linkPost<{ docs?: unknown; cursor?: unknown }>(u, a.link_id, MEMO_SYNC_V1 + "/pull", { cursor });
-      if (!current()) return;
-      if (
-        !Array.isArray(page.docs) ||
-        typeof page.cursor !== "number" ||
-        !Number.isSafeInteger(page.cursor) ||
-        (page.docs.length ? page.cursor <= cursor : page.cursor !== cursor)
-      ) {
-        throw new Error("中转游标无效");
-      }
-      if (page.docs.length) {
-        applyPulledDocs(u, page.docs as MemoSyncDocPayload[], page.cursor);
-        cursor = page.cursor;
-      }
-      if (!batch.length && !page.docs.length) break;
+      scanLocalVaultsForSync(u);
+      if (errors.length) throw new Error(errors.join("；"));
     }
-    sql("UPDATE memo_sync_account SET last_sync=?,error=NULL WHERE user_id=? AND device=?").run(Date.now(), u, a.device);
+    if (current()) sql("UPDATE memo_sync_account SET last_sync=?,error=NULL WHERE user_id=?").run(Date.now(), u);
   } catch (err) {
-    sql("UPDATE memo_sync_account SET error=? WHERE user_id=? AND device=?").run(
-      err instanceof Error ? err.message : "备忘录同步失败", u, a.device,
-    );
+    if (current())
+      sql("UPDATE memo_sync_account SET error=? WHERE user_id=?").run(
+        err instanceof Error ? err.message : "备忘录同步失败",
+        u,
+      );
     throw err;
+  } finally {
+    if (progress.get(u) === counts) progress.delete(u);
   }
 }
 
@@ -839,7 +1052,10 @@ export function startMemoSync() {
 }
 
 export function stopMemoSync() {
-  if (syncTimer) { clearInterval(syncTimer); syncTimer = undefined; }
+  if (syncTimer) {
+    clearInterval(syncTimer);
+    syncTimer = undefined;
+  }
   for (const t of debounceTimers.values()) clearTimeout(t);
   debounceTimers.clear();
 }

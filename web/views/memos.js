@@ -786,12 +786,30 @@ function notebook(initialTarget = null) {
     copyButton.hidden = !conflict || readOnly();
     mergeButton.hidden = !conflict || readOnly() || unborn;
     const state = conflict || saveError ? "error" : saving ? "saving" : dirty ? "pending" : unborn ? "blank" : "saved";
-    status.textContent = conflict ? "远端已更改" : saveError ? "保存失败" : saving ? "正在保存…" : dirty ? "待自动保存" : unborn ? "" : "已保存";
+    status.textContent = conflict ? "远端已更改" : saveError ? "保存失败" : saving ? "正在保存…" : dirty ? "待自动保存" : unborn ? "" : source?.kind === "local" ? "已保存到本机" : "已保存";
     status.dataset.state = state;
     if (state !== lastSaveState) {
       clearTimeout(feedbackTimer);
       footer.hidden = state === "blank" || state === "saved" && !["saving", "pending", "error"].includes(lastSaveState);
-      if (state === "saved" && !footer.hidden) feedbackTimer = setTimeout(() => { footer.hidden = true; }, 1400);
+      if (state === "saved" && !footer.hidden) {
+        const saved = version, file = path, vault = source;
+        const feedback = async () => {
+          if (lastSaveState !== "saved" || saved !== version || file !== path || vault !== source) return;
+          if (vault?.kind === "local" && !vault.sharedBy && saved) {
+            try {
+              const result = await api("/api/account/memos/sync/file", {
+                method: "POST", body: { id: vault.id, path: file, version: saved },
+              });
+              if (lastSaveState !== "saved" || saved !== version || file !== path || vault !== source) return;
+              status.textContent = result.message;
+              if (result.pending) { feedbackTimer = setTimeout(feedback, 4000); return; }
+              if (result.warning) return;
+            } catch { return; }
+          }
+          footer.hidden = true;
+        };
+        feedbackTimer = setTimeout(feedback, 2000);
+      }
       lastSaveState = state;
     }
   }
@@ -965,7 +983,7 @@ function notebook(initialTarget = null) {
           fillChoices();
           refreshTree();
         })),
-        onSync: source.kind === "local" ? () => openMemoSyncDialog(() => { void reloadSources(); refreshTree(); }) : null,
+        onSync: source.kind === "local" ? () => openMemoSyncDialog(() => { void reloadSources(); refreshTree(); }, source.id) : null,
         onAccess: () => run(() => memoAccessSettings(source)),
         onShare: () => run(() => shareMemoSource(source)),
         onImport: () => importFilesDialog(endpoint, noteDirectory(), () => refreshTree()),

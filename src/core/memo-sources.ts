@@ -1,3 +1,4 @@
+import { memoSyncTables } from "./memo-sync-schema.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { EventEmitter } from "node:events";
@@ -121,7 +122,7 @@ export function deleteMemoSources(user: string) {
   sql("DELETE FROM memo_documents WHERE owner = ?").run(user);
   sql("DELETE FROM memo_scans WHERE owner = ?").run(user);
   sql("DELETE FROM memo_versions WHERE owner = ?").run(user);
-  for (const table of ["memo_sync_account", "memo_sync_doc", "memo_sync_state", "memo_sync_receipt", "memo_sync_conflict"]) {
+  for (const table of memoSyncTables) {
     sql(`DELETE FROM ${table} WHERE user_id = ?`).run(user);
   }
 }

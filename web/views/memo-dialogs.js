@@ -95,7 +95,7 @@ export function openLibraryMenu(anchor, { source, sources, onSelect, align }) {
   const items = sources.map(s => ({
     label: s.sharedBy
       ? s.name + " · " + s.sharedBy.name + "共享（" + (s.permission === "read" ? "只读" : "读写") + "）"
-      : s.name,
+      : s.name + (sources.some(other => other.id !== s.id && other.name === s.name) ? " · " + (s.syncKey || s.id).slice(0,8) : ""),
     symbol: "notebook", current: s.id === source.id, action: () => onSelect(s),
   }));
   actionMenu(anchor, "笔记库", align, items);
@@ -132,10 +132,10 @@ export function manageMemoSource(source, { onEdit, onSync, onAccess, onShare, on
   body.querySelector("button")?.focus();
 }
 
-export function openMemoSyncDialog(onSynced) {
+export function openMemoSyncDialog(onSynced, focusId) {
   const body = h("div", { class: "modal-body memo-fields" }, h("div", { class: "muted" }, "正在读取同步状态…"));
-  modal({ title: "本地笔记库 · 跨设备同步", body });
-  void renderMemoSyncPanel(body, { onSynced });
+  const close = modal({ title: "本地笔记库 · 跨设备同步", body });
+  void renderMemoSyncPanel(body, { onSynced, focusId, onNavigate: close });
 }
 
 function memoAccessField() {
@@ -368,7 +368,7 @@ export function confirmDisconnect(source) {
     const cancel = h("button", { type: "button", class: "btn ghost", onclick: () => finish(false) }, "取消");
     const form = h("form", { class: "modal-body memo-fields" },
       h("p", {}, isLocal
-        ? "删除本地笔记库将移除本机存储的该库全部笔记文件，并撤回共享和智能体权限（若已开启跨设备同步，也会同步删除）。"
+        ? "删除本地笔记库将移除本机存储的该库全部笔记文件，并撤回共享和智能体权限。如该库参与同步，删除也会传到其他实例。只想停止同步，请先在「跨设备同步」中取消勾选。"
         : "断开会移除连接配置，并撤回此库的成员共享和智能体访问权限。远端文件和本地版本历史会保留。"),
       h("label", {}, "输入库名「" + source.name + "」确认", input),
       h("div", { class: "memo-dialog-actions" }, cancel, submit));

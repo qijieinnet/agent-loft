@@ -262,11 +262,11 @@ test("内置本地笔记库跨设备同步：中转/客户端双向同步文本�
     const token = headers.get("authorization")?.slice(7) ?? "";
     const peer = links.authenticatePeer(token, "memo-sync");
     if (!peer) return Response.json({ error: "unauthorized" }, { status: 401 });
-    if (url.pathname === "/api/services/memo-sync/v1/push") {
+    if (url.pathname === "/api/services/memo-sync/v2/push") {
       return Response.json(memoSync.serveMemoPush(peer, body.changes));
     }
-    if (url.pathname === "/api/services/memo-sync/v1/pull") {
-      return Response.json(memoSync.serveMemoPull(peer, body.cursor));
+    if (url.pathname === "/api/services/memo-sync/v2/pull") {
+      return Response.json(memoSync.serveMemoPull(peer, body.cursor, body.keys));
     }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;

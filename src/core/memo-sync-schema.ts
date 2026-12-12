@@ -60,4 +60,33 @@ CREATE TABLE IF NOT EXISTS memo_sync_conflict (
   created_at INTEGER NOT NULL,
   UNIQUE(user_id, vault_key, rel_path)
 );
+CREATE TABLE IF NOT EXISTS memo_sync_route (
+  user_id TEXT NOT NULL,
+  link_id TEXT NOT NULL,
+  vaults TEXT NOT NULL,
+  cursor INTEGER NOT NULL DEFAULT 0,
+  last_sync INTEGER,
+  error TEXT,
+  PRIMARY KEY(user_id,link_id)
+);
+CREATE TABLE IF NOT EXISTS memo_sync_peer (
+  user_id TEXT NOT NULL,
+  device TEXT NOT NULL,
+  pushed INTEGER,
+  pulled INTEGER,
+  cursor INTEGER,
+  PRIMARY KEY(user_id,device)
+);
+CREATE TABLE IF NOT EXISTS memo_sync_skip (
+  user_id TEXT NOT NULL,
+  vault_key TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  PRIMARY KEY(user_id,vault_key,rel_path)
+);
 `;
+
+export const memoSyncTables = [
+  "memo_sync_account", "memo_sync_doc", "memo_sync_state", "memo_sync_receipt",
+  "memo_sync_conflict", "memo_sync_route", "memo_sync_peer", "memo_sync_skip",
+] as const;
