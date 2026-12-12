@@ -1,4 +1,3 @@
-import { showMemorySync } from "./memory-sync.js";
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { ui } from "../state.js";
 import { api } from "../lib/api.js";
@@ -220,7 +219,18 @@ function dataSection(mem, reload) {
   );
 }
 
-export const memoryTab = panel => loadMemory(panel, false, renderItems);
+export async function memoryTab(panel) {
+  const status = h("span", { class: "muted grow" }, "正在读取同步状态…");
+  const shortcut = h("div", { class: "row memory-sync-shortcut" }, status,
+    h("button", { class: "btn small", onclick: () => ui.settings.follow("memory-sync") }, "记忆同步"));
+  void api("/api/account/memory/sync").then(state => {
+    const mode = { off: "未开启", client: "已连接中转", relay: "本机为中转" }[state.mode];
+    status.textContent = ["跨实例同步", mode, state.error && "同步异常",
+      state.conflicts?.length ? state.conflicts.length + " 个冲突" : null].filter(Boolean).join(" · ");
+  }, () => { status.textContent = "跨实例同步 · 状态暂不可用"; });
+  await loadMemory(panel, false, (...args) => renderItems(...args, shortcut));
+}
+export const memoryDataTab = panel => loadMemory(panel, false, (el, mem, reload) => fill(el, dataSection(mem, reload)));
 export const memoryPrefsTab = panel => loadMemory(panel, false, renderPreferences);
 
 async function loadMemory(panel, refresh, render) {
@@ -312,13 +322,14 @@ async function renderPreferences(panel, mem, reload, run) {
       h(
         "div",
         { class: "muted" },
-        "用在哪些对话：你在 Web 上的对话；在「账号」里绑定了飞书后，和机器人的私聊也会用。飞书群聊不用。别人（包括管理员）看不到你的记忆，管理员只能清空它。",
+        "用在哪些对话：你在 Web 上的对话；在「连接与同步 → 飞书」绑定账号后，和机器人的私聊也会用。飞书群聊不用。别人（包括管理员）看不到你的记忆，管理员只能清空它。",
       ),
     ),
     h(
       "div",
       { class: "section", "data-section": "automatic" },
       h("h4", {}, "自动整理与聊天历史"),
+      h("p", { class: "settings-note" }, "开关和整理选项立即生效。自我介绍需单独保存。"),
       curateSection(mem, reload),
       toggle("chatHistory", "参考以前的聊天", "已开启：agent 能搜你以前的聊天了", "已关闭：agent 不再搜以前的聊天"),
       h(
@@ -332,7 +343,7 @@ async function renderPreferences(panel, mem, reload, run) {
   );
 }
 
-function renderItems(panel, mem, reload, run) {
+function renderItems(panel, mem, reload, run, shortcut) {
   const newItem = h("input", { class: "input", maxlength: mem.limits.item, style: { flex: "1", minWidth: "0" }, placeholder: "手动加一条，比如：我的软路由是 iStoreOS，地址 192.168.8.2" });
   const addBtn = h("button", { class: "btn" }, "添加");
   addBtn.onclick = run(addBtn, async () => {
@@ -415,11 +426,11 @@ function renderItems(panel, mem, reload, run) {
   const scrollTop = scroller?.scrollTop ?? 0;
   fill(
     panel,
+    shortcut,
     h(
       "div",
       { class: "section" },
-      h("div", { class: "row" }, h("h4", {}, `记住的事（${items.length}）`), h("span", { class: "grow" }),
-        h("button", { class: "btn small", onclick: () => ui.settings.selectTab("memory-prefs") }, "记忆偏好")),
+      h("h4", {}, `记住的事（${items.length}）`),
       h("div", { class: "muted" }, "「长期」和置顶的一直放在系统提示里；其余的按最近动过的时间放，放不下的 agent 需要时能搜到。满了会把最久没动过的挪到归档，不会删掉。你加的、你让记的、置顶的，自动整理都不会动。"),
       h("div", { class: "row" }, newItem, addBtn),
       items.length > 8 ? h("div", { class: "row" }, filter) : null,
@@ -427,10 +438,8 @@ function renderItems(panel, mem, reload, run) {
     ),
     otherItemsSection("归档", "archive", mem.counts?.archive ?? 0, "过时了的事。不放进系统提示，agent 问到以前的情况时能搜到。", reload, run),
     otherItemsSection("回收站", "trash", mem.counts?.trash ?? 0, "删掉的放在这里 30 天，之后彻底删除。", reload, run),
-    lazySection("sync", "跨实例同步", showMemorySync),
     logSection(reload),
     summariesSection(mem),
-    dataSection(mem, reload),
     h(
       "div",
       { class: "section" },

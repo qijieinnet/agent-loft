@@ -19,7 +19,7 @@ const vendor = {
 };
 const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
 
-async function fixture(t, viewport, { drafts = false } = {}) {
+async function fixture(t, viewport, { drafts = false, pending = [] } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
@@ -41,12 +41,13 @@ async function fixture(t, viewport, { drafts = false } = {}) {
       if (url.pathname === "/api/bootstrap") data = {
         user: { id: "u1", role: "admin" },
         agents: drafts ? [{ id: "claude", enabled: true, available: true }] : [],
-        bots: [], pending: [], conversations: drafts ? [conv, otherConv] : [conv],
+        bots: [], pending, serverTime: Date.now(), conversations: drafts ? [conv, otherConv] : [conv],
         workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
       };
+      if (url.pathname === "/api/conversations/page") data = { conversations: [], next: null };
       if (url.pathname.endsWith("/history")) {
         const info = decodeURIComponent(url.pathname.split("/")[3]) === otherConv.key ? otherConv : conv;
-        data = { info, allowedAgents: [], messages: [], live: [], pending: [], seq: 0 };
+        data = { info, allowedAgents: [], messages: [], live: [], pending: pending.filter(ix => ix.convKey === info.key), seq: 0 };
       }
       return route.fulfill({ json: data });
     }
@@ -85,6 +86,126 @@ async function fixture(t, viewport, { drafts = false } = {}) {
   await page.waitForTimeout(600);
   return page;
 }
+
+function approval(id, convKey = otherConv.key, spec = {}) {
+  return { id, convKey, createdAt: Date.now(), spec: { kind: "approval", title: id, detail: "检查工作目录", ...spec } };
+}
+
+async function mockInteractions(page) {
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    WS.sock.readyState = 1;
+    window.sent = [];
+    WS.sock.send = (data) => {
+      const msg = JSON.parse(data);
+      if (msg.t === "ix") window.sent.push(msg);
+    };
+    window.receive = msg => WS.sock.onmessage({ data: JSON.stringify(msg) });
+    window.interact = interaction => window.receive({ t: "ix", interaction });
+  });
+}
+
+for (const width of [1280, 390]) test(`跨会话授权：按请求折叠、原地处理与异端结算（${width}px）`, { timeout: 30000 }, async t => {
+  const page = await fixture(t, { width, height: 800 }, { drafts: true });
+  await mockInteractions(page);
+  const input = page.locator(".composer textarea");
+  await input.fill("保留正在编辑的草稿");
+  const first = approval("执行检查", otherConv.key, { allowSession: true, allowToolSession: true, toolKey: "shell", alwaysLabel: "以后同类不再问" });
+  const second = approval("读取配置", otherConv.key, { highRisk: true, riskLabel: "涉及凭据", detail: "详细参数".repeat(200) });
+  const tray = page.locator(".approval-tray");
+  const toggle = tray.locator(".approval-toggle");
+  const one = tray.locator(".approval-item").filter({ hasText: first.id });
+  const two = tray.locator(".approval-item").filter({ hasText: second.id });
+  await page.evaluate(ix => { window.interact(ix); window.interact(ix); }, first);
+  await one.waitFor();
+  assert.equal(await one.locator(".approval-source").textContent(), otherConv.title);
+  assert.equal(await page.locator(".toast").filter({ hasText: first.id }).count(), 0);
+  assert.equal(await input.evaluate(el => document.activeElement === el), true);
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.ok((await toggle.boundingBox()).width < 180);
+  await page.evaluate(([a, b]) => { window.interact(a); window.interact(b); }, [first, second]);
+  await two.locator(".ix-risk-tag").waitFor();
+  assert.equal(await one.locator(".ix-card").isVisible(), false);
+  assert.equal(await tray.locator(".approval-count").textContent(), "2");
+  await one.locator(".approval-fold").click();
+  assert.equal(await tray.locator(".ix-card:visible").count(), 2);
+  assert.equal(await tray.evaluate(el => {
+    const r = el.getBoundingClientRect(), list = el.querySelector(".approval-list");
+    return r.left >= 0 && r.right <= innerWidth && r.bottom < innerHeight && list.scrollHeight > list.clientHeight && list.scrollWidth === list.clientWidth;
+  }), true);
+  await two.locator(".approval-fold").click();
+  const allow = one.getByRole("button", { name: "允许一次" });
+  await allow.click();
+  assert.equal(await allow.isDisabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.sent.map(({ rid, ...msg }) => msg)), [{ t: "ix", op: "decide", id: first.id, decision: "allow-once" }]);
+  await page.evaluate(() => window.receive({ t: "ack", rid: window.sent[0].rid, ok: false, error: "请重试" }));
+  await page.getByText("请重试").waitFor();
+  assert.equal(await allow.isEnabled(), true);
+  await allow.click();
+  await page.evaluate(ix => {
+    window.interact({ ...ix, settled: { settlement: "allow-once", by: "Web" } });
+    window.receive({ t: "ack", rid: window.sent[1].rid, ok: true });
+    window.interact(ix); // 晚到的快照
+  }, first);
+  await one.waitFor({ state: "detached" });
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await tray.locator(".approval-count").textContent(), "1");
+  await toggle.click();
+  await two.locator(".ix-card").waitFor();
+  await page.evaluate(ix => window.interact({ ...ix, settled: { settlement: "deny", by: "飞书" } }), second);
+  await tray.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.S.current), conv.key);
+  assert.equal(await input.inputValue(), "保留正在编辑的草稿");
+});
+
+test("跨会话授权：启动快照、切换会话与断线期间的异端处理", { timeout: 30000 }, async t => {
+  const pending = [approval("执行命令"), approval("更新目录"), approval("后台任务", "web:3")];
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true, pending });
+  await mockInteractions(page);
+  const tray = page.locator(".approval-tray");
+  assert.equal(await tray.locator(".ix-card").count(), 3);
+  // 快照和首次握手之间的变化：一张授权已经结算，同时又来了另一张，总数没变。
+  pending[2] = approval("另一条任务", "web:3");
+  await page.evaluate(ids => window.receive({ t: "hello", epoch: "test", approvalIds: ids }), pending.map(i => i.id));
+  await tray.locator(".ix-title-text").filter({ hasText: "另一条任务" }).waitFor();
+  await tray.getByRole("button", { name: otherConv.title }).first().click();
+  await page.locator(".messages .ix-card").last().waitFor();
+  assert.equal(await page.locator(".messages .ix-card").count(), 2);
+  assert.equal(await tray.locator(".ix-card").count(), 1);
+  assert.equal(await tray.locator(".ix-title-text").textContent(), "另一条任务");
+  await page.evaluate(() => window.messages.openConversation("web:1"));
+  await tray.locator(".approval-toggle").click();
+  pending.length = 0;
+  await page.evaluate(() => window.receive({ t: "hello", epoch: "test" }));
+  await tray.waitFor({ state: "hidden" });
+  await page.evaluate(ix => window.interact(ix), approval("当前请求", conv.key));
+  await page.locator(".messages .ix-card").waitFor();
+  await page.evaluate(() => window.interact({ id: "ask", convKey: "web:2", spec: { kind: "question", title: "请选择" } }));
+  await page.locator(".toast").filter({ hasText: "请选择" }).waitFor();
+  assert.equal(await tray.isVisible(), false);
+  assert.equal(await page.evaluate(() => window.sent.length), 0);
+});
+
+test("跨会话授权：频道请求打开所属频道，普通成员看不到全局放行", { timeout: 30000 }, async t => {
+  const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
+  await mockInteractions(page);
+  const channel = { id: "ch_test", name: "协作", bots: [{ botId: "b1", name: "成员一", convKey: "ch:ch_test:b1" }] };
+  const ix = approval("运行工具", channel.bots[0].convKey, { alwaysGlobal: true, alwaysLabel: "始终允许" });
+  await page.route("**/api/channels/ch_test", route => route.fulfill({ json: { channel, messages: [], pending: [ix] } }));
+  await page.evaluate(({ channel, ix }) => {
+    window.S.user.role = "member";
+    window.S.botChannels = [channel];
+    window.interact(ix);
+  }, { channel, ix });
+  const tray = page.locator(".approval-tray");
+  await tray.locator(".ix-card").waitFor();
+  assert.equal(await tray.getByText("始终允许").count(), 0);
+  await tray.getByRole("button", { name: "#协作 · 成员一" }).click();
+  await page.locator(".ch-ix-wrap .ix-card").waitFor();
+  assert.equal(await tray.isVisible(), false);
+  assert.equal(await page.evaluate(() => window.S.view), "channel");
+});
 
 test("普通会话草稿保存选区，重载和上传回调只更新原会话", { timeout: 60000 }, async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });

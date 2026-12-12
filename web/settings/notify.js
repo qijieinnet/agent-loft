@@ -4,11 +4,45 @@ import { relTime } from "../lib/time.js";
 import { currentPushSub, disableWorkbenchPush, enablePush, pushSupport } from "../lib/push.js";
 import { refreshShellPush } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
+import { S, ui } from "../state.js";
+import { settingsLink } from "./common.js";
+
+// 通知策略仍由对应的 Bot 或任务编辑器保存，设置页只负责找到它。
+function deliverySettings() {
+  const bots = S.personalBots.filter(b => b.defaultConvKey);
+  const picker = h("select", { "aria-label": "选择 Bot" },
+    bots.map(b => h("option", { value: b.id }, b.name)));
+  const editBot = async () => {
+    const bot = bots.find(b => b.id === picker.value);
+    if (!bot) return;
+    const { openBotDrawer } = await import("../views/bots.js");
+    const { openConversation } = await import("../views/messages.js");
+    if (!picker.isConnected || !(await ui.settings.close())) return;
+    if (S.current !== bot.defaultConvKey || S.view) await openConversation(bot.defaultConvKey);
+    if (S.current === bot.defaultConvKey) openBotDrawer(bot.id, "memory");
+  };
+  const tasks = h("button", { class: "btn small", onclick: async () => {
+    const { openTasks } = await import("../views/tasks.js");
+    if (tasks.isConnected && await ui.settings.close()) await openTasks();
+  } }, "管理定时任务");
+  return [
+    h("div", { class: "section", "data-section": "bots" },
+      h("h4", {}, "Bot 通知与安静时段"),
+      h("p", { class: "settings-note" }, "在 Bot 的「通知与记忆」里为自己选择渠道和安静时段。"),
+      bots.length ? h("div", { class: "row" }, picker, h("button", { class: "btn small", onclick: editBot }, "打开 Bot 通知")) :
+        h("small", {}, "你还没有可配置的 Bot。")),
+    h("div", { class: "section", "data-section": "tasks" },
+      h("h4", {}, "定时任务投递"),
+      h("p", { class: "settings-note" }, "编辑具体任务，选择什么时候提醒、推送到哪里。"),
+      h("div", { class: "row" }, tasks)),
+    h("div", { class: "settings-related" }, settingsLink("weixin", "微信连接"), settingsLink("bindings", "飞书绑定")),
+  ];
+}
 
 export async function notifyTab(panel) {
   const support = pushSupport();
   const box = h("div", { class: "section" }, h("h4", {}, "系统通知"), h("span", { class: "spinner" }));
-  panel.append(box);
+  panel.append(box, ...deliverySettings());
   const render = async () => {
     let data = { subscriptions: [] };
     try {

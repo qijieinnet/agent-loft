@@ -75,6 +75,12 @@
   flex: 1;
 }
 
+.tool-picker { min-width: 0; }
+.tool-count { display: block; color: var(--fg-soft); margin: 0 0 6px; }
+.tool-picker .check-item { min-height: 30px; align-items: center; }
+@media (max-width: 768px) {
+  .tool-picker .check-item { min-height: 44px; }
+}
 .check-list {
   display: flex;
   flex-direction: column;

@@ -30,14 +30,36 @@ async function serverFixture(t: TestContext) {
   t.after(() => stopWeb());
   const base = `http://127.0.0.1:${port}`;
   const cookie = (userId: string) => `aim_session=${createSession(userId, "127.0.0.1", "test")}`;
-  async function connect(userId: string) {
+  async function connect(userId: string, expectedApprovals?: string[]) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: base, headers: { Cookie: cookie(userId) } });
     t.after(() => ws.terminate());
-    await once(ws, "message"); // hello
+    const [hello] = await once(ws, "message");
+    if (expectedApprovals) assert.deepEqual(JSON.parse(String(hello)).approvalIds, expectedApprovals);
     return ws;
   }
   return { base, connect, cookie };
 }
+
+test("跨会话授权只对可见账号同步，同账号另一设备无需订阅会话即可处理", { timeout: 15000 }, async (t) => {
+  const owner = createUser({ name: "approver", password: "password-1" });
+  const other = createUser({ name: "other-approver", password: "password-2" });
+  const key = "web:background-approval";
+  hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: owner.id });
+  const result = interactions.create(key, { kind: "approval", title: "检查目录", detail: "列出文件" }, 30000);
+  const { id } = interactions.listPending(key)[0]!;
+  const { connect } = await serverFixture(t);
+  const first = await connect(owner.id, [id]);
+  const second = await connect(owner.id, [id]);
+  await connect(other.id, []);
+  const received = once(first, "message");
+  second.send(JSON.stringify({ t: "ix", op: "decide", id, decision: "allow-once", rid: 1 }));
+  const msg = JSON.parse(String((await received)[0]));
+  assert.equal(msg.t, "ix");
+  assert.equal(msg.interaction.id, id);
+  assert.equal(msg.interaction.settled.settlement, "allow-once");
+  assert.equal((await result).settlement, "allow-once");
+  await connect(owner.id, []);
+});
 
 test("回复已读同步到同账号的设备，旧回执不能清除更新的结果", { timeout: 15000 }, async (t) => {
   const alice = createUser({ name: "reader", password: "password-1" });

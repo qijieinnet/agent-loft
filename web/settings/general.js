@@ -1,9 +1,9 @@
 import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { contentHash, desktop } from "../state.js";
-import { field, saveButton, saveConfig } from "./common.js";
+import { field, saveButton, saveConfig, settingsLink } from "./common.js";
 
-/** 设置 → 对话：所有会话共用的规矩——在哪个目录、多久算新会话、授权卡等多久、Claude 的「总是允许」 */
+/** 设置 → 实例管理 → 会话规则：所有会话共用的规矩——在哪个目录、多久算新会话、授权卡等多久、Claude 的「总是允许」 */
 export async function conversationTab(cfg, page) {
   const root = h("input", { "data-section": "workspace", value: cfg.workspaceRoot });
   const ttl = h("input", { type: "number", min: 0, value: Math.round(cfg.sessionTtlMs / 3600000) });
@@ -52,7 +52,7 @@ export async function conversationTab(cfg, page) {
   );
 }
 
-/** 设置 → 远程控制：终端、桌面各自的开关，没人连着多久结束，桌面从哪来。成员能不能用在「用户」里一个个开 */
+/** 设置 → 实例管理 → 终端与桌面：终端、桌面各自的开关，没人连着多久结束，桌面从哪来。成员能不能用在「用户」里一个个开 */
 export function remoteTab(cfg, page) {
   const r = cfg.remote ?? {};
   const termOn = h("input", { type: "checkbox", checked: r.terminal !== false });
@@ -123,8 +123,9 @@ export function remoteTab(cfg, page) {
       h(
         "div",
         { class: "muted" },
-        "侧栏「远程控制」里直接操作这台机器的桌面和终端，切回对话时连接留在后台。以运行 agent-loft 的系统用户执行，没有授权卡。管理员能用；成员要在 管理 →「成员」里单独开通。",
+        "侧栏「远程控制」里直接操作这台机器的桌面和终端，切回对话时连接留在后台。以运行 agent-loft 的系统用户执行，没有授权卡。管理员可用，成员需单独开通。",
       ),
+      h("div", { class: "settings-related" }, settingsLink("users", "管理成员权限")),
       status,
       h("label", { class: "check" }, termOn, "网页终端"),
       h("label", { class: "check" }, deskOn, "远程桌面"),

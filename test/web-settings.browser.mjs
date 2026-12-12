@@ -22,6 +22,7 @@ async function fixture(t, width, colorScheme, role = "member") {
   });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 850 }, colorScheme, serviceWorkers: "block" });
+  page.setDefaultTimeout(10000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, []));
@@ -50,6 +51,7 @@ async function fixture(t, width, colorScheme, role = "member") {
     if (url.pathname === "/api/server/version") return route.fulfill({ json: { version: "1.0", latest: "1.0", updateAvailable: false } });
     if (url.pathname === "/api/experts") return route.fulfill({ json: { experts: [], builtin: [], engines: ["claude", "codex"], skills: [], mcp: [], machineMcp: {} } });
     if (/\/api\/agents\/\w+\/models/.test(url.pathname)) return route.fulfill({ json: { models: [] } });
+    if (url.pathname === "/api/account/memory/sync") return route.fulfill({ json: { mode: "off", conflicts: [], availableLinks: [] } });
     if (url.pathname === "/api/account/memory" && method === "GET") {
       if (reads++) await new Promise((resolve) => setTimeout(resolve, 250));
       if (failRefresh) return route.fulfill({ status: 500, json: { error: "刷新失败" } });
@@ -338,6 +340,8 @@ for (const width of [390, 1280]) {
     await page.locator("summary").filter({ hasText: "摘要（1）" }).click();
     await page.getByText("2026-10 月度：折腾软路由").waitFor();
     // 导出、备份（管理员）
+    await page.getByRole("button", { name: "导入导出", exact: true }).click();
+    await page.getByRole("link", { name: "导出记忆", exact: true }).waitFor();
     assert.equal(await page.getByRole("link", { name: "导出记忆", exact: true }).getAttribute("href"), "/api/account/memory/export");
     assert.equal(await page.getByRole("link", { name: "导出聊天记录", exact: true }).getAttribute("href"), "/api/account/history/export");
     assert.equal(await page.getByRole("button", { name: "现在备份" }).count(), 0);
@@ -537,15 +541,18 @@ for (const width of [390, 1280]) {
     await page.waitForFunction(() => document.activeElement?.dataset.section === "port");
     assert.equal(new URL(page.url()).hash, "#settings/network/port");
     assert.equal(await page.locator(".settings-body").evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
-    if (process.env.SETTINGS_SHOTS) await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/network-" + width + ".png" });
+    if (process.env.SETTINGS_SHOTS) {
+      await dialog.waitFor({ state: "detached" });
+      await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/network-" + width + ".png" });
+    }
     if (width === 390) await page.getByRole("button", { name: "搜索设置", exact: true }).click();
     await search.fill("");
     if (process.env.SETTINGS_SHOTS) await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/directory-" + width + ".png" });
     await search.fill("换模型");
     assert.ok(await directory.getByRole("button", { name: /Claude Code/ }).isVisible());
-    assert.ok(await directory.getByRole("button", { name: /专家/ }).isVisible());
+    assert.ok(await directory.getByRole("button", { name: /^专家与引擎/ }).isVisible());
     await search.fill("安装技能");
-    await directory.getByRole("button", { name: /技能.*助手/ }).waitFor();
+    await directory.getByRole("button", { name: /技能.*智能体/ }).waitFor();
     await search.press("Enter");
     await page.waitForFunction(() => document.activeElement?.dataset.section === "shared");
     assert.equal(new URL(page.url()).hash, "#settings/skills/shared");
@@ -581,7 +588,7 @@ test("网络访问只保存监听配置，成员搜索与旧链接均无法读�
   member.on("request", req => { if (new URL(req.url()).pathname === "/api/config") reads++; });
   await member.route("**/api/web-sessions", r => r.fulfill({ json: [] }));
   await member.evaluate(async () => (await import("/settings/index.js")).openSettings("network/port"));
-  await member.getByRole("heading", { name: "账号", exact: true }).waitFor();
+  await member.getByRole("heading", { name: "账号与设备", exact: true }).waitFor();
   await member.getByRole("button", { name: "搜索设置", exact: true }).click();
   await member.getByRole("searchbox").fill("改端口");
   await member.getByText("没有匹配项，试试其他关键词。").waitFor();
@@ -589,27 +596,30 @@ test("网络访问只保存监听配置，成员搜索与旧链接均无法读�
 });
 
 for (const [width, scheme] of [[320, "light"], [390, "dark"]]) {
-  test(width + "px：顶部两层菜单可直接切换并记住组内位置", async t => {
+  test(width + "px：纵向目录展示四组，横向无溢出，后退和前进恢复页面", async t => {
     const { page } = await fixture(t, width, scheme, "admin");
-    const groups = page.getByRole("navigation", { name: "设置分类" });
-    const items = page.getByRole("navigation", { name: "组内项目" });
-    await groups.getByRole("button", { name: "助手" }).click();
-    await items.getByRole("button", { name: "技能" }).click();
+    const menu = page.getByRole("button", { name: "设置目录" });
+    const items = page.getByRole("navigation", { name: "设置目录" });
+    await menu.click();
+    assert.deepEqual(await items.locator("h2").allTextContents(), ["个人", "智能体", "连接与同步", "实例管理"]);
+    assert.equal(await items.getByRole("button").count(), 16);
+    assert.equal(await items.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    await items.getByRole("button", { name: "技能", exact: true }).click();
     await page.waitForURL("**/#settings/skills");
-    assert.equal(await groups.locator('[aria-pressed="true"]').textContent(), "助手");
+    await menu.click();
     assert.equal(await items.locator('[aria-current]').textContent(), "技能");
-    await groups.getByRole("button", { name: "连接" }).click();
     await items.getByRole("button", { name: "网络访问" }).click();
     await page.locator('[data-section="port"]').waitFor();
     if (process.env.SETTINGS_SHOTS) await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/mobile-nav-" + width + ".png" });
-    assert.equal(await groups.evaluate(el => el.scrollWidth <= el.clientWidth), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await groups.getByRole("button", { name: "助手" }).click();
+    await menu.click();
+    await items.getByRole("button", { name: "技能", exact: true }).click();
     await page.waitForURL("**/#settings/skills");
     await page.goBack();
     await page.locator(".settings-view").waitFor({ state: "detached" });
     await page.goForward();
-    await items.locator('[aria-current="page"][data-page="skills"]').waitFor();
+    await page.getByRole("heading", { name: "技能", exact: true }).first().waitFor();
+    assert.equal(await page.locator('.settings-nav [aria-current]').textContent(), "技能");
   });
 }
 
@@ -656,4 +666,251 @@ test("整库备份在服务维护页提交，不依赖个人记忆接口", async
   await page.getByText(/共 1 份/).waitFor();
   assert.deepEqual(calls, ["POST"]);
   assert.deepEqual(reads, []);
+});
+
+test("搜索按权限区分个人和实例，技能页名优先，搜索不预取设置", async t => {
+  for (const role of ["admin", "member"]) {
+    const { page } = await fixture(t, 1280, "light", role);
+    await page.evaluate(async () => {
+      const { S } = await import("/state.js");
+      S.agents = [{ id: "codex", enabled: true }, { id: "claude", enabled: true, allowed: false }];
+    });
+    const nav = page.locator(".settings-nav");
+    const search = nav.getByRole("searchbox");
+    const entries = nav.locator(".settings-nav-link");
+    assert.equal(await entries.count(), role === "admin" ? 16 : 10);
+    const reads = [];
+    page.on("request", r => { if (r.url().includes("/api/")) reads.push(r.url()); });
+    for (const [query, id] of [["技能", "skills"], ["Codex权限", "defaults"], ["默认权限", "defaults"],
+      ["Codex MCP", "defaults"], ["微信Bot", "weixin"], ["记忆同步", "memory-sync"],
+      ["安静时段", "notifications"], ["服务器", role === "admin" ? "servers" : "links"]]) {
+      await search.fill(query);
+      assert.equal(await entries.first().getAttribute("data-page"), id, query);
+    }
+    await search.fill("Codex 权限");
+    assert.equal(await nav.locator('[data-page="engines"]').count(), role === "admin" ? 1 : 0);
+    await search.fill("Claude 默认权限");
+    assert.equal(await entries.count(), 0);
+    assert.deepEqual(reads, []);
+    await search.fill("安静时段");
+    await search.press("Enter");
+    await page.waitForFunction(() => document.activeElement?.dataset.section === "bots");
+    await search.fill("技能");
+    await search.press("Enter");
+    await page.waitForURL("**/#settings/skills");
+    assert.ok(!reads.some(url => url.endsWith("/api/config")));
+  }
+});
+
+test("从记忆配对实例后回到来源，选中新通道但不擅自开启同步，后退恢复条目", async t => {
+  const { page } = await fixture(t, 390, "light");
+  const link = { id: "new", name: "新中转", url: "https://relay.test", scopes: ["memory-sync"], usedBy: [] };
+  let paired = false;
+  const posts = [];
+  await page.route("**/api/account/memory/sync", r => r.fulfill({ json: {
+    mode: "off", conflicts: [], availableLinks: paired ? [{ ...link, id: "existing" }, link] : [],
+  } }));
+  await page.route("**/api/account/links", r => {
+    if (r.request().method() === "POST") {
+      paired = true;
+      return r.fulfill({ json: { link } });
+    }
+    return r.fulfill({ json: { selfName: "本机", availableScopes: [], inbound: [], outbound: paired ? [link] : [] } });
+  });
+  page.on("request", req => { if (req.method() === "POST") posts.push(new URL(req.url()).pathname); });
+  await page.getByRole("button", { name: "记忆同步", exact: true }).click();
+  await page.getByRole("button", { name: "前往配置实例通道" }).click();
+  await page.getByLabel("实例地址").fill(link.url);
+  await page.getByLabel("对方实例配对码").fill("test-code");
+  await page.getByRole("button", { name: "连接实例", exact: true }).click();
+  await page.waitForURL("**/#settings/memory-sync");
+  assert.equal(await page.getByLabel("选择实例通道").inputValue(), "new");
+  assert.deepEqual(posts, ["/api/account/links"]);
+  if (process.env.SETTINGS_SHOTS) {
+    await page.locator(".toast").first().waitFor({ state: "hidden" });
+    await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/sync-390.png" });
+  }
+  await page.getByRole("button", { name: "管理实例通道" }).click();
+  await page.waitForURL("**/#settings/links/outbound");
+  await page.goBack();
+  await page.waitForURL("**/#settings/memory-sync");
+  await page.getByRole("button", { name: "返回原页面" }).click();
+  await page.waitForURL("**/#settings/memory");
+  await page.waitForFunction(() => document.activeElement?.textContent === "记忆同步");
+  assert.equal(await page.locator(".settings-body").evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+});
+
+test("通知页直达 Bot，两个微信入口共用切换确认，刷新后保留通知草稿", async t => {
+  const { page } = await fixture(t, 390, "light");
+  const bot = { id: "testbot", name: "生活助手", defaultConvKey: "bot:test" };
+  const choices = [
+    { botId: "work", label: "工作助手", convKey: "bot:work" },
+    { botId: bot.id, label: bot.name, convKey: bot.defaultConvKey },
+    { botId: bot.id, label: bot.name + "（私聊）", convKey: "bot:dm" },
+  ];
+  let current = choices[0];
+  const writes = [];
+  const binding = () => ({ linked: true, boundBotId: current?.botId, boundBotName: current?.label,
+    boundConvKey: current?.convKey, bound: current?.botId === bot.id });
+  await page.route("**/api/bots/testbot", r => r.fulfill({ json: {
+    bot, memories: [], pushOptions: { weixin: true }, weixinBinding: binding(),
+  } }));
+  await page.route("**/api/account/weixin", r => {
+    if (r.request().method() === "PATCH") {
+      writes.push(r.request().postDataJSON());
+      current = choices.find(b => b.convKey === writes.at(-1).convKey);
+      return r.fulfill({ json: { message: "已保存" } });
+    }
+    return r.fulfill({ json: { ...binding(), status: { state: "running" }, boundAt: Date.now(), experts: [], bots: choices } });
+  });
+  await page.evaluate(async bot => {
+    const { S } = await import("/state.js");
+    S.personalBots = [bot];
+    S.current = bot.defaultConvKey;
+    await (await import("/settings/index.js")).openSettings("notifications/bots");
+  }, bot);
+  await page.getByRole("button", { name: "打开 Bot 通知" }).click();
+  const quiet = page.getByRole("checkbox", { name: /开启安静时段/ });
+  await quiet.check();
+  const bind = page.getByRole("button", { name: "绑定到我的微信 ClawBot" });
+  await bind.click();
+  await page.locator(".confirm-dialog").getByText(/工作助手.*生活助手/).waitFor();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  assert.deepEqual(writes, []);
+  await bind.click();
+  await page.getByRole("button", { name: "切换绑定", exact: true }).click();
+  const unbind = page.getByRole("button", { name: "解除微信绑定" });
+  await unbind.waitFor();
+  assert.equal(await quiet.isChecked(), true);
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("weixin/bot"));
+  await page.getByLabel("微信绑定 Bot", { exact: true }).selectOption("bot:dm");
+  await page.getByRole("button", { name: "保存绑定" }).click();
+  await page.locator(".confirm-dialog").getByText(/生活助手.*私聊/).waitFor();
+  await page.getByRole("button", { name: "切换绑定", exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('[aria-label="微信绑定 Bot"]').disabled);
+  await page.getByRole("button", { name: "返回原页面" }).click();
+  await unbind.click();
+  await bind.waitFor();
+  assert.equal(await quiet.isChecked(), true);
+  assert.deepEqual(writes, [{ botId: bot.id, convKey: bot.defaultConvKey }, { botId: bot.id, convKey: "bot:dm" }, { botId: null }]);
+});
+
+test("手机首次打开直接展示目录，空的授权列表隐藏全部个人引擎选项", async t => {
+  const { page } = await fixture(t, 320, "light");
+  const reads = [];
+  page.on("request", r => { if (r.url().includes("/api/")) reads.push(r.url()); });
+  await page.evaluate(async () => {
+    await (await import("/state.js")).ui.settings.close();
+    localStorage.removeItem("aim.settingsTab");
+    await (await import("/settings/index.js")).openSettings();
+  });
+  const search = page.getByRole("searchbox");
+  await search.fill("Codex 默认权限");
+  await page.getByText("没有匹配项，试试其他关键词。").waitFor();
+  assert.deepEqual(reads, []);
+  await page.goBack();
+  await page.locator(".settings-view").waitFor({ state: "detached" });
+  await page.goForward();
+  await search.waitFor();
+  await search.fill("记忆同步");
+  await search.press("Enter");
+  await page.waitForURL("**/#settings/memory-sync");
+  await page.getByRole("button", { name: "前往配置实例通道" }).waitFor();
+  assert.equal(await page.locator(".settings-body").evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+});
+
+test("配对成功但新通道未授权记忆时，禁止自动改选已有中转", async t => {
+  const { page } = await fixture(t, 390, "light");
+  const old = { id: "old", name: "已授权", url: "https://old.test" };
+  const link = { id: "new", name: "仅笔记库", url: "https://notes.test", scopes: ["memo-sync"], usedBy: [] };
+  let starts = 0;
+  await page.route("**/api/account/memory/sync", r => r.fulfill({ json: { mode: "off", conflicts: [], availableLinks: [old] } }));
+  await page.route("**/api/account/memory/sync/connect", r => { starts++; return r.fulfill({ json: {} }); });
+  await page.route("**/api/account/links", r => r.fulfill({ json: r.request().method() === "POST" ? { link }
+    : { selfName: "本机", availableScopes: [], inbound: [], outbound: [{ ...old, scopes: ["memory-sync"], usedBy: [] }] } }));
+  await page.evaluate(async () => (await import("/settings/index.js")).openSettings("memory/sync"));
+  await page.getByRole("button", { name: "管理实例通道" }).click();
+  await page.locator("summary").filter({ hasText: "连接新实例" }).click();
+  await page.getByLabel("实例地址").fill(link.url);
+  await page.getByLabel("对方实例配对码").fill("test-code");
+  await page.getByRole("button", { name: "连接实例", exact: true }).click();
+  await page.getByText(/新通道尚未授权记忆同步/).waitFor();
+  const target = page.getByLabel("选择实例通道");
+  assert.equal(await target.inputValue(), "");
+  assert.equal(await target.evaluate(el => el.checkValidity()), false);
+  await page.getByRole("button", { name: "开始同步" }).click();
+  assert.equal(starts, 0);
+});
+
+test("个人默认提交失败可重试，切换引擎或去管理工具前均保护草稿", async t => {
+  const { page } = await fixture(t, 320, "light");
+  const prefs = { skills: null, mcp: [], machineSkills: false };
+  const data = { agents: { codex: prefs, claude: prefs }, skills: [], mcp: [], memoLibraries: [{ id: "notes", name: "笔记", access: "read" }] };
+  const writes = [];
+  await page.route("**/api/agents/defaults", r => {
+    if (r.request().method() === "PUT") {
+      writes.push(r.request().postDataJSON());
+      if (writes.length === 1) return r.fulfill({ status: 400, json: { error: "保存未成功" } });
+    }
+    return r.fulfill({ json: data });
+  });
+  await page.evaluate(async () => {
+    const { S } = await import("/state.js");
+    S.agents = [{ id: "codex", enabled: true }, { id: "claude", enabled: true }];
+    await (await import("/settings/index.js")).openSettings("defaults/codex-memos");
+  });
+  await page.getByLabel("笔记", { exact: true }).selectOption("write");
+  const save = page.getByRole("button", { name: "保存 Codex 默认设置" });
+  await save.click();
+  await page.getByText("保存未成功", { exact: true }).waitFor();
+  await page.getByLabel("选择引擎", { exact: true }).selectOption("claude");
+  const cancel = page.locator(".confirm-dialog").getByRole("button", { name: "取消", exact: true });
+  await cancel.click();
+  await page.getByRole("button", { name: "管理技能" }).click();
+  await cancel.click();
+  assert.equal(await page.getByLabel("笔记", { exact: true }).inputValue(), "write");
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("[data-dirty]"));
+  await page.getByLabel("Codex 技能").selectOption("pick");
+  await save.click();
+  await page.waitForFunction(() => !document.querySelector("[data-dirty]"));
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes[1], writes[0]);
+  assert.deepEqual(writes[1].agents.codex.memoAccess, { notes: "write" });
+  assert.equal(writes[1].agents.codex.skills, null);
+  assert.deepEqual(writes[2].agents.codex.skills, []);
+  assert.ok(!("memoAccess" in writes[2].agents.codex));
+  assert.equal(await page.locator(".settings-body").evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+});
+
+test("旧组名、中文书签和额度入口按权限解析，成员无法借旧组内记忆打开管理配置", async t => {
+  for (const role of ["member", "admin"]) {
+    const { page } = await fixture(t, 1280, "light", role);
+    const reads = [];
+    page.on("request", r => { if (r.url().endsWith("/api/config")) reads.push(r.url()); });
+    const open = name => page.evaluate(async name => (await import("/settings/index.js")).openSettings(name), name);
+    await page.evaluate(() => {
+      localStorage.setItem("aim.settingsGroup.助手", "skills");
+      localStorage.setItem("aim.settingsGroup.连接", "network");
+    });
+    await open(encodeURIComponent("助手"));
+    await page.waitForURL("**/#settings/skills");
+    await open(encodeURIComponent("设备通知"));
+    await page.waitForURL("**/#settings/notifications");
+    await open("engines/quota");
+    await page.waitForURL("**/#settings/quota");
+    await page.locator("#quota-compact-settings").waitFor({ state: "attached" });
+    assert.equal(await page.locator(".settings-scope").innerText(), "当前浏览器");
+    assert.equal(await page.getByRole("button", { name: "额度查询", exact: true }).count(), role === "admin" ? 1 : 0);
+    assert.deepEqual(reads, []);
+    if (role === "admin") {
+      await page.getByRole("button", { name: "额度查询", exact: true }).click();
+      await page.getByRole("button", { name: "保存额度设置" }).waitFor();
+      assert.equal(await page.locator(".settings-scope").innerText(), "本实例");
+    }
+    await page.route("**/api/account/weixin", r => r.fulfill({ json: { linked: false } }));
+    await open("连接");
+    await page.waitForURL(role === "admin" ? "**/#settings/network" : "**/#settings/weixin");
+    assert.equal(reads.length, role === "admin" ? 1 : 0);
+  }
 });

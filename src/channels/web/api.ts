@@ -1178,7 +1178,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const agent = custom ? custom.engine : expertId;
     if (!enabled.includes(agent)) throw new HttpError(400, `${hub.label(agent)} 没有启用，用不了这个专家`);
     if (source && source.agent !== agent) throw new HttpError(400, "专家已更换引擎，无法沿用原会话配置");
-    if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 管理 → 成员 里开通");
+    if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 实例管理 → 成员与权限 里开通");
     if (body.cwd != null && typeof body.cwd !== "string") throw new HttpError(400, "工作目录必须是路径");
     const selected = source ? projectDirOf(source) : body.cwd?.trim();
     const target = selected || expertWorkspacePath(expertId, custom?.name ?? hub.label(agent));
@@ -1508,7 +1508,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       if (conv.hidden) throw new HttpError(404, "会话已删除");
       const expertId = typeof body.expert === "string" ? body.expert : "";
       if (!expertId || !canUseExpert(user.id, expertId)) throw new HttpError(400, "这个专家或 Agent 不存在、已取消共享或未获授权");
-      if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 管理 → 成员 里开通");
+      if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "你没有使用工作区面板和隔离工作树的权限，找管理员在 设置 → 实例管理 → 成员与权限 里开通");
       const custom = isBuiltin(expertId) ? undefined : getExpert(expertId);
       const agent = custom ? custom.engine : expertId;
       if (!hub.enabledAgents().some((d) => d.id === agent)) throw new HttpError(400, `${hub.label(agent)} 没有启用，用不了这个专家`);

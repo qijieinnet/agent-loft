@@ -52,7 +52,8 @@ for (const width of [390, 1280]) {
       catch { return route.fulfill({ status: 404, body: "" }); }
     });
     await page.goto("https://feishu-experts.example.test/");
-    const bot = page.locator(".section").filter({ has: page.locator("h4").filter({ hasText: "家庭机器人" }) });
+    const bot = page.locator("details.settings-record").filter({ has: page.locator("summary").filter({ hasText: "家庭机器人" }) });
+    await bot.locator("summary").click();
     await bot.getByRole("checkbox", { name: "Codex", exact: true }).uncheck();
     await bot.getByRole("checkbox", { name: "家庭助手（共享）", exact: true }).check();
     assert.equal(await bot.getByRole("checkbox", { name: "Claude Code", exact: true }).isChecked(), false, "无需勾底层 Agent");
@@ -64,6 +65,7 @@ for (const width of [390, 1280]) {
     assert.deepEqual(saved.feishu.bots[0].agents, ["claude"]);
     assert.equal(saved.feishu.bots[0].defaultExpert, shared.id);
     await page.reload();
+    await bot.locator("summary").click();
     assert.equal(await bot.getByRole("checkbox", { name: "家庭助手（共享）", exact: true }).isChecked(), true);
     await bot.getByRole("checkbox", { name: "Codex", exact: true }).check();
     const def = bot.getByRole("combobox", { name: "默认专家", exact: true });

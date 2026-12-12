@@ -23,7 +23,8 @@ export function bindSidebarGestures(layout, sidebar) {
     reset();
     suppressClickUntil = 0;
     if (!mobile.matches || e.touches.length !== 1) return;
-    if (e.defaultPrevented || document.querySelector(".overlay, .popover")) return;
+    // 新对话的原生 popover 关闭时仍挂在 DOM 中，只有显示中的弹层才拦截手势。
+    if (e.defaultPrevented || [...document.querySelectorAll(".overlay, .popover")].some(el => el.getClientRects().length)) return;
     const target = e.target;
     if (!(target instanceof Element) || target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), .desk-viewport, .term-pane, .term-side, .msg-nav, .ws-panel, .settings-view") || ownsHorizontalScroll(target)) return;
     if (window.getSelection()?.isCollapsed === false) return;

@@ -845,7 +845,11 @@ export async function startWeb(): Promise<void> {
           clients.delete(client);
           endRelay(client, true);
         });
-        send(client, { t: "hello", seq: hub.currentSeq(), epoch: EPOCH, version: RUNNING_VERSION });
+        // 首次 bootstrap 到连接建立之间也可能有授权发起或结算。只发可见请求的 ID 供页面核对。
+        const approvalIds = interactions.listPending()
+          .filter((i) => i.spec.kind === "approval" && canSeeKey(user, i.convKey))
+          .map((i) => i.id);
+        send(client, { t: "hello", seq: hub.currentSeq(), epoch: EPOCH, version: RUNNING_VERSION, approvalIds });
       });
     } catch (err) {
       console.error("[web] WebSocket 握手出错:", err);

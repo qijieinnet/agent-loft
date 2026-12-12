@@ -191,33 +191,18 @@
   .settings { flex-direction: column; }
   .settings-header { padding-block: env(safe-area-inset-top) 0; border: 0; }
   .settings-header .icon-btn { display: inline-flex; min-height: 44px; min-width: 44px; }
-  .settings-primary, .settings-secondary { display: flex; flex: none; align-items: stretch; }
-  .settings-primary { padding-inline: 12px; border-bottom: 1px solid var(--border); }
-  .settings-primary button { flex: 1; min-height: 44px; color: var(--fg-soft); }
-  .settings-primary [aria-pressed="true"] { color: var(--fg); font-weight: 700; position: relative; }
-  .settings-primary [aria-pressed="true"]::after { content: ""; position: absolute; bottom: 0; inset-inline: 30%; height: 2px; background: currentColor; }
-  .settings-secondary { align-self: flex-start; margin: 8px 12px 0; max-width: calc(100% - 24px); overflow-x: auto; overscroll-behavior-x: contain; background: var(--bg-hover); border-radius: 12px; padding: 3px; gap: 2px; }
-  .settings-secondary[hidden] { display: none; }
-  .settings-secondary button { flex: none; min-height: 44px; min-width: 44px; padding-inline: 12px; border-radius: 9px; font-size: 14px; }
-  .settings-secondary [aria-current="page"] { background: var(--fg); color: var(--bg); font-weight: 650; }
-  .settings-nav { display: none; flex: 1; border: 0; padding: 12px 16px; }
+  .settings-nav { display: none; flex: 1; border: 0; padding: 0 14px 12px; }
   .settings-view.searching .settings-nav { display: block; }
-  .settings-view.searching :is(.settings-body,.settings-primary,.settings-secondary) { display: none; }
-  .settings-nav-link { min-height: 44px; padding-inline: 12px; }
+  .settings-view.searching .settings-body { display: none; }
+  .settings-nav-link { min-height: 46px; padding-inline: 12px; font-size: 15px; }
   .settings-search input[type="search"] { min-height: 44px; font-size: 16px; }
-  .settings-body {
-    padding: 12px;
-  }
-  .engine-tabs {
-    flex-wrap: nowrap;
-    width: auto;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-  }
-  .engine-tabs::-webkit-scrollbar { display: none; }
-  .engine-tabs button {
-    min-height: 36px;
-    padding: 0 12px;
-  }
+  .settings-body { padding: 12px 16px 28px; }
+  .settings-tabs { gap: 0; }
+  .settings-tabs button { flex: auto; padding: 9px 4px; min-height: 44px; }
+  .settings-title-row { gap: 7px; }
+  .settings-title-row select { min-height: 40px; font-size: 16px; }
+  .settings-page-title { font-size: 20px; }
+  .settings-crumb { min-height: 36px; margin: -6px 0 8px; }
+  .settings-heading { margin-bottom: 16px; }
+  .settings-header { border-bottom: 1px solid var(--border); padding-inline: 8px; gap: 4px; }
 }

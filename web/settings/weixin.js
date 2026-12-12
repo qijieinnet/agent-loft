@@ -1,6 +1,7 @@
-// 设置 → 账号 → 微信：用微信扫码，把这个账号和微信 ClawBot 连起来。
+// 设置 → 连接与同步 → 微信：用微信扫码，把这个账号和微信 ClawBot 连起来。
 // 服务端在后台等扫码（见 channels/weixin/login.ts），这里每两秒取一次状态。
 import { fill, h, toast } from "../lib/dom.js";
+import { changeWeixinBinding } from "../lib/weixin-binding.js";
 import { api } from "../lib/api.js";
 import { confirmDialog, modal } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
@@ -27,8 +28,13 @@ const NOTES = [
   "消息会经过腾讯服务器。这是腾讯的实验性功能，它可能限制或停止服务，建议先用小号试。不要反复重新扫码，可能触发风控。",
 ];
 
-export function weixinLinkSection() {
+export async function weixinTab(page) {
   const box = h("div", { class: "section" });
+  page.append(box);
+  const refreshBinding = () => {
+    document.dispatchEvent(new Event("aim:weixin-binding"));
+    return load();
+  };
   const load = async () => {
     let data;
     try {
@@ -37,7 +43,7 @@ export function weixinLinkSection() {
       fill(box, h("h4", {}, "微信"), h("div", { class: "error-text" }, err.message));
       return;
     }
-    const scan = h("button", { class: data.linked ? "btn" : "btn accent", onclick: () => startLogin(load) }, data.linked ? "重新扫码" : "扫码连接微信");
+    const scan = h("button", { class: data.linked ? "btn" : "btn accent", onclick: () => startLogin(refreshBinding) }, data.linked ? "重新扫码" : "扫码连接微信");
     const rows = [];
     if (data.linked) {
       const rm = h("button", { class: "btn small danger" }, "断开");
@@ -53,7 +59,7 @@ export function weixinLinkSection() {
         try {
           await api("/api/account/weixin", { method: "DELETE" });
           toast("已断开");
-          void load();
+          void refreshBinding();
         } catch (err) {
           toast(err.message);
           rm.disabled = false;
@@ -87,14 +93,10 @@ export function weixinLinkSection() {
           botSelect.disabled = true;
           try {
             const picked = botChoices.find((b) => b.convKey === botSelect.value);
-            const result = await api("/api/account/weixin", {
-              method: "PATCH",
-              body: picked ? { botId: picked.botId, convKey: picked.convKey } : { botId: null },
-            });
-            toast(result.message);
-            await load();
+            await changeWeixinBinding(data, picked, refreshBinding);
           } catch (err) {
             toast(err.message);
+          } finally {
             botSelect.disabled = false;
             saveBot.disabled = botSelect.value === currentBotConv;
           }
@@ -102,7 +104,9 @@ export function weixinLinkSection() {
         const botHelp = data.boundBotId
           ? `当前微信消息会直接发往 Bot「${data.boundBotName ?? data.boundBotId}」。也可以在微信里发 /bot 切换其他 Bot 或发 /detach 退回普通微信对话。`
           : "绑定后，在微信 ClawBot 里发消息会直接进入该 Bot 的对话（复用其人设、记忆、状态本与定时任务）。也可以在微信里发 /bot 随时切换。";
-        rows.push(field("绑定 Bot（ClawBot 对话入口）", h("div", { class: "row weixin-expert-row" }, botSelect, saveBot), botHelp));
+        const binding = field("绑定 Bot（ClawBot 对话入口）", h("div", { class: "row weixin-expert-row" }, botSelect, saveBot), botHelp);
+        binding.dataset.section = "bot";
+        rows.push(binding);
         if (data.boundBotUnavailable) {
           rows.push(h("div", { class: "error-text" }, `当前绑定的 Bot「${data.boundBotName ?? data.boundBotId}」不可用：${data.boundBotUnavailable}`));
         }
@@ -132,16 +136,18 @@ export function weixinLinkSection() {
         : "切换会结束当前会话并开启新会话，之后的微信消息使用所选专家。也可以在微信里发 /expert 切换。";
       rows.push(field("微信使用的专家", h("div", { class: "row weixin-expert-row" }, expert, change), expertHelp));
     }
+    if (!data.linked || !rows.some(el => el.dataset.section === "bot")) box.dataset.section = "bot";
+    else delete box.dataset.section;
     fill(
       box,
       h("h4", {}, "微信", h("span", { class: "grow" }), scan),
       h("div", { class: "muted" }, "连接后可以在微信的 ClawBot 里和 agent 聊天。"),
-      h("ul", { class: "muted" }, NOTES.map((n) => h("li", {}, n))),
       rows,
+      h("details", { open: !data.linked }, h("summary", {}, "使用说明与限制"),
+        h("ul", { class: "muted" }, NOTES.map(n => h("li", {}, n)))),
     );
   };
-  void load();
-  return box;
+  await load();
 }
 
 async function startLogin(onDone) {

@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Agent Loft · 设置导航原型</title>
+<style>
+:root{color-scheme:light dark;--paper:#fff;--rail:#fafafa;--fg:#18181a;--sub:#626368;--line:#e5e5e7;--hover:#f1f1f2;--active:#eaeaec;}
+@media(prefers-color-scheme:dark){:root{--paper:#1e1e1f;--rail:#181819;--fg:#f2f2f2;--sub:#b7b7bd;--line:#3c3c40;--hover:#303032;--active:#343437;}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--fg);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+button,input,select{font:inherit;color:inherit;background:none;min-width:0;border:0}
+button,select{cursor:pointer}button{text-align:left;padding:0}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+svg{display:block;flex:none;width:18px;height:18px}
+h1,h2,h3,p{margin:0}small,.muted{color:var(--sub);font-size:13px}small{display:block}
+#shell{height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:248px minmax(0,1fr)}
+header{grid-column:1/-1;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 22px 10px}
+header strong{font-size:17px;letter-spacing:-.3px}header .brand{width:24px;height:24px}
+header .demo{font-size:12px;color:var(--sub);padding:2px 10px;border-left:1px solid var(--line)}
+#role{margin-left:auto;border:1px solid var(--line);border-radius:9px;font-size:13px;padding:6px;background:var(--paper)}
+#nav,main{overflow:auto;overscroll-behavior:contain;padding-bottom:env(safe-area-inset-bottom)}
+#nav{background:var(--rail);border-right:1px solid var(--line);padding-inline:14px}
+.search{position:sticky;top:0;padding:16px 0 6px;background:var(--rail);z-index:1}
+.search label{display:flex;align-items:center;gap:8px;background:var(--paper);padding:8px 11px;color:var(--sub);border:1px solid var(--line);border-radius:10px}
+.search input{flex:1;color:var(--fg);width:0;outline:0}.search label:focus-within{border-color:var(--fg)}
+#list{padding:0 0 18px}#list h2{font-size:12px;color:var(--sub);font-weight:550;margin:13px 10px 4px}
+#list button{display:flex;align-items:center;gap:11px;min-height:34px;width:100%;border-radius:8px;padding:6px 11px;margin:1px 0;overflow-wrap:anywhere}
+#list button[aria-current]{background:var(--active);font-weight:600}
+#list small{font-size:12px;margin-top:1px}
+#detail{width:min(100%,844px);padding:26px 40px 48px;margin:auto}
+#trail{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sub);margin-bottom:21px;flex-wrap:wrap}
+#trail button{display:flex;align-items:center;gap:4px;border-radius:5px;min-height:28px}
+#trail svg{width:15px}#trail .divider{opacity:.55}
+h1{font-size:27px;letter-spacing:-.7px;line-height:1.4;outline:0}
+.heading{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+.tag{display:inline-flex;align-items:center;background:var(--hover);color:var(--sub);border-radius:6px;padding:3px 8px;font-size:12px;font-weight:500}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--line);margin-bottom:22px}
+.tabs button{padding:10px 12px;border-bottom:2px solid transparent;margin-bottom:-1px;color:var(--sub)}
+.tabs button[aria-pressed=true]{font-weight:600;border-color:var(--fg);color:var(--fg)}
+.scope{display:flex;align-items:flex-start;gap:9px;color:var(--sub);margin:0 0 22px}
+.scope svg{margin-top:2px}
+h3{font-size:14px;font-weight:600;margin:26px 1px 9px}
+.card{border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.row{width:100%;display:flex;align-items:center;gap:12px;padding:16px 19px;scroll-margin:24px}
+.row+.row{border-top:1px solid var(--line)}
+.row .body{flex:1;min-width:0;overflow-wrap:anywhere}
+.row .value{display:flex;align-items:center;gap:6px;font-size:13px;max-width:40%;text-align:right;justify-content:flex-end;color:var(--sub);overflow-wrap:anywhere}
+.row b{font-size:15px;font-weight:550}.row small{margin-top:3px}
+.row .value svg{width:16px;height:16px}
+.row.jump:focus{outline:2px solid var(--fg);outline-offset:-3px;border-radius:10px}
+.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
+.actions button{padding:8px 14px;background:var(--fg);color:var(--paper);border-radius:9px;font-weight:550}
+.actions button+button{background:var(--hover);color:var(--fg)}
+#old{display:flex;gap:9px;align-items:baseline;color:var(--sub);font-size:12px;border-top:1px solid var(--line);margin-top:30px;padding-top:16px}
+#old span{flex:none}#empty{padding:16px 10px}
+#menu,#find{display:none}
+@media (hover:hover){#list button:hover,button.row:hover,#trail button:hover{background:var(--hover)}.tabs button:hover{color:var(--fg)}.actions button:hover{opacity:.8}}
+@media(max-width:940px){#detail{padding-inline:24px}#shell{grid-template-columns:220px minmax(0,1fr)}}
+@media(max-width:720px){
+ #shell{grid-template-columns:minmax(0,1fr)}
+ header{padding-inline:12px;gap:7px}header strong{font-size:16px}header .brand,header .more{display:none}header .demo{padding:0 6px}
+ #role{font-size:12px;padding:6px 2px}#menu,#find{display:grid;place-items:center;width:34px;min-height:38px}
+ #nav{display:none;border:0;padding-inline:18px}#shell.open #nav{display:block}#shell.open main{display:none}
+ #list button{min-height:46px}#list h2{margin-top:18px}#detail{padding:12px 16px 38px}
+ #trail{margin:0 0 16px}#trail button{min-height:38px}h1{font-size:24px}
+ .tabs{gap:0;margin-bottom:17px}.tabs button{flex:auto;text-align:center;padding:11px 6px}
+ .row{padding:14px;gap:9px}.row .value{font-size:12px;gap:1px}.row b{font-size:14px}
+ h3{margin-top:22px}.scope{font-size:13px}.actions button{min-height:44px}
+ .search input{font-size:16px}
+}
+</style>
+</head>
+<body>
+<div id="shell">
+<header>
+ <button id="menu" aria-label="设置目录" aria-expanded="false" aria-controls="nav"></button>
+ <svg class="brand" viewBox="-60 -60 120 120" aria-hidden="true"><g stroke-width="28" stroke-linecap="round"><path stroke="#ff7444" d="M0 -42V-17"/><path stroke="#ffb15b" d="M36 21L15 8.5"/><path stroke="#f65364" d="M-36 21L-15 8.5"/></g></svg>
+ <strong><span class="more">Agent Loft　</span>设置</strong>
+ <span class="demo"><span class="more">导航原型 · </span>示例数据</span>
+ <select id="role" aria-label="切换预览角色"><option value="admin">管理员视图</option><option value="member">成员视图</option></select>
+ <button id="find" aria-label="搜索设置"></button>
+</header>
+<nav id="nav" aria-label="设置目录">
+ <div class="search"><label><span id="lens"></span><input id="q" aria-label="搜索设置" type="search" autocomplete="off" placeholder="搜索设置和操作"></label></div>
+ <div id="list"></div>
+</nav>
+<main><div id="detail"></div></main>
+</div>
+<script>
+"use strict";
+const $=selector=>document.querySelector(selector);
+const paths={
+ menu:"M3 6h18M3 12h18M3 18h18",x:"M5 5l14 14M19 5L5 19",search:"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+ next:"m9 5 7 7-7 7",back:"m15 5-7 7 7 7",account:"M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-2a8 6 0 0 1 16 0v2",
+ notify:"M12 3c-4 0-6 3-6 7v3l-2 4h16l-2-4v-3c0-4-2-7-6-7Zm-2 17q2 3 4 0",
+ memory:"M5 4h15v16H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2 0v16m4-11h5m-5 4h3",
+ agents:"m10 4 2.5 6.5L19 13l-6.5 2.5L10 22l-2.5-6.5L1 13l6.5-2.5ZM19 2v6m-3-3h6",
+ skills:"M14 2 4 14h7l-1 8 10-12h-7z",mcp:"M8 3v5m8-5v5M5 8h14v2a7 7 0 0 1-7 7v4m0-4a7 7 0 0 1-7-7V8Z",
+ usage:"M4 20v-6m8 6V4m8 16V9",weixin:"M5 17a9 8 0 1 1 4 2L4 21zM8 11h.3m3.7 0h.3m3.7 0h.3",
+ feishu:"M3 10 21 3l-7 18-3-8-8-3Zm8 3L21 3",sync:"M20 5v5h-5m5 0A8 8 0 0 0 5 7M4 19v-5h5m-5 0a8 8 0 0 0 15 3",
+ users:"M12 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 20v-1a6 5 0 0 1 12 0v1M16 4a4 4 0 0 1 0 8m1 2a6 5 0 0 1 5 5v1",
+ sessions:"M12 2 4 5v6q0 7 8 11 8-4 8-11V5L12 2ZM8 12l3 3 5-6",remote:"M2 4h20v13H2ZM8 21h8m-4 0v-4M6 8l3 2-3 2",
+ network:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM2 12h20M12 2a16 16 0 0 1 0 20 16 16 0 0 1 0-20Z",
+ servers:"M3 3h18v7H3Zm0 11h18v7H3ZM7 6.5h1M7 17.5h1",service:"M3 12h5l3-8 3 16 3-8h4",
+ info:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v6m0-10v.4"
+};
+const icon=name=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="'+paths[name]+'"/></svg>';
+const groups=[
+ ["个人","account","notify","memory"],
+ ["智能体","agents","skills","mcp","usage"],
+ ["连接与同步","weixin","feishu","sync"],
+ ["实例管理","users","sessions","remote","network","servers","service"]
+];
+const titles={account:"账号与设备",notify:"通知",memory:"记忆与历史",agents:"专家与引擎",skills:"技能",mcp:"MCP",usage:"用量与额度",weixin:"微信",feishu:"飞书",sync:"跨实例同步",users:"成员与权限",sessions:"会话规则",remote:"终端与桌面",network:"网络访问",servers:"服务器切换",service:"服务维护"};
+const adminOnly=new Set([...groups[3].slice(1),"engine","commands","robots","polling"]);
+let admin=true, current="codex", stack=[], paired=false, syncing=false;
+const compact=matchMedia("(max-width:720px)");
+const tabs=[
+ [["codex","我的默认"],["engine","实例配置"],["commands","斜杠命令"]],
+ [["memory","记忆条目"],["prefs","偏好与历史"],["data","导入导出"]],
+ [["sync","实例通道"],["msync","记忆同步"],["notes","备忘录同步"]],
+ [["feishu","我的绑定"],["robots","机器人管理"]],
+ [["usage","用量统计"],["quota","侧栏额度"],["polling","额度查询"]]
+];
+const allowed=id=>admin||!adminOnly.has(id);
+const sectionOf=id=>tabs.find(set=>set.some(([key])=>key===id))||[];
+const groupOf=key=>groups.find(g=>g.includes(key))[0];
+const pages={};
+function page(id,nav,title,scope,note,old,keywords, ...blocks){
+ pages[id]={id,nav,title,scope,note,old,keywords,blocks};
+}
+const row=(name,help,value="",dest="",words="")=>({name,help,value,dest,words});
+const group=(name,...rows)=>({name,rows:rows.filter(Boolean)});
+function build(){
+ page("agents","agents","专家与引擎","我的账号","直接选要使用的专家。已启用的内置专家保留个人排序。","助手 › 专家"+(admin?"、对话 › 引擎与模型":""),"内置 自定义 共享 模型",
+ group("内置专家",
+ row("Codex","个人权限、技能与 MCP"+(admin?" · 实例配置与命令":""),"已启用","codex"),
+ row("Claude Code","按个人偏好加载工具","已启用","claude")),
+ group("自定义与共享",
+ row("代码审阅","自定义专家 · 使用 Codex","我的专家","custom"),
+ row("项目助手","共享专家 · 创建者维护角色和能力","我的工具","shared")),
+ admin&&group("未启用的引擎",row("pi、WorkBuddy、dsh、TRAE、Antigravity","启用前先检查安装和登录状态。","仅管理员","","模型服务商 API Key")));
+ page("codex","agents","Codex","内置专家","这些默认值只影响你的账号。已单独选择权限的对话保留原设置。","助手 › 专家 › Codex › 设置","个人默认 权限 默认权限 加载工具 技能 MCP 备忘录",
+ group("新对话",row("默认权限","未指定时沿用沙箱规则。自定义专家仍受自身权限上限约束。","跟随沙箱","","授权 询问")),
+ group("默认加载",
+ row("技能","自动包含以后启用的个人技能。","全部已启用","","默认加载"),
+ row("MCP 服务","只加载勾选的服务。","已指定 2 项","","工具"),
+ row("备忘录权限","工作笔记 · 沿用笔记库的默认权限。","只读","","笔记库")),
+ group("管理可用工具",row("技能库","安装、共享和配置变量。","","skills"),row("MCP 服务列表","添加服务或更新凭据。","","mcp")));
+ page("engine","agents","Codex","内置专家","仅管理员可改。这里的模型和运行环境会影响本实例的其他使用者。","对话 › 引擎与模型 › Codex","实例 引擎与模型 默认模型 模型 思考程度 配置 运行 环境 沙箱 权限 路径 可执行文件",
+ group("模型与思考",row("实例默认模型","对话或自定义专家有指定值时，优先用指定值。","引擎默认"),row("默认思考程度","可选项由模型决定。","跟随模型"),row("输入框可选模型","限制模型列表的显示范围。","全部显示")),
+ group("运行环境",row("引擎状态","启停会立即生效。","已启用"),row("安装与登录","检查 CLI 版本和登录状态。","正常"),row("运行路径与沙箱","Codex 可执行文件、CODEX_HOME 及沙箱。","workspace-write","","Codex 权限")),
+ group("相关规则",row("会话与授权","工作目录、闲置期限和授权等待时间。","","sessions")));
+ page("commands","agents","Codex","内置专家","这些命令适用于本实例的 Codex。保存时只提交当前引擎的命令列表。","对话 › 斜杠命令 › Codex","斜杠命令 提示词 顺序 快捷命令 同步",
+ group("命令列表",row("内置与自定义命令","设置顺序、显示状态和自定义提示词。","按引擎保存")),
+ group("发布到飞书",row("飞书指令面板","保存命令后自动同步。按机器人查看结果或重试。","查看状态","robots")));
+ page("claude","agents","Claude Code","内置专家","与 Codex 共用详情布局，各引擎只呈现适用的字段。","助手 › 专家 › Claude Code › 设置","默认权限 工具 技能 MCP",
+ group("我的默认",row("默认权限","新对话使用的授权方式。","逐次询问"),row("技能与 MCP","配置当前账号加载的工具。","我的账号")),
+ admin&&group("实例配置",row("引擎、模型与命令","安装包、默认模型和斜杠命令。","管理员"),row("总是允许名单","查看和撤销已放行的操作。","","sessions")));
+ page("custom","agents","代码审阅","自定义专家","角色定义和个人工具分别标注。共享后，每个人使用自己的工具。","助手 › 专家 › 编辑","自定义专家 模型 提示词 角色 能力",
+ group("专家设定",row("模型与提示词","模型未指定，沿用实例默认。","Codex"),row("能力上限","限制这个专家可以执行的操作。","读文件")),
+ group("我的工具",row("技能、MCP 与笔记库","单独选择这个专家可用的工具。","指定加载")));
+ page("shared","agents","项目助手","共享专家","创建者负责模型、人设和能力。你只能编辑自己的工具选择。","助手 › 专家 › 共享专家 › 我的工具","共享专家 我的工具 技能 MCP",
+ group("专家设定",row("角色与能力","由共享者维护。","仅查看")),
+ group("我的工具",row("技能与 MCP","未选中的工具不会加载。","已指定"),row("备忘录权限","按笔记库分别设置。","沿用库默认")));
+ page("skills","skills","技能","我的账号","这里管理可用技能。要指定某个专家加载哪些技能，请在该专家里选择。","助手 › 技能","技能库 我的技能 共享技能 安装 上传 技能包 变量",
+ group("技能来源",row("我的技能","新建、上传、启用、配置变量和共享。","3 项"),row("共享技能","安装或确认作者的新版本。","1 项"),admin&&row("本机技能","来自服务器上的技能目录。","管理员")),
+ group("谁可以用",row("Codex 的默认加载","返回专家详情调整技能范围。","跟随已启用","codex")));
+ page("mcp","mcp","MCP","我的账号","服务在这里添加。工具能否在对话中使用，还要看该专家的加载设置。","助手 › MCP","MCP 添加服务 凭据 调用前询问 共享 密钥",
+ group("服务和凭据",row("我的服务","管理地址、认证、共享和调用审批。","2 项"),row("共享给我的服务","使用自己的凭据。","1 项")),
+ group("在哪里加载",row("Codex 的默认加载","查看内置专家使用的服务。","已指定 2 项","codex"),row("自定义或共享专家","在对应专家的「我的工具」中选择。","","agents")));
+ page("account","account","账号与设备","我的账号","在这里管理登录身份和会话。推送订阅可在通知中单独管理。","个人 › 账号","改名 账号 登录 安全 改密码 下线 退出",
+ group("账号安全",row("账号名称与密码","修改登录名或密码。"),row("已登录的设备","查看、下线设备或退出当前登录。","2 台")),
+ group("相关设置",row("通知设备","选择接收推送的设备。","","notify")));
+ page("notify","notify","通知","我的账号","设备负责接收推送。Bot 和定时任务各自选择发送渠道。","个人 › 通知、Bot 设置 › 通知与记忆、定时任务 › 编辑","系统通知 推送 设备 安静时段 Bot 通知 渠道 定时任务",
+ group("设备推送",row("此设备","开启通知并测试推送。","已订阅"),row("已订阅设备","移除订阅不会下线登录设备。","1 台")),
+ group("提醒来自哪里",row("Bot 通知与安静时段","在对应 Bot 的「通知与记忆」中调整。","每个 Bot"),row("定时任务投递","在任务编辑页选择提醒条件和渠道。","每个任务")),
+ group("绑定消息渠道",row("微信","连接或更换绑定。","","weixin"),row("飞书","查看个人绑定。","","feishu")));
+ page("memory","memory","记忆与历史","我的账号","查看智能体记住的事。自我介绍、记忆开关和自动整理都在「偏好与历史」中。","个人 › 记忆","记住的事 归档 回收站 摘要 日志",
+ group("同步",row("记忆同步","与自己的其他实例同步记忆和聊天记录。",syncing?"已启用":"未启用","msync")),
+ group("管理内容",row("记住的事","搜索、新增、置顶、编辑和删除。","40 条"),row("归档与回收站","查看归档和恢复已删除的条目。"),row("改动记录与摘要","查看修改历史、撤销与对话摘要。")));
+ page("prefs","memory","记忆与历史","我的账号","这里决定智能体如何使用你的个人信息。","个人 › 记忆 › 记忆偏好","关于我 自我介绍 记忆开关 自动整理 聊天历史 整顿",
+ group("个人偏好",row("使用记忆","对话中参考记忆和自我介绍。","开启"),row("关于我","修改个人简介和回答偏好。"),row("参考以前的聊天","控制智能体能否检索过往记录。","开启")),
+ group("整理规则",row("自动整理与整顿","选择频率、模型和整理范围。","手动")));
+ page("data","memory","记忆与历史","我的账号","个人数据导出仅包含本账号的相应内容。","个人 › 记忆 › 个人数据导入导出","导入记忆 导出聊天记录 个人数据",
+ group("个人数据",row("导入或导出记忆","包含条目、摘要和改动记录。","JSON"),row("导出聊天记录","按句导出聊天历史。","JSONL")),
+ admin&&group("实例数据",row("数据库备份","在服务维护中备份整台实例。","","service")));
+ page("usage","usage","用量与额度",admin?"本实例":"我的账号","按日期查看 Token 用量和参考费用。订阅额度的显示方式可独立设置。","对话 › 用量","Token 成本 费用 用量统计",
+ group("统计范围",row(admin?"实例用量与参考费用":"我的用量与参考费用","按日、月、年汇总。","本月")));
+ page("quota","usage","用量与额度","当前浏览器","选择这个浏览器侧栏中常驻的额度。桌面端菜单栏由应用设置管理。","对话 › 用量 › 订阅额度查询","订阅额度 侧边栏 快捷显示",
+ group("侧栏快捷显示",row("Codex","选择要常驻的时间窗口。","5 小时、每周"),row("Claude Code","不常驻时仍可展开明细。","每周")));
+ page("polling","usage","用量与额度","本实例","额度查询开关影响整个实例。桌面客户端另有自己的刷新间隔。","对话 › 用量 › 订阅额度查询 › 账号额度","订阅额度 查询 刷新间隔",
+ group("查询策略",row("查询订阅额度","管理员可以统一关闭。","开启"),row("浏览器自动刷新","设置空闲时的查询间隔。","10 分钟")));
+ page("weixin","weixin","微信","我的账号","扫码连接后，先显示当前消息发往哪里。Bot 抽屉中的快捷绑定与这里共用同一项选择。","连接 › 微信、Bot 设置 › 通知与记忆","微信 Bot 绑定 ClawBot 扫码 解除 重连 切换专家",
+ group("账号连接",row("微信账号","扫码连接 ClawBot、重新连接或解除连接。","已连接")),
+ group("消息去向",row("绑定 Bot","当前直接发往这个 Bot 的指定对话。","示例助手"),row("普通对话使用的专家","解除 Bot 绑定后才会用到。","Codex · 备用")));
+ page("feishu","feishu","飞书","我的账号","将飞书私聊与你的 Agent Loft 账号关联。","连接 › 飞书","飞书 账号 生成绑定码 个人绑定",
+ group("账号绑定",row("生成绑定码","在飞书私聊中完成绑定。"),row("已绑定的飞书账号","查看或解除本人绑定。","1 个")));
+ page("robots","feishu","飞书","本实例","管理员管理飞书应用和配对。频道绑定的群聊仍在频道内选择。","连接 › 飞书 › 机器人管理","飞书机器人 Lark 配对请求 指令面板 同步状态 默认专家 绑定 Bot 飞书群",
+ group("机器人管理",row("应用连接","扫码创建或手动配置。","1 个"),row("可用专家与默认专家","按机器人选择。","Codex"),row("专属 Bot","选择私聊是否直达指定 Bot。","未绑定"),row("配对请求与用户","查看待批准请求和已配对的人。","0 待处理")),
+ group("指令面板",row("指令同步","查看各机器人同步状态，或回到对应引擎修改命令。","Codex 命令","commands")));
+ page("sync","sync","跨实例同步","我的账号","通道只需配对一次。记忆和备忘录分别授权，分别开启同步。","连接 › 实例互联","通道 连接实例 实例互联 配对码 令牌 Cloudflare Access 授权",
+ group("本机连接其他实例",row(paired?"示例中转":"尚未添加通道",paired?"已授权记忆和备忘录同步。":"填写中转地址和配对码，再测试连接。",paired?"已配对":"未配对")),
+ group("允许其他实例连入",row("生成配对码","先在相应同步页开启中转，再授权可用的能力。"),row("已配对的实例","管理授权和撤销通道。","0 台")));
+ page("msync","sync","跨实例同步","我的账号","记忆同步使用一条中转通道。通道配对完成后，仍需单独开启同步。","个人 › 记忆 › 跨实例同步","记忆同步 跨实例同步 记忆中转 记忆冲突",
+ group("记忆与聊天记录",row("中转通道",paired?"查看或调整已配对的通道。":"先配对，返回后继续。",paired?"示例中转":"去配对","sync"),row("同步状态",syncing?"最近一次同步完成，暂无冲突。":"开启后可检查进度和处理并发修改。",syncing?"已启用":"未启用")),
+ group("其他操作",row("本机作为中转","接收其他实例的同步请求。",syncing?"已使用客户端模式":"未启用"),row("管理个人记忆","返回记忆条目与偏好。","","memory")));
+ page("notes","sync","跨实例同步","我的账号","每个本地库独立选择一条通道。WebDAV 和 S3 使用原存储。","个人 › 备忘录同步、备忘录 › 管理当前库 › 跨设备同步","备忘录同步 本地库 同步范围 冲突 笔记库 中转",
+ group("同步范围",row("可用通道","返回通道页查看授权。",paired?"示例中转":"去配对","sync"),row("选择笔记库","确认前分别预览上传、下载和双向同步范围。",paired?"待选择":"等待配对"),row("进度与冲突","按库处理同步冲突。","未同步")),
+ group("本机作为中转",row("中转范围","选择允许参与同步的本地库。","未启用")));
+ page("users","users","成员与权限","本实例","按成员管理访问权。终端和桌面还受实例总开关控制。","管理 › 成员","用户 成员 管理员 角色 授权 登录设备 远程控制 Git 工作区",
+ group("成员管理",row("账号与设备","新增、停用、改角色或管理登录设备。"),row("资源使用权限","内置引擎、共享专家和服务器切换。"),row("工作区与 Git","工作区文件与 Git 远程操作分别授权。"),row("远程控制","按人开通。查看终端、桌面的实例开关。","查看总开关","remote")));
+ page("sessions","sessions","会话规则","本实例","全局会话策略在这里维护。每个引擎自己的默认权限在专家详情中。","对话 › 会话规则","会话规则 工作目录 闲置 授权等待时间 超时 白名单 Claude 总是允许",
+ group("会话与授权",row("默认工作目录","会话使用的工作区根目录。"),row("闲置期限","多久后自动开新会话。"),row("授权等待时间","无人处理时的等待时长。"),row("Claude 总是允许名单","管理已经批准的操作。")));
+ page("remote","remote","终端与桌面","本实例","这里决定服务是否可用。具体成员能否使用由成员权限控制。","连接 › 终端与桌面","远程控制 终端 桌面 VNC 屏幕共享",
+ group("远程控制",row("网页终端","控制入口和后台保留时间。","已启用"),row("远程桌面","配置桌面来源与连接方式。","未启用"),row("允许使用的成员","查看成员授权。","","users")));
+ page("network","network","网络访问","本实例","配置其他设备如何访问本服务。","连接 › 网络访问","网络访问 改端口 监听地址 局域网",
+ group("监听设置",row("允许局域网访问","决定是否仅监听本机。","关闭"),row("监听端口","变更后需要检查反向代理目标。","8800")));
+ page("servers","servers","服务器切换","本实例","管理工作台左上角的服务器列表和页面嵌入。这里的授权不涉及数据同步。","连接 › 服务器切换","多服务器 切换服务器 允许被嵌入 iframe",
+ group("工作台",row("服务器列表","维护名称、图标和其他服务器地址。"),row("允许被嵌入","哪些工作台能显示本机页面。")),
+ group("相关功能",row("跨实例同步","配对传输记忆和备忘录的通道。","","sync")));
+ page("service","service","服务维护","本实例","这里维护 Agent Loft 服务本身。各引擎的版本在对应引擎里管理。","管理 › 服务维护","服务状态 系统 重启 升级 检查更新 数据库备份",
+ group("服务端",row("运行状态与版本","检查更新、升级或重启服务。"),row("数据库备份","查看最近备份与发起整库备份。")),
+ group("相关功能",row("引擎安装与更新","在内置专家的实例配置中查看。","","agents")));
+}
+const byId=id=>pages[id];
+function navigate(id,save=true,focusIndex=-1){
+ if(!allowed(id)||!byId(id))return;
+ if(save&&id!==current)stack.push([current,$("main").scrollTop]);
+ current=id;
+ $("#q").value="";menu(false);render();$("main").scrollTop=0;
+ const target=focusIndex>=0?document.querySelectorAll(".row")[focusIndex]:null;
+ if(target){target.classList.add("jump");target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:"center"})}
+ else $("h1").focus({preventScroll:true});
+}
+function back(){
+ if(!stack.length){if(byId(current).nav!==current)navigate(byId(current).nav,false);else if(compact.matches)menu(true);return}
+ const [id,pos]=stack.pop();navigate(id,false);$("main").scrollTop=pos;
+}
+function menu(on){
+ $("#shell").classList.toggle("open",on);
+ $("#menu").setAttribute("aria-expanded",String(on));
+ $("#menu").innerHTML=icon(on?"x":"menu");
+}
+function button(id,label,detail="",index=-1){
+ return '<button data-id="'+id+'" data-index="'+index+'"'+(!detail&&byId(current).nav===id?' aria-current="page"':'')+'>'+icon(byId(id).nav)+'<span>'+label+(detail?'<small>'+detail+'</small>':'')+'</span></button>';
+}
+function rowsOf(p){return p.blocks.filter(Boolean).flatMap(g=>g.rows)}
+function directory(){
+ const q=$("#q").value.trim().toLowerCase();
+ const words=q.match(/[a-z0-9]+|[\u3400-\u9fff]+|[^\sa-z0-9\u3400-\u9fff]+/g);
+ let html="";
+ if(!q){
+   for(const [name,...ids] of groups){
+     const items=ids.filter(allowed);
+     if(items.length)html+='<h2>'+name+'</h2>'+items.map(id=>button(id,titles[id])).join("");
+   }
+ }else{
+   const found=new Map();
+   for(const p of Object.values(pages).filter(p=>allowed(p.id))){
+     const tab=sectionOf(p.id).find(([id])=>id===p.id)?.[1]||"";
+     const title=[p.title,tab].filter(Boolean).join(" · ");
+     const lead=[title,p.keywords,titles[p.nav]].join(" ").toLowerCase();
+     const rows=rowsOf(p);
+     const hit=words.every(w=>lead.includes(w));
+     const headingHit=words.every(w=>title.toLowerCase().includes(w));
+     const ix=headingHit?-1:rows.findIndex(r=>words.every(w=>(title+" "+r.name+" "+r.words).toLowerCase().includes(w)));
+     if(!hit&&ix<0)continue;
+     const label=ix<0?title:rows[ix].name;
+     const detail=label===title?groupOf(p.nav)+" › "+p.scope:title;
+     const id=rows[ix]?.dest||p.id;
+     if(!allowed(id))continue;
+     const score=Number(q===p.title.toLowerCase()&&p.id===p.nav)*100+Number(tab===q)*90+
+       Number(headingHit)*30+Number(p.nav===p.id)*2+Number(ix>=0)*10+Number(hit)*5-Number(id!==p.id)*12;
+     if(!found.has(id)||found.get(id).score<score)
+       found.set(id,{score,html:button(id,label,detail,id===p.id?ix:-1)});
+   }
+   const hits=[...found.values()].sort((a,b)=>b.score-a.score);
+   html=hits.length?'<h2>找到 '+hits.length+' 项</h2>'+hits.map(x=>x.html).join(""):'<p class="muted" id="empty">没有匹配项。试试「默认权限」或「记忆同步」。</p>';
+ }
+ $("#list").innerHTML=html;$("#nav").scrollTop=0;
+}
+function render(){
+ build();directory();
+ const p=byId(current);
+ const tabset=sectionOf(current).filter(([id])=>allowed(id));
+ const prev=stack.at(-1)?.[0];
+ const heading=prev||p.nav!==p.id?'<button id="back">'+icon("back")+'返回</button><span class="divider">/</span>':"";
+ const parent=p.nav!==p.id?'<span class="divider">/</span><button data-id="'+p.nav+'">'+titles[p.nav]+'</button>':"";
+ const tabbar=tabset.length>1?'<nav class="tabs" aria-label="当前项目">'+tabset.map(([id,n])=>'<button data-id="'+id+'" aria-pressed="'+(id===p.id)+'">'+n+'</button>').join("")+'</nav>':"";
+ const blocks=p.blocks.filter(Boolean).map(g=>'<section><h3>'+g.name+'</h3><div class="card">'+g.rows.map(r=>{
+ const link=r.dest&&allowed(r.dest),tag=link?"button":"div";
+ return '<'+tag+' class="row"'+(link?' data-id="'+r.dest+'"':'')+'><span class="body"><b>'+r.name+'</b><small>'+r.help+'</small></span><span class="value">'+r.value+(link?icon("next"):"")+'</span></'+tag+'>';
+ }).join("")+'</div></section>').join("");
+ let actions="";
+ if(current==="sync"&&!paired)actions='<button id="pair">模拟完成配对</button>';
+ if(current==="sync"&&paired)actions='<button data-id="msync">继续设置记忆同步</button><button data-id="notes">选择备忘录范围</button>';
+ if(current==="msync"&&paired&&!syncing)actions='<button id="start">模拟开启记忆同步</button>';
+ if(current==="msync"&&syncing)actions='<button id="reset">重置演示</button>';
+ $("#detail").innerHTML='<div id="trail">'+heading+groupOf(p.nav)+parent+'</div><div class="heading"><h1 tabindex="-1">'+p.title+'</h1><span class="tag">'+p.scope+'</span></div>'+tabbar+
+ '<div class="scope">'+icon("info")+'<span>'+p.note+'</span></div>'+blocks+(actions?'<div class="actions">'+actions+'</div>':'')+
+ '<div id="old"><span>原入口</span><div>'+p.old+'</div></div>';
+ if($("#back"))$("#back").onclick=back;
+ if($("#pair"))$("#pair").onclick=()=>{paired=true;if(["msync","notes"].includes(prev))back();else render()};
+ if($("#start"))$("#start").onclick=()=>{syncing=true;render()};
+ if($("#reset"))$("#reset").onclick=()=>{syncing=false;paired=false;render()};
+ if(!compact.matches)$("#list [aria-current]")?.scrollIntoView({block:"nearest"});
+}
+$("#lens").innerHTML=icon("search");$("#find").innerHTML=icon("search");
+$("#menu").onclick=()=>menu(!$("#shell").classList.contains("open"));
+$("#find").onclick=()=>{menu(true);$("#q").focus()};
+$("#role").onchange=e=>{
+ admin=e.target.value==="admin";stack=[];
+ navigate(allowed(current)?current:({engine:"codex",commands:"codex",polling:"quota",robots:"feishu"}[current]||"agents"),false);
+};
+$("#shell").addEventListener("click",e=>{
+ const target=e.target.closest("button[data-id]");
+ if(target)navigate(target.dataset.id,true,Number(target.dataset.index??-1));
+});
+$("#q").oninput=directory;
+$("#q").onkeydown=e=>{
+ if(e.isComposing)return;
+ if(e.key==="Enter")$("#list button")?.click();
+ if(e.key==="ArrowDown"){e.preventDefault();$("#list button")?.focus()}
+};
+document.addEventListener("keydown",e=>{
+ if(e.key!== "Escape"||e.isComposing)return;
+ if($("#q").value){$("#q").value="";directory()}
+ else if($("#shell").classList.contains("open")){menu(false);$("#menu").focus()}
+ else back();
+});
+compact.addEventListener("change",()=>menu(false));
+menu(false);render();
+</script>
+</body></html>

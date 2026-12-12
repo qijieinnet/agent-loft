@@ -280,7 +280,7 @@ function guard(id: string, args: Record<string, unknown>): string | undefined {
     return "共享 Bot 房间里只能修改本 Bot 的共享记忆，不能动个人记忆。";
   }
   if (item && isProtected(item) && args.user_requested !== true) {
-    return `这条是用户自己加的或者明确要求记的，受保护（${item.text}）。只有用户在当前对话里明确要求时才能改，那样要带 user_requested: true；否则告诉用户可以到设置 → 个人 → 记忆里改。`;
+    return `这条是用户自己加的或者明确要求记的，受保护（${item.text}）。只有用户在当前对话里明确要求时才能改，那样要带 user_requested: true；否则告诉用户可以到设置 → 个人 → 记忆与历史里改。`;
   }
   return undefined;
 }

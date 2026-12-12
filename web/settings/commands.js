@@ -3,8 +3,8 @@ import { ui } from "../state.js";
 import { api } from "../lib/api.js";
 import { agentLabel } from "../views/sidebar.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
-import { clearCommandCache, commandUsage, currentAgentId, oneLine, preloadCommands } from "../views/slash.js";
-import { field, hasDirty, markClean, markDirty, saveButton, saveConfig } from "./common.js";
+import { clearCommandCache, commandUsage, oneLine, preloadCommands } from "../views/slash.js";
+import { field, markDirty, saveButton, saveConfig } from "./common.js";
 
 /**
  * 默认模型 + 默认思考程度的联动下拉框。
@@ -135,15 +135,11 @@ function customDialog({ agent, entry, taken }, onSave) {
  * 管理员可以增删改自定义提示词，与排序统一保存。
  * 保存后服务端会同步到飞书机器人的指令面板，同步状态在「飞书」页里看。
  */
-export function commandsTab(cfg, page) {
-  const agentIds = Object.keys(cfg.agents);
-  let agent = currentAgentId();
-  if (!agentIds.includes(agent)) agent = agentIds[0];
+export async function commandsTab(cfg, page, agent) {
   let list = [];
   let filter = "";
   let dragFrom = -1;
 
-  const tabs = h("div", { class: "row" });
   const search = h("input", {
     class: "input",
     "data-nodirty": "",
@@ -162,18 +158,6 @@ export function commandsTab(cfg, page) {
     renderList();
     markDirty(form);
   };
-
-  const renderTabs = () =>
-    fill(
-      tabs,
-      ...agentIds.map((id) =>
-        h(
-          "button",
-          { class: `btn small${id === agent ? " primary" : ""}`, onclick: () => void switchAgent(id) },
-          agentLabel(id),
-        ),
-      ),
-    );
 
   const renderList = () => {
     const rows = list
@@ -281,25 +265,10 @@ export function commandsTab(cfg, page) {
     if (sure) stage(list.filter((x) => x !== c));
   };
 
-  /** 换一个 agent 的表：这张表还有没保存的改动就先问 */
-  const switchAgent = async (id) => {
-    if (id === agent) return;
-    if (
-      hasDirty(page) &&
-      !(await confirmDialog({ title: "命令还没保存", message: `${agentLabel(agent)} 的命令改动还没保存，切过去就不保存了。`, confirmText: "不保存", danger: true }))
-    )
-      return;
-    markClean(form);
-    void load(id);
-  };
-
-  async function load(id) {
-    agent = id;
-    renderTabs();
+  async function load() {
     fill(listBox, h("span", { class: "spinner" }));
     try {
-      const data = await api(`/api/agents/${id}/commands`);
-      if (id !== agent) return;
+      const data = await api(`/api/agents/${agent}/commands`);
       list = data.commands;
       renderList();
     } catch (err) {
@@ -316,8 +285,7 @@ export function commandsTab(cfg, page) {
       { class: "muted" },
       "在输入框里打「/」时弹出的命令，按这里的顺序排列；保存后会自动同步到飞书机器人的指令面板（同步状态在「飞书」里看）。取消勾选的不会出现在列表里，但照样可以手动输入。带 agent 名标记的是 agent 自己的命令（skills 等），默认不勾选，需要的话勾上并保存；它们会原样转给 agent。",
     ),
-    h("button", { class: "btn small", onclick: () => ui.settings.selectTab("feishu/slash") }, "查看飞书同步状态"),
-    tabs,
+    h("button", { class: "btn small", onclick: () => ui.settings.follow("feishu/slash") }, "查看飞书同步状态"),
     h("div", { class: "row cmd-tools" }, search, h("button", { class: "btn", onclick: () => addCustom() }, icon("plus"), "添加命令")),
     listBox,
     h(
@@ -346,5 +314,5 @@ export function commandsTab(cfg, page) {
     ),
   );
   page.append(form);
-  void load(agent);
+  await load();
 }

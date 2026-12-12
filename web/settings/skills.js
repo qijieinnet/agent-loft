@@ -1,4 +1,5 @@
 import { fill, h, icon, starsLoader, toast } from "../lib/dom.js";
+import { settingsLink } from "./common.js";
 import { api } from "../lib/api.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
@@ -73,11 +74,12 @@ function render() {
       h(
         "p",
         { class: "skill-note" },
-        "技能是一份写给 agent 的做事方法（SKILL.md），可以带脚本和资料，Claude 和 Codex 都能用。自己建的技能可共享给指定用户或所有人；别人共享的技能安装后可用，变量由每个人自己填写。内置专家默认使用你启用的技能，自定义专家只用它选中的（设置 → 助手 → 专家）。",
+        "技能是一份写给 agent 的做事方法（SKILL.md），可以带脚本和资料，Claude 和 Codex 都能用。自己建的技能可共享给指定用户或所有人；别人共享的技能安装后可用，变量由每个人自己填写。内置专家默认使用你启用的技能，自定义专家只用它选中的（设置 → 智能体 → 专家与引擎）。",
       ),
       h(
         "div",
         { class: "skill-head-btns" },
+        settingsLink("experts", "选择加载的专家"),
         h("button", { class: "btn", "data-section": "upload", onclick: () => pickUpload() }, "上传"),
         h("button", { class: "btn primary", onclick: () => openEditor() }, icon("plus"), "新建"),
       ),

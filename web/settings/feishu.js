@@ -1,7 +1,7 @@
 import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
-import { S } from "../state.js";
+import { S, ui } from "../state.js";
 import { confirmDialog, modal } from "../lib/overlay.js";
 import { field, markDirty, saveButton, saveConfig } from "./common.js";
 
@@ -386,7 +386,11 @@ export async function feishuTab(cfg, page) {
         "div",
         { class: "section" },
         h("h4", {}, "指令面板", h("span", { class: "grow" }), syncBtn),
-        h("div", { class: "muted" }, "飞书输入框打「/」看到的指令，内容和顺序跟着 Agent →「命令」里的设置走。面板是每个机器人一份：默认 agent 的命令在前，其它 agent 的命令接在后面。启动时、保存命令设置后、以及每 6 小时会自动同步。"),
+        h("div", { class: "muted" }, "飞书输入框打「/」看到的指令来自「专家与引擎 → 斜杠命令」。面板是每个机器人一份：默认 agent 的命令在前，其它 agent 的命令接在后面。启动时、保存命令设置后、以及每 6 小时会自动同步。"),
+        h("div", { class: "settings-related" }, h("button", { class: "btn small", onclick: () => {
+          if (ui.settings.source()?.startsWith("commands/")) void ui.settings.goBack();
+          else void ui.settings.follow("commands");
+        } }, "编辑斜杠命令")),
         list,
       ),
     );

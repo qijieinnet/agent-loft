@@ -164,7 +164,7 @@ export async function vncLogin(r: ByteReader, write: (b: Buffer) => void, creds:
     return version.trim();
   }
   if (types.includes(TYPE_ARD)) {
-    throw new VncAuthError("这个 VNC 服务要用户名登录（macOS 屏幕共享没开 VNC 密码）：在 设置 → 远程控制 里填上 Mac 的用户名和登录密码");
+    throw new VncAuthError("这个 VNC 服务要用户名登录（macOS 屏幕共享没开 VNC 密码）：在 设置 → 实例管理 → 终端与桌面 里填上 Mac 的用户名和登录密码");
   }
   throw new VncAuthError(`VNC 服务要的认证方式都不支持（${types.join("、")}）`);
 }

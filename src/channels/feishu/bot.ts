@@ -401,7 +401,7 @@ export class FeishuBot {
     }
     const viewer = this.viewerOf(feishuKey);
     if (!viewer || linkedUser(this.cfg.id, sender.openId)?.id !== viewer.id) {
-      await this.client.sendCard(chatId, replyCard("请先在 Web「设置 → 连接 → 飞书」生成绑定码，并在本私聊发送 `/bind 绑定码` 完成账号绑定。"));
+      await this.client.sendCard(chatId, replyCard("请先在 Web「设置 → 连接与同步 → 飞书 → 我的绑定」生成绑定码，并在本私聊发送 `/bind 绑定码` 完成账号绑定。"));
       return;
     }
     const list = listBotsForUser(viewer.id);
@@ -766,7 +766,7 @@ export class FeishuBot {
 
     const allowed = this.allowedAgents();
     if (allowed.length === 0 && feishuCommandOf(text)?.kind !== "bind") {
-      await this.client.sendText(chatId, "这个机器人没有可用的专家。所选专家可能已取消共享、删除，或引擎已停用；请在设置 → 连接 → 飞书 → 机器人管理中重新选择。");
+      await this.client.sendText(chatId, "这个机器人没有可用的专家。所选专家可能已取消共享、删除，或引擎已停用；请在设置 → 连接与同步 → 飞书 → 机器人管理中重新选择。");
       return;
     }
 
@@ -832,7 +832,7 @@ export class FeishuBot {
     if (p2p && this.cfg.boundBotId && !this.attachedWeb(ownKey)) {
       const viewer = this.viewerOf(ownKey);
       if (!viewer || linkedUser(this.cfg.id, operator)?.id !== viewer.id) {
-        await this.client.sendCard(chatId, replyCard("这个飞书机器人已设为专属 Bot 入口，请先在 Web「设置 → 连接 → 飞书」生成绑定码，并在本私聊发送 `/bind 绑定码` 绑定你的账号。"));
+        await this.client.sendCard(chatId, replyCard("这个飞书机器人已设为专属 Bot 入口，请先在 Web「设置 → 连接与同步 → 飞书 → 我的绑定」生成绑定码，并在本私聊发送 `/bind 绑定码` 绑定你的账号。"));
         return;
       }
       const bound = getBotForUser(viewer.id, this.cfg.boundBotId);
@@ -882,7 +882,7 @@ export class FeishuBot {
     }
 
     if (noExpert) {
-      await this.client.sendText(chatId, p2p ? "这个机器人使用共享专家。请先在网页「设置 → 连接 → 飞书账号」生成绑定码，再私聊发送 /bind 绑定码，即可使用你自己的记忆和工具。" : "这个机器人只选择了共享专家，请在私聊中绑定你自己的账号后使用。");
+      await this.client.sendText(chatId, p2p ? "这个机器人使用共享专家。请先在网页「设置 → 连接与同步 → 飞书 → 我的绑定」生成绑定码，再私聊发送 /bind 绑定码，即可使用你自己的记忆和工具。" : "这个机器人只选择了共享专家，请在私聊中绑定你自己的账号后使用。");
       return;
     }
 
@@ -981,7 +981,7 @@ export class FeishuBot {
       "",
       "从现在起这个私聊是你的个人会话：用你的记忆，`/sessions` 只列你的会话，`/web` 只能接上你自己的 Web 会话。群聊不受影响。",
       "",
-      "在 Web 的「设置 → 连接 → 飞书」里可以随时解除绑定。",
+      "在 Web 的「设置 → 连接与同步 → 飞书 → 我的绑定」里可以随时解除绑定。",
     ].join("\n");
   }
 

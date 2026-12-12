@@ -2,7 +2,7 @@ import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
-import { field, markDirty, saveButton } from "./common.js";
+import { field, markDirty, saveButton, settingsLink } from "./common.js";
 import { deviceList } from "./security.js";
 
 /** null 沿用全部；指定列表可以全部取消，新增资源不会自动加入。 */
@@ -224,6 +224,7 @@ export async function usersTab(page) {
       { class: "error-text" },
       "注意：账号不是安全隔离。所有 agent 都以服务器上的同一个系统用户运行，任何用户都能让 agent 读到这台机器上的文件（包括别人的对话记录和配置里的密钥），用的也是同一个 Claude / Codex 订阅。只把账号给你信任的人。",
     ),
+    h("div", { class: "settings-related" }, settingsLink("remote", "终端与桌面总开关")),
     data.users.map((u) => {
       const self = u.id === data.me;
       const extra = h("div");
@@ -274,7 +275,7 @@ export async function usersTab(page) {
     fill(
       addBox,
       field("用户名", name),
-      field("密码", pw, "告诉对方，让他登录后在 设置 →「账号与安全」里自己改掉"),
+      field("密码", pw, "告诉对方，让他登录后在 设置 → 个人 → 账号与设备里自己改掉"),
       field("角色", role, "成员只能用自己的对话；管理员能改所有设置、管理用户"),
       memberOptions,
       h(

@@ -237,6 +237,16 @@ function markGone(ix) {
   upsertInteraction({ ...ix, settled: { settlement: "gone", by: "已在别处处理或已失效", at: Date.now() } });
 }
 
+/** 补上首屏快照和 WebSocket 握手之间漏掉的变化，正常打开页面不用再拉一遍。 */
+function approvalsChanged(ids) {
+  if (!ids) return false;
+  const live = new Set(ids);
+  for (const ix of S.pending.values()) {
+    if (ix.spec?.kind === "approval" && !ix.settled && !live.delete(ix.id)) return true;
+  }
+  return live.size > 0;
+}
+
 function onWsMessage(msg) {
   switch (msg.t) {
     case "hello": {
@@ -255,7 +265,7 @@ function onWsMessage(msg) {
         WS.subscribe(S.current, S.seq.get(S.current) ?? 0);
       }
       resubscribeActiveChannel();
-      if (WS.hellos > 1 || restarted) void resync();
+      if (WS.hellos > 1 || restarted || approvalsChanged(msg.approvalIds)) void resync();
       return;
     }
     case "ack": {

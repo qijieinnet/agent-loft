@@ -1,16 +1,15 @@
-import { agentIcon, fill, h, icon, toast } from "../lib/dom.js";
+import { fill, h, icon, toast } from "../lib/dom.js";
 import { enginePackagesSection } from "./engine-packages.js";
 import { api } from "../lib/api.js";
 import { copyText } from "../lib/markdown.js";
 import { compactQuotaSettings } from "../views/quota.js";
-import { desktopQuota, isAdmin, S, ui } from "../state.js";
+import { desktopQuota, S, ui } from "../state.js";
 import { defaultEntryName, usableAgents } from "../views/topbar.js";
 import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
+import { engineLabels } from "./tabs.js";
 
-const ENGINE_LABEL = { pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code", workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）", trae: "TRAE 企业版" };
-const ENGINES = Object.keys(ENGINE_LABEL);
 const WORKBUDDY_SITES = [
   ["workbuddy", "WorkBuddy（www.workbuddy.cn，用本机的 WorkBuddy 桌面版）"],
   ["internal", "CodeBuddy 国内版（copilot.tencent.com）"],
@@ -19,7 +18,7 @@ const WORKBUDDY_SITES = [
 ];
 
 /**
- * 设置 → Agent：勾选哪些模型出现在输入框的模型列表里。
+ * 实例配置：勾选哪些模型出现在输入框的模型列表里。
  * 全部勾上存成空数组 = 「全部显示」，以后 agent 新增的模型也会自动出现；
  * 只勾了一部分就只显示这些。一个都不勾不允许保存。
  */
@@ -241,42 +240,13 @@ function workbuddyLoginButton(after) {
   return h("div", {}, btn, status);
 }
 
-function engineTabs(engines, selected) {
-  const tabs = engines.map((id, index) => h("button", {
-    type: "button", role: "tab", id: "engine-tab-" + id,
-    "aria-selected": String(id === selected), tabindex: id === selected ? 0 : -1,
-    // 只有当前标签暴露章节锚点，其他引擎仍须经过设置路由的未保存检查。
-    "data-section": id === selected ? id : null,
-    onclick: () => { if (id !== selected) void ui.settings.selectTab("engines/" + id); },
-    onkeydown: event => {
-      const next = { ArrowLeft: (index - 1 + tabs.length) % tabs.length, ArrowRight: (index + 1) % tabs.length,
-        Home: 0, End: tabs.length - 1 }[event.key];
-      if (next === undefined) return;
-      event.preventDefault();
-      tabs[next].focus();
-    },
-  }, agentIcon(id), ENGINE_LABEL[id]));
-  return h("div", { class: "engine-tabs", role: "tablist", "aria-label": "选择引擎",
-    onfocusin: event => { for (const tab of tabs) tab.tabIndex = tab === event.target ? 0 : -1; },
-    onfocusout: event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) {
-        for (const tab of tabs) tab.tabIndex = tab.ariaSelected === "true" ? 0 : -1;
-      }
-    },
-  }, tabs);
-}
-
-/** 设置 → Agent（管理员）：运行环境、启用、引擎自己的配置、输入框可选模型。默认权限和工具在内置专家的个人设置 */
+/** 引擎选择和离开前的检查由设置路由统一处理。 */
 export function agentsTab(cfg, page, section) {
-  const engines = ENGINES.filter(id => cfg.agents?.[id]);
-  const requested = section?.split("-")[0];
-  const engine = engines.includes(requested) ? requested : engines[0];
-  if (!engine) { page.append(h("p", { class: "muted" }, "没有可配置的引擎")); return; }
-  const tabs = engineTabs(engines, engine);
-  const panel = h("div", { class: "settings-stack", role: "tabpanel", "aria-labelledby": "engine-tab-" + engine });
-  page.append(tabs, panel);
-  tabs.querySelector('[aria-selected="true"]').scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
-  const label = ENGINE_LABEL[engine];
+  const engine = section.split("-")[0];
+  if (!cfg.agents?.[engine]) { page.append(h("p", { class: "muted" }, "没有可配置的引擎")); return; }
+  const label = engineLabels[engine];
+  const panel = h("div", { class: "settings-stack", role: "region", "aria-label": label });
+  page.append(panel);
   const options = h("div", { class: "settings-stack", id: "engine-options-" + engine });
   const fields = h("div", { class: "agent-config", id: "engine-fields-" + engine });
   const form = h("div", { class: "section", "data-agent": engine, "data-form": "" }, fields);
@@ -285,7 +255,8 @@ export function agentsTab(cfg, page, section) {
   const control = "switch" in HTMLInputElement.prototype ? on
     : h("span", { class: "switch" }, on, h("span", { class: "slider", "aria-hidden": "true" }));
   panel.append(h("div", { class: "section engine-enable" },
-    h("label", {}, "启用此引擎", control)), options, form);
+    h("label", {}, "启用此引擎", control),
+    h("p", { class: "settings-note" }, "启停立即生效。模型和运行设置分别保存。")), options, form);
 
   let editor;
   function sync() {
@@ -298,7 +269,7 @@ export function agentsTab(cfg, page, section) {
     try {
       if (engine !== "trae") sync();
       if (enabled && editor?.health.packages && !(await editor.health.packages.prepareEnable())) return;
-      await saveConfig(cfg, { agents: { [engine]: { enabled } } });
+      if (await saveConfig(cfg, { agents: { [engine]: { enabled } } }) && panel.isConnected) ui.settings.refreshHeader();
       if (enabled && cfg.agents[engine].enabled) {
         sync();
         void editor.health.refresh();
@@ -317,7 +288,7 @@ export function agentsTab(cfg, page, section) {
 
 // 首次展开才读取安装包、运行环境和模型；临时收起时保留输入。
 function engineOptions(cfg, engine, panel, config) {
-  const label = ENGINE_LABEL[engine];
+  const label = engineLabels[engine];
   const settings = cfg.agents[engine];
   const health = agentHealthSection(engine);
   panel.append(health.box);
@@ -720,7 +691,7 @@ function quotaSection(cfg) {
   return h(
     "div",
     { class: "section", "data-form": "" },
-    h("h4", {}, "账号额度", h("span", { class: "grow" }), h("label", { class: "check" }, quotaOn, "查询")),
+    h("h4", {}, "订阅额度查询", h("span", { class: "grow" }), h("label", { class: "check" }, quotaOn, "查询")),
     h("div", { class: "muted" }, "侧栏底部、/status、桌面端显示的订阅额度（5 小时、每周）。关掉后都不再去问 agent（Claude 每次要临时起一个 CLI 进程才查得到）。"),
     minField,
     h(
@@ -731,7 +702,10 @@ function quotaSection(cfg) {
   );
 }
 
-export async function quotaTab(page) {
+export function quotaTab(page) {
   page.append(compactQuotaSettings());
-  if (isAdmin()) page.append(quotaSection(await api("/api/config")));
+}
+
+export function quotaQueryTab(cfg, page) {
+  page.append(quotaSection(cfg));
 }

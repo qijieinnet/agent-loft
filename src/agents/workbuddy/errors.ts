@@ -1,7 +1,7 @@
 // WorkBuddy 的报错翻译成人话（口径同 claude/errors.ts）
 import type { Diagnosis } from "../../core/types.js";
 
-const LOGIN_HINT = "到 设置 → 对话 → 引擎与模型 → WorkBuddy 点「登录 WorkBuddy」，在浏览器里登录；或者给服务设 CODEBUDDY_API_KEY 环境变量。";
+const LOGIN_HINT = "到 设置 → 智能体 → 专家与引擎 → WorkBuddy → 实例配置 点「登录 WorkBuddy」，在浏览器里登录；或者给服务设 CODEBUDDY_API_KEY 环境变量。";
 
 export function diagnose(err: unknown): Diagnosis {
   const raw = err instanceof Error ? err.message : String(err);
@@ -9,7 +9,7 @@ export function diagnose(err: unknown): Diagnosis {
   if (text.includes("authentication required") || text.includes("/login") || text.includes("unauthorized") || text.includes("invalid api key") || text.includes("token expired")) {
     return {
       kind: "auth_missing",
-      chatMessage: "WorkBuddy 还没登录（或登录已过期），我暂时无法工作。\n请机器主人到 设置 → 对话 → 引擎与模型 → WorkBuddy 重新登录。",
+      chatMessage: "WorkBuddy 还没登录（或登录已过期），我暂时无法工作。\n请机器主人到 设置 → 智能体 → 专家与引擎 → WorkBuddy → 实例配置 重新登录。",
       consoleHint: `WorkBuddy 未登录：${LOGIN_HINT}`,
     };
   }
@@ -17,7 +17,7 @@ export function diagnose(err: unknown): Diagnosis {
     return {
       kind: "cli_missing",
       chatMessage: "WorkBuddy 的 SDK 没装好，我暂时无法工作。请机器主人在设置的「引擎与模型」里安装 WorkBuddy SDK。",
-      consoleHint: "找不到 @tencent-ai/agent-sdk：请在「设置 → 引擎与模型 → WorkBuddy」安装 SDK。",
+      consoleHint: "找不到 @tencent-ai/agent-sdk：请在「设置 → 智能体 → 专家与引擎 → WorkBuddy → 实例配置」安装 SDK。",
     };
   }
   if (text.includes("rate limit") || text.includes("429") || text.includes("quota") || text.includes("credit") || text.includes("额度") || text.includes("积分")) {

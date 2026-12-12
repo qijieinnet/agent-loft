@@ -15,7 +15,7 @@ export function upsertInteraction(ix) {
   if (ix.settled) setTimeout(() => S.pending.get(ix.id)?.settled && S.pending.delete(ix.id), 60000);
   scheduleSidebar();
   if (ix.convKey !== S.current) {
-    if (!ix.settled && document.visibilityState === "visible") {
+    if (ix.spec.kind === "question" && !ix.settled && document.visibilityState === "visible") {
       const c = S.convs.get(ix.convKey);
       toast(`「${convTitle(c)}」在等你处理：${ix.spec.title}`, 4000);
     }
@@ -89,7 +89,14 @@ export function renderInteraction(item) {
   const spec = ix.spec;
   const settled = ix.settled;
   if (spec.kind === "approval") {
-    return h(
+    // 等结算广播期间只锁住这一张卡，发送失败后仍可重试。
+    async function decide(decision) {
+      const buttons = card.querySelectorAll(".ix-buttons button");
+      for (const button of buttons) button.disabled = true;
+      await ixOp(ix.id, "decide", { decision });
+      for (const button of buttons) button.disabled = false;
+    }
+    const card = h(
       "div",
       { class: `ix-card${settled ? " settled" : ""}${spec.highRisk ? " high-risk" : ""}` },
       h(
@@ -110,7 +117,7 @@ export function renderInteraction(item) {
             "div",
             { class: "ix-buttons" },
             spec.allowSession
-              ? h("button", { class: "btn primary", onclick: () => ixOp(ix.id, "decide", { decision: "allow-session" }) }, "本会话全部允许")
+              ? h("button", { class: "btn primary", onclick: () => decide("allow-session") }, "本会话全部允许")
               : null,
             spec.allowToolSession && spec.toolKey
               ? h(
@@ -118,19 +125,20 @@ export function renderInteraction(item) {
                   {
                     class: "btn",
                     title: `仅本会话放行「${spec.toolKey}」同类操作，可随时在输入框上方收回`,
-                    onclick: () => ixOp(ix.id, "decide", { decision: "allow-tool-session" }),
+                    onclick: () => decide("allow-tool-session"),
                   },
                   "本会话允许此类",
                 )
               : null,
-            h("button", { class: `btn${spec.allowSession ? "" : " primary"}`, onclick: () => ixOp(ix.id, "decide", { decision: "allow-once" }) }, spec.allowLabel ?? "允许一次"),
+            h("button", { class: `btn${spec.allowSession ? "" : " primary"}`, onclick: () => decide("allow-once") }, spec.allowLabel ?? "允许一次"),
             // 会落盘、对所有人生效的「总是允许」只给管理员
             spec.alwaysLabel && (!spec.alwaysGlobal || isAdmin())
-              ? h("button", { class: "btn", onclick: () => ixOp(ix.id, "decide", { decision: "allow-always" }) }, spec.alwaysLabel)
+              ? h("button", { class: "btn", onclick: () => decide("allow-always") }, spec.alwaysLabel)
               : null,
-            h("button", { class: `btn${spec.denyLabel ? "" : " danger"}`, onclick: () => ixOp(ix.id, "decide", { decision: "deny" }) }, spec.denyLabel ?? "拒绝"),
+            h("button", { class: `btn${spec.denyLabel ? "" : " danger"}`, onclick: () => decide("deny") }, spec.denyLabel ?? "拒绝"),
           ),
     );
+    return card;
   }
   // 提问：选项是一排按钮，第一个（Claude 会把推荐的放第一个）是黑色主按钮，⌘↵ 直接选它
   const needsSubmit = spec.questions.some((q) => q.multiSelect);

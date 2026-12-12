@@ -20,7 +20,7 @@ console.log(`工作目录：${cfg.workspaceRoot}`);
 console.log("\nAgent");
 if (cfg.agents.claude.enabled) {
   const r = spawnSync(claudeBinary(), ["--version"], { encoding: "utf8" });
-  if (!packageVersion("claude")) warn("请在设置 → 引擎与模型 → Claude Code 安装 SDK");
+  if (!packageVersion("claude")) warn("请在设置 → 智能体 → 专家与引擎 → Claude Code → 实例配置 安装 SDK");
   else if (r.status === 0) ok(`Claude Code ${r.stdout.trim()}`);
   else warn("没找到 claude 命令（SDK 自带运行时，通常不影响；登录态需要先在终端 claude 里登录过）");
 } else warn("Claude 未启用");

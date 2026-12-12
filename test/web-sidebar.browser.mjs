@@ -575,6 +575,28 @@ test("侧栏手势：左边缘右滑跟手展开，左滑收起，短滑回弹�
   assert.equal(await isOpen(), true, "横滑后的下一次点击仍然可用");
 });
 
+test("侧栏手势：新建对话页仅在更多设置展开时拦截左边缘右滑", async (t) => {
+  const { page } = await fixture(t, { mobile: true, feishu: true, bootstrap: { user: { id: "u1", role: "admin", files: true } } });
+  await page.route("**/api/dirs/git?*", route => route.fulfill({ json: { repoRoot: "/workspace", branch: "main", branches: ["main"] } }));
+  await page.locator(".side-top .new-chat").tap();
+  await page.waitForFunction(() => ui.sidebar.getBoundingClientRect().right <= 0);
+  const touch = await touchInput(page);
+  const swipe = async () => {
+    await touch.start(20, 420);
+    await touch.move(140, 420);
+    await touch.end();
+    return page.locator(".layout").evaluate(el => el.classList.contains("side-open"));
+  };
+
+  await page.locator(".ctx-bar").getByRole("button", { name: "更多设置" }).tap();
+  const panel = page.locator("#draft-git-settings");
+  await panel.waitFor({ state: "visible" });
+  assert.equal(await swipe(), false, "弹层打开时不误开侧栏");
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "hidden" });
+  assert.equal(await swipe(), true, "已隐藏的原生弹层不影响右滑");
+});
+
 test("侧栏手势：非边缘、纵向滚动、横向内容和多指取消均不误开", async (t) => {
   const { page } = await fixture(t, { mobile: true });
   const touch = await touchInput(page);

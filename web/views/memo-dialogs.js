@@ -227,7 +227,7 @@ export async function memoAccessSettings(source) {
   const save = h("button", { class: "btn primary", type: "submit" }, "保存权限");
   const form = h("form", { class: "modal-body memo-fields" },
     h("label", {}, "默认权限", select),
-    h("small", {}, "专家默认沿用此权限。可在「设置 → 助手 → 专家」中为指定专家单独设置。"),
+    h("small", {}, "专家默认沿用此权限。可在「设置 → 智能体 → 专家与引擎」中为指定专家单独设置。"),
     h("label", { class: "memo-check-row" }, indexCheck, h("span", {}, "启用本地全文索引（不授权智能体也可高速搜正文、标签与待办）")),
     h("small", {}, "授权给智能体后，在对话里直接说「帮我搜笔记」或「把这段记到笔记里」即可。"),
     status, refresh, save);

@@ -1,6 +1,6 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { canFrame, openForAuth } from "../lib/shell.js";
-import { field, markDirty, saveButton, saveConfig } from "./common.js";
+import { field, markDirty, saveButton, saveConfig, settingsLink } from "./common.js";
 
 // ---------- 设置 → 服务器 ----------
 // 左上角切换到别的 agent-loft（lib/shell.js、服务端 core/servers.ts）。两件事：
@@ -8,7 +8,7 @@ import { field, markDirty, saveButton, saveConfig } from "./common.js";
 //   - 允许哪些地址把这台嵌进去（这台被别人切过来）。
 
 const HINT =
-  "在左上角切换到别的 agent-loft，像 Codex 桌面端切换「Codex」和「ChatGPT」那样。别的服务器的页面原样嵌在这里，各自登录、直接连它自己的服务端，这台不中转。" +
+  "在工作台左上角打开另一台服务器。每台服务器单独登录，直接连接自己的服务端。" +
   "几台要在同一个主域名下（比如 mac.example.com、nas.example.com），都要用 HTTPS；对方还要允许这台嵌入：加好后点「授权」，在打开的页面里确认。";
 
 export function serversTab(cfg, panel) {
@@ -123,6 +123,7 @@ function listSection(cfg) {
     box,
     h("h4", {}, "切换服务器"),
     h("div", { class: "muted" }, HINT),
+    h("div", { class: "settings-related" }, "需要同步数据？", settingsLink("links", "设置跨实例同步")),
     field("这台", h("div", { class: "srv-edit-fields self" }, selfIcon, selfName), "左上角列表里这台的图标（一个 emoji）和名字"),
     h("div", { class: "field" }, h("span", {}, "其他服务器"), rows),
     h("div", { class: "row" }, add, saveButton(save, "保存服务器列表")),

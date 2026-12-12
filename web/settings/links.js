@@ -2,48 +2,14 @@ import { fill, h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { confirmDialog } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
-import { field } from "./common.js";
+import { ui } from "../state.js";
+import { button, form, hint, row } from "./sync-controls.js";
+import { field, markClean, markDirty } from "./common.js";
 
-// ---------- 设置 → 连接 → 实例互联 ----------
+// ---------- 设置 → 连接与同步 → 跨实例同步 → 实例通道 ----------
 // 管理本账号与其他 agent-loft 实例之间的通用 M2M 通信通道（配对、CF Access、能力授权、连通性测试）。
 
 const BASE = "/api/account/links";
-const row = (...children) => h("div", { class: "row" }, ...children);
-const hint = (text) => h("div", { class: "muted" }, text);
-
-async function run(button, task, reportError = toast) {
-  if (button.disabled) return;
-  button.disabled = true;
-  try {
-    await task();
-  } catch (err) {
-    reportError(err.message);
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function button(label, task, style = "") {
-  const el = h("button", { type: "button", class: "btn " + style }, label);
-  el.onclick = () => run(el, task);
-  return el;
-}
-
-function form(title, fields, label, task, extraAction) {
-  const submit = h("button", { type: "submit", class: "btn primary" }, label);
-  const error = h("div", { class: "error-text", role: "alert", hidden: true });
-  return h("form", {
-    class: "account-edit", "data-form": "", method: "post", "aria-label": title,
-    onsubmit: (event) => {
-      event.preventDefault();
-      error.hidden = true;
-      void run(submit, task, (message) => {
-        error.textContent = message;
-        error.hidden = false;
-      });
-    },
-  }, ...fields, error, row(submit, extraAction));
-}
 
 function accessFields(required) {
   const attrs = { required, autocomplete: "off", spellcheck: "false", maxlength: 1024 };
@@ -209,6 +175,7 @@ function addOutboundForm(state, refresh) {
                 onclick: () => {
                   urlInput.value = s.url;
                   if (!nameInput.value.trim()) nameInput.value = s.name;
+                  markDirty(content);
                   codeInput.focus();
                 },
               },
@@ -226,7 +193,7 @@ function addOutboundForm(state, refresh) {
     field("对方实例配对码", codeInput),
     h("details", { class: "sync-access" }, h("summary", {}, "Cloudflare Access 服务令牌（可选）"), ...access.fields),
   ], "连接实例", async () => {
-    await api(BASE, {
+    const { link } = await api(BASE, {
       method: "POST",
       body: {
         url: urlInput.value.trim(),
@@ -236,6 +203,13 @@ function addOutboundForm(state, refresh) {
       },
     });
     toast("实例通道已建立");
+    if (!content.isConnected) return;
+    markClean(content);
+    delete content.dataset.saving;
+    if (["memory-sync", "memo-sync"].includes(ui.settings?.source())) {
+      await ui.settings.goBack(link?.id);
+      return;
+    }
     await refresh();
   });
 
@@ -251,7 +225,7 @@ function inboundPeerItem(peer, scopesMeta, refresh) {
   const revokeBtn = button("撤销凭据", async () => {
     const sure = await confirmDialog({
       title: `撤销「${title}」的凭据？`,
-      message: "撤销后该实例将立即无法继续通过此通道访问本机服务（含记忆同步）。",
+      message: `撤销后该实例将立即失去整个通道的访问权限。当前授权：${scopeText}。本机数据保留。`,
       confirmText: "撤销",
       danger: true,
     });
@@ -304,7 +278,7 @@ export async function linksTab(panel, _section, inviteState = null) {
       "div",
       { class: "section", "data-section": "outbound" },
       h("h4", {}, "已连接的实例"),
-      hint(`本机（${state.selfName}）主动连接其他 agent-loft 实例的通信通道。配好后，记忆同步及后续跨实例功能均可复用同一条通道与 Cloudflare Access 服务令牌。`),
+      hint(`本机（${state.selfName}）主动连接其他 agent-loft 实例的通信通道。配对后，记忆与备忘录可复用通道和 Cloudflare Access 服务令牌。两类同步需分别授权和开启。`),
       ...(state.outbound.length
         ? state.outbound.map((link) => outboundCard(link, scopesMeta, () => refresh()))
         : [hint("还没有连接到其他实例。")]),
@@ -318,7 +292,7 @@ export async function linksTab(panel, _section, inviteState = null) {
       "div",
       { class: "section", "data-section": "inbound" },
       h("h4", {}, "允许其他实例连入"),
-      hint(`在另一台自己的实例上进入「设置 → 连接 → 实例互联」，输入本机（${state.selfName}）的 HTTPS 地址和下方一次性配对码。`),
+      hint(`在另一台自己的实例上进入「设置 → 连接与同步 → 跨实例同步 → 实例通道」，输入本机（${state.selfName}）的 HTTPS 地址和下方一次性配对码。`),
       scopesMeta.length ? field("授权该通道使用的能力", invitePicker.el) : null,
       codeInput ? field("一次性配对码", codeInput) : null,
       row(

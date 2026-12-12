@@ -7,6 +7,7 @@ import {
   applyBootstrap,
   bootstrapQuery,
   closeSide,
+  convTitle,
   marquee,
   sidebarMoveMenu,
   sidebarGroups,
@@ -26,7 +27,8 @@ import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
-import { saveChannelDraft } from "./channels.js";
+import { currentChannelSummary, saveChannelDraft } from "./channels.js";
+import { createApprovalTray } from "./approval-tray.js";
 import { drafts, initDrafts } from "./drafts.js";
 import { openSearch } from "./conv-search.js";
 import { createNav } from "./msg-nav.js";
@@ -80,6 +82,20 @@ function showConversation(key) {
   void navigate(() => {
     if (key !== S.current || S.view) return openConversation(key);
   });
+}
+
+/** 返回授权来源，正在看的对话或频道用原位卡片。 */
+function approvalSource(key) {
+  const channelId = channelIdFromTarget(key);
+  if (channelId) {
+    if (!ui.settings && currentChannelSummary()?.id === channelId) return null;
+    const channel = S.botChannels.find((ch) => ch.id === channelId);
+    const bot = channel?.bots?.find((b) => b.convKey === key);
+    return [`#${channel?.name ?? channelId}`, bot?.name].filter(Boolean).join(" · ");
+  }
+  if (!ui.settings && !S.view && S.current === key) return null;
+  const conv = S.convs.get(key);
+  return conv ? convTitle(conv) : key;
 }
 
 /**
@@ -353,4 +369,7 @@ function renderLayout() {
   fill($app, ui.layout, h("div", { class: "edge-strip", "aria-hidden": "true" }));
   renderComposer();
   renderSidebar();
+  // 等首页选好会话再同步，避免把当前会话的授权也弹出来。
+  ui.approvalTray = createApprovalTray(approvalSource, showConversation);
+  ui.layout.append(ui.approvalTray.el);
 }

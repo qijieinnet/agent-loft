@@ -37,7 +37,7 @@ function btn(label, task, style = "") {
 
 function goLinks(section = "") {
   if (ui.settings) {
-    void ui.settings.selectTab(section ? `links/${section}` : "links");
+    void ui.settings.follow(section ? `links/${section}` : "links");
   } else {
     document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: section ? `links/${section}` : "links" }));
   }
@@ -48,12 +48,9 @@ function conflictCard(c, refresh) {
     btn(
       label,
       async () => {
-        try {
-          await post("resolve", { id: c.id, choice, text: text?.() });
-          toast(choice === "copy" ? "已保留本机副本" : "已处理，正在核对同步结果");
-        } finally {
-          await refresh();
-        }
+        await post("resolve", { id: c.id, choice, text: text?.() });
+        toast(choice === "copy" ? "已保留本机副本" : "已处理，正在核对同步结果");
+        await refresh();
       },
       style,
     );
@@ -84,7 +81,7 @@ function conflictCard(c, refresh) {
   }
   return h(
     "div",
-    { class: "sync-group memo-conflict-card" },
+    { class: "sync-group memo-conflict-card", "data-form": "" },
     title,
     hint(
       relTime(c.createdAt) +
@@ -199,8 +196,10 @@ function preview(container, state, linkId, data, focusId, refresh) {
     }
   }
   changed();
+  const fields = h("div", { class: "memo-fields", "data-form": "" });
+  fill(container, fields);
   fill(
-    container,
+    fields,
     h("h4", {}, linkId ? "同步预览 · " + state.links.find((l) => l.id === linkId)?.name : "选择本机参与中转的库"),
     hint("取消勾选会停止该库同步，两端已有文件都会保留。以后新建的本机库需单独勾选。"),
     linkId
@@ -212,7 +211,7 @@ function preview(container, state, linkId, data, focusId, refresh) {
   );
 }
 
-export async function renderMemoSyncPanel(container, { onSynced, focusId, onNavigate } = {}) {
+export async function renderMemoSyncPanel(container, { onSynced, focusId, onNavigate, preferredLink } = {}) {
   const options = { onSynced, focusId, onNavigate };
   const ticket = Symbol();
   container.memoTicket = ticket;
@@ -317,9 +316,9 @@ export async function renderMemoSyncPanel(container, { onSynced, focusId, onNavi
                   h(
                     "div",
                     {},
-                    h("strong", {}, l.name),
+                    h("strong", {}, l.name, l.id === preferredLink ? " · 刚刚配对" : null),
                     hint(l.url),
-                    !l.authorized ? hint("请在中转的「实例互联」中授权备忘录同步") : null,
+                    !l.authorized ? hint("请在中转的「实例通道」中授权备忘录同步") : null,
                   ),
                   l.authorized
                     ? btn(
@@ -330,7 +329,7 @@ export async function renderMemoSyncPanel(container, { onSynced, focusId, onNavi
                     : null,
                 ),
               )
-            : hint("请先在中转生成配对码，再到实例互联添加通道。"),
+            : hint("请先在中转生成配对码，再到「实例通道」添加通道。"),
         );
       };
       const update = async () => {

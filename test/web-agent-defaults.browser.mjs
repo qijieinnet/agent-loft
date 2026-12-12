@@ -27,6 +27,7 @@ for (const width of [390, 1280]) {
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
       const cfg = { agents: { trae: { enabled: false, path: "traecli", models: [] }, agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
       Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
+      const agents = () => Object.entries(cfg.agents).map(([id, { enabled }]) => ({ id, enabled, label: id }));
       let cliChecked = 0;
       const cliInstalls = [];
       let sdkVersion;
@@ -54,7 +55,7 @@ for (const width of [390, 1280]) {
           }
           return route.fulfill({ json: cfg });
         }
-        if (url.pathname === "/api/bootstrap") return route.fulfill({ json: { agents: [], bots: [], servers: [] } });
+        if (url.pathname === "/api/bootstrap") return route.fulfill({ json: { agents: agents(), bots: [], servers: [] } });
         if (url.pathname === "/api/experts") return route.fulfill({ json: { expertOrder: [], experts: [], builtin: [{ id: "claude", name: "Claude Code", engine: "claude" }, { id: "codex", name: "Codex", engine: "codex" }], engines: ["claude", "codex"], templates: [], access: [], skills: [], mcp: [], limits: {} } });
         if (url.pathname.startsWith("/api/engine-packages/codex")) {
           if (url.pathname.endsWith("/check")) cliChecked++;
@@ -79,7 +80,7 @@ for (const width of [390, 1280]) {
           import { S, ui } from '/state.js'; import { openSettings } from '/settings/index.js';
           ui.topbar = document.createElement('div');
           ui.layout = document.querySelector(".layout");
-          S.user = { id: 'u_test', role: '${role}' }; S.current = 'fixture'; await openSettings('Agent');
+          S.user = { id: 'u_test', role: '${role}' }; S.current = 'fixture'; S.agents = ${JSON.stringify(agents())}; await openSettings('Agent');
         </script>` });
         const contentType = { css: "text/css", svg: "image/svg+xml", png: "image/png" }[url.pathname.split(".").pop()] ?? "text/javascript";
         try { return route.fulfill({ contentType, body: await fs.readFile(new URL(vendor[url.pathname] ?? `web${url.pathname}`, root)) }); }
@@ -88,21 +89,23 @@ for (const width of [390, 1280]) {
       await page.goto("https://agent-settings.example.test/");
       const nav = page.locator(".settings-nav");
       if (role === "admin") {
-        const tabs = page.getByRole("tablist", { name: "选择引擎" });
-        await tabs.waitFor();
-        assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
-        await tabs.getByRole("tab", { name: "pi", selected: true }).press("ArrowRight");
-        assert.equal(await tabs.getByRole("tab", { name: "Codex" }).evaluate(el => document.activeElement === el), true);
-        assert.equal(await page.getByRole("tabpanel", { name: "pi", exact: true }).count(), 1);
-        await tabs.getByRole("tab", { name: "WorkBuddy" }).click();
-        const wb = page.getByRole("tabpanel", { name: "WorkBuddy" });
+        const picker = page.getByRole("combobox", { name: "选择引擎" });
+        await picker.waitFor();
+        assert.deepEqual(await picker.locator("option").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
+        await page.locator('[data-agent="pi"]').waitFor();
+        await picker.focus();
+        await picker.press("End");
+        await page.locator('[data-agent="trae"]').waitFor({ state: "attached" });
+        assert.equal(await picker.inputValue(), "trae");
+        await picker.selectOption("workbuddy");
+        const wb = page.getByRole("region", { name: "WorkBuddy" });
         await wb.getByRole("switch", { name: "启用此引擎" }).click();
         await page.getByRole("button", { name: "取消", exact: true }).click();
         await wb.getByRole("region", { name: "运行环境" }).waitFor({ state: "hidden" });
         assert.equal(await wb.getByRole("switch").isChecked(), false);
         assert.deepEqual(configPuts, []);
-        await tabs.getByRole("tab", { name: "Claude Code" }).click();
-        const defaults = page.getByRole("tabpanel", { name: "Claude Code" });
+        await picker.selectOption("claude");
+        const defaults = page.getByRole("region", { name: "Claude Code" });
         const env = defaults.getByRole("region", { name: "运行环境" });
         assert.equal(await defaults.getByRole("heading", { name: "引擎安装包" }).count(), 0);
         await env.getByRole("button", { name: "安装 0.3.302" }).click();
@@ -117,7 +120,7 @@ for (const width of [390, 1280]) {
         await page.evaluate(async () => (await import("/settings/index.js")).openSettings("engines/codex-sandbox"));
         await page.waitForFunction(() => document.activeElement?.dataset.section === "codex-sandbox");
         assert.equal(await page.locator(".engine-advanced").evaluate(el => el.open), true);
-        const cliEnv = page.getByRole("tabpanel", { name: "Codex" }).getByRole("region", { name: "运行环境" });
+        const cliEnv = page.getByRole("region", { name: "Codex" }).getByRole("region", { name: "运行环境" });
         const update = cliEnv.getByRole("button", { name: "更新到 2.0.0" });
         await update.waitFor();
         assert.equal(cliChecked, 1);
@@ -125,9 +128,10 @@ for (const width of [390, 1280]) {
         await update.click();
         await cliEnv.getByRole("button", { name: "重启生效" }).waitFor();
         assert.deepEqual(cliInstalls, ["2.0.0"]);
-        await tabs.getByRole("tab", { name: "Antigravity" }).press("Enter");
+        await picker.selectOption("agy");
+        await page.locator('[data-agent="agy"]').waitFor({ state: "attached" });
         const agy = page.locator('[data-agent="agy"]');
-        const enable = page.getByRole("tabpanel", { name: "Antigravity" }).locator(":scope > :first-child")
+        const enable = page.getByRole("region", { name: "Antigravity" }).locator(":scope > :first-child")
           .getByRole("switch", { name: "启用此引擎", exact: true });
         assert.equal(await agy.isVisible(), false);
         assert.ok(!catalogReads.includes("/api/agents/agy/models"));
@@ -138,9 +142,9 @@ for (const width of [390, 1280]) {
         assert.equal(await agy.getByRole("button", { name: "保存 Antigravity 设置" }).isEnabled(), false);
         assert.deepEqual(configPuts.at(-1), { agents: { agy: { enabled: true } } });
         await agy.getByLabel("agy 可执行文件", { exact: false }).fill("/opt/bin/agy");
-        await tabs.getByRole("tab", { name: "Codex" }).click();
+        await picker.selectOption("codex");
         await page.getByRole("button", { name: "取消", exact: true }).click();
-        assert.equal(await tabs.getByRole("tab", { name: "Antigravity", selected: true }).count(), 1);
+        assert.equal(await picker.inputValue(), "agy");
         assert.equal(await agy.getByLabel("agy 可执行文件", { exact: false }).inputValue(), "/opt/bin/agy");
         assert.equal(await enable.isChecked(), true);
         await agy.getByRole("button", { name: "保存 Antigravity 设置" }).click();
@@ -160,14 +164,15 @@ for (const width of [390, 1280]) {
         assert.equal(await page.getByRole("heading", { name: "运行环境" }).count(), 0);
         assert.equal(cfg.agents.agy.path, "/opt/bin/agy");
         assert.equal(await enable.isChecked(), false);
-        await tabs.getByRole("tab", { name: "TRAE 企业版" }).click();
+        await picker.selectOption("trae");
+        await page.locator('[data-agent="trae"]').waitFor({ state: "attached" });
         await page.getByRole("switch").check();
         const traePanel = page.locator('[data-agent="trae"]');
         await traePanel.getByLabel("traecli 可执行文件").fill("/opt/bin/traecli");
         await traePanel.getByRole("button", { name: "保存 TRAE 企业版 设置" }).click();
         await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
         assert.equal(cfg.agents.trae.path, "/opt/bin/traecli");
-        const trae = page.getByRole("tabpanel", { name: "TRAE 企业版" });
+        const trae = page.getByRole("region", { name: "TRAE 企业版" });
         await trae.locator(".picker select").first().selectOption("large");
         await trae.locator(".picker select").nth(1).selectOption("high");
         await trae.locator(".picker select").first().selectOption("small");
@@ -197,12 +202,17 @@ for (const width of [390, 1280]) {
       }
       const openDefaults = async (name) => {
         await page.getByRole("button", { name: `${name} 默认设置`, exact: true }).click();
-        const dlg = page.locator(".modal").filter({ has: page.getByRole("heading", { name: `${name} 默认设置`, exact: true }) });
+        const dlg = page.locator(".builtin-agent-defaults");
+        assert.equal(await page.getByRole("button", { name: "实例配置", exact: true }).count(), role === "admin" ? 1 : 0);
         await dlg.getByRole("combobox", { name: `${name} 技能`, exact: true }).waitFor();
         return dlg;
       };
 
       let dlg = await openDefaults("Claude Code");
+      if (role === "admin" && process.env.SETTINGS_SHOTS) {
+        await page.locator(".toast").first().waitFor({ state: "hidden" });
+        await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/defaults-" + width + ".png" });
+      }
       const save = dlg.getByRole("button", { name: "保存 Claude Code 默认设置", exact: true });
       assert.equal(await save.isEnabled(), false);
       assert.equal(await dlg.getByText("默认模型", { exact: true }).count(), 0);
@@ -213,6 +223,8 @@ for (const width of [390, 1280]) {
       const overflow = await dlg.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
       assert.equal(overflow, false, "手机与桌面布局不应横向溢出");
       await save.click();
+      await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
+      await page.getByRole("button", { name: "返回原页面" }).click();
       await dlg.waitFor({ state: "detached" });
 
       dlg = await openDefaults("Codex");
@@ -221,6 +233,8 @@ for (const width of [390, 1280]) {
       if (role === "admin") await dlg.getByRole("checkbox", { name: "同时加载机器上的技能" }).uncheck();
       else assert.equal(await dlg.getByText("同时加载机器上的技能").count(), 0);
       await dlg.getByRole("button", { name: "保存 Codex 默认设置", exact: true }).click();
+      await page.waitForFunction(() => !document.querySelector("[data-form][data-dirty]"));
+      await page.getByRole("button", { name: "返回原页面" }).click();
       await dlg.waitFor({ state: "detached" });
 
       assert.equal(saves, 2);
@@ -233,6 +247,20 @@ for (const width of [390, 1280]) {
       dlg = await openDefaults("Claude Code");
       assert.equal(await dlg.getByRole("checkbox", { name: "nas-portainer", exact: true }).isChecked(), true);
       assert.equal(await dlg.getByRole("checkbox", { name: "nas", exact: true }).isChecked(), true);
+      if (role === "admin") {
+        await page.route("**/api/agents/claude/commands", r => r.fulfill({ json: { commands: [] } }));
+        const tabs = page.locator(".settings-tabs");
+        await tabs.getByRole("button", { name: "实例配置" }).click();
+        await page.waitForURL("**/#settings/engines/claude");
+        await page.locator('[data-agent="claude"]').waitFor();
+        await tabs.getByRole("button", { name: "斜杠命令" }).click();
+        await page.waitForURL("**/#settings/commands/claude");
+        await page.getByRole("button", { name: "添加命令" }).waitFor();
+        assert.equal(await page.getByLabel("选择引擎", { exact: true }).inputValue(), "claude");
+        await page.goBack();
+        await page.waitForURL("**/#settings/experts");
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Claude Code 默认设置");
+      }
     });
   }
 }

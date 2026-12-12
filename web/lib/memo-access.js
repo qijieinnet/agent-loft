@@ -20,6 +20,7 @@ export function expertMemoField(libraries = [], expert) {
     el: h("div", { class: "field" }, h("span", {}, "备忘录权限"),
       rows.length ? h("div", { class: "memo-fields" }, rows.map(r => r.row))
         : h("small", {}, "可先在「备忘录」连接自己的笔记库。")),
+    commit() { for (const r of rows) r.initial = r.input.value; },
     changes() {
       const entries = rows.filter(r => r.input.value !== r.initial).map(r => [r.id, r.input.value || null]);
       return entries.length ? Object.fromEntries(entries) : undefined;

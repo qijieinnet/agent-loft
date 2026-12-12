@@ -1,5 +1,7 @@
 // 个人与共享常驻 Bot 的侧栏固定分区、创建弹窗、顶栏控件与右侧抽屉（概览/状态本、任务、事件监听、记忆/通知、成员共享）。
 import { api } from "../lib/api.js";
+import { checkList, machineTools } from "../lib/tool-picker.js";
+import { changeWeixinBinding } from "../lib/weixin-binding.js";
 import { conversationDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
@@ -600,7 +602,7 @@ function botEngines() {
     .map(a => ({ id: a.id, engine: a.id, name: a.label || a.id, builtin: true }));
 }
 
-function botToolsControl(engine, initial) {
+function botToolsControl(engine, initial, showSource = false) {
   const mode = h("select", { "aria-label": "工具加载方式" },
     h("option", { value: "default", selected: !initial }, "跟随账号的引擎设置"),
     h("option", { value: "custom", selected: !!initial }, "为这个 Bot 指定"));
@@ -608,21 +610,18 @@ function botToolsControl(engine, initial) {
   const selected = { skills: new Set(initial?.skills), mcp: new Set(initial?.mcp) };
   let catalog, loading;
   function checklist(label, items, ids) {
-    const options = [...items];
-    for (const id of ids) if (!options.some(item => item.id === id)) options.push({ id, name: id + "（暂不可用）" });
-    const count = h("small", {}, `已选 ${ids.size}`);
-    const rows = options.map(item => h("label", { class: "bot-tool-option", title: item.description },
-      h("span", {}, item.name),
-      h("input", { type: "checkbox", checked: ids.has(item.id), onchange: e => {
-        if (e.target.checked) ids.add(item.id); else ids.delete(item.id);
-        count.textContent = `已选 ${ids.size}`;
-      } })));
+    const list = checkList(items, [], "暂无可选项", { selection: ids, keepMissing: true });
     return h("section", { class: "sheet-group", role: "group", "aria-label": label },
-      h("h4", {}, label, rows.length ? count : null),
-      rows.length ? h("div", { class: "sheet-list" }, rows) : h("small", { class: "muted" }, "暂无可选项"));
+      h("h4", {}, label), list.el);
   }
   async function render() {
-    if (mode.value !== "custom") { fill(body); return; }
+    if (mode.value !== "custom") {
+      const source = showSource && engine.value && !engine.selectedOptions[0]?.disabled;
+      fill(body, source ? h("button", { class: "btn small", type: "button",
+        onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "defaults/" + engine.value })) },
+        "查看来源 · " + engine.selectedOptions[0].textContent + " 我的默认") : null);
+      return;
+    }
     if (!catalog) {
       fill(body, h("span", { class: "spinner", "aria-label": "加载可用工具" }));
       try {
@@ -636,7 +635,7 @@ function botToolsControl(engine, initial) {
       }
     }
     if (mode.value !== "custom") return;
-    const machine = (catalog.machineMcp?.[engine.value] ?? []).map(name => ({ id: catalog.machinePrefix + name, name: name + "（本机）" }));
+    const machine = machineTools(catalog, engine.value);
     fill(body, checklist("技能", catalog.skills ?? [], selected.skills),
       engine.value === "trae" ? h("small", { class: "muted" }, "TRAE 使用原生工具，不加载 Loft MCP。")
         : checklist("MCP 服务", [...(catalog.mcp ?? []), ...machine], selected.mcp),
@@ -938,7 +937,7 @@ function renderBotIdentity(bot) {
     current && !choices.some(e => e.id === current) ? h("option", { value: current, selected: true, disabled: true }, current) : null,
     choices.map(e => h("option", { value: e.id, selected: e.id === current,
       disabled: bot.isShared && ["agy", "trae"].includes(e.id) && current !== e.id }, e.name)));
-  const tools = bot.isOwner ? botToolsControl(engineSel, bot.tools) : null;
+  const tools = bot.isOwner ? botToolsControl(engineSel, bot.tools, true) : null;
   const syncTools = () => { if (tools) tools.el.hidden = !engineSel.value; };
   engineSel.addEventListener("change", syncTools);
   syncTools();
@@ -1858,13 +1857,73 @@ function openCreateTriggerModal(bot, isAdminUser) {
 
 // ---------- Tab 5: Bot 专属记忆与个人通知策略 ----------
 
+// 两个入口切换绑定后只更新相关控件，保留未保存的通知偏好和正在输入的记忆。
+async function refreshBotBinding() {
+  if (!D.open || !D.botId) return;
+  if (D.tab !== "memory") return loadDetail(D.botId, true);
+  const card = ui.botDrawerBody.querySelector("[data-weixin-binding]");
+  if (!card) return;
+  const data = await api(`/api/bots/${encodeURIComponent(D.botId)}`);
+  if (!card.isConnected || !D.open || D.botId !== data.bot.id) return;
+  D.detail = data;
+  card.replaceWith(weixinBindingCard(data.bot, data.weixinBinding));
+  const checkbox = ui.botDrawerBody.querySelector("[data-notify-weixin]");
+  checkbox.disabled = !data.pushOptions?.weixin;
+  const link = ui.botDrawerBody.querySelector("[data-bind-weixin]");
+  link.hidden = !checkbox.disabled;
+  link.parentElement.hidden = !checkbox.disabled && !!data.pushOptions?.feishu?.length;
+}
+document.addEventListener("aim:weixin-binding", () => void refreshBotBinding().catch(err => toast(err.message)));
+
+function weixinBindingCard(bot, weixinBinding) {
+  const wx = weixinBinding ?? { linked: false, bound: false };
+  let wxDesc;
+  let wxBtn;
+  if (!wx.linked) {
+    wxDesc = "先连接你的微信 ClawBot，即可将其绑定到此 Bot 对话（或在微信里发送 /bot 随时切换）。";
+    wxBtn = h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "前往微信扫码连接");
+  } else if (wx.bound) {
+    wxDesc = "你的微信 ClawBot 已绑定到此 Bot，发消息即可直接对话；发 /bot 可切换其他 Bot，发 /detach 可退回普通微信对话。";
+    wxBtn = h("button", { class: "btn small" }, "解除微信绑定");
+  } else {
+    wxDesc = wx.boundBotId
+      ? `你的微信 ClawBot 当前绑定在「${wx.boundBotName ?? wx.boundBotId}」。可一键切换到此 Bot，或在微信发 /bot 切换。`
+      : "你的微信 ClawBot 当前使用普通微信对话。可一键绑定到此 Bot，或在微信发 /bot 切换。";
+    wxBtn = h("button", { class: "btn primary small", disabled: !!bot.unavailable }, "绑定到我的微信 ClawBot");
+  }
+  if (wx.linked) {
+    wxBtn.onclick = async () => {
+      wxBtn.disabled = true;
+      const target = wx.bound ? null : { botId: bot.id, convKey: bot.defaultConvKey, label: bot.name };
+      try {
+        await changeWeixinBinding(wx, target, refreshBotBinding);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        wxBtn.disabled = !wx.bound && !!bot.unavailable;
+      }
+    };
+  }
+
+  return h("div", { class: "bot-stack", "data-weixin-binding": "" },
+    h(
+      "div",
+      { class: "row" },
+      h("strong", { class: "grow", style: { fontSize: "13.5px" } }, "微信 ClawBot 接入"),
+      wx.bound ? h("span", { class: "status-tag ok" }, "已绑定") : null,
+    ),
+    h("div", { class: "muted" }, wxDesc),
+    h("div", { class: "row" }, wxBtn),
+  );
+}
+
 function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, weixinBinding, isAdmin: isAdminUser }) {
   // 通知策略（共享 Bot 下每个成员单独保存自己的偏好）
   const policy = bot.notifyPolicy ?? { channels: ["web"], quietHours: { enabled: false, start: "23:00", end: "08:00" }, fallback: true };
   const selected = new Set(policy.channels ?? ["web"]);
   const chWeb = h("input", { type: "checkbox", checked: selected.has("web") });
   const chFeishu = h("input", { type: "checkbox", checked: selected.has("feishu"), disabled: !(opts?.feishu?.length) });
-  const chWeixin = h("input", { type: "checkbox", checked: selected.has("weixin"), disabled: !opts?.weixin });
+  const chWeixin = h("input", { type: "checkbox", "data-notify-weixin": "", checked: selected.has("weixin"), disabled: !opts?.weixin });
   const feishuSel = h(
     "select",
     { disabled: !(opts?.feishu?.length) },
@@ -1952,44 +2011,6 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
     ),
   );
 
-  const wx = weixinBinding ?? { linked: false, bound: false };
-  let wxDesc;
-  let wxBtn;
-  if (!wx.linked) {
-    wxDesc = "先连接你的微信 ClawBot，即可将其绑定到此 Bot 对话（或在微信里发送 /bot 随时切换）。";
-    wxBtn = h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "前往设置 → 扫码连接微信");
-  } else if (wx.bound) {
-    wxDesc = "你的微信 ClawBot 已绑定到此 Bot，发消息即可直接对话；发 /bot 可切换其他 Bot，发 /detach 可退回普通微信对话。";
-    wxBtn = h("button", { class: "btn small" }, "解除微信绑定");
-    wxBtn.onclick = async () => {
-      wxBtn.disabled = true;
-      try {
-        const res = await api("/api/account/weixin", { method: "PATCH", body: { botId: null } });
-        toast(res.message || "已解除微信绑定");
-        await loadDetail(bot.id);
-      } catch (err) {
-        toast(err.message);
-        wxBtn.disabled = false;
-      }
-    };
-  } else {
-    wxDesc = wx.boundBotId
-      ? `你的微信 ClawBot 当前绑定在「${wx.boundBotName ?? wx.boundBotId}」。可一键切换到此 Bot，或在微信发 /bot 切换。`
-      : "你的微信 ClawBot 当前使用普通微信对话。可一键绑定到此 Bot，或在微信发 /bot 切换。";
-    wxBtn = h("button", { class: "btn primary small", disabled: !!bot.unavailable }, "绑定到我的微信 ClawBot");
-    wxBtn.onclick = async () => {
-      wxBtn.disabled = true;
-      try {
-        const res = await api("/api/account/weixin", { method: "PATCH", body: { botId: bot.id, convKey: bot.defaultConvKey } });
-        toast(res.message || "已绑定到微信 ClawBot");
-        await loadDetail(bot.id);
-      } catch (err) {
-        toast(err.message);
-        wxBtn.disabled = !!bot.unavailable;
-      }
-    };
-  }
-
   fill(
     ui.botDrawerBody,
     h(
@@ -2006,19 +2027,14 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
       quietRow,
       h("label", { class: "check" }, fallbackCb, h("span", {}, "渠道失败自动降级（如微信 24h 过期时改推 Web / 飞书）")),
       h("div", { class: "row" }, saveNotify),
-      !(opts?.feishu?.length) || !opts?.weixin
-        ? h(
-            "div",
-            { class: "row" },
-            h("span", { class: "muted grow" }, "飞书或微信未绑定前无法勾选。"),
-            !(opts?.feishu?.length)
-              ? h("button", { class: "btn ghost small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "bindings" })) }, "绑定飞书")
-              : null,
-            !opts?.weixin
-              ? h("button", { class: "btn ghost small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "绑定微信")
-              : null,
-          )
-        : null,
+      h("div", { class: "row", hidden: !!opts?.feishu?.length && !!opts?.weixin },
+        h("span", { class: "muted grow" }, "飞书或微信未绑定前无法勾选。"),
+        !opts?.feishu?.length
+          ? h("button", { class: "btn ghost small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "bindings" })) }, "绑定飞书")
+          : null,
+        h("button", { class: "btn ghost small", "data-bind-weixin": "", hidden: !!opts?.weixin,
+          onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "weixin" })) }, "绑定微信"),
+      ),
     ),
     h(
       "section",
@@ -2030,20 +2046,11 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
           ? h("div", { class: "muted" }, `已绑定专属飞书机器人：${boundFeishuBots.map((b) => `${b.name}${b.enabled ? "" : "（已停用）"}`).join("、")}。打开对应飞书机器人私聊即可直接对话。`)
           : h("div", { class: "muted" }, "在已绑定账号的飞书私聊发送 /bot 可随时切换到此 Bot；也可由管理员配置 1:1 专属飞书机器人。"),
         isAdminUser
-          ? h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "feishu" })) }, "前往设置 → 飞书配置"))
+          ? h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "feishu" })) }, "前往飞书机器人管理"))
           : null,
       ),
       h("div", { class: "bot-divider" }),
-      h("div", { class: "bot-stack" },
-        h(
-          "div",
-          { class: "row" },
-          h("strong", { class: "grow", style: { fontSize: "13.5px" } }, "微信 ClawBot 接入"),
-          wx.bound ? h("span", { class: "status-tag ok" }, "已绑定") : null,
-        ),
-        h("div", { class: "muted" }, wxDesc),
-        h("div", { class: "row" }, wxBtn),
-      ),
+      weixinBindingCard(bot, weixinBinding),
     ),
     h(
       "section",
@@ -2115,7 +2122,7 @@ function renderMembersTab({ bot, shareableUsers }) {
       };
       inviteBox = h("div", { class: "row" }, h("div", { class: "field grow" }, sel), add);
     } else {
-      inviteBox = h("div", { class: "muted" }, "站内暂无其他可邀请的活跃账号（可在「设置 → 用户」中新增账号）。");
+      inviteBox = h("div", { class: "muted" }, "站内暂无其他可邀请的活跃账号（可在「设置 → 实例管理 → 成员与权限」中新增账号）。");
     }
   }
 

@@ -1,6 +1,6 @@
 import { fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { isAdmin, S, ui } from "../state.js";
+import { isAdmin, S } from "../state.js";
 
 // ---------- 用量：按日 / 月 / 年统计 token 和费用（数据见 src/core/usage.ts 按天的账） ----------
 
@@ -80,7 +80,7 @@ export async function usageTab(panel) {
   let unit = "month";
   let anchor = new Date();
   const box = h("div", { class: "section usage-stats" });
-  fill(panel, box, h("button", { class: "btn", onclick: () => ui.settings.selectTab("quota") }, "订阅额度查询"));
+  fill(panel, box);
 
   const render = async () => {
     const period = periodOf(unit, anchor);

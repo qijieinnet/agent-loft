@@ -3,7 +3,9 @@ import { api } from "../lib/api.js";
 import { expertMemoField } from "../lib/memo-access.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { isAdmin, S, ui } from "../state.js";
-import { openAgentDefaults } from "./agent-defaults.js";
+import { checkList, machineTools } from "../lib/tool-picker.js";
+import { settingsLink } from "./common.js";
+import { engineLabels } from "./tabs.js";
 import { expertIcon, reloadExperts, sortExperts } from "../views/experts.js";
 import { baseName } from "../views/topbar.js";
 import { modelPicker } from "../views/model-picker.js";
@@ -90,10 +92,9 @@ function render(box, data, reload) {
         { class: "task-top" },
         h("span", { class: "task-title" }, agentIcon(e.engine, "expert-card-icon"), e.name),
         h("span", { class: "badge" }, "内置"),
-        h("button", { class: "btn", "aria-label": `${e.name} 默认设置`, onclick: () => openAgentDefaults(e.engine, e.name) }, "设置"),
+        h("button", { class: "btn", "aria-label": `${e.name} 默认设置`, onclick: () => ui.settings.follow("defaults/" + e.engine) }, "设置"),
       ),
-      h("div", { class: "task-prompt" }, "使用引擎自带的提示词。默认权限和加载的工具按你的账号保存。"),
-      isAdmin() ? h("button", { class: "btn small", onclick: () => ui.settings.selectTab("engines/" + e.engine) }, "配置实例模型") : null,
+      h("div", { class: "task-prompt" }, "默认权限与工具按账号保存。", isAdmin() ? "可在设置中管理实例模型与斜杠命令。" : null),
     ) : expertCard(data, e, reload);
     row.dataset.expert = e.id;
     row.setAttribute("role", "listitem");
@@ -141,6 +142,7 @@ function render(box, data, reload) {
     rows.set(e.id, row);
     list.append(row);
   }
+  const inactive = isAdmin() ? S.agents.filter(a => !a.enabled || a.allowed === false) : [];
   fill(
     box,
     h(
@@ -149,11 +151,16 @@ function render(box, data, reload) {
       h(
         "p",
         { class: "skill-note" },
-        "拖动卡片左侧手柄调整顺序，自动保存并用于选择智能体。专家决定引擎、提示词和能力。共享给所有账号后，设定由创建者维护，每个人的记忆、技能和 MCP 仍各自独立；点「我的工具」选择自己要用的工具。内置的 Claude Code、Codex 在内置专家卡片的「设置」中选择技能和 MCP。",
+        "拖动卡片左侧手柄调整顺序，自动保存并用于选择智能体。专家决定引擎、提示词和能力。共享给所有账号后，设定由创建者维护，每个人的记忆、技能和 MCP 仍各自独立；点「我的工具」选择自己要用的工具。内置专家的「设置」可调整个人默认。",
       ),
       h("div", { class: "skill-head-btns" }, add),
     ),
     list,
+    inactive.length ? h("div", { class: "section" },
+      h("h4", {}, "其他引擎"),
+      h("p", { class: "settings-note" }, "管理员可配置尚未启用或已绑定其他账号的引擎。"),
+      h("div", { class: "settings-related" }, inactive.map(a =>
+        settingsLink("engines/" + a.id, (engineLabels[a.id] || a.label) + (a.enabled ? " · 已绑定" : " · 未启用"))))) : null,
     data.experts.length ? null : h("div", { class: "tasks-empty" }, h("div", { class: "t" }, "还没有自己的专家"), h("div", { class: "s" }, "点「新建」建一个。")),
   );
 }
@@ -208,9 +215,9 @@ function viewSharedExpert(e) {
 
 function openTools(data, e, reload) {
   const memos = expertMemoField(data.memoLibraries, e.id);
-  const skills = checkList(data.skills.map((s) => ({ id: s.id, label: s.name, hint: s.description })), e.skills, "还没有启用的技能（设置 → 助手 → 技能）");
-  const machine = (data.machineMcp?.[e.engine] ?? []).map((name) => ({ id: `${data.machinePrefix}${name}`, label: `${name}（本机）` }));
-  const mcp = checkList([...data.mcp.map((s) => ({ id: s.id, label: s.name, hint: s.description })), ...machine], e.mcp, "还没有 MCP（设置 → 助手 → MCP）");
+  const skills = checkList(data.skills.map((s) => ({ id: s.id, label: s.name, hint: s.description })), e.skills, "还没有启用的技能（设置 → 智能体 → 技能）");
+  const machine = machineTools(data, e.engine);
+  const mcp = checkList([...data.mcp.map((s) => ({ id: s.id, label: s.name, hint: s.description })), ...machine], e.mcp, "还没有 MCP（设置 → 智能体 → MCP）");
   const save = h("button", { class: "btn primary" }, "保存我的工具");
   const close = modal({ editor: true, title: `${e.name} · 我的工具`, body: h("div", { class: "modal-body" },
     h("p", { class: "muted" }, "只影响你使用这个专家时加载的工具，网页和绑定账号后的飞书私聊共用。未选择时不加载技能或 MCP；记忆使用你自己的设置。子智能体的工具需在对应专家中单独配置。"),
@@ -284,18 +291,6 @@ function codexToolChecks(picked) {
   };
 }
 
-/** 一组勾选框：items [{ id, label, hint }]，返回 { el, value() } */
-function checkList(items, picked, empty) {
-  const boxes = items.map((it) => {
-    const box = h("input", { type: "checkbox", checked: picked.includes(it.id) });
-    return { id: it.id, box, el: h("label", { class: "check-item tool-check-item", title: [it.label, it.hint].filter(Boolean).join(" · ") }, box, h("span", {}, it.label), it.hint ? h("small", {}, it.hint) : null) };
-  });
-  return {
-    el: boxes.length ? h("div", { class: "check-list" }, boxes.map((b) => b.el)) : h("div", { class: "muted" }, empty),
-    value: () => boxes.filter((b) => b.box.checked).map((b) => b.id),
-  };
-}
-
 /** e：编辑这个；preset：新建时预填（模板、复制） */
 function openEditor(data, e, reload, preset) {
   const src = e ?? preset ?? {};
@@ -348,7 +343,7 @@ function openEditor(data, e, reload, preset) {
   const skills = checkList(
     data.skills.map((s) => ({ id: s.id, label: s.name, hint: s.description })),
     src.skills ?? [],
-    "还没有启用的技能（设置 → 助手 → 技能）",
+    "还没有启用的技能（设置 → 智能体 → 技能）",
   );
   const mcpBox = h("div");
   const subBox = h("div");
@@ -356,12 +351,12 @@ function openEditor(data, e, reload, preset) {
   let subs = { value: () => src.subagents ?? [] };
   const renderEngineParts = () => {
     const eng = engine.value;
-    const machine = (data.machineMcp?.[eng] ?? []).map((n) => ({ id: `${data.machinePrefix}${n}`, label: `${n}（本机）`, hint: "机器上配的 MCP，只有管理员能选" }));
+    const machine = machineTools(data, eng);
     const keep = mcp.value();
     mcp = checkList(
       [...data.mcp.map((m) => ({ id: m.id, label: m.name, hint: m.description || mcpTypeLabel(m.type) })), ...machine],
       keep,
-      "还没有 MCP（设置 → 助手 → MCP 里添加）",
+      "还没有 MCP（设置 → 智能体 → MCP 里添加）",
     );
     fill(mcpBox, mcp.el);
     const keepSubs = subs.value();
@@ -422,7 +417,7 @@ function openEditor(data, e, reload, preset) {
       field("我的技能", skills.el, "只影响你的工具选择；共享后其他账号单独选择自己的技能"),
       field("我的 MCP", mcpBox, "只使用你的 MCP；共享后不会把你的 MCP 或凭据交给其他账号"),
       subField,
-      field("记忆", h("label", { class: "check-item" }, memory, h("span", {}, "使用聊天者自己的个人记忆（需在设置 → 个人 → 记忆 → 记忆偏好开启）"))),
+      field("记忆", h("label", { class: "check-item" }, memory, h("span", {}, "使用聊天者自己的个人记忆（需在设置 → 个人 → 记忆与历史 → 记忆偏好开启）"))),
     ),
     section("新对话页", field("欢迎语", welcome), field("快捷提问", quick)),
   );
@@ -628,10 +623,10 @@ function renderMcp(box, data, reload) {
       h(
         "p",
         { class: "skill-note" },
-        "MCP 服务提供查数据、调接口等工具。这里加好后，自定义专家在「专家」里勾选；内置的 Claude Code / Codex 在「专家」页内置卡片的「设置」中选择。可以把自己的 MCP 共享给所有账号：别人拿到的是地址、命令这些设置，标成密钥的项各自填自己的值，你的密钥不会给出去；别人用共享的 MCP 时，调用工具前都会先询问。" +
+        "MCP 服务提供查数据、调接口等工具。添加后，到「专家与引擎」选择加载服务的专家。可以把自己的 MCP 共享给所有账号：别人拿到的是地址、命令这些设置，标成密钥的项各自填自己的值，你的密钥不会给出去；别人用共享的 MCP 时，调用工具前都会先询问。" +
           (canStdio ? "" : "本机进程（stdio）会在服务器上直接执行命令，只有管理员能添加。"),
       ),
-      h("div", { class: "skill-head-btns" }, h("button", { class: "btn primary", onclick: () => openMcpEditor(null, reload) }, icon("plus"), "添加")),
+      h("div", { class: "skill-head-btns" }, settingsLink("experts", "选择加载的专家"), h("button", { class: "btn primary", onclick: () => openMcpEditor(null, reload) }, icon("plus"), "添加")),
     ),
     data.servers.length
       ? h(

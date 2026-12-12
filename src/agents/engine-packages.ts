@@ -77,7 +77,7 @@ export function packageVersion(id: PackageEngine): string | undefined {
 
 export function packageEntry(id: PackageEngine, name: string = engineSpecs[id].packages[0]): string {
   const root = currentRoot(id);
-  if (!root) throw new Error("请在「设置 → 引擎与模型」安装 " + id + " SDK");
+  if (!root) throw new Error("请在「设置 → 智能体 → 专家与引擎 → 对应引擎的设置 → 实例配置」安装 " + id + " SDK");
   return path.join(root, "node_modules", name, manifest(root, name).main);
 }
 

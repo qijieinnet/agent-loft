@@ -1,6 +1,6 @@
 import { h, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { S } from "../state.js";
+import { S, ui } from "../state.js";
 import { renderSidebar } from "../views/sidebar.js";
 import { loadQuota, scheduleIdleQuota } from "../views/quota.js";
 import { catalogCache, catalogDefaults, catalogLoaded, renderContext, renderTopbar } from "../views/topbar.js";
@@ -69,14 +69,26 @@ export function saveButton(onSave, label = "保存") {
   btn.onclick = async () => {
     const form = btn.closest("[data-form]");
     btn.disabled = true;
+    if (form) {
+      form.dataset.saving = "";
+      form.inert = true;
+    }
     let ok = false;
     try {
       ok = (await onSave()) !== false;
     } catch (err) {
       toast(err.message);
     }
+    if (form) {
+      delete form.dataset.saving;
+      form.inert = false;
+    }
     if (ok) markClean(form);
     else btn.disabled = false;
   };
   return btn;
+}
+
+export function settingsLink(route, label) {
+  return h("button", { type: "button", class: "btn small", onclick: () => ui.settings.follow(route) }, label);
 }
