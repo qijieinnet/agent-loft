@@ -249,9 +249,11 @@ export function database(): DatabaseSync {
   opened.exec(syncSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
-  if (!opened.prepare("PRAGMA table_info(bot_channel_messages)").all().some(c => c.name === "quote_text")) {
+  const channelColumns = opened.prepare("PRAGMA table_info(bot_channel_messages)").all();
+  for (const [col, type] of [["quote_text", "TEXT"], ["collaboration_json", "TEXT"], ["intro_length", "INTEGER"]] as const) {
+    if (channelColumns.some(c => c.name === col)) continue;
     try {
-      opened.exec("ALTER TABLE bot_channel_messages ADD COLUMN quote_text TEXT");
+      opened.exec(`ALTER TABLE bot_channel_messages ADD COLUMN ${col} ${type}`);
     } catch (err) {
       if (!/duplicate column/i.test(String(err))) throw err;
     }

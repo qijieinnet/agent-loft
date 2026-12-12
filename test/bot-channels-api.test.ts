@@ -30,6 +30,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const cancelled = new Promise<void>(resolve => { resolveCancel = resolve; });
   let quickPrompt = "";
   let holdApiTurn = false;
+  let onLive!: () => void;
+  const live = new Promise<void>(resolve => { onLive = resolve; });
   let releaseApiTurn: (() => void) | null = null;
   hub.registerDriver({
     id: "claude",
@@ -61,6 +63,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
           setTimeout(() => {
             events.onSessionId("fake-api-sid");
             events.onTurnStart?.();
+            events.onTextDelta("正在核实");
+            onLive();
           }, 5);
           return;
         }
@@ -219,7 +223,12 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   holdApiTurn = true;
   const firstRes = await req("POST", `/api/channels/${channel.id}/messages`, { text: "@架构师 第一条占位" });
   assert.equal(firstRes.status, 200);
-  await new Promise((r) => setTimeout(r, 25));
+  await live;
+  for (const suffix of ["", "/messages"]) {
+    const res = await req("GET", `/api/channels/${channel.id}${suffix}`);
+    const data = await res.json() as { messages: Array<{ status: string; text: string }> };
+    assert.equal(data.messages.find(m => m.status === "streaming")?.text, "正在核实");
+  }
 
   const first = await firstRes.json() as { userMessage: { id: string } };
   const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, {

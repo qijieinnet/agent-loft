@@ -84,6 +84,15 @@ export type BotChannelStep = {
   text: string;
 };
 
+/** 由编排器写在协作通知上。成员回复通过 replyToId 指向通知，互问可另行引用消息。 */
+export type ChannelCollaboration = {
+  kind: "assign" | "transfer" | "reply";
+  parentMessageId?: string;
+  targetName: string;
+  subject: string;
+  wait: boolean;
+};
+
 export type BotChannelMessage = {
   seq: number;
   id: string;
@@ -95,6 +104,8 @@ export type BotChannelMessage = {
   attachments: AttachmentInfo[];
   replyToId?: string;
   quoteText?: string;
+  collaboration?: ChannelCollaboration;
+  introLength?: number;
   targetBotIds: string[];
   taskId?: string;
   convKey?: string;
@@ -236,6 +247,8 @@ type ChannelMessageRow = {
   attachments_json: string;
   reply_to_id: string | null;
   quote_text: string | null;
+  collaboration_json: string | null;
+  intro_length: number | null;
   target_bot_ids_json: string;
   task_id: string | null;
   conv_key: string | null;
@@ -352,6 +365,8 @@ function rowToMessage(r: ChannelMessageRow): BotChannelMessage {
     authorName: r.author_name,
     text: r.text,
     attachments: parseJson<AttachmentInfo[]>(r.attachments_json, []),
+    ...(r.collaboration_json ? { collaboration: parseJson<ChannelCollaboration | undefined>(r.collaboration_json, undefined) } : {}),
+    ...(r.intro_length ? { introLength: r.intro_length } : {}),
     ...(r.quote_text ? { quoteText: r.quote_text } : {}),
     ...(r.reply_to_id ? { replyToId: r.reply_to_id } : {}),
     targetBotIds: parseJson<string[]>(r.target_bot_ids_json, []),
@@ -1181,6 +1196,7 @@ export type AppendChannelMessageInput = {
   attachments?: AttachmentInfo[];
   replyToId?: string;
   quoteText?: string;
+  collaboration?: ChannelCollaboration;
   targetBotIds?: string[];
   taskId?: string;
   convKey?: string;
@@ -1197,9 +1213,9 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
   sql(
     `INSERT INTO bot_channel_messages (
       id, channel_id, author_kind, author_id, author_name, text,
-      attachments_json, reply_to_id, quote_text, target_bot_ids_json, task_id, conv_key,
+      attachments_json, reply_to_id, quote_text, collaboration_json, target_bot_ids_json, task_id, conv_key,
       status, steps_json, footer, changes_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.channelId,
@@ -1210,6 +1226,7 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     JSON.stringify(input.attachments ?? []),
     input.replyToId ?? null,
     input.quoteText?.slice(0, BOT_CHANNEL_LIMITS.messageText) || null,
+    input.collaboration ? JSON.stringify(input.collaboration) : null,
     JSON.stringify(input.targetBotIds ?? []),
     input.taskId ?? null,
     input.convKey ?? null,
@@ -1235,6 +1252,7 @@ export function updateChannelMessage(
     footer: string;
     changes: TurnChanges;
     taskId: string;
+    introLength: number;
   }>,
   opts: { emit?: boolean } = {},
 ): BotChannelMessage | undefined {
@@ -1249,7 +1267,7 @@ export function updateChannelMessage(
   const taskId = patch.taskId !== undefined ? patch.taskId : existing.taskId;
   sql(
     `UPDATE bot_channel_messages SET
-      text = ?, status = ?, steps_json = ?, footer = ?, changes_json = ?, task_id = ?, updated_at = ?
+      text = ?, status = ?, steps_json = ?, footer = ?, changes_json = ?, task_id = ?, intro_length = ?, updated_at = ?
      WHERE id = ?`,
   ).run(
     text,
@@ -1258,6 +1276,7 @@ export function updateChannelMessage(
     footer ?? null,
     changes ? JSON.stringify(changes) : null,
     taskId ?? null,
+    patch.introLength ?? existing.introLength ?? null,
     now,
     id,
   );

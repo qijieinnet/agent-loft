@@ -65,6 +65,7 @@ type ActiveRun = {
   chain: string[];
   depth: number;
   text: string;
+  intro?: string;
   steps: BotChannelStep[];
   footer?: string;
   changes?: TurnChanges;
@@ -220,6 +221,7 @@ function pumpQueue(): void {
             item.start(release, item.resourceKeys);
           } catch (err) {
             release();
+            item.cancel("启动排队任务失败");
             console.error(`[bot-channels] 启动排队任务失败 (${item.botId}):`, err);
           }
           progressed = true;
@@ -403,6 +405,7 @@ async function dispatchToChannelBot(params: {
   originName: string;
   task?: BotChannelTask;
   replyToId?: string;
+  collaborationNotice?: BotChannelMessage;
   userMessageId?: string;
   resources?: string[];
   callerConvKey?: string;
@@ -418,7 +421,8 @@ async function dispatchToChannelBot(params: {
     attachments = [],
     originName,
     task,
-    replyToId,
+    collaborationNotice,
+    replyToId = collaborationNotice?.id,
     userMessageId,
     callerConvKey,
     chain = [botId],
@@ -471,6 +475,7 @@ async function dispatchToChannelBot(params: {
     const latestBot = getBot(botId);
     if (!latestBot || latestBot.archivedAt) {
       releaseLocks();
+      if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "error" });
       if (task) updateChannelTask(task.id, { state: "failed", error: "成员 Bot 已不可用" });
       for (const w of waiters) {
         if (w.timer) clearTimeout(w.timer);
@@ -505,6 +510,7 @@ async function dispatchToChannelBot(params: {
       steps: [],
     });
     startedMessageId = placeholder.id;
+    if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "completed" });
 
     // 兜底：理论上 convKey 锁已保证无并发，若因外部直接调 hub 残留旧 run 则温柔收尾
     const prevRun = activeRuns.get(cb.convKey);
@@ -546,6 +552,7 @@ async function dispatchToChannelBot(params: {
   };
 
   const cancelQueued = (reason: string) => {
+    if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "cancelled" });
     if (task) updateChannelTask(task.id, { state: "cancelled", error: reason });
     if (userMessageId && !hasQueuedForUserMessage(userMessageId)) {
       const uMsg = getChannelMessage(userMessageId);
@@ -603,6 +610,8 @@ function finalizeRun(
 
   const updated = updateChannelMessage(run.messageId, {
     text: finalText,
+    // 有的驱动只返回最终答复，此时不能按流式前言的长度截断正文。
+    ...(run.intro && !finalText.startsWith(run.intro) ? { introLength: 0 } : {}),
     status: outcome.ok ? "completed" : cancelled ? "cancelled" : "error",
     steps: run.steps,
     ...(outcome.footer ? { footer: outcome.footer } : {}),
@@ -960,6 +969,23 @@ export function currentChannelRunOf(convKey: string): ActiveRun | undefined {
   return activeRuns.get(convKey);
 }
 
+/** 只在首次协作时记录分界，后续增量仍写入同一条可引用、可复制的回复。 */
+function captureChannelIntro(run: ActiveRun | undefined): void {
+  if (!run || run.intro !== undefined) return;
+  run.intro = run.text;
+  if (run.intro) updateChannelMessage(run.messageId, { text: run.text, introLength: run.text.length, steps: run.steps });
+}
+
+async function dispatchCollaboration(params: Parameters<typeof dispatchToChannelBot>[0] & { collaborationNotice: BotChannelMessage }) {
+  try {
+    return await dispatchToChannelBot(params);
+  } catch (err) {
+    updateChannelMessage(params.collaborationNotice.id, { status: "error" });
+    if (params.task) updateChannelTask(params.task.id, { state: "failed", error: err instanceof Error ? err.message : String(err) });
+    throw err;
+  }
+}
+
 /** 派发子任务给同频道另一位成员 Bot */
 export async function executeChannelAssign(params: {
   channelId: string;
@@ -970,8 +996,10 @@ export async function executeChannelAssign(params: {
   expectedResult?: string;
   resources?: string[];
   wait?: boolean;
+  transfer?: boolean;
 }): Promise<{ taskId: string; messageId: string; waited: boolean; ok: boolean; text: string; error?: string }> {
-  const { channelId, fromBotId, fromConvKey, targetBotId, resources = [], wait = true } = params;
+  const { channelId, fromBotId, fromConvKey, targetBotId, resources = [], transfer = false } = params;
+  const wait = !transfer && params.wait !== false;
   if (fromBotId === targetBotId) throw new Error("不能将子任务分配给自己");
   const channel = getBotChannel(channelId);
   if (!channel || channel.archivedAt) throw new Error("频道不存在或已归档");
@@ -994,17 +1022,25 @@ export async function executeChannelAssign(params: {
   }
 
   const instruction = params.task.trim().slice(0, 8000);
-  const expectedResult = (params.expectedResult || "完成子任务并给出清晰结论。").trim().slice(0, 2000);
+  const defaultResult = transfer ? "完成整项任务并直接答复用户。" : "完成子任务并给出清晰结论。";
+  const expectedResult = (params.expectedResult || defaultResult).trim().slice(0, 2000);
   if (!instruction) throw new Error("子任务内容不能为空");
 
+  captureChannelIntro(callerRun);
+  const subject = instruction.slice(0, 240) + (instruction.length > 240 ? "…" : "");
   const notice = appendChannelMessage({
     channelId,
     authorKind: "system",
     authorId: fromBotId,
     authorName: fromBot?.name || fromBotId,
-    text: `**${fromBot?.name || fromBotId}** 向 **@${targetBot.name}** 派发子任务：${instruction.slice(0, 240)}${instruction.length > 240 ? "…" : ""}`,
+    text: `**${fromBot?.name || fromBotId}** 向 **@${targetBot.name}** ${transfer ? "转交整项任务" : "派发子任务"}：${subject}`,
+    collaboration: {
+      kind: transfer ? "transfer" : "assign",
+      ...(callerRun ? { parentMessageId: callerRun.messageId } : {}),
+      targetName: targetBot.name, subject, wait,
+    },
     targetBotIds: [targetBotId],
-    status: "completed",
+    status: "queued",
   });
 
   const subtask = createChannelTask({
@@ -1025,18 +1061,20 @@ export async function executeChannelAssign(params: {
     triggerMsg: notice,
     upToSeq: notice.seq,
     directInstruction: `${instruction}\n\n期望产出：${expectedResult}`,
-    senderLabel: `同频道成员「${fromBot?.name || fromBotId}」向你派发子任务（任务 ID: ${subtask.id}）`,
+    senderLabel: `同频道成员「${fromBot?.name || fromBotId}」向你${transfer ? "转交整项任务" : "派发子任务"}（任务 ID: ${subtask.id}）`,
     isLeadRouting: false,
-    extraGuidance: "请直接完成该子任务并在本轮输出结构化结果；结果会同时展示在频道中并回传给发起成员汇总。",
+    extraGuidance: transfer
+      ? "你已接手整项任务，请直接面向用户给出最终答复，无需交回原成员汇总。"
+      : "请直接完成该子任务并在本轮输出结构化结果，供发起成员汇总。",
   });
 
-  const dispatched = await dispatchToChannelBot({
+  const dispatched = await dispatchCollaboration({
     channel,
     botId: targetBotId,
     promptText,
-    originName: `${fromBot?.name || fromBotId} 派单`,
+    originName: `${fromBot?.name || fromBotId} ${transfer ? "转交" : "派单"}`,
     task: subtask,
-    replyToId: notice.id,
+    collaborationNotice: notice,
     resources,
     callerConvKey: fromConvKey,
     chain,
@@ -1073,7 +1111,7 @@ export async function executeChannelTransfer(params: {
   expectedResult?: string;
   resources?: string[];
 }): Promise<{ taskId: string; messageId: string }> {
-  const res = await executeChannelAssign({ ...params, wait: false });
+  const res = await executeChannelAssign({ ...params, transfer: true });
   return { taskId: res.taskId, messageId: res.messageId };
 }
 
@@ -1110,6 +1148,7 @@ export async function executeChannelReply(params: {
     if (firstKey) rootReplyCounts.delete(firstKey);
   }
 
+  captureChannelIntro(callerRun);
   const askMsg = appendChannelMessage({
     channelId,
     authorKind: "system",
@@ -1117,8 +1156,13 @@ export async function executeChannelReply(params: {
     authorName: fromBot?.name || fromBotId,
     text: `**${fromBot?.name || fromBotId}** 向 **@${targetBot.name}** 追问：${question}`,
     ...(messageId ? { replyToId: messageId } : {}),
+    collaboration: {
+      kind: "reply",
+      ...(callerRun ? { parentMessageId: callerRun.messageId } : {}),
+      targetName: targetBot.name, subject: question, wait: true,
+    },
     targetBotIds: [targetBotId],
-    status: "completed",
+    status: "queued",
   });
 
   const promptText = buildChannelTurnPrompt({
@@ -1132,12 +1176,13 @@ export async function executeChannelReply(params: {
     extraGuidance: "这是同频道成员的内部核对提问（不是用户的新需求）。请用简短清晰的答复直接回答对方问题，不要再调用 channel_reply / channel_assign / channel_transfer。",
   });
 
-  const dispatched = await dispatchToChannelBot({
+  const dispatched = await dispatchCollaboration({
     channel,
     botId: targetBotId,
     promptText,
     originName: `${fromBot?.name || fromBotId} 追问`,
-    replyToId: askMsg.id,
+    collaborationNotice: askMsg,
+    callerConvKey: fromConvKey,
     chain: [...(callerRun?.chain ?? [fromBotId]), targetBotId],
     depth: (callerRun?.depth ?? 0) + 1,
     wait: true,

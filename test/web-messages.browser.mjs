@@ -1571,3 +1571,198 @@ test("划词浮条随滚动消失，问答卡支持拖动、停止与主动关�
   await page.keyboard.press("Escape");
   await card.waitFor({ state: "hidden" });
 });
+
+for (const width of [1280, 390]) test(`频道协作：流式分支、最终答复、历史恢复和整单交接（${width}px）`, { timeout: 30000 }, async t => {
+  const page = await fixture(t, { width, height: 840 }, { drafts: true });
+  const channel = { id: "team", name: "开发", bots: [], userCount: 1 };
+  const parent = { id: "p", seq: 1, authorKind: "bot", authorName: "瓦力", authorId: "w", status: "streaming",
+    text: "我来核对。", introLength: 5, createdAt: Date.now() };
+  const notice = { id: "n", seq: 2, authorKind: "system", authorId: "w", authorName: "瓦力", status: "queued",
+    collaboration: { kind: "assign", subject: "检查昨晚的备份日志", targetName: "伊娃", parentMessageId: "p", wait: true },
+    targetBotIds: ["e"], text: "派发子任务" };
+  const child = { ...parent, id: "c", seq: 3, authorId: "e", authorName: "伊娃", text: "", introLength: 0, replyToId: "n" };
+  let messages = [parent];
+  await page.route("**/api/channels/team", route => route.fulfill({ json: { channel, messages, pending: [] } }));
+  const open = () => page.evaluate(async () => (await import("/views/channels.js")).openChannel("team"));
+  const send = data => page.evaluate(async data => {
+    const { onChannelWsEvent } = await import("/views/channels.js");
+    for (const event of data) onChannelWsEvent({ channelId: "team", ...event });
+  }, data);
+  const msg = message => ({ t: "ch-msg", message });
+  const delta = (messageId, delta) => ({ t: "ch-delta", messageId, delta });
+  const feed = page.locator(".ch-messages-inner");
+  const group = feed.locator('[data-msg-id="p"] > .ch-collab-group');
+  const branch = group.locator('[data-msg-id="n"]');
+  const reply = branch.locator('[data-msg-id="c"]');
+  await open();
+  await send([msg(notice)]);
+  assert.match(await branch.innerText(), /瓦力 → 伊娃/);
+  assert.match(await branch.innerText(), /排队中/);
+  assert.match(await feed.innerText(), /等待伊娃回复/);
+  notice.status = "completed";
+  await send([msg(child), msg(notice), delta("c", "正在读取日志")]);
+  await reply.getByText("正在读取日志").waitFor();
+  assert.equal(await feed.locator(':scope > [data-msg-id="c"]').count(), 0);
+  assert.equal(await reply.locator(".ch-reply-quote").count(), 0);
+  assert.ok(await feed.evaluate(el => el.scrollWidth <= el.clientWidth));
+  child.status = "completed";
+  child.text = "日志正常";
+  await send([msg(child), delta("p", "都成功了。")]);
+  await feed.getByText("都成功了。").waitFor();
+  const live = await feed.innerText();
+  assert.ok(live.indexOf("我来核对") < live.indexOf("日志正常") && live.indexOf("日志正常") < live.indexOf("都成功了"));
+  parent.status = "completed";
+  parent.text += "都成功了。";
+  await send([msg(parent)]);
+  assert.equal(await reply.isVisible(), false);
+  assert.ok(await feed.locator(':scope > .latest[data-msg-id="p"]').isVisible());
+  await branch.locator("summary").click();
+  assert.equal(await reply.isVisible(), true);
+  const ask = { ...notice, id: "ask", seq: 4, collaboration: { ...notice.collaboration, kind: "reply", subject: "是否需要补跑？" } };
+  const failed = { ...child, id: "f", seq: 5, status: "error", replyToId: "ask", text: "核对失败" };
+  messages = [parent, notice, child, ask, failed];
+  await open();
+  assert.equal(await reply.isVisible(), false);
+  assert.match(await group.innerText(), /1\/2 已完成/);
+  assert.ok(await group.getByText("核对失败").isVisible());
+  await send([{ t: "ch-msg-del", messageId: "n" }]);
+  assert.equal(await feed.locator(':scope > [data-msg-id="c"]').count(), 1);
+
+  const transfer = { ...notice, collaboration: { ...notice.collaboration, kind: "transfer", wait: false } };
+  messages = [{ ...parent, status: "streaming" }, transfer, child];
+  await open();
+  assert.match(await feed.innerText(), /整单转交/);
+  assert.match(await feed.innerText(), /接手处理/);
+  assert.equal(await feed.locator(':scope > [data-msg-id="c"].latest').count(), 1);
+  assert.equal(await feed.locator(".thinking:visible").count(), 0);
+  await send([msg({ ...parent, text: "任务已转交" })]);
+  assert.doesNotMatch(await feed.innerText(), /任务已转交/);
+  await feed.locator("summary").click();
+  assert.match(await feed.innerText(), /任务已转交/);
+
+  messages = [parent, { ...transfer, status: "error" }];
+  await open();
+  assert.match(await feed.innerText(), /执行失败/);
+  assert.match(await feed.innerText(), /都成功了/);
+  assert.equal(await feed.locator(':scope > [data-msg-id="p"]').count(), 1);
+
+  // 首屏只有子回复，向上翻页补齐父消息和通知，再从用户引用跳进折叠分支。
+  const quoted = { id: "u", seq: 4, authorKind: "user", authorId: "u1", text: "这条呢", replyToId: child.id, createdAt: Date.now() };
+  await page.route("**/api/channels/team", route => route.fulfill({ json: { channel, messages: [child, quoted], pending: [], hasMore: true } }));
+  await page.route("**/api/channels/team/messages?*", route => route.fulfill({ json: { messages: [parent, notice], hasMore: false } }));
+  await open();
+  await feed.locator('[data-msg-id="c"]').evaluate(el => { window.beforePaging = el; });
+  await feed.locator(".history-more").click();
+  await branch.waitFor();
+  assert.equal(await reply.evaluate(el => el === window.beforePaging), true);
+  assert.equal(await reply.isVisible(), false);
+  await feed.locator('[data-msg-id="u"] .ch-reply-quote').click();
+  assert.ok(await reply.isVisible());
+  assert.equal(await feed.locator('[data-msg-id="c"]').count(), 1);
+});
+
+for (const width of [1280, 390]) test(`频道发送定位：排队转执行、重连与流式回复不让短消息回落（${width}px）`, { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width, height: 840 }, { drafts: true });
+  const channel = { id: "pin", name: "频道定位", bots: [], userCount: 1 };
+  const previous = { id: "old", seq: 1, authorKind: "bot", authorId: "bot", authorName: "助手",
+    text: "上一轮内容\n\n".repeat(45), status: "completed", createdAt: Date.now() };
+  const user = { id: "mine", seq: 2, authorKind: "user", authorId: "u1", authorName: "我",
+    text: "新的一轮", status: "queued", createdAt: Date.now() };
+  const answer = { ...previous, id: "answer", seq: 3, status: "streaming", text: "", replyToId: user.id };
+  const messages = [previous];
+  await page.route("**/api/channels/pin", route => route.fulfill({ json: { channel, messages, pending: [] } }));
+  await page.route("**/api/channels/pin/messages", route => route.fulfill({ json: { userMessage: user } }));
+  await page.evaluate(async () => {
+    const { openChannel, onChannelWsEvent, resubscribeActiveChannel } = await import("/views/channels.js");
+    window.refreshPinChannel = resubscribeActiveChannel;
+    window.channelEvent = event => onChannelWsEvent({ channelId: "pin", ...event });
+    window.pinPosition = () => {
+      const scroller = document.querySelector(".ch-timeline");
+      const top = Math.max(scroller.getBoundingClientRect().top, window.ui.topbar.getBoundingClientRect().bottom);
+      return document.querySelector('[data-msg-id="mine"]').getBoundingClientRect().top - top - 12;
+    };
+    await openChannel("pin");
+  });
+  const emit = event => page.evaluate(event => window.channelEvent(event), event);
+  const deliver = message => emit({ t: "ch-msg", message });
+  const position = () => page.evaluate(() => window.pinPosition());
+  const assertPinned = async label => {
+    const offset = await position();
+    assert.ok(Math.abs(offset) < 3, `${label}，偏移 ${offset}px`);
+  };
+  await page.locator(".ch-composer textarea").fill(user.text);
+  await page.locator(".ch-composer .send-btn").click();
+  messages.push(user);
+  await deliver(user);
+  await page.waitForFunction(() => Math.abs(window.pinPosition()) < 3, null, { timeout: 3000 });
+  user.status = "completed";
+  messages.push(answer);
+  await deliver(user);
+  await deliver(answer);
+  await emit({ t: "ch-delta", messageId: answer.id, delta: "正在核对" });
+  await page.getByText("正在核对", { exact: true }).waitFor();
+  await assertPinned("排队开始执行");
+  answer.text = "重连后的短回复";
+  await page.evaluate(() => window.refreshPinChannel());
+  await page.getByText(answer.text, { exact: true }).waitFor();
+  await page.setViewportSize({ width, height: 780 });
+  await page.waitForFunction(() => window.innerHeight === 780);
+  await assertPinned("重连和窗口变化");
+  const area = page.locator(".ch-timeline");
+  const before = await area.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -350 }));
+    el.scrollTop -= 350;
+    return el.scrollTop;
+  });
+  await deliver({ ...answer, text: "又一条短回复" });
+  assert.equal(await area.evaluate(el => el.scrollTop), before, "手动上翻后不能抢回滚动位置");
+  await page.locator(".ch-composer-wrap .to-bottom").click();
+  await page.waitForFunction(() => Math.abs(window.pinPosition()) < 3);
+  await deliver({ ...answer, text: "长回复\n\n".repeat(60) });
+  assert.ok(await area.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 3), "回复超过一屏后继续跟随");
+  await deliver({ ...answer, text: "已完成", status: "completed" });
+  await assertPinned("长回复收起后");
+});
+
+test("频道普通发送：晚到的重连快照不能覆盖刚顶到上方的消息", { timeout: 15000 }, async t => {
+  const page = await fixture(t, { width: 390, height: 800 }, { drafts: true });
+  const channel = { id: "lag", name: "频道", bots: [], userCount: 1, resetSeq: 0 };
+  const older = { id: "prior", seq: 1, authorKind: "bot", authorName: "助手", text: "旧消息\n\n".repeat(35), status: "completed", createdAt: 1 };
+  const user = { id: "new", seq: 2, authorKind: "user", authorId: "u1", authorName: "我", text: "新消息", status: "completed", createdAt: 2 };
+  const answer = { ...older, id: "ack", seq: 3, text: "最新答复", replyToId: user.id };
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  await page.route("**/api/channels/lag", async route => {
+    const read = ++reads;
+    if (read === 2) {
+      pending.resolve();
+      await release.promise;
+    }
+    const messages = read <= 2 ? [older] : [older, user, answer];
+    await route.fulfill({ json: { channel: { ...channel, latestSeq: messages.at(-1).seq }, messages, pending: [] } });
+  });
+  await page.route("**/api/channels/lag/messages", route => route.fulfill({ json: { userMessage: user } }));
+  await page.evaluate(async () => {
+    const channels = await import("/views/channels.js");
+    await channels.openChannel("lag");
+    channels.resubscribeActiveChannel();
+  });
+  await pending.promise;
+  await page.locator(".ch-composer textarea").fill(user.text);
+  await page.locator(".ch-composer .send-btn").click();
+  await page.evaluate(async message => {
+    const channels = await import("/views/channels.js");
+    channels.onChannelWsEvent({ t: "ch-msg", channelId: "lag", message });
+  }, user);
+  const atTop = () => page.waitForFunction(() => {
+    const top = Math.max(document.querySelector(".ch-timeline").getBoundingClientRect().top, window.ui.topbar.getBoundingClientRect().bottom);
+    return Math.abs(document.querySelector('[data-msg-id="new"]').getBoundingClientRect().top - top - 12) < 3;
+  }, null, { timeout: 3000 });
+  await atTop();
+  release.resolve();
+  await page.getByText(answer.text, { exact: true }).waitFor({ timeout: 3000 });
+  await atTop();
+  assert.equal(reads, 3);
+  assert.equal(await page.locator('[data-msg-id="new"]').count(), 1);
+});

@@ -755,3 +755,123 @@ button.ch-reply-quote:hover {
     height: 44px;
   }
 }
+
+/* 频道协作：同一条回复内的任务分支，整单交接单独占一行。 */
+.ch-collab-group {
+  margin: 4px 0 4px 9px;
+  padding-inline-start: 14px;
+  border-inline-start: 2px solid var(--border);
+  min-width: 0;
+}
+.ch-collab {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--fg);
+}
+.ch-collab > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  min-height: 36px;
+  cursor: pointer;
+}
+.ch-collab > summary::-webkit-details-marker {
+  display: none;
+}
+.ch-collab > summary > span:last-child svg {
+  width: 14px;
+  height: 14px;
+  color: var(--fg-faint);
+}
+.ch-collab[open] > summary > span:last-child svg {
+  transform: rotate(180deg);
+}
+.ch-collab-route,
+.ch-collab-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ch-collab-route {
+  font-weight: 600;
+  flex-shrink: 0;
+  max-width: 45%;
+}
+.ch-collab-title {
+  flex: 1;
+  color: var(--fg-soft);
+}
+.ch-collab-kind,
+.ch-collab-state,
+.ch-collab-role,
+.ch-collab-count,
+.ch-collab-resume {
+  font-size: 12px;
+  color: var(--fg-soft);
+}
+.ch-collab-kind,
+.ch-collab-role {
+  background: var(--bg-hover);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.ch-collab-state,
+.ch-collab-kind {
+  flex: none;
+}
+.ch-collab[data-state="completed"] > summary .ch-collab-state {
+  color: var(--ok);
+}
+.ch-collab[data-state="error"] > summary .ch-collab-state,
+.ch-collab[data-state="cancelled"] > summary .ch-collab-state {
+  color: var(--danger);
+}
+.ch-collab-subject {
+  color: var(--fg-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-bottom: 6px;
+}
+.ch-collab[open] > summary .ch-collab-title {
+  visibility: hidden;
+}
+.ch-collab > .ch-msg-ai {
+  background: var(--bg-hover);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
+  font-size: 14px;
+}
+.ch-collab-resume {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .ch-collab-group {
+    margin-inline-start: 3px;
+    padding-inline-start: 8px;
+  }
+  .ch-collab > summary {
+    min-height: 44px;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    padding-block: 5px;
+  }
+  .ch-collab-route {
+    max-width: 40%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ch-collab-title {
+    order: 1;
+    flex: 0 0 100%;
+  }
+  .ch-collab[open] > summary .ch-collab-title {
+    display: none;
+  }
+  .ch-collab-state {
+    margin-inline-start: auto;
+  }
+}

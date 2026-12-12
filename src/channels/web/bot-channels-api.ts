@@ -39,6 +39,7 @@ import {
   updateChannelNotebook,
   type BotChannel,
   type BotChannelBot,
+  type BotChannelMessage,
   type BotChannelUser,
 } from "../../core/bot-channels.js";
 import {
@@ -46,6 +47,7 @@ import {
   channelBusyBotIds,
   channelPendingInteractions,
   compactChannelContext,
+  currentChannelRunOf,
   jumpChannelMessage,
   sendChannelMessage,
   stopChannelRuns,
@@ -212,6 +214,13 @@ export function listChannelSummariesForUser(userId: string, includeArchived = fa
   );
 }
 
+// 刷新或翻页时补齐尚未落库的流式正文，避免协作进行中只剩占位消息。
+function withLiveContent(message: BotChannelMessage): BotChannelMessage {
+  if (message.status !== "streaming" || !message.convKey) return message;
+  const run = currentChannelRunOf(message.convKey);
+  return run?.messageId === message.id ? { ...message, text: run.text, steps: run.steps } : message;
+}
+
 function buildChannelDetail(user: User, channelId: string) {
   const found = getBotChannelForUser(user.id, channelId);
   if (!found) throw new HttpError(404, "频道不存在或无权访问");
@@ -252,7 +261,7 @@ function buildChannelDetail(user: User, channelId: string) {
     channel: summary,
     summaryText: channel.summaryText,
     summaryThroughSeq: channel.summaryThroughSeq,
-    messages,
+    messages: messages.map(withLiveContent),
     hasMore: messages.length > 0 && listChannelMessages(channel.id, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0,
     notebook,
     memories,
@@ -398,7 +407,7 @@ export async function handleBotChannelsApi(
       ...(Number.isFinite(limit) ? { limit } : {}),
     });
     const hasMore = messages.length > 0 && listChannelMessages(channelId, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0;
-    sendJson(res, 200, { messages, hasMore });
+    sendJson(res, 200, { messages: messages.map(withLiveContent), hasMore });
     return;
   }
 

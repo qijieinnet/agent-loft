@@ -167,16 +167,20 @@ test("Bot 频道数据库表正确初始化", () => {
   }
 });
 
-test("旧频道表兼容新增 quote_text，已有消息仍可读，重复启动安全", () => {
+test("旧频道表兼容引用和协作字段，已有消息仍可读，重复启动安全", () => {
   database().exec(`ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
+    ALTER TABLE bot_channel_messages DROP COLUMN collaboration_json;
+    ALTER TABLE bot_channel_messages DROP COLUMN intro_length;
     INSERT INTO bot_channel_messages (id,channel_id,seq,author_kind,author_id,author_name,text,status,created_at,updated_at)
     VALUES ('legacy','old',-1,'user','u','用户','原消息','completed',1,1)`);
   closeDatabaseForTest();
   for (let i = 0; i < 2; i++) {
-    assert.ok(database().prepare("PRAGMA table_info(bot_channel_messages)").all().some(c => c.name === "quote_text"));
+    const columns = database().prepare("PRAGMA table_info(bot_channel_messages)").all();
+    for (const field of ["quote_text", "collaboration_json", "intro_length"]) assert.ok(columns.some(c => c.name === field));
     const msg = listChannelMessages("old")[0]!;
     assert.equal(msg.text, "原消息");
     assert.equal(msg.quoteText, undefined);
+    assert.equal(msg.collaboration, undefined);
     closeDatabaseForTest();
   }
 });
@@ -387,6 +391,54 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   assert.equal(listChannelMemories(ch.id).length, 1);
 
   deleteBotChannel(alice.id, ch.id);
+});
+
+test("协作消息关联实际发起轮次，互问复用目录锁，异步委托与整单转交独立记录", { timeout: 8000 }, async t => {
+  const ch = createBotChannel(alice.id, {
+    name: "协作分支", cwd: projDir, botIds: [beBot.id, feBot.id], leadBotId: beBot.id,
+  }, ["claude"]);
+  const fromConvKey = getChannelBot(ch.id, beBot.id)!.convKey;
+  const params = { channelId: ch.id, fromBotId: beBot.id, fromConvKey, targetBotId: feBot.id };
+  holdDriver = true;
+  heldTurns.length = 0;
+  t.after(() => {
+    holdDriver = false;
+    stopChannelRuns(alice.id, ch.id);
+    heldTurns.length = 0;
+    deleteBotChannel(alice.id, ch.id);
+  });
+  const started = new Promise<void>(resolve => {
+    const onDelta = (id: string) => { if (id === ch.id) resolve(); };
+    botChannelEvents.on("delta", onDelta);
+    t.after(() => { botChannelEvents.off("delta", onDelta); });
+  });
+  const { userMessage } = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "核对备份" });
+  await started;
+  holdDriver = false;
+  const messages = () => listChannelMessages(ch.id);
+  const parent = messages().find(m => m.authorKind === "bot")!;
+  const question = await executeChannelReply({ ...params, messageId: userMessage.id, text: "是否完整？" });
+  assert.ok(question.ok);
+  const ask = messages().find(m => m.collaboration?.kind === "reply")!;
+  assert.equal(ask.replyToId, userMessage.id);
+  assert.equal(ask.collaboration?.parentMessageId, parent.id);
+  assert.equal(messages().find(m => m.id === question.messageId)?.replyToId, ask.id);
+  const intro = messages().find(m => m.id === parent.id)!;
+  assert.ok(intro.introLength && intro.introLength === intro.text.length);
+  const assigned = await executeChannelAssign({ ...params, task: "检查日志" });
+  const notice = messages().find(m => m.collaboration?.kind === "assign")!;
+  assert.deepEqual(notice.collaboration, { kind: "assign", parentMessageId: parent.id, targetName: feBot.name, subject: "检查日志", wait: true });
+  assert.equal(messages().find(m => m.id === assigned.messageId)?.replyToId, notice.id);
+  await executeChannelAssign({ ...params, task: "另行复查", wait: false });
+  await executeChannelTransfer({ ...params, task: "接手" });
+  const pending = messages().filter(m => m.status === "queued");
+  assert.deepEqual(pending.map(m => m.collaboration?.kind), ["assign", "transfer"]);
+  stopChannelRuns(alice.id, ch.id, feBot.id);
+  assert.ok(messages().filter(m => pending.some(q => q.id === m.id)).every(m => m.status === "cancelled"));
+  heldTurns[0]!.finish();
+  const final = messages().find(m => m.id === parent.id)!;
+  assert.equal(final.status, "completed");
+  assert.equal(final.introLength, undefined, "驱动单独返回最终正文时，从头显示");
 });
 
 test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send_to_channel 与定时任务", async () => {

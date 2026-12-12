@@ -1,3 +1,4 @@
+import { collaborationBlock, collaborationEntry, syncChannelCollaboration } from "./channel-collaboration.js";
 import { closeSelectionActions, registerSelectionActions } from "./selection-actions.js";
 import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -56,7 +57,7 @@ const C = {
   timelineInnerEl: null,
   ixWrapEl: null,
   spacerEl: null,
-  pinEl: null,
+  pinMessageId: null,
   pinNext: false,
   smoothUntil: 0,
   toBottomEl: null,
@@ -406,7 +407,7 @@ function cleanupChannelDom() {
   C.timelineInnerEl = null;
   C.ixWrapEl = null;
   C.spacerEl = null;
-  C.pinEl = null;
+  C.pinMessageId = null;
   C.pinNext = false;
   C.smoothUntil = 0;
   C.toBottomEl = null;
@@ -477,7 +478,7 @@ export async function openChannel(channelId) {
   S.turnAi = null;
   C.id = channelId;
   C.follow = true;
-  C.pinEl = null;
+  C.pinMessageId = null;
   C.pinNext = false;
   C.smoothUntil = 0;
   C.msgViews.clear();
@@ -515,10 +516,12 @@ function channelUserScrolled() {
 }
 
 function fitChannelSpacer() {
-  const pin = C.pinEl;
   if (!C.spacerEl || !C.timelineEl) return;
-  if (!pin?.isConnected) {
-    C.pinEl = null;
+  // 排队转执行、重连和频道刷新都会替换消息节点。定位跟随消息 ID，不持有旧节点。
+  const entry = C.msgViews.get(C.pinMessageId);
+  const pin = entry?.root;
+  if (!pin?.isConnected || entry.m.seq <= C.detail?.channel.resetSeq) {
+    C.pinMessageId = null;
     C.spacerEl.style.height = "0px";
     return;
   }
@@ -538,9 +541,9 @@ function afterChannelLayout() {
 }
 
 /** 把刚发出的用户消息推到聊天窗口顶部，下面用留白撑住，回复增长时自然吃掉留白（与 messages.js 一致） */
-function pinChannelToTop(el) {
-  if (!C.timelineEl || !el) return;
-  C.pinEl = el;
+function pinChannelToTop(messageId) {
+  if (!C.timelineEl) return;
+  C.pinMessageId = messageId;
   C.follow = true;
   fitChannelSpacer();
   C.smoothUntil = performance.now() + 450;
@@ -615,16 +618,23 @@ function mountChannelShell() {
   });
   C.ro.observe(C.timelineEl);
   C.ro.observe(C.timelineInnerEl);
+  C.ro.observe(C.ixWrapEl);
 }
 
 async function refreshCurrentChannel(scrollBottom = false) {
   if (S.view !== "channel" || !C.id) return;
   const id = C.id;
   const my = ++C.token;
+  const pinAtRequest = C.pinMessageId;
   C.loading = true;
   try {
     const data = await api(`/api/channels/${encodeURIComponent(id)}`);
     if (my !== C.token || S.view !== "channel") return;
+    // 刷新途中刚收到本人新消息，旧快照不能覆盖它。仅在新定位晚于快照时重新读取。
+    const pinned = C.msgViews.get(C.pinMessageId)?.m;
+    if (pinAtRequest !== C.pinMessageId && pinned && pinned.seq > data.channel.latestSeq) {
+      return refreshCurrentChannel(false);
+    }
     if (Number.isFinite(data.serverTime)) setServerTime(data.serverTime);
     const editing = C.detail?.channel.isOwner === data.channel.isOwner
       && C.drawerHostEl?.querySelector(".sheet-form:is([data-dirty], :focus-within)");
@@ -916,6 +926,9 @@ function renderReplyQuote({ replyToId, quoteText }, isUser = false) {
       const target = C.msgViews.get(replyToId)?.root;
       if (!target) return;
       channelUserScrolled();
+      for (let el = target.parentElement; el; el = el.parentElement) {
+        if (el.matches("details.ch-collab")) el.open = true;
+      }
       target.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
       target.classList.add("quote-highlight");
       clearTimeout(target.highlightTimer);
@@ -924,12 +937,14 @@ function renderReplyQuote({ replyToId, quoteText }, isUser = false) {
   }, `${label}：${snippet}`);
 }
 
-function markLatestChannelAi() {
+function syncChannelTimeline() {
+  if (!C.timelineInnerEl) return;
+  syncChannelCollaboration(C.messages, C.msgViews, C.timelineInnerEl, patchChannelAi);
   let latestId = null;
   for (let i = C.messages.length - 1; i >= 0; i--) {
     const m = C.messages[i];
     if (m.authorKind === "user") break;
-    if ((m.authorKind === "bot" || m.authorKind === "task") && m.status !== "streaming") {
+    if ((m.authorKind === "bot" || m.authorKind === "task") && m.status !== "streaming" && !C.msgViews.get(m.id)?.nested) {
       latestId = m.id;
       break;
     }
@@ -959,7 +974,16 @@ function patchChannelAi(entry) {
     );
   }
 
-  v.replyQuote = renderReplyQuote(m, false);
+  v.replyQuote = entry.relation ? null : renderReplyQuote(m, false);
+  if (entry.relation) {
+    v.role ??= h("span", { class: "ch-collab-role" });
+    v.role.textContent = entry.relation.collaboration.kind === "transfer" ? "接手处理" : `回复${entry.relation.authorName}`;
+    if (!v.role.parentNode) v.head.append(v.role);
+  } else {
+    v.role?.remove();
+  }
+  const group = collaborationBlock(entry);
+  const introLength = group ? m.introLength || 0 : 0;
 
   syncStepsView(v, m.steps, {
     working,
@@ -968,9 +992,18 @@ function patchChannelAi(entry) {
   });
 
   const enhance = m.convKey ? (box, opts) => linkReplyFiles(box, { ...opts, convKey: m.convKey }) : undefined;
-  if (m.text) {
+  if (introLength) {
+    v.intro ??= h("div", { class: "md" });
+    const intro = m.text.slice(0, introLength);
+    if (v.introText !== intro) {
+      v.introText = intro;
+      patchMarkdown(v.intro, intro, { enhance, groupImages: !!enhance });
+    }
+  }
+  const body = m.text?.slice(introLength);
+  if (body) {
     if (!v.body) v.body = h("div", { class: "md" });
-    patchMarkdown(v.body, m.text, { live: working, enhance, groupImages: !!enhance });
+    patchMarkdown(v.body, body, { live: working, enhance, groupImages: !!enhance });
   } else {
     v.body = null;
   }
@@ -982,8 +1015,8 @@ function patchChannelAi(entry) {
   }
 
   syncThinkingView(v, {
-    working,
-    hasContent: !!(m.text || m.steps?.length),
+    working: working && !entry.transferred,
+    hasContent: !!(m.text || m.steps?.length || group),
     startAt: m.createdAt,
   });
 
@@ -1009,7 +1042,10 @@ function patchChannelAi(entry) {
     v.actions = renderReplyActions(m.text, m.createdAt, m.footer, { quote: () => quoteChannelMessage(m) });
   }
 
-  placeChildren(entry.root, [v.head, v.replyQuote, v.steps, v.body, v.atts, v.thinking, v.error, v.cancelled, v.actions]);
+  placeChildren(entry.root, [
+    v.head, v.replyQuote, introLength && v.intro, group, group && v.resume,
+    v.steps, v.body, v.atts, v.thinking, v.error, v.cancelled, v.actions,
+  ]);
 }
 
 async function jumpQueuedChannelMessage(msgId, btn) {
@@ -1107,6 +1143,11 @@ function buildMessageEntry(m) {
     C.msgViews.set(m.id, entry);
     return entry;
   }
+  if (m.authorKind === "system" && m.collaboration) {
+    const entry = collaborationEntry(m);
+    C.msgViews.set(m.id, entry);
+    return entry;
+  }
   if (m.authorKind === "system") {
     const root = h(
       "div",
@@ -1194,7 +1235,7 @@ function renderTimeline() {
         }
         btn.after(...entries.map(e => e.root));
         clampChannelUsers(entries);
-        markLatestChannelAi();
+        syncChannelTimeline();
         C.hasMore = !!page.hasMore;
         return C.hasMore;
       },
@@ -1207,7 +1248,8 @@ function renderTimeline() {
   for (const m of C.messages) nodes.push(buildMessageEntry(m).root);
   fill(C.timelineInnerEl, ...nodes);
   clampChannelUsers();
-  markLatestChannelAi();
+  syncChannelTimeline();
+  afterChannelLayout();
 }
 
 function renderChannelInteractions() {
@@ -1627,7 +1669,7 @@ async function sendCurrentChannelMessage() {
     });
     discardChannelDraft(id);
     if (C.id === id) {
-      if (!C.pinEl && !C.pinNext) scrollTimelineToBottom(true);
+      if (!C.pinMessageId && !C.pinNext) scrollTimelineToBottom(true);
       else afterChannelLayout();
     }
   } catch (err) {
@@ -2435,7 +2477,7 @@ export function openCreateChannelModal(opener) {
 /** 根据当前频道消息列表同步顶栏、输入槽与侧边栏的忙碌状态 */
 function syncChannelBusy() {
   const anyStreaming = C.messages.some((x) => x.status === "streaming");
-  const anyQueued = C.messages.some((x) => x.authorKind === "user" && x.status === "queued");
+  const anyQueued = C.messages.some((x) => x.status === "queued");
   const isBusy = anyStreaming || anyQueued;
   const busyBotIds = [
     ...new Set(
@@ -2477,6 +2519,7 @@ export function onChannelWsEvent(msg) {
 
   if (msg.t === "ch-msg") {
     const incoming = msg.message;
+    if (incoming.status === "divider") C.pinMessageId = null;
     const idx = C.messages.findIndex((x) => x.id === incoming.id);
     if (idx >= 0) C.messages[idx] = incoming;
     else C.messages.push(incoming);
@@ -2490,8 +2533,10 @@ export function onChannelWsEvent(msg) {
           : incoming.authorKind === "user"
             ? "user"
             : "ai";
-    let pinnedEl = null;
-    if (existing?.root?.isConnected && existing.kind === "ai" && expectKind === "ai") {
+    let pinIncoming = false;
+    if (existing?.kind === "collaboration" && incoming.collaboration) {
+      existing.m = incoming;
+    } else if (existing?.root?.isConnected && existing.kind === "ai" && expectKind === "ai") {
       existing.m = incoming;
       patchChannelAi(existing);
     } else {
@@ -2506,15 +2551,15 @@ export function onChannelWsEvent(msg) {
         clampChannelUsers([nextEntry]);
         if (!existing && C.pinNext && (!S.user?.id || incoming.authorId === S.user.id)) {
           C.pinNext = false;
-          pinnedEl = nextEntry.root;
+          pinIncoming = true;
         }
       }
     }
-    markLatestChannelAi();
+    syncChannelTimeline();
 
     // 同步 Bot 忙碌状态（同步顶栏、发送/目标槽位及侧边栏，不重建输入框）
     syncChannelBusy();
-    if (pinnedEl) pinChannelToTop(pinnedEl);
+    if (pinIncoming) pinChannelToTop(incoming.id);
     else afterChannelLayout();
     void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
       method: "POST",
@@ -2548,9 +2593,9 @@ export function onChannelWsEvent(msg) {
     const entry = C.msgViews.get(msg.messageId);
     entry?.root?.remove();
     C.msgViews.delete(msg.messageId);
-    markLatestChannelAi();
+    syncChannelTimeline();
     syncChannelBusy();
-    updateChannelToBottomBtn();
+    afterChannelLayout();
     return;
   }
 
