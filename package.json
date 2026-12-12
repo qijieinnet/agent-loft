@@ -1,8 +1,8 @@
 {
   "name": "agent-loft",
-  "version": "0.2.207",
+  "version": "0.2.208",
   "type": "module",
-  "description": "多个 agent 的工作台：把本机 Claude Code / Codex 放到一处统一管理，用飞书和 Web 页面随时驱动——会话、审批、模型切换都共用",
+  "description": "自托管的个人 AI 工作台。用 Codex、Claude Code 等智能体整理笔记、定时巡检、协作开发，在网页、手机、飞书和微信跟进任务。",
   "keywords": [
     "feishu",
     "lark",
@@ -14,7 +14,7 @@
   ],
   "license": "MIT",
   "author": "qijieinnet",
-  "homepage": "https://github.com/qijieinnet/agent-loft#readme",
+  "homepage": "https://qijieinnet.github.io/agent-loft/",
   "bugs": {
     "url": "https://github.com/qijieinnet/agent-loft/issues"
   },

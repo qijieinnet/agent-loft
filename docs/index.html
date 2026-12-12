@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent Loft · 自托管的个人 AI 工作台</title>
+  <meta name="description" content="在自己的电脑或服务器上运行 Codex、Claude Code 等智能体。用手机查看行程、整理笔记、处理授权，让多个助手在频道里分工。">
+  <style>
+    :root{--paper:#faf9f6;--ink:#201f23;--muted:#59575d;--accent:#c33d17;--line:#dedbd6}
+    *{box-sizing:border-box}
+    body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.75 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+    a{color:inherit;text-underline-offset:.25em}
+    a:hover{color:var(--accent)}
+    nav,main,footer{width:min(1180px,90%);margin:auto}
+    nav,footer,.brand,.linkrow{display:flex;align-items:center;gap:24px;flex-wrap:wrap}
+    nav,footer{padding:24px 0;font-size:15px}
+    nav{border-bottom:1px solid var(--line)}
+    nav a,.btn,.brand{text-decoration:none}
+    .brand{margin-right:auto;font-size:23px;font-weight:760;gap:10px;letter-spacing:-.04em}
+    .brand svg{width:44px;height:44px;box-shadow:0 2px 10px #2a140315;border-radius:22%}
+    .hero,.feature{display:grid;align-items:center;gap:5%;grid-template-columns:36fr 59fr}
+    .hero{padding:clamp(56px,8vw,110px) 0}
+    .kicker{font:600 14px/1.5 system-ui;letter-spacing:.09em;color:var(--accent)}
+    h1,h2,h3,p,figure{margin:0}
+    h1{font-size:clamp(38px,4.5vw,62px);letter-spacing:-.055em;line-height:1.24;margin:20px 0 24px}
+    h1 em{color:var(--accent);font-style:normal}
+    p,figcaption{color:var(--muted);text-wrap:pretty}
+    .linkrow{margin-top:30px;gap:22px;font-size:15px;font-weight:600}
+    .btn{display:inline-block;border-radius:9px;background:var(--ink);color:white;padding:12px 21px}
+    .btn:hover{color:white;background:var(--accent)}
+    video{background:#221f28;width:100%;aspect-ratio:16/9;border-radius:18px;display:block;box-shadow:0 14px 32px #37231526}
+    figcaption{font-size:13px;margin-top:20px;text-align:center}
+    section{padding:64px 0;border-top:1px solid var(--line)}
+    h2{font-size:clamp(27px,3.2vw,44px);letter-spacing:-.04em;line-height:1.35;margin:12px 0 20px}
+    h3{font-size:22px;margin:30px 0 6px}
+    .feature img{width:100%;display:block;border-radius:12px;border:1px solid var(--line)}
+    .mobile{display:flex;justify-content:space-evenly;background:#f2ede6;padding:28px 0;border-radius:18px}
+    .mobile a{width:40%}
+    .mobile img{border-radius:18px;box-shadow:0 8px 20px #43241118}
+    .feature img:hover{box-shadow:0 8px 26px #43241124}
+    .install{padding:48px;background:#24232b;color:white;border:0;border-radius:18px;margin-bottom:36px}
+    .install p{color:#d4d1da}
+    .install .kicker,.install a:hover{color:#ffad86}
+    pre{background:#17161d;border-radius:10px;padding:20px 24px;overflow:auto;color:#ffcaab;line-height:1.9}
+    footer{justify-content:space-between;border-top:1px solid var(--line);font-size:14px}
+    @media(max-width:930px){
+      .hero,.feature{grid-template-columns:1fr;gap:34px}
+      .hero,section{padding:42px 0}
+      .hero p{max-width:36em}
+      h1{font-size:clamp(36px,7vw,54px)}
+      .install{padding:28px}
+    }
+    @media(max-width:540px){
+      nav,footer{gap:14px;font-size:14px;padding:18px 0}
+      .brand{font-size:19px;gap:6px}
+      .brand svg{width:34px;height:34px}
+      .mobile{padding:14px 0}
+      .mobile a{width:44%}
+      .mobile img,video{border-radius:10px}
+      pre{font-size:13px;padding:16px 12px}
+      .install{padding:22px 16px}
+      figcaption{font-size:12px}
+    }
+    .chapters:not([hidden]){display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:0 0 48px}
+    .chapters button{font-weight:600;line-height:1.6;font-family:inherit;font-size:16px;cursor:pointer;background:transparent;color:var(--ink);border:0;border-top:2px solid var(--line);text-align:left;padding:12px 10px;border-radius:0 0 8px 8px}
+    .chapters button span{display:block;font:14px/1.7 monospace;color:var(--muted);margin-bottom:4px}
+    .chapters button:hover,.chapters button[aria-current]{background:#f7e9df;border-color:var(--accent)}
+    .chapters button[aria-current] span,.more{color:var(--accent)}
+    .more{display:inline-block;margin-top:16px;font-size:15px}
+    .columns{display:grid;grid-template-columns:1fr 1fr;gap:6%}
+    .feature img{aspect-ratio:1200/850}
+    .mobile img{aspect-ratio:390/858}
+    @media(max-width:760px){
+      .chapters:not([hidden]){grid-template-columns:repeat(3,1fr);margin-bottom:32px}
+      .chapters button{padding:8px 4px;font-size:14px}
+      .columns{display:block}
+    }
+  </style>
+</head>
+<body>
+  <nav aria-label="主导航">
+    <a class="brand" href="./index.html"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="114" fill="#FFFFFF"/><defs><mask id="loft-center" maskUnits="userSpaceOnUse" x="-180" y="-180" width="360" height="360"><rect x="-180" y="-180" width="360" height="360" fill="#FFFFFF"/><circle r="21" fill="#000000"/></mask></defs><g fill="#FF7444" color="#FF7444"><g transform="translate(256 256)"><g mask="url(#loft-center)"><g class="lc-rotor"><g class="lc-arm lc-arm-0"><rect x="-33" y="-133" width="66" height="139" rx="33" fill="#FF7444"/></g><g transform="rotate(120)"><g class="lc-arm lc-arm-1"><rect x="-33" y="-133" width="66" height="139" rx="33" fill="#FFB15B"/></g></g><g transform="rotate(240)"><g class="lc-arm lc-arm-2"><rect x="-33" y="-133" width="66" height="139" rx="33" fill="#F65364"/></g></g></g></g></g></g></svg> Agent Loft</a>
+    <a href="#start">安装</a>
+    <a href="https://github.com/qijieinnet/agent-loft">GitHub ↗</a>
+  </nav>
+  <main>
+    <div class="hero">
+      <header>
+        <div class="kicker">自托管的个人 AI 工作台</div>
+        <h1>从早上的行程，<br>到晚上的<em>发版。</em></h1>
+        <p>让 Codex、Claude Code 等智能体在你的电脑或服务器上工作。整理笔记、检查备份、分头写代码。离开电脑，手机上也能接着做。</p>
+        <div class="linkrow"><a class="btn" href="#start">开始使用</a><a href="https://github.com/qijieinnet/agent-loft/releases">下载桌面端 ↗</a></div>
+      </header>
+      <figure>
+        <video poster="media/poster.webp" controls playsinline preload="metadata" aria-label="45 秒无声字幕演示，从早晚提醒、家庭备忘录到频道协作、交接和手机操作" src="media/agent-loft.mp4"></video>
+        <figcaption>45 秒演示 · 模拟数据 · <a href="media/agent-loft.mp4" download>下载 MP4</a></figcaption>
+      </figure>
+    </div>
+    <div class="chapters" role="group" aria-label="从指定章节播放视频" hidden>
+      <button type="button" data-time="0"><span>00:00</span>个人助手</button>
+      <button type="button" data-time="8"><span>00:08</span>生活笔记</button>
+      <button type="button" data-time="15"><span>00:15</span>频道协作</button>
+      <button type="button" data-time="23"><span>00:23</span>引擎交接</button>
+      <button type="button" data-time="33"><span>00:33</span>手机授权</button>
+      <button type="button" data-time="40"><span>00:40</span>远程终端</button>
+    </div>
+    <section class="feature">
+      <div>
+        <div class="kicker">01　个人助手</div>
+        <h2>明天出门，要带什么？</h2>
+        <p>接入日历工具，给同一条任务设置早晚两次提醒。早上看今天的行程，晚上提前准备好明天要带的相机和野餐垫。</p>
+        <h3>正常的备份，安静地记下来</h3>
+        <p>另建一条任务检查相册备份记录，异常才提醒。需要持续值守的工作，可以交给 Bot 监听 Webhook 或轮询接口。需要你补充的信息，等你有空再从「请求」里回复。</p>
+      </div>
+      <a href="media/tasks.png"><img src="media/tasks.png" alt="放大查看早晚行程提醒、相册备份、项目更新和每周阅读任务"></a>
+    </section>
+    <section class="feature">
+      <div>
+        <div class="kicker">02　记忆与知识库</div>
+        <h2>上次聊的路线，周末就出发。</h2>
+        <p>开启个人记忆，跨对话保留偏好。找出上次讨论的路线，整理成一篇备忘录。行程用表格，装备列成待办，给家人开放读写权限就能一起勾选。</p>
+        <h3>自己的笔记库，自己分配权限</h3>
+        <p>新建本地库，或连接 WebDAV 和 S3。按库决定哪些助手可以读取、哪些可以修改。双链串起相关笔记，版本历史可以找回改动前的内容。</p>
+      </div>
+      <a href="media/notes.png"><img src="media/notes.png" loading="lazy" alt="放大查看徒步计划、装备清单和双链笔记"></a>
+    </section>
+    <section class="feature">
+      <div>
+        <div class="kicker">03　多智能体协作</div>
+        <h2>今天能发版吗？</h2>
+        <p>在频道里问一次。小舟把移动端回归交给星野，请阿澈核对首页性能。首页快了 1.2 秒，但手机点返回后，导航仍然挡着页面。小舟建议先修复再发布。</p>
+        <h3>谁做了什么，展开就知道</h3>
+        <p>每个 Bot 有自己的引擎、工具和工作状态本。可以展开委托核对原话，把整项工作转交给另一位 Bot，或将频道绑定到飞书群。</p>
+      </div>
+      <a href="media/channel.png"><img src="media/channel.png" loading="lazy" alt="放大查看频道中的两项委托和汇总答复"></a>
+    </section>
+    <section class="feature">
+      <div>
+        <div class="kicker">04　跨引擎交接</div>
+        <h2>换个助手，从上次停下的地方继续。</h2>
+        <p>用「交接给」把 Codex 的分析交给 Claude Code 复查。新对话带上原始需求、近期对话、待办和工作区情况，原对话保留，「完全允许」不会随交接转移。</p>
+        <h3>两种改法，可以同时试</h3>
+        <p>交接到隔离工作树，在独立目录和 Git 分支里修改。直接在会话旁查看文件和差异，跑完测试再合并。</p>
+        <a class="more" href="media/performance.png">查看完整性能图 ↗</a>
+      </div>
+      <a href="media/handoff.png"><img src="media/handoff.png" loading="lazy" alt="放大查看从性能报告交接到隔离工作树的菜单"></a>
+    </section>
+    <section class="feature">
+      <div>
+        <div class="kicker">05　手机授权与远程终端</div>
+        <h2>电脑还在跑，手机上就能处理。</h2>
+        <p>读报告时，另一条会话请求运行测试。直接核对来源和命令，只允许这一次。要自己复查，有权限时还能打开网页终端或远程桌面。</p>
+        <h3>选顺手的入口</h3>
+        <p>把网页添加到手机主屏幕收推送，用飞书接着聊，或在微信选择常用的 Bot。Codex 还支持实时语音对话。</p>
+        <a class="more" href="media/quick-ask.png">查看手机划词追问 ↗</a>
+      </div>
+      <div class="mobile">
+        <a href="media/approval.png"><img src="media/approval.png" loading="lazy" alt="放大查看手机跨会话授权"></a>
+        <a href="media/terminal.png"><img src="media/terminal.png" loading="lazy" alt="放大查看手机远程终端中的模拟测试结果"></a>
+      </div>
+    </section>
+    <section>
+      <div class="kicker">06　引擎与实例</div>
+      <h2>一台电脑可以开始，多台机器也能一起管。</h2>
+      <div class="columns">
+        <div><h3>按任务选择引擎</h3><p>Codex、Claude Code、WorkBuddy、pi、DeepSeek Harness、Google Antigravity 和 TRAE 企业版。通过 pi 还可接入 Ollama 或 LM Studio 上的本地模型。</p></div>
+        <div><h3>集中看进度和用量</h3><p>桌面端同时连接家里的电脑和云服务器，汇总运行状态、待处理请求和可用的额度统计。需要共用资料时，再单独开启记忆或本地笔记库同步。</p></div>
+      </div>
+    </section>
+    <section class="install" id="start">
+      <div class="kicker">Linux　/　macOS　/　Windows x64</div>
+      <h2>从一条对话开始</h2>
+      <p>命令行安装建议使用 Node.js 24。在运行智能体的机器上执行以下两条命令。</p>
+      <pre><code>npm install -g agent-loft
+agent-loft start</code></pre>
+      <p>在本机打开 <a href="http://localhost:8800">localhost:8800</a>，用终端里的设置码创建管理员账号。在「设置 → 智能体 → 专家与引擎」配置一个引擎，再新建对话。远程使用请先配置受保护的 HTTPS 入口，只与信任的人共用实例。</p>
+      <div class="linkrow"><a href="https://github.com/qijieinnet/agent-loft/blob/main/docs/产品介绍.md">图文导览 ↗</a><a href="https://github.com/qijieinnet/agent-loft/blob/main/docs/使用指南.md">使用指南 ↗</a><a href="https://github.com/qijieinnet/agent-loft/blob/main/docs/参考手册.md">配置与部署 ↗</a></div>
+    </section>
+  </main>
+  <footer><span>Agent Loft · MIT License</span><a href="https://github.com/qijieinnet/agent-loft/issues">反馈问题 ↗</a></footer>
+  <script>
+    const player = document.querySelector('video')
+    const chapters = document.querySelector('.chapters')
+    const buttons = [...chapters.querySelectorAll('button')]
+    function showChapter() {
+      const current = buttons.filter(button => Number(button.dataset.time) <= player.currentTime).pop()
+      for (const button of buttons) {
+        if (button === current) button.setAttribute('aria-current', 'step')
+        else button.removeAttribute('aria-current')
+      }
+    }
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        player.currentTime = Number(button.dataset.time)
+        player.scrollIntoView({block: 'nearest'})
+        player.play().catch(() => player.focus())
+      })
+    }
+    player.addEventListener('timeupdate', showChapter)
+    showChapter()
+    chapters.hidden = false
+  </script>
+</body>
+</html>
