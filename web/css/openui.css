@@ -1,0 +1,824 @@
+/* OpenUI 生成式 UI 容器与组件样式（遵循 base.css 主题变量，自适应深浅色与移动端） */
+
+.openui-host {
+  margin: 0.7em 0;
+}
+
+.openui-host.is-streaming .oui-canvas {
+  opacity: 0.96;
+}
+
+.openui-host .oui-canvas {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.openui-host .oui-wait {
+  padding: 18px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  color: var(--fg-faint);
+  font-size: 13px;
+  text-align: center;
+}
+
+.openui-host .oui-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.openui-host .oui-status {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.openui-host .oui-error {
+  margin-top: 8px;
+}
+
+/* ---------- 布局 ---------- */
+
+.oui-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.oui-stack[data-dir="row"] {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+.oui-stack[data-gap="sm"] {
+  gap: 6px;
+}
+
+.oui-stack[data-gap="lg"] {
+  gap: 18px;
+}
+
+.oui-stack[data-align="start"] {
+  align-items: flex-start;
+}
+
+.oui-stack[data-align="center"] {
+  align-items: center;
+}
+
+.oui-stack[data-align="end"] {
+  align-items: flex-end;
+}
+
+.oui-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--oui-cols, 2), minmax(0, 1fr));
+  gap: 12px;
+}
+
+.oui-grid[data-gap="sm"] {
+  gap: 8px;
+}
+
+.oui-grid[data-gap="lg"] {
+  gap: 16px;
+}
+
+@media (max-width: 640px) {
+  .oui-grid {
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  }
+}
+
+.oui-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.oui-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.oui-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.35;
+}
+
+.oui-card-sub {
+  font-size: 13px;
+  color: var(--fg-soft);
+  line-height: 1.45;
+}
+
+.oui-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.oui-divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 2px 0;
+}
+
+/* ---------- 标题与正文 ---------- */
+
+.oui-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.oui-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--fg);
+}
+
+.oui-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-soft);
+  line-height: 1.45;
+}
+
+.oui-text {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--fg);
+}
+
+.oui-text[data-size="sm"] {
+  font-size: 13px;
+}
+
+.oui-text[data-size="lg"] {
+  font-size: 16px;
+}
+
+.oui-text[data-tone="muted"] {
+  color: var(--fg-soft);
+}
+
+.oui-text[data-tone="accent"] {
+  color: var(--accent);
+}
+
+.oui-text[data-tone="success"] {
+  color: var(--ok);
+}
+
+.oui-text[data-tone="warning"] {
+  color: #b45309;
+}
+
+.oui-text[data-tone="danger"] {
+  color: var(--danger);
+}
+
+/* ---------- 指标卡、徽章、提示框、进度条、键值对 ---------- */
+
+.oui-metric {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.oui-metric-label {
+  font-size: 12px;
+  color: var(--fg-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oui-metric-value {
+  font-size: 21px;
+  font-weight: 650;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.oui-metric-delta {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.oui-metric[data-tone="success"] .oui-metric-delta {
+  color: var(--ok);
+}
+
+.oui-metric[data-tone="warning"] .oui-metric-delta {
+  color: #b45309;
+}
+
+.oui-metric[data-tone="danger"] .oui-metric-delta {
+  color: var(--danger);
+}
+
+.oui-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  border: 1px solid var(--border);
+  align-self: flex-start;
+}
+
+.oui-badge[data-tone="info"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.oui-badge[data-tone="success"] {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 28%, transparent);
+}
+
+.oui-badge[data-tone="warning"] {
+  background: var(--warn-bg);
+  color: #9a5b13;
+  border-color: var(--warn-border);
+}
+
+.oui-badge[data-tone="danger"] {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+.oui-callout {
+  border-radius: 10px;
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.oui-callout[data-tone="info"] {
+  border-left-color: var(--accent);
+}
+
+.oui-callout[data-tone="success"] {
+  border-left-color: var(--ok);
+}
+
+.oui-callout[data-tone="warning"] {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  border-left-color: var(--warn-border);
+}
+
+.oui-callout[data-tone="danger"] {
+  border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+}
+
+.oui-callout-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.oui-callout-body {
+  font-size: 13px;
+  color: var(--fg-soft);
+  line-height: 1.5;
+}
+
+.oui-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.oui-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.oui-progress-label {
+  color: var(--fg);
+}
+
+.oui-progress-val {
+  color: var(--fg-soft);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.oui-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  overflow: hidden;
+}
+
+.oui-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.oui-progress[data-tone="success"] .oui-progress-bar {
+  background: var(--ok);
+}
+
+.oui-progress[data-tone="warning"] .oui-progress-bar {
+  background: #d97706;
+}
+
+.oui-progress[data-tone="danger"] .oui-progress-bar {
+  background: var(--danger);
+}
+
+.oui-kv {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.oui-kv-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 34%) minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  align-items: baseline;
+}
+
+.oui-kv-row + .oui-kv-row {
+  border-top: 1px solid var(--border);
+}
+
+.oui-kv-key {
+  color: var(--fg-soft);
+}
+
+.oui-kv-val {
+  margin: 0;
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 表格与内嵌图表 ---------- */
+
+.oui-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.oui-table-caption {
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.md .oui-table {
+  width: 100%;
+  display: table;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.md .oui-table th,
+.md .oui-table td {
+  border: none;
+  border-bottom: 1px solid var(--border);
+  padding: 8px 11px;
+  white-space: nowrap;
+}
+
+.md .oui-table th {
+  background: var(--bg-soft);
+  font-weight: 600;
+  color: var(--fg-soft);
+}
+
+.md .oui-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.diagram.in-openui {
+  margin: 0;
+}
+
+/* ---------- 页签与折叠 ---------- */
+
+.oui-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.oui-tab-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.oui-tab-btn {
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--fg-soft);
+  transition: background 0.12s, color 0.12s;
+}
+
+.oui-tab-btn:hover {
+  color: var(--fg);
+}
+
+.oui-tab-btn.active {
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.oui-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.oui-accordion {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.oui-acc-item + .oui-acc-item {
+  border-top: 1px solid var(--border);
+}
+
+.oui-acc-summary {
+  padding: 10px 13px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg);
+}
+
+.oui-acc-summary::-webkit-details-marker {
+  display: none;
+}
+
+.oui-acc-summary::after {
+  content: "›";
+  font-size: 16px;
+  color: var(--fg-faint);
+  transition: transform 0.15s;
+}
+
+.oui-acc-item[open] > .oui-acc-summary::after {
+  transform: rotate(90deg);
+}
+
+.oui-acc-body {
+  padding: 2px 13px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---------- Phase 2：表单与交互控件 ---------- */
+
+.oui-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.oui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+.oui-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.oui-req {
+  color: var(--danger);
+  margin-left: 3px;
+}
+
+.oui-input,
+.oui-textarea,
+.oui-select {
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-input);
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.45;
+  outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.oui-textarea {
+  resize: vertical;
+  min-height: 68px;
+}
+
+.oui-input:focus,
+.oui-textarea:focus,
+.oui-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.oui-field.has-error .oui-input,
+.oui-field.has-error .oui-textarea,
+.oui-field.has-error .oui-select {
+  border-color: var(--danger);
+}
+
+.oui-field-err {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.oui-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.oui-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+  padding: 3px 0;
+}
+
+.oui-checkbox {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.oui-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.oui-toggle-label {
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.oui-toggle-desc {
+  font-size: 12px;
+  color: var(--fg-soft);
+}
+
+.oui-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--border);
+  padding: 2px;
+  flex-shrink: 0;
+  transition: background 0.16s;
+}
+
+.oui-switch.on {
+  background: var(--accent);
+}
+
+.oui-switch-thumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.16s;
+}
+
+.oui-switch.on .oui-switch-thumb {
+  transform: translateX(18px);
+}
+
+.oui-radio-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.oui-radio-pill {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.oui-radio-pill:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+
+.oui-radio-pill.on {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+  font-weight: 500;
+}
+
+.oui-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.oui-slider-val {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-soft);
+}
+
+.oui-slider {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* ---------- 按钮 ---------- */
+
+.oui-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.oui-btn-row[data-align="center"] {
+  justify-content: center;
+}
+
+.oui-btn-row[data-align="end"] {
+  justify-content: flex-end;
+}
+
+.oui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg);
+  transition: background 0.12s, opacity 0.12s, border-color 0.12s;
+}
+
+.oui-btn[data-size="sm"] {
+  padding: 5px 10px;
+  font-size: 13px;
+}
+
+.oui-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.oui-btn[data-variant="primary"] {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+.oui-btn[data-variant="primary"]:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.oui-btn[data-variant="ghost"] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-soft);
+}
+
+.oui-btn[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+
+.oui-btn[data-variant="danger"] {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.oui-btn[data-variant="danger"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+}
+
+.oui-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.oui-btn.is-sent {
+  background: var(--ok);
+  color: #ffffff;
+  border-color: var(--ok);
+}
+
+@media (prefers-color-scheme: dark) {
+  .oui-text[data-tone="warning"],
+  .oui-metric[data-tone="warning"] .oui-metric-delta,
+  .oui-badge[data-tone="warning"] {
+    color: #f5b95b;
+  }
+}

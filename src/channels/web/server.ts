@@ -646,8 +646,8 @@ function handleClientMessage(client: Client, raw: string): void {
         const attachments = takeUploads(key, msg.uploads);
         if (!text.trim() && attachments.length === 0) return ack(false, { error: "空消息" });
         // 和飞书一致：整条消息是 agent-loft 命令就由 hub 执行，结果随 ack 回给发命令的这个页面，
-        // 不进会话记录。带附件的一律当聊天。
-        const command = attachments.length > 0 ? null : parseCommand(text);
+        // 不进会话记录。带附件的或来自 OpenUI 交互回传（skipCommand）的一律当普通聊天处理，防止命令注入。
+        const command = attachments.length > 0 || msg.skipCommand === true ? null : parseCommand(text);
         if (command && command.kind !== "chat") {
           const allowedAgents = hub.enabledAgents().map((d) => d.id);
           void hub

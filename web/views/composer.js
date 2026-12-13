@@ -489,6 +489,45 @@ export async function sendMessage() {
   } else if (!ui.pinEl) ui.follow = true;
 }
 
+/** 供 OpenUI 交互按钮 / 表单回传使用：直接往当前会话发消息，不改动输入框草稿与引用 */
+export async function sendTextMessage(text) {
+  const body = String(text ?? "").trim();
+  if (!body) return;
+  if (!composerTarget) throw new Error("请先打开对话");
+  if (S.sending) throw new Error("上一条消息正在发送中，请稍候");
+  const originalTarget = composerTarget;
+  let key;
+  let target = originalTarget;
+  sendingDrafts.add(target);
+  S.sending = true;
+  updateSendBtn();
+  try {
+    key = await ensureConversation();
+    target = conversationDraftKey(key);
+    if (composerTarget === target) S.pinNext = true;
+    // OpenUI 交互回传强制跳过斜杠命令解析，防止生成的按钮文本意外触发系统命令
+    const res = await WS.request({ t: "send", key, text: body, uploads: [], skipCommand: true }, 45000);
+    if (!res?.reply) {
+      sentKeys.add(key);
+      updateCtxVisibility();
+    }
+    if (composerTarget === target && res?.reply) {
+      S.pinNext = false;
+      await showCommandReply(key, body, res.reply, res.info);
+      if (composerTarget === target) scrollToBottom();
+    } else if (composerTarget === target && !ui.pinEl) {
+      ui.follow = true;
+    }
+  } catch (err) {
+    if (composerTarget === target) S.pinNext = false;
+    throw err;
+  } finally {
+    sendingDrafts.delete(target);
+    S.sending = sendingDrafts.has(composerTarget);
+    updateSendBtn();
+  }
+}
+
 /** 会改变当前会话（换会话、换目录、换 agent）的命令，执行完要重拉一遍 */
 const RELOADING_COMMANDS = new Set(["new", "fork", "resume", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae", "cd"]);
 

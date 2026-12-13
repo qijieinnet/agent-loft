@@ -1,0 +1,213 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { resolveStateField } from "@openuidev/lang-core";
+import { createRendererRuntime } from "@openuidev/lang-core/runtime";
+import { openuiLibrary } from "../src/core/openui-library.js";
+import { openuiBlockToMarkdown, openuiToMarkdown } from "../src/core/openui.js";
+import { RICH_REPLY_LINES } from "../src/core/expert-prompt.js";
+import { replyCard } from "../src/channels/feishu/cards.js";
+import { toWeixinText } from "../src/channels/weixin/format.js";
+// @ts-expect-error 前端模块没有类型声明
+import { formatOpenUIActionMessage, isOpenUILang, normalizeChartProps, normalizeOptions, normalizeTableData, sanitizeOpenUrl } from "../web/lib/openui-helpers.js";
+
+test("OpenUI Phase 1 + Phase 2：流式解析、$variable 响应式绑定与 Action 执行", async () => {
+  const actions: Array<{ type: string; humanFriendlyMessage: string; params: Record<string, unknown> }> = [];
+  const runtime = createRendererRuntime({
+    library: openuiLibrary,
+    callbacks: () => ({
+      onAction: (ev) => actions.push(ev),
+    }),
+  });
+
+  // 1) 流式半截代码：先出现 root，引用的子组件尚未到达
+  const partial = [
+    '$env = "staging"',
+    "$dryRun = true",
+    "root = Stack([stats, form])",
+    'stats = Grid([Metric("PV", "1,280", "+14%", "success")], 2)',
+  ].join("\n");
+  const r1 = runtime.render(partial, true);
+  runtime.mount();
+  assert.equal(r1.view.isStreaming, true);
+  assert.equal(r1.tree.root?.typeName, "Stack");
+
+  // 2) 流式补齐交互表单与动作按钮
+  const full = [
+    partial,
+    'form = Card([sel, sw, btns], "发布确认")',
+    'sel = Select("env", "目标环境", ["staging", "production"], $env)',
+    'sw = Switch("dryRun", "仅预演", $dryRun)',
+    'btns = ButtonRow([Button("执行发布", @ToAssistant("按配置执行发布", {env: $env, dryRun: $dryRun}), "primary"), Button("切换生产", @Set($env, "production"), "secondary"), Button("重置", @Reset($env, $dryRun), "ghost"), Button("文档", @OpenUrl("https://openui.com"), "ghost")])',
+  ].join("\n");
+  const r2 = runtime.render(full, false);
+  runtime.commit();
+  assert.equal(r2.view.isStreaming, false);
+  assert.equal(r2.view.store.get("$env"), "staging");
+  assert.equal(r2.view.store.get("$dryRun"), true);
+
+  // 通过 resolveStateField 模拟用户输入修改 $env
+  const card = (r2.tree.root?.props.children as Array<{ props: Record<string, unknown> }>)[1]!;
+  const cardChildren = card.props.children as Array<{ props: Record<string, unknown> }>;
+  const selectNode = cardChildren[0]!;
+  const sf = resolveStateField("env", selectNode.props.value, r2.view.store, r2.view.evaluationContext, () => undefined, () => {});
+  assert.equal(sf.isReactive, true);
+  assert.equal(sf.value, "staging");
+  sf.setValue("production");
+  assert.equal(r2.view.store.get("$env"), "production");
+
+  // 重新渲染以读取最新绑定值，触发 @ToAssistant、@Reset 与 @OpenUrl
+  const r3 = runtime.render(full, false);
+  runtime.commit();
+  const card3 = (r3.tree.root?.props.children as Array<{ props: Record<string, unknown> }>)[1]!;
+  const btnRow = (card3.props.children as Array<{ props: Record<string, unknown> }>)[2]!;
+  const buttons = btnRow.props.buttons as Array<{ props: Record<string, unknown> }>;
+
+  await r3.view.triggerAction("执行发布", undefined, buttons[0]!.props.action as never);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]!.type, "continue_conversation");
+  assert.equal(actions[0]!.humanFriendlyMessage, "按配置执行发布");
+  assert.deepEqual(actions[0]!.params.context, { env: "production", dryRun: true });
+
+  // 触发 @Reset 还原 $env
+  await r3.view.triggerAction("重置", undefined, buttons[2]!.props.action as never);
+  assert.equal(r3.view.store.get("$env"), "staging");
+
+  // 触发 @OpenUrl
+  await r3.view.triggerAction("文档", undefined, buttons[3]!.props.action as never);
+  assert.equal(actions.length, 2);
+  assert.equal(actions[1]!.type, "open_url");
+  assert.equal(actions[1]!.params.url, "https://openui.com");
+
+  runtime.unmount();
+});
+
+test("OpenUI 前端辅助函数：语言识别、URL 安全校验、表单回传格式化与表格整理", () => {
+  assert.equal(isOpenUILang("openui"), true);
+  assert.equal(isOpenUILang("OPENUI-LANG"), true);
+  assert.equal(isOpenUILang("json"), false);
+
+  assert.equal(sanitizeOpenUrl("https://example.com/a?b=1"), "https://example.com/a?b=1");
+  assert.equal(sanitizeOpenUrl("http://127.0.0.1:8080"), "http://127.0.0.1:8080/");
+  assert.equal(sanitizeOpenUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeOpenUrl("data:text/html,<script>alert(1)</script>"), null);
+  assert.equal(sanitizeOpenUrl(""), null);
+
+  assert.equal(
+    formatOpenUIActionMessage({ humanFriendlyMessage: "查看详细日志", params: {} }),
+    "查看详细日志",
+  );
+  const withCtx = formatOpenUIActionMessage({
+    humanFriendlyMessage: "按配置执行发布",
+    params: { context: { env: "production", dryRun: false } },
+  });
+  assert.match(withCtx, /^按配置执行发布\n\n```json\n/);
+  assert.match(withCtx, /"env": "production"/);
+
+  const withForm = formatOpenUIActionMessage(
+    { humanFriendlyMessage: "提交配置", params: {} },
+    { branch: "main", force: false },
+  );
+  assert.match(withForm, /"branch": "main"/);
+
+  // 同时存在表单值与显式 context 对象时合并，显式 context 同名键优先
+  const merged = formatOpenUIActionMessage(
+    { humanFriendlyMessage: "发布", params: { context: { env: "prod", tag: "v1" } } },
+    { env: "staging", note: "hotfix" },
+  );
+  assert.match(merged, /"env": "prod"/);
+  assert.match(merged, /"note": "hotfix"/);
+  assert.match(merged, /"tag": "v1"/);
+
+  // pie / scatter 省略 x 的 null 占位时自动扶正 series
+  const fixedPie = normalizeChartProps({
+    type: "pie",
+    title: "占比",
+    x: [{ name: "占比", data: [{ name: "A", value: 60 }, { name: "B", value: 40 }] }],
+  });
+  assert.equal(fixedPie.x, undefined);
+  assert.equal(Array.isArray(fixedPie.series), true);
+  assert.equal(fixedPie.series.length, 1);
+
+  assert.deepEqual(normalizeOptions(["a", { label: "标签B", value: "b" }]), [
+    { label: "a", value: "a" },
+    { label: "标签B", value: "b" },
+  ]);
+
+  const tbl = normalizeTableData(
+    [{ key: "name", label: "名称" }, { key: "count", label: "次数", align: "right" }],
+    [{ name: "API", count: 1200 }, ["Web", null]],
+  );
+  assert.equal(tbl.cols[1].align, "right");
+  assert.deepEqual(tbl.rows[0], ["API", "1,200"]);
+  assert.deepEqual(tbl.rows[1], ["Web", "—"]);
+});
+
+test("OpenUI IM 降级：看板/图表/表单转为结构化 Markdown，坏块与非 openui 块保持原样", () => {
+  const md = [
+    "这是今日概览：",
+    "```openui",
+    '$env = "staging"',
+    "root = Stack([kpi, chart, tbl, form])",
+    'kpi = Grid([Metric("PV", "1,280", "+14%", "success")], 1)',
+    'chart = Chart("line", [{name: "PV", data: [100, 150]}], "近 2 天趋势", ["12-12", "12-13"], "次")',
+    'tbl = Table(["模块", "状态"], [["Web", "正常"], ["IM", "正常"]], "服务状态")',
+    'form = Card([Select("env", "环境", ["staging", "production"], $env), Button("发布", @ToAssistant("发布", {env: $env}), "primary")], "操作")',
+    "```",
+    "结束。",
+  ].join("\n");
+
+  const out = openuiToMarkdown(md);
+  assert.match(out, /^这是今日概览：/);
+  assert.match(out, /\*\*PV\*\*：1,280（\+14%）/);
+  assert.match(out, /\*\*📊 近 2 天趋势\*\*/);
+  assert.match(out, /\| 12-12 \| 100 \|/);
+  assert.match(out, /\*\*服务状态\*\*/);
+  assert.match(out, /\| Web \| 正常 \|/);
+  assert.match(out, /默认：staging/);
+  assert.match(out, /\[按钮：发布\]/);
+  assert.match(out, /请在 Web 中打开操作/);
+  assert.doesNotMatch(out, /```openui/);
+  assert.match(out, /结束。$/);
+
+  // 飞书卡片与微信纯文本都接入了 openuiToMarkdown
+  const card = replyCard(md) as { body: { elements: Array<{ content: string }> } };
+  assert.doesNotMatch(card.body.elements[0]!.content, /```openui/);
+  assert.match(card.body.elements[0]!.content, /近 2 天趋势/);
+
+  const wx = toWeixinText(md);
+  assert.doesNotMatch(wx, /```openui/);
+  assert.match(wx, /近 2 天趋势/);
+
+  // 含竖线的表格单元格只转义一次，不产生双重反斜杠
+  const pipeTable = openuiBlockToMarkdown('root = Table(["选项", "值"], [["A|B", "1|2"]])');
+  assert.ok(pipeTable);
+  assert.match(pipeTable, /\| A\\\|B \| 1\\\|2 \|/);
+  assert.doesNotMatch(pipeTable, /\\\\\|/);
+
+  // 饼图与散点图无需 x 占位参数即可直接解析并降级成表格
+  const pieChart = openuiBlockToMarkdown('root = Chart("pie", [{name: "占比", data: [{name: "A", value: 60}, {name: "B", value: 40}]}], "占比")');
+  assert.ok(pieChart);
+  assert.match(pieChart, /\*\*📊 占比\*\*/);
+  assert.match(pieChart, /\| A \| 60 \|/);
+
+  const scatterChart = openuiBlockToMarkdown('root = Chart("scatter", [{name: "样本", data: [[1, 2], [3, 4]]}], "相关性")');
+  assert.ok(scatterChart);
+  assert.match(scatterChart, /\*\*📊 相关性\*\*/);
+  assert.match(scatterChart, /\| 样本 \| 1 \| 2 \|/);
+
+  // 损坏的 openui 块与其它语言代码块保持原样
+  const broken = "```openui\n这不是合法的 openui\n```";
+  assert.equal(openuiToMarkdown(broken), broken);
+  assert.equal(openuiBlockToMarkdown("not valid"), undefined);
+  const other = "```ts\nconst openui = 1;\n```";
+  assert.equal(openuiToMarkdown(other), other);
+});
+
+test("系统提示词 RICH_REPLY_LINES：包含 OpenUI、Mermaid 与相册，下掉旧 chart 引导", () => {
+  const joined = RICH_REPLY_LINES.join("\n");
+  assert.match(joined, /```openui/);
+  assert.match(joined, /@ToAssistant/);
+  assert.match(joined, /```mermaid/);
+  assert.match(joined, /```album/);
+  assert.doesNotMatch(joined, /```chart/);
+});

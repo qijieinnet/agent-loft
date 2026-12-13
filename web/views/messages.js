@@ -3,13 +3,15 @@ import { api } from "../lib/api.js";
 import { NEW_DRAFT, conversationDraftKey } from "../lib/drafts.js";
 import { serverNow, setServerTime } from "../lib/time.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
+import { unmountDiagrams } from "../lib/diagrams.js";
+import { unmountOpenUI } from "../lib/openui.js";
 import { S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
 import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
 import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
 import { parseQuote } from "../lib/quote.js";
-import { quoteInComposer, replaceComposerUploads, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
+import { quoteInComposer, replaceComposerUploads, sendTextMessage, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
 import { renderScheduled } from "./schedule.js";
 import { changeCwd, doAction, forkConversation } from "./conv-actions.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -191,6 +193,8 @@ export function renderEmpty() {
     if (blank >= 0) ui.input.setSelectionRange(blank, blank + 3);
     ui.input.dispatchEvent(new Event("input"));
   };
+  unmountOpenUI(ui.msgInner);
+  unmountDiagrams(ui.msgInner);
   fill(ui.msgInner,
     h(
       "div",
@@ -244,6 +248,8 @@ export async function openConversation(key) {
   WS.presence();
   renderTopbar();
   renderSidebar();
+  unmountOpenUI(ui.msgInner);
+  unmountDiagrams(ui.msgInner);
   fill(ui.msgInner, h("div", { class: "empty" }, starsLoader("lg")));
   const historyUrl = `/api/conversations/${encodeURIComponent(key)}/history?limit=40`;
   let data;
@@ -459,11 +465,17 @@ export function bindScrollWatch() {
   });
   watchEarlierMessages(m, ui.msgInner, () => ui.follow || !!S.view);
   m.addEventListener("scroll", updateToBottomBtn, { passive: true });
+  // OpenUI @ToAssistant / 表单提交回传到当前对话
+  ui.msgInner.addEventListener("aloft:openui-action", (e) => {
+    if (S.view || !e.detail?.message) return;
+    e.preventDefault();
+    e.detail.promise = sendTextMessage(e.detail.message);
+  });
   // 触屏点消息才展开操作栏；点其它消息或空白处收起，链接、按钮和选中文字保持原来的行为。
   document.addEventListener("click", (e) => {
     if (!matchMedia("(hover: none)").matches) return;
     const message = m.contains(e.target) ? e.target.closest(".msg-user-group, .msg-ai") : null;
-    if (message && (e.target.closest("button, a, input, textarea, select, summary, [role='button'], [contenteditable], .ai-actions, .user-actions") || window.getSelection()?.isCollapsed === false)) return;
+    if (message && (e.target.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='tab'], [role='switch'], [role='radio'], [contenteditable], .ai-actions, .user-actions") || window.getSelection()?.isCollapsed === false)) return;
     const wasOpen = message?.classList.contains("actions-open");
     for (const el of m.querySelectorAll(".actions-open")) el.classList.remove("actions-open");
     if (!wasOpen && message && !message.classList.contains("latest") && message.querySelector(".ai-actions, .user-actions:not([hidden])")) {

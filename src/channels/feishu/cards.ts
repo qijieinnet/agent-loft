@@ -9,6 +9,7 @@ import { answerTextOf, SETTLEMENT_LABEL, type Interaction } from "../../core/int
 import { usageOf, type CommandEntry } from "../../core/command-catalog.js";
 import { chartsToTables } from "../../core/charts.js";
 import { albumsToText } from "../../core/albums.js";
+import { openuiToMarkdown } from "../../core/openui.js";
 import type { ModelInfo, SessionSummary } from "../../core/types.js";
 
 function button(
@@ -204,9 +205,9 @@ export function progressCard(params: { steps: string[]; done?: boolean; footer?:
   ]);
 }
 
-/** 回复卡：飞书纯文本不渲染 markdown，所以回复走卡片。图表换成表格，相册换成摘要。 */
+/** 回复卡：飞书纯文本不渲染 markdown，所以回复走卡片。OpenUI 降级为摘要/表格，旧图表换成表格，相册换成摘要。 */
 export function replyCard(text: string) {
-  return card([{ tag: "markdown", content: clip(chartsToTables(albumsToText(text)), 4000) }]);
+  return card([{ tag: "markdown", content: clip(chartsToTables(openuiToMarkdown(albumsToText(text))), 4000) }]);
 }
 
 // ---------- 命令结果 ----------

@@ -98,6 +98,41 @@ export function mountDiagram(pre, code, lang, final) {
   lazyRender.observe(box);
 }
 
+/** 供 OpenUI Chart 组件复用：直接基于对象 spec 创建内置 ECharts 图表块（共享深浅色重绘、缩放预览与卸载清理） */
+export function createChartElement(rawSpec) {
+  const body = h("div", { class: "diagram-body" });
+  const box = h("div", { class: "diagram chart in-openui" });
+  box._lang = "chart";
+  box._body = body;
+  const spec = parseChart(rawSpec);
+  if (typeof spec === "string") {
+    box.classList.add("broken");
+    box.append(h("div", { class: "diagram-error" }, spec));
+    return box;
+  }
+  box._spec = spec;
+  const expand = h("button", { type: "button", class: "diagram-btn", disabled: true, onclick: () => {
+    if (!box._chart) return;
+    box._chart.getDataURL({ type: "svg" });
+    box._chart.getZr().flush();
+    const svgEl = body.querySelector("svg");
+    const src = svgEl ? svgImage(new XMLSerializer().serializeToString(svgEl)).src : null;
+    if (src) openImageViewer(box, src, box._spec?.title || "图表", expand);
+  } }, "放大查看");
+  box._expand = expand;
+  if (spec.title) box.append(h("div", { class: "diagram-title" }, spec.title));
+  body.style.height = `${spec.height}px`;
+  const table = chartTable(spec);
+  table.hidden = true;
+  const tableBtn = h("button", { type: "button", class: "diagram-btn", onclick: () => {
+    table.hidden = !table.hidden;
+    tableBtn.classList.toggle("on", !table.hidden);
+  } }, "表格");
+  box.append(body, table, h("div", { class: "diagram-actions" }, expand, tableBtn));
+  lazyRender.observe(box);
+  return box;
+}
+
 function fail(box, pre, message) {
   pre.hidden = false;
   box.classList.add("broken");
@@ -120,9 +155,18 @@ export function unmountDiagrams(root) {
   if (root.nodeType !== Node.ELEMENT_NODE) return;
   for (const box of [...(root.matches(".diagram") ? [root] : []), ...root.querySelectorAll(".diagram")]) {
     lazyRender.unobserve(box);
-    box._closePreview?.();
-    box._resize?.disconnect();
-    box._chart?.dispose();
+    if (box._closePreview) {
+      box._closePreview();
+      box._closePreview = null;
+    }
+    if (box._resize) {
+      box._resize.disconnect();
+      box._resize = null;
+    }
+    if (box._chart) {
+      box._chart.dispose();
+      box._chart = null;
+    }
   }
 }
 
@@ -165,13 +209,17 @@ function loadScript(file, name) {
 
 const num = (v) => (v === null || v === undefined || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : NaN);
 
-/** 校验并整理 chart 的 JSON；不对就返回一句给人看的原因 */
-export function parseChart(text) {
+/** 校验并整理 chart 的 JSON 或对象；不对就返回一句给人看的原因 */
+export function parseChart(input) {
   let raw;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return "图表的 JSON 写得不对，显示原文";
+  if (typeof input === "string") {
+    try {
+      raw = JSON.parse(input);
+    } catch {
+      return "图表的 JSON 写得不对，显示原文";
+    }
+  } else {
+    raw = input;
   }
   if (!raw || typeof raw !== "object") return "图表的内容不是一个对象";
   const type = String(raw.type ?? "line");

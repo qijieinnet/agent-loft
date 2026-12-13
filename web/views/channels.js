@@ -11,6 +11,8 @@ import { api } from "../lib/api.js";
 import { channelDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
+import { unmountDiagrams } from "../lib/diagrams.js";
+import { unmountOpenUI } from "../lib/openui.js";
 import { closeMenu, confirmDialog, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 import { relTime, setServerTime } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
@@ -400,6 +402,10 @@ function cleanupChannelDom() {
   if (C.id) WS.raw({ t: "ch-unsub", channelId: C.id });
   C.ro?.disconnect();
   C.ro = null;
+  if (C.timelineInnerEl) {
+    unmountOpenUI(C.timelineInnerEl);
+    unmountDiagrams(C.timelineInnerEl);
+  }
   C.el?.remove();
   C.drawerHostEl?.remove();
   C.el = null;
@@ -451,7 +457,7 @@ document.addEventListener("click", (e) => {
   const message = C.timelineEl.contains(e.target) ? e.target.closest(".ch-msg-user, .ch-msg-ai") : null;
   if (
     message &&
-    (e.target.closest("button, a, input, textarea, select, summary, [role='button'], [contenteditable], .ai-actions, .user-actions") ||
+    (e.target.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='tab'], [role='switch'], [role='radio'], [contenteditable], .ai-actions, .user-actions") ||
       window.getSelection()?.isCollapsed === false)
   ) {
     return;
@@ -579,9 +585,23 @@ function bindChannelFileDrop(el) {
 
 function mountChannelShell() {
   C.ro?.disconnect();
+  if (C.timelineInnerEl) {
+    unmountOpenUI(C.timelineInnerEl);
+    unmountDiagrams(C.timelineInnerEl);
+  }
   C.el?.remove();
   C.drawerHostEl?.remove();
   C.timelineInnerEl = h("div", { class: "messages-inner ch-messages-inner" }, h("div", { class: "empty" }, starsLoader("lg")));
+  C.timelineInnerEl.addEventListener("aloft:openui-action", (e) => {
+    if (S.view !== "channel" || !C.id || !e.detail?.message) return;
+    const msgEl = e.target instanceof Element ? e.target.closest("[data-msg-id]") : null;
+    const replyToId = msgEl?.dataset?.msgId || undefined;
+    const refMsg = replyToId ? C.msgViews.get(replyToId)?.m : null;
+    // 明确绑定发起该 OpenUI 卡片的 Bot，避免表单内容里的 @ 提及劫持频道路由
+    const targetBotIds = refMsg?.authorKind === "bot" && refMsg.authorId ? [refMsg.authorId] : undefined;
+    e.preventDefault();
+    e.detail.promise = sendChannelActionMessage(e.detail.message, replyToId, targetBotIds);
+  });
   C.ixWrapEl = h("div", { class: "ch-ix-wrap" });
   C.spacerEl = h("div", { class: "messages-spacer", "aria-hidden": "true" });
   C.timelineEl = h("div", { class: "messages ch-messages ch-timeline" }, C.timelineInnerEl, C.ixWrapEl, C.spacerEl);
@@ -1213,6 +1233,8 @@ function scheduleChannelPatch(msgId) {
 
 function renderTimeline() {
   if (!C.timelineInnerEl) return;
+  unmountOpenUI(C.timelineInnerEl);
+  unmountDiagrams(C.timelineInnerEl);
   C.msgViews.clear();
   C.dirtyMsgs.clear();
   const nodes = [];
@@ -1675,6 +1697,40 @@ async function sendCurrentChannelMessage() {
   } catch (err) {
     if (C.id === id) C.pinNext = false;
     toast(err.message);
+  } finally {
+    sendingChannels.delete(id);
+    if (C.id === id) syncChannelSendBtn();
+  }
+}
+
+/** 供频道内 OpenUI 交互按钮 / 表单回传使用：直接发送至当前频道，不改动草稿 */
+async function sendChannelActionMessage(text, replyToId, targetBotIds) {
+  const id = C.id;
+  const channel = C.detail?.channel;
+  const body = String(text ?? "").trim();
+  if (!id || !channel || !body) return;
+  if (channel.archivedAt) throw new Error("频道已归档，请先恢复后再操作");
+  if (sendingChannels.has(id)) throw new Error("上一条消息正在发送中，请稍候");
+  sendingChannels.add(id);
+  C.pinNext = true;
+  syncChannelSendBtn();
+  try {
+    await api(`/api/channels/${encodeURIComponent(id)}/messages`, {
+      method: "POST",
+      body: {
+        text: body,
+        uploads: [],
+        ...(targetBotIds?.length ? { targetBotIds } : {}),
+        ...(replyToId ? { replyToId } : {}),
+      },
+    });
+    if (C.id === id) {
+      if (!C.pinMessageId && !C.pinNext) scrollTimelineToBottom(true);
+      else afterChannelLayout();
+    }
+  } catch (err) {
+    if (C.id === id) C.pinNext = false;
+    throw err;
   } finally {
     sendingChannels.delete(id);
     if (C.id === id) syncChannelSendBtn();

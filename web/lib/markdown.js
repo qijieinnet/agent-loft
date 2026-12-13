@@ -2,6 +2,7 @@ import DOMPurify from "../vendor/purify.js";
 import hljs from "../vendor/hljs.js";
 import { marked } from "../vendor/marked.js";
 import { diagramLang, mountDiagram, unmountDiagrams } from "./diagrams.js";
+import { isOpenUILang, mountOpenUI, unmountOpenUI, updateOpenUI } from "./openui.js";
 import { h, toast } from "./dom.js";
 
 // ---------- markdown ----------
@@ -27,6 +28,13 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
   // 引用式链接的定义可能在后面才出现（流式输出时地址还会一点点变长），会影响前面的块：定义变了就整个重画
   if (div._links !== links) {
     div._links = links;
+    for (const b of div._blocks ?? []) {
+      for (const n of b.nodes) {
+        if (n.nodeType === Node.ELEMENT_NODE) for (const code of n.querySelectorAll("pre code")) lazyHighlight.unobserve(code);
+        unmountDiagrams(n);
+        unmountOpenUI(n);
+      }
+    }
     div._blocks = [];
     div.replaceChildren();
   }
@@ -53,10 +61,22 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
   let i = 0;
   // 还在输出时画的块没高亮，只有它仍是正在输出的最后一块才能接着用
   while (i < blocks.length && i <= last && blocks[i].raw === raws[i] && (blocks[i].final || (live && i === last))) i++;
+  // 流式输出中的 ```openui 块支持原地增量更新，不销毁重建运行时与 DOM
+  while (i < blocks.length && i <= last && blocks[i].openui) {
+    const nextOpenui = openuiChunkText(chunks[i]);
+    if (nextOpenui === null) break;
+    const final = !(live && i === last);
+    updateOpenUI(blocks[i].openui, nextOpenui, final);
+    blocks[i].raw = raws[i];
+    blocks[i].final = final;
+    blocks[i].end = (blocks[i - 1]?.end ?? 0) + raws[i].length;
+    i++;
+  }
   for (const b of blocks.splice(i)) {
     for (const n of b.nodes) {
       if (n.nodeType === Node.ELEMENT_NODE) for (const code of n.querySelectorAll("pre code")) lazyHighlight.unobserve(code);
       unmountDiagrams(n);
+      unmountOpenUI(n);
       n.remove();
     }
   }
@@ -80,8 +100,22 @@ export function patchMarkdown(div, text, { live = false, enhance, prepare, sanit
     const nodes = [...box.childNodes];
     div.append(...nodes);
     offset += raws[i].length;
-    blocks.push({ raw: raws[i], final, nodes, end: offset });
+    const openui = openuiChunkText(chunk) !== null ? findSingleOpenUIHost(nodes) : null;
+    blocks.push({ raw: raws[i], final, nodes, end: offset, openui });
   }
+}
+
+function findSingleOpenUIHost(nodes) {
+  const meaningful = nodes.filter((n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent.trim()));
+  return meaningful.length === 1 && meaningful[0].nodeType === Node.ELEMENT_NODE && meaningful[0].classList.contains("openui-host")
+    ? meaningful[0]
+    : null;
+}
+
+function openuiChunkText(chunk) {
+  if (chunk.length !== 1 || chunk[0].type !== "code") return null;
+  const lang = String(chunk[0].lang ?? "").trim().split(/\s+/)[0];
+  return isOpenUILang(lang) ? (chunk[0].text ?? "") : null;
 }
 
 function imageParagraph(token) {
@@ -104,6 +138,7 @@ function decorate(root, highlight) {
     pre.prepend(h("div", { class: "code-head" }, h("span", {}, lang || "code"), copy));
     const diagram = diagramLang(code);
     if (diagram) mountDiagram(pre, code, diagram, highlight);
+    else if (isOpenUILang(lang)) mountOpenUI(pre, code, highlight);
     else if (highlight && lang !== "album") lazyHighlight.observe(code);
   }
 }

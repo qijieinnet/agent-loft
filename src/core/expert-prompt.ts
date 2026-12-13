@@ -10,6 +10,7 @@
 //
 // 日期写进去是因为模型不知道今天几号；它在一条会话里不变，不影响提示缓存。
 import type { ExpertAccess, ExpertRuntime } from "./experts.js";
+import { OPENUI_PROMPT_LINES } from "./openui.js";
 
 export function today(): string {
   const d = new Date();
@@ -65,21 +66,11 @@ function persona(expert: PromptExpert): string[] {
 }
 
 /**
- * 回复里的富内容：网页画图表和相册，飞书把图表换成表格、相册换成摘要。
- * 所有专家、内置的 Claude Code / Codex 都给；格式改了，对应的 Web 渲染和飞书降级也要一起改。
+ * 回复里的富内容：网页渲染 OpenUI 交互界面/图表、Mermaid 与相册，飞书/微信自动降级为表格与摘要。
+ * 历史消息里的旧 ```chart 块仍由前端 diagrams.js 与后端 charts.ts 兼容渲染，不再在提示词中引导新生成。
  */
 export const RICH_REPLY_LINES = [
-  "## 回复里的图表",
-  "",
-  "- 要展示趋势、对比、占比时，可以在回复里放一个 ```chart 代码块，网页上会画成图（飞书上显示成表格）。内容是一段 JSON，例如：",
-  "  ```chart",
-  '  {"type":"line","title":"近 3 天访问量","x":["10-23","10-24","10-25"],"series":[{"name":"PV","data":[120,98,135]},{"name":"UV","data":[80,66,90]}],"unit":"次"}',
-  "  ```",
-  '  - type：line 折线、area 面积、bar 柱状（加 "horizontal":true 横向）、pie 饼图（只有一组数据，data 写成 [{"name":"A","value":3}]）、scatter 散点（data 写成 [[x,y]]）。',
-  "  - 可选：stack 堆叠（true）、xName x 轴名称、unit 数值单位、height 高度（像素，180–600）。",
-  "  - 一张图最多 8 组数据，饼图最多 8 块；量级差很多的两种数据分成两张图；缺的数据写 null。只写合法 JSON，不要注释，不要省略号。",
-  "- 流程、时序、状态、结构关系可以用 ```mermaid 代码块画图。",
-  "- 只在图比文字更清楚时才画；几个数字用文字或表格就够了。",
+  ...OPENUI_PROMPT_LINES,
   "",
   "## 回复里的相册",
   "",
