@@ -64,7 +64,9 @@ import { createLinkCode, listLinks, unlink, unlinkUser } from "../../core/feishu
 import { getWeixinAccount, patchWeixinAccount, removeWeixinAccount, weixinKey } from "../../core/weixin-accounts.js";
 import { purgeConversationData, purgeUserData } from "../../core/personal.js";
 import { countRecords, iterateRecords, purgeHistory, readMeta, searchHistory, searchStats, writeMeta } from "../../core/chat-history.js";
-import { backupNow, backupStatus } from "../../core/backup.js";
+import { backupNow, backupStatus, resolveLocalBackupFile, syncBackupsNow } from "../../core/backup.js";
+import { mergeBackupConfigPatch, parseBackupTarget, pruneBackupSyncState, publicBackupConfig } from "../../core/backup-config.js";
+import { testBackupTarget } from "../../core/backup-remote.js";
 import { countSummaries, deleteSummary, exportSummaries, listSummaries, purgeSummaries, readSummary, upsertSummary, type MemorySummary } from "../../core/memory-summaries.js";
 import { consolidateNow, curateNow, pendingCount } from "../../core/memory-curator.js";
 import { listAllowlist, setAllowlist } from "../../agents/claude/permissions.js";
@@ -383,6 +385,7 @@ function publicConfig(): unknown {
     feishu: { ...cfg.feishu, bots: cfg.feishu.bots.map((b) => ({ ...b, appSecret: maskSecret(b.appSecret) })) },
     // VNC 密码最多 8 位，不能像 appSecret 那样露出后 4 位
     remote: { ...cfg.remote, vncPassword: cfg.remote.vncPassword ? MASK : "" },
+    backup: publicBackupConfig(cfg.backup),
   };
 }
 
@@ -1980,6 +1983,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     });
     return;
   }
+  if (p === "/api/system/backup" && method === "GET") {
+    if (!isAdmin(user)) throw new HttpError(403, "只有管理员能查看备份");
+    sendJson(res, 200, backupStatus());
+    return;
+  }
   if ((p === "/api/account/memory/backup" || p === "/api/system/backup") && method === "POST") {
     if (!isAdmin(user)) throw new HttpError(403, "只有管理员能备份");
     try {
@@ -1988,6 +1996,70 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       throw new HttpError(500, err instanceof Error ? err.message : String(err));
     }
     sendJson(res, 200, backupStatus());
+    return;
+  }
+  if (p === "/api/system/backup/config" && method === "PUT") {
+    if (!isAdmin(user)) throw new HttpError(403, "只有管理员能修改备份配置");
+    const body = await readJsonBody<Record<string, unknown>>(req, 65_536);
+    const current = config();
+    let nextBackup;
+    try {
+      nextBackup = mergeBackupConfigPatch(current.backup, body ?? {});
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    const nextCfg = structuredClone(current);
+    nextCfg.backup = nextBackup;
+    saveConfig(nextCfg);
+    pruneBackupSyncState(new Set(nextBackup.targets.map((t) => t.id)));
+    sendJson(res, 200, backupStatus());
+    return;
+  }
+  if (p === "/api/system/backup/sync" && method === "POST") {
+    if (!isAdmin(user)) throw new HttpError(403, "只有管理员能同步备份");
+    const body = await readJsonBody<{ targetId?: unknown; force?: unknown }>(req, 16_384);
+    const targetId = typeof body?.targetId === "string" && body.targetId.trim() ? body.targetId.trim() : undefined;
+    const force = body?.force === true;
+    const results = await syncBackupsNow({ targetId, force });
+    sendJson(res, 200, { results, status: backupStatus() });
+    return;
+  }
+  if (p === "/api/system/backup/test" && method === "POST") {
+    if (!isAdmin(user)) throw new HttpError(403, "只有管理员能测试备份存储");
+    const body = await readJsonBody<Record<string, unknown>>(req, 16_384);
+    const existing = typeof body?.id === "string"
+      ? config().backup.targets.find((t) => t.id === body.id)
+      : undefined;
+    let target;
+    try {
+      target = parseBackupTarget(body ?? {}, existing);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    try {
+      const result = await testBackupTarget(target);
+      sendJson(res, 200, result);
+    } catch (err) {
+      throw new HttpError(502, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (p === "/api/system/backup/download" && method === "GET") {
+    if (!isAdmin(user)) throw new HttpError(403, "只有管理员能下载备份");
+    const name = url.searchParams.get("name") ?? "";
+    const filePath = resolveLocalBackupFile(name);
+    if (!filePath) throw new HttpError(404, "备份文件不存在");
+    const st = fs.statSync(filePath);
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(st.size),
+      "Content-Disposition": `attachment; filename="${name}"`,
+      "Cache-Control": "private, no-store",
+    });
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", () => res.destroy());
+    stream.pipe(res);
     return;
   }
   if (p === "/api/account/memory/items" && method === "GET") {

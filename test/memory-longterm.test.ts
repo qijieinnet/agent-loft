@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-longterm-"));
 process.env.AGENT_LOFT_HOME = home;
+delete process.env.AGENT_LOFT_BACKUP_DIR;
 fs.mkdirSync(path.join(home, "data"), { recursive: true });
 fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({}));
 
@@ -22,6 +23,7 @@ const summaries = await import("../src/core/memory-summaries.js");
 const curator = await import("../src/core/memory-curator.js");
 const personal = await import("../src/core/personal.js");
 const backup = await import("../src/core/backup.js");
+const backupArchive = await import("../src/core/backup-archive.js");
 const { memoryMcpSpawn } = await import("../src/core/memory-mcp.js");
 const { parseDay } = await import("../src/core/memory-dates.js");
 const { hub } = await import("../src/core/hub.js");
@@ -1017,8 +1019,10 @@ test("备份：快照压缩后能打开，内容完整；同一天覆盖；状�
   assert.ok(fs.existsSync(file));
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(fs.readdirSync(backup.backupDir()).filter((f) => f.includes(".tmp")).length, 0, "没留临时文件");
-  const restored = path.join(home, "restored.db");
-  fs.writeFileSync(restored, zlib.gunzipSync(fs.readFileSync(file)));
+  const restoredDir = path.join(home, "restored-extract");
+  fs.rmSync(restoredDir, { recursive: true, force: true });
+  await backupArchive.extractBackupArchive(file, restoredDir);
+  const restored = path.join(restoredDir, "db", "agent-loft.db");
   const db = new DatabaseSync(restored, { readOnly: true });
   const row = db.prepare("SELECT text FROM memory_items WHERE user_id = ?").get(u.id) as { text: string };
   db.close();

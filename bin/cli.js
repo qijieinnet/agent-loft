@@ -24,6 +24,7 @@ const COMMANDS = {
   service: "../src/cli/service.ts",
   doctor: "../src/cli/doctor.ts",
   bot: "../src/cli/bot.ts",
+  restore: "../src/cli/restore.ts",
 };
 
 const USAGE = `agent-loft —— 用飞书 / Web 驱动本机的 Claude Code 和 Codex
@@ -37,6 +38,7 @@ const USAGE = `agent-loft —— 用飞书 / Web 驱动本机的 Claude Code 和
   agent-loft service ...      开机自启：install | uninstall | restart | status
   agent-loft doctor           体检：配置 / agent / 飞书连通性
   agent-loft bot ...          本机脚本驱动 Bot：list | run <Bot> <任务> [--wait] | status <Bot> <runId>
+  agent-loft restore <文件>   从全量/数据库备份归档校验并恢复数据（支持加密与 --only 局部恢复）
 
 配置目录：~/.agent-loft（可用 AGENT_LOFT_HOME 覆盖；已有旧的 ~/.im-agent 会继续沿用）
 `;

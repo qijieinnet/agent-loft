@@ -316,7 +316,7 @@ export function connectSource(onConnect) {
   const creds = h("div", { class: "memo-fields" }, label(userLabel, username), label(secretLabel, secret));
   const indexBox = h("input", { type: "checkbox", checked: true });
   const indexRow = h("label", { class: "memo-check-row" }, indexBox, h("span", {}, "启用本地全文索引（高速搜索正文、标签、待办和反向链接）"));
-  const localHint = h("small", {}, "数据直接保存在 Agent Loft 实例本地目录，自动启用全文索引，可在「管理当前库 → 跨设备同步」或设置中同步到其他设备。");
+  const localHint = h("small", {}, "数据直接保存在 Agent Loft 实例本地目录，自动启用全文索引并纳入系统每日全量备份（支持在「设置 → 服务维护」同步到 WebDAV / S3），也可配置跨设备同步。");
 
   const configure = () => {
     const local = kind.value === "local";

@@ -50,7 +50,7 @@ const groups = {
     entry("remote", "终端与桌面", "monitor", "远程控制 网页终端 桌面 VNC Mac 屏幕共享", general, "remoteTab", { config: true }),
     entry("network", "网络访问", "plug", "局域网 监听地址 改端口", general, "networkTab", { config: true }),
     entry("servers", "服务器切换", "monitor", "切换服务器 允许被嵌入 iframe", () => import("./servers.js"), "serversTab", { config: true }),
-    entry("service", "服务维护", "gear", "数据库备份 升级 检查更新 版本 重启 服务状态", users, "systemTab"),
+    entry("service", "服务维护", "gear", "全量备份 数据库备份 备忘录备份 WebDAV S3 云同步 加密 升级 检查更新 版本 重启 服务状态", users, "systemTab"),
   ],
 };
 export const directory = Object.entries(groups).flatMap(([group, entries]) => entries.map(item => {
@@ -95,7 +95,7 @@ export function resolvePage(name, isAdmin, remembered) {
 }
 
 export const sections = {
-  service: [["backup", "数据库备份", "备份整个实例"]],
+  service: [["backup", "全量备份与云同步", "数据库备份 备忘录备份 WebDAV S3 加密 备份整个实例"]],
   account: [["rename", "修改账号名称", "改名 用户名"], ["password", "修改密码", "改密码 登录密码"], ["devices", "登录设备", "下线设备"]],
   notifications: [["bots", "Bot 通知与安静时段", "消息渠道 免打扰"], ["tasks", "定时任务投递", "任务通知 提醒渠道"]],
   bindings: [["feishu", "飞书个人账号绑定码", "飞书账号 绑定飞书 生成绑定码"]],

@@ -10,6 +10,7 @@ import { configPath, ensureDirs, readJson, writeJsonAtomic } from "../home.js";
 import { cleanCustomCommands, type CommandPrefs } from "./command-catalog.js";
 import { normalizeOrigin, validServerId } from "./servers.js";
 import { expandHomePath } from "./paths.js";
+import { defaultBackupConfig, normalizeBackupConfig, type BackupConfig } from "./backup-config.js";
 
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
@@ -172,6 +173,8 @@ export type AppConfig = {
     /** 允许把这台的页面嵌进去的地址（origin）：别的 agent-loft 要切到这台，得先在这里 */
     embedders: string[];
   };
+  /** 全量自动备份与 WebDAV / S3 远端同步配置 */
+  backup: BackupConfig;
 };
 
 export function accountBoundEngine(id: string | undefined): id is "agy" | "trae" {
@@ -222,6 +225,7 @@ export function defaultConfig(): AppConfig {
     },
     feishu: { watchdogMs: 10 * 60 * 1000, bots: [] },
     servers: { selfName: "", selfIcon: "", list: [], embedders: [] },
+    backup: defaultBackupConfig(),
   };
 }
 
@@ -310,6 +314,7 @@ export function loadConfig(): AppConfig {
   merged.feishu.bots = merged.feishu.bots.map(normalizeBot);
   normalizeCommands(merged);
   normalizeServers(merged);
+  merged.backup = normalizeBackupConfig(merged.backup);
   current = merged;
   if (!raw) {
     if (process.platform === "win32") fs.mkdirSync(merged.workspaceRoot, { recursive: true });
@@ -341,6 +346,7 @@ function watchExternalEdits(): void {
         next.feishu.bots = next.feishu.bots.map(normalizeBot);
         normalizeCommands(next);
         normalizeServers(next);
+        next.backup = normalizeBackupConfig(next.backup);
         if (JSON.stringify(next) === JSON.stringify(current)) return;
         const prev = current;
         current = next;
@@ -371,6 +377,7 @@ export function saveConfig(next: AppConfig): AppConfig {
   normalized.workspaceRoot = path.resolve(normalized.workspaceRoot);
   normalized.feishu.bots = normalized.feishu.bots.map(normalizeBot);
   normalizeServers(normalized);
+  normalized.backup = normalizeBackupConfig(normalized.backup);
   writeJsonAtomic(configPath, normalized);
   current = normalized;
   for (const listener of listeners) {

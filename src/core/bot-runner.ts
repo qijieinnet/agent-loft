@@ -116,8 +116,10 @@ function onBackupFinished(ev: BackupFinishedEvent): void {
     const bot = getBot(trigger.botId);
     if (!bot || bot.archivedAt) continue;
     const summary = ev.ok
-      ? `${trigger.name}：数据库备份成功（${ev.name}）`
-      : `${trigger.name}：数据库备份失败（${ev.error || "未知原因"}）`;
+      ? `${trigger.name}：全量备份成功（${ev.name}）`
+      : ev.stage === "remote"
+        ? `${trigger.name}：备份远端同步失败（${ev.error || "未知原因"}）`
+        : `${trigger.name}：全量备份失败（${ev.error || "未知原因"}）`;
     recordTriggerEvent(
       trigger,
       {

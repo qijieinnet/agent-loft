@@ -4,6 +4,7 @@ import { relTime } from "../lib/time.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { field, loadError, markDirty, saveButton, settingsLink } from "./common.js";
 import { deviceList } from "./security.js";
+import { backupSection } from "./backup.js";
 
 /** null 沿用全部；指定列表可以全部取消，新增资源不会自动加入。 */
 function permissionFields(resources, permissions = {}) {
@@ -465,24 +466,4 @@ function uptime(ms) {
   if (min < 60) return `${min} 分钟`;
   if (min < 1440) return `${Math.floor(min / 60)} 小时 ${min % 60} 分钟`;
   return `${Math.floor(min / 1440)} 天 ${Math.floor((min % 1440) / 60)} 小时`;
-}
-
-function backupSection(status) {
-  const box = h("div", { class: "section", "data-section": "backup" });
-  const button = h("button", { class: "btn", onclick: async () => {
-    button.disabled = true;
-    try {
-      render(await api("/api/system/backup", { method: "POST" }));
-      toast("整个实例数据库已备份");
-    } catch (err) { toast(err.message); }
-    finally { button.disabled = false; }
-  } }, "现在备份");
-  function render(b) {
-    fill(box, h("h4", {}, "数据库备份"),
-      h("p", { class: "muted" }, "整个实例数据库每天自动备份到 " + b.dir + "，保留最近 7 天、4 周、12 个月。可用 AGENT_LOFT_BACKUP_DIR 指定其他磁盘。"),
-      h("div", { class: "row" }, button, b.last ? "上次备份：" + relTime(b.last.at) + "，共 " + b.count + " 份" : "还没有备份"),
-      b.error ? h("p", { class: "error-text" }, b.error.message) : null);
-  }
-  render(status);
-  return box;
 }
