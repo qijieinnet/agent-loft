@@ -1034,7 +1034,7 @@ export async function consolidateMemory(
   const after = readMemory(userId).items.length;
   const changed = res.merged + res.updated + res.archived + res.removed > 0;
   if (changed) hub.memoryChanged(userId);
-  const finishedAt = Math.max(now, Date.now());
+  const finishedAt = opts.now !== undefined ? now : Math.max(now, Date.now());
   const log: ConsolidateLog = { at: now, before, after, ...res, by };
   patchMeta(userId, { lastConsolidation: log, lastConsolidateAt: finishedAt, lastConsolidateDay: localDate(now) });
   console.log(`[记忆] ${userId}：全局整顿完成（${by}），${before} → ${after} 条（合并 ${res.merged}、更新 ${res.updated}、归档 ${res.archived}、移除 ${res.removed}）`);
@@ -1042,7 +1042,7 @@ export async function consolidateMemory(
 }
 
 /** 定时自动全局整顿：按周/月间隔，复用 dailyHour 窗口，条数够且上次整顿后有变动才调模型 */
-async function maybeConsolidate(userId: string, now: number, driver?: AgentDriver): Promise<void> {
+async function maybeConsolidate(userId: string, now: number, driver?: AgentDriver, fixedNow = false): Promise<void> {
   const memory = readMemory(userId);
   const c = memory.curate;
   if (!memory.enabled || c.when === "off" || c.when === "manual") return;
@@ -1061,7 +1061,7 @@ async function maybeConsolidate(userId: string, now: number, driver?: AgentDrive
   }
   // 先记当天已尝试，避免模型不可用时每 5 分钟重试浪费资源
   patchMeta(userId, { lastConsolidateDay: today });
-  await consolidateMemory(userId, { now, ...(driver ? { driver } : {}) });
+  await consolidateMemory(userId, { ...(fixedNow ? { now } : {}), ...(driver ? { driver } : {}) });
 }
 
 /** 用户点了「现在整顿」：立刻对存量记忆跑一次全局整顿 */
@@ -1143,7 +1143,7 @@ export function sweepOnce(opts: { now?: number; driver?: AgentDriver } = {}): Pr
           if (backingOff) continue;
           await curateBatch(user.id, collect(user.id, c.idleMinutes * 60_000, now), { notify: true, separately: true, now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
-          await maybeConsolidate(user.id, now, opts.driver);
+          await maybeConsolidate(user.id, now, opts.driver, opts.now !== undefined);
         } else if (c.when === "daily") {
           const today = localDate(now);
           if (new Date(now).getHours() < c.dailyHour) continue;
@@ -1153,7 +1153,7 @@ export function sweepOnce(opts: { now?: number; driver?: AgentDriver } = {}): Pr
           patchMeta(user.id, { lastDaily: today });
           await curateBatch(user.id, collect(user.id, SETTLE_MS, now), { now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
-          await maybeConsolidate(user.id, now, opts.driver);
+          await maybeConsolidate(user.id, now, opts.driver, opts.now !== undefined);
         }
       } catch (err) {
         console.error(`[记忆] 整理 ${user.id} 出错:`, err);
