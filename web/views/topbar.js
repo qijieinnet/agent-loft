@@ -14,7 +14,7 @@ import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERM
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
 import { openConversationTerminal } from "./layout.js";
-import { botMenuItems, findPersonalBot, renderBotAvatar, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
+import { botMenuItems, findPersonalBot, renderBotAvatar, rolloverBotConv, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
 import { renderChannelTopActions, renderChannelTopbar } from "./channels.js";
 
 // ---------- 顶栏 ----------
@@ -116,8 +116,9 @@ function expertAvatarButton(c) {
       "aria-label": bot ? `Bot：${bot.name}` : `专家：${c.expert?.name ?? agentLabel(c.agent)}`,
       onclick: (e) => {
         clearTimeout(hoverCard.timer);
+        const canRollover = !!(c.botId && bot && c.botRole !== "analysis" && c.botRole !== "delegation");
         const doubleAction = c.botId
-          ? botMenuItems(c).find(item => item.id === "bot-rollover")?.onclick
+          ? (canRollover ? () => void rolloverBotConv(bot, c.key, { confirm: false }) : undefined)
           : mobileTopbar.matches && !desktop && (() => newConversationFrom(c.key));
         handleAvatarClick(e, c.key, (anchor, keyboard) => toggleExpertCard(anchor, c.key, keyboard), doubleAction);
       },

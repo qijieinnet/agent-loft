@@ -297,11 +297,8 @@ for (const mobile of [false, true]) {
       return route.fulfill({ json: {} });
     });
     await doubleClick();
-    const confirm = page.getByRole("button", { name: "滚存上下文", exact: true });
-    await confirm.waitFor();
-    assert.deepEqual(rollovers, []);
-    await confirm.click();
     await page.getByText(/已滚存上下文，下一条消息/).waitFor();
+    assert.equal(await page.getByRole("button", { name: "滚存上下文", exact: true }).count(), 0);
     assert.deepEqual(rollovers, [{ convKey: conv.key }]);
 
     const detail = { channel, messages: [], pending: [], members: [] };
@@ -1945,3 +1942,69 @@ for (const mobile of [false, true]) {
       botIds: ["one", "two"], leadBotId: "two", isolated: true, autoRoute: false });
   });
 }
+
+test("Bot 与频道设置多行表单：超长内容打开即按文字高度展开，输入时自动变高并保留最小高度", async (t) => {
+  const longText = Array.from({ length: 14 }, (_, i) => `第 ${i + 1} 行规范说明：保持清晰、完整并按步骤执行。`).join("\n");
+  const bot = {
+    id: "b_grow", name: "小D", description: "简介", soul: longText, isOwner: true,
+    agent: "codex", engine: "codex", members: [], defaultConvKey: "web:1", mainConvKey: "web:1",
+    notebook: { content: longText, rev: 1, updatedAt: Date.now() },
+  };
+  const conv = { key: "web:1", botId: bot.id, channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1 };
+  const channel = {
+    id: "c_grow", name: "开发频道", title: "短介绍", instructions: longText, isOwner: true,
+    bots: [], botCount: 0, userCount: 1, folders: [], isolated: true, autoRoute: true,
+  };
+  const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations: [conv], botChannels: [channel] } });
+  page.setDefaultTimeout(6000);
+
+  await page.route("**/api/channels/c_grow", (route) => route.fulfill({
+    json: { channel, messages: [], pending: [], members: [], feishuBots: [], shareableUsers: [] },
+  }));
+  await page.route("**/api/bots/b_grow", (route) => route.fulfill({
+    json: { bot, requests: [], boundFeishuBots: [], weixinBinding: null },
+  }));
+
+  // 1) 频道设置：频道简介输入自动变高与删空缩回最小高度；频道专属指令打开即按长内容展开
+  await page.evaluate(async () => {
+    const ch = await import("/views/channels.js");
+    await ch.openChannel("c_grow");
+    await ch.toggleChannelDrawer(true, "settings");
+  });
+  const titleTa = page.locator(".ch-drawer").getByLabel("频道简介");
+  await titleTa.waitFor();
+  const minTitleH = await titleTa.evaluate((el) => el.offsetHeight);
+  await titleTa.fill("第1行\n第2行\n第3行\n第4行\n第5行\n第6行");
+  const grownTitle = await titleTa.evaluate((el) => ({ h: el.offsetHeight, overflow: el.scrollHeight - el.clientHeight }));
+  assert.ok(grownTitle.h > minTitleH + 40, `期望简介框增高：${grownTitle.h} > ${minTitleH + 40}`);
+  assert.ok(grownTitle.overflow <= 2, `期望无多余内部滚动：overflow=${grownTitle.overflow}`);
+  await titleTa.fill("");
+  const shrunkTitleH = await titleTa.evaluate((el) => el.offsetHeight);
+  assert.ok(Math.abs(shrunkTitleH - minTitleH) <= 2, `删空后保持最小高度：${shrunkTitleH} vs ${minTitleH}`);
+  await titleTa.fill("短介绍");
+  // 取消脏标记后切到专属指令页
+  await page.evaluate(() => { delete document.querySelector(".ch-drawer .sheet-form")?.dataset.dirty; });
+  await page.evaluate(async () => (await import("/views/channels.js")).toggleChannelDrawer(true, "rules"));
+  const instTa = page.locator(".ch-drawer").getByLabel("频道专属指令");
+  await instTa.waitFor();
+  const instInitial = await instTa.evaluate((el) => ({ h: el.offsetHeight, overflow: el.scrollHeight - el.clientHeight }));
+  assert.ok(instInitial.h > 260, `长专属指令打开即展开：${instInitial.h}`);
+  assert.ok(instInitial.overflow <= 2, `长专属指令无多余滚动：overflow=${instInitial.overflow}`);
+  await instTa.fill(`${longText}\n新增一行\n再加一行\n再加一行\n再加一行`);
+  const instGrownH = await instTa.evaluate((el) => el.offsetHeight);
+  assert.ok(instGrownH > instInitial.h + 40, `输入后继续增高：${instGrownH} > ${instInitial.h + 40}`);
+
+  // 2) Bot 设置：身份与规则页长人设打开即展开，输入时继续增高
+  await page.evaluate(async () => {
+    const bots = await import("/views/bots.js");
+    await bots.openBotDrawer("b_grow", "identity");
+  });
+  const soulTa = page.locator(".bot-drawer textarea").first();
+  await soulTa.waitFor();
+  const soulInitial = await soulTa.evaluate((el) => ({ h: el.offsetHeight, overflow: el.scrollHeight - el.clientHeight }));
+  assert.ok(soulInitial.h > 260, `长人设打开即展开：${soulInitial.h}`);
+  assert.ok(soulInitial.overflow <= 2, `长人设无多余滚动：overflow=${soulInitial.overflow}`);
+  await soulTa.fill(`${longText}\n补充1\n补充2\n补充3\n补充4`);
+  const soulGrownH = await soulTa.evaluate((el) => el.offsetHeight);
+  assert.ok(soulGrownH > soulInitial.h + 40, `Bot 人设输入后继续增高：${soulGrownH} > ${soulInitial.h + 40}`);
+});

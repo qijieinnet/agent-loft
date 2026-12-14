@@ -70,8 +70,7 @@ export function mountOpenUI(pre, code, final) {
   const canvas = h("div", { class: "oui-canvas" });
   const statusEl = h("span", { class: "oui-status" });
   const errorEl = h("div", { class: "diagram-error oui-error", hidden: true });
-  const srcBtn = h("button", { type: "button", class: "diagram-btn", hidden: !final }, "源码");
-  const footer = h("div", { class: "diagram-actions oui-footer" }, statusEl, srcBtn);
+  const footer = h("div", { class: "diagram-actions oui-footer" }, statusEl);
   const host = h("div", { class: "openui-host" }, canvas, errorEl, footer);
 
   pre.replaceWith(host);
@@ -79,19 +78,14 @@ export function mountOpenUI(pre, code, final) {
   pre.hidden = true;
   host.insertBefore(pre, footer);
 
-  srcBtn.onclick = () => {
-    pre.hidden = !pre.hidden;
-    srcBtn.classList.toggle("on", !pre.hidden);
-  };
-
   const ctrl = {
     host,
     pre,
     code,
     canvas,
+    footer,
     statusEl,
     errorEl,
-    srcBtn,
     source,
     final: !!final,
     disposed: false,
@@ -133,7 +127,6 @@ export function updateOpenUI(host, source, final) {
   ctrl.source = source ?? "";
   ctrl.code.textContent = ctrl.source;
   ctrl.final = !!final;
-  ctrl.srcBtn.hidden = !ctrl.final;
   if (ctrl.runtime) {
     renderController(ctrl);
   } else {
@@ -181,6 +174,7 @@ export function unmountOpenUI(root) {
 function setWaitingState(ctrl) {
   ctrl.statusEl.textContent = ctrl.final ? "界面加载中…" : "界面生成中…";
   ctrl.statusEl.hidden = false;
+  ctrl.footer.hidden = false;
   if (!ctrl.canvas.childNodes.length) {
     ctrl.canvas.replaceChildren(h("div", { class: "diagram-wait oui-wait" }, ctrl.statusEl.textContent));
   }
@@ -206,12 +200,11 @@ async function initController(ctrl) {
   } catch (err) {
     if (ctrl.disposed) return;
     ctrl.statusEl.hidden = true;
+    ctrl.footer.hidden = true;
     ctrl.canvas.replaceChildren();
     ctrl.errorEl.textContent = `OpenUI 运行时加载失败：${err?.message ?? err}`;
     ctrl.errorEl.hidden = false;
     ctrl.pre.hidden = false;
-    ctrl.srcBtn.hidden = false;
-    ctrl.srcBtn.classList.add("on");
   }
 }
 
@@ -304,7 +297,7 @@ function renderController(ctrl, firstMount = false) {
   ctrl.host.classList.toggle("is-streaming", isStreaming);
   ctrl.statusEl.textContent = isStreaming ? "界面生成中…" : "";
   ctrl.statusEl.hidden = !isStreaming;
-  ctrl.srcBtn.hidden = isStreaming;
+  ctrl.footer.hidden = !isStreaming;
   syncErrorBanner(ctrl);
 }
 
@@ -318,7 +311,6 @@ function syncErrorBanner(ctrl) {
     ctrl.errorEl.textContent = first ? `OpenUI 解析失败（已显示源码）：${first}` : "OpenUI 内容解析失败，已显示源码";
     ctrl.errorEl.hidden = false;
     ctrl.pre.hidden = false;
-    ctrl.srcBtn.classList.add("on");
     ctrl.host.classList.add("broken");
   } else {
     ctrl.errorEl.hidden = true;

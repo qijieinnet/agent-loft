@@ -1054,6 +1054,10 @@ a.att-file:hover {
   background: var(--fg-soft);
 }
 
+.msg-nav-tick.has-sep {
+  margin-top: 6px;
+}
+
 .msg-nav-tick.on i {
   width: 16px;
   background: var(--fg);
@@ -1110,6 +1114,27 @@ a.att-file:hover {
   font-weight: 500;
 }
 
+/* 频道内「开启新对话」分隔线在快速定位列表里的轻分隔 */
+.msg-nav-sep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--fg-faint);
+  user-select: none;
+}
+
+.msg-nav-sep::before,
+.msg-nav-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  opacity: 0.7;
+}
+
 .msg-nav-rail,
 .msg-nav-preview {
   display: none;
@@ -1122,7 +1147,7 @@ a.att-file:hover {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
-    transition: opacity 0.22s, visibility 0.22s;
+    transition: opacity 0.22s, visibility 0s linear 0.22s;
   }
 
   .msg-nav.scrolling,
@@ -1130,6 +1155,7 @@ a.att-file:hover {
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+    transition: opacity 0.22s, visibility 0s;
   }
 
   .msg-nav-ticks,

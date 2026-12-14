@@ -44,7 +44,73 @@ export function sheetGroup(title, ...rows) {
     h("div", { class: "sheet-list" }, rows));
 }
 
+const autoSizeObserver =
+  typeof ResizeObserver !== "undefined"
+    ? new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const ta = entry.target;
+          if (!ta.isConnected || ta.clientWidth <= 0) continue;
+          const width = Math.round(ta.clientWidth);
+          if (ta._autoWidth === width) continue;
+          ta._autoWidth = width;
+          resizeTextarea(ta);
+        }
+      })
+    : null;
+
+function findScrollParent(el) {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight) return p;
+  }
+  return null;
+}
+
+/** 按当前文本内容重新计算 textarea 高度，保持不低于其原始最小高度，且不引起外层滚动跳动 */
+export function resizeTextarea(ta) {
+  if (!ta || ta.tagName !== "TEXTAREA" || !ta.isConnected || ta.clientWidth <= 0) return;
+  if (!ta.dataset.autoMinHeight) {
+    const prev = ta.style.height;
+    ta.style.height = "";
+    const minH = ta.offsetHeight;
+    if (minH > 0) ta.dataset.autoMinHeight = String(minH);
+    else ta.style.height = prev;
+  }
+  const minH = Number(ta.dataset.autoMinHeight) || 0;
+  const cs = getComputedStyle(ta);
+  const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  const scroller = findScrollParent(ta);
+  const prevScroll = scroller?.scrollTop;
+  ta.style.height = "auto";
+  const nextH = Math.max(minH, Math.ceil(ta.scrollHeight + borderY));
+  ta.style.height = `${nextH}px`;
+  ta._autoWidth = Math.round(ta.clientWidth);
+  if (scroller && scroller.scrollTop !== prevScroll) scroller.scrollTop = prevScroll;
+}
+
+/** 启用单个 textarea 的自动增高（初始按内容展开、输入/宽度变化时动态贴合） */
+export function autoSizeTextarea(ta) {
+  if (!ta || ta.tagName !== "TEXTAREA") return ta;
+  if (!ta.dataset.autoGrow) {
+    ta.dataset.autoGrow = "1";
+    ta.classList.add("auto-grow");
+    ta.addEventListener("input", () => resizeTextarea(ta));
+    autoSizeObserver?.observe(ta);
+  }
+  if (ta.isConnected && ta.clientWidth > 0) resizeTextarea(ta);
+  else requestAnimationFrame(() => resizeTextarea(ta));
+  return ta;
+}
+
+/** 批量为容器内所有 textarea 启用并同步自动高度 */
+export function syncAutoSizeTextareas(root) {
+  if (!root) return;
+  const list = root.tagName === "TEXTAREA" ? [root] : [...root.querySelectorAll("textarea")];
+  for (const ta of list) autoSizeTextarea(ta);
+}
+
 export function sheetField(label, control) {
+  if (control?.tagName === "TEXTAREA") autoSizeTextarea(control);
   return h("label", { class: "field" }, h("span", {}, label), control);
 }
 
@@ -78,6 +144,7 @@ export function openCreationSheet({ title, submitText, fields, groups, create, o
     fill(body, h("div", { class: "sheet-form" }, group?.fields ?? fields),
       group ? null : sheetGroup("配置", groups.map((item) =>
         sheetRow(item.label, item.icon, item.summary(), () => show(item)))));
+    syncAutoSizeTextareas(body);
     footer.hidden = !!group;
     body.scrollTop = 0;
     focusSheetPage(panel, !group && previous?.label);

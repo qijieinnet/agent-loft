@@ -31,6 +31,10 @@
   margin-top: 6px;
 }
 
+.openui-host .oui-footer[hidden] {
+  display: none;
+}
+
 .openui-host .oui-status {
   margin-right: auto;
   font-size: 12px;

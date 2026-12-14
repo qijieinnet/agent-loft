@@ -29,6 +29,7 @@ import {
 import { changeCwd } from "./conv-actions.js";
 import { linkReplyFiles } from "./file-preview.js";
 import { newDraft } from "./messages.js";
+import { createMessageNav, formatNavSnippet } from "./msg-nav.js";
 import { renderReplyActions } from "./reply-actions.js";
 import { renderInteraction } from "./interaction.js";
 import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
@@ -36,7 +37,7 @@ import { handleAvatarClick, openTopMore, renderTopbar, renderUsageBlock } from "
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { draftIndicator, drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
-import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
+import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow, syncAutoSizeTextareas } from "./settings-sheet.js";
 
 let showArchived = false;
 
@@ -76,6 +77,7 @@ const C = {
   textareaEl: null,
   mentionPopEl: null,
   ro: null,
+  nav: null,
   follow: true,
   msgViews: new Map(), // messageId -> { m, kind, root, v, bubble, ... }
   dirtyMsgs: new Set(),
@@ -402,6 +404,8 @@ function cleanupChannelDom() {
   if (C.id) WS.raw({ t: "ch-unsub", channelId: C.id });
   C.ro?.disconnect();
   C.ro = null;
+  C.nav?.destroy();
+  C.nav = null;
   if (C.timelineInnerEl) {
     unmountOpenUI(C.timelineInnerEl);
     unmountDiagrams(C.timelineInnerEl);
@@ -583,8 +587,32 @@ function bindChannelFileDrop(el) {
   });
 }
 
+function channelNavEntries() {
+  if (S.view !== "channel" || !C.id) return [];
+  let sawDivider = false;
+  const list = [];
+  for (const m of C.messages) {
+    if (m.status === "divider") {
+      if (list.length > 0) sawDivider = true;
+      continue;
+    }
+    if (m.authorKind !== "user") continue;
+    const entry = C.msgViews.get(m.id);
+    if (!entry?.root?.isConnected) continue;
+    list.push({
+      el: entry.root,
+      label: formatNavSnippet(m.text, m.attachments),
+      dividerBefore: sawDivider,
+    });
+    sawDivider = false;
+  }
+  return list;
+}
+
 function mountChannelShell() {
   C.ro?.disconnect();
+  C.nav?.destroy();
+  C.nav = null;
   if (C.timelineInnerEl) {
     unmountOpenUI(C.timelineInnerEl);
     unmountDiagrams(C.timelineInnerEl);
@@ -624,8 +652,15 @@ function mountChannelShell() {
 
   mountChannelComposer();
   C.drawerHostEl = h("div", { style: "display:contents" });
+  C.nav = createMessageNav({
+    scroller: C.timelineEl,
+    getContextKey: () => (S.view === "channel" ? C.id : null),
+    getEntries: channelNavEntries,
+    isFollowing: () => C.follow,
+    onUserJump: channelUserScrolled,
+  });
 
-  const stage = h("div", { class: "ch-stage" }, C.timelineEl, C.composerHostEl);
+  const stage = h("div", { class: "ch-stage" }, C.timelineEl, C.nav.el, C.composerHostEl);
   bindChannelFileDrop(stage);
   C.el = h("div", { class: "ch-shell" }, stage);
   ui.main.append(C.el);
@@ -898,16 +933,6 @@ export function toggleChannelDrawer(open, tab) {
   });
 }
 
-function toggleTargetBot(botId) {
-  if (sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return;
-  if (C.selectedBots.has(botId)) C.selectedBots.delete(botId);
-  else C.selectedBots.add(botId);
-  saveChannelDraft();
-  renderChannelTopbarExtra();
-  renderChannelComposer();
-  C.textareaEl?.focus();
-}
-
 function quoteChannelMessage(message, quoteText, question) {
   if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return false;
   const { id, authorName, text } = message;
@@ -972,6 +997,7 @@ function syncChannelTimeline() {
   for (const [id, entry] of C.msgViews) {
     if (entry.kind === "ai") entry.root.classList.toggle("latest", id === latestId);
   }
+  C.nav?.schedule();
 }
 
 function patchChannelAi(entry) {
@@ -1370,44 +1396,9 @@ function syncChannelChips() {
 
 function syncChannelTargetBar() {
   if (!C.targetBarEl) return;
-  const ch = C.detail?.channel;
-  const bots = ch?.bots ?? [];
-  if (bots.length <= 1) {
-    C.targetBarEl.hidden = true;
-    fill(C.targetBarEl);
-    return;
-  }
-  C.targetBarEl.hidden = false;
-  fill(
-    C.targetBarEl,
-    h("span", { class: "ch-target-label" }, "发送给"),
-    h(
-      "button",
-      {
-        type: "button",
-        class: `ch-bot-chip${C.selectedBots.size === 0 ? " selected" : ""}`,
-        onclick: () => {
-          if (sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return;
-          C.selectedBots.clear();
-          saveChannelDraft();
-          renderChannelTopbarExtra();
-          syncChannelTargetBar();
-        },
-      },
-      ch.autoRoute ? "自动路由" : "负责人",
-    ),
-    ...bots.map((b) =>
-      h(
-        "button",
-        {
-          type: "button",
-          class: `ch-bot-chip${b.busy ? " busy" : ""}${C.selectedBots.has(b.botId) ? " selected" : ""}`,
-          onclick: () => toggleTargetBot(b.botId),
-        },
-        `@${b.name}`,
-      ),
-    ),
-  );
+  // 点名目标统一通过输入框 @ 提及，不再重复展示「发送给」快捷栏
+  C.targetBarEl.hidden = true;
+  fill(C.targetBarEl);
 }
 
 /** 仅同步频道输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
@@ -1502,8 +1493,9 @@ function mountChannelComposer() {
   const draft = drafts.get(channelDraftKey(C.id));
   restoreDraftInput(ta, draft);
   C.replyTo = draft.replyTo ?? null;
-  C.selectedBots = new Set(draft.selectedBots);
+  C.selectedBots.clear();
   C.uploads = draft.uploads;
+  if (draft.selectedBots?.length) saveChannelDraft();
 
   C.addBtnEl = h(
     "button",
@@ -1762,6 +1754,7 @@ function renderChannelDrawer() {
       sheetHeader(channelPages[C.drawerTab], { back, close }),
       h("div", { class: "ch-drawer-body sheet-body" }, pages[C.drawerTab]()),
     ));
+  syncAutoSizeTextareas(C.drawerHostEl);
 }
 
 function channelForm(ch, fields, values) {

@@ -15,7 +15,7 @@ import { closeSide, scheduleSidebar } from "./sidebar.js";
 import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
 import { selectRightPanel } from "./workspace-entry.js";
 
-import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow } from "./settings-sheet.js";
+import { autoSizeTextarea, focusSheetPage, leaveSheet, openCreationSheet, resizeTextarea, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow, syncAutoSizeTextareas } from "./settings-sheet.js";
 
 const D = {
   open: false,
@@ -368,13 +368,19 @@ async function openSharedBotDm(bot) {
   }
 }
 
-async function rolloverBotConv(bot, convKey) {
-  const ok = await confirmDialog({
-    title: "开启新话题（无感滚存上下文）？",
-    message: "聊天记录和工作状态本都会保留，仅将底层引擎上下文切换到全新会话，避免长对话窗口膨胀。",
-    confirmText: "滚存上下文",
-  });
-  if (!ok) return;
+const rollingOverConvs = new Set();
+
+export async function rolloverBotConv(bot, convKey, { confirm = true } = {}) {
+  if (rollingOverConvs.has(convKey)) return;
+  if (confirm) {
+    const ok = await confirmDialog({
+      title: "开启新话题（无感滚存上下文）？",
+      message: "聊天记录和工作状态本都会保留，仅将底层引擎上下文切换到全新会话，避免长对话窗口膨胀。",
+      confirmText: "滚存上下文",
+    });
+    if (!ok) return;
+  }
+  rollingOverConvs.add(convKey);
   try {
     await api(`/api/bots/${encodeURIComponent(bot.id)}/rollover`, {
       method: "POST",
@@ -383,6 +389,8 @@ async function rolloverBotConv(bot, convKey) {
     toast("已滚存上下文，下一条消息将带着最新状态本轻装开始");
   } catch (err) {
     toast(err.message);
+  } finally {
+    rollingOverConvs.delete(convKey);
   }
 }
 
@@ -704,6 +712,8 @@ export function openCreateBotModal(opener) {
               nameInput.value = tpl.name;
               descInput.value = tpl.description;
               soulInput.value = tpl.soul;
+              resizeTextarea(descInput);
+              resizeTextarea(soulInput);
               chip.dispatchEvent(new Event("change", { bubbles: true }));
             },
           },
@@ -868,16 +878,17 @@ function renderDrawerBody() {
     fill(ui.botDrawerBody, h("p", { class: "muted", style: { margin: "4px 2px" } }, D.loading ? "加载中…" : "暂无数据"));
     return;
   }
-  if (D.tab === "overview") return renderBotInfo(D.detail);
-  if (D.tab === "identity") return renderBotIdentity(D.detail.bot);
-  if (D.tab === "notebook") return renderBotNotebook(D.detail.bot);
-  if (D.tab === "runner") return renderBotRunner(D.detail.bot);
-  if (D.tab === "ops") return renderBotAutomation(D.detail.bot);
-  if (D.tab === "routines") return renderRoutinesTab(D.detail);
-  if (D.tab === "requests") return renderRequestsTab(D.detail);
-  if (D.tab === "activity") return renderActivityTab(D.detail);
-  if (D.tab === "memory") return renderMemoryTab(D.detail);
-  if (D.tab === "members") return renderMembersTab(D.detail);
+  if (D.tab === "overview") renderBotInfo(D.detail);
+  else if (D.tab === "identity") renderBotIdentity(D.detail.bot);
+  else if (D.tab === "notebook") renderBotNotebook(D.detail.bot);
+  else if (D.tab === "runner") renderBotRunner(D.detail.bot);
+  else if (D.tab === "ops") renderBotAutomation(D.detail.bot);
+  else if (D.tab === "routines") renderRoutinesTab(D.detail);
+  else if (D.tab === "requests") renderRequestsTab(D.detail);
+  else if (D.tab === "activity") renderActivityTab(D.detail);
+  else if (D.tab === "memory") renderMemoryTab(D.detail);
+  else if (D.tab === "members") renderMembersTab(D.detail);
+  syncAutoSizeTextareas(ui.botDrawerBody);
 }
 
 // ---------- Tab 1: 概览、Notebook、滚存、Heartbeat 与基本配置 ----------
@@ -1700,7 +1711,7 @@ function openCreateTriggerModal(bot, isAdminUser) {
   const urlIn = h("input", { type: "url", placeholder: "https://api.github.com/repos/owner/repo/releases/latest" });
   const intervalIn = h("input", { type: "number", min: "5", max: "1440", value: "30" });
   const cursorIn = h("input", { type: "text", placeholder: "可选 JSON 路径，如 tag_name 或 0.id" });
-  const headersIn = h("textarea", { rows: 2, placeholder: "可选自定义请求头，每行一条，如：\nAuthorization: Bearer xxx" });
+  const headersIn = autoSizeTextarea(h("textarea", { rows: 2, placeholder: "可选自定义请求头，每行一条，如：\nAuthorization: Bearer xxx" }));
   const allowPrivateCb = h("input", { type: "checkbox" });
   const matchOpSel = h(
     "select",
@@ -1720,7 +1731,7 @@ function openCreateTriggerModal(bot, isAdminUser) {
 
   const cooldownIn = h("input", { type: "number", min: "0", max: "86400", value: "60" });
   const onlyFailCb = h("input", { type: "checkbox", checked: true });
-  const analysisIn = h("textarea", { rows: 2, placeholder: "可选：AI 分析时的关注重点和输出格式" });
+  const analysisIn = autoSizeTextarea(h("textarea", { rows: 2, placeholder: "可选：AI 分析时的关注重点和输出格式" }));
   const analysisField = h("label", { class: "field" }, h("span", {}, "AI 分析补充说明（可选）"), analysisIn);
   const syncAnalysisField = () => {
     analysisField.hidden = modeSel.value !== "analyze_and_notify";
@@ -1765,6 +1776,8 @@ function openCreateTriggerModal(bot, isAdminUser) {
           apply();
           renderExtra();
           syncAnalysisField();
+          resizeTextarea(headersIn);
+          resizeTextarea(analysisIn);
         },
       },
       label,

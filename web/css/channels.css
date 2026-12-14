@@ -135,6 +135,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  position: relative;
 }
 
 /* 顶栏按钮里的频道图标：与 .topbar .conv-expert-icon 的 Bot / 专家头像尺寸完全一致 */

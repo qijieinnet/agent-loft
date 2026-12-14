@@ -877,6 +877,8 @@ test("OpenUI ImageGallery：流式占位、列数生效、灯箱原地替换关�
     '```openui\nroot = ImageGallery([{src: "/tmp/thumb.webp", preview: "/tmp/preview.jpg", title: "照片"}], "<img src=x onerror=\\"alert(1)\\">")\n```',
   ));
   await page.locator(".oui-gallery-tile img").first().waitFor();
+  assert.equal(await page.locator(".openui-host .oui-footer").isHidden(), true, "OpenUI 渲染完成后不再显示源码按钮或底部栏");
+  assert.equal(await page.locator(".openui-host").getByRole("button", { name: "源码" }).count(), 0);
   assert.equal(await page.locator(".oui-gallery-tile img").count(), 1);
   assert.equal(await page.locator(".oui-gallery-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length), 1, "单张图集为 1 列");
   assert.equal(await page.locator(".oui-gallery-title img").count(), 0, "标题作为纯文字显示");
@@ -1407,6 +1409,111 @@ test("频道向上翻页保留回复节点并补上跨页引用", async t => {
   assert.equal(await area.locator(".history-more").count(), 0);
   assert.equal(await area.locator('[data-msg-id="m10"]').evaluate(el => el === window.channelAnchor), true);
   assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：频道消息 0");
+});
+
+test("频道右侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
+  const page = await fixture(t, { width: 1280, height: 800 });
+  const channel = {
+    id: "navch", name: "定位频道", userCount: 1, botCount: 2,
+    bots: [
+      { botId: "b1", name: "小D", busy: false },
+      { botId: "b2", name: "Codex bot", busy: false },
+    ],
+  };
+  const filler = "长回复内容\n\n".repeat(18);
+  const initialMessages = [
+    { id: "d0", seq: 10, authorKind: "system", authorName: "qijie", status: "divider", text: "已开启新对话", createdAt: 10 },
+    { id: "u1", seq: 11, authorKind: "user", authorName: "qijie", status: "done", text: "第一个问题", createdAt: 11 },
+    { id: "a1", seq: 12, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: 12 },
+    { id: "u2", seq: 13, authorKind: "user", authorName: "qijie", status: "done", text: "第二个问题", createdAt: 13 },
+    { id: "a2", seq: 14, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: 14 },
+    { id: "d1", seq: 15, authorKind: "system", authorName: "qijie", status: "divider", text: "已开启新对话", createdAt: 15 },
+    { id: "d2", seq: 16, authorKind: "system", authorName: "qijie", status: "divider", text: "已开启新对话", createdAt: 16 },
+    { id: "u3", seq: 17, authorKind: "user", authorName: "qijie", status: "done", text: "新对话后的问题", createdAt: 17 },
+    { id: "a3", seq: 18, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: 18 },
+    { id: "d3", seq: 19, authorKind: "system", authorName: "qijie", status: "divider", text: "已开启新对话", createdAt: 19 },
+  ];
+  const olderMessages = [
+    { id: "u0", seq: 1, authorKind: "user", authorName: "qijie", status: "done", text: "更早的问题", createdAt: 1 },
+    { id: "a0", seq: 2, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: 2 },
+  ];
+  await page.route("**/api/channels/navch", route => route.fulfill({ json: { channel, messages: initialMessages, pending: [], hasMore: true } }));
+  await page.route("**/api/channels/navch/messages?beforeSeq=10&limit=50", route => route.fulfill({ json: { messages: olderMessages, hasMore: false } }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("navch"));
+
+  const nav = page.locator(".ch-stage > .msg-nav");
+  await nav.locator(".msg-nav-tick").first().waitFor();
+  assert.equal(await page.locator(".ch-target-bar").isHidden(), true, "多 Bot 频道不再显示重复的「发送给」栏");
+  assert.equal(await nav.isVisible(), true);
+  assert.equal(await nav.locator(".msg-nav-tick").count(), 3);
+  assert.deepEqual(
+    await nav.locator(".msg-nav-panel > *").evaluateAll(els => els.map(el => ({ cls: el.className, text: el.textContent }))),
+    [
+      { cls: "msg-nav-row", text: "第一个问题" },
+      { cls: "msg-nav-row", text: "第二个问题" },
+      { cls: "msg-nav-sep", text: "新对话" },
+      { cls: "msg-nav-row on", text: "新对话后的问题" },
+    ],
+  );
+  assert.equal(await nav.locator(".msg-nav-tick").nth(2).evaluate(el => el.classList.contains("has-sep")), true);
+
+  // 点击第 1 条跳转到第一个问题附近
+  const area = page.locator(".ch-messages");
+  await page.waitForFunction(() => document.querySelector(".ch-messages").scrollTop > 200);
+  const beforeJump = await area.evaluate(el => el.scrollTop);
+  await nav.locator(".msg-nav-tick").first().click();
+  await page.waitForFunction((prev) => {
+    const scroller = document.querySelector(".ch-messages");
+    const u1 = document.querySelector('[data-msg-id="u1"]');
+    return scroller.scrollTop < prev - 100 && Math.abs(u1.getBoundingClientRect().top - scroller.getBoundingClientRect().top) < 120;
+  }, beforeJump);
+
+  // 向上翻页加载更早消息后，尺子同步纳入更早消息与轻分隔（u0 与 u1 之间本来有 d0 分隔线）
+  await area.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -200 }));
+    el.scrollTop = 20;
+  });
+  await area.locator('[data-msg-id="u0"]').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll(".ch-stage > .msg-nav .msg-nav-tick").length === 4);
+  assert.equal(await nav.locator(".msg-nav-sep").count(), 2);
+
+  // 离开频道后销毁频道尺子
+  await page.evaluate(() => window.messages.newDraft());
+  assert.equal(await page.locator(".ch-stage > .msg-nav").count(), 0);
+});
+
+test("390px 手机端：频道快速定位短轨道手动滚动唤出并支持键盘跳转", async t => {
+  const page = await fixture(t, { width: 390, height: 844 });
+  const channel = { id: "navmob", name: "手机频道", bots: [], userCount: 1, botCount: 0 };
+  const filler = "移动端回复\n\n".repeat(16);
+  const messages = [];
+  for (let i = 1; i <= 5; i++) {
+    messages.push(
+      { id: `u${i}`, seq: i * 2 - 1, authorKind: "user", authorName: "qijie", status: "done", text: `手机问题 ${i}`, createdAt: i * 2 - 1 },
+      { id: `a${i}`, seq: i * 2, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: i * 2 },
+    );
+  }
+  await page.route("**/api/channels/navmob", route => route.fulfill({ json: { channel, messages, pending: [], hasMore: false } }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("navmob"));
+
+  const nav = page.locator(".ch-stage > .msg-nav");
+  const rail = nav.locator(".msg-nav-rail");
+  await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav .msg-nav-rail")?.getAttribute("aria-valuemax") === "5");
+  await page.waitForFunction(() => document.querySelector(".ch-messages").scrollTop > 200);
+  // 手动滚动唤出短轨道
+  await page.locator(".ch-messages").evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+    el.scrollTop = Math.max(0, el.scrollTop - 120);
+  });
+  await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav")?.classList.contains("scrolling"));
+  await rail.focus();
+  await page.keyboard.press("Home");
+  await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav .msg-nav-rail")?.getAttribute("aria-valuenow") === "1");
+  await page.waitForFunction(() => {
+    const scroller = document.querySelector(".ch-messages");
+    const u1 = document.querySelector('[data-msg-id="u1"]');
+    return Math.abs(u1.getBoundingClientRect().top - scroller.getBoundingClientRect().top) < 120;
+  });
 });
 
 test("回复中的连续 Markdown 图片组成相册，正文与链接保留各自的位置", async (t) => {

@@ -111,6 +111,11 @@
 }
 .settings-sheet .field select { padding-right: 36px; }
 .settings-sheet .field textarea { padding-block: 12px; line-height: 1.55; }
+.settings-sheet textarea.auto-grow,
+.modal textarea.auto-grow {
+  overflow-y: hidden;
+  resize: none;
+}
 .settings-sheet :is(.field, .ch-field, .ch-inline-row) :is(input, textarea, select):focus-visible {
   border-color: var(--fg-soft);
 }
