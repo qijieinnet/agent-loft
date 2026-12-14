@@ -253,6 +253,8 @@ export class PiSession implements AgentSession {
   private turnTokens = 0;
   private turnCost = 0;
   private turnError: string | undefined;
+  // SDK 的 getLastAssistantText 会跳过无正文的截断消息，可能一直回溯到上一轮。
+  private turnReply = { text: "", truncated: false };
 
   constructor(
     private readonly opts: SessionOptions,
@@ -498,7 +500,9 @@ export class PiSession implements AgentSession {
       case "message_end": {
         const m = e.message as unknown as Assistant;
         if (m.role !== "assistant") return;
+        let text = "";
         for (const block of m.content ?? []) {
+          if (block.type === "text") text += block.text ?? "";
           if (block.type === "thinking" && !block.redacted) {
             const thought = summarize(block.thinking ?? "");
             if (thought) this.events.onStep("thinking", `💭 ${thought}`);
@@ -506,6 +510,7 @@ export class PiSession implements AgentSession {
             this.events.onText(block.text);
           }
         }
+        this.turnReply = { text: text.trim(), truncated: m.stopReason === "length" };
         const usage = usageOf(m.usage);
         if (usage) {
           this.turnTokens += usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
@@ -541,6 +546,7 @@ export class PiSession implements AgentSession {
     this.turnTokens = 0;
     this.turnCost = 0;
     this.turnError = undefined;
+    this.turnReply = { text: "", truncated: false };
     this.aborting = false;
     let session: PiAgentSession | null = null;
     try {
@@ -559,13 +565,16 @@ export class PiSession implements AgentSession {
       this.reportIds(session, input);
       const usage = session.getContextUsage();
       if (usage && usage.tokens !== null) this.events.onContext?.({ used: usage.tokens, window: usage.contextWindow, percent: Math.round(usage.percent ?? (usage.tokens / usage.contextWindow) * 100) });
-      const text = session.getLastAssistantText() ?? "";
+      const { text, truncated } = this.turnReply;
       const anchor = lastEntryId(session, "assistant");
       if (this.aborting) {
         this.events.onResult({ text: text || "（已中断）", durationMs: Date.now() - started, ...(anchor ? { anchor } : {}) });
       } else if (this.turnError) {
         this.events.onError(new Error(this.turnError));
+      } else if (truncated && !text) {
+        this.events.onError(new Error("模型达到长度上限，回复在生成正文前被截断。请发 /compact 压缩上下文后重试，或用 /new 开新会话。"));
       } else {
+        if (truncated) this.events.onStep("warning", "⚠️ 这一轮输出达到长度上限，回复被截断了");
         this.events.onResult({
           text,
           durationMs: Date.now() - started,

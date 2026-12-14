@@ -168,6 +168,45 @@ test("回退：保留到指定用户消息的上一条；第一条返回 null", 
 
 // ---------- 用假模型跑真实的 SDK 会话 ----------
 
+test("Pi 截断时只返回本轮正文，不能把上一轮的回复当作新答案", { timeout: 15000 }, async (t) => {
+  const { pi, ai } = await (await import("../src/agents/pi/sdk.js")).loadSdk();
+  const cwd = fs.mkdtempSync(path.join(home, "loft-pi-length-"));
+  const rt = await pi.ModelRuntime.create({ authPath: path.join(cwd, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const faux = ai.fauxProvider({ provider: "faux-length", models: [{ id: "m1", reasoning: true }] });
+  rt.registerNativeProvider(faux.provider);
+  await rt.setRuntimeApiKey("faux-length", "test");
+  setModelRuntime(rt);
+  faux.setResponses([
+    ai.fauxAssistantMessage("技能清单"),
+    ai.fauxAssistantMessage([ai.fauxThinking("…")], { stopReason: "length" }),
+    ai.fauxAssistantMessage("部分答案", { stopReason: "length" }),
+    ai.fauxAssistantMessage("正常答案"),
+  ]);
+  const warnings: string[] = [];
+  let finish!: (value: string) => void;
+  let fail!: (error: unknown) => void;
+  const session = new PiSession(
+    { cwd, uploadsDir: cwd, model: "faux-length/m1", permission: "ask" },
+    {
+      onStep(kind, text) { if (kind === "warning") warnings.push(text); },
+      onTextDelta() {}, onText() {}, onSessionId() {},
+      onResult: (result) => finish(result.text), onError: (error) => fail(error),
+    },
+    async () => { throw new Error("不应请求授权"); },
+  );
+  t.after(async () => { await session.dispose(); setModelRuntime(null); });
+  const ask = (text: string) => new Promise<string>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+    session.send({ text, attachments: [] });
+  });
+  assert.equal(await ask("有什么技能"), "技能清单");
+  await assert.rejects(ask("分析支出"), /截断.*\/compact/);
+  assert.equal(await ask("继续"), "部分答案");
+  assert.ok(warnings.some((s) => s.includes("截断")));
+  assert.equal(await ask("换个问题"), "正常答案");
+});
+
 test("大型个人 MCP 按需加载，搜索和调用保留各自的授权行为", { timeout: 15000 }, async (t) => {
   const { pi, ai } = await (await import("../src/agents/pi/sdk.js")).loadSdk().catch((err) => {
     t.skip(`pi SDK 加载不了：${err.message}`);
