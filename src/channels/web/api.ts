@@ -80,6 +80,7 @@ import { answerOAuth as piAnswerOAuth, cancelOAuth as piCancelOAuth, oauthState 
 import { beginCliUpdate, checkCliUpdate, cliStatus, cliUpdating, type CliEngine } from "../../agents/cli-updates.js";
 import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage, type PackageEngine } from "../../agents/engine-packages.js";
 import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
+import { getSystemMetrics } from "../../core/system-metrics.js";
 import { feishuBots } from "../feishu/index.js";
 import { weixinStatus } from "../weixin/index.js";
 import {
@@ -2527,6 +2528,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       underSystemd: !!process.env.INVOCATION_ID,
       backup: backupStatus(),
     });
+    return;
+  }
+  if (p === "/api/system/metrics" && method === "GET") {
+    const metrics = await getSystemMetrics(config().workspaceRoot);
+    sendJson(res, 200, metrics);
     return;
   }
   if (p === "/api/system/restart" && method === "POST") {

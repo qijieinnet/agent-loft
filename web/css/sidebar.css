@@ -401,13 +401,14 @@ button.conv-group:hover {
   border-top: 1px solid var(--border);
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
   display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 48px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
 }
 
-/* 没有额度可显示：连上面的分隔线一起藏起来 */
-.side-bottom[hidden] {
+/* 没有额度或设备资源可显示：连上面的分隔线一起藏起来 */
+.side-bottom[hidden],
+.quota[hidden] {
   display: none;
 }
 
@@ -568,6 +569,25 @@ button.conv-group:hover {
 
 .quota-cell.danger .q-pct {
   color: var(--danger);
+}
+
+.quota-cell.warn .metrics-inline-val {
+  color: #b36200;
+}
+
+.metrics-val-cell {
+  justify-content: space-between;
+}
+
+.metrics-inline-val {
+  min-width: 0;
+  color: var(--fg);
+}
+
+@media (prefers-color-scheme: dark) {
+  .quota-cell.warn .metrics-inline-val {
+    color: #f59f00;
+  }
 }
 
 /* hover 详情：从底部向上弹出 */

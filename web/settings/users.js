@@ -5,6 +5,7 @@ import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { field, loadError, markDirty, saveButton, settingsLink } from "./common.js";
 import { deviceList } from "./security.js";
 import { backupSection } from "./backup.js";
+import { createMetricsSection } from "../views/system-metrics.js";
 
 /** null 沿用全部；指定列表可以全部取消，新增资源不会自动加入。 */
 function permissionFields(resources, permissions = {}) {
@@ -340,7 +341,8 @@ export async function usersTab(page) {
 /** 设置 → 系统：服务端运行状态、版本和升级、重启，网络访问 */
 export async function systemTab(page) {
   const sysBox = h("div", { class: "section" }, h("h4", {}, "服务端", h("span", { class: "grow" }), h("span", { class: "spinner" })));
-  page.append(sysBox);
+  const metricsBox = createMetricsSection();
+  page.append(sysBox, metricsBox);
 
   let restarting = false;
   const restart = async () => {

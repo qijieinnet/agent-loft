@@ -21,6 +21,7 @@ import {
   stopMarquee,
 } from "./sidebar.js";
 import { applyDesktopQuota, loadQuota, renderQuota } from "./quota.js";
+import { renderSidebarMetrics, startSidebarMetrics, stopSidebarMetrics } from "./system-metrics.js";
 import { openConvContextMenu, runDesktopMenu, syncDesktopMenu } from "./topbar.js";
 import { selectRightPanel } from "./workspace-entry.js";
 import { syncDraftExpert } from "./experts.js";
@@ -192,6 +193,7 @@ export function openChannelView(channelId) {
 }
 
 export async function boot() {
+  stopSidebarMetrics(true);
   const me = await api("/api/me");
   if (!me.authed) return showAuth();
   clearCommandCache();
@@ -228,6 +230,10 @@ export async function boot() {
   WS.connect();
   if (desktopQuota) desktop.onQuota(applyDesktopQuota);
   else void loadQuota();
+  startSidebarMetrics(() => {
+    closeSide();
+    void openSettings("service");
+  });
   if (srv && srv !== HOME) routeToServer(srv, decodeURIComponent(landing.hash.slice(1)));
   const restoreSettings = /^#(settings|assistants)(?:\/(.*))?$/.exec(location.hash);
   const fromHash = decodeURIComponent(contentHash().slice(1));
@@ -348,11 +354,12 @@ function renderLayout() {
     ),
     createSidebarNav({ search: () => navigate(openSearch), tasks: () => navigate(openTasksView), library: () => navigate(openLibraryView), memos: () => navigate(openMemosView), remote: () => navigate(openRemoteView), settings: openSettings }),
     ui.convList,
-    // 底部只有额度：没有额度可显示（关了查询、还没查到）时整块藏起来，连分隔线一起
+    // 底部放额度和管理员设备资源：都没有可显示内容时整块藏起来，连分隔线一起
     (ui.sideBottom = h(
       "div",
       { class: "side-bottom", hidden: true },
-      (ui.quota = h("div", { class: "quota", onpointerenter: () => renderQuota() })),
+      (ui.quota = h("div", { class: "quota", hidden: true, onpointerenter: () => renderQuota() })),
+      (ui.sysMetrics = h("div", { class: "quota sys-metrics", hidden: true, onpointerenter: () => renderSidebarMetrics() })),
     )),
     h("div", { class: "side-resizer", title: "拖动调整宽度，双击恢复默认", onpointerdown: startSideResize, ondblclick: () => setSideWidth(null) }),
   );

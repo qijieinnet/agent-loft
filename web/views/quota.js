@@ -2,6 +2,7 @@ import { agentIcon, fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { desktop, desktopQuota, S, ui } from "../state.js";
+import { syncSideBottom } from "./system-metrics.js";
 
 // ---------- 侧栏底部的账号额度 ----------
 // 服务端不主动查：只有前端请求 /api/quota 时才去问各 agent，结果缓存 60 秒
@@ -171,8 +172,12 @@ export function renderQuota() {
   const picker = document.getElementById("quota-compact-settings");
   if (picker) updatePicker(picker, list, prefs);
   if (!ui.quota) return;
-  if (ui.sideBottom) ui.sideBottom.hidden = list.length === 0;
-  if (list.length === 0) return fill(ui.quota);
+  ui.quota.hidden = list.length === 0;
+  if (list.length === 0) {
+    fill(ui.quota);
+    syncSideBottom();
+    return;
+  }
   const rows = [];
   for (const q of list) {
     const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
@@ -209,4 +214,5 @@ export function renderQuota() {
     h("div", { class: "qt-foot" }, `${relTime(quotaState.at)}更新 · 点击刷新`),
   );
   fill(ui.quota, h("button", { class: "quota-btn", "aria-label": "订阅额度，点击刷新", "aria-describedby": "quota-detail", onclick: () => void loadQuota() }, rows.length ? rows : "额度"), tip);
+  syncSideBottom();
 }
