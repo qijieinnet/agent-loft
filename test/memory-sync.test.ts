@@ -99,6 +99,30 @@ test("offline replicas merge, replay, redact deletions and search full source-ow
   assert.equal(chats.readConversationRecords(bob, k).total, 1);
 });
 
+test("sync applies multiple changes to messages in the same full-text index segment", () => {
+  const source = "ftsSource", client = "ftsClient";
+  sync.activate(source);
+  sync.activate(client);
+  chats.appendRecords(source, ["first", "second", "kept"].map((t, ts) => ({
+    k: "web:batch", a: "codex", r: "u" as const, t: `ftsbatch${t}`, ts,
+  })));
+  const page = sync.feed(source, 0);
+  assert.equal(sync.receive(client, page.docs, page.cursor), true);
+  // Index the rows together so the second deletion updates an existing FTS5 tombstone.
+  assert.equal(chats.searchHistory(client, "ftsbatchsecond").length, 1);
+  const [first, second] = page.docs.filter((d) => d.kind === "message");
+  const changes = [
+    { ...first!, body: null },
+    { ...second!, body: { ...second!.body, text: "ftsbatchupdated" } },
+  ];
+  assert.equal(sync.receive(client, changes, page.cursor + 2), true);
+  assert.equal(sync.account(client)!.cursor, page.cursor + 2);
+  assert.equal(chats.searchHistory(client, "ftsbatchfirst").length, 0);
+  assert.equal(chats.searchHistory(client, "ftsbatchsecond").length, 0);
+  assert.equal(chats.searchHistory(client, "ftsbatchupdated").length, 1);
+  assert.equal(chats.searchHistory(client, "ftsbatchkept").length, 1);
+});
+
 test("one-time pairing binds an account, revocation stops a credential", () => {
   const u = users.createUser({ name: "sync-owner", password: "password-1" });
   const { code } = links.issueLinkInvite(u.id);

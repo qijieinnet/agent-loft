@@ -364,7 +364,13 @@ const statements = new Map<string, StatementSync>();
 
 export function sql(text: string): StatementSync {
   let stmt = statements.get(text);
-  if (!stmt) statements.set(text, (stmt = database().prepare(text)));
+  if (!stmt) {
+    stmt = database().prepare(text);
+    // FTS5 批量删除会把超过 2^53 的内部行号留在连接上。即便是下一条 UPDATE，
+    // run() 也会返回 lastInsertRowid。仅让无结果集的写入用 bigint，保留查询的 number 类型。
+    if (/^\s*(?:INSERT|REPLACE|UPDATE|DELETE)\b/i.test(text) && !/\bRETURNING\b/i.test(text)) stmt.setReadBigInts(true);
+    statements.set(text, stmt);
+  }
   return stmt;
 }
 
