@@ -6,7 +6,8 @@ import { api } from "../lib/api.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { S } from "../state.js";
 import { openImageViewer } from "../lib/image-viewer.js";
-import { mountAlbums, renderAlbum } from "../lib/albums.js";
+import { renderAlbum } from "../lib/albums.js";
+import { setOpenUIConvKey } from "../lib/openui.js";
 import { csvDelimiter, parseCsv } from "../lib/csv.js";
 import { openWorkspaceFile } from "./workspace-entry.js";
 
@@ -102,25 +103,29 @@ function groupReplyPhotos(box, key) {
 }
 
 /** patchMarkdown 的 enhance：把一块回复里的文件路径（链接、行内代码、正文里的绝对路径、图片）变成能点开的 */
-export function linkReplyFiles(box, { final = true, convKey } = {}) {
+export function linkReplyFiles(box, { convKey } = {}) {
   const key = convKey ?? S.current;
   if (!key) return;
+  if (box.matches?.(".openui-host")) {
+    setOpenUIConvKey(box, key);
+    return;
+  }
+  for (const host of box.querySelectorAll(".openui-host")) setOpenUIConvKey(host, key);
   groupReplyPhotos(box, key);
-  mountAlbums(box, key, final);
   embedVisualizations(box, key);
   for (const a of box.querySelectorAll("a[href]")) {
-    if (a.closest(".photo-album")) continue;
+    if (a.closest(".photo-album, .openui-host")) continue;
     const p = hrefPath(a.getAttribute("href"));
     if (!p) continue;
     a.replaceWith(fileLink(key, p, ...a.childNodes));
   }
   for (const code of box.querySelectorAll("code")) {
-    if (code.closest("pre, a")) continue;
+    if (code.closest("pre, a, .openui-host")) continue;
     const p = codePath(code.textContent);
     if (p) code.replaceWith(fileLink(key, p, code.cloneNode(true)));
   }
   for (const img of box.querySelectorAll("img[src]")) {
-    if (img.closest(".photo-album, .diagram")) continue;
+    if (img.closest(".photo-album, .diagram, .openui-host")) continue;
     const item = replyPhoto(img, key);
     if (!item) continue;
     const pic = h("img", { src: item.src, alt: item.title, loading: "lazy" });
@@ -144,7 +149,7 @@ export function linkReplyFiles(box, { final = true, convKey } = {}) {
 
 function linkTextPaths(box, key) {
   const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) => (n.parentElement?.closest("pre, code, a, .photo-album") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    acceptNode: (n) => (n.parentElement?.closest("pre, code, a, .photo-album, .openui-host") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
   const nodes = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.nodeValue.includes("/")) nodes.push(n);

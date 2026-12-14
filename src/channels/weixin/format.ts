@@ -1,5 +1,4 @@
 // 微信回复使用文字：把回复、授权请求、提问和命令结果都画成纯文本，把数字回复解析回来。
-import { albumsToText } from "../../core/albums.js";
 import { chartsToTables } from "../../core/charts.js";
 import { openuiToMarkdown } from "../../core/openui.js";
 import type { CommandReply } from "../../core/hub.js";
@@ -37,9 +36,9 @@ export function parseInbound(msg: WeixinMessage) {
   return { text: text.join("\n"), attachments, unsupported: items.length > 0 && !text.length && !attachments.length };
 }
 
-/** 回复正文：OpenUI 降级为摘要/表格、旧图表换成表格、相册换成摘要；微信发不了 Markdown 图片，只留说明文字 */
+/** 回复正文：OpenUI 降级为摘要/表格、旧图表换成表格；微信发不了 Markdown 图片，只留说明文字 */
 export function toWeixinText(markdown: string): string {
-  return chartsToTables(openuiToMarkdown(albumsToText(markdown)))
+  return chartsToTables(openuiToMarkdown(markdown))
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_all, alt: string) => (alt ? `[图片：${alt}]` : "[图片]"))
     .trim();
 }

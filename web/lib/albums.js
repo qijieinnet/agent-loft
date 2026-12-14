@@ -1,46 +1,7 @@
 import { h } from "./dom.js";
 import { openImageViewer } from "./image-viewer.js";
 
-// 相册只接收本地文件路径，沿用会话文件接口的授权、敏感路径检查；不接收远程地址或 HTML。
-const MAX_ITEMS = 200;
-const fileUrl = (key, path) => `/api/conversations/${encodeURIComponent(key)}/file?path=${encodeURIComponent(path)}`;
-const localPath = (p) => typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || (p.startsWith("/") && !p.startsWith("//"))) && !/[\0\r\n]/.test(p);
-const text = (v) => typeof v === "string" ? v : "";
-
-function parseAlbum(source) {
-  let spec;
-  try { spec = JSON.parse(source); } catch { return "相册格式不完整或 JSON 有误"; }
-  if (!spec || !Array.isArray(spec.items) || spec.items.length > MAX_ITEMS) return `相册需要 items 列表，每次最多 ${MAX_ITEMS} 张`;
-  const items = [];
-  for (const item of spec.items) {
-    if (!item || !localPath(item.src) || (item.preview !== undefined && !localPath(item.preview))) return "相册图片需要使用已下载的本地绝对路径";
-    items.push({ src: item.src, preview: item.preview || item.src, name: text(item.name) || `照片 ${items.length + 1}`, date: text(item.date), caption: text(item.caption) });
-  }
-  return { title: text(spec.title), items, total: Number.isSafeInteger(spec.total) && spec.total >= items.length ? spec.total : items.length };
-}
-
-/** 回复里的 ```album：流式输出先占位，块完整后再渲染；key 固定为这条消息所属的会话。 */
-export function mountAlbums(root, key, final) {
-  for (const code of root.querySelectorAll("pre > code.language-album")) {
-    const pre = code.parentElement;
-    if (!final) {
-      pre.replaceWith(h("div", { class: "photo-album album-pending", role: "status" }, "正在整理相册…"));
-      continue;
-    }
-    const spec = parseAlbum(code.textContent);
-    if (typeof spec === "string") {
-      pre.before(h("div", { class: "album-error", role: "status" }, spec));
-      continue;
-    }
-    const gallery = spec.items.map((item) => ({
-      src: fileUrl(key, item.preview), fallback: fileUrl(key, item.src),
-      download: fileUrl(key, item.preview) + "&download=1", fallbackDownload: fileUrl(key, item.src) + "&download=1",
-      title: item.name, detail: [item.date, item.caption].filter(Boolean).join(" · "),
-    }));
-    pre.replaceWith(renderAlbum(spec.title, gallery, spec.total));
-  }
-}
-
+/** 多图附件与连续 Markdown 图片共用的堆叠封面与全屏预览入口。 */
 export function renderAlbum(title, gallery, total = gallery.length) {
   const box = h("section", { class: "photo-album", "aria-label": title || "照片" });
   if (!gallery.length) {

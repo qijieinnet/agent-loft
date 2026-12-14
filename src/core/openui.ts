@@ -13,13 +13,157 @@ import { chartTable } from "./charts.js";
 import { openuiLibrary } from "./openui-library.js";
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*openui(?:-lang)?[ \t]*\r?\n([\s\S]*?)\r?\n {0,3}\1[ \t]*$/gim;
+const MAX_GALLERY_ITEMS = 200;
+const REFS_CACHE_LIMIT = 64;
 
 const parser = createParser(openuiLibrary.toJSONSchema(), openuiLibrary.root);
+
+type OpenUIFileRefs = { text: string; paths: string[]; pathSet: Set<string> };
+const refsCache = new Map<string, OpenUIFileRefs>();
 
 type RenderCtx = {
   store: ReturnType<typeof createStore>;
   hasInteractive: boolean;
 };
+
+type GalleryItem = {
+  src: string;
+  preview?: string;
+  title?: string;
+  date?: string;
+  caption?: string;
+};
+
+type NormalizedGallery =
+  | { items: GalleryItem[]; title?: string; total: number }
+  | { error: "limit" | "path" };
+
+const isLocalImagePath = (p: unknown): p is string =>
+  typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || (p.startsWith("/") && !p.startsWith("//"))) && !/[\0\r\n]/.test(p);
+
+const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
+
+const plainMd = (s: string) => s.replace(/[\r\n]/g, " ").replace(/[\\`*_{}[\]()<>!|#]/g, "\\$&").slice(0, 200);
+
+function basenameOf(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? "";
+}
+
+function normalizeImageItem(raw: unknown): GalleryItem | undefined {
+  if (typeof raw === "string") {
+    return isLocalImagePath(raw) ? { src: raw } : undefined;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (!isLocalImagePath(rec.src)) return undefined;
+  const hasPreview = rec.preview !== undefined && rec.preview !== null && rec.preview !== "";
+  if (hasPreview && !isLocalImagePath(rec.preview)) return undefined;
+  return {
+    src: rec.src,
+    preview: hasPreview ? (rec.preview as string) : undefined,
+    title: optStr(rec.title) ?? optStr(rec.name),
+    date: optStr(rec.date),
+    caption: optStr(rec.caption),
+  };
+}
+
+function normalizeGalleryProps(p: Record<string, unknown>): NormalizedGallery {
+  if (!Array.isArray(p.items) || p.items.length > MAX_GALLERY_ITEMS) return { error: "limit" };
+  const items: GalleryItem[] = [];
+  for (const raw of p.items) {
+    const item = normalizeImageItem(raw);
+    if (!item) return { error: "path" };
+    items.push(item);
+  }
+  const title = typeof p.title === "string" ? optStr(p.title) : undefined;
+  const total = typeof p.total === "number" && Number.isSafeInteger(p.total) && p.total >= items.length ? p.total : items.length;
+  return { items, title, total };
+}
+
+function parseOpenUI(source: string): { root: ElementNode; store: ReturnType<typeof createStore> } | undefined {
+  try {
+    const result = parser.parse(source);
+    if (!result.root && !result.rootExpression) return undefined;
+    const store = createStore();
+    if (result.stateDeclarations) store.initialize(result.stateDeclarations, {});
+    const evaluated = evaluateRoot(result, {
+      ctx: {
+        getState: (name) => store.get(name),
+        resolveRef: () => undefined,
+      },
+      library: openuiLibrary,
+      store,
+    });
+    if (!evaluated) return undefined;
+    return { root: evaluated, store };
+  } catch {
+    return undefined;
+  }
+}
+
+function collectNodeImagePaths(value: unknown, out: string[], seen: Set<object>): void {
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) collectNodeImagePaths(item, out, seen);
+    return;
+  }
+  if (isElementNode(value)) {
+    const p = (value.props ?? {}) as Record<string, unknown>;
+    if (value.typeName === "Image") {
+      const item = normalizeImageItem({ src: p.src, preview: p.preview });
+      if (item) {
+        out.push(item.src);
+        if (item.preview) out.push(item.preview);
+      }
+      return;
+    }
+    if (value.typeName === "ImageGallery") {
+      const gallery = normalizeGalleryProps(p);
+      if (!("error" in gallery)) {
+        for (const item of gallery.items) {
+          out.push(item.src);
+          if (item.preview) out.push(item.preview);
+        }
+      }
+      return;
+    }
+    for (const v of Object.values(p)) collectNodeImagePaths(v, out, seen);
+  }
+}
+
+/**
+ * 提取回复里 ```openui 中 Image / ImageGallery 引用的本地绝对路径（用于会话文件权限校验）。
+ * 已解析为合法 OpenUI AST 的代码块会从返回正文 text 中剥离，避免未通过校验的路径、
+ * 远程混排项、超限图集或含空格路径的前缀在普通正文匹配中被误放行。
+ */
+export function openuiFileReferences(text: string): OpenUIFileRefs {
+  if (!/openui/i.test(text)) return { text, paths: [], pathSet: new Set() };
+  const cached = refsCache.get(text);
+  if (cached) {
+    refsCache.delete(text);
+    refsCache.set(text, cached);
+    return cached;
+  }
+  const paths: string[] = [];
+  FENCE.lastIndex = 0;
+  const rest = text.replace(FENCE, (whole, _fence: string, source: string) => {
+    if (!source) return whole;
+    const parsed = parseOpenUI(source);
+    if (!parsed) return whole;
+    collectNodeImagePaths(parsed.root, paths, new Set());
+    return "";
+  });
+  const entry: OpenUIFileRefs = { text: rest, paths, pathSet: new Set(paths) };
+  if (refsCache.size >= REFS_CACHE_LIMIT) {
+    const oldest = refsCache.keys().next().value;
+    if (oldest !== undefined) refsCache.delete(oldest);
+  }
+  refsCache.set(text, entry);
+  return entry;
+}
 
 function escCell(v: unknown): string {
   if (v === null || v === undefined || v === "") return "—";
@@ -154,6 +298,29 @@ function renderNodeToMd(node: ElementNode, ctx: RenderCtx): string {
     case "Chart":
       return chartTable(JSON.stringify(normalizeChartSpec(p))) ?? "";
 
+    case "Image": {
+      const item = normalizeImageItem({ src: p.src, preview: p.preview, caption: p.caption });
+      if (!item) return "（图片无法展示，请检查图片路径）";
+      const label = item.caption || basenameOf(item.src) || "图片";
+      return `[图片] ${plainMd(label)}`;
+    }
+
+    case "ImageGallery": {
+      const gallery = normalizeGalleryProps(p);
+      if ("error" in gallery) {
+        return gallery.error === "limit" ? "（图片数量超过上限，无法展示）" : "（图片无法展示，请检查图片路径）";
+      }
+      const { items, title, total } = gallery;
+      const lines = [`**${plainMd(title || "图片")}** · 共 ${total} 张${total > items.length ? `（已载入 ${items.length} 张）` : ""}`];
+      for (const [i, item] of items.slice(0, 12).entries()) {
+        const label = item.title || `图片 ${i + 1}`;
+        lines.push(`${i + 1}. ${[label, item.date, item.caption].filter(Boolean).map((v) => plainMd(v!)).join(" · ")}`);
+      }
+      if (items.length > 12) lines.push(`还有 ${items.length - 12} 张。`);
+      lines.push(items.length ? "请在 Web 中打开查看图片。" : "没有图片。");
+      return lines.join("\n");
+    }
+
     case "Tabs": {
       const items = Array.isArray(p.items) ? p.items.filter(isElementNode) : [];
       return items
@@ -236,27 +403,12 @@ function renderNodeToMd(node: ElementNode, ctx: RenderCtx): string {
 
 /** 把单个 openui 代码块解析并降级为 Markdown；解析不出有效根节点时返回 undefined */
 export function openuiBlockToMarkdown(source: string): string | undefined {
-  try {
-    const result = parser.parse(source);
-    if (!result.root && !result.rootExpression) return undefined;
-    const store = createStore();
-    if (result.stateDeclarations) store.initialize(result.stateDeclarations, {});
-    const evaluated = evaluateRoot(result, {
-      ctx: {
-        getState: (name) => store.get(name),
-        resolveRef: () => undefined,
-      },
-      library: openuiLibrary,
-      store,
-    });
-    if (!evaluated) return undefined;
-    const ctx: RenderCtx = { store, hasInteractive: false };
-    const body = renderNodeToMd(evaluated, ctx).trim();
-    if (!body) return undefined;
-    return ctx.hasInteractive ? `${body}\n\n*（含交互表单或按钮，请在 Web 中打开操作）*` : body;
-  } catch {
-    return undefined;
-  }
+  const parsed = parseOpenUI(source);
+  if (!parsed) return undefined;
+  const ctx: RenderCtx = { store: parsed.store, hasInteractive: false };
+  const body = renderNodeToMd(parsed.root, ctx).trim();
+  if (!body) return undefined;
+  return ctx.hasInteractive ? `${body}\n\n*（含交互表单或按钮，请在 Web 中打开操作）*` : body;
 }
 
 /** 回复里的 ```openui 代码块全部降级成结构化 Markdown（用于飞书卡片与微信纯文本） */
@@ -272,12 +424,13 @@ export function openuiToMarkdown(text: string): string {
 export const OPENUI_PROMPT_LINES = [
   "## 回复里的交互界面与图表（OpenUI）",
   "",
-  "- 需要展示数据看板、图表、指标对比、多页签报告，或让用户填表单 / 调参数 / 点击按钮触发后续操作时，在回复里放一个 ```openui 代码块（Web 端会实时流式渲染成交互界面，飞书和微信自动降级为摘要与表格）。",
+  "- 需要展示数据看板、图表、指标对比、多张图片/图集、多页签报告，或让用户填表单 / 调参数 / 点击按钮触发后续操作时，在回复里放一个 ```openui 代码块（Web 端会实时流式渲染成交互界面，飞书和微信自动降级为摘要与表格）。",
   "- 语法为 OpenUI Lang：每行一个 `变量 = 组件(...)` 语句，以 `root = ...` 为入口（支持前向引用），响应式状态变量以 `$` 开头（如 `$env = \"staging\"`）。只写合法语句，不要注释。",
   "- 可用组件签名（按位置传参，可选参数可省略）：",
   '  - 布局：`Stack(children, direction?, gap?, align?)`、`Grid(children, columns?, gap?)`、`Card(children, title?, subtitle?)`、`Divider()`',
   '  - 内容：`Header(title, subtitle?)`、`Text(content, size?, tone?)`、`Metric(label, value, delta?, tone?)`、`Badge(label, tone?)`、`Callout(title, body?, tone?)`、`Progress(label, value, max?, tone?)`、`KeyValue([{label, value}])`',
   '  - 数据与图表：`Table(columns, rows, caption?)`、`Chart(type, series, title?, x?, unit?, xName?, stack?, horizontal?, height?)`（type 为 `"line"|"area"|"bar"|"pie"|"scatter"`；series 为 `[{name, data}]`；pie 示例：`Chart("pie", [{name: "占比", data: [{name: "A", value: 60}, {name: "B", value: 40}]}], "渠道占比")`；scatter 示例：`Chart("scatter", [{name: "样本", data: [[1, 2], [3, 4]]}], "相关性")`）',
+  '  - 图片与图集：`Image(src, caption?, preview?)`、`ImageGallery(items, title?, columns?, total?)`（Web 端渲染为多列缩略图网格，点击可全屏预览与左右切换；`items` 可为本地绝对路径数组或 `[{src, preview?, title?, date?, caption?}]` 对象数组，最多 200 张；只填已下载的本地绝对路径，不做 URL 编码，禁止远程 URL、API 密钥或 auth_code，需要清晰预览时再按需提供 `preview`；单张图片仍可直接用 Markdown）',
   '  - 组织：`Tabs([TabItem(id, label, children)], active?)`、`Accordion([AccordionItem(title, children, open?)])`',
   '  - 表单与交互：`Form(name, children, submitLabel?, action?)`、`Input(name, label, placeholder?, value?, required?, type?)`、`TextArea(name, label, placeholder?, value?, required?, rows?)`、`Select(name, label, options, value?, required?)`、`Switch(name, label, checked?, description?)`、`Checkbox(name, label, checked?, description?)`、`RadioGroup(name, label, options, value?, required?)`、`Slider(name, label, min?, max?, step?, value?)`、`Button(label, action?, variant?, size?, disabled?)`、`ButtonRow(buttons, align?)`',
   '- 动作表达式：`@ToAssistant("提示文本", {可选数据})`（回传消息给助手）、`@Set($var, 值)`、`@Reset($var1, ...)`、`@OpenUrl("https://...")`、`Action([步骤1, 步骤2])`。表单控件的 `value`/`checked` 可直接传 `$var` 双向绑定。例如：',

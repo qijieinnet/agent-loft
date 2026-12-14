@@ -66,22 +66,10 @@ function persona(expert: PromptExpert): string[] {
 }
 
 /**
- * 回复里的富内容：网页渲染 OpenUI 交互界面/图表、Mermaid 与相册，飞书/微信自动降级为表格与摘要。
+ * 回复里的富内容：网页渲染 OpenUI 交互界面/图表/图集与 Mermaid，飞书/微信自动降级为表格与摘要。
  * 历史消息里的旧 ```chart 块仍由前端 diagrams.js 与后端 charts.ts 兼容渲染，不再在提示词中引导新生成。
  */
-export const RICH_REPLY_LINES = [
-  ...OPENUI_PROMPT_LINES,
-  "",
-  "## 回复里的相册",
-  "",
-  "- 展示多张照片、图片搜索结果时，用 ```album JSON 代码块，Web 会显示照片堆叠封面，点击可进入全屏预览，飞书显示摘要。例如：",
-  "  ```album",
-  '  {"title":"家庭相片","total":30,"items":[{"src":"/tmp/photos/thumb.webp","preview":"/tmp/photos/preview.jpg","name":"海边合影","date":"2026-10-31","caption":"香港"}]}',
-  "  ```",
-  "- items 每项 src 是已下载缩略图的本地绝对路径；preview 是可选的已下载大图路径，省略时预览缩略图。name、date、caption 可选。total 可选，表示查询结果总数，不能小于 items 数量。",
-  "- 每个相册最多 200 张，全屏预览中可左右滑动切换，或通过页码跳转。只填实际取得的照片和路径，不编造；不要批量下载原图。需要清晰预览时，只为相关照片下载 preview。",
-  "- 路径直接写在 JSON 字符串里，不做 URL 编码；不要填远程 URL、API 密钥或 auth_code。图片仍受当前会话的文件权限控制。多张照片优先用相册，单张图片可继续用 Markdown。",
-];
+export const RICH_REPLY_LINES = [...OPENUI_PROMPT_LINES];
 
 /** Claude 自定义专家的整段系统提示（lean：换掉 Claude Code 原装的） */
 export function expertSystemPrompt(expert: PromptExpert, search: string | undefined, cwd: string, memory?: string): string {

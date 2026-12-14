@@ -16,6 +16,17 @@ const optionSchema = z.union([
     value: z.string(),
   }),
 ]);
+const galleryItemSchema = z.union([
+  z.string(),
+  z.object({
+    src: z.string(),
+    preview: z.string().optional(),
+    title: z.string().optional(),
+    name: z.string().optional(),
+    date: z.string().optional(),
+    caption: z.string().optional(),
+  }),
+]);
 
 const Stack = defineComponent({
   name: "Stack",
@@ -176,6 +187,29 @@ const Chart = defineComponent({
     stack: z.boolean().optional(),
     horizontal: z.boolean().optional(),
     height: z.number().optional(),
+  }),
+  component: noop,
+});
+
+const Image = defineComponent({
+  name: "Image",
+  description: "展示单张本地图片（点击全屏预览），仅接受已下载的本地绝对路径",
+  props: z.object({
+    src: z.string(),
+    caption: z.string().optional(),
+    preview: z.string().optional(),
+  }),
+  component: noop,
+});
+
+const ImageGallery = defineComponent({
+  name: "ImageGallery",
+  description: "多列缩略图网格展示多张本地图片（点击全屏灯箱翻页/跳转/缩放），最多 200 张",
+  props: z.object({
+    items: z.array(galleryItemSchema),
+    title: z.string().optional(),
+    columns: z.number().optional(),
+    total: z.number().optional(),
   }),
   component: noop,
 });
@@ -364,6 +398,8 @@ export const openuiLibrary = createLibrary({
     KeyValue,
     Table,
     Chart,
+    Image,
+    ImageGallery,
     Tabs,
     TabItem,
     Accordion,

@@ -854,44 +854,66 @@ for (const width of [1280, 390]) test(`闲置提示：打开历史后显示，�
   assert.equal(await notice.count(), 0, "发送消息后撤下旧提示");
 });
 
-test("相册：流式半段 JSON 不加载图片，完整后渲染；预览失败回退，删除块关闭弹层，错误格式保留源码", async (t) => {
+test("OpenUI ImageGallery：流式占位、列数生效、灯箱原地替换关闭、会话重绑与远程路径拦截", async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 });
+  const requested = [];
   await page.route("**/api/conversations/*/file?*", (route) => {
     const url = new URL(route.request().url());
+    requested.push(url.pathname + url.search);
     if (url.searchParams.get("path") === "/tmp/preview.jpg") return route.fulfill({ status: 404, body: "gone" });
     return route.fulfill({ contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1sAAAAASUVORK5CYII=", "base64") });
   });
   await page.evaluate(async () => {
     const { renderMarkdown, patchMarkdown } = await import("/lib/markdown.js");
     const { linkReplyFiles } = await import("/views/file-preview.js");
-    window.patchAlbum = (text, live = false) => patchMarkdown(window.albumBox, text, { live, enhance: linkReplyFiles });
-    window.albumBox = renderMarkdown('```album\n{"items":[', { live: true, enhance: linkReplyFiles });
-    window.ui.msgInner.append(window.albumBox);
+    window.patchGallery = (text, live = false, convKey) =>
+      patchMarkdown(window.galleryBox, text, { live, enhance: (box, opts) => linkReplyFiles(box, { ...opts, convKey }) });
+    window.galleryBox = renderMarkdown('```openui\nroot = ImageGallery([{src: "/tmp/thumb.webp"', { live: true, enhance: linkReplyFiles });
+    window.ui.msgInner.append(window.galleryBox);
   });
-  const box = page.locator(".md").filter({ has: page.locator(".album-pending") });
-  assert.equal(await box.locator("img").count(), 0);
-  assert.equal(await page.locator(".album-pending").textContent(), "正在整理相册…");
-  await page.evaluate(() => window.patchAlbum('```album\n' + JSON.stringify({ title: '<img src=x onerror="alert(1)">', items: [{ src: "/tmp/thumb.webp", preview: "/tmp/preview.jpg", name: "照片" }] }) + '\n```'));
-  assert.equal(await page.locator(".photo-print img").count(), 1);
-  assert.equal(await page.locator(".photo-legend img").count(), 0, "标题作为文字显示");
-  await page.locator(".photo-cover").click();
+  await page.locator(".oui-media-wait, .oui-wait").first().waitFor();
+  assert.equal(await page.locator(".oui-gallery-tile img").count(), 0);
+  await page.evaluate(() => window.patchGallery(
+    '```openui\nroot = ImageGallery([{src: "/tmp/thumb.webp", preview: "/tmp/preview.jpg", title: "照片"}], "<img src=x onerror=\\"alert(1)\\">")\n```',
+  ));
+  await page.locator(".oui-gallery-tile img").first().waitFor();
+  assert.equal(await page.locator(".oui-gallery-tile img").count(), 1);
+  assert.equal(await page.locator(".oui-gallery-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length), 1, "单张图集为 1 列");
+  assert.equal(await page.locator(".oui-gallery-title img").count(), 0, "标题作为纯文字显示");
+  await page.locator(".oui-gallery-tile").first().click();
   await page.waitForFunction(() => document.querySelector(".photo-status")?.textContent === "预览不可用，显示缩略图");
   assert.equal(new URL(await page.locator(".photo-stage img").getAttribute("src"), page.url()).searchParams.get("path"), "/tmp/thumb.webp");
   const tools = page.getByRole("button", { name: "更多操作" });
   await tools.click();
   assert.equal(new URL(await page.getByRole("link", { name: "下载", exact: true }).getAttribute("href"), page.url()).searchParams.get("path"), "/tmp/thumb.webp");
-  await page.evaluate(() => window.patchAlbum("改为普通文字"));
+  // 原地替换为图集 B 时关闭旧灯箱，并校验指定 2 列与 4 列实际生效
+  await page.evaluate(() => window.patchGallery('```openui\nroot = ImageGallery(["/tmp/b1.png", "/tmp/b2.png", "/tmp/b3.png", "/tmp/b4.png"], "四列", 4)\n```'));
+  await page.waitForFunction(() => document.querySelectorAll(".oui-gallery-tile").length === 4);
+  assert.equal(await page.locator(".photo-viewer").count(), 0, "原地替换图集后关闭旧灯箱");
+  assert.equal(await page.locator(".oui-gallery-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length), 4, "显式 4 列生效");
+  // 同 DOM 相同正文切换 convKey，图片绑定更新为新会话
+  const sameText = '```openui\nroot = ImageGallery(["/tmp/b1.png", "/tmp/b2.png", "/tmp/b3.png", "/tmp/b4.png"], "四列", 4)\n```';
+  await page.evaluate((t) => window.patchGallery(t, false, "web:2"), sameText);
+  await page.waitForFunction(() => document.querySelector(".oui-gallery-tile img")?.getAttribute("src")?.includes("web%3A2"));
+  // 正文与 convKey 同时变化时，同步渲染直接使用新会话，不再用旧会话请求新图片
+  requested.length = 0;
+  await page.evaluate(() => window.patchGallery('```openui\nroot = ImageGallery(["/tmp/c1.png", "/tmp/c2.png"], "两列", 2)\n```', false, "web:3"));
+  await page.waitForFunction(() => document.querySelector(".oui-gallery-tile img")?.getAttribute("src")?.includes("web%3A3"));
+  assert.equal(await page.locator(".oui-gallery-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length), 2, "显式 2 列生效");
+  assert.equal(requested.some((u) => u.includes("web%3A2") && u.includes("c1.png")), false, "不以旧会话请求新图集");
+  await page.evaluate(() => window.patchGallery("改为普通文字"));
   assert.equal(await page.locator(".photo-viewer").count(), 0);
-  await page.evaluate(() => window.patchAlbum('```album\n{"items":[{"src":"https://remote.example/photo.jpg"}]}\n```'));
-  assert.equal(await page.locator(".photo-cover").count(), 0);
-  assert.equal(await page.locator(".album-error").textContent(), "相册图片需要使用已下载的本地绝对路径");
-  assert.match(await page.locator("pre code.language-album").textContent(), /remote\.example/);
-  await page.evaluate(() => window.patchAlbum('```album\n{"items":[]}\n```'));
-  assert.equal(await page.locator(".album-empty").textContent(), "没有照片");
+  await page.evaluate(() => window.patchGallery('```openui\nroot = ImageGallery(["https://remote.example/photo.jpg"])\n```'));
+  await page.locator(".oui-media-error").waitFor();
+  assert.equal(await page.locator(".oui-gallery-tile").count(), 0);
+  assert.equal(await page.locator(".oui-media-error").textContent(), "图片需要使用已下载的本地绝对路径");
+  await page.evaluate(() => window.patchGallery('```openui\nroot = ImageGallery([])\n```'));
+  await page.locator(".oui-media-empty").waitFor();
+  assert.equal(await page.locator(".oui-media-empty").textContent(), "没有图片");
 });
 
 for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
-  test(`${viewport.width}px：照片堆叠封面与全屏翻页、跳转、缩放及焦点恢复`, async (t) => {
+  test(`${viewport.width}px：OpenUI 多列缩略图网格、折叠展开与全屏翻页、跳转、缩放及焦点恢复`, async (t) => {
     const page = await fixture(t, viewport);
     const previews = new Set();
     await page.route("**/api/conversations/*/file?*", (route) => {
@@ -903,32 +925,37 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     });
     await page.evaluate(() => {
       const items = Array.from({ length: 29 }, (_, i) => ({
-        src: `/tmp/thumb-${i}.webp`, preview: `/tmp/preview-${i}.jpg`, name: `照片 ${i + 1}`,
+        src: `/tmp/thumb-${i}.webp`, preview: `/tmp/preview-${i}.jpg`, title: `照片 ${i + 1}`,
       }));
-      window.albumItem = window.messages.addItem({ type: "ai", steps: [], committed: '```album\n' + JSON.stringify({ total: 120, items }) + '\n```', partial: "", done: true });
+      window.galleryItem = window.messages.addItem({
+        type: "ai", steps: [],
+        committed: `\`\`\`openui\nroot = ImageGallery(${JSON.stringify(items)}, "旅行相片", 3, 120)\n\`\`\``,
+        partial: "", done: true,
+      });
     });
-    const cover = page.locator(".photo-cover");
-    await cover.scrollIntoViewIfNeeded();
-    await page.waitForFunction(() => [...document.querySelectorAll(".photo-print img")].every((img) => img.naturalWidth));
-    assert.equal(await cover.locator(".photo-print").count(), 3);
-    assert.equal(await cover.textContent(), "已载入 29 / 共 120 张");
-    assert.equal(previews.size, 0, "打开前只取封面的缩略图");
-    const layers = await cover.locator(".photo-print").evaluateAll((els) => els.map((el) => {
-      const box = el.getBoundingClientRect();
-      return { left: box.left, right: box.right, matrix: getComputedStyle(el).transform };
-    }));
-    assert.ok(layers.every((l) => l.left < layers[0].right && l.right > layers[0].left));
-    assert.equal(new Set(layers.map((l) => l.matrix)).size, 3);
-    assert.ok(layers[0].left < layers[1].left && layers[1].left < layers[2].left, "封面由前向后逐层收窄");
-    if (process.env.AGENT_LOFT_UI_SCREENSHOTS) await cover.screenshot({ path: `/tmp/photo-stack-${viewport.width}.png` });
-    await cover.click();
+    const gallery = page.locator(".oui-gallery");
+    await gallery.waitFor();
+    await gallery.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll(".oui-gallery-tile img")];
+      return imgs.length === 12 && imgs.every((img) => img.naturalWidth);
+    });
+    assert.equal(await gallery.locator(".oui-gallery-tile").count(), 12);
+    assert.equal(await gallery.locator(".oui-gallery-more").textContent(), "+17");
+    assert.equal(await gallery.locator(".oui-gallery-count").textContent(), "已载入 29 / 共 120 张");
+    assert.equal(previews.size, 0, "打开前只取缩略图");
+    await gallery.locator(".oui-gallery-toggle").click();
+    assert.equal(await gallery.locator(".oui-gallery-tile").count(), 29);
+    await gallery.locator(".oui-gallery-toggle").click();
+    assert.equal(await gallery.locator(".oui-gallery-tile").count(), 12);
+    const firstTile = gallery.locator(".oui-gallery-tile").first();
+    await firstTile.click();
     const viewer = page.getByRole("dialog", { name: "照片预览" });
     const count = viewer.locator(".photo-count");
     const stage = viewer.locator(".photo-stage");
     await page.waitForFunction(() => document.querySelector(".photo-stage img")?.naturalWidth);
     assert.equal(await count.textContent(), "1 / 29");
     assert.equal(await viewer.getByRole("button", { name: "上一张照片" }).isDisabled(), true);
-    if (process.env.AGENT_LOFT_UI_SCREENSHOTS) await page.screenshot({ path: `/tmp/photo-preview-${viewport.width}.png` });
     await page.keyboard.press("End");
     assert.equal(await count.textContent(), "29 / 29");
     await viewer.getByRole("combobox", { name: "跳至照片" }).selectOption({ index: 12 });
@@ -956,11 +983,11 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     await viewer.locator(".photo-chrome").waitFor({ state: "visible" });
     await viewer.getByRole("button", { name: "关闭照片预览" }).click();
     await viewer.waitFor({ state: "detached" });
-    assert.equal(await cover.evaluate((el) => document.activeElement === el), true);
-    await page.evaluate(() => { window.albumItem.committed += "\n\n后续文字"; window.messages.updateItem(window.albumItem); });
+    assert.equal(await firstTile.evaluate((el) => document.activeElement === el), true);
+    await page.evaluate(() => { window.galleryItem.committed += "\n\n后续文字"; window.messages.updateItem(window.galleryItem); });
     await page.getByText("后续文字").waitFor();
-    await cover.click();
-    assert.equal(await count.textContent(), "14 / 29", "再次打开可继续查看");
+    await gallery.locator(".oui-gallery-tile").nth(2).click();
+    assert.equal(await count.textContent(), "3 / 29", "再次点击第 3 张可直接从第 3 张开始查看");
   });
 
   test(`${viewport.width}px：排队保持当前轮定位，回复继续跟随，开始下一轮才切换`, async (t) => {

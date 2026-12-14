@@ -132,3 +132,61 @@ export function formatOpenUIActionMessage(event, explicitFormValues) {
   const serialized = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
   return `${headline}\n\n\`\`\`json\n${serialized}\n\`\`\``;
 }
+
+export const MAX_GALLERY_ITEMS = 200;
+
+export function isLocalImagePath(p) {
+  return typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || (p.startsWith("/") && !p.startsWith("//"))) && !/[\0\r\n]/.test(p);
+}
+
+export function conversationFileUrl(convKey, filePath, download = false) {
+  return `/api/conversations/${encodeURIComponent(convKey)}/file?path=${encodeURIComponent(filePath)}${download ? "&download=1" : ""}`;
+}
+
+function optText(v) {
+  return typeof v === "string" && v.trim() ? v.trim() : "";
+}
+
+export function normalizeImageItem(raw) {
+  if (typeof raw === "string") {
+    return isLocalImagePath(raw) ? { src: raw, preview: raw, title: "", date: "", caption: "" } : null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!isLocalImagePath(raw.src)) return null;
+  const hasPreview = raw.preview !== undefined && raw.preview !== null && raw.preview !== "";
+  if (hasPreview && !isLocalImagePath(raw.preview)) return null;
+  return {
+    src: raw.src,
+    preview: hasPreview ? raw.preview : raw.src,
+    title: optText(raw.title) || optText(raw.name),
+    date: optText(raw.date),
+    caption: optText(raw.caption),
+  };
+}
+
+export function resolveGalleryColumns(count, requested) {
+  if (Number.isFinite(Number(requested)) && Number(requested) > 0) {
+    return Math.min(Math.max(Math.round(Number(requested)), 1), 4);
+  }
+  if (count <= 1) return 1;
+  if (count === 2 || count === 4) return 2;
+  return 3;
+}
+
+export function normalizeGalleryProps(props) {
+  if (!props || typeof props !== "object") return { error: "limit" };
+  const rawItems = props.items;
+  if (!Array.isArray(rawItems) || rawItems.length > MAX_GALLERY_ITEMS) return { error: "limit" };
+  const items = [];
+  for (const raw of rawItems) {
+    const item = normalizeImageItem(raw);
+    if (!item) return { error: "path" };
+    items.push(item);
+  }
+  // 容错：若模型把列数（数字）直接写在第 2 个参数位（title），自动识别为 columns
+  const titleAsCols = typeof props.title === "number" && props.columns === undefined;
+  const title = titleAsCols ? "" : optText(props.title);
+  const columns = resolveGalleryColumns(items.length, titleAsCols ? props.title : props.columns);
+  const total = Number.isSafeInteger(props.total) && props.total >= items.length ? props.total : items.length;
+  return { items, title, columns, total };
+}

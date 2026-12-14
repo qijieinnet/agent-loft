@@ -815,6 +815,216 @@
   border-color: var(--ok);
 }
 
+/* ---------- 图片与多列缩略图网格 ---------- */
+
+.oui-media-wait,
+.oui-media-empty {
+  padding: 12px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--fg-soft);
+}
+
+.oui-media-error {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.oui-image {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(100%, 480px);
+}
+
+.oui-image-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-soft);
+  cursor: zoom-in;
+  line-height: 0;
+}
+
+.oui-image-btn:focus-visible,
+.oui-gallery-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.oui-image-btn img,
+.md .oui-image-btn img {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  max-height: 360px;
+  height: auto;
+  margin: 0;
+  border-radius: 0;
+  object-fit: contain;
+}
+
+.oui-image-caption {
+  font-size: 12px;
+  color: var(--fg-soft);
+  line-height: 1.45;
+}
+
+.oui-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.oui-gallery-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.oui-gallery-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oui-gallery-title-spacer {
+  flex: 1;
+}
+
+.oui-gallery-count {
+  font-size: 12px;
+  color: var(--fg-soft);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.oui-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--oui-gallery-cols, 3), minmax(0, 1fr));
+  gap: 8px;
+}
+
+.oui-gallery-grid[data-single="true"] {
+  max-width: min(100%, 380px);
+}
+
+.oui-gallery-tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 4 / 3;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  cursor: zoom-in;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.oui-gallery-tile:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.oui-gallery-tile img,
+.md .oui-gallery-tile img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  object-fit: cover;
+  transition: transform 0.2s ease;
+}
+
+.oui-gallery-tile:hover img {
+  transform: scale(1.03);
+}
+
+.oui-gallery-caption {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 16px 8px 6px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.oui-gallery-more {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.56);
+  color: #ffffff;
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.oui-gallery-broken {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--fg-soft);
+  text-align: center;
+}
+
+.oui-gallery-foot {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.oui-gallery-toggle {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.oui-gallery-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+@media (max-width: 640px) {
+  .oui-gallery-grid[data-single="false"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+
 @media (prefers-color-scheme: dark) {
   .oui-text[data-tone="warning"],
   .oui-metric[data-tone="warning"] .oui-metric-delta,

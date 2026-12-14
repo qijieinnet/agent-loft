@@ -8,11 +8,15 @@ import DOMPurify from "../vendor/purify.js";
 import { marked } from "../vendor/marked.js";
 import { createChartElement, unmountDiagrams } from "./diagrams.js";
 import { h, toast } from "./dom.js";
+import { openImageViewer } from "./image-viewer.js";
 import {
+  conversationFileUrl,
   formatCell,
   formatOpenUIActionMessage,
   isOpenUILang,
   normalizeChartProps,
+  normalizeGalleryProps,
+  normalizeImageItem,
   normalizeOptions,
   normalizeTableData,
   sanitizeOpenUrl,
@@ -26,6 +30,7 @@ const INLINE_SANITIZE = {
 };
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const GALLERY_COLLAPSE_LIMIT = 12;
 
 let corePromise = null;
 function loadOpenUICore() {
@@ -100,6 +105,11 @@ export function mountOpenUI(pre, code, final) {
     renderQueued: false,
     controls: new Map(),
     charts: new Map(),
+    media: new Map(),
+    usedMediaSpecs: null,
+    activePreview: null,
+    expandedGalleries: new Set(),
+    convKey: null,
     localTabs: new Map(),
     localAccordions: new Map(),
     formErrors: new Map(),
@@ -131,6 +141,21 @@ export function updateOpenUI(host, source, final) {
   }
 }
 
+/** 绑定会话 key，供 Image / ImageGallery 通过会话文件接口安全加载本地图片 */
+export function setOpenUIConvKey(host, convKey) {
+  const ctrl = host?._openui;
+  if (!ctrl || ctrl.disposed) return;
+  const next = convKey || null;
+  if (ctrl.convKey === next) return;
+  ctrl.convKey = next;
+  if (ctrl.activePreview) {
+    host._closePreview?.();
+    ctrl.activePreview = null;
+  }
+  ctrl.media.clear();
+  if (ctrl.runtime) scheduleRender(ctrl);
+}
+
 /** 卸载元素树下的所有 OpenUI 运行时、监听与嵌套图表 */
 export function unmountOpenUI(root) {
   if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
@@ -139,10 +164,14 @@ export function unmountOpenUI(root) {
     const ctrl = host._openui;
     if (!ctrl || ctrl.disposed) continue;
     ctrl.disposed = true;
+    host._closePreview?.();
+    ctrl.activePreview = null;
     ctrl.unsub?.();
     ctrl.runtime?.unmount();
     for (const entry of ctrl.charts.values()) unmountDiagrams(entry.box);
     ctrl.charts.clear();
+    ctrl.media.clear();
+    ctrl.expandedGalleries.clear();
     ctrl.controls.clear();
     ctrl.formFields.clear();
     ctrl.formErrors.clear();
@@ -227,6 +256,8 @@ function renderController(ctrl, firstMount = false) {
 
   ctrl.formFields.clear();
   const usedChartKeys = new Set();
+  const usedMediaSpecs = new Map();
+  ctrl.usedMediaSpecs = usedMediaSpecs;
   ctrl.hasRoot = !!tree.root;
 
   if (tree.root) {
@@ -238,14 +269,22 @@ function renderController(ctrl, firstMount = false) {
   } else {
     ctrl.canvas.replaceChildren();
   }
+  ctrl.usedMediaSpecs = null;
   ctrl.renderedOnce = true;
 
-  // 清理本轮不再出现的 ECharts 实例
+  // 清理本轮不再出现的 ECharts 实例与媒体缓存
   for (const [key, entry] of ctrl.charts) {
     if (!usedChartKeys.has(key)) {
       unmountDiagrams(entry.box);
       ctrl.charts.delete(key);
     }
+  }
+  for (const key of ctrl.media.keys()) {
+    if (!usedMediaSpecs.has(key)) ctrl.media.delete(key);
+  }
+  if (ctrl.activePreview && usedMediaSpecs.get(ctrl.activePreview.mediaKey) !== ctrl.activePreview.specKey) {
+    ctrl.host._closePreview?.();
+    ctrl.activePreview = null;
   }
 
   if (activeKey) {
@@ -668,6 +707,200 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       const box = createChartElement(chartSpec);
       box.classList.add("oui-node");
       ctrl.charts.set(chartKey, { specKey, box });
+      return box;
+    }
+
+    case "Image": {
+      if (view.isStreaming) {
+        return h("div", { class: "oui-node oui-media-wait", role: "status" }, "图片加载中…");
+      }
+      const item = normalizeImageItem({ src: p.src, preview: p.preview, caption: p.caption });
+      if (!item) {
+        return h("div", { class: "oui-node oui-media-error", role: "status" }, "图片需要使用已下载的本地绝对路径");
+      }
+      if (!ctrl.convKey) {
+        return h("div", { class: "oui-node oui-media-empty", role: "status" }, "当前视图不支持加载本地图片");
+      }
+      const mediaKey = `image:${nodeKey}`;
+      const previewSpecKey = JSON.stringify({ convKey: ctrl.convKey, item });
+      const specKey = previewSpecKey;
+      ctrl.usedMediaSpecs?.set(mediaKey, previewSpecKey);
+      const cached = ctrl.media.get(mediaKey);
+      if (cached && cached.specKey === specKey) return cached.box;
+
+      const thumbUrl = conversationFileUrl(ctrl.convKey, item.src);
+      const previewUrl = conversationFileUrl(ctrl.convKey, item.preview);
+      const title = item.caption || item.src.split(/[\\/]/).pop() || "图片";
+      const viewerItem = {
+        src: previewUrl,
+        fallback: thumbUrl,
+        download: conversationFileUrl(ctrl.convKey, item.preview, true),
+        fallbackDownload: conversationFileUrl(ctrl.convKey, item.src, true),
+        title,
+        detail: "",
+      };
+      const img = h("img", { src: thumbUrl, alt: title, loading: "lazy", decoding: "async", draggable: "false" });
+      const btn = h(
+        "button",
+        {
+          type: "button",
+          class: "oui-image-btn",
+          "aria-label": `查看 ${title}`,
+          onclick: () => {
+            ctrl.activePreview = { mediaKey, specKey: previewSpecKey };
+            openImageViewer(ctrl.host, viewerItem.src, viewerItem.title, btn, {
+              kind: "照片",
+              gallery: [viewerItem],
+              start: 0,
+            });
+          },
+        },
+        img,
+      );
+      img.onerror = () => {
+        if (previewUrl !== thumbUrl && img.getAttribute("src") !== previewUrl) img.src = previewUrl;
+        else {
+          btn.classList.add("is-broken");
+          img.replaceWith(h("span", { class: "oui-gallery-broken" }, "图片无法加载"));
+        }
+      };
+      const box = h(
+        "figure",
+        { class: "oui-node oui-image" },
+        btn,
+        item.caption ? h("figcaption", { class: "oui-image-caption" }, item.caption) : null,
+      );
+      ctrl.media.set(mediaKey, { specKey, box });
+      return box;
+    }
+
+    case "ImageGallery": {
+      if (view.isStreaming) {
+        return h("div", { class: "oui-node oui-media-wait", role: "status" }, "图片加载中…");
+      }
+      const parsed = normalizeGalleryProps(p);
+      if (parsed.error === "limit") {
+        return h("div", { class: "oui-node oui-media-error", role: "status" }, "图片列表每次最多展示 200 张");
+      }
+      if (parsed.error === "path") {
+        return h("div", { class: "oui-node oui-media-error", role: "status" }, "图片需要使用已下载的本地绝对路径");
+      }
+      const { items, title, columns, total } = parsed;
+      if (!items.length) {
+        return h("div", { class: "oui-node oui-media-empty", role: "status" }, title ? `${title} · 没有图片` : "没有图片");
+      }
+      if (!ctrl.convKey) {
+        return h("div", { class: "oui-node oui-media-empty", role: "status" }, "当前视图不支持加载本地图片");
+      }
+
+      const mediaKey = `gallery:${nodeKey}`;
+      const expanded = ctrl.expandedGalleries.has(mediaKey);
+      const previewSpecKey = JSON.stringify({ convKey: ctrl.convKey, items });
+      const specKey = JSON.stringify({ convKey: ctrl.convKey, expanded, title, columns, total, items });
+      ctrl.usedMediaSpecs?.set(mediaKey, previewSpecKey);
+      const cached = ctrl.media.get(mediaKey);
+      if (cached && cached.specKey === specKey) return cached.box;
+
+      const viewerGallery = items.map((item, i) => {
+        const thumbUrl = conversationFileUrl(ctrl.convKey, item.src);
+        const previewUrl = conversationFileUrl(ctrl.convKey, item.preview);
+        return {
+          src: previewUrl,
+          fallback: thumbUrl,
+          download: conversationFileUrl(ctrl.convKey, item.preview, true),
+          fallbackDownload: conversationFileUrl(ctrl.convKey, item.src, true),
+          title: item.title || `图片 ${i + 1}`,
+          detail: [item.date, item.caption].filter(Boolean).join(" · "),
+        };
+      });
+
+      const collapsed = !expanded && items.length > GALLERY_COLLAPSE_LIMIT;
+      const visibleCount = collapsed ? GALLERY_COLLAPSE_LIMIT : items.length;
+      const remaining = items.length - visibleCount;
+
+      const tiles = [];
+      for (let i = 0; i < visibleCount; i++) {
+        const item = items[i];
+        const vItem = viewerGallery[i];
+        const thumbUrl = vItem.fallback;
+        const previewUrl = vItem.src;
+        const label = item.title || item.caption;
+        const img = h("img", { src: thumbUrl, alt: vItem.title, loading: "lazy", decoding: "async", draggable: "false" });
+        const isOverflowTile = collapsed && i === visibleCount - 1 && remaining > 0;
+        const tile = h(
+          "button",
+          {
+            type: "button",
+            class: `oui-gallery-tile${isOverflowTile ? " has-more" : ""}`,
+            "aria-label": isOverflowTile
+              ? `查看 ${vItem.title}，还有 ${remaining} 张图片`
+              : `查看 ${vItem.title}（第 ${i + 1} / ${items.length} 张）`,
+            onclick: () => {
+              ctrl.activePreview = { mediaKey, specKey: previewSpecKey };
+              openImageViewer(ctrl.host, vItem.src, vItem.title, tile, {
+                kind: "照片",
+                gallery: viewerGallery,
+                start: i,
+              });
+            },
+          },
+          img,
+          label && !isOverflowTile ? h("span", { class: "oui-gallery-caption" }, label) : null,
+          isOverflowTile ? h("span", { class: "oui-gallery-more", "aria-hidden": "true" }, `+${remaining}`) : null,
+        );
+        img.onerror = () => {
+          if (previewUrl !== thumbUrl && img.getAttribute("src") !== previewUrl) img.src = previewUrl;
+          else {
+            tile.classList.add("is-broken");
+            img.replaceWith(h("span", { class: "oui-gallery-broken" }, "图片无法加载"));
+          }
+        };
+        tiles.push(tile);
+      }
+
+      const quantity = total > items.length ? `已载入 ${items.length} / 共 ${total} 张` : `${items.length} 张图片`;
+      const showHead = Boolean(title) || total > items.length || items.length > 1;
+      const toggleBtn = items.length > GALLERY_COLLAPSE_LIMIT
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "oui-gallery-toggle",
+              onclick: () => {
+                if (expanded) ctrl.expandedGalleries.delete(mediaKey);
+                else ctrl.expandedGalleries.add(mediaKey);
+                scheduleRender(ctrl);
+              },
+            },
+            expanded ? "收起图片" : `展开全部 ${items.length} 张`,
+          )
+        : null;
+
+      const grid = h(
+        "div",
+        {
+          class: "oui-gallery-grid",
+          "data-single": items.length === 1 ? "true" : "false",
+        },
+        tiles,
+      );
+      grid.style.setProperty("--oui-gallery-cols", String(columns));
+
+      const box = h(
+        "section",
+        { class: "oui-node oui-gallery", "aria-label": title || "图片" },
+        showHead
+          ? h(
+              "div",
+              { class: "oui-gallery-head" },
+              title ? h("strong", { class: "oui-gallery-title" }, title) : h("span", { class: "oui-gallery-title-spacer" }),
+              h("span", { class: "oui-gallery-count" }, quantity),
+            )
+          : null,
+        grid,
+        toggleBtn ? h("div", { class: "oui-gallery-foot" }, toggleBtn) : null,
+      );
+      ctrl.media.set(mediaKey, { specKey, box });
       return box;
     }
 

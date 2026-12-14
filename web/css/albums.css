@@ -55,8 +55,7 @@
 .photo-quantity { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .photo-stack-icon { position: relative; display: inline-block; width: 14px; height: 10px; margin-top: 4px; border: 1.5px solid currentColor; border-radius: 3px; }
 .photo-stack-icon::before { content: ""; position: absolute; left: 1px; right: 1px; top: -4px; height: 1.5px; border-radius: 2px; background: currentColor; }
-.album-empty, .album-pending { font-size: 13px; color: var(--fg-soft); }
-.album-error { font-size: 13px; color: var(--danger); }
+.album-empty { font-size: 13px; color: var(--fg-soft); }
 
 .photo-viewer {
   color-scheme: dark;
