@@ -41,6 +41,7 @@ function useTestCli(ompHomeDir: string) {
   fs.copyFileSync(new URL("./fixtures/omp-acp.mjs", import.meta.url), cli);
   fs.chmodSync(cli, 0o700);
   const cfg = structuredClone(config());
+  cfg.workspaceRoot = root;
   cfg.agents.claude.enabled = false;
   cfg.agents.codex.enabled = false;
   cfg.agents.omp.enabled = true;
