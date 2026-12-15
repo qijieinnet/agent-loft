@@ -45,6 +45,9 @@ import {
 import {
   cancelQueuedChannelMessage,
   channelBusyBotIds,
+  channelSchedule,
+  stopChannelTask,
+  steerChannelTask,
   channelPendingInteractions,
   compactChannelContext,
   currentChannelRunOf,
@@ -70,12 +73,11 @@ function mapErr(err: unknown): never {
 /** 频道内暂存的上传附件：uploadId -> { channelId, attachment } */
 const channelUploads = new Map<string, { channelId: string; attachment: SavedAttachment; at: number }>();
 
-function takeChannelUploads(channelId: string, ids: unknown): SavedAttachment[] {
+function resolveChannelUploads(channelId: string, ids: unknown): SavedAttachment[] {
   if (!Array.isArray(ids) || !ids.length) return [];
   const entries = ids.map((id) => (typeof id === "string" ? channelUploads.get(id) : undefined));
   const bad = entries.filter((e) => !e || e.channelId !== channelId || !fs.existsSync(e.attachment.path)).length;
   if (bad > 0) throw new HttpError(410, `有 ${bad} 个附件已失效，请重新上传`);
-  for (const id of ids) channelUploads.delete(id as string);
   return entries.map((e) => e!.attachment);
 }
 
@@ -103,7 +105,7 @@ function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: re
     roleNote: cb.roleNote,
     throughSeq: cb.throughSeq,
     summaryVersion: cb.summaryVersion,
-    busy: hub.isBusy(cb.convKey),
+    busy: channelBusyBotIds(channel.id).includes(cb.botId),
     unavailableReason: bot ? botUnavailableReason(bot, enabled) : "该 Bot 已被删除",
     addedAt: cb.addedAt,
   };
@@ -155,7 +157,7 @@ export function buildChannelSummary(
 ) {
   const enabled = hub.enabledAgents().map((d) => d.id);
   const busyBots = channelBusyBotIds(channel.id);
-  const pending = channelPendingInteractions(channel.id);
+  const pending = channelPendingInteractions(channel.id, userId);
   const unread = channelUnreadCount(userId, channel.id);
   const latestMsgs = listChannelMessages(channel.id, { limit: 1 });
   const lastMsg = latestMsgs[0];
@@ -232,7 +234,7 @@ function buildChannelDetail(user: User, channelId: string) {
   const memories = listChannelMemories(channel.id);
   const tasks = listChannelTasks(channel.id, 40);
   const scheduledTasks = listChannelScheduledTasks(channel.id);
-  const pending = channelPendingInteractions(channel.id);
+  const pending = channelPendingInteractions(channel.id, user.id);
   const members = users.map((u) => {
     const info = getUser(u.userId);
     return {
@@ -266,6 +268,7 @@ function buildChannelDetail(user: User, channelId: string) {
     notebook,
     memories,
     tasks,
+    schedule: channelSchedule(channel.id),
     scheduledTasks,
     pending,
     members,
@@ -415,18 +418,23 @@ export async function handleBotChannelsApi(
   if (sub === "messages" && method === "POST") {
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
-      const attachments = takeChannelUploads(channelId, body.uploads);
+      if (body.mode !== undefined && !["read", "ask", "queue", "topic"].includes(String(body.mode))) {
+        throw new HttpError(400, "未知的消息处理方式");
+      }
+      const attachments = resolveChannelUploads(channelId, body.uploads);
       const targetBotIds = Array.isArray(body.targetBotIds) ? body.targetBotIds.map(String).filter(Boolean) : undefined;
       const replyToId = typeof body.replyToId === "string" && body.replyToId.trim() ? body.replyToId.trim() : undefined;
       const resData = await sendChannelMessage({
         channelId,
         userId: user.id,
         text: String(body.text ?? ""),
+        mode: body.mode === "topic" || body.mode === "read" || body.mode === "ask" ? body.mode : "queue",
         attachments,
         ...(targetBotIds?.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId } : {}),
         ...(typeof body.quoteText === "string" ? { quoteText: body.quoteText } : {}),
       });
+      if (Array.isArray(body.uploads)) for (const id of body.uploads) channelUploads.delete(id);
       sendJson(res, 200, resData);
     } catch (err) {
       mapErr(err);
@@ -434,11 +442,34 @@ export async function handleBotChannelsApi(
     return;
   }
 
+  const taskControl = /^tasks\/([^/]+)\/(steer|stop)$/.exec(sub);
+  if (taskControl && method === "POST") {
+    const taskId = decodeURIComponent(taskControl[1]!);
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      if (taskControl[2] === "steer") {
+        if (typeof body.text !== "string" || !body.text.trim() || (Array.isArray(body.uploads) && body.uploads.length)) {
+          throw new HttpError(400, "补充指令仅支持文本");
+        }
+        const message = await steerChannelTask(user.id, channelId, taskId, body.text);
+        sendJson(res, 200, { message });
+      } else {
+        await stopChannelTask(user.id, channelId, taskId);
+        sendJson(res, 200, { ok: true });
+      }
+    } catch (err) { mapErr(err); }
+    return;
+  }
+
   // POST /api/channels/:id/messages/:msgId/jump （打断并发送 / 插队）
   const msgJumpMatch = /^messages\/([^/]+)\/jump$/.exec(sub);
   if (msgJumpMatch && method === "POST") {
     try {
-      const result = await jumpChannelMessage(user.id, channelId, decodeURIComponent(msgJumpMatch[1]!));
+      const { blockerIds } = await readJsonBody<{ blockerIds?: string[] }>(req);
+      if (!Array.isArray(blockerIds) || !blockerIds.every(id => typeof id === "string")) {
+        throw new HttpError(409, "缺少要打断的任务，请刷新后重试");
+      }
+      const result = await jumpChannelMessage(user.id, channelId, decodeURIComponent(msgJumpMatch[1]!), url.searchParams.get("taskId") || undefined, blockerIds);
       sendJson(res, 200, result);
     } catch (err) {
       mapErr(err);
@@ -450,7 +481,7 @@ export async function handleBotChannelsApi(
   const msgCancelMatch = /^messages\/([^/]+)\/cancel-queued$/.exec(sub);
   if (msgCancelMatch && method === "POST") {
     try {
-      const draft = cancelQueuedChannelMessage(user.id, channelId, decodeURIComponent(msgCancelMatch[1]!));
+      const draft = cancelQueuedChannelMessage(user.id, channelId, decodeURIComponent(msgCancelMatch[1]!), url.searchParams.get("taskId") || undefined);
       sendJson(res, 200, { ok: true, draft });
     } catch (err) {
       mapErr(err);
@@ -462,7 +493,12 @@ export async function handleBotChannelsApi(
   const msgMatch = /^messages\/([^/]+)$/.exec(sub);
   if (msgMatch && method === "DELETE") {
     try {
-      const ok = deleteChannelMessage(user.id, channelId, decodeURIComponent(msgMatch[1]!));
+      if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+      const messageId = decodeURIComponent(msgMatch[1]!);
+      if (channelSchedule(channelId).some(t => t.messageId === messageId || ("replyId" in t && t.replyId === messageId))) {
+        throw new HttpError(409, "请先停止对应任务或撤销排队，再删除消息");
+      }
+      const ok = deleteChannelMessage(user.id, channelId, messageId);
       if (!ok) throw new HttpError(404, "消息不存在");
       sendJson(res, 200, { ok: true });
     } catch (err) {
@@ -501,10 +537,11 @@ export async function handleBotChannelsApi(
 
   // POST /api/channels/:id/stop
   if (sub === "stop" && method === "POST") {
-    const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
+    const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
-      const stopped = stopChannelRuns(user.id, channelId, botId);
+      if (body.all === true && body.confirm !== channelId) throw new HttpError(400, "请确认停止全频道");
+      const stopped = stopChannelRuns(user.id, channelId, botId, body.all === true);
       sendJson(res, 200, { stopped });
     } catch (err) {
       mapErr(err);

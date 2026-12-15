@@ -537,6 +537,8 @@ export class OmpSession implements AgentSession {
     return res;
   }
 
+  get supportsSteering() { return this.steeringSupported; }
+
   steer(text: string): void {
     const turn = this.active;
     const conn = this.conn;

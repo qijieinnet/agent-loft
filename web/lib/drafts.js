@@ -13,6 +13,7 @@ function recordOf(key, data, updatedAt) {
   const selectionStart = position(data.selectionStart);
   const record = { text, selectionStart, selectionEnd: Math.max(selectionStart, position(data.selectionEnd)), updatedAt };
   if (key.startsWith("channel:")) {
+    if (/^(ask|read|topic|steer:ctask_[a-f0-9]+)$/.test(data.deliveryMode ?? "")) record.deliveryMode = data.deliveryMode;
     const reply = data.replyTo;
     record.replyTo = typeof reply?.id === "string" && reply.id ? {
       id: reply.id,
@@ -47,6 +48,7 @@ function sameContent(previous, next) {
     && previous.selectionEnd === next.selectionEnd
     && previous.quote?.text === next.quote?.text
     && previous.quote?.authorName === next.quote?.authorName
+    && previous.deliveryMode === next.deliveryMode
     && previous.replyTo?.quoteText === next.replyTo?.quoteText
     && previous.replyTo?.id === next.replyTo?.id
     && previous.replyTo?.authorName === next.replyTo?.authorName

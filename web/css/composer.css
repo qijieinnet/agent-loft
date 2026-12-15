@@ -281,6 +281,19 @@ button.ctx-item:hover {
   padding: 10px 12px 0;
 }
 
+.delivery-mode {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--fg-soft);
+  padding: 4px 8px;
+  font: 12px/1.4 var(--font);
+  cursor: pointer;
+  max-width: min(55vw, 280px);
+}
+.composer > .delivery-mode { margin: 8px 12px 0; }
+.delivery-mode:focus-visible { outline: 2px solid var(--accent); }
+
 .composer-row {
   display: flex;
   align-items: center;

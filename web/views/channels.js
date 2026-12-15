@@ -175,6 +175,7 @@ export function saveChannelDraft() {
     ...inputDraftState(C.textareaEl),
     replyTo: C.replyTo,
     selectedBots: [...C.selectedBots],
+    deliveryMode: C.modeEl?.value,
   });
 }
 
@@ -186,6 +187,7 @@ function discardChannelDraft(id) {
     restoreDraftInput(C.textareaEl, {});
     C.replyTo = null;
     C.selectedBots.clear();
+    if (C.modeEl) C.modeEl.value = "queue";
     C.uploads = [];
     autosizeChannelInput();
     renderChannelComposer();
@@ -423,6 +425,7 @@ function cleanupChannelDom() {
   C.toBottomEl = null;
   C.composerHostEl = null;
   C.composerEl = null;
+  C.modeEl = null;
   C.targetBarEl = null;
   C.replyBarEl = null;
   C.chipsEl = null;
@@ -937,6 +940,7 @@ function quoteChannelMessage(message, quoteText, question) {
   if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return false;
   const { id, authorName, text } = message;
   C.replyTo = { id, authorName, text, quoteText };
+  C.modeEl.value = "queue";
   saveChannelDraft();
   syncChannelReplyBar();
   appendQuestion(C.textareaEl, question);
@@ -1016,6 +1020,7 @@ function patchChannelAi(entry) {
       { class: "ch-ai-head" },
       avatar,
       h("span", { class: "ch-ai-author" }, m.authorName),
+      m.topicId ? h("span", { class: "ch-task-pill" }, topicLabel(m.topicId)) : null,
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
   }
@@ -1094,13 +1099,13 @@ function patchChannelAi(entry) {
   ]);
 }
 
-async function jumpQueuedChannelMessage(msgId, btn) {
+async function jumpQueuedChannelMessage(msgId, btn, taskId, blockerIds) {
   if (!C.id || !msgId) return;
   if (btn) btn.disabled = true;
   try {
-    const res = await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(msgId)}/jump`, {
+    const res = await api(`/api/channels/${encodeURIComponent(C.id)}/messages/${encodeURIComponent(msgId)}/jump?taskId=${encodeURIComponent(taskId)}`, {
       method: "POST",
-      body: {},
+      body: { blockerIds },
     });
     if (res?.message) toast(res.message);
   } catch (err) {
@@ -1109,18 +1114,18 @@ async function jumpQueuedChannelMessage(msgId, btn) {
   }
 }
 
-async function cancelQueuedChannelMsg(m, btn) {
+async function cancelQueuedChannelMsg(m, btn, taskId) {
   if (!C.id || !m?.id) return;
   const channelId = C.id;
   const sure = await confirmDialog({
     title: "撤销排队并编辑这条消息？",
-    message: "这条消息会从排队中移出，文字会放回输入框，方便修改后重新发送。",
+    message: "只撤销这个 Bot 的排队项。文字将放回输入框，其他 Bot 继续处理。",
     confirmText: "撤销并编辑",
   });
   if (!sure || C.id !== channelId) return;
   if (btn) btn.disabled = true;
   try {
-    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued`, {
+    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued?taskId=${encodeURIComponent(taskId)}`, {
       method: "POST",
       body: {},
     });
@@ -1132,6 +1137,9 @@ async function cancelQueuedChannelMsg(m, btn) {
         C.replyTo = { id: m.replyToId, text: ref?.text, authorName: ref?.authorName, quoteText: m.quoteText };
         syncChannelReplyBar();
       }
+      C.selectedBots = new Set(res.draft.targetBotIds);
+      C.modeEl.value = m.topicId && !m.replyToId ? m.topicId.split("_")[0] : "queue";
+      syncChannelTargetBar();
       C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
       autosizeChannelInput();
       saveChannelDraft();
@@ -1145,41 +1153,75 @@ async function cancelQueuedChannelMsg(m, btn) {
   }
 }
 
+function topicLabel(id) {
+  if (!id) return "";
+  return (id.startsWith("read_") ? "只读话题" : id.startsWith("ask_") ? "独立问答" : "独立话题") + " · " + id.slice(-5);
+}
+
+function taskLabel(task) {
+  const bot = findBotInChannel(task.botId)?.name ?? "Bot";
+  const prompt = C.msgViews.get(task.messageId)?.m.text ?? "";
+  return bot + " · " + (prompt.slice(0, 16) || task.taskId.slice(-5));
+}
+
+async function stopOneTask(task) {
+  try {
+    await api(`/api/channels/${encodeURIComponent(C.id)}/tasks/${encodeURIComponent(task.taskId)}/stop`, {
+      method: "POST", body: {},
+    });
+  } catch (err) { toast(err.message); }
+}
+
 function renderChannelQueueNote(m) {
-  if (m.status === "cancelled") {
-    return h("div", { class: "queue-note dropped" }, "没有发出");
+  const controls = [];
+  if (m.topicId) controls.push(h("span", { class: "ch-task-pill" }, topicLabel(m.topicId)));
+  if (m.taskId) controls.push(h("span", {}, "已发送补充"));
+  const schedule = C.detail?.schedule ?? [];
+  const active = schedule.filter(t => t.messageId === m.id);
+  const mine = m.authorId === S.user?.id;
+  for (const task of active) {
+    const busy = task.state === "running";
+    const name = findBotInChannel(task.botId)?.name ?? "Bot";
+    const action = (label, onclick) => h("button", { type: "button", class: "queue-jump", onclick }, label);
+    controls.push(h("div", { class: "queue-note" },
+      h("span", {}, name + " · " + (task.stopping ? "正在停止" : busy ? "运行中" : task.reason ?? "排队中")),
+      mine && busy && task.canSteer && action("补充", () => {
+        C.modeEl.value = "steer:" + task.taskId;
+        C.textareaEl.focus();
+      }),
+      mine && busy && !task.stopping && action("停止", () => void stopOneTask(task)),
+      mine && !busy && task.mayJump && action("打断并发送", e => void jumpQueuedChannelMessage(m.id, e.currentTarget, task.taskId, task.blockerIds)),
+      mine && !busy && action("撤销并编辑", e => void cancelQueuedChannelMsg(m, e.currentTarget, task.taskId)),
+    ));
   }
-  if (m.status !== "queued") return null;
-  const ch = C.detail?.channel;
-  const canCancel = !!(S.user?.id && (m.authorId === S.user.id || ch?.owner === S.user.id));
-  return h(
-    "div",
-    { class: "queue-note" },
-    h("span", { class: "shimmer" }, "排队中，等上一条回复完"),
-    h(
-      "button",
-      {
-        type: "button",
-        class: "queue-jump",
-        title: "停掉正在进行的回复，马上处理这条",
-        onclick: (e) => void jumpQueuedChannelMessage(m.id, e.currentTarget),
-      },
-      "打断并发送",
-    ),
-    canCancel
-      ? h(
-          "button",
-          {
-            type: "button",
-            class: "icon-btn",
-            title: "撤销并编辑",
-            "aria-label": "撤销并编辑",
-            onclick: (e) => void cancelQueuedChannelMsg(m, e.currentTarget),
-          },
-          icon("undo"),
-        )
-      : null,
-  );
+  for (const task of C.detail?.tasks ?? []) {
+    if (task.requestMsgId !== m.id || task.parentTaskId || active.some(t => t.taskId === task.id)) continue;
+    const label = task.state === "cancelled" ? "已取消" : task.state === "failed" ? "执行失败"
+      : task.state === "completed" && active.length ? "已完成" : "";
+    if (label && m.status !== "cancelled") {
+      const name = findBotInChannel(task.ownerBotId)?.name ?? "Bot";
+      controls.push(h("span", { class: "queue-note" }, name + " · " + label));
+    }
+  }
+  if (m.status === "cancelled") controls.push(h("span", { class: "queue-note dropped" }, "没有发出"));
+  if (!active.length && m.status === "queued") controls.push(h("span", {}, "排队中"));
+  return h("div", { class: "ch-delivery", hidden: !controls.length }, controls);
+}
+
+function updateChannelModes() {
+  const select = C.modeEl;
+  if (!select || !C.detail) return;
+  const previous = select.value;
+  const options = [["queue", C.replyTo ? "引用回复" : C.detail.channel.busy ? "下一轮发送" : "普通发送"],
+    ["ask", "独立问答（不使用工具）"], ["read", "新建只读话题"], ["topic", "新建独立话题"]];
+  for (const task of C.detail.schedule ?? []) {
+    if (task.canSteer && task.actorId === S.user?.id) options.push(["steer:" + task.taskId, "补充 · " + taskLabel(task)]);
+  }
+  if (previous.startsWith("steer:") && !options.some(([value]) => value === previous)) {
+    options.push([previous, "补充目标已失效"]);
+  }
+  fill(select, options.map(([value, label]) => h("option", { value }, label)));
+  select.value = previous || "queue";
 }
 
 function buildMessageEntry(m) {
@@ -1310,7 +1352,7 @@ function renderChannelInteractions() {
   fill(
     C.ixWrapEl,
     ...open.map((ix) => {
-      const bot = (C.detail?.channel?.bots ?? []).find((b) => b.convKey === ix.convKey);
+      const bot = (C.detail?.channel?.bots ?? []).find((b) => b.convKey === ix.convKey || ix.convKey.startsWith(b.convKey + ":topic:"));
       return h(
         "div",
         {},
@@ -1352,6 +1394,7 @@ function syncChannelSendBtn() {
         ? "输入 @ 点名成员，随心输入"
         : "随心输入";
   }
+  if (C.modeEl) C.modeEl.disabled = archived || sending;
   if (C.addBtnEl) C.addBtnEl.disabled = archived || sending;
   if (C.micBtnEl) C.micBtnEl.disabled = archived || sending;
   if (!C.sendBtnEl) return;
@@ -1363,11 +1406,13 @@ function syncChannelSendBtn() {
   }
   const stop = isBusy && !draft && !archived;
   C.sendBtnEl.innerHTML = stop ? ICON.stop : ICON.send;
-  C.sendBtnEl.title = stop ? "停止当前频道中正在运行的 Bot" : "发送";
+  C.sendBtnEl.title = stop ? "选择要停止的任务" : "发送";
   C.sendBtnEl.disabled = !ch || archived || (!stop && !draft);
 }
 
 function syncChannelReplyBar() {
+  updateChannelModes();
+  syncChannelTargetBar();
   if (!C.replyBarEl) return;
   renderQuoteBar(C.replyBarEl, C.replyTo, () => {
     if (sendingChannels.has(C.id)) return;
@@ -1396,9 +1441,22 @@ function syncChannelChips() {
 
 function syncChannelTargetBar() {
   if (!C.targetBarEl) return;
-  // 点名目标统一通过输入框 @ 提及，不再重复展示「发送给」快捷栏
-  C.targetBarEl.hidden = true;
+  // Only show a recipient override while quoting or editing an explicitly addressed item.
+  const bots = C.detail?.channel?.bots ?? [];
+  C.targetBarEl.hidden = !(C.selectedBots.size || (C.replyTo && bots.length > 1));
   fill(C.targetBarEl);
+  if (C.targetBarEl.hidden) return;
+  fill(C.targetBarEl, h("span", { class: "ch-target-label" }, "回复给"),
+    bots.map(bot => h("button", { type: "button", class: "ch-recipient",
+      "aria-pressed": String(C.selectedBots.has(bot.botId)), disabled: !!bot.unavailableReason,
+      onclick: () => {
+        if (sendingChannels.has(C.id)) return;
+        if (C.selectedBots.has(bot.botId)) C.selectedBots.delete(bot.botId);
+        else C.selectedBots.add(bot.botId);
+        syncChannelTargetBar();
+        saveChannelDraft();
+      },
+    }, "@" + bot.name)));
 }
 
 /** 仅同步频道输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
@@ -1493,9 +1551,8 @@ function mountChannelComposer() {
   const draft = drafts.get(channelDraftKey(C.id));
   restoreDraftInput(ta, draft);
   C.replyTo = draft.replyTo ?? null;
-  C.selectedBots.clear();
+  C.selectedBots = new Set(draft.selectedBots ?? []);
   C.uploads = draft.uploads;
-  if (draft.selectedBots?.length) saveChannelDraft();
 
   C.addBtnEl = h(
     "button",
@@ -1535,6 +1592,9 @@ function mountChannelComposer() {
     },
   });
 
+  C.modeEl = h("select", { class: "delivery-mode", "aria-label": "频道发送方式", onchange: saveChannelDraft,
+    title: "普通消息按会话排队。引用话题内消息可继续该话题。只读和无工具问答仅支持 Claude 和 Codex。" });
+  if (draft.deliveryMode) C.modeEl.append(h("option", { value: draft.deliveryMode }, draft.deliveryMode));
   C.composerEl = h(
     "div",
     { class: "composer ch-composer" },
@@ -1547,6 +1607,7 @@ function mountChannelComposer() {
       { class: "composer-row" },
       C.addBtnEl,
       C.fileInputEl,
+      C.modeEl,
       h("span", { class: "spacer" }),
       C.micBtnEl,
       C.sendBtnEl,
@@ -1561,14 +1622,22 @@ function mountChannelComposer() {
   renderChannelComposer();
 }
 
-async function stopCurrentChannelRuns() {
-  if (!C.id) return;
-  try {
-    await api(`/api/channels/${encodeURIComponent(C.id)}/stop`, { method: "POST", body: {} });
-    toast("已停止当前运行");
-  } catch (err) {
-    toast(err.message);
-  }
+function stopCurrentChannelRuns() {
+  const id = C.id;
+  const items = (C.detail?.schedule ?? [])
+    .filter(t => t.state === "running" && !t.stopping && t.actorId === S.user?.id)
+    .map(t => ({ label: "停止 " + taskLabel(t), onclick: () => { if (id === C.id) void stopOneTask(t); } }));
+  if (C.detail?.channel.isOwner) items.push({
+    label: "停止全频道并清空排队…", danger: true, onclick: async () => {
+      if (!await confirmDialog({ title: "停止全频道？", message: "所有成员正在执行和等待中的任务都会取消。", confirmText: "停止全部" })) return;
+      try {
+        await api(`/api/channels/${encodeURIComponent(id)}/stop`, { method: "POST", body: { all: true, confirm: id } });
+        toast("已请求停止全频道");
+      } catch (err) { toast(err.message); }
+    },
+  });
+  if (items.length) showMenu(C.sendBtnEl, items);
+  else toast("没有你可以停止的运行任务。可在原消息下撤销排队。");
 }
 
 async function uploadChannelFiles(files) {
@@ -1662,6 +1731,11 @@ async function sendCurrentChannelMessage() {
     toast("附件还在上传，稍等");
     return;
   }
+  const mode = C.modeEl.value || "queue";
+  const steer = mode.startsWith("steer:");
+  const task = steer && C.detail.schedule?.find(t => t.taskId === mode.slice(6) && t.canSteer);
+  if (steer && !task) return toast("补充目标已结束或正在等待处理，请重新选择发送方式");
+  if (steer && (C.uploads.length || C.selectedBots.size || C.replyTo)) return toast("补充时只发送纯文本，请先移除附件、引用和收件人");
   const uploadIds = C.uploads.map((u) => u.id);
   const targetBotIds = [...C.selectedBots];
   const replyToId = C.replyTo?.id;
@@ -1672,10 +1746,11 @@ async function sendCurrentChannelMessage() {
   syncChannelSendBtn();
 
   try {
-    await api(`/api/channels/${encodeURIComponent(id)}/messages`, {
+    const endpoint = steer ? "tasks/" + encodeURIComponent(task.taskId) + "/steer" : "messages";
+    await api(`/api/channels/${encodeURIComponent(id)}/${endpoint}`, {
       method: "POST",
-      body: {
-        text,
+      body: steer ? { text } : {
+        text, ...(mode !== "queue" ? { mode } : {}),
         uploads: uploadIds,
         ...(targetBotIds.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId, quoteText: C.replyTo.quoteText } : {}),
@@ -2527,7 +2602,8 @@ export function openCreateChannelModal(opener) {
 function syncChannelBusy() {
   const anyStreaming = C.messages.some((x) => x.status === "streaming");
   const anyQueued = C.messages.some((x) => x.status === "queued");
-  const isBusy = anyStreaming || anyQueued;
+  const schedule = C.detail?.schedule ?? [];
+  const isBusy = anyStreaming || anyQueued || schedule.length > 0;
   const busyBotIds = [
     ...new Set(
       C.messages
@@ -2536,6 +2612,7 @@ function syncChannelBusy() {
     ),
   ];
   const sideCh = (S.botChannels ?? []).find((x) => x.id === C.id);
+  for (const t of schedule) if (!busyBotIds.includes(t.botId)) busyBotIds.push(t.botId);
   const prevSideBusy = !!sideCh?.busy;
 
   if (C.detail?.channel) {
@@ -2565,6 +2642,18 @@ export function onChannelWsEvent(msg) {
     return;
   }
   if (S.view !== "channel" || !C.id || msg.channelId !== C.id) return;
+
+  if (msg.t === "ch-schedule" && C.detail) {
+    const affected = new Set([...(C.detail.schedule ?? []), ...msg.schedule].map(t => t.messageId));
+    C.detail.schedule = msg.schedule;
+    for (const id of affected) {
+      const entry = C.msgViews.get(id);
+      if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+    }
+    syncChannelBusy();
+    updateChannelModes();
+    return;
+  }
 
   if (msg.t === "ch-msg") {
     const incoming = msg.message;
@@ -2655,6 +2744,8 @@ export function onChannelWsEvent(msg) {
       if (i >= 0) list[i] = msg.task;
       else list.unshift(msg.task);
       C.detail.tasks = list;
+      const entry = C.msgViews.get(msg.task.requestMsgId);
+      if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
       if (C.drawerOpen && C.drawerTab === "tasks") renderChannelDrawer();
     }
     return;

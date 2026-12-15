@@ -428,6 +428,81 @@ test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离
   assert.equal(await page.evaluate(async () => (await import("/views/drafts.js")).drafts.hasDraft("channel:channel-1")), false);
 });
 
+test("私聊补充只发送给选中轮次，独立问答不走当前发送队列", { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width: 390, height: 844 });
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    window.sentModes = [];
+    WS.request = async msg => { window.sentModes.push(msg); return {}; };
+    window.emit({ type: "state", busy: true });
+    window.emit({ type: "turn_start", steerId: "active" });
+  });
+  const input = page.locator(".main > .composer-wrap textarea");
+  const mode = page.getByLabel("发送方式", { exact: true });
+  await input.fill("只看本周");
+  await mode.selectOption("steer");
+  await page.locator(".main > .composer-wrap .send-btn:visible").click();
+  assert.equal(await page.evaluate(() => window.sentModes[0]?.steerId), "active");
+  assert.equal(await page.evaluate(() => window.sentModes[0]?.mode), "steer");
+  await page.evaluate(() => window.emit({ type: "user", text: "只看本周", supplement: true, id: "extra" }));
+  await input.fill("再补充一句");
+  assert.equal(await page.evaluate(() => window.S.turnAi.steerId), "active");
+  assert.equal(await mode.locator('option[value="steer"]').isDisabled(), false);
+  await page.route("**/api/quick-ask", route => route.fulfill({
+    contentType: "text/event-stream", body: 'event: done\ndata: {"text":"独立答复","by":"test"}\n\n',
+  }));
+  await input.fill("独立问题");
+  await mode.selectOption("ask");
+  await page.locator(".main > .composer-wrap .send-btn:visible").click();
+  await page.locator(".quick-ask").getByText("独立答复").waitFor();
+  assert.equal(await page.evaluate(() => window.sentModes.length), 1);
+});
+
+test("频道调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
+  const channel = { id: "schedule", name: "调度", busy: true, bots: [{ botId: "b1", name: "小一" }, { botId: "b2", name: "小二" }] };
+  const messages = ["u1", "u2"].map((authorId, index) => ({
+    authorId, authorKind: "user", seq: index + 1, id: "m" + index, text: "测试" + index, status: "completed", createdAt: 1,
+  }));
+  const schedule = [
+    { actorId: "u1", messageId: "m0", botId: "b1", taskId: "ctask_a", state: "running", canSteer: true },
+    { actorId: "u1", messageId: "m0", botId: "b2", taskId: "ctask_b", state: "queued", reason: "等待共享目录" },
+    { actorId: "u2", messageId: "m1", botId: "b2", taskId: "ctask_c", state: "running", canSteer: true },
+  ];
+  const posts = [];
+  await page.route("**/api/channels/schedule", route => route.fulfill({ json: { channel, messages, schedule } }));
+  for (const path of ["tasks/ctask_a/steer", "messages"]) {
+    await page.route("**/api/channels/schedule/" + path, route => {
+      posts.push([path, route.request().postDataJSON()]);
+      return route.fulfill({ json: {} });
+    });
+  }
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("schedule"));
+  const own = page.locator('[data-msg-id="m0"] .ch-delivery');
+  assert.match(await own.innerText(), /等待共享目录/);
+  assert.equal(await page.locator('[data-msg-id="m1"] .ch-delivery button').count(), 0);
+  await own.getByText("补充", { exact: true }).click();
+  const input = page.locator(".ch-composer textarea");
+  await input.fill("追加条件");
+  await page.locator(".ch-composer .send-btn").click();
+  await page.waitForFunction(() => !document.querySelector(".ch-composer textarea").value);
+  assert.deepEqual(posts[0], ["tasks/ctask_a/steer", { text: "追加条件" }]);
+  await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
+    t: "ch-schedule", channelId: "schedule", schedule: [],
+  }));
+  assert.equal(await own.isVisible(), false);
+  await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
+    t: "ch-task", channelId: "schedule", task: { id: "ctask_b", requestMsgId: "m0", ownerBotId: "b2", state: "cancelled" },
+  }));
+  assert.match(await own.innerText(), /小二 · 已取消/);
+  await page.getByLabel("频道发送方式").selectOption("read");
+  await input.fill("查版本");
+  await page.locator(".ch-composer .send-btn").click();
+  await page.waitForFunction(() => !document.querySelector(".ch-composer textarea").value);
+  assert.equal(posts[1][1].mode, "read");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
 test("打断并发送保留旧回复和中断提示，选中的消息单独开一轮", async (t) => {
   const page = await fixture(t, { width: 390, height: 844 });
   await page.evaluate(() => {

@@ -796,7 +796,7 @@ export function applyEvent(env) {
       // 排队的消息：正在进行的那一轮照常在上面接着输出，这条等轮到它（queue 事件）再挂占位
       ui.msgInner.querySelector(".idle-session-notice")?.remove();
       const queued = !!ev.queued;
-      if (!queued && S.turnAi && !S.turnAi.done && S.turnAi.steps.length === 0 && !S.turnAi.committed) {
+      if (!ev.supplement && !queued && S.turnAi && !S.turnAi.done && S.turnAi.steps.length === 0 && !S.turnAi.committed) {
         // 上一个占位还空着（比如消息被当成了作答），不再多留一个
         S.turnAi.el.remove();
         S.items = S.items.filter((i) => i !== S.turnAi);
@@ -813,7 +813,7 @@ export function applyEvent(env) {
         if (queued) it.pinOnStart = true;
         else pinToTop(it.el);
       }
-      if (!queued) currentAi(env.ts);
+      if (!queued && !ev.supplement) currentAi(env.ts).turnId = ev.id;
       return;
     }
     case "ix": {
@@ -854,7 +854,7 @@ export function applyEvent(env) {
       if (ev.state === "started" && (!S.turnAi || S.turnAi.done)) {
         setTodos(null);
         turnStartAt = env.ts;
-        currentAi(env.ts);
+        currentAi(env.ts).turnId = ev.id;
       }
       return;
     }
@@ -868,6 +868,9 @@ export function applyEvent(env) {
       // 包括没有新用户消息、由后台任务触发的轮次。
       setTodos(null);
       const ai = currentAi(env.ts);
+      ai.turnId = ev.turnId ?? ai.turnId;
+      ai.steerId = ev.steerId;
+      updateSendBtn();
       if (ai.status) {
         ai.status = "";
         updateItem(ai);

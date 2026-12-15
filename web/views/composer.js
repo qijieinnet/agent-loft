@@ -1,3 +1,4 @@
+import { openQuickAsk } from "./quick-ask.js";
 import { formatQuote } from "../lib/quote.js";
 import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
 import { closeSelectionActions } from "./selection-actions.js";
@@ -62,6 +63,7 @@ export function switchComposerDraft(target) {
   closeSlashMenu();
   closeMemoMention();
   composerTarget = target;
+  if (ui.deliveryMode) ui.deliveryMode.value = "queue";
   S.sending = sendingDrafts.has(target);
   const draft = drafts.get(target);
   showQuote(draft.quote);
@@ -177,6 +179,12 @@ export function renderComposer() {
   ui.micBtn = SpeechRec && !desktop
     ? h("button", { class: "icon-btn mic-btn", title: "语音输入", onclick: toggleVoice }, icon("mic"))
     : null;
+  ui.deliveryMode = h("select", { class: "delivery-mode", "aria-label": "发送方式",
+    title: "下一轮按顺序处理。独立问答不读取当前会话，也不调用工具。",
+    onchange: () => { ui.deliveryMode.steerId = S.turnAi?.steerId; ui.input.focus(); } },
+    h("option", { value: "queue" }, "下一轮发送"),
+    h("option", { value: "steer" }, "补充当前任务"),
+    h("option", { value: "ask" }, "独立问答"));
   ui.ctxBar = h("div", { class: "ctx-bar" });
   ui.modelSlot = h("span", { class: "model-slot" });
   ui.permSlot = h("span", { class: "perm-slot" });
@@ -191,6 +199,7 @@ export function renderComposer() {
     { class: "composer" },
     ui.slashMenu,
     ui.quoteBar,
+    ui.deliveryMode,
     ui.chips,
     ui.input,
     h(
@@ -258,6 +267,15 @@ export function updateSendBtn() {
   ui.input.classList.toggle("sending", !!S.sending);
   // 最右侧共用一个位置：空闲且没有草稿时通话，有文字/附件时发送；回复中仍保留停止。
   const draft = hasDraft();
+  if (ui.deliveryMode) {
+    const mode = ui.deliveryMode;
+    mode.hidden = !draft || (!S.busy && mode.value === "queue");
+    mode.disabled = !!S.sending;
+    const steering = !!S.turnAi?.steerId && !S.turnAi.done && S.convs.get(S.current)?.botRole !== "shared";
+    mode.options[1].disabled = !steering || S.uploads.length > 0;
+    mode.options[2].disabled = S.uploads.length > 0;
+    mode.options[0].textContent = S.busy ? "下一轮发送" : "普通发送";
+  }
   const editing = S.editingMessage === S.current && !!S.current;
   const showCall = canCall() && !composerQuote && !draft && !S.busy && !S.sending && !editing;
   if (ui.callBtn) ui.callBtn.hidden = !showCall;
@@ -425,10 +443,28 @@ export async function sendMessage() {
   cancelVoice();
   const body = ui.input.value;
   const text = formatQuote(body, composerQuote);
+  const mode = ui.deliveryMode?.value || "queue";
+  const steerId = ui.deliveryMode?.steerId;
   const uploads = S.uploads;
   if (!body.trim() && uploads.length === 0) return;
   if (uploads.some((u) => u.uploading)) {
     toast("附件还在上传，稍等");
+    return;
+  }
+  if (mode !== "queue" && uploads.length) return toast("请移除附件，或选择下一轮发送");
+  if (mode === "steer" && (!steerId || S.turnAi?.done || S.turnAi?.steerId !== steerId)) {
+    return toast("原任务已结束，请重新选择发送方式");
+  }
+  if (mode === "ask") {
+    if (text.length > 4000) return toast("独立问答最多支持 4000 字");
+    const key = S.current;
+    openQuickAsk({ initialQuestion: text, selectedText: "独立问答", surroundingText: "", convKey: key, last: ui.input.getBoundingClientRect() },
+      question => S.current === key && quoteInComposer(null, question), () => {});
+    ui.input.value = "";
+    ui.deliveryMode.value = "queue";
+    showQuote(null);
+    autosize();
+    saveComposerDraft();
     return;
   }
   closeSlashMenu();
@@ -447,7 +483,10 @@ export async function sendMessage() {
     if (composerTarget === target) S.pinNext = true;
     if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission();
     // 命令（比如 /status 要现读额度）可能比普通发送慢，多给点时间
-    res = await WS.request({ t: "send", key, text, uploads: uploads.map((u) => u.id) }, 45000);
+    res = await WS.request({ t: "send", key, text, uploads: uploads.map((u) => u.id),
+      ...(mode === "steer" ? { mode, steerId } : {}) }, 45000);
+    if (composerTarget === target && ui.deliveryMode) ui.deliveryMode.value = "queue";
+    if (mode === "steer") toast("已发送补充指令");
   } catch (err) {
     if (composerTarget === target) S.pinNext = false;
     toast(err.message);

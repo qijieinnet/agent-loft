@@ -4,6 +4,7 @@
 // 交互请求画成飞书卡片。同一条会话在 Web 上被操作时，这里照样收到事件 ——
 // 所以 Web 上说的话、点的授权，飞书这边都会同步显示。
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
@@ -815,6 +816,8 @@ export class FeishuBot {
           await sendChannelMessage({
             channelId: boundChannel.id,
             userId: actorUserId,
+            // A routing fallback must not grant an unlinked sender the owner’s task controls.
+            externalActorId: linked?.id === actorUserId ? undefined : "fs:" + createHash("sha256").update(`${chatId}:${operator}`).digest("hex"),
             text,
             attachments: savedAttachments,
             authorNameOverride: senderDisplay,

@@ -86,6 +86,7 @@ export function openQuickAsk(source, transfer, onClose) {
   syncInput();
   positionCard(card, header, source.last, life.signal);
   input.focus({ preventScroll: true });
+  if (source.initialQuestion) void ask(source.initialQuestion);
 
   function syncInput() {
     submit.disabled = !active && !input.value.trim();

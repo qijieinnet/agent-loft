@@ -296,7 +296,7 @@ export class AgySession implements AgentSession {
       if (answer.settlement !== "allow-once" || this.disposed || !this.opts.plan || revision !== this.planRevision) return;
       this.setPlan(false);
       this.events.onPlanMode?.(false);
-      this.events.onFollowUp?.("按这个方案开始执行。");
+      this.events.onFollowUp?.("按这个方案开始执行。", answer.followUpId);
     } catch {
       if (!this.disposed) this.events.onStep("warning", "计划确认卡未能打开，可以用 /planmode off 退出计划模式。");
     }

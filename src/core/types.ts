@@ -90,6 +90,8 @@ export type InteractionSpec =
     };
 
 export type InteractionOutcome = {
+  /** 频道的异步追问用原卡片定位发起人和话题。 */
+  followUpId?: string;
   settlement: Settlement;
   /** 仅提问：问题 id → 选中的答案（多选为多个） */
   answers: Record<string, string[]>;
@@ -130,7 +132,7 @@ export type AgentEvents = {
   /** agent 自己进出了计划模式（用户批准了方案、Claude 自己进了计划模式）：核心据此更新对话上的开关 */
   onPlanMode?: (on: boolean) => void;
   /** 用户回答了不阻塞的提问（detached）：把答案当下一条用户消息发出 */
-  onFollowUp?: (text: string) => void;
+  onFollowUp?: (text: string, interactionId?: string) => void;
   onResult: (result: TurnResult) => void;
   onError: (err: unknown) => void;
   /** 拿到 / 更新了 agent 侧的会话 id，持久化后用于 resume */
@@ -331,7 +333,8 @@ export interface AgentSession {
   warmup?(): Promise<void> | void;
   send(input: UserInput): void;
   /** 把指令补充到当前轮，不产生独立的结果或队列项。 */
-  steer?(text: string): void;
+  readonly supportsSteering?: boolean;
+  steer?(text: string): void | Promise<void>;
   /** 仅移除尚未开始的指定输入，不中断当前回复 */
   cancelQueued?(input: UserInput): boolean;
   interrupt(opts?: InterruptOptions): Promise<void>;

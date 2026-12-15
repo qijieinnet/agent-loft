@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { once } from "node:events";
+import { WebSocket } from "ws";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-bot-channels-api-"));
 process.env.AGENT_LOFT_HOME = home;
@@ -30,6 +32,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const cancelled = new Promise<void>(resolve => { resolveCancel = resolve; });
   let quickPrompt = "";
   let holdApiTurn = false;
+  const steers: string[] = [];
   let onLive!: () => void;
   const live = new Promise<void>(resolve => { onLive = resolve; });
   let releaseApiTurn: (() => void) | null = null;
@@ -64,12 +67,13 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
             events.onSessionId("fake-api-sid");
             events.onTurnStart?.();
             events.onTextDelta("正在核实");
-            onLive();
+            if (_opts.tasks?.channelId) onLive();
           }, 5);
           return;
         }
         setTimeout(done, 10);
       },
+      steer(text) { steers.push(text); },
       async interrupt() {
         releaseApiTurn = null;
         events.onError(new Error("interrupted"));
@@ -137,6 +141,22 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   // 1. 先创建两个 Bot
   const b1 = ((await (await req("POST", "/api/bots", { expertId: "claude", name: "架构师" })).json()) as { bot: { id: string } }).bot;
   const b2 = ((await (await req("POST", "/api/bots", { expertId: "claude", name: "测试员" })).json()) as { bot: { id: string } }).bot;
+
+  await t.test("私聊停止和插队请求必须匹配活动输入", async () => {
+    const { getBot } = await import("../src/core/bots.js");
+    const key = getBot(b1.id)!.mainConvKey;
+    const endpoint = `/api/conversations/${encodeURIComponent(key)}/action`;
+    holdApiTurn = true;
+    hub.send(key, { text: "私聊", attachments: [] }, { channel: "web", channelId: "web" });
+    const token = hub.currentInputId(key);
+    assert.ok(token);
+    for (const action of ["stop", "jump"]) {
+      assert.equal((await req("POST", endpoint, { action })).status, 409);
+      assert.equal((await req("POST", endpoint, { action, expectedTurnId: "旧轮次" })).status, 409);
+    }
+    assert.equal((await req("POST", endpoint, { action: "stop", expectedTurnId: token })).status, 200);
+    holdApiTurn = false;
+  });
 
   // 2. 创建频道
   const createRes = await req("POST", "/api/channels", {
@@ -230,7 +250,44 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
     assert.equal(data.messages.find(m => m.status === "streaming")?.text, "正在核实");
   }
 
-  const first = await firstRes.json() as { userMessage: { id: string } };
+  const first = await firstRes.json() as { userMessage: { id: string }; taskIds: string[] };
+  const baseTask = `/api/channels/${channel.id}/tasks/${first.taskIds[0]}`;
+  const liveState = await (await req("GET", `/api/channels/${channel.id}`)).json() as { schedule: { canSteer: boolean; replyId: string }[] };
+  assert.equal(liveState.schedule[0]?.canSteer, true);
+  assert.equal((await req("DELETE", `/api/channels/${channel.id}/messages/${first.userMessage.id}`)).status, 409);
+  assert.equal((await req("POST", baseTask + "/steer", { text: "补充", uploads: ["attachment"] })).status, 400);
+  assert.equal((await req("POST", baseTask + "/stop", {}, memberCookie)).status, 400);
+  assert.equal((await req("POST", baseTask + "/steer", { text: "越权" }, memberCookie)).status, 400);
+  assert.equal((await req("POST", baseTask + "/steer", { text: "改成最近一周" })).status, 200);
+  assert.deepEqual(steers, ["改成最近一周"]);
+  const { interactions } = await import("../src/core/interactions.js");
+  const approval = interactions.create(chBotConvKey, { kind: "approval", title: "仅发起人", detail: "测试" }, 10000);
+  const card = interactions.listPending(chBotConvKey)[0]!;
+  assert.equal(interactions.decide(card.id, "allow-session", "测试"), undefined);
+  assert.equal(interactions.decide(card.id, "allow-always", "测试"), undefined);
+  const cards = async (cookie: string) => (await (await req("GET", `/api/channels/${channel.id}`, undefined, cookie)).json() as { pending: {id: string}[] }).pending;
+  assert.equal((await cards(memberCookie)).length, 0);
+  assert.equal((await cards(adminCookie))[0]?.id, card.id);
+  const decide = async (cookie: string, op: string) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: base, headers: { Cookie: cookie } });
+    try {
+      await once(ws, "message");
+      const answer = new Promise<boolean>(resolve => ws.on("message", raw => {
+        const m = JSON.parse(raw.toString());
+        if (m.t === "ack" && m.rid === "check") resolve(m.ok);
+      }));
+      ws.send(JSON.stringify({ t: "ix", rid: "check", op, id: card.id, decision: "deny" }));
+      return await answer;
+    } finally { ws.terminate(); }
+  };
+  assert.equal(await decide(memberCookie, "decide"), false);
+  assert.equal(await decide(memberCookie, "skip"), false);
+  assert.ok(interactions.isPending(card.id));
+  assert.equal(await decide(adminCookie, "decide"), true);
+  assert.equal((await approval).settlement, "deny");
+  assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true })).status, 400);
+  assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true, confirm: channel.id }, memberCookie)).status, 400);
+  assert.equal((await req("POST", `/api/conversations/${encodeURIComponent(chBotConvKey)}/action`, { action: "stop" }, memberCookie)).status, 403);
   const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, {
     text: "@架构师 待撤销排队", replyToId: first.userMessage.id, quoteText: "占位",
   });
@@ -251,10 +308,12 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal(canceledBody.draft.text, "@架构师 待撤销排队");
 
   holdApiTurn = false;
-  const jumpedRes = await req("POST", `/api/channels/${channel.id}/messages/${jumpTarget.userMessage.id}/jump`, {});
+  const jumpedRes = await req("POST", `/api/channels/${channel.id}/messages/${jumpTarget.userMessage.id}/jump`, { blockerIds: [liveState.schedule[0]!.replyId] });
   assert.equal(jumpedRes.status, 200);
   const jumpedBody = (await jumpedRes.json()) as { ok: boolean; jumped: boolean };
   assert.equal(jumpedBody.jumped, true);
+  assert.equal((await req("POST", baseTask + "/steer", { text: "过期" })).status, 400);
+  assert.equal(steers.length, 1);
   await new Promise((r) => setTimeout(r, 80));
 
   // 8. 压缩上下文 & 开启新对话 & 删除频道

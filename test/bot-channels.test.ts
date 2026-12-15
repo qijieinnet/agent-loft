@@ -36,6 +36,8 @@ const {
   listChannelBots,
   listChannelMemories,
   listChannelMessages,
+  listChannelContext,
+  getChannelTask,
   readChannelNotebook,
   removeBotFromChannel,
   removeChannelUser,
@@ -49,6 +51,9 @@ const {
   buildChannelTurnPrompt,
   cancelQueuedChannelMessage,
   channelBusyBotIds,
+  channelSchedule,
+  stopChannelTask,
+  steerChannelTask,
   compactChannelContext,
   executeChannelAssign,
   executeChannelReply,
@@ -76,6 +81,7 @@ saveConfig({ ...structuredClone(config()), workspaceRoot: wsRoot, sessionTtlMs: 
 // 注册可控的 Fake Claude 驱动，支持同步记录提示词、按需挂起回包和响应中断
 const capturedPrompts: Array<{ cwd: string; text: string; extra?: string }> = [];
 let holdDriver = false;
+const readonlySessions: { access: string; tasks: unknown }[] = [];
 const heldTurns: Array<{ input: string; finish: () => void; interrupted: boolean }> = [];
 hub.registerDriver({
   id: "claude",
@@ -84,6 +90,7 @@ hub.registerDriver({
   start: async () => {},
   stop: async () => {},
   createSession: (opts, events) => {
+    if (opts.expert?.id === "channel-readonly") readonlySessions.push({ access: opts.expert.access, tasks: opts.tasks });
     const sid = `fake-sid-${Math.random().toString(36).slice(2, 8)}`;
     let activeTurn: { input: string; finish: () => void; interrupted: boolean } | null = null;
     return {
@@ -169,15 +176,17 @@ test("Bot 频道数据库表正确初始化", () => {
 });
 
 test("旧频道表兼容引用和协作字段，已有消息仍可读，重复启动安全", () => {
-  database().exec(`ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
+  database().exec(`DROP INDEX IF EXISTS bot_channel_messages_topic;
+    ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
     ALTER TABLE bot_channel_messages DROP COLUMN collaboration_json;
     ALTER TABLE bot_channel_messages DROP COLUMN intro_length;
+    ALTER TABLE bot_channel_messages DROP COLUMN topic_id;
     INSERT INTO bot_channel_messages (id,channel_id,seq,author_kind,author_id,author_name,text,status,created_at,updated_at)
     VALUES ('legacy','old',-1,'user','u','用户','原消息','completed',1,1)`);
   closeDatabaseForTest();
   for (let i = 0; i < 2; i++) {
     const columns = database().prepare("PRAGMA table_info(bot_channel_messages)").all();
-    for (const field of ["quote_text", "collaboration_json", "intro_length"]) assert.ok(columns.some(c => c.name === field));
+    for (const field of ["quote_text", "collaboration_json", "intro_length", "topic_id"]) assert.ok(columns.some(c => c.name === field));
     const msg = listChannelMessages("old")[0]!;
     assert.equal(msg.text, "原消息");
     assert.equal(msg.quoteText, undefined);
@@ -677,7 +686,8 @@ test("无目录锁的频道连发消息按 Bot 串行排队不串流，支持打
 
     // 插队 C：打断 A，立即执行 C，B 随后接着执行
     holdDriver = false;
-    const jumped = await jumpChannelMessage(alice.id, ch.id, msgC.userMessage.id);
+    const blocker = listChannelMessages(ch.id).find(m => m.replyToId === msgA.userMessage.id)!;
+    const jumped = await jumpChannelMessage(alice.id, ch.id, msgC.userMessage.id, undefined, [blocker.id]);
     assert.equal(jumped.jumped, true);
 
     await waitUntil(() => {
@@ -713,6 +723,420 @@ test("无目录锁的频道连发消息按 Bot 串行排队不串流，支持打
   }
 });
 
+
+async function withHeldChannel(cwd: string | undefined, body: (id: string) => Promise<void>) {
+  startBotChannelOrchestrator();
+  const ch = createBotChannel(alice.id, {
+    name: "调度回归", botIds: [feBot.id, beBot.id], leadBotId: feBot.id, cwd,
+  }, ["claude"]);
+  addChannelUser(alice.id, ch.id, bob.id);
+  holdDriver = true;
+  heldTurns.length = 0;
+  try {
+    await body(ch.id);
+  } finally {
+    stopChannelRuns(alice.id, ch.id, undefined, true);
+    holdDriver = false;
+    heldTurns.length = 0;
+    deleteBotChannel(alice.id, ch.id);
+    stopBotChannelOrchestrator();
+  }
+}
+
+async function waitForTurns(n: number) {
+  const deadline = Date.now() + 5000;
+  while (heldTurns.length < n && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+  assert.equal(heldTurns.length, n);
+}
+
+test("跨用户、跨 Bot 的目录锁不能被插队或停止绕过，单项撤销保留原消息与其他目标", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const a = await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    const b = await sendChannelMessage({ channelId, userId: bob.id, text: "B", targetBotIds: [beBot.id, feBot.id] });
+    const schedule = channelSchedule(channelId);
+    assert.equal(schedule.filter(t => t.state === "queued").length, 2);
+    assert.ok(schedule.some(t => "reason" in t && t.reason.includes("共享目录") && !t.mayJump));
+    await assert.rejects(jumpChannelMessage(bob.id, channelId, b.userMessage.id), /不能打断/);
+    await assert.rejects(jumpChannelMessage(alice.id, channelId, b.userMessage.id), /自己/);
+    await assert.rejects(stopChannelTask(bob.id, channelId, a.taskIds[0]!), /自己/);
+    assert.throws(() => stopChannelRuns(bob.id, channelId, undefined, true), /创建者/);
+    assert.throws(() => cancelQueuedChannelMessage(alice.id, channelId, b.userMessage.id), /自己/);
+    cancelQueuedChannelMessage(bob.id, channelId, b.userMessage.id, b.taskIds[0]);
+    assert.equal(channelSchedule(channelId).length, 2);
+    assert.ok(listChannelMessages(channelId).some(m => m.id === b.userMessage.id));
+    stopChannelRuns(bob.id, channelId);
+    assert.equal(heldTurns[0]!.interrupted, false);
+    assert.deepEqual(channelBusyBotIds(channelId), [feBot.id]);
+  });
+});
+
+test("B 的上下文不会提前读取排队的 C，单任务停止保留后续队列", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    const post = (text: string) => sendChannelMessage({ channelId, userId: alice.id, text });
+    const a = await post("A");
+    await waitForTurns(1);
+    await post("B");
+    await post("future-C-only");
+    await stopChannelTask(alice.id, channelId, a.taskIds[0]!);
+    await waitForTurns(2);
+    assert.ok(!heldTurns[1]!.input.includes("future-C-only"));
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+    assert.match(heldTurns[2]!.input, /future-C-only/);
+  });
+});
+
+test("同一 Bot 跨话题并行，回复沿用话题，主会话不注入话题内容，删除频道清理话题", async () => {
+  let key = "";
+  await withHeldChannel(undefined, async channelId => {
+    const post = (text: string) => sendChannelMessage({ channelId, userId: alice.id, text });
+    await post("main-only");
+    await waitForTurns(1);
+    const topic = await sendChannelMessage({ channelId, userId: bob.id, text: "topic-only", mode: "topic" });
+    await waitForTurns(2);
+    assert.ok(!heldTurns[1]!.input.includes("main-only"));
+    const reply = listChannelMessages(channelId).find(m => m.replyToId === topic.userMessage.id)!;
+    key = reply.convKey!;
+    assert.ok(key.endsWith(":topic:" + topic.userMessage.topicId));
+    const follow = await sendChannelMessage({ channelId, userId: bob.id, text: "continue-topic", replyToId: reply.id });
+    assert.equal(follow.userMessage.status, "queued");
+    assert.equal(follow.userMessage.topicId, topic.userMessage.topicId);
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+    assert.match(heldTurns[2]!.input, /continue-topic/);
+    assert.equal(listChannelMessages(channelId).find(m => m.replyToId === follow.userMessage.id)?.convKey, key);
+    heldTurns[0]!.finish();
+    await post("next-main");
+    await waitForTurns(4);
+    assert.doesNotMatch(heldTurns[3]!.input, /topic-only|continue-topic/);
+  });
+  assert.ok(key && !getConversation(key));
+});
+
+test("只读话题并行，写操作等待所有读者，后续读者不越过排队写任务", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const read = () => sendChannelMessage({ channelId, userId: bob.id, text: "查看目录", mode: "read" });
+    await read();
+    await read();
+    await waitForTurns(2);
+    assert.equal(readonlySessions.at(-1)?.access, "read");
+    assert.equal(readonlySessions.at(-1)?.tasks, undefined);
+    const write = await sendChannelMessage({ channelId, userId: alice.id, text: "写文件" });
+    assert.equal(write.userMessage.status, "queued");
+    assert.equal((await read()).userMessage.status, "queued");
+    heldTurns[0]!.finish();
+    assert.equal(channelSchedule(channelId).filter(x => x.state === "queued").length, 2);
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+    assert.match(heldTurns[2]!.input, /写文件/);
+    heldTurns[2]!.finish();
+    await waitForTurns(4);
+  });
+});
+
+test("无工具问答可在同目录写入时执行，且不会读到主会话内容", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "draft-main" });
+    await waitForTurns(1);
+    await sendChannelMessage({ channelId, userId: bob.id, text: "单独聊", mode: "ask" });
+    await waitForTurns(2);
+    assert.equal(readonlySessions.at(-1)?.access, "web");
+    assert.doesNotMatch(heldTurns[1]!.input, /draft-main/);
+    assert.equal(channelSchedule(channelId).filter(t => t.state === "running").length, 2);
+  });
+});
+
+test("无工具问答与只读话题跳过 Git 快照，不记录其他任务的文件", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { finishTurnSnapshot } = await import("../src/core/turn-changes.js");
+  const dir = fs.mkdtempSync(path.join(wsRoot, "snapshot-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  await withHeldChannel(dir, async channelId => {
+    for (const mode of ["read", "ask"] as const) {
+      const msg = await sendChannelMessage({ channelId, userId: alice.id, text: "只读", mode });
+      await waitForTurns(mode === "read" ? 1 : 2);
+      const key = listChannelMessages(channelId).find(m => m.replyToId === msg.userMessage.id)!.convKey!;
+      fs.writeFileSync(path.join(dir, "writer-" + mode), "其他任务");
+      assert.equal(hub.busyInRepo(null, dir), false);
+      assert.equal(await finishTurnSnapshot(key, dir, () => true), null);
+      heldTurns.at(-1)!.finish();
+    }
+  });
+});
+
+test("多目标部分执行时撤销等待项不会撤掉已执行目标的消息", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    const b = await sendChannelMessage({ channelId, userId: bob.id, text: "B", targetBotIds: [feBot.id, beBot.id] });
+    await waitForTurns(2);
+    const status = () => channelSchedule(channelId).filter(t => t.messageId === b.userMessage.id);
+    assert.deepEqual(status().map(t => t.state).sort(), ["queued", "running"]);
+    cancelQueuedChannelMessage(bob.id, channelId, b.userMessage.id, b.taskIds[0]);
+    assert.deepEqual(status().map(t => t.state), ["running"]);
+    assert.ok(listChannelMessages(channelId).some(m => m.id === b.userMessage.id));
+  });
+});
+
+test("同一 Bot 最多同时执行四个独立话题，释放后自动开始下一项", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    for (let i = 1; i <= 5; i++) {
+      await sendChannelMessage({ channelId, userId: alice.id, text: "task-" + i, mode: "topic" });
+    }
+    await waitForTurns(4);
+    assert.ok(channelSchedule(channelId).some(t => "reason" in t && t.reason.includes("并发名额")));
+    heldTurns[1]!.finish();
+    await waitForTurns(5);
+    assert.match(heldTurns[4]!.input, /task-5/);
+  });
+});
+
+test("中断 RPC 返回后等待 Codex 终态，迟到事件和补充不跨用户串轮", { timeout: 12000 }, async t => {
+  const { appServer } = await import("../src/agents/codex/app-server.js");
+  const { CodexDriver } = await import("../src/agents/codex/driver.js");
+  const { CodexSession } = await import("../src/agents/codex/session.js");
+  const calls: string[] = [];
+  let turn = 0;
+  const threadId = "mock-scheduling";
+  let rejectInterrupt = true;
+  const driver = new CodexDriver();
+  let engine!: InstanceType<typeof CodexSession>;
+  driver.createSession = (opts, events, host) => (engine = new CodexSession(opts, events, host));
+  hub.registerDriver(driver);
+  t.mock.method(appServer, "call", async (method: string, params: { expectedTurnId?: string }) => {
+    if (method === "turn/interrupt" && rejectInterrupt) throw new Error("模拟中断失败");
+    if (method === "config/read") return { config: {} };
+    if (method === "thread/start") return { thread: { id: threadId } };
+    if (method === "turn/start") return { turn: { id: "turn-" + ++turn } };
+    if (method === "turn/steer") {
+      calls.push(params.expectedTurnId!);
+      return { turnId: params.expectedTurnId };
+    }
+    return {};
+  });
+  startBotChannelOrchestrator();
+  const bot = createBot(alice.id, { engine: "codex", name: "回归测试" }, ["codex"]);
+  const ch = createBotChannel(alice.id, { name: "原轮次绑定", cwd: projDir, botIds: [bot.id] }, ["codex"]);
+  addChannelUser(alice.id, ch.id, bob.id);
+  const waitTurn = async (n: number) => {
+    for (let i = 0; i < 250 && turn < n; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(turn, n);
+    engine.handleNotification("turn/started", { threadId, turn: { id: "turn-" + n } });
+  };
+  const end = (n: number) => engine.handleNotification("turn/completed", {
+    threadId, turn: { id: "turn-" + n, status: n === 1 ? "interrupted" : "completed" },
+  });
+  try {
+    const a = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "A" });
+    await waitTurn(1);
+    const b = await sendChannelMessage({ channelId: ch.id, userId: bob.id, text: "B" });
+    await assert.rejects(stopChannelTask(alice.id, ch.id, a.taskIds[0]!), /模拟中断失败/);
+    assert.equal(getChannelTask(b.taskIds[0]!)?.state, "queued");
+    rejectInterrupt = false;
+    await stopChannelTask(alice.id, ch.id, a.taskIds[0]!);
+    assert.equal(getChannelTask(b.taskIds[0]!)?.state, "queued");
+    await assert.rejects(steerChannelTask(bob.id, ch.id, b.taskIds[0]!, "过早的补充"));
+    end(1);
+    await waitTurn(2);
+    end(1);
+    assert.equal(getChannelTask(a.taskIds[0]!)?.state, "cancelled");
+    assert.equal(getChannelTask(b.taskIds[0]!)?.state, "running");
+    const { interactions } = await import("../src/core/interactions.js");
+    const { canHandleInteraction } = await import("../src/core/bot-channel-orchestrator.js");
+    const key = getChannelBot(ch.id, bot.id)!.convKey;
+    assert.deepEqual(await engine.handleServerRequest("item/commandExecution/requestApproval",
+      { threadId, turnId: "turn-1", command: "ls" }), { decision: "decline" });
+    assert.equal(interactions.listPending(key).length, 0);
+    await steerChannelTask(bob.id, ch.id, b.taskIds[0]!, "补充 B");
+    assert.deepEqual(calls, ["turn-2"]);
+    for (const n of [2, 3]) {
+      engine.handleNotification("item/completed", { threadId, turnId: "turn-" + n, item: {
+        type: "agentMessage", id: "q" + n, text: "确认？", delivery: "async",
+        questions: [{ title: "确认？", options: ["是", "否"] }],
+      } });
+      const card = interactions.listPending(key)[0]!;
+      assert.ok(card.spec.detached);
+      if (n === 2) end(n);
+      assert.ok(canHandleInteraction(bob.id, card));
+      assert.ok(!canHandleInteraction(alice.id, card));
+      assert.ok(interactions.answerWithText(card.id, "同意", "测试"));
+      await new Promise(r => setImmediate(r));
+      if (n === 3) {
+        assert.equal(turn, 3);
+        assert.ok(channelSchedule(ch.id).some(s => s.state === "queued" && s.actorId === bob.id));
+        end(n);
+      }
+      await waitTurn(n + 1);
+      assert.ok(channelSchedule(ch.id).some(s => s.state === "running" && s.actorId === bob.id));
+    }
+    engine.handleNotification("item/completed", { threadId, turnId: "turn-4", item: {
+      type: "agentMessage", id: "q4", text: "确认？", delivery: "async",
+      questions: [{ title: "确认？", options: ["是", "否"] }],
+    } });
+    const pending = interactions.listPending(key)[0]!;
+    const other = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "甲的任务" });
+    end(4);
+    await waitTurn(5);
+    assert.ok(interactions.isPending(pending.id));
+    assert.ok(!canHandleInteraction(alice.id, pending));
+    assert.ok(canHandleInteraction(bob.id, pending));
+    assert.ok(interactions.answerWithText(pending.id, "乙的回答", "测试"));
+    await new Promise(r => setImmediate(r));
+    assert.equal(getChannelTask(other.taskIds[0]!)?.state, "running");
+    assert.ok(channelSchedule(ch.id).some(s => s.actorId === bob.id && s.state === "queued"));
+    end(5);
+    await waitTurn(6);
+    assert.ok(channelSchedule(ch.id).some(s => s.actorId === bob.id && s.state === "running"));
+    end(6);
+    assert.equal(getChannelTask(b.taskIds[0]!)?.state, "completed");
+  } finally {
+    deleteBotChannel(alice.id, ch.id);
+    stopBotChannelOrchestrator();
+  }
+});
+
+test("同步子任务在父任务被停止后仍保留目录锁", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const a = await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    const child = executeChannelAssign({ channelId, fromBotId: feBot.id,
+      fromConvKey: getChannelBot(channelId, feBot.id)!.convKey, targetBotId: beBot.id, task: "子任务", wait: true });
+    await waitForTurns(2);
+    const c = await sendChannelMessage({ channelId, userId: bob.id, text: "C" });
+    await stopChannelTask(alice.id, channelId, a.taskIds[0]!);
+    assert.equal(getChannelTask(c.taskIds[0]!)?.state, "queued");
+    heldTurns[1]!.finish();
+    assert.ok((await child).ok);
+    await waitForTurns(3);
+  });
+});
+
+test("同步派单超时会先中断正在使用目录的子任务，再返回父任务", async t => {
+  await withHeldChannel(projDir, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "父任务" });
+    await waitForTurns(1);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const child = executeChannelAssign({ channelId, fromBotId: feBot.id,
+        fromConvKey: getChannelBot(channelId, feBot.id)!.convKey, targetBotId: beBot.id, task: "超时的子任务", wait: true });
+      const deadline = Date.now() + 5000;
+      while (heldTurns.length < 2 && Date.now() < deadline) await new Promise(r => setImmediate(r));
+      assert.equal(heldTurns.length, 2);
+      t.mock.timers.tick(30 * 60_000);
+      assert.equal((await child).ok, false);
+      assert.equal(heldTurns[1]!.interrupted, true);
+      assert.equal(heldTurns[0]!.interrupted, false);
+    } finally { t.mock.timers.reset(); }
+  });
+});
+
+test("异步子任务显式声明读锁、none 和浏览器不能移除工作区写锁", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const a = await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    const child = await executeChannelAssign({ channelId, fromBotId: feBot.id,
+      fromConvKey: getChannelBot(channelId, feBot.id)!.convKey, targetBotId: beBot.id, task: "子任务",
+      resources: ["read:" + projDir, "none", "browser"], wait: false });
+    assert.equal(getChannelTask(child.taskId)?.state, "queued");
+    const read = await sendChannelMessage({ channelId, userId: bob.id, text: "只读", mode: "read" });
+    await stopChannelTask(alice.id, channelId, a.taskIds[0]!);
+    await waitForTurns(2);
+    assert.equal(getChannelTask(read.taskIds[0]!)?.state, "queued");
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+    heldTurns[2]!.finish();
+  });
+});
+
+test("排队期间修改工作目录会重新计算锁，两个新目录写任务不会并行", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    const post = (text: string) => sendChannelMessage({ channelId, userId: bob.id, text, mode: "topic" });
+    await post("B");
+    updateBotChannel(alice.id, channelId, { cwd: sharedDir });
+    const c = await post("C");
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    assert.equal(capturedPrompts.at(-1)?.cwd, sharedDir);
+    assert.equal(getChannelTask(c.taskIds[0]!)?.state, "queued");
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+  });
+});
+
+test("取得锁后、引擎启动前切换目录时，持旧锁的任务不会在新目录执行", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const a = await sendChannelMessage({ channelId, userId: alice.id, text: "旧目录写入", mode: "topic" });
+    updateBotChannel(alice.id, channelId, { cwd: sharedDir });
+    await sendChannelMessage({ channelId, userId: bob.id, text: "新目录写入", mode: "topic" });
+    await waitForTurns(1);
+    assert.equal(getChannelTask(a.taskIds[0]!)?.state, "failed");
+    assert.match(heldTurns[0]!.input, /新目录写入/);
+  });
+});
+
+test("移除运行中的 Bot 可释放资源，移除成员后排队任务取消", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "A", mode: "topic" });
+    await waitForTurns(1);
+    const b = await sendChannelMessage({ channelId, userId: bob.id, text: "B", targetBotIds: [beBot.id] });
+    removeChannelUser(alice.id, channelId, bob.id);
+    assert.equal(getChannelTask(b.taskIds[0]!)?.state, "cancelled");
+    await sendChannelMessage({ channelId, userId: alice.id, text: "C", targetBotIds: [beBot.id] });
+    removeBotFromChannel(alice.id, channelId, feBot.id);
+    await waitForTurns(2);
+    assert.ok(heldTurns[0]!.interrupted);
+    assert.match(heldTurns[1]!.input, /C/);
+  });
+});
+
+test("排队中的定时任务对前一轮、历史和摘要不可见，其他话题不会挤掉有效历史", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    await waitForTurns(1);
+    await sendChannelMessage({ channelId, userId: alice.id, text: "主会话记录" });
+    const pending = fireChannelScheduledTask({ channelId, taskTitle: "巡检", promptText: "private-schedule", smart: false });
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    assert.doesNotMatch(heldTurns[1]!.input, /private-schedule/);
+    for (let n = 0; n < 125; n++) appendChannelMessage({
+      channelId, authorKind: "user", authorId: alice.id, authorName: "甲", topicId: "other", text: "other",
+    });
+    assert.equal(listChannelContext(channelId, { limit: 1 })[0]?.text, "主会话记录");
+    const { channel } = compactChannelContext(alice.id, channelId);
+    assert.match(channel.summaryText, /主会话记录/);
+    assert.doesNotMatch(channel.summaryText, /private-schedule/);
+    heldTurns[1]!.finish();
+    await waitForTurns(3);
+    heldTurns[2]!.finish();
+    await pending;
+  });
+});
+
+test("过期插队请求不能打断新轮次", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    const send = (text: string) => sendChannelMessage({ channelId, userId: alice.id, text });
+    const a = await send("A");
+    await waitForTurns(1);
+    await send("B");
+    const c = await send("C");
+    const blocker = listChannelMessages(channelId).find(m => m.replyToId === a.userMessage.id)!;
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    await assert.rejects(jumpChannelMessage(alice.id, channelId, c.userMessage.id, c.taskIds[0], [blocker.id]), /已变化/);
+    assert.equal(heldTurns[1]!.interrupted, false);
+  });
+});
+
+test("父子工作区与路径别名互斥，同级目录可并行", async () => {
+  const { resourceKey, resourcesConflict } = await import("../src/core/channel-resources.js");
+  assert.ok(resourcesConflict(resourceKey("workspace:" + wsRoot), resourceKey("read:" + projDir)));
+  assert.ok(!resourcesConflict(resourceKey("workspace:" + sharedDir), resourceKey("workspace:" + projDir)));
+  assert.ok(!resourcesConflict(resourceKey("read:" + wsRoot), resourceKey("read:" + projDir)));
+  assert.ok(resourcesConflict(resourceKey("workspace:" + projDir), resourceKey("workspace:" + projDir + "/../demo-repo")));
+});
 
 test("修改 Bot 引擎同步已有频道会话并保留频道工作目录", () => {
   const bot = createBot(alice.id, { engine: "claude", name: "引擎测试" }, ["claude"]);

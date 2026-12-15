@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS bot_channel_messages (
   author_name TEXT NOT NULL,
   text TEXT NOT NULL,
   attachments_json TEXT NOT NULL DEFAULT '[]',
+  topic_id TEXT,
   reply_to_id TEXT,
   quote_text TEXT,
   collaboration_json TEXT,
@@ -101,6 +102,7 @@ CREATE TABLE IF NOT EXISTS bot_channel_tasks (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_channel_tasks_ch ON bot_channel_tasks (channel_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS bot_channel_tasks_request ON bot_channel_tasks (channel_id, request_msg_id, state);
 CREATE INDEX IF NOT EXISTS bot_channel_tasks_root ON bot_channel_tasks (root_task_id);
 
 CREATE TABLE IF NOT EXISTS bot_channel_memories (

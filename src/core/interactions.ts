@@ -55,6 +55,8 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     let spec: InteractionSpec = rawSpec;
 
     if (rawSpec.kind === "approval") {
+      // 频道会话由多个发起人复用，单次授权不能扩展到下一位成员的任务。
+      if (convKey.startsWith("ch:")) rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
       const risk = classifyApprovalRisk({ title: rawSpec.title, detail: rawSpec.detail });
       const category = rawSpec.riskCategory ?? risk.category;
       const riskLabel = rawSpec.riskLabel ?? risk.label;
@@ -143,6 +145,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
     // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡）就不认：不能靠手打 /approve 绕过去
+    if (entry.convKey.startsWith("ch:") && decision !== "allow-once" && decision !== "deny") return undefined;
     if (decision === "allow-session" && !entry.spec.allowSession) return undefined;
     if (decision === "allow-tool-session" && (!entry.spec.allowToolSession || !entry.spec.toolKey)) return undefined;
     if (decision === "allow-tool-session" && entry.spec.toolKey) {
@@ -256,15 +259,18 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   /** 用户发了新消息：不阻塞的提问不再需要回答，撤掉。 */
   dismissDetached(convKey: string, note: string): void {
     for (const entry of [...this.pending.values()]) {
+      // 频道内下一条消息可能属于另一位成员。异步问题保留到显式回答、跳过或超时。
+      if (convKey.startsWith("ch:") && entry.spec.kind === "question") continue;
       if (entry.convKey === convKey && isDetached(entry)) this.settle(entry.id, "skipped", note);
     }
   }
 
   /** 取消某会话上所有挂着的请求。中断、切目录、开新会话时必须调用。 */
-  cancelAll(convKey: string, note: string): Interaction[] {
+  cancelAll(convKey: string, note: string, keepDetached: boolean | ((ix: Interaction) => boolean) = false): Interaction[] {
     const out: Interaction[] = [];
     for (const entry of [...this.pending.values()]) {
       if (entry.convKey !== convKey) continue;
+      if (isDetached(entry) && (typeof keepDetached === "function" ? keepDetached(entry) : keepDetached)) continue;
       const settled = this.settle(entry.id, "cancelled", note);
       if (settled) out.push(settled);
     }
@@ -282,7 +288,8 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
     // allow-tool-session 对底层引擎按单次放行兑现，避免触发底层粗粒度「本会话全放行」导致无法按工具收回
     const driverSettlement: Settlement = settlement === "allow-tool-session" ? "allow-once" : settlement;
-    entry.resolve({ settlement: driverSettlement, answers: answersOf(entry) });
+    entry.resolve({ settlement: driverSettlement, answers: answersOf(entry),
+      ...(entry.convKey.startsWith("ch:") && isDetached(entry) ? { followUpId: id } : {}) });
     this.emit("settled", view);
     return view;
   }

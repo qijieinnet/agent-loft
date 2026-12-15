@@ -10,6 +10,7 @@ import { cleanCustomCommands } from "../../core/command-catalog.js";
 import { quickAskApi } from "./quick-ask.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
+import { canHandleInteraction } from "../../core/bot-channel-orchestrator.js";
 import { approve, listApproved, listPending, revoke } from "../../core/pairing.js";
 import { agentBinding, conversationLabels, ensureConversation, expertIdOf, getConversation, listConversations, projectDirOf, touchConversation, updateConversation } from "../../core/store.js";
 import { GitError } from "../../core/git.js";
@@ -835,7 +836,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     // 每个 IM 分组最近的一条（微信另含当前会话），再加上正在跑的、等你处理的。其余展开后分页拉取。
     const startedAt = performance.now();
     const all = hub.list(visible).filter((c) => !c.hidden);
-    const pending = interactions.listPending().filter((i) => visible(getConversation(i.convKey)));
+    const pending = interactions.listPending().filter((i) => visible(getConversation(i.convKey)) && canHandleInteraction(user.id, i));
     const recent = recentPageOf(all, null, clampLimit(url.searchParams.get("recent"), 5));
     let open: [string, number][] = [];
     try {
@@ -1291,6 +1292,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const conv = conversationOr404(key);
     // 别人的会话：当它不存在
     if (!visible(conv)) throw new HttpError(404, "会话不存在");
+    if (conv.botRole === "channel" && method !== "GET") throw new HttpError(403, "请通过频道操作任务");
 
     if (sub === "session-allows") {
       if (method === "GET") {
@@ -1470,9 +1472,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         ...(paged ? { todos: (lastTodoEvent && lastTodoEvent.todos) || null } : {}),
         live,
         // 进行中这一轮弹过的卡（已经处理了的也要）：重放到 ix 事件时放回原位
-        interactions: live.flatMap((e) => (e.ev.type === "ix" ? [interactions.get(e.ev.id)].filter((i) => !!i) : [])),
+        interactions: live.flatMap((e) => (e.ev.type === "ix" ? [interactions.get(e.ev.id)].filter((i) => !!i && canHandleInteraction(user.id, i)) : [])),
         seq,
-        pending: interactions.listPending(key),
+        pending: interactions.listPending(key).filter(i => canHandleInteraction(user.id, i)),
         allowedAgents: allowedAgentsFor(key),
         serverTime: Date.now(),
       });
@@ -1604,10 +1606,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return;
     }
     if (sub === "action" && method === "POST") {
-      const body = await readJsonBody<{ action?: string; value?: string; cwd?: string }>(req);
+      const body = await readJsonBody<{ action?: string; value?: string; cwd?: string; expectedTurnId?: string }>(req);
       const value = String(body.value ?? "");
       const previousWeixinKey = conv.channel === "weixin" ? weixinKey(conv.channelId) : undefined;
       let text: string;
+      if ((body.action === "stop" || body.action === "jump") &&
+          body.expectedTurnId !== hub.currentInputId(key)) throw new HttpError(409, "当前轮次已变化，请重新选择");
       switch (body.action) {
         case "new":
           text = await hub.newSession(key, value || undefined);

@@ -523,6 +523,10 @@ export class CodexSession implements AgentSession {
         : {}),
     };
     const expert = this.opts.expert;
+    if (expert?.id === "channel-readonly") {
+      // 按当前项目读取并禁用本机与项目级 MCP。只读模式仅恢复检索文件所需的工具。
+      return { ...await isolatedCompletionConfig(this.opts.cwd), ...expertConfig(expert) };
+    }
     const directMcp = directMcpOf(this.opts);
     if (expert) {
       const keep = new Set([...expert.machineMcp, ...Object.keys(directMcp)]);
@@ -663,6 +667,18 @@ export class CodexSession implements AgentSession {
     this.startTurn(input);
   }
 
+  async steer(text: string): Promise<void> {
+    if (this.disposed || this.phase !== "running" || !this.threadId || !this.turnId) {
+      throw new Error("Codex 当前没有可补充的轮次，请选择下一轮发送。");
+    }
+    // Pin to the exact turn even if the next queued turn starts before RPC delivery.
+    const expectedTurnId = this.turnId;
+    const result = await appServer.call<{ turnId?: string }>("turn/steer", {
+      threadId: this.threadId, expectedTurnId, input: [{ type: "text", text, text_elements: [] }],
+    });
+    if (result?.turnId !== expectedTurnId) throw new Error("未确认 Codex 收到补充，请核对当前回复。");
+  }
+
   cancelQueued(input: UserInput): boolean {
     const index = this.queue.indexOf(input);
     if (index < 0) return false;
@@ -750,7 +766,7 @@ export class CodexSession implements AgentSession {
     this.phase = "running";
     if (this.stopRequested) {
       this.stopRequested = false;
-      void this.interrupt();
+      void this.interrupt().catch(err => this.events.onStep("warning", `中断未确认：${String(err)}`));
     }
   }
 
@@ -790,7 +806,7 @@ export class CodexSession implements AgentSession {
         if (this.disposed || (outcome.settlement !== "allow-once" && outcome.settlement !== "allow-always")) return;
         this.opts.plan = false;
         this.events.onPlanMode?.(false);
-        this.events.onFollowUp?.("按这个方案开始执行。");
+        this.events.onFollowUp?.("按这个方案开始执行。", outcome.followUpId);
       })
       .catch((err) => console.warn("[codex] 方案确认卡没能弹出：", err));
   }
@@ -841,6 +857,7 @@ export class CodexSession implements AgentSession {
     try {
       await appServer.call("turn/interrupt", { threadId: this.threadId, turnId: this.turnId });
     } catch (err) {
+      if ((this.opts.tasks?.channelId || this.opts.expert?.id === "channel-readonly") && !this.disposed) throw err;
       console.warn("[codex] 中断请求未生效:", err instanceof Error ? err.message : err);
     }
   }
@@ -999,6 +1016,7 @@ export class CodexSession implements AgentSession {
   /** 审批都走这里：带上「本会话全部允许」按钮，点了就记住。 */
   private async ask(spec: Extract<InteractionSpec, { kind: "approval" }>): Promise<InteractionOutcome> {
     const outcome = await this.host({ ...spec, ...(this.opts.noSessionGrant ? {} : { allowSession: true }) });
+    if (this.opts.tasks?.channelId && outcome.settlement !== "allow-once") return { settlement: "deny", answers: {} };
     if (outcome.settlement === "allow-session") {
       if (!this.allowAll) this.events.onStep("warning", "🔓 本会话内后续操作不再询问（/new 或切换会话后恢复逐条确认）");
       this.allowAll = true;
@@ -1012,7 +1030,7 @@ export class CodexSession implements AgentSession {
       .then((outcome) => {
         if (outcome.settlement !== "answered" || this.disposed) return;
         const text = answersAsMessage(questions, outcome.answers);
-        if (text) this.events.onFollowUp?.(text);
+        if (text) this.events.onFollowUp?.(text, outcome.followUpId);
       })
       .catch((err) => console.warn("[codex] 不阻塞的提问没能弹出：", err));
   }
@@ -1022,6 +1040,14 @@ export class CodexSession implements AgentSession {
    * 未知方法也要按它自己的协议结构明确拒绝。
    */
   async handleServerRequest(method: string, params: unknown): Promise<unknown> {
+    const requested = (params as { turnId?: string } | null)?.turnId;
+    const channel = !!this.opts.tasks?.channelId || this.opts.expert?.id === "channel-readonly";
+    if ((requested && (this.endedTurns.has(requested) || (this.turnId && requested !== this.turnId))) ||
+        (channel && (!requested || requested !== this.turnId || this.phase !== "running"))) {
+      const refusal = refusalFor(method);
+      if (refusal === null) throw new UnsupportedRequest(method);
+      return refusal;
+    }
     switch (method) {
       case "mcpServer/elicitation/request": {
         const req = params as { serverName: string; mode?: string; message?: string; _meta?: Record<string, unknown> };
@@ -1040,6 +1066,7 @@ export class CodexSession implements AgentSession {
       }
 
       case "item/commandExecution/requestApproval": {
+        if (this.opts.expert?.id === "channel-readonly") return { decision: "decline" };
         const req = params as CommandExecutionApprovalParams;
         // 全部放行只批这一次：acceptForSession 记在 thread 上（实测 resume 后还在），调低权限后收不回来
         if (this.allowAll) return { decision: "accept" };
@@ -1067,6 +1094,7 @@ export class CodexSession implements AgentSession {
       }
 
       case "item/fileChange/requestApproval": {
+        if (this.opts.expert?.id === "channel-readonly") return { decision: "decline" };
         const req = params as FileChangeApprovalParams;
         if (this.allowAll) return { decision: "accept" };
         const outcome = await this.ask({
@@ -1083,6 +1111,7 @@ export class CodexSession implements AgentSession {
       }
 
       case "item/permissions/requestApproval": {
+        if (this.opts.expert?.id === "channel-readonly") return { permissions: {}, scope: "turn" };
         const req = params as PermissionsApprovalParams;
         if (this.allowAll) return { permissions: req.permissions ?? {}, scope: "turn" };
         const outcome = await this.ask({
@@ -1137,12 +1166,14 @@ export class CodexSession implements AgentSession {
 
   handleNotification(method: string, params: unknown): void {
     if (this.onRealtime(method, params)) return;
+    const eventTurn = (params as { turnId?: string } | null)?.turnId;
+    if (eventTurn && (this.endedTurns.has(eventTurn) || (this.turnId && eventTurn !== this.turnId))) return;
 
     switch (method) {
       case "turn/started": {
         // 轮次 id 在 params.turn.id，不在顶层
         const id = (params as { turn?: { id?: string } }).turn?.id;
-        if (id && this.endedTurns.has(id)) return;
+        if (id && (this.endedTurns.has(id) || (this.turnId && this.turnId !== id))) return;
         // 空闲时冒出来的一轮不是这边开的：语音对话把事情转交给了 Codex（这个 app-server 里只有这边订阅着这条 thread）
         if (this.phase === "idle") {
           if (id && !this.disposed) this.adoptExternalTurn(id);

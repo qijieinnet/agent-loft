@@ -339,6 +339,7 @@ function onWsMessage(msg) {
     case "ch-delta":
     case "ch-step":
     case "ch-msg-del":
+    case "ch-schedule":
     case "ch-task":
     case "ch-ix":
       onChannelWsEvent(msg);

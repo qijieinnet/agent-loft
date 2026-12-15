@@ -18,7 +18,7 @@ export async function doAction(action, value, extra = {}, { quiet = false } = {}
   try {
     const res = await api(`/api/conversations/${encodeURIComponent(S.current)}/action`, {
       method: "POST",
-      body: { action, value, ...extra },
+      body: { action, value, ...(["stop", "jump"].includes(action) ? { expectedTurnId: S.turnAi?.turnId } : {}), ...extra },
     });
     S.convs.set(res.info.key, res.info);
     renderTopbar();

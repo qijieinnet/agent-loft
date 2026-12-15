@@ -250,7 +250,7 @@ export function database(): DatabaseSync {
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
   const channelColumns = opened.prepare("PRAGMA table_info(bot_channel_messages)").all();
-  for (const [col, type] of [["quote_text", "TEXT"], ["collaboration_json", "TEXT"], ["intro_length", "INTEGER"]] as const) {
+  for (const [col, type] of [["quote_text", "TEXT"], ["collaboration_json", "TEXT"], ["intro_length", "INTEGER"], ["topic_id", "TEXT"]] as const) {
     if (channelColumns.some(c => c.name === col)) continue;
     try {
       opened.exec(`ALTER TABLE bot_channel_messages ADD COLUMN ${col} ${type}`);
@@ -258,6 +258,7 @@ export function database(): DatabaseSync {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
   }
+  opened.exec("CREATE INDEX IF NOT EXISTS bot_channel_messages_topic ON bot_channel_messages(channel_id, topic_id, status, seq)");
   opened.exec(memoSyncSchema);
   const memoDocColumns = opened.prepare("PRAGMA table_info(memo_documents)").all() as { name: string }[];
   for (const [col, def] of [

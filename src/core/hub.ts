@@ -78,7 +78,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock, getBot } from "./bots.js";
-import { channelPromptBlock } from "./bot-channels.js";
+import { channelPromptBlock, getBotChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -92,11 +92,12 @@ export type Origin = {
   name?: string;
   /** 飞书：从哪个聊天说的（一条会话可能同时挂在好几个飞书聊天上，回显时要分清） */
   chatId?: string;
+  channelReplyId?: string;
 };
 
 export type ConvEvent =
   /** id：这条消息的编号，后面的 queue 事件按它对上；queued：收到时前面还有在跑 / 在等的，要排队 */
-  | { type: "user"; text: string; attachments: string[]; files?: AttachmentInfo[]; origin: Origin; id?: string; queued?: boolean }
+  | { type: "user"; text: string; attachments: string[]; files?: AttachmentInfo[]; origin: Origin; id?: string; queued?: boolean; supplement?: boolean }
   /** 排队的消息：轮到它了（started，或者被当成提问的回答用掉了），或者没发出去（dropped：停止、会话切换…） */
   | { type: "queue"; id: string; state: "started" | "dropped" | "removed" }
   | { type: "user_anchor"; id: string; anchor: string }
@@ -106,13 +107,13 @@ export type ConvEvent =
    * 刷新页面时进行中的这一轮靠重放事件画出来，没有它卡片就丢了
    */
   | { type: "ix"; id: string }
-  | { type: "turn_start" }
+  | { type: "turn_start"; turnId?: string; steerId?: string }
   | { type: "status"; text: string }
   | { type: "step"; kind: StepKind; text: string }
   /** agent 的任务清单变了（改完之后的整份） */
   | { type: "todos"; todos: TodoItem[] }
   /** 这一轮改了哪些文件。快照做完才知道，比 result 晚到；at 对应 result 的 at（出错结束的轮次没有） */
-  | { type: "turn_changes"; changes: TurnChanges; at?: number }
+  | { type: "turn_changes"; changes: TurnChanges; at?: number; channelReplyId?: string }
   | { type: "delta"; text: string }
   | { type: "text"; text: string }
   /**
@@ -320,6 +321,7 @@ function mergeSessionHistory(blocks: HistoryMessage[][], main: HistoryMessage[])
 
 class Hub extends EventEmitter<{
   event: [EventEnvelope];
+  channelFollowUp: [key: string, interactionId: string, text: string];
   task: [TaskTurnEnd];
   "project-deleted": [{ owner: string; path: string; keys: string[] }];
   /** 实时语音对话的动静：只推给正看着这条对话的页面，不进会话记录 */
@@ -342,7 +344,7 @@ class Hub extends EventEmitter<{
    * 已经交给 agent 会话、还没出结果的消息，和 inflight、turnTags 一一对应：第一条在跑，后面的在排队。
    * 用来告诉页面哪条消息轮到了 / 被丢了，以及「打断并发送」时把哪条挪到前面
    */
-  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; origin?: Origin; interrupted?: boolean }[]>();
+  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; origin?: Origin; interrupted?: boolean; started?: boolean }[]>();
   private pendingInputs = new Map<string, Map<string, { input: UserInput; cancelled: boolean }>>();
   private rewinding = new Set<string>();
   /** 收到了、还在串行队列里没交给 agent 的消息数：这时再来的消息也算排队 */
@@ -892,13 +894,23 @@ class Hub extends EventEmitter<{
     const alive = () => this.live.get(key)?.session === holder.session;
 
     // 专家：自定义的按它的配置来；被删了就在这里抛错，这条对话不能再用
-    const expert = this.expertFor(conv);
+    const configured = this.expertFor(conv);
+    const readOnly = readOnlyTopic(key);
+    if (readOnly && !["codex", "claude"].includes(conv.agent)) throw new Error("当前引擎不支持只读话题");
+    // Give the engine a restricted tool set, including when the normal Bot has full access.
+    const expert: ExpertRuntime | undefined = !readOnly ? configured : {
+      id: "channel-readonly", rev: 1, name: configured?.name ?? "只读助手",
+      prompt: configured?.prompt ?? "", basePrompt: "lean",
+      access: questionTopic(key) || configured?.access === "web" ? "web" : "read",
+      webSearch: false, webFetch: false, skills: [], mcp: {}, askMcp: [], machineMcp: [],
+      subagents: [], codexTools: [], memory: false,
+    };
     // 记忆在拉起会话这一刻读一次：会话里 agent 自己记下的，上下文里本来就有；
     // 用户在设置里改了、后台整理改了、别的对话里记了，memoryChanged() 会让空闲的会话下次说话时
     // 带着新的重新拉起。专家可以不带记忆
     const memory = expert && !expert.memory ? undefined : sessionMemory(conv);
     // 定时任务工具：和记忆一样只给有主人的对话（飞书群聊里谁都能让机器人建任务，算不清是谁的）
-    const taskOwner = memoryOwnerOf(conv);
+    const taskOwner = readOnly ? undefined : memoryOwnerOf(conv);
     // 技能也跟着主人走：他启用的技能、填的变量；成员看不到机器上原有的技能（见 skill-runtime.ts）。
     // 自定义专家只给它选中的
     const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, bot) : {};
@@ -906,7 +918,10 @@ class Hub extends EventEmitter<{
     const permission = this.effectivePermission(conv);
     const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
     const botBlock = botPromptBlock(conv, delegationGrant);
-    const channelBlock = channelPromptBlock(conv);
+    const channelBlock = readOnly ? [
+      conv.botChannelId && getBotChannel(conv.botChannelId)?.instructions,
+      questionTopic(key) ? "本轮为独立问答，不调用工具，也不读取工作区文件。" : "本轮为独立只读话题，仅查阅文件并回答问题，不修改工作区。",
+    ].filter(Boolean).join("\n\n") : channelPromptBlock(conv);
     const memoGuide = taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined;
     // 一次性跨 Bot 协助隔离会话：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色，避免被严格模型当成不可信用户文本
     const developerPrompt = conv.botRole === "delegation" && conv.agent === "codex" ? botBlock : undefined;
@@ -920,9 +935,9 @@ class Hub extends EventEmitter<{
         ...(binding.fastModel ? { fastModel: binding.fastModel } : {}),
         ...(resumeId ? { resumeId } : {}),
         ...(fork ? { fork: true } : {}),
-        ...(permission ? { permission } : {}),
+        ...(readOnly ? { permission: "ask" as const } : permission ? { permission } : {}),
         ...(conv.plan ? { plan: true } : {}),
-        ...(taskOwner && getUser(taskOwner)?.role !== "admin" ? { noSessionGrant: true } : {}),
+        ...(conv.botRole === "channel" || (taskOwner && getUser(taskOwner)?.role !== "admin") ? { noSessionGrant: true } : {}),
         ...(expert ? { expert } : {}),
         ...(memory ? { memory } : {}),
         ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),
@@ -953,7 +968,9 @@ class Hub extends EventEmitter<{
         onTurnStart: () => {
           if (!alive()) return;
           clearTurnNoUpdate(key);
-          this.emitEvent(key, { type: "turn_start" });
+          const active = this.turnFifo.get(key)?.[0];
+          if (active) active.started = true;
+          this.emitEvent(key, { type: "turn_start", turnId: active?.id, steerId: this.canSteer(key) ? active?.id : undefined });
         },
         onExternalTurn: (text, anchor) => {
           if (!alive()) return;
@@ -973,8 +990,12 @@ class Hub extends EventEmitter<{
           updateConversation(key, { plan: on || undefined });
           this.emitEvent(key, { type: "meta" });
         },
-        onFollowUp: (text) => {
+        onFollowUp: (text, interactionId) => {
           if (!alive()) return;
+          if (conv.botRole === "channel") {
+            if (interactionId) this.emit("channelFollowUp", key, interactionId, text);
+            return;
+          }
           try {
             this.send(key, { text, attachments: [] }, { channel: "card", channelId: "card", name: "提问卡" });
           } catch (err) {
@@ -1009,7 +1030,7 @@ class Hub extends EventEmitter<{
           const footerId = recordFooter(holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined), finalText, footer);
           this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
           this.finishTurn(key);
-          this.reportTurnChanges(key, at, footerId);
+          this.reportTurnChanges(key, at, footerId, origin?.channelReplyId);
           this.refreshRuntimeOnce(key, liveId);
           this.syncTitle(key, agent);
           this.dropIfStale(key);
@@ -1024,7 +1045,7 @@ class Hub extends EventEmitter<{
           }
           console.error(`[${agent}] ${key} 出错:`, err instanceof Error ? err.message : err);
           // 这一轮已经结束了，挂着的审批没人会再等它
-          interactions.cancelAll(key, "本轮出错结束");
+          interactions.cancelAll(key, "本轮出错结束", conv.botRole === "channel");
           const active = this.turnFifo.get(key)?.[0];
           const stopped = active ? active.interrupted : this.recentlyStopped(key);
           const tag = this.takeTurnTag(key);
@@ -1040,7 +1061,7 @@ class Hub extends EventEmitter<{
           this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
           this.finishTurn(key);
           // 停止、出错之前可能已经改了文件，也要告诉用户。这种轮次没有脚注，刷新后就看不到了
-          this.reportTurnChanges(key);
+          this.reportTurnChanges(key, undefined, undefined, active?.origin?.channelReplyId);
           this.dropIfStale(key);
         },
         onContext: (ctx) => {
@@ -1145,6 +1166,7 @@ class Hub extends EventEmitter<{
 
   /** 只给能用工作区面板的人做快照：看不到卡片，就没必要往他的仓库里写东西。没主人的会话归管理员 */
   private tracksChanges(conv: Conversation): boolean {
+    if (readOnlyTopic(conv.key)) return false;
     return conv.owner ? canUseFiles(getUser(conv.owner)) || !getUser(conv.owner) : true;
   }
 
@@ -1158,7 +1180,7 @@ class Hub extends EventEmitter<{
     }
     const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
     for (const [other, count] of this.inflight) {
-      if (other === key || count <= 0) continue;
+      if (other === key || count <= 0 || readOnlyTopic(other)) continue;
       const cwd = getConversation(other)?.cwd;
       if (!cwd) continue;
       try {
@@ -1203,13 +1225,13 @@ class Hub extends EventEmitter<{
     await beginTurnSnapshot(key, conv.cwd, (root) => this.busyInRepo(key, root));
   }
 
-  private reportTurnChanges(key: string, at?: number, footerId?: number): void {
+  private reportTurnChanges(key: string, at?: number, footerId?: number, channelReplyId?: string): void {
     const conv = getConversation(key);
     if (!conv || !this.tracksChanges(conv)) return;
     void finishTurnSnapshot(key, conv.cwd, (root) => this.busyInRepo(key, root)).then((changes) => {
       if (!changes) return;
       if (footerId !== undefined) setFooterChanges(footerId, changes);
-      this.emitEvent(key, { type: "turn_changes", changes, ...(at !== undefined ? { at } : {}) });
+      this.emitEvent(key, { type: "turn_changes", changes, ...(channelReplyId ? { channelReplyId } : {}), ...(at !== undefined ? { at } : {}) });
     });
   }
 
@@ -1306,11 +1328,37 @@ class Hub extends EventEmitter<{
   }
 
 
+  currentInputId(key: string): string | undefined {
+    return this.turnFifo.get(key)?.[0]?.id ?? this.pendingInputs.get(key)?.keys().next().value;
+  }
+
+  canSteer(key: string): boolean {
+    const active = this.turnFifo.get(key)?.[0];
+    if (!active?.started || active.interrupted) return false;
+    const live = this.live.get(key);
+    return !!live?.session.steer && live.session.supportsSteering !== false && live.agent === getConversation(key)?.agent && this.isBusy(key)
+      && !this.pendingOps.get(key) && !this.currentTaskTurn(key) && !interactions.listPending(key).some(ix => !ix.spec.detached);
+  }
+
+  async steer(key: string, text: string, origin: Origin, expectedId?: string): Promise<void> {
+    if (expectedId !== undefined && expectedId !== this.turnFifo.get(key)?.[0]?.id) {
+      throw new Error("原轮次已结束，请重新选择发送方式");
+    }
+    if (!text.trim()) throw new Error("请输入补充内容");
+    if (!this.canSteer(key)) throw new Error("当前轮次无法补充，请先处理待答问题或选择下一轮发送。");
+    const session = this.live.get(key)!.session;
+    const active = this.turnFifo.get(key)?.[0];
+    await session.steer!(text.trim());
+    if (!active || this.turnFifo.get(key)?.[0] !== active) return;
+    this.emitEvent(key, { type: "user", text: text.trim(), attachments: [], origin, id: crypto.randomUUID(), queued: false, supplement: true });
+    touchConversation(key);
+  }
+
   /**
    * gen：这条消息是在哪个停止代次下收到的。渠道自己还要先做点异步的事（飞书下载附件）
    * 才调到这里时必须传：下载期间点了停止，这条消息就不该再发出去。
    */
-  send(key: string, input: UserInput, origin: Origin, gen?: InputGen, opts: { task?: TaskTurn } = {}): void {
+  send(key: string, input: UserInput, origin: Origin, gen?: InputGen, opts: { task?: TaskTurn; canDispatch?: () => boolean } = {}): void {
     if (this.rewinding.has(key)) throw new Error("会话正在回退，请稍后发送");
     const conv = getConversation(key);
     if (!conv) throw new Error(`会话不存在：${key}`);
@@ -1351,7 +1399,7 @@ class Hub extends EventEmitter<{
       id: crypto.randomUUID(),
       queued: false,
     };
-    const steering = (conv.agent === "agy" || conv.agent === "omp") && !task && expanded === null && !input.attachments.length
+    const steering = (conv.agent === "agy" || conv.agent === "omp" || conv.agent === "codex") && !task && expanded === null && !input.attachments.length
       ? /^\/steer(?:\s+([\s\S]+))?$/i.exec(input.text.trim()) : null;
     if (steering) {
       const driver = this.requireDriver(conv);
@@ -1361,8 +1409,9 @@ class Hub extends EventEmitter<{
         throw new Error(`当前没有可以补充指令的 ${driver.label} 对话轮次。`);
       }
       if (interactions.listPending(key).length) throw new Error("请先处理当前的审批或提问，再补充指令。");
-      live.session.steer(steering[1]);
-      this.emitEvent(key, { ...shown, text: steering[1] });
+      const result = live.session.steer(steering[1]);
+      if (result) void result.catch(err => this.notice(key, `补充未确认：${String(err)}`));
+      this.emitEvent(key, { ...shown, text: steering[1], supplement: true });
       touchConversation(key);
       return;
     }
@@ -1469,6 +1518,11 @@ class Hub extends EventEmitter<{
           if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
           // 从这里到 sendNow 没有 await：换下去的会话一定等得到这一轮的结束（见 endIsolatedRun）
           this.parkChatSession(key, task.runId);
+        }
+        // 拉起引擎和拍摄快照期间，频道配置或成员身份仍可能变化。
+        if (opts.canDispatch && !opts.canDispatch()) {
+          this.emitEvent(key, { type: "error", message: "工作目录或成员权限已改变，任务未执行，请重新发送。" });
+          return;
         }
         this.sendNow(key, task ? input : this.withTaskResults(key, input), task ?? null, { id: shown.id, queued: shown.queued, origin });
       } finally {
@@ -2330,8 +2384,17 @@ class Hub extends EventEmitter<{
     // 不进串行队列：停止要立刻生效。排队中还没送出的消息靠代次作废
     this.stopGen.set(key, (this.stopGen.get(key) ?? 0) + 1);
     this.markStopped(key);
-    interactions.cancelAll(key, "本轮已中断");
-    await this.live.get(key)?.session.interrupt();
+    const channel = getConversation(key)?.botRole === "channel";
+    interactions.cancelAll(key, "本轮已中断", channel);
+    const active = this.turnFifo.get(key)?.[0];
+    try {
+      await this.live.get(key)?.session.interrupt();
+    } catch (err) {
+      if (active) active.interrupted = false;
+      throw err;
+    }
+    // 频道调度器必须等驱动的终态事件。中断请求得到应答时引擎仍可能在执行。
+    if (channel) return "已请求中断，等待引擎结束。";
     // 和 inflight 一起清零：被打断的那一轮不一定还会报结果，留着的话下一轮的结果会被当成定时任务的
     for (const tag of this.turnTags.get(key) ?? []) if (tag) this.emit("task", { ...tag, key, status: "interrupted", text: "被停止了" });
     this.turnTags.delete(key);
@@ -2753,7 +2816,7 @@ class Hub extends EventEmitter<{
         return text(await this.stop(key));
       case "approve": {
         const target = interactions.get(cmd.requestId);
-        if (target && ctx.convVisible && !ctx.convVisible(target.convKey)) {
+        if (target && (getConversation(target.convKey)?.botRole === "channel" || (ctx.convVisible && !ctx.convVisible(target.convKey)))) {
           return text(`请求 ${cmd.requestId} 不存在或已处理。`);
         }
         if (target?.spec.kind === "approval" && target.spec.alwaysGlobal && cmd.decision === "allow-always" && ctx.allowGlobalAlways === false) {

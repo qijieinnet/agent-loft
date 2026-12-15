@@ -27,6 +27,7 @@ import {
   type BotChannelMessage,
   type BotChannelTask,
 } from "../../core/bot-channels.js";
+import { canHandleInteraction, channelSchedule } from "../../core/bot-channel-orchestrator.js";
 import { triggerEvents } from "../../core/bot-triggers.js";
 import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { skillEvents } from "../../core/skills.js";
@@ -382,7 +383,7 @@ function broadcastRealtime({ key, ev }: { key: string; ev: RealtimeEvent }): voi
 }
 
 function broadcastInteraction(i: Interaction): void {
-  for (const client of clients) if (canSeeKey(client.user, i.convKey)) send(client, { t: "ix", interaction: i });
+  for (const client of clients) if (canSeeKey(client.user, i.convKey) && canHandleInteraction(client.user.id, i)) send(client, { t: "ix", interaction: i });
 }
 
 /** 某人的定时任务变了（增删改、跑完一次）：只告诉他自己开着的页面，页面自己去重新拉 */
@@ -511,15 +512,15 @@ type Notice = { title: string; body: string; tag: string };
  *     （它知道自己是不是正看着这条会话）。普通网页忽略。
  *   - Web Push：只在没有页面正看着这条会话时推，并跳过应用正在前台的设备。
  */
-function deliverNotice(key: string, notice: Notice): void {
+function deliverNotice(key: string, notice: Notice, ix?: Interaction): void {
   const target = resolveNoticeTarget(key);
-  for (const client of clients) if (canSeeKey(client.user, key)) send(client, { t: "notice", key: target.key, ...notice });
+  for (const client of clients) if (canSeeKey(client.user, key) && (!ix || canHandleInteraction(client.user.id, ix))) send(client, { t: "notice", key: target.key, ...notice });
   if (!hasSubscriptions() || watching(target.key)) return;
   // 只推给这条会话的主人（没记主人的订阅算迁移出来的那个管理员的）
   const legacy = legacyOwnerId();
   void pushToAll({ ...notice, url: target.url }, (owner) => {
     const u = getUser(owner ?? legacy);
-    return !!u && !u.disabled && canSeeKey(u, key);
+    return !!u && !u.disabled && canSeeKey(u, key) && (!ix || canHandleInteraction(u.id, ix));
   }, (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy));
 }
 
@@ -556,7 +557,7 @@ function pushInteraction(i: Interaction): void {
     i.spec.kind === "approval"
       ? { title: `${name} · 需要授权`, body: plainPreview(i.spec.title) }
       : { title: `${name} · 有问题要你回答`, body: plainPreview(i.spec.questions[0]?.question ?? i.spec.title) };
-  deliverNotice(i.convKey, { ...payload, tag: `ix:${i.id}` });
+  deliverNotice(i.convKey, { ...payload, tag: `ix:${i.id}` }, i);
 }
 
 const BY = "已在 Web 处理";
@@ -601,7 +602,7 @@ function handleClientMessage(client: Client, raw: string): void {
           events: events ?? [],
           seq: hub.currentSeq(),
           busy: hub.isBusyForDisplay(key),
-          pending: interactions.listPending(key),
+          pending: interactions.listPending(key).filter(i => canHandleInteraction(user.id, i)),
         });
         return ack(true);
       }
@@ -644,8 +645,18 @@ function handleClientMessage(client: Client, raw: string): void {
       }
 
       case "send": {
-        if (!getConversation(key) || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
+        const conversation = getConversation(key);
+        if (!conversation || conversation.botRole === "channel" || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
         const text = typeof msg.text === "string" ? msg.text : "";
+        if (msg.mode === "steer") {
+          if (conversation.botRole === "shared" || (Array.isArray(msg.uploads) && msg.uploads.length)) {
+            return ack(false, { error: "仅支持私聊纯文本补充" });
+          }
+          if (typeof msg.steerId !== "string" || !msg.steerId) return ack(false, { error: "缺少补充目标" });
+          void hub.steer(key, text, { channel: "web", channelId: "web", name: user.name }, msg.steerId)
+            .then(() => ack(true), err => ack(false, { error: String(err) }));
+          return;
+        }
         const attachments = takeUploads(key, msg.uploads);
         if (!text.trim() && attachments.length === 0) return ack(false, { error: "空消息" });
         // 和飞书一致：整条消息是 agent-loft 命令就由 hub 执行，结果随 ack 回给发命令的这个页面，
@@ -679,7 +690,8 @@ function handleClientMessage(client: Client, raw: string): void {
       case "rt": {
         // 实时语音对话：服务器自己和 OpenAI 建 WebRTC，声音在这条 WebSocket 上中转（二进制帧，24kHz 16 位 PCM）。
         // start 等连上了才 ack；stop 挂断
-        if (!getConversation(key) || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
+        const conversation = getConversation(key);
+        if (!conversation || conversation.botRole === "channel" || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
         if (msg.op === "start") {
           endRelay(client, false);
           const rt: NonNullable<Client["rt"]> = { key };
@@ -729,7 +741,7 @@ function handleClientMessage(client: Client, raw: string): void {
       case "ix": {
         const id = String(msg.id ?? "");
         const target = interactions.get(id);
-        if (!target || !canSeeKey(user, target.convKey)) return ack(false, { error: "请求已失效" });
+        if (!target || !canSeeKey(user, target.convKey) || !canHandleInteraction(user.id, target)) return ack(false, { error: "请求已失效" });
         let ok = false;
         let error: string | undefined;
         switch (msg.op) {
@@ -850,7 +862,7 @@ export async function startWeb(): Promise<void> {
         });
         // 首次 bootstrap 到连接建立之间也可能有授权发起或结算。只发可见请求的 ID 供页面核对。
         const approvalIds = interactions.listPending()
-          .filter((i) => i.spec.kind === "approval" && canSeeKey(user, i.convKey))
+          .filter((i) => i.spec.kind === "approval" && canSeeKey(user, i.convKey) && canHandleInteraction(user.id, i))
           .map((i) => i.id);
         send(client, { t: "hello", seq: hub.currentSeq(), epoch: EPOCH, version: RUNNING_VERSION, approvalIds });
       });
@@ -922,6 +934,15 @@ export async function startWeb(): Promise<void> {
       }
     }
   };
+  const broadcastSchedule = (channelId: string) => {
+    const allowed = new Set(channelUserIds(channelId));
+    const schedule = channelSchedule(channelId);
+    for (const client of clients) {
+      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+        send(client, { t: "ch-schedule", channelId, schedule });
+      }
+    }
+  };
   const broadcastChannelTask = (channelId: string, task: BotChannelTask) => {
     const allowed = new Set(channelUserIds(channelId));
     for (const client of clients) {
@@ -934,6 +955,7 @@ export async function startWeb(): Promise<void> {
     const allowed = new Set(channelUserIds(channelId));
     for (const client of clients) {
       if (!allowed.has(client.user.id)) continue;
+      if (!canHandleInteraction(client.user.id, interaction as Interaction)) continue;
       if (client.channelSubs.has(channelId)) send(client, { t: "ch-ix", channelId, interaction });
       send(client, { t: "channels", channelId });
     }
@@ -950,6 +972,7 @@ export async function startWeb(): Promise<void> {
   botChannelEvents.on("message", broadcastChannelMsg);
   botChannelEvents.on("delta", broadcastChannelDelta);
   botChannelEvents.on("step", broadcastChannelStep);
+  botChannelEvents.on("schedule", broadcastSchedule);
   botChannelEvents.on("task", broadcastChannelTask);
   botChannelEvents.on("interaction", broadcastChannelInteraction);
   botChannelEvents.on("messageDeleted", broadcastChannelMsgDeleted);
@@ -985,6 +1008,7 @@ export async function startWeb(): Promise<void> {
     botChannelEvents.off("message", broadcastChannelMsg);
     botChannelEvents.off("delta", broadcastChannelDelta);
     botChannelEvents.off("step", broadcastChannelStep);
+    botChannelEvents.off("schedule", broadcastSchedule);
     botChannelEvents.off("task", broadcastChannelTask);
     botChannelEvents.off("interaction", broadcastChannelInteraction);
     botChannelEvents.off("messageDeleted", broadcastChannelMsgDeleted);

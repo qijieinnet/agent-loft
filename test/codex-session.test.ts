@@ -209,6 +209,59 @@ test("备忘录 MCP 写入走审批，未挂载备忘录的会话直接拒绝", 
   }
 });
 
+test("Codex 频道独立问答关闭项目 MCP 和文件工具，只读话题只恢复读取能力", async () => {
+  for (const access of ["web", "read"] as const) {
+    calls.length = 0;
+    const { session } = makeSession({ expert: { ...expert(), id: "channel-readonly", mcp: {}, access } });
+    session.send({ text: "提问", attachments: [] });
+    await tick();
+    const read = take("config/read");
+    assert.equal(read.params.cwd, "/tmp");
+    read.resolve({ config: { mcp_servers: { project: {} } } });
+    await tick();
+    const start = take("thread/start");
+    const config = start.params.config;
+    assert.equal(start.params.sandbox, "read-only");
+    assert.equal(config["mcp_servers.project.enabled"], false);
+    assert.equal(config["features.multi_agent_v2"], false);
+    assert.equal(config["features.shell_tool"], access === "read");
+    assert.equal(config.include_apply_patch_tool, false);
+    assert.equal(config.project_doc_max_bytes, 0);
+    assert.equal(config.web_search, "disabled");
+    assert.deepEqual(await session.handleServerRequest("item/commandExecution/requestApproval", {}), { decision: "decline" });
+    await session.dispose();
+    start.reject(new Error("disposed"));
+    await tick();
+  }
+});
+
+test("Codex 补充绑定原轮次，不创建新轮，未确认时不自动重发", async () => {
+  calls.length = 0;
+  const { session } = makeSession();
+  try {
+    await assert.rejects(session.steer("太早"), /没有可补充/);
+    session.send({ text: "运行中", attachments: [] });
+    const { threadId, turnId } = await startTurn();
+    const sent = session.steer("只查最近七天");
+    const rpc = take("turn/steer");
+    assert.deepEqual(rpc.params, {
+      threadId, expectedTurnId: turnId, input: [{ type: "text", text: "只查最近七天", text_elements: [] }],
+    });
+    rpc.resolve({ turnId });
+    await sent;
+    const late = session.steer("不改文件");
+    take("turn/steer").resolve({ turnId: "different" });
+    await assert.rejects(late, /未确认/);
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+    assert.ok(!calls.some(c => c.method === "turn/start" || c.method === "turn/interrupt"));
+  } finally {
+    const disposing = session.dispose();
+    await tick();
+    take("thread/unsubscribe").resolve({});
+    await disposing;
+  }
+});
+
 let threadN = 0;
 async function startTurn(threadId?: string): Promise<{ threadId: string; turnId: string }> {
   await tick();

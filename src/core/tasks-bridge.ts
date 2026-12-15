@@ -32,7 +32,8 @@ import {
   getChannelMessage,
   listBotChannelsForUser,
   listChannelMemories,
-  listChannelMessages,
+  listChannelContext,
+  channelContextVisible,
   readChannelNotebook,
   updateChannelNotebook,
 } from "./bot-channels.js";
@@ -457,15 +458,16 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     if (!ch || ch.archivedAt) return fail("当前频道不存在或已归档。");
 
     if (tool === "channel_history") {
+      const topicId = conv.key.split(":topic:")[1];
       const msgId = typeof args.message_id === "string" ? args.message_id.trim() : "";
       if (msgId) {
         const m = getChannelMessage(msgId);
-        if (!m || m.channelId !== chId) return fail("找不到指定的频道消息。");
+        if (!m || m.channelId !== chId || !channelContextVisible(m, topicId)) return fail("找不到指定的频道消息。");
         return { text: `[#${m.seq} | ${m.id} | ${m.authorName} (${m.authorKind})]\n${m.text}` };
       }
       const beforeSeq = typeof args.before_seq === "number" && Number.isFinite(args.before_seq) ? Math.floor(args.before_seq) : undefined;
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
-      const msgs = listChannelMessages(chId, { ...(beforeSeq ? { beforeSeq } : {}), limit });
+      const msgs = listChannelContext(chId, { topicId, beforeSeq, limit });
       if (!msgs.length) return { text: "没有更早的频道消息了。" };
       return {
         text: msgs

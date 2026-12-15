@@ -5,9 +5,14 @@
 //   - Hub 事件桥接：把底层各 Bot Conversation 的流式输出、思考步骤、结果、报错与审批卡实时映射回统一频道时间线；
 //   - 频道内协作执行：channel_assign / channel_transfer / channel_reply / send_to_channel / 频道定时任务执行与上下文压缩。
 import crypto from "node:crypto";
-import path from "node:path";
+import { conflictKey, resourceKey } from "./channel-resources.js";
 import {
   advanceChannelBotCursor,
+  channelContextVisible,
+  ensureChannelBotConversation,
+  questionTopic,
+  readOnlyTopic,
+  topicConvKey,
   appendChannelMessage,
   applyChannelCompaction,
   botChannelEvents,
@@ -22,7 +27,7 @@ import {
   getChannelMessage,
   latestChannelSeq,
   listChannelBots,
-  listChannelMessages,
+  listChannelContext,
   markChannelRead,
   updateChannelMessage,
   updateChannelTask,
@@ -33,7 +38,6 @@ import {
   type BotChannelTask,
 } from "./bot-channels.js";
 import { botUnavailableReason, getBot, type Bot } from "./bots.js";
-import { getExpert, isBuiltin } from "./experts.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { interactions, type Interaction } from "./interactions.js";
 import { getConversation } from "./store.js";
@@ -56,6 +60,9 @@ type RunWaiter = {
 };
 
 type ActiveRun = {
+  actorId?: string;
+  userMessageId?: string;
+  topicId?: string;
   channelId: string;
   botId: string;
   convKey: string;
@@ -76,13 +83,15 @@ type ActiveRun = {
   releaseLocks: () => void;
   /** 插队等待底层 hub.stop 完成时暂缓释放锁，避免新消息抢跑被 stop 清掉 */
   holdRelease?: boolean;
-  /** 标记本轮是被用户「打断并发送」主动中止的 */
-  interruptedByJump?: boolean;
+  /** 已请求停止，在引擎终态前禁止补充和重复打断。 */
+  stopping?: boolean;
   /** 本轮是否已收到过底层 busy/turn_start（防止旧轮次尾声的 state(busy=false) 误杀新轮次） */
   seenTurnActivity?: boolean;
+  inputId?: string;
 };
 
 type QueuedDispatch = {
+  actorId?: string;
   id: string;
   channelId: string;
   botId: string;
@@ -90,6 +99,8 @@ type QueuedDispatch = {
   userMessageId?: string;
   task?: BotChannelTask;
   resourceKeys: string[];
+  refresh: () => string[] | undefined;
+  ancestors: Reservation[];
   start: (releaseLocks: () => void, heldKeys: string[]) => void;
   cancel: (reason: string) => void;
 };
@@ -100,8 +111,8 @@ const activeRuns = new Map<string, ActiveRun>();
 const lastCompletedMsgByConv = new Map<string, string>();
 /** rootTaskId -> 已经发生的 channel_reply 次数（上限 2 次防死循环） */
 const rootReplyCounts = new Map<string, number>();
-/** 当前被占用中的资源锁：resourceKey -> 持有者 convKey */
-const heldResources = new Map<string, string>();
+/** convKey -> 本轮持有的资源 */
+const heldResources = new Map<string, Reservation>();
 /** 显式等待调度队列（支持按 Bot / 共享目录串行、无冲突并行、插队与撤销） */
 const pendingQueue: QueuedDispatch[] = [];
 
@@ -128,74 +139,74 @@ function notifyMirrors(channelId: string, msg: BotChannelMessage): void {
 
 // ---------- 资源串行锁与显式调度队列 ----------
 
-function normalizeResourceKey(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.toLowerCase() === "none") return "";
-  if (trimmed.toLowerCase() === "browser") return "browser";
-  if (trimmed.toLowerCase().startsWith("workspace:")) {
-    const p = trimmed.slice("workspace:".length).trim();
-    return p ? `workspace:${path.resolve(p)}` : "";
-  }
-  if (trimmed.toLowerCase().startsWith("conv:")) {
-    const k = trimmed.slice("conv:".length).trim();
-    return k ? `conv:${k}` : "";
-  }
-  return trimmed.toLowerCase();
-}
-
-function defaultResourcesForBot(channel: BotChannel, bot: Bot): string[] {
-  const ex = isBuiltin(bot.expertId) ? undefined : getExpert(bot.expertId);
-  const canWrite = !ex || ex.access === "edit" || ex.access === "exec";
-  if (!canWrite) return [];
-  const dir = channel.cwd || channel.folders[0];
-  return dir ? [`workspace:${dir}`] : [];
-}
-
-/** 计算派发所需锁：始终包含 conv:<convKey> 防止同 Bot 并发串流；嵌套同步派单可借用父轮次的共享目录锁防死锁 */
-function computeResourceKeys(params: {
+// 只有引擎强制只读的话题才能共享读锁。派单附加资源不能降低默认权限所需的锁。
+function computeResourceKeys({ channel, convKey, explicitResources = [] }: {
   channel: BotChannel;
-  bot: Bot;
   convKey: string;
   explicitResources?: string[];
-  callerConvKey?: string;
-  wait?: boolean;
 }): string[] {
-  const { channel, bot, convKey, explicitResources, callerConvKey, wait } = params;
-  const raw = [
-    `conv:${convKey}`,
-    ...(explicitResources?.length ? explicitResources : defaultResourcesForBot(channel, bot)),
-  ];
-  const keys = [...new Set(raw.map(normalizeResourceKey).filter(Boolean))].sort();
-  if (callerConvKey && wait) {
-    const callerRun = activeRuns.get(callerConvKey);
-    if (callerRun) {
-      const callerHeld = new Set(callerRun.resourceKeys);
-      return keys.filter((k) => k === `conv:${convKey}` || !callerHeld.has(k));
-    }
-  }
-  return keys;
+  const dirs = questionTopic(convKey) ? [] : [channel.cwd, ...channel.folders].filter(Boolean);
+  const prefix = readOnlyTopic(convKey) ? "read:" : "workspace:";
+  const extra = explicitResources.map(resourceKey).filter(k => k && !k.startsWith("conv:"));
+  return [...new Set([`conv:${convKey}`, ...dirs.map(d => resourceKey(prefix + d)), ...extra])].sort();
 }
 
-function canAcquireKeysNow(keys: string[], beforeIndex = pendingQueue.length): boolean {
-  for (const k of keys) {
-    if (heldResources.has(k)) return false;
+// 每个子任务独立登记全部锁。只允许跳过正在同步等待自己的祖先，不豁免兄弟任务。
+type Reservation = { keys: string[]; botId: string; ancestors: Reservation[] };
+const MAX_PARALLEL_PER_BOT = 4;
+
+function waitingFor(keys: string[], botId: string, before = pendingQueue.length, ancestors: Reservation[] = []): string | undefined {
+  let count = 0;
+  for (const reservation of heldResources.values()) {
+    const conflict = conflictKey(keys, reservation.keys);
+    if (conflict && ancestors.includes(reservation) && !keys.some(k => k.startsWith("conv:") && reservation.keys.includes(k))) continue;
+    if (conflict) return conflict.startsWith("conv:") ? "等待当前回复"
+      : conflict === "browser" ? "等待浏览器" : "等待共享资源";
+    if (reservation.botId === botId) count++;
   }
-  for (let i = 0; i < beforeIndex; i++) {
-    const q = pendingQueue[i]!;
-    if (q.resourceKeys.some((k) => keys.includes(k))) return false;
+  if (count >= MAX_PARALLEL_PER_BOT) return "等待 Bot 并发名额";
+  for (let i = 0; i < before; i++) {
+    const earlier = pendingQueue[i]!;
+    if (!conflictKey(keys, earlier.resourceKeys)) continue;
+    // 更早的任务本身等待父任务持有的锁时，允许子任务先完成，避免互相等待。
+    if (ancestors.some(a => [...heldResources.values()].includes(a) && conflictKey(a.keys, earlier.resourceKeys))) continue;
+    return "等待前面的任务";
   }
-  return true;
+  return undefined;
 }
 
-function createReleaseFn(keys: string[], ownerConvKey: string): () => void {
+function publishSchedule(channelId: string): void {
+  botChannelEvents.emit("schedule", channelId);
+}
+
+export function channelSchedule(channelId: string) {
+  const queued = pendingQueue.flatMap((q, index) => {
+    if (q.channelId !== channelId || !q.task || !q.userMessageId) return [];
+    const reason = waitingFor(q.resourceKeys, q.botId, index, q.ancestors);
+    const blockers = [...heldResources].filter(([, held]) => conflictKey(q.resourceKeys, held.keys));
+    const mayJump = blockers.length > 0 && blockers.every(([key]) => {
+      const run = activeRuns.get(key);
+      return run?.channelId === channelId && run.actorId === q.actorId && !run.stopping;
+    });
+    const blockerIds = mayJump ? blockers.map(([key]) => activeRuns.get(key)!.messageId).sort() : [];
+    return [{ blockerIds, taskId: q.task.id, messageId: q.userMessageId, botId: q.botId, actorId: q.actorId,
+      state: "queued", reason: reason === "等待共享资源" ? "等待共享目录或资源" : reason ?? "即将开始", mayJump }];
+  });
+  const running = [...activeRuns.values()].flatMap(r => {
+    if (r.channelId !== channelId || !r.taskId || !r.userMessageId) return [];
+    return [{ taskId: r.taskId, messageId: r.userMessageId, botId: r.botId, actorId: r.actorId,
+      state: "running", stopping: !!r.stopping, replyId: r.messageId,
+      canSteer: !!r.inputId && r.inputId === hub.currentInputId(r.convKey) && hub.canSteer(r.convKey) && !r.stopping }];
+  });
+  return [...running, ...queued];
+}
+
+function createReleaseFn(ownerConvKey: string): () => void {
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    for (const k of keys) {
-      if (heldResources.get(k) === ownerConvKey) heldResources.delete(k);
-    }
-    // 延后到微任务再唤醒下一项，确保 hub.onResult/onError 完整执行完 setInflight(0) 和 reportTurnChanges
+    heldResources.delete(ownerConvKey);
     queueMicrotask(() => pumpQueue());
   };
 }
@@ -204,36 +215,34 @@ let pumping = false;
 function pumpQueue(): void {
   if (pumping) return;
   pumping = true;
+  const affected = new Set(pendingQueue.map(q => q.channelId));
   try {
-    let progressed = true;
-    while (progressed) {
-      progressed = false;
-      const blocked = new Set<string>(heldResources.keys());
-      for (let i = 0; i < pendingQueue.length; i++) {
-        const item = pendingQueue[i]!;
-        const conflict = item.resourceKeys.some((k) => blocked.has(k));
-        if (!conflict) {
-          pendingQueue.splice(i, 1);
-          for (const k of item.resourceKeys) {
-            heldResources.set(k, item.convKey);
-            blocked.add(k);
-          }
-          const release = createReleaseFn(item.resourceKeys, item.convKey);
-          try {
-            item.start(release, item.resourceKeys);
-          } catch (err) {
-            release();
-            item.cancel("启动排队任务失败");
-            console.error(`[bot-channels] 启动排队任务失败 (${item.botId}):`, err);
-          }
-          progressed = true;
-          break;
-        }
-        for (const k of item.resourceKeys) blocked.add(k);
+    // 工作目录、成员资格都可能在排队期间变化。按实际启动配置重新仲裁。
+    for (const item of [...pendingQueue]) {
+      const keys = item.refresh();
+      if (keys) item.resourceKeys = keys;
+      else {
+        pendingQueue.splice(pendingQueue.indexOf(item), 1);
+        item.cancel("成员或频道已不可用");
+      }
+    }
+    for (;;) {
+      const index = pendingQueue.findIndex((q, i) => !waitingFor(q.resourceKeys, q.botId, i, q.ancestors));
+      if (index < 0) break;
+      const item = pendingQueue.splice(index, 1)[0]!;
+      heldResources.set(item.convKey, { keys: item.resourceKeys, botId: item.botId, ancestors: item.ancestors });
+      const release = createReleaseFn(item.convKey);
+      try {
+        item.start(release, item.resourceKeys);
+      } catch (err) {
+        release();
+        item.cancel("启动排队任务失败");
+        console.error(`[bot-channels] 启动排队任务失败 (${item.botId}):`, err);
       }
     }
   } finally {
     pumping = false;
+    for (const id of affected) publishSchedule(id);
   }
 }
 
@@ -350,14 +359,18 @@ export function buildChannelTurnPrompt(params: {
   const parts: string[] = [];
 
   // 如果频道做过上下文压缩且该 Bot 还没看到新版摘要，注入精简摘要
-  if (channel.summaryVersion > cb.summaryVersion && channel.summaryText.trim()) {
+  const topicId = triggerMsg?.topicId;
+  if (!topicId && channel.summaryVersion > cb.summaryVersion && channel.summaryText.trim()) {
     parts.push(`<channel-summary version="${channel.summaryVersion}" through_seq="${channel.summaryThroughSeq}">\n${channel.summaryText.trim()}\n</channel-summary>`);
   }
 
   // 拉取自上次 through_seq 之后（且在 reset_seq 之后）的频道增量消息（排除当前触发消息自身）
-  const sinceSeq = Math.max(cb.throughSeq, channel.resetSeq);
-  const deltaMsgs = listChannelMessages(channel.id, { afterSeq: sinceSeq, limit: DELTA_MAX_MESSAGES }).filter(
-    (m) => m.seq <= upToSeq && m.status !== "divider" && m.id !== triggerMsg?.id && m.text.trim().length > 0,
+  const recent = listChannelContext(channel.id, { topicId, beforeSeq: upToSeq + 1, limit: DELTA_MAX_MESSAGES });
+  const cursor = topicId ? recent.findLast(m => m.topicId === topicId && m.authorKind === "bot"
+    && m.authorId === cb.botId && m.status === "completed")?.seq : cb.throughSeq;
+  const sinceSeq = Math.max(cursor ?? 0, channel.resetSeq);
+  const deltaMsgs = recent.filter(
+    (m) => m.seq > sinceSeq && m.seq <= upToSeq && m.id !== triggerMsg?.id && m.text.trim().length > 0,
   );
 
   if (deltaMsgs.length > 0) {
@@ -376,7 +389,7 @@ export function buildChannelTurnPrompt(params: {
     }
   }
 
-  if (isLeadRouting && channel.autoRoute) {
+  if (!topicId && isLeadRouting && channel.autoRoute) {
     parts.push(
       `（路由提示：你是频道「${channel.name}」的负责人，本条消息未点名具体 Bot。如果其他成员明显更擅长该任务，优先用 \`channel_transfer\` 整单转交，或用 \`channel_assign\` 拆分协作后汇总；若属于你职责范围或简单问题，直接回复即可。）`,
     );
@@ -385,9 +398,9 @@ export function buildChannelTurnPrompt(params: {
 
   if (triggerMsg?.replyToId) {
     const ref = getChannelMessage(triggerMsg.replyToId);
-    if (ref?.channelId === channel.id && triggerMsg.quoteText) {
+    if (ref?.channelId === channel.id && channelContextVisible(ref, topicId) && triggerMsg.quoteText) {
       parts.push(`> 引用片段 [${ref.id} · ${ref.authorName}]：${triggerMsg.quoteText.replace(/\n/g, "\n> ")}`);
-    } else if (ref?.channelId === channel.id) {
+    } else if (ref?.channelId === channel.id && channelContextVisible(ref, topicId)) {
       parts.push(`> 引用消息 [${ref.id} · ${ref.authorName}]：${ref.text.slice(0, 400)}`);
     }
   }
@@ -410,6 +423,8 @@ async function dispatchToChannelBot(params: {
   replyToId?: string;
   collaborationNotice?: BotChannelMessage;
   userMessageId?: string;
+  actorId?: string;
+  topicId?: string;
   resources?: string[];
   callerConvKey?: string;
   chain?: string[];
@@ -433,26 +448,36 @@ async function dispatchToChannelBot(params: {
     depth = 0,
     wait = false,
   } = params;
-  const cb = getChannelBot(channel.id, botId);
+  const member = getChannelBot(channel.id, botId);
+  const topicId = params.topicId ?? collaborationNotice?.topicId;
+  const actorId = params.actorId ?? (callerConvKey ? activeRuns.get(callerConvKey)?.actorId : undefined);
   const bot = getBot(botId);
-  if (!cb || !bot || bot.archivedAt) {
+  if (!member || !bot || bot.archivedAt) {
     throw new Error(`频道成员 Bot（${botId}）不可用`);
   }
   const enabled = hub.enabledAgents().map((d) => d.id);
   const unavail = botUnavailableReason(bot, enabled);
   if (unavail) throw new Error(`Bot「${bot.name}」不可用：${unavail}`);
 
+  const cb = topicId ? { ...member, convKey: ensureChannelBotConversation(channel, bot, topicId) } : member;
   const conv = getConversation(cb.convKey);
   if (!conv) throw new Error(`频道 Bot 底层会话丢失：${cb.convKey}`);
 
-  const resourceKeys = computeResourceKeys({
-    channel,
-    bot,
-    convKey: cb.convKey,
-    ...(params.resources?.length ? { explicitResources: params.resources } : {}),
-    ...(callerConvKey ? { callerConvKey } : {}),
-    wait,
+  const parent = callerConvKey && wait ? heldResources.get(callerConvKey) : undefined;
+  const ancestors = parent ? [...parent.ancestors, parent] : [];
+  const resourcesFor = (ch: BotChannel) => computeResourceKeys({
+    channel: ch, convKey: cb.convKey, explicitResources: params.resources,
   });
+  const resourceKeys = resourcesFor(channel);
+  const refresh = () => {
+    const latest = getBotChannel(channel.id);
+    const target = getBot(botId);
+    if (!latest || latest.archivedAt || !target || target.archivedAt ||
+        !getChannelBot(channel.id, botId) || !getConversation(cb.convKey)) return;
+    if (actorId && !actorId.startsWith("fs:") && !canAccessBotChannel(getUser(actorId), channel.id)) return;
+    if (actorId?.startsWith("fs:") && (!latest.feishuChatId || latest.feishuChatId !== channel.feishuChatId)) return;
+    return resourcesFor(latest);
+  };
 
   const waiters: RunWaiter[] = [];
   let waitPromise: Promise<{ ok: boolean; text: string; messageId: string; error?: string }> | undefined;
@@ -461,6 +486,21 @@ async function dispatchToChannelBot(params: {
       const waiter: RunWaiter = {
         resolve,
         timer: setTimeout(() => {
+          // 同步子任务超时，不能在它尚未停下时让父任务恢复写入。
+          if (parent) {
+            const queued = pendingQueue.findIndex(q => q.id === queueId);
+            if (queued >= 0) {
+              pendingQueue.splice(queued, 1)[0]!.cancel("等待频道成员回复超时");
+              pumpQueue();
+              publishSchedule(channel.id);
+              return;
+            }
+            const child = activeRuns.get(cb.convKey);
+            if (child?.waiters === waiters) {
+              if (!child.stopping) void interruptRun(child).catch(err => console.error("[bot-channels] 子任务中断失败", err));
+              return;
+            }
+          }
           const idx = waiters.indexOf(waiter);
           if (idx >= 0) waiters.splice(idx, 1);
           resolve({ ok: false, text: "", messageId: "", error: "等待频道成员回复超时" });
@@ -477,7 +517,7 @@ async function dispatchToChannelBot(params: {
   const launch = (releaseLocks: () => void, heldKeys: string[]) => {
     const latestChannel = getBotChannel(channel.id) ?? channel;
     const latestBot = getBot(botId);
-    if (!latestBot || latestBot.archivedAt) {
+    if (!latestBot || latestBot.archivedAt || !getChannelBot(channel.id, botId) || !getConversation(cb.convKey)) {
       releaseLocks();
       if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "error" });
       if (task) updateChannelTask(task.id, { state: "failed", error: "成员 Bot 已不可用" });
@@ -510,23 +550,20 @@ async function dispatchToChannelBot(params: {
       ...(replyToId ? { replyToId } : {}),
       ...(task ? { taskId: task.id } : {}),
       convKey: cb.convKey,
+      topicId,
       status: "streaming",
       steps: [],
     });
     startedMessageId = placeholder.id;
     if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "completed" });
 
-    // 兜底：理论上 convKey 锁已保证无并发，若因外部直接调 hub 残留旧 run 则温柔收尾
-    const prevRun = activeRuns.get(cb.convKey);
-    if (prevRun) {
-      finalizeRun(cb.convKey, { ok: false, text: prevRun.text, error: "被新任务覆盖" });
-    }
-
+    // 同一会话由调度器串行派发。
     const run: ActiveRun = {
       channelId: latestChannel.id,
       botId: latestBot.id,
       convKey: cb.convKey,
       messageId: placeholder.id,
+      userMessageId, actorId, topicId,
       delegated: originChannel === "bot-delegate",
       ...(task ? { taskId: task.id, rootTaskId: task.rootTaskId } : {}),
       chain,
@@ -542,13 +579,20 @@ async function dispatchToChannelBot(params: {
     if (task) updateChannelTask(task.id, { ownerBotId: latestBot.id, state: "running" });
 
     // 推进该 Bot 的阅读游标
-    advanceChannelBotCursor(latestChannel.id, latestBot.id, placeholder.seq, latestChannel.summaryVersion);
+    if (!topicId) advanceChannelBotCursor(latestChannel.id, latestBot.id, placeholder.seq, latestChannel.summaryVersion);
 
     try {
+      const launchDir = getConversation(cb.convKey)?.cwd;
       hub.send(
         cb.convKey,
         { text: finalPrompt, attachments },
-        { channel: originChannel, channelId: `channel:${latestChannel.id}`, name: originName },
+        { channel: originChannel, channelId: `channel:${latestChannel.id}`, name: originName, channelReplyId: placeholder.id },
+        undefined,
+        { canDispatch: () => {
+          const current = refresh();
+          return activeRuns.get(cb.convKey) === run && launchDir === getConversation(cb.convKey)?.cwd &&
+            !!current && current.length === heldKeys.length && current.every((k, i) => k === heldKeys[i]);
+        } },
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -574,12 +618,13 @@ async function dispatchToChannelBot(params: {
 
   pendingQueue.push({
     id: queueId,
+    actorId,
     channelId: channel.id,
     botId,
     convKey: cb.convKey,
     ...(userMessageId ? { userMessageId } : {}),
     ...(task ? { task } : {}),
-    resourceKeys,
+    resourceKeys, refresh, ancestors,
     start: launch,
     cancel: cancelQueued,
   });
@@ -604,9 +649,17 @@ function finalizeRun(
 ): void {
   const run = activeRuns.get(convKey);
   if (!run) return;
+  interactions.cancelAll(convKey, "任务已结束", ix =>
+    interactionOwners.get(ix.id)?.run !== run || (outcome.ok && !run.stopping));
+  // Codex 与 AGY 在结果回调返回后同步发起计划确认卡。
+  if (outcome.ok && !run.stopping) {
+    justFinished.set(convKey, run);
+    queueMicrotask(() => { if (justFinished.get(convKey) === run) justFinished.delete(convKey); });
+  }
   activeRuns.delete(convKey);
 
-  const cancelled = !!(outcome.cancelled || run.interruptedByJump);
+  const cancelled = !!(outcome.cancelled || run.stopping);
+  if (cancelled) outcome.ok = false;
   const finalText = outcome.ok
     ? (outcome.text || run.text || "（无回复内容）")
     : cancelled
@@ -625,7 +678,7 @@ function finalizeRun(
 
   if (updated) {
     lastCompletedMsgByConv.set(convKey, updated.id);
-    advanceChannelBotCursor(run.channelId, run.botId, updated.seq);
+    if (!run.topicId) advanceChannelBotCursor(run.channelId, run.botId, updated.seq);
     if (outcome.ok && !run.delegated) notifyMirrors(run.channelId, updated);
   }
 
@@ -646,8 +699,9 @@ function finalizeRun(
     });
   }
   run.waiters.length = 0;
+  publishSchedule(run.channelId);
 
-  // 若正在插队等待 hub.stop 彻底结束，延后由 jumpChannelMessage 统一释放锁并唤醒下一项
+  // 中断应答和终态可能先后到达，等两者都收齐再释放。
   if (!run.holdRelease) {
     run.releaseLocks();
   }
@@ -664,6 +718,8 @@ export async function sendChannelMessage(params: {
   replyToId?: string;
   quoteText?: string;
   authorNameOverride?: string;
+  externalActorId?: string;
+  mode?: "queue" | "topic" | "read" | "ask";
 }): Promise<{ userMessage: BotChannelMessage; dispatchedBotIds: string[]; taskIds: string[] }> {
   const { channelId, userId, attachments = [], targetBotIds, replyToId, authorNameOverride } = params;
   const user = getUser(userId);
@@ -698,20 +754,34 @@ export async function sendChannelMessage(params: {
   }));
 
   const authorName = authorNameOverride || user?.name || userId;
+  const actorId = params.externalActorId ?? userId;
+  const reference = replyToId ? getChannelMessage(replyToId) : undefined;
+  const topicId = params.mode && params.mode !== "queue"
+    ? params.mode + "_" + crypto.randomBytes(8).toString("hex")
+    : reference?.topicId;
+  if (reference?.topicId && reference.seq <= channel.resetSeq) throw new Error("话题已经重置，请另开话题");
+  if (topicId?.startsWith("read_") || topicId?.startsWith("ask_")) {
+    for (const botId of resolved.botIds) {
+      const cb = getChannelBot(channelId, botId);
+      const agent = cb && getConversation(cb.convKey)?.agent;
+      if (agent !== "claude" && agent !== "codex") throw new Error("只读话题和独立问答目前仅支持 Claude 和 Codex，请选择支持的 Bot");
+    }
+  }
   // 先判断目标 Bot 是否都需要排队：若当前没有任意一个能立即启动，则标记用户消息为 queued（前端展示「排队中 · 打断并发送 · 撤销」）
   const canStartAnyNow = resolved.botIds.some((botId) => {
     const cb = getChannelBot(channelId, botId);
     const bot = getBot(botId);
     if (!cb || !bot || bot.archivedAt) return false;
-    const keys = computeResourceKeys({ channel, bot, convKey: cb.convKey });
-    return canAcquireKeysNow(keys);
+    const keys = computeResourceKeys({ channel, convKey: topicConvKey(cb.convKey, topicId) });
+    return !waitingFor(keys, botId);
   });
 
   const userMessage = appendChannelMessage({
     channelId,
     authorKind: "user",
-    authorId: userId,
+    authorId: actorId,
     authorName,
+    topicId,
     text,
     attachments: attachmentInfos,
     ...(replyToId ? { replyToId } : {}),
@@ -760,10 +830,12 @@ export async function sendChannelMessage(params: {
       task,
       replyToId: userMessage.id,
       userMessageId: userMessage.id,
+      actorId, topicId,
       chain: [botId],
       depth: 0,
       wait: false,
     }).catch((err) => {
+      updateChannelTask(task.id, { state: "failed", error: String(err) });
       console.error(`[bot-channels] 派发给 Bot ${botId} 失败:`, err);
       appendChannelMessage({
         channelId,
@@ -780,159 +852,163 @@ export async function sendChannelMessage(params: {
   return { userMessage: latestUserMsg, dispatchedBotIds: resolved.botIds, taskIds };
 }
 
-/** 插队（打断并发送）：停掉阻塞该排队消息的正在运行的回复，把它挪到队头立刻处理；其他排队消息继续排在后面 */
-export async function jumpChannelMessage(
-  actorId: string,
-  channelId: string,
-  messageId: string,
-): Promise<{ ok: boolean; jumped: boolean; message: string }> {
-  const actor = getUser(actorId);
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
-
-  const targets: QueuedDispatch[] = [];
-  for (let i = pendingQueue.length - 1; i >= 0; i--) {
-    const q = pendingQueue[i]!;
-    if (q.channelId === channelId && q.userMessageId === messageId) {
-      targets.unshift(q);
-      pendingQueue.splice(i, 1);
+/** Stop only after checking the owner of every affected run. Keep the lock until the driver settles. */
+async function interruptRun(run: ActiveRun): Promise<void> {
+  if (run.stopping) throw new Error("当前任务正在停止");
+  run.holdRelease = true;
+  run.stopping = true;
+  publishSchedule(run.channelId);
+  try {
+    await hub.stop(run.convKey);
+    if (activeRuns.get(run.convKey) === run && !hub.isBusy(run.convKey)) {
+      finalizeRun(run.convKey, { ok: false, text: run.text || "已停止", cancelled: true });
     }
+  } catch (err) {
+    if (activeRuns.get(run.convKey) === run) run.stopping = false;
+    throw err;
+  } finally {
+    run.holdRelease = false;
+    if (activeRuns.get(run.convKey) !== run) run.releaseLocks();
+    publishSchedule(run.channelId);
   }
-
-  if (!targets.length) {
-    const msg = getChannelMessage(messageId);
-    if (msg && msg.channelId === channelId && msg.status === "completed") {
-      return { ok: true, jumped: false, message: "这条消息已经在处理了。" };
-    }
-    throw new Error("这条消息已不在排队中");
-  }
-
-  // 挪到队列最前面，保持它们之间的相对顺序
-  pendingQueue.unshift(...targets);
-
-  // 找出所有占有目标所需资源的正在运行的轮次
-  const needed = new Set(targets.flatMap((t) => t.resourceKeys));
-  const blockerKeys = new Set<string>();
-  for (const k of needed) {
-    const holder = heldResources.get(k);
-    if (holder) blockerKeys.add(holder);
-  }
-  const blockers = [...blockerKeys].map((k) => activeRuns.get(k)).filter((r): r is ActiveRun => !!r);
-
-  // 暂缓锁释放，等底层 hub.stop 彻底收尾（避免 stop 的 setInflight(0) 清掉刚插队的新轮次）
-  for (const r of blockers) {
-    r.holdRelease = true;
-    r.interruptedByJump = true;
-  }
-
-  await Promise.all(blockers.map((r) => hub.stop(r.convKey).catch(() => {})));
-
-  for (const r of blockers) {
-    r.holdRelease = false;
-    if (activeRuns.get(r.convKey) === r) {
-      finalizeRun(r.convKey, { ok: false, text: r.text || "已打断。", error: "已打断", cancelled: true });
-    } else {
-      r.releaseLocks();
-    }
-  }
-
-  pumpQueue();
-  return { ok: true, jumped: true, message: "已打断当前回复，马上处理这条。" };
 }
 
-/** 撤销排队中的频道消息，返回原消息文本供前端回填输入框编辑 */
-export function cancelQueuedChannelMessage(
-  actorId: string,
-  channelId: string,
-  messageId: string,
-): { text: string; replyToId?: string; quoteText?: string; targetBotIds: string[] } {
-  const actor = getUser(actorId);
+function requireChannelMember(actorId: string, channelId: string) {
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
+  if (!channel || !canAccessBotChannel(getUser(actorId), channelId)) throw new Error("无权操作此频道");
+  return channel;
+}
 
-  const msg = getChannelMessage(messageId);
-  if (!msg || msg.channelId !== channelId || msg.authorKind !== "user") {
-    throw new Error("消息不存在");
-  }
-  if (channel.owner !== actorId && msg.authorId !== actorId) {
-    throw new Error("只能撤销自己发送的排队消息");
-  }
+function ownRun(actorId: string, channelId: string, taskId: string): ActiveRun {
+  requireChannelMember(actorId, channelId);
+  const run = [...activeRuns.values()].find(r => r.channelId === channelId && r.taskId === taskId);
+  if (!taskId || !run || run.stopping) throw new Error("任务已结束或正在停止");
+  if (run.actorId !== actorId) throw new Error("只能操作自己发起的任务");
+  return run;
+}
 
-  const removed: QueuedDispatch[] = [];
-  for (let i = pendingQueue.length - 1; i >= 0; i--) {
-    const q = pendingQueue[i]!;
-    if (q.channelId === channelId && q.userMessageId === messageId) {
-      removed.unshift(q);
-      pendingQueue.splice(i, 1);
+export async function stopChannelTask(actorId: string, channelId: string, taskId: string) {
+  await interruptRun(ownRun(actorId, channelId, taskId));
+}
+
+export async function steerChannelTask(actorId: string, channelId: string, taskId: string, text: string) {
+  const run = ownRun(actorId, channelId, taskId);
+  const user = getUser(actorId)!;
+  if (!run.inputId) throw new Error("当前任务尚未开始，暂时无法补充");
+  await hub.steer(run.convKey, text, { channel: "web", channelId: "channel:" + channelId, name: user.name }, run.inputId);
+  return appendChannelMessage({
+    channelId, taskId, authorKind: "user", authorId: actorId, authorName: user.name,
+    text: text.trim(), topicId: run.topicId, replyToId: run.messageId, targetBotIds: [run.botId],
+  });
+}
+
+export async function jumpChannelMessage(
+  actorId: string, channelId: string, messageId: string, taskId?: string, expectedBlockers?: string[],
+): Promise<{ ok: boolean; jumped: boolean; message: string }> {
+  requireChannelMember(actorId, channelId);
+  const targets = pendingQueue.filter(q => q.channelId === channelId && q.userMessageId === messageId &&
+    (!taskId || q.task?.id === taskId));
+  if (!targets.length) throw new Error("这条消息已不在排队中");
+  if (targets.some(q => q.actorId !== actorId)) throw new Error("只能操作自己发送的消息");
+  const blockers: ActiveRun[] = [];
+  for (const [key, held] of heldResources) {
+    if (!targets.some(q => conflictKey(q.resourceKeys, held.keys))) continue;
+    const run = activeRuns.get(key);
+    if (!run || run.stopping || run.channelId !== channelId || run.actorId !== actorId) {
+      throw new Error("不能打断其他人的任务、其他频道或正在停止的任务");
     }
+    blockers.push(run);
   }
-  if (!removed.length) {
-    throw new Error("这条消息已经开始处理，无法撤销排队");
+  const current = blockers.map(r => r.messageId).sort();
+  if (!expectedBlockers || current.length !== expectedBlockers.length || current.some((id, i) => id !== expectedBlockers[i])) {
+    throw new Error("阻塞任务已变化，请重新选择要打断的任务");
   }
-
-  for (const q of removed) {
-    if (q.task) updateChannelTask(q.task.id, { state: "cancelled", error: "已撤销排队" });
-  }
-  deleteChannelMessage(actorId, channelId, messageId);
+  if (!blockers.length) throw new Error("当前没有可以打断的任务");
+  for (const q of targets) pendingQueue.splice(pendingQueue.indexOf(q), 1);
+  pendingQueue.unshift(...targets);
+  await Promise.all(blockers.map(interruptRun));
   pumpQueue();
+  return { ok: true, jumped: true, message: blockers.some(r => activeRuns.get(r.convKey) === r) ? "等待原任务停止后优先发送" : "已打断并优先发送" };
+}
 
+/** 只删除尚未派发给任何目标的消息，保留部分已执行的时间线。 */
+export function cancelQueuedChannelMessage(actorId: string, channelId: string, messageId: string, taskId?: string) {
+  requireChannelMember(actorId, channelId);
+  const msg = getChannelMessage(messageId);
+  if (!msg || msg.channelId !== channelId || msg.authorKind !== "user") throw new Error("消息不存在");
+  if (msg.authorId !== actorId) throw new Error("只能撤销自己发送的排队消息");
+  const removed = pendingQueue.filter(q => q.channelId === channelId && q.userMessageId === messageId &&
+    (!taskId || q.task?.id === taskId));
+  if (!removed.length) throw new Error("这条消息已经开始处理，无法撤销排队");
+  for (const q of removed) {
+    pendingQueue.splice(pendingQueue.indexOf(q), 1);
+    q.cancel("已撤销排队");
+  }
+  if (msg.status === "queued" && !hasQueuedForUserMessage(messageId)) deleteChannelMessage(actorId, channelId, messageId);
+  pumpQueue();
+  publishSchedule(channelId);
   return {
     text: msg.text,
     ...(msg.replyToId ? { replyToId: msg.replyToId } : {}),
     ...(msg.quoteText ? { quoteText: msg.quoteText } : {}),
-    targetBotIds: msg.targetBotIds,
+    targetBotIds: removed.map(q => q.botId),
   };
 }
 
-export function stopChannelRuns(actorId: string, channelId: string, botId?: string): string[] {
-  const actor = getUser(actorId);
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
+/** 批量停止默认限本人。全频道停止必须由创建者显式提交。 */
+export function stopChannelRuns(actorId: string, channelId: string, botId?: string, all = false): string[] {
+  const channel = requireChannelMember(actorId, channelId);
+  if (all && channel.owner !== actorId) throw new Error("只有频道创建者可以停止全部任务");
+  const matches = (item: ActiveRun | QueuedDispatch) => item.channelId === channelId &&
+    (!botId || item.botId === botId) && (all || item.actorId === actorId);
   const stopped = new Set<string>();
-
-  // 先取消该频道（或指定 Bot）所有尚未开始的排队项
-  const cancelledItems: QueuedDispatch[] = [];
-  for (let i = pendingQueue.length - 1; i >= 0; i--) {
-    const q = pendingQueue[i]!;
-    if (q.channelId === channelId && (!botId || q.botId === botId)) {
-      pendingQueue.splice(i, 1);
-      cancelledItems.unshift(q);
-      stopped.add(q.botId);
-    }
+  for (const q of pendingQueue.filter(matches)) {
+    pendingQueue.splice(pendingQueue.indexOf(q), 1);
+    q.cancel("已手动停止");
+    stopped.add(q.botId);
   }
-  for (const q of cancelledItems) q.cancel("已手动停止");
-
-  // 再停止运行中的 Bot
-  for (const cb of listChannelBots(channelId)) {
-    if (botId && cb.botId !== botId) continue;
-    if (hub.isBusy(cb.convKey) || activeRuns.has(cb.convKey)) {
-      void hub.stop(cb.convKey);
-      finalizeRun(cb.convKey, { ok: false, text: activeRuns.get(cb.convKey)?.text || "已手动停止", error: "已停止", cancelled: true });
-      stopped.add(cb.botId);
-    }
+  for (const run of [...activeRuns.values()].filter(matches)) {
+    if (run.stopping) continue;
+    stopped.add(run.botId);
+    void interruptRun(run).catch(err => console.error("[bot-channels] 停止失败", err));
   }
+  pumpQueue();
+  publishSchedule(channelId);
   return [...stopped];
 }
 
 export function channelBusyBotIds(channelId: string): string[] {
-  const out: string[] = [];
-  for (const cb of listChannelBots(channelId)) {
-    if (
-      hub.isBusy(cb.convKey) ||
-      activeRuns.has(cb.convKey) ||
-      pendingQueue.some((q) => q.channelId === channelId && q.convKey === cb.convKey)
-    ) {
-      out.push(cb.botId);
-    }
+  const busy = new Set<string>();
+  for (const r of [...activeRuns.values(), ...pendingQueue]) {
+    if (r.channelId === channelId) busy.add(r.botId);
   }
-  return out;
+  return [...busy];
 }
 
-export function channelPendingInteractions(channelId: string): Interaction[] {
-  const out: Interaction[] = [];
-  for (const cb of listChannelBots(channelId)) {
-    out.push(...interactions.listPending(cb.convKey));
-  }
-  return out;
+// 交互卡必须归属创建它的那次运行。相同会话后续被其他人复用时，旧卡不能转交。
+const interactionOwners = new Map<string, { userId: string; run: ActiveRun }>();
+const justFinished = new Map<string, ActiveRun>();
+
+function channelFollowUp(key: string, id: string, text: string): void {
+  const grant = interactionOwners.get(id);
+  if (!grant || grant.run.convKey !== key || grant.run.stopping) return;
+  const { channelId, botId, messageId } = grant.run;
+  if (!getChannelBot(channelId, botId)) return;
+  void sendChannelMessage({ channelId, userId: grant.userId, text, targetBotIds: [botId], replyToId: messageId })
+    .catch(err => console.error("[bot-channels] 追问未发出", err));
+}
+
+export function canHandleInteraction(userId: string, ix: Interaction): boolean {
+  if (getConversation(ix.convKey)?.botRole !== "channel") return !ix.convKey.startsWith("ch:");
+  const grant = interactionOwners.get(ix.id);
+  return !!grant && grant.userId === userId && (ix.spec.detached || grant.run === activeRuns.get(ix.convKey)) &&
+    (ix.settled !== undefined || !grant.run.stopping) &&
+    canAccessBotChannel(getUser(userId), grant.run.channelId);
+}
+
+export function channelPendingInteractions(channelId: string, userId: string): Interaction[] {
+  return interactions.listPending().filter(ix => interactionOwners.get(ix.id)?.run.channelId === channelId &&
+    canHandleInteraction(userId, ix));
 }
 
 /** 压缩频道上下文：提炼近期消息要点写入频道摘要并滚存所有成员 Bot 会话 */
@@ -943,9 +1019,7 @@ export function compactChannelContext(actorId: string, channelId: string): { cha
   if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
 
   const sinceSeq = Math.max(channel.resetSeq, channel.summaryThroughSeq);
-  const msgs = listChannelMessages(channelId, { afterSeq: sinceSeq, limit: 120 }).filter(
-    (m) => m.status === "completed" && m.text.trim().length > 0 && m.authorKind !== "system",
-  );
+  const msgs = listChannelContext(channelId, { afterSeq: sinceSeq, limit: 120, summary: true });
   if (!msgs.length) throw new Error("暂无可压缩的新对话记录");
 
   const lines: string[] = [];
@@ -1039,6 +1113,7 @@ export async function executeChannelAssign(params: {
     authorId: fromBotId,
     authorName: fromBot?.name || fromBotId,
     text: `**${fromBot?.name || fromBotId}** 向 **@${targetBot.name}** ${transfer ? "转交整项任务" : "派发子任务"}：${subject}`,
+    topicId: callerRun?.topicId,
     collaboration: {
       kind: transfer ? "transfer" : "assign",
       ...(callerRun ? { parentMessageId: callerRun.messageId } : {}),
@@ -1162,6 +1237,7 @@ export async function executeChannelReply(params: {
     authorName: fromBot?.name || fromBotId,
     text: `**${fromBot?.name || fromBotId}** 向 **@${targetBot.name}** 追问：${question}`,
     ...(messageId ? { replyToId: messageId } : {}),
+    topicId: callerRun?.topicId,
     collaboration: {
       kind: "reply",
       ...(callerRun ? { parentMessageId: callerRun.messageId } : {}),
@@ -1275,6 +1351,8 @@ export async function executeSendToChannel(params: {
       originChannel: wait ? "bot-delegate" : "web",
       task,
       replyToId: userMsg.id,
+      userMessageId: userMsg.id,
+      actorId: userId,
       chain: [botId],
       depth: 0,
       wait,
@@ -1322,7 +1400,7 @@ export async function fireChannelScheduledTask(params: {
     authorName: `定时任务「${params.taskTitle}」`,
     text: params.promptText,
     targetBotIds: [chosenBotId],
-    status: "completed",
+    status: "queued",
   });
 
   const task = createChannelTask({
@@ -1351,6 +1429,8 @@ export async function fireChannelScheduledTask(params: {
     originName: `定时任务「${params.taskTitle}」`,
     task,
     replyToId: triggerMsg.id,
+    userMessageId: triggerMsg.id,
+    actorId: channel.owner,
     chain: [chosenBotId],
     depth: 0,
     wait: true,
@@ -1379,6 +1459,10 @@ function onHubEvent(env: EventEnvelope): void {
   const ev = env.ev;
 
   if (ev.type === "turn_changes") {
+    if (ev.channelReplyId) {
+      updateChannelMessage(ev.channelReplyId, { changes: ev.changes });
+      return;
+    }
     const active = activeRuns.get(env.key);
     if (active) {
       active.changes = ev.changes;
@@ -1421,6 +1505,8 @@ function onHubEvent(env: EventEnvelope): void {
     } else {
       run.seenTurnActivity = true;
     }
+    run.inputId = ev.turnId;
+    publishSchedule(channelId);
     return;
   }
 
@@ -1491,10 +1577,42 @@ function onHubEvent(env: EventEnvelope): void {
   }
 }
 
+function bindInteraction(ix: Interaction): void {
+  const run = activeRuns.get(ix.convKey) ?? (ix.spec.detached ? justFinished.get(ix.convKey) : undefined);
+  if (!run) return;
+  // 外部未绑定用户和系统任务由频道创建者处理。
+  const userId = run.actorId && !run.actorId.startsWith("fs:") ? run.actorId : getBotChannel(run.channelId)?.owner;
+  if (userId) interactionOwners.set(ix.id, { userId, run });
+}
+
 function onInteraction(ix: Interaction): void {
   const conv = getConversation(ix.convKey);
   if (!conv || conv.botRole !== "channel" || !conv.botChannelId) return;
+  // 驱动在 Promise 的后续回调中交回答案，等该次微任务执行后再删除归属。
+  if (ix.settled) setImmediate(() => interactionOwners.delete(ix.id));
   botChannelEvents.emit("interaction", conv.botChannelId, ix);
+  publishSchedule(conv.botChannelId);
+}
+
+function retireSession(key: string, remove: () => void): void {
+  for (const item of pendingQueue.filter(q => q.convKey === key)) {
+    pendingQueue.splice(pendingQueue.indexOf(item), 1);
+    item.cancel("频道或成员已移除");
+  }
+  const run = activeRuns.get(key);
+  const cleanup = () => {
+    lastCompletedMsgByConv.delete(key);
+    void hub.drop(key, "频道或成员已移除");
+    if (!run || !getChannelBot(run.channelId, run.botId)) remove();
+  };
+  if (!run) return cleanup();
+  // 保留底层会话直到引擎终态回调完成。先清理会使迟到事件找不到会话并留下目录锁。
+  const release = run.releaseLocks;
+  run.releaseLocks = () => {
+    queueMicrotask(cleanup);
+    release();
+  };
+  if (!run.stopping) void interruptRun(run).catch(err => console.error("[bot-channels] 移除时停止失败", err));
 }
 
 let started = false;
@@ -1504,6 +1622,10 @@ export function startBotChannelOrchestrator(): void {
   started = true;
   cleanupStaleChannelMessages();
   hub.on("event", onHubEvent);
+  hub.on("channelFollowUp", channelFollowUp);
+  botChannelEvents.on("changed", pumpQueue);
+  botChannelEvents.on("retire", retireSession);
+  interactions.prependListener("created", bindInteraction);
   interactions.on("created", onInteraction);
   interactions.on("updated", onInteraction);
   interactions.on("settled", onInteraction);
@@ -1513,6 +1635,11 @@ export function stopBotChannelOrchestrator(): void {
   if (!started) return;
   started = false;
   hub.off("event", onHubEvent);
+  hub.off("channelFollowUp", channelFollowUp);
+  botChannelEvents.off("changed", pumpQueue);
+  botChannelEvents.off("retire", retireSession);
+  interactions.off("created", bindInteraction);
+  interactionOwners.clear();
   interactions.off("created", onInteraction);
   interactions.off("updated", onInteraction);
   interactions.off("settled", onInteraction);

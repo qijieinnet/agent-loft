@@ -190,6 +190,9 @@ test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot
   const bot = createBot(alice.id, { expertId: "claude", name: "协作成员" }, ["claude"]);
   const channel = createBotChannel(alice.id, { name: "协作", botIds: [bot.id] }, ["claude"]);
   const channelKey = getChannelBot(channel.id, bot.id)!.convKey;
+  const { startBotChannelOrchestrator, stopBotChannelOrchestrator } = await import("../src/core/bot-channel-orchestrator.js");
+  startBotChannelOrchestrator();
+  t.after(stopBotChannelOrchestrator);
   const origin = { channel: "bot-delegate", channelId: `channel:${channel.id}` };
   t.mock.method(hub, "currentTurnOrigin", () => origin);
 
@@ -202,6 +205,7 @@ test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot
     assert.equal(notices.length, 0);
     assert.equal(pushed.length, 0);
 
+    if (key === channelKey) hub.emitEvent(channelKey, { type: "turn_start" });
     void interactions.create(key, { kind: "approval", title: "读取文件", detail: "a.txt" }, 60_000);
     void interactions.create(key, {
       kind: "question", title: "确认范围",

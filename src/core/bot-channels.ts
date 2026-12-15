@@ -22,6 +22,7 @@ import {
   ensureConversation,
   flushStore,
   getConversation,
+  listConversations,
   updateAgentBinding,
   updateConversation,
   type Conversation,
@@ -102,6 +103,7 @@ export type BotChannelMessage = {
   authorName: string;
   text: string;
   attachments: AttachmentInfo[];
+  topicId?: string;
   replyToId?: string;
   quoteText?: string;
   collaboration?: ChannelCollaboration;
@@ -186,6 +188,8 @@ export const botChannelEvents = new EventEmitter<{
   message: [channelId: string, message: BotChannelMessage];
   delta: [channelId: string, messageId: string, botId: string, delta: string];
   step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
+  schedule: [channelId: string];
+  retire: [key: string, remove: () => void];
   task: [channelId: string, task: BotChannelTask];
   interaction: [channelId: string, interaction: unknown];
   messageDeleted: [channelId: string, messageId: string];
@@ -245,6 +249,7 @@ type ChannelMessageRow = {
   author_name: string;
   text: string;
   attachments_json: string;
+  topic_id: string | null;
   reply_to_id: string | null;
   quote_text: string | null;
   collaboration_json: string | null;
@@ -368,6 +373,7 @@ function rowToMessage(r: ChannelMessageRow): BotChannelMessage {
     ...(r.collaboration_json ? { collaboration: parseJson<ChannelCollaboration | undefined>(r.collaboration_json, undefined) } : {}),
     ...(r.intro_length ? { introLength: r.intro_length } : {}),
     ...(r.quote_text ? { quoteText: r.quote_text } : {}),
+    ...(r.topic_id ? { topicId: r.topic_id } : {}),
     ...(r.reply_to_id ? { replyToId: r.reply_to_id } : {}),
     targetBotIds: parseJson<string[]>(r.target_bot_ids_json, []),
     ...(r.task_id ? { taskId: r.task_id } : {}),
@@ -481,8 +487,31 @@ function resolveChannelBotCwd(channel: Pick<BotChannel, "cwd" | "folders">, bot:
   return ex ? expertWorkspacePath(ex.id, ex.name) : config().workspaceRoot;
 }
 
-function ensureChannelBotConversation(channel: BotChannel, bot: Bot): string {
-  const key = channelConvKey(channel.id, bot.id);
+export function topicConvKey(base: string, topicId?: string): string {
+  return topicId ? `${base}:topic:${topicId}` : base;
+}
+
+export function questionTopic(key: string): boolean {
+  return key.startsWith("ch:") && key.includes(":topic:ask_");
+}
+
+export function readOnlyTopic(key: string): boolean {
+  return questionTopic(key) || (key.startsWith("ch:") && key.includes(":topic:read_"));
+}
+
+function memberKeys(base: string): string[] {
+  return [base, ...listConversations().filter(c => c.key.startsWith(base + ":topic:")).map(c => c.key)];
+}
+
+function deleteMemberSessions(base: string): void {
+  for (const key of memberKeys(base)) {
+    const remove = () => deleteConversation(key);
+    if (!botChannelEvents.emit("retire", key, remove)) remove();
+  }
+}
+
+export function ensureChannelBotConversation(channel: BotChannel, bot: Bot, topicId?: string): string {
+  const key = topicConvKey(channelConvKey(channel.id, bot.id), topicId);
   const engine = botEngineOf(bot) ?? (isBuiltin(bot.expertId) ? bot.expertId : "claude");
   const expert = isBuiltin(bot.expertId) ? undefined : bot.expertId;
   const cwd = resolveChannelBotCwd(channel, bot);
@@ -869,7 +898,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
     const bot = getBot(cb.botId);
     if (!bot) continue;
     const nextCwd = resolveChannelBotCwd(updated, bot);
-    updateConversation(cb.convKey, {
+    for (const key of memberKeys(cb.convKey)) updateConversation(key, {
       title: `#${updated.name} · ${bot.name}`,
       cwd: nextCwd,
       cwdExplicit: true,
@@ -919,7 +948,7 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
     sql("DELETE FROM bot_channel_users WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channels WHERE id = ?").run(channelId);
   });
-  for (const cb of bots) deleteConversation(cb.convKey);
+  for (const cb of bots) deleteMemberSessions(cb.convKey);
   botChannelEvents.emit("changed", users, channelId);
   return true;
 }
@@ -1025,7 +1054,7 @@ export function removeBotFromChannel(actorId: string, channelId: string, botId: 
       sql("UPDATE bot_channels SET updated_at = ? WHERE id = ?").run(now, channelId);
     }
   });
-  deleteConversation(member.convKey);
+  deleteMemberSessions(member.convKey);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return true;
 }
@@ -1064,7 +1093,7 @@ export function purgeBotFromAllChannels(botId: string): void {
       }
     }
   });
-  for (const r of rows) deleteConversation(r.conv_key);
+  for (const r of rows) deleteMemberSessions(r.conv_key);
   if (affectedUsers.size) botChannelEvents.emit("changed", [...affectedUsers]);
 }
 
@@ -1082,7 +1111,7 @@ export function purgeUserBotChannels(userId: string): void {
       sql("DELETE FROM bot_channel_users WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channels WHERE id = ?").run(row.id);
     });
-    for (const cb of bots) deleteConversation(cb.convKey);
+    for (const cb of bots) deleteMemberSessions(cb.convKey);
   }
   sql("DELETE FROM bot_channel_users WHERE user_id = ?").run(userId);
 }
@@ -1158,9 +1187,36 @@ export function latestChannelSeq(channelId: string): number {
   return row?.s ?? 0;
 }
 
+/** 展示时间线和给模型的历史分开。多目标请求只要还有排队项，就不提前注入。 */
+export function channelContextVisible(m: BotChannelMessage, topicId?: string): boolean {
+  if (m.topicId !== topicId || m.status !== "completed") return false;
+  return !sql(
+    "SELECT 1 FROM bot_channel_tasks WHERE channel_id = ? AND request_msg_id = ? AND state = 'queued' LIMIT 1",
+  ).get(m.channelId, m.id);
+}
+
 export function getChannelMessage(id: string): BotChannelMessage | undefined {
   const row = sql("SELECT * FROM bot_channel_messages WHERE id = ?").get(id) as ChannelMessageRow | undefined;
   return row ? rowToMessage(row) : undefined;
+}
+
+/** 在分页前过滤，其他话题、排队消息不能挤占有效历史。 */
+export function listChannelContext(
+  channelId: string,
+  opts: { topicId?: string; beforeSeq?: number; afterSeq?: number; limit: number; summary?: boolean },
+): BotChannelMessage[] {
+  const forward = opts.afterSeq !== undefined;
+  const rows = sql(`SELECT m.* FROM bot_channel_messages m
+    WHERE m.channel_id = ? AND m.topic_id IS ? AND m.status = 'completed'
+      AND m.seq > ? AND m.seq < ?
+      ${opts.summary ? "AND m.author_kind <> 'system' AND trim(m.text) <> ''" : ""}
+      AND NOT EXISTS (SELECT 1 FROM bot_channel_tasks t
+        WHERE t.channel_id = m.channel_id AND t.request_msg_id = m.id AND t.state = 'queued')
+    ORDER BY m.seq ${forward ? "ASC" : "DESC"} LIMIT ?`).all(
+    channelId, opts.topicId ?? null, opts.afterSeq ?? 0, opts.beforeSeq ?? Number.MAX_SAFE_INTEGER,
+    Math.max(1, Math.min(200, opts.limit)),
+  ) as ChannelMessageRow[];
+  return (forward ? rows : rows.reverse()).map(rowToMessage);
 }
 
 export function listChannelMessages(
@@ -1194,6 +1250,7 @@ export type AppendChannelMessageInput = {
   authorName: string;
   text: string;
   attachments?: AttachmentInfo[];
+  topicId?: string;
   replyToId?: string;
   quoteText?: string;
   collaboration?: ChannelCollaboration;
@@ -1213,9 +1270,9 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
   sql(
     `INSERT INTO bot_channel_messages (
       id, channel_id, author_kind, author_id, author_name, text,
-      attachments_json, reply_to_id, quote_text, collaboration_json, target_bot_ids_json, task_id, conv_key,
+      attachments_json, topic_id, reply_to_id, quote_text, collaboration_json, target_bot_ids_json, task_id, conv_key,
       status, steps_json, footer, changes_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.channelId,
@@ -1224,6 +1281,7 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     input.authorName,
     text,
     JSON.stringify(input.attachments ?? []),
+    input.topicId ?? null,
     input.replyToId ?? null,
     input.quoteText?.slice(0, BOT_CHANNEL_LIMITS.messageText) || null,
     input.collaboration ? JSON.stringify(input.collaboration) : null,
@@ -1289,6 +1347,7 @@ export function updateChannelMessage(
 /** 服务重启后，把上次进程遗留的 queued / streaming 状态收尾，避免页面永久卡在排队或转圈 */
 export function cleanupStaleChannelMessages(): void {
   const now = Date.now();
+  sql("UPDATE bot_channel_tasks SET state = 'cancelled', error = '服务重启，任务已取消', updated_at = ? WHERE state IN ('queued','running','waiting')").run(now);
   sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'queued'").run(now);
   sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'streaming'").run(now);
 }
@@ -1472,15 +1531,15 @@ export function updateChannelNotebook(channelId: string, content: string, update
 // ---------- 上下文生命周期：新对话 / 压缩 / 清空历史 ----------
 
 function rolloverAllChannelBotSessions(channelId: string): void {
-  for (const cb of listChannelBots(channelId)) {
-    const conv = getConversation(cb.convKey);
+  for (const key of listChannelBots(channelId).flatMap(cb => memberKeys(cb.convKey))) {
+    const conv = getConversation(key);
     if (!conv) continue;
     const binding = agentBinding(conv);
     const prev = binding.sessionId;
     if (!prev && !binding.forkFrom) continue;
     const past = [...(binding.pastSessions ?? [])];
     if (prev && !past.includes(prev)) past.push(prev);
-    updateAgentBinding(cb.convKey, conv.agent, {
+    updateAgentBinding(key, conv.agent, {
       sessionId: undefined,
       forkFrom: undefined,
       pastSessions: past,
