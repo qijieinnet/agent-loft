@@ -1569,6 +1569,116 @@ async function selectMessageText(locator, end) {
   }, end);
 }
 
+async function selectionFixture(t, touch = false) {
+  const page = await fixture(t, { width: touch ? 390 : 1280, height: 800 }, { drafts: true, touch });
+  page.setDefaultTimeout(6000);
+  await page.evaluate(() => {
+    window.messages.addItem({ type: "ai", committed: "选择这段回复内容", steps: [], done: true });
+  });
+  return { page, message: page.locator(".msg-ai .md p"), bar: page.locator(".selection-actions") };
+}
+
+test("划词操作：拖选停顿时不显示，松开后可复制或引用，单击取消不闪现", async t => {
+  const { page, message, bar } = await selectionFixture(t);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: text => { window.copied = text; } } });
+  });
+  const { x, y, width, height } = await message.boundingBox();
+  const mid = y + height / 2;
+  async function drag() {
+    await page.mouse.move(x + 1, mid);
+    await page.mouse.down();
+    await page.mouse.move(x + 80, mid, { steps: 5 });
+    const selected = await page.evaluate(() => getSelection().toString());
+    assert.ok(selected.length > 1);
+    await page.waitForTimeout(250);
+    assert.equal(await bar.count(), 0);
+    await page.mouse.up();
+    await bar.waitFor();
+    return selected;
+  }
+  const copied = await drag();
+  await bar.getByText("复制").click();
+  assert.equal(await page.evaluate(() => window.copied), copied);
+
+  await message.dblclick({ position: { x: 10, y: height / 2 } });
+  await bar.waitFor();
+  await page.evaluate(() => {
+    // 记录短暂插入后又被移除的菜单。
+    window.barAdded = false;
+    new MutationObserver(records => {
+      if (records.some(r => [...r.addedNodes].some(n => n.matches?.(".selection-actions")))) window.barAdded = true;
+    }).observe(document.body, { childList: true });
+  });
+  await page.mouse.click(x + width - 10, mid);
+  await page.waitForTimeout(250);
+  assert.ok(await page.evaluate(() => getSelection().isCollapsed && !window.barAdded));
+  assert.equal(await bar.count(), 0);
+
+  const quoted = await drag();
+  await bar.getByText("引用").click();
+  assert.ok((await page.locator(".ch-reply-bar-text:visible").textContent()).endsWith(quoted));
+});
+
+test("划词操作：按住 Shift 扩选时隐藏，松开后显示", async t => {
+  const { page, message, bar } = await selectionFixture(t);
+  await selectMessageText(message, 2);
+  await bar.waitFor();
+  await page.keyboard.down("Shift");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.evaluate(() => getSelection().toString()), "选择这");
+  await page.waitForTimeout(250);
+  assert.equal(await bar.count(), 0);
+  await page.keyboard.up("Shift");
+  await bar.waitFor();
+});
+
+test("划词操作：失焦后不再等待丢失的指针和 Shift 释放事件", async t => {
+  const { page, message, bar } = await selectionFixture(t);
+  await message.dispatchEvent("pointerdown", { pointerType: "pen", pointerId: 7 });
+  await message.dispatchEvent("keydown", { key: "Shift", code: "ShiftLeft" });
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await message.click({ clickCount: 3, position: { x: 10, y: 10 } });
+  assert.equal(await page.evaluate(() => getSelection().toString().trim()), "选择这段回复内容");
+  await bar.waitFor();
+});
+
+test("划词操作：跨两条回复的选区不显示菜单", async t => {
+  const { page, bar } = await selectionFixture(t);
+  await page.evaluate(() => {
+    window.messages.addItem({ type: "ai", committed: "第二条回复", steps: [], done: true });
+    const [first, second] = document.querySelectorAll(".msg-ai .md p");
+    getSelection().setBaseAndExtent(first.firstChild, 0, second.firstChild, 2);
+  });
+  assert.match(await page.evaluate(() => getSelection().toString()), /第二/);
+  await page.waitForTimeout(250);
+  assert.equal(await bar.count(), 0);
+});
+
+test("划词操作：触摸全部结束且选区稳定后才显示（390px）", async t => {
+  const { page, message, bar } = await selectionFixture(t, true);
+  const touch = (type, count) => message.evaluate((el, { type, count }) => {
+    const touches = Array.from({ length: count }, (_, identifier) => new Touch({ identifier, target: el }));
+    el.dispatchEvent(new TouchEvent(type, { bubbles: true, touches }));
+  }, { type, count });
+  await message.dispatchEvent("pointerdown", { pointerType: "touch", pointerId: 1 });
+  await touch("touchstart", 2);
+  await message.dispatchEvent("pointercancel", { pointerType: "touch", pointerId: 1 });
+  await selectMessageText(message, 2);
+  await touch("touchend", 1);
+  await page.waitForTimeout(350);
+  assert.equal(await bar.count(), 0);
+  await touch("touchcancel", 0);
+  await bar.waitFor();
+  // 系统选区手柄可能只派发 selectionchange。
+  await selectMessageText(message, 3);
+  await page.waitForTimeout(180);
+  assert.equal(await bar.count(), 0);
+  await selectMessageText(message, 4);
+  await bar.getByText("引用").tap();
+  assert.ok((await page.locator(".ch-reply-bar-text:visible").textContent()).endsWith("选择这段"));
+});
+
 for (const width of [1280, 390]) test(`划词操作：清理代码、追问、保留草稿并转入对话（${width}px）`, async t => {
   const page = await fixture(t, { width, height: 800 }, { drafts: true, touch: width === 390 });
   page.setDefaultTimeout(6000);
@@ -1629,8 +1739,8 @@ for (const width of [1280, 390]) test(`划词操作：清理代码、追问、�
   assert.equal(await page.locator(".msg-user").textContent(), "原有草稿\n能举例吗");
 });
 
-test("频道划词引用：定位源消息、恢复局部引用并携带原消息 ID", async t => {
-  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+for (const width of [1280, 390]) test(`频道划词引用：定位源消息、恢复局部引用并携带原消息 ID（${width}px）`, async t => {
+  const page = await fixture(t, { width, height: 800 }, { drafts: true, touch: width === 390 });
   page.setDefaultTimeout(6000);
   const channel = { id: "review", name: "讨论", bots: [], userCount: 1, botCount: 0 };
   await page.route("**/api/channels/review", route => route.fulfill({ json: { channel, pending: [], messages: [

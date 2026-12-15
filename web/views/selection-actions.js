@@ -3,6 +3,7 @@ import { copyText } from "../lib/markdown.js";
 import { openQuickAsk } from "./quick-ask.js";
 
 const sources = new WeakMap();
+const activeInputs = new Set();
 const controls = "button, input, textarea, select, [contenteditable], [role=button], .origin, .ai-actions, .user-actions, .ix-card, .steps, .code-head, [hidden]";
 let bar, card, timer;
 
@@ -44,14 +45,14 @@ function capture() {
   const clipped = range.cloneRange();
   let body = element(range.commonAncestorContainer)?.closest(".msg-ai > .md, .msg-user");
   if (!body) {
-    // 拖选到回复末尾空白处时，选区终点常落到 .msg-ai 外壳上；归回同一条消息的 .md 内。
+    // 拖选到回复末尾空白处时，终点可能落到消息外壳上。
     const ancestor = element(range.commonAncestorContainer);
-    const startBody = element(range.startContainer)?.closest(".msg-ai > .md, .msg-user");
-    const endBody = element(range.endContainer)?.closest(".msg-ai > .md, .msg-user");
-    if (ancestor?.matches(".msg-ai, .msg-user-group") && startBody && (!endBody || endBody === startBody) && ancestor.contains(startBody)) {
-      body = startBody;
-      if (!startBody.contains(range.endContainer)) clipped.setEnd(startBody, startBody.childNodes.length);
-    }
+    body = element(range.startContainer)?.closest(".msg-ai > .md, .msg-user");
+    if (!body) return;
+    clipped.setEnd(body, body.childNodes.length);
+    // Chrome 三击末段可能把终点放到下一块区域。超出消息时，只接受多选了空白的情况。
+    if (ancestor !== body.closest(".msg-ai, .msg-user-group") &&
+        selection.toString().trimEnd() !== clipped.toString().trimEnd()) return;
   }
   const container = body?.closest("[data-selection-actions]");
   if (!container || !sources.has(container) || body.closest(controls)) return;
@@ -114,13 +115,62 @@ function showBar() {
   bar.style.top = Math.max(top, Math.min(flip ? below : above, max)) + "px";
 }
 
-document.addEventListener("selectionchange", () => {
+function updateBar() {
   hideBar();
-  if (!card && window.getSelection()?.isCollapsed === false) timer = setTimeout(showBar, isTouch ? 150 : 60);
+  if (activeInputs.size || card || window.getSelection()?.isCollapsed !== false) return;
+  // 移动端拖动系统选区手柄时可能只有 selectionchange，等选区稳定再显示。
+  timer = setTimeout(showBar, isTouch ? 250 : 60);
+}
+
+function beginSelection(input) {
+  activeInputs.add(input);
+  hideBar();
+}
+
+function endSelection(input) {
+  if (activeInputs.delete(input) && !activeInputs.size) updateBar();
+}
+
+// 鼠标会同时派发 pointer 和 mouse 事件。触摸另跟踪 touch 序列，
+// 因为系统接管手势后可能先派发 pointercancel，手指仍未离开屏幕。
+function pointerKey(event) {
+  return event.pointerType === "mouse" ? "mouse" : event.pointerId ?? "mouse";
+}
+
+for (const type of ["pointerdown", "mousedown"]) {
+  document.addEventListener(type, event => {
+    if (bar?.contains(event.target)) return;
+    if (event.button > 0) return hideBar();
+    beginSelection(pointerKey(event));
+  }, true);
+}
+for (const type of ["pointerup", "pointercancel", "mouseup"]) {
+  window.addEventListener(type, event => endSelection(pointerKey(event)), true);
+}
+window.addEventListener("contextmenu", () => {
+  activeInputs.delete("mouse");
+  hideBar();
+}, true);
+document.addEventListener("touchstart", event => {
+  if (!bar?.contains(event.target)) beginSelection("touch");
+}, { capture: true, passive: true });
+for (const type of ["touchend", "touchcancel"]) {
+  window.addEventListener(type, event => {
+    if (!event.touches.length) endSelection("touch");
+  }, { capture: true, passive: true });
+}
+window.addEventListener("keyup", event => {
+  if (event.key === "Shift") endSelection(event.code || event.key);
+}, true);
+window.addEventListener("blur", () => {
+  activeInputs.clear();
+  hideBar();
 });
+document.addEventListener("selectionchange", updateBar);
 window.addEventListener("resize", hideBar);
 document.addEventListener("aim:leave-view", closeSelectionActions);
 document.addEventListener("keydown", event => {
+  if (event.key === "Shift") beginSelection(event.code || event.key);
   if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
   const menus = document.querySelectorAll(".menu, .overlay, .slash-menu, .ch-mention-pop, .settings-sheet, dialog[open]");
   if ([...menus].some(el => el.getClientRects().length)) return;
