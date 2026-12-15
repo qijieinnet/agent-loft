@@ -1,8 +1,8 @@
-// 菜单栏（右上角）图标：默认是 App 图标；设置里选了 agent、并且查到了额度时，每一项各自渲染成独立的
+// 菜单栏（右上角）图标：默认是 App 图标；设置里选了额度或资源、并且查到了数据时，每一项各自渲染成独立的
 // 菜单栏圆环图标（见 tray-image.js），保持系统原生间距，且支持按住 ⌘ 拖动排序并记住位置。
-//   - 鼠标移上去：弹出面板（不抢焦点），列出各服务器的额度、待处理、运行中；鼠标离开图标和面板就收起；
+//   - 鼠标移上去：弹出面板（不抢焦点），列出各服务器的额度、设备资源、待处理、运行中；鼠标离开图标和面板就收起；
 //   - 点击：面板固定住（拿到焦点，可以点里面的东西），点别处收起；
-//   - 双击：打开主窗口（面板收起）；右键是菜单（打开主窗口、刷新额度、退出）。
+//   - 双击：打开主窗口（面板收起）；右键是菜单（打开主窗口、立即刷新、退出）。
 // 系统自带的悬停文字提示在菜单栏里经常不出来，而且没法排版，所以不用。
 //
 // Windows 的托盘：没有悬停弹出，点一下弹出面板（任务栏在下面时面板在图标上方），再点或点别处收起；
@@ -12,6 +12,7 @@ import { BrowserWindow, Menu, nativeImage, nativeTheme, screen, Tray } from "ele
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { metricBars } from "./metric-selection.js";
 import { quotaBars, renderQuotaImages } from "./tray-image.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -20,20 +21,30 @@ const LINUX = process.platform === "linux";
 const ICON = path.join(here, "../assets/trayTemplate.png");
 const APP_ICON = path.join(here, "../assets/icon.png");
 const POPOVER_WIDTH = 360;
+const DETAIL_WIDTH = 264;
+const DETAIL_GAP = 8;
 /** 鼠标停在图标上多久弹出、离开多久收起 */
 const PEEK_DELAY = 150;
 const LEAVE_DELAY = 300;
+const DETAIL_HIDE_DELAY = 160;
 
-/** @type {Tray | null} 默认图标（macOS 无额度图标时兜底；Windows / Linux 唯一的托盘图标） */
+/** @type {Tray | null} 默认图标（macOS 无圆环图标时兜底；Windows / Linux 唯一的托盘图标） */
 let defaultTray = null;
-/** @type {Map<string, { tray: Tray, signature: string }>} macOS 下每项额度对应的独立菜单栏图标 */
-const quotaTrays = new Map();
+/** @type {Map<string, { tray: Tray, signature: string }>} macOS 下每项额度或资源对应的独立菜单栏图标 */
+const barTrays = new Map();
 /** @type {Tray | null} 当前弹出面板对齐的菜单栏图标 */
 let activeTray = null;
 /** @type {Tray | null} 正在等待悬停延迟弹出的图标 */
 let peekTray = null;
 /** @type {BrowserWindow | null} */
 let popover = null;
+/** @type {BrowserWindow | null} 悬停设备资源条时在旁弹出的详情面板 */
+let detailPopover = null;
+let detailServerId = null;
+let detailAnchor = null;
+let detailHeight = 200;
+let detailHideTimer = null;
+let detailWatchTimer = null;
 let actions = null;
 /** 面板是鼠标悬停弹出来的（还没点过）：鼠标一离开就收 */
 let peeking = false;
@@ -54,13 +65,14 @@ function trayGuid(name) {
 }
 
 function firstLiveTray() {
-  for (const entry of quotaTrays.values()) {
+  for (const entry of barTrays.values()) {
     if (!entry.tray.isDestroyed()) return entry.tray;
   }
   return defaultTray && !defaultTray.isDestroyed() ? defaultTray : null;
 }
 
 function barSignature(bar) {
+  if (bar.kind === "metric") return `m:${bar.metric}:${bar.ring}`;
   return "ring" in bar ? `r:${bar.agent}:${bar.ring}` : `s:${bar.agent}:${bar.top}:${bar.bottom}`;
 }
 
@@ -90,7 +102,7 @@ function contextMenu() {
     { label: "打开 Agent Loft", click: () => actions.showMain() },
     // 开关：面板可能拿不到焦点（桌面的防抢焦点），失焦收起就不灵了，这里也得能收起
     ...(LINUX ? [{ label: popover?.isVisible() ? "收起额度面板" : "额度和待处理…", click: () => (popover?.isVisible() ? hidePopover() : showPopover({ peek: false })) }] : []),
-    { label: "刷新额度", click: () => actions.refresh() },
+    { label: "立即刷新", click: () => actions.refresh() },
     { type: "separator" },
     // 快捷键只是显示用；Linux 的托盘菜单不支持，带上会报 GTK 警告
     { label: "退出 Agent Loft", accelerator: MAC ? "Command+Q" : undefined, click: () => actions.quit() },
@@ -103,7 +115,7 @@ function createMacTray(image, guid) {
     clearTimeout(peekTimer);
     peekTray = null;
     if (popover?.isVisible()) {
-      // 悬停弹出的面板开着时，鼠标划到另一个额度图标上，把面板移过去
+      // 悬停弹出的面板开着时，鼠标划到另一个圆环图标上，把面板移过去
       if (peeking && activeTray !== t) {
         activeTray = t;
         place(popover);
@@ -163,7 +175,7 @@ function ensureDefaultMacTray() {
 }
 
 /**
- * @param {{ showMain: () => void, refresh: () => void, quit: () => void, onPopoverShown: () => void }} handlers
+ * @param {{ showMain: () => void, refresh: () => void, quit: () => void, onPopoverShown: () => void, onPopoverHidden: () => void }} handlers
  */
 export function createTray(handlers) {
   actions = handlers;
@@ -199,7 +211,7 @@ export function createTray(handlers) {
   return defaultTray;
 }
 
-/** 最近一次期望展示的额度状态（JSON）；用递增序号丢弃过期的异步渲染结果 */
+/** 最近一次期望展示的圆环状态（JSON）；用递增序号丢弃过期的异步渲染结果 */
 let wantState = null;
 let renderSeq = 0;
 
@@ -214,12 +226,12 @@ function syncAnchorAfterTrayChange() {
   }
 }
 
-function applyQuotaTrays(bars, renderedByKey) {
+function applyBarTrays(bars, renderedByKey) {
   const wantedKeys = new Set(bars.map((b) => b.key));
   let readyCount = 0;
 
   for (const bar of bars) {
-    const existing = quotaTrays.get(bar.key);
+    const existing = barTrays.get(bar.key);
     const image = renderedByKey.get(bar.key) ?? null;
     if (existing && !existing.tray.isDestroyed()) {
       if (image) {
@@ -232,23 +244,23 @@ function applyQuotaTrays(bars, renderedByKey) {
     }
   }
 
-  // 一个额度图标都没画出来时保留默认图标，不能让菜单栏里没有任何入口
+  // 一个圆环图标都没画出来时保留默认图标，不能让菜单栏里没有任何入口
   if (readyCount === 0) {
     ensureDefaultMacTray();
-    for (const entry of quotaTrays.values()) {
+    for (const entry of barTrays.values()) {
       if (!entry.tray.isDestroyed()) entry.tray.destroy();
     }
-    quotaTrays.clear();
+    barTrays.clear();
     wantState = null;
     syncAnchorAfterTrayChange();
     return;
   }
 
-  // 先清理不再展示的额度图标
-  for (const [key, entry] of quotaTrays) {
+  // 先清理不再展示的圆环图标
+  for (const [key, entry] of barTrays) {
     if (!wantedKeys.has(key) || entry.tray.isDestroyed()) {
       if (!entry.tray.isDestroyed()) entry.tray.destroy();
-      quotaTrays.delete(key);
+      barTrays.delete(key);
     }
   }
 
@@ -256,20 +268,20 @@ function applyQuotaTrays(bars, renderedByKey) {
   // 用户按住 ⌘ 拖动过位置后，macOS 会按固定 guid 自动还原各自的位置。
   for (let i = bars.length - 1; i >= 0; i--) {
     const bar = bars[i];
-    if (quotaTrays.has(bar.key)) continue;
+    if (barTrays.has(bar.key)) continue;
     const image = renderedByKey.get(bar.key);
     if (!image) continue;
     const t = createMacTray(image, trayGuid(bar.key));
-    quotaTrays.set(bar.key, { tray: t, signature: barSignature(bar) });
+    barTrays.set(bar.key, { tray: t, signature: barSignature(bar) });
   }
 
-  // 已有独立额度图标后，收掉默认图标
+  // 已有独立圆环图标后，收掉默认图标
   if (defaultTray && !defaultTray.isDestroyed()) defaultTray.destroy();
   defaultTray = null;
 
   // 若有某项临时没画出来，清空签名以便下次刷新重试
   const complete = bars.every((bar) => {
-    const entry = quotaTrays.get(bar.key);
+    const entry = barTrays.get(bar.key);
     return entry && !entry.tray.isDestroyed() && entry.signature === barSignature(bar);
   });
   if (!complete) wantState = null;
@@ -278,12 +290,12 @@ function applyQuotaTrays(bars, renderedByKey) {
 }
 
 /**
- * macOS：按各服务器的额度更新菜单栏图标。每一项各自渲染成一个独立的菜单栏图标（带固定 guid，可按住 ⌘
- * 拖动排序且重启后保持位置）；一个都没选、或者选的都还没查到额度，用默认图标。其他平台的托盘图标太小放不下，不变。
+ * macOS：按各服务器的额度和设备资源更新菜单栏图标。每一项各自渲染成一个独立的菜单栏图标（带固定 guid，可按住 ⌘
+ * 拖动排序且重启后保持位置）；一个都没选、或者选的都还没查到数据，用默认图标。其他平台的托盘图标太小放不下，不变。
  */
-export function setTrayQuota(servers, items, mode) {
+export function setTrayQuota(servers, items, mode, metricItems = []) {
   if (!MAC || !actions) return Promise.resolve();
-  const bars = quotaBars(servers, items, mode);
+  const bars = [...quotaBars(servers, items, mode), ...metricBars(servers, metricItems)];
   const nextState = bars.length ? JSON.stringify(bars) : null;
   if (nextState === wantState) return Promise.resolve();
   wantState = nextState;
@@ -291,20 +303,20 @@ export function setTrayQuota(servers, items, mode) {
 
   if (!bars.length) {
     ensureDefaultMacTray();
-    for (const entry of quotaTrays.values()) {
+    for (const entry of barTrays.values()) {
       if (!entry.tray.isDestroyed()) entry.tray.destroy();
     }
-    quotaTrays.clear();
+    barTrays.clear();
     syncAnchorAfterTrayChange();
     return Promise.resolve();
   }
 
   const toRender = bars.filter((bar) => {
-    const entry = quotaTrays.get(bar.key);
+    const entry = barTrays.get(bar.key);
     return !entry || entry.tray.isDestroyed() || entry.signature !== barSignature(bar);
   });
   if (!toRender.length) {
-    applyQuotaTrays(bars, new Map());
+    applyBarTrays(bars, new Map());
     return Promise.resolve();
   }
 
@@ -317,7 +329,7 @@ export function setTrayQuota(servers, items, mode) {
         if (images[i]) rendered.set(bar.key, images[i]);
       });
     }
-    applyQuotaTrays(bars, rendered);
+    applyBarTrays(bars, rendered);
   });
 }
 
@@ -378,6 +390,14 @@ function ensurePopover() {
   popover.on("blur", () => {
     if (!peeking) hidePopover();
   });
+  popover.on("hide", () => {
+    hideMetricDetail(true);
+    actions?.onPopoverHidden?.();
+  });
+  popover.on("closed", () => {
+    hideMetricDetail(true);
+    actions?.onPopoverHidden?.();
+  });
   // Esc 收起
   popover.webContents.on("before-input-event", (_e, input) => {
     if (input.type === "keyDown" && input.key === "Escape") hidePopover();
@@ -401,6 +421,143 @@ function place(win) {
   const center = trayBounds.width ? trayBounds.x + trayBounds.width / 2 : area.x + area.width;
   const x = Math.max(area.x + 8, Math.min(Math.round(center - POPOVER_WIDTH / 2), area.x + area.width - POPOVER_WIDTH - 8));
   win.setBounds({ x, y: Math.round(above ? edge - height : edge), width: POPOVER_WIDTH, height });
+  if (detailPopover && !detailPopover.isDestroyed() && detailPopover.isVisible()) placeDetail();
+}
+
+function ensureDetailPopover() {
+  if (detailPopover && !detailPopover.isDestroyed()) return detailPopover;
+  detailPopover = new BrowserWindow({
+    ...(MAC
+      ? {
+          type: "panel",
+          hiddenInMissionControl: true,
+          vibrancy: "popover",
+          visualEffectState: "active",
+          transparent: true,
+          backgroundColor: "#00000000",
+          roundedCorners: true,
+        }
+      : {
+          backgroundColor: nativeTheme.shouldUseDarkColors ? "#2c2c2e" : "#f5f5f7",
+        }),
+    width: DETAIL_WIDTH,
+    height: detailHeight,
+    show: false,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    webPreferences: {
+      preload: path.join(here, "preload-shell.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  if (MAC) detailPopover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  else detailPopover.removeMenu();
+  void detailPopover.loadFile(path.join(here, "shell/metric-detail.html"));
+  return detailPopover;
+}
+
+function placeDetail() {
+  if (!detailPopover || detailPopover.isDestroyed() || !popover || popover.isDestroyed()) return;
+  const pb = popover.getBounds();
+  const area = screen.getDisplayMatching(pb).workArea;
+  const height = Math.min(detailHeight, Math.max(110, area.height - 16));
+  const leftX = pb.x - DETAIL_GAP - DETAIL_WIDTH;
+  const rightX = pb.x + pb.width + DETAIL_GAP;
+  const preferX = leftX >= area.x + 8 ? leftX : rightX + DETAIL_WIDTH <= area.x + area.width - 8 ? rightX : leftX;
+  const x = Math.max(area.x + 8, Math.min(Math.round(preferX), area.x + area.width - DETAIL_WIDTH - 8));
+  const rawY = pb.y + Math.round((detailAnchor?.top ?? 0) - 10);
+  const y = Math.max(area.y + 8, Math.min(rawY, area.y + area.height - height - 8));
+  detailPopover.setBounds({ x, y, width: DETAIL_WIDTH, height });
+}
+
+function clearDetailTimers() {
+  clearTimeout(detailHideTimer);
+  detailHideTimer = null;
+  clearInterval(detailWatchTimer);
+  detailWatchTimer = null;
+}
+
+export function showMetricDetail(serverId, anchor, state) {
+  if (!popover || popover.isDestroyed() || !popover.isVisible() || !serverId) return;
+  clearDetailTimers();
+  detailServerId = String(serverId);
+  if (anchor && Number.isFinite(anchor.top)) {
+    detailAnchor = { top: anchor.top, height: Number.isFinite(anchor.height) ? anchor.height : 28 };
+  }
+  const win = ensureDetailPopover();
+  placeDetail();
+  if (state) win.webContents.send("shell:state", state);
+  if (!win.isVisible()) win.showInactive();
+}
+
+export function hideMetricDetail(immediate = false) {
+  clearDetailTimers();
+  if (!detailPopover || detailPopover.isDestroyed()) {
+    detailServerId = null;
+    return;
+  }
+  const closeNow = () => {
+    clearDetailTimers();
+    detailServerId = null;
+    if (detailPopover && !detailPopover.isDestroyed() && detailPopover.isVisible()) detailPopover.hide();
+  };
+  if (immediate || !detailPopover.isVisible()) return closeNow();
+  detailHideTimer = setTimeout(() => {
+    detailHideTimer = null;
+    if (!detailPopover || detailPopover.isDestroyed() || !detailPopover.isVisible()) return closeNow();
+    const p = screen.getCursorScreenPoint();
+    const d = detailPopover.getBounds();
+    const inDetail = p.x >= d.x - 6 && p.x <= d.x + d.width + 6 && p.y >= d.y - 6 && p.y <= d.y + d.height + 6;
+    if (!inDetail) return closeNow();
+    // 鼠标已移到侧边详情面板里：等鼠标离开它再收起
+    let outSince = 0;
+    detailWatchTimer = setInterval(() => {
+      if (!detailPopover || detailPopover.isDestroyed() || !detailPopover.isVisible()) return closeNow();
+      const cur = screen.getCursorScreenPoint();
+      const box = detailPopover.getBounds();
+      if (cur.x >= box.x - 6 && cur.x <= box.x + box.width + 6 && cur.y >= box.y - 6 && cur.y <= box.y + box.height + 6) {
+        outSince = 0;
+        return;
+      }
+      if (!outSince) outSince = Date.now();
+      else if (Date.now() - outSince >= DETAIL_HIDE_DELAY) closeNow();
+    }, 80);
+  }, DETAIL_HIDE_DELAY);
+}
+
+export function metricDetailResize(height) {
+  if (!detailPopover || detailPopover.isDestroyed()) return;
+  const nextHeight = Math.max(110, Math.ceil(height));
+  if (detailHeight === nextHeight) return;
+  detailHeight = nextHeight;
+  if (detailPopover.isVisible()) placeDetail();
+}
+
+export function metricDetailId() {
+  return detailServerId;
+}
+
+export function detailPopoverWebContents() {
+  return detailPopover && !detailPopover.isDestroyed() ? detailPopover.webContents : null;
+}
+
+/** 冒烟测试用：返回侧边详情面板状态与页面 */
+export function metricDetailForTest() {
+  return {
+    visible: !!detailPopover && !detailPopover.isDestroyed() && detailPopover.isVisible(),
+    serverId: detailServerId,
+    bounds: detailPopover && !detailPopover.isDestroyed() ? detailPopover.getBounds() : null,
+    webContents: detailPopoverWebContents(),
+  };
 }
 
 function showPopover({ peek, anchor } = {}) {
@@ -438,7 +595,17 @@ function watchLeave() {
     const inside = (r, pad) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
     // 图标和面板之间的竖条
     const bridge = { x: Math.min(t.x, b.x), y: t.y, width: Math.max(t.width, b.width), height: b.y - t.y };
-    if (inside(t, 2) || inside(b, 4) || (inside(bridge, 0) && p.x >= t.x - 8 && p.x <= t.x + t.width + 8)) {
+    let inDetailArea = false;
+    if (detailPopover && !detailPopover.isDestroyed() && detailPopover.isVisible()) {
+      const d = detailPopover.getBounds();
+      const minX = Math.min(b.x, d.x);
+      const maxX = Math.max(b.x + b.width, d.x + d.width);
+      const minY = Math.min(b.y, d.y);
+      const maxY = Math.max(b.y + b.height, d.y + d.height);
+      const sideBridge = p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY;
+      inDetailArea = inside(d, 4) || sideBridge;
+    }
+    if (inside(t, 2) || inside(b, 4) || inDetailArea || (inside(bridge, 0) && p.x >= t.x - 8 && p.x <= t.x + t.width + 8)) {
       outSince = 0;
       return;
     }
@@ -450,10 +617,13 @@ function watchLeave() {
 export function hidePopover() {
   clearInterval(watchTimer);
   peeking = false;
+  hideMetricDetail(true);
   if (popover && !popover.isDestroyed() && popover.isVisible()) {
     popover.hide();
     hiddenAt = Date.now();
   }
+  // macOS 的 NSPanel 调用 hide() 后不一定触发 hide 事件。
+  actions?.onPopoverHidden?.();
 }
 
 /** 面板内容高度变了：窗口跟着变，顶边不动 */
@@ -469,8 +639,9 @@ export function popoverWebContents() {
   return popover && !popover.isDestroyed() ? popover.webContents : null;
 }
 
-/** 冒烟测试用：建好菜单栏面板（不显示），返回它的页面 */
-export function openPopoverForTest() {
+/** 冒烟测试用：建好菜单栏面板（默认不显示），返回它的页面 */
+export function openPopoverForTest(show = false) {
+  if (show) showPopover({ peek: false });
   return ensurePopover().webContents;
 }
 
@@ -479,7 +650,7 @@ export function trayStateForTest() {
   return {
     hasDefault: !!defaultTray && !defaultTray.isDestroyed(),
     defaultGuid: defaultTray && !defaultTray.isDestroyed() ? defaultTray.getGUID() : null,
-    items: [...quotaTrays.entries()]
+    items: [...barTrays.entries()]
       .filter(([, entry]) => !entry.tray.isDestroyed())
       .map(([key, entry]) => ({ key, guid: entry.tray.getGUID(), bounds: entry.tray.getBounds() })),
   };

@@ -5,7 +5,7 @@
 // preload 转给这里，弹系统通知（桌面端收不到 Web Push）。菜单栏（Windows / Linux 是托盘）另有图标，
 // 鼠标移上去 / 点一下弹出各服务器的额度和待处理（见 tray.js）。
 // Windows / Linux 用系统自己的标题栏，菜单栏默认收起（按 Alt 出来）。
-import { app, BaseWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, systemPreferences, WebContentsView } from "electron";
+import { app, BaseWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, powerMonitor, systemPreferences, WebContentsView } from "electron";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import {
   probe,
   publicState,
   refreshAll,
+  refreshMetrics,
   refreshPage,
   refreshQuota,
   reload,
@@ -36,10 +37,24 @@ import {
   upgradeServer,
   viewFor,
 } from "./servers.js";
+import { metricTargets } from "./metric-selection.js";
 import { loadStore, store } from "./store.js";
 import { applyUpdate, checkUpdates, local, loginAgent, refreshLocal, scheduleUpdates, system, systemState } from "./system.js";
 import { runSmoke, prepareSmoke, smoke } from "./smoke.js";
-import { createTray, hidePopover, openPopoverForTest, popoverResize, popoverWebContents, setTrayQuota, setTrayUnread } from "./tray.js";
+import {
+  createTray,
+  detailPopoverWebContents,
+  hideMetricDetail,
+  hidePopover,
+  metricDetailId,
+  metricDetailResize,
+  openPopoverForTest,
+  popoverResize,
+  popoverWebContents,
+  setTrayQuota,
+  setTrayUnread,
+  showMetricDetail,
+} from "./tray.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const isMac = process.platform === "darwin";
@@ -95,6 +110,7 @@ function snapshot() {
     apple: apple?.state() ?? null,
     // 全屏时没有红绿灯，顶栏左边不用让位
     fullscreen: !!win && !win.isDestroyed() && win.isFullScreen(),
+    metricDetailId: metricDetailId(),
   };
 }
 
@@ -155,10 +171,15 @@ let awake = null;
 /** @type {ReturnType<typeof createApple> | null} 连接苹果应用（见 apple.js），只有 macOS */
 let apple = null;
 
+function updateTray(state) {
+  const { trayItems, trayBarMode, trayMetricItems } = state.prefs;
+  void setTrayQuota(state.servers, trayItems, trayBarMode, trayMetricItems);
+}
+
 function broadcast() {
   awake?.evaluate();
   const state = snapshot();
-  for (const wc of [shellView?.webContents, popoverWebContents()]) {
+  for (const wc of [shellView?.webContents, popoverWebContents(), detailPopoverWebContents()]) {
     if (wc && !wc.isDestroyed()) wc.send("shell:state", state);
   }
   const unread = state.servers.reduce((n, s) => n + s.unread, 0);
@@ -166,12 +187,22 @@ function broadcast() {
   // Linux 上部分桌面（Unity、KDE）的启动器认这个；其他平台没有角标，托盘提示里带上数字
   else if (process.platform === "linux") app.setBadgeCount(unread);
   setTrayUnread(unread);
-  setTrayQuota(state.servers, state.prefs.trayItems, state.prefs.trayBarMode);
+  updateTray(state);
+  scheduleMetrics(state.servers);
   layout();
   rebuildMenu();
 }
 
 servers.on("change", broadcast);
+// 高频采样不重排主窗口，也不重建设置页。
+servers.on("metrics", () => {
+  const state = snapshot();
+  updateTray(state);
+  if (popoverOpen) {
+    popoverWebContents()?.send("shell:state", state);
+    detailPopoverWebContents()?.send("shell:state", state);
+  }
+});
 system.on("change", broadcast);
 system.on("show-update", () => showManage("update"));
 
@@ -446,7 +477,7 @@ function rebuildMenu() {
       })),
       ...(list.length ? [{ type: "separator" }] : []),
       { label: "添加服务器…", click: () => showManage("add") },
-      { label: "刷新额度", click: () => refreshAll({ quota: true }) },
+      { label: "立即刷新", click: manualRefresh },
     ],
   };
   if (!isMac) {
@@ -604,7 +635,7 @@ const canSetupHere = (status) => status.needsSetup && !!readSetupToken();
 /** 只接受桌面端自己的本地页面 */
 function fromShell(e) {
   const wc = e.sender;
-  return (wc === shellView?.webContents || wc === popoverWebContents()) && e.senderFrame?.url.startsWith("file://");
+  return (wc === shellView?.webContents || wc === popoverWebContents() || wc === detailPopoverWebContents()) && e.senderFrame?.url.startsWith("file://");
 }
 
 const calls = {
@@ -679,7 +710,7 @@ const calls = {
   reload: (id) => reload(id),
   refreshPage: (id) => refreshPage(id),
   trustCert: (id) => trustCert(id),
-  refresh: () => refreshAll({ quota: true }),
+  refresh: manualRefresh,
   usage: (from, to) => usageOfAll(from, to),
 
   setPref: (key, value) => {
@@ -824,6 +855,13 @@ const calls = {
   applyUpdate: () => applyUpdate(quit),
 
   popoverResize: (height) => popoverResize(Number(height) || 0),
+  showMetricDetail: (id, anchor) => {
+    const serverId = typeof id === "string" && store.server(id) ? id : null;
+    if (!serverId) return;
+    showMetricDetail(serverId, anchor, { ...snapshot(), metricDetailId: serverId });
+  },
+  hideMetricDetail: (immediate) => hideMetricDetail(!!immediate),
+  metricDetailResize: (height) => metricDetailResize(Number(height) || 0),
   quit: () => quit(),
 };
 
@@ -839,6 +877,34 @@ let quotaTimer = null;
 function scheduleQuota() {
   clearInterval(quotaTimer);
   quotaTimer = setInterval(() => refreshAll({ quota: true }), store.prefs().quotaRefreshMin * 60_000);
+}
+
+function manualRefresh() {
+  refreshAll({ quota: true, metrics: true });
+}
+
+let popoverOpen = false;
+let suspended = false;
+let locked = false;
+let metricsTimer = null;
+let metricsInterval = 0;
+let pollingIds = new Set();
+
+// 状态广播频繁。只在间隔变化时重设计时器，新增目标或打开面板时补拉过期数据。
+function scheduleMetrics(list, opening = false) {
+  const { trayMetricItems, metricsRefreshSec } = store.prefs();
+  const items = isMac ? trayMetricItems : [];
+  const active = !quitting && !suspended && !locked && (popoverOpen || items.length);
+  const targets = active ? metricTargets(list, items, popoverOpen) : [];
+  const stale = targets.filter(s => (opening || !pollingIds.has(s.id)) && Date.now() - (s.metricsAt ?? 0) > 3000);
+  pollingIds = new Set(targets.map(s => s.id));
+  if (stale.length) void refreshMetrics(stale.map(s => s.id));
+
+  const interval = pollingIds.size ? metricsRefreshSec * 1000 : 0;
+  if (interval === metricsInterval) return;
+  clearInterval(metricsTimer);
+  metricsInterval = interval;
+  metricsTimer = interval ? setInterval(() => void refreshMetrics([...pollingIds]), interval) : null;
 }
 
 // ---------- 启动和退出 ----------
@@ -867,6 +933,7 @@ function quit() {
 
 app.on("before-quit", () => {
   quitting = true;
+  scheduleMetrics([]);
 });
 // 「只在桌面端运行时运行」：桌面端退出（包括关机、注销、更新后重启）时停掉本机服务端
 app.on("will-quit", () => local.stopWithDesktop());
@@ -892,11 +959,29 @@ app.whenReady().then(() => {
   });
   apple = isMac ? createApple({ onChange: () => broadcast() }) : null;
 
+  // 锁屏和休眠可能重叠，两个条件都解除后才继续轮询。
+  for (const event of ["suspend", "resume", "lock-screen", "unlock-screen"]) {
+    powerMonitor.on(event, () => {
+      if (event === "suspend" || event === "resume") suspended = event === "suspend";
+      else locked = event === "lock-screen";
+      scheduleMetrics(snapshot().servers);
+    });
+  }
+
   createTray({
     showMain,
-    refresh: () => refreshAll({ quota: true }),
+    refresh: manualRefresh,
     quit,
+    onPopoverHidden: () => {
+      if (!popoverOpen) return;
+      popoverOpen = false;
+      scheduleMetrics(snapshot().servers);
+    },
     onPopoverShown: () => {
+      popoverOpen = true;
+      const state = snapshot();
+      popoverWebContents()?.send("shell:state", state);
+      scheduleMetrics(state.servers, true);
       // 面板打开时，过时超过一分钟的额度顺手刷一下（同一个账号只问一台）
       const stale = store.servers().filter((s) => {
         const r = rt(s.id);

@@ -14,6 +14,7 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { store } from "./store.js";
+import { canReadMetrics } from "./metric-selection.js";
 import { createPageLoader } from "./page-loader.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +35,8 @@ const CF_LOGIN_HOST = /(^|\.)cloudflareaccess\.com$/i;
  *   connecting?: boolean,
  *   cert?: { fingerprint: string, subject: string, issuer: string, error: string },
  *   quotas?: any[], quotaAt?: number, quotaFullAt?: number, quotaError?: string,
+ *   isAdmin?: boolean, metrics?: object, metricsAt?: number, metricsError?: string,
+ *   metricsUnsupported?: boolean, metricsForbidden?: boolean,
  *   server?: { at: number, unsupported?: boolean, version?: string, latest?: string | null, updateAvailable?: boolean,
  *              canUpgrade?: boolean, reason?: string, service?: string | null },
  *   upgrading?: boolean,
@@ -77,8 +80,18 @@ export function rt(id) {
   return r;
 }
 
+const probes = new WeakMap();
+const metricsLoading = new WeakMap();
+
 function patch(id, values) {
-  Object.assign(rt(id), values);
+  const r = rt(id);
+  Object.assign(r, values);
+  // 登录态或管理员身份失效时，同时作废在途请求，避免旧账号的数据重新出现。
+  if ((values.status && values.status !== "online") || values.isAdmin === false) {
+    probes.delete(r);
+    r.isAdmin = false;
+    clearMetrics(r);
+  }
   changed();
 }
 
@@ -162,7 +175,10 @@ function sessionFor(id) {
   if (configuredSessions.has(ses)) return ses;
   configuredSessions.add(ses);
   ses.cookies.on("changed", (_event, cookie) => {
-    if (cookie.name === "aim_session" && store.server(id)) clearQuota(id);
+    if (cookie.name !== "aim_session" || !store.server(id) || ses !== session.fromPartition(partitionOf(id))) return;
+    clearQuota(id);
+    patch(id, { isAdmin: false });
+    void probe(id);
   });
   ses.setUserAgent(plainUserAgent(ses.getUserAgent()));
 
@@ -534,6 +550,7 @@ export async function upgradeServer(id) {
         await new Promise((r) => setTimeout(r, 3000));
       }
     }
+    if (rt(id).metricsUnsupported) patch(id, { metricsUnsupported: false });
     await refreshServerVersion(id, true);
     return result;
   } finally {
@@ -558,22 +575,74 @@ function gated(id, gate) {
 /** 看看服务器在不在、登没登录。只用公开的 /api/me。 */
 export async function probe(id) {
   if (!store.server(id)) return;
+  const r = rt(id);
+  const request = Symbol();
+  probes.set(r, request);
+  const current = () => runtimes.get(id) === r && probes.get(r) === request;
   try {
     const { body, gate } = await getJson(id, "/api/me", 8000);
+    if (!current()) return;
     if (gate) return gated(id, gate);
     const status = body?.authed ? "online" : body?.needsSetup ? "setup" : "login";
+    const isAdmin = status === "online" && body?.user?.role === "admin";
     const wasOnline = rt(id).status === "online";
     if (status !== "online" && (rt(id).quotaAt || quotaLoading.has(id))) clearQuota(id);
-    patch(id, { status, error: undefined, access: undefined });
+    patch(id, { status, isAdmin, error: undefined, access: undefined });
     if (status === "online" && (!wasOnline || !rt(id).quotaAt)) void refreshQuota([id]);
     // 服务端版本：上线时、以及每 6 小时看一次有没有新版
     const info = rt(id).server;
     if (status === "online" && !rt(id).upgrading && (!info || Date.now() - info.at > 6 * 3600_000)) void refreshServerVersion(id);
   } catch (err) {
     // 页面仍在自动重试时保留「连接中」，避免并行探测抢先显示「连不上」。
-    if (rt(id).connecting) return;
+    if (!current() || r.connecting) return;
     patch(id, { status: "offline", error: err instanceof Error ? err.message : String(err) });
   }
+}
+
+// ---------- 设备资源 ----------
+
+function clearMetrics(r) {
+  metricsLoading.delete(r);
+  r.metrics = undefined;
+  r.metricsAt = undefined;
+  r.metricsError = undefined;
+  r.metricsUnsupported = false;
+  r.metricsForbidden = false;
+}
+
+async function fetchMetrics(id) {
+  const r = runtimes.get(id);
+  if (!r || !store.server(id) || !canReadMetrics(r) || metricsLoading.has(r)) return;
+  const request = Symbol();
+  metricsLoading.set(r, request);
+  const current = () => runtimes.get(id) === r && metricsLoading.get(r) === request;
+  try {
+    const result = await getJson(id, "/api/system/metrics", 9000);
+    if (!current()) return;
+    if (result.gate) return gated(id, result.gate);
+    if (result.unauthorized) {
+      clearQuota(id);
+      return patch(id, { status: "login" });
+    }
+    // 桌面端只显示当前值，不用把历史采样点随每份 IPC 快照传给页面。
+    const { cpu, memory, disk, process } = result.body;
+    if (!Number.isFinite(cpu?.percent) || !Number.isFinite(memory?.percent)) throw new Error("设备资源数据不完整");
+    Object.assign(r, { metrics: { cpu, memory, disk, process }, metricsAt: Date.now(), metricsError: undefined });
+    servers.emit("metrics");
+  } catch (err) {
+    if (!current()) return;
+    patch(id, {
+      metrics: undefined, metricsAt: undefined,
+      metricsUnsupported: err?.status === 404, metricsForbidden: err?.status === 403,
+      metricsError: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (current()) metricsLoading.delete(r);
+  }
+}
+
+export async function refreshMetrics(ids = store.servers().map(s => s.id)) {
+  await Promise.all(ids.map(fetchMetrics));
 }
 
 // ---------- 额度 ----------
@@ -725,8 +794,12 @@ export function pageWantsQuota(id) {
   else void refreshQuota([id], { full: true });
 }
 
-export function refreshAll({ quota = false } = {}) {
-  for (const server of store.servers()) void probe(server.id);
+export function refreshAll({ quota = false, metrics = false } = {}) {
+  for (const { id } of store.servers()) {
+    void probe(id).then(() => {
+      if (metrics) void refreshMetrics([id]);
+    });
+  }
   if (quota) void refreshQuota();
 }
 

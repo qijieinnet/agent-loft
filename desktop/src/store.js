@@ -25,11 +25,13 @@ import { defaultWindow, normalizeWindows } from "./awake.js";
  *   sleepWindows: import("./awake.js").SleepWindow[],
  *   sleepRequireLocked: boolean,
  *   trayItems: string[],
+ *   trayMetricItems: string[], metricsRefreshSec: number,
  *   trayBarMode: "remaining" | "used",
  *   localWithDesktop: boolean,
  * }} Prefs
  *   trayItems：macOS 菜单栏的快捷额度，每项是「服务器 id:agent:窗口」，
- *     服务器 id 是 * 表示所有服务器合起来取最高；空数组就只显示图标。
+ *     服务器 id 是 * 表示所有服务器合起来取最高。
+ *   trayMetricItems：每项是「服务器 id:cpu / mem / disk」，不能跨服务器合并。
  *   trayBarMode：额度条的实心部分是剩余额度（remaining，像电池）还是已用额度（used）。
  *   keepAwake：本机服务端有会话在跑（或在等授权 / 回答）时不让这台 Mac 休眠；只管本机，不管远程服务器。
  *   awakeMode / sleepWindows / sleepRequireLocked：防休眠模式和定时休眠的时段，见 awake.js。
@@ -48,6 +50,8 @@ const DEFAULT_PREFS = {
   sleepRequireLocked: true,
   trayItems: ["*:claude", "*:codex"],
   trayBarMode: "remaining",
+  trayMetricItems: [],
+  metricsRefreshSec: 10,
   localWithDesktop: false,
 };
 
@@ -73,10 +77,21 @@ let data = {
 
 const file = () => path.join(app.getPath("userData"), "config.json");
 
+function metricItems(items) {
+  if (!Array.isArray(items)) return [];
+  return [...new Set(items.filter(k => typeof k === "string" && /^[\w-]{1,64}:(cpu|mem|disk)$/.test(k)))];
+}
+
+function metricInterval(seconds) {
+  return Number.isFinite(seconds) ? Math.max(3, Math.min(300, Math.round(seconds))) : DEFAULT_PREFS.metricsRefreshSec;
+}
+
 export function loadStore() {
   try {
     const raw = JSON.parse(fs.readFileSync(file(), "utf8"));
     data = { ...data, ...raw, prefs: { ...DEFAULT_PREFS, ...raw.prefs } };
+    data.prefs.trayMetricItems = metricItems(data.prefs.trayMetricItems);
+    data.prefs.metricsRefreshSec = metricInterval(data.prefs.metricsRefreshSec);
   } catch {
     // 第一次打开，或文件坏了：用默认
   }
@@ -251,7 +266,7 @@ export const store = {
     tokenCache.delete(id);
     data.servers = data.servers.filter((s) => s.id !== id);
     if (data.lastActive === id) data.lastActive = null;
-    // 菜单栏额度里选了这台的项
+    data.prefs.trayMetricItems = data.prefs.trayMetricItems.filter((k) => !k.startsWith(`${id}:`));
     data.prefs.trayItems = data.prefs.trayItems.filter((k) => !k.startsWith(`${id}:`));
     save();
   },
@@ -273,6 +288,8 @@ export const store = {
     if (key === "trayItems") {
       value = [...new Set(value.filter((a) => typeof a === "string" && /^(\*|[\w-]{1,64}):[a-z0-9_-]{1,32}(?::[A-Za-z0-9_.!~*'()%-]{1,256})?$/.test(a)))];
     }
+    if (key === "trayMetricItems") value = metricItems(value);
+    if (key === "metricsRefreshSec") value = metricInterval(value);
     if (key === "trayBarMode" && !["remaining", "used"].includes(value)) throw new Error("未知的额度条显示方式");
     if (key === "awakeMode" && !["system", "always", "scheduled"].includes(value)) throw new Error("未知的防休眠模式");
     if (key === "sleepWindows") value = normalizeWindows(value);

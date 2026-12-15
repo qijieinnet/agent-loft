@@ -79,6 +79,17 @@ function agoText(at) {
   return `${Math.floor(s / 3600)} 小时前`;
 }
 
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return `${Number(bytes.toFixed(i && bytes < 100 ? 1 : 0))} ${units[i]}`;
+}
+
 /**
  * 一个 agent 的额度：标题一行（名称、套餐），每个额度窗口两行——
  *   5 小时        13:02 重置    12%

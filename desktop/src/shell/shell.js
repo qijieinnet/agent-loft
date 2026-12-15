@@ -3,6 +3,7 @@
 
 let state = null;
 let quotaSelection;
+let metricSelection;
 const $servers = document.getElementById("servers");
 const $panel = document.getElementById("panel");
 const $usage = document.getElementById("usage");
@@ -159,6 +160,7 @@ function buildManage() {
     onEnd: flushRender,
   });
   manage.quota = h("div", { class: "card" });
+  manage.metrics = h("div", { class: "card" });
   manage.sleep = h("div", { class: "card" });
   manage.local = h("div", { class: "card" });
   manage.apple = h("div", { class: "card" });
@@ -176,6 +178,8 @@ function buildManage() {
       manage.local,
       h("h2", {}, "额度显示"),
       manage.quota,
+      h("h2", {}, "设备资源"),
+      manage.metrics,
       h("h2", {}, "休眠"),
       manage.sleep,
       state.apple ? [h("h2", {}, "苹果应用"), manage.apple] : null,
@@ -425,7 +429,7 @@ function trayPicker(items) {
     if (state.servers.length > 1 || selected.some(key => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
   }
   return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示额度",
-    h("div", { class: "sub" }, "选择在菜单栏常驻显示的额度，每项独立显示，按住 ⌘ 可拖动位置。都不选就只显示图标，悬停可查看全部明细。"),
+    h("div", { class: "sub" }, "每项独立显示，按住 ⌘ 可拖动位置。额度和设备资源都不选时显示应用图标。"),
     h("div", { class: "tray-pick" }, lines.map(([sid, label]) => {
       const pool = sid === "*" ? state.servers : state.servers.filter(s => s.id === sid);
       return h("div", { class: "tray-line" }, h("span", { class: "tray-label" }, label),
@@ -442,6 +446,36 @@ function trayPicker(items) {
             } }), w.label);
         })));
     }))));
+}
+
+function metricPicker(items) {
+  const selected = new Set(items);
+  const rows = state.servers.map(s => {
+    const reason = s.status !== "online" ? STATUS_TEXT[s.status]
+      : s.metricsUnsupported ? "服务端版本不支持"
+      : s.metricsForbidden || !s.isAdmin ? "需要管理员权限" : "";
+    const choices = metricSelection.METRIC_CHOICES.map(({ id, label }) => {
+      const key = s.id + ":" + id;
+      const checked = selected.has(key);
+      return h("label", {}, h("input", {
+        type: "checkbox", value: key, checked, disabled: !!reason && !checked,
+        "aria-label": s.name + " · " + label,
+        onchange: e => {
+          const next = new Set(state.prefs.trayMetricItems);
+          if (e.target.checked) next.add(key);
+          else next.delete(key);
+          state.prefs.trayMetricItems = [...next];
+          void call("setPref", "trayMetricItems", state.prefs.trayMetricItems);
+        },
+      }), label);
+    });
+    return h("div", { class: "tray-line" },
+      h("div", { class: "tray-label", title: s.name }, s.name, reason ? h("div", { class: "sub" }, reason) : null),
+      h("div", { class: "pick metric-picks" }, choices));
+  });
+  return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示设备资源",
+    h("div", { class: "hint" }, "每项显示一个独立圆环，实心部分表示已用率。按住 ⌘ 可拖动位置，悬停可查看全部明细。"),
+    rows.length ? h("div", { class: "tray-pick" }, rows) : h("div", { class: "sub" }, "添加服务器后可选择指标。")));
 }
 
 /** 额度条的实心部分表示剩余还是已用 */
@@ -484,7 +518,7 @@ function renderPrefs() {
   });
   // 正在改数字、时间时别重画，不然光标会跳
   const editing = document.activeElement;
-  if ((manage.quota.contains(editing) || manage.sleep.contains(editing)) && ["number", "time"].includes(editing.type)) return;
+  if ([manage.quota, manage.metrics, manage.sleep].some(card => card.contains(editing)) && ["number", "time"].includes(editing.type)) return;
   fill(
     manage.quota,
     IS_MAC ? trayPicker(p.trayItems) : null,
@@ -492,6 +526,19 @@ function renderPrefs() {
     h("div", { class: "row" }, h("div", { class: "grow" }, "额度刷新间隔（分钟）", h("div", { class: "sub" }, PLATFORM === "linux" ? "跑完一轮时也会刷新。" : `跑完一轮、打开${TRAY_PLACE}面板时也会刷新。`)), interval),
     toggle("openAtLogin", "登录时自动启动", `启动后只在${TRAY_PLACE}，不弹窗口。`),
   );
+  fill(manage.metrics,
+    IS_MAC ? metricPicker(p.trayMetricItems) : null,
+    h("div", { class: "row" },
+      h("label", { class: "grow", for: "p-metricsRefreshSec" }, "设备资源刷新间隔（秒）",
+        h("div", { class: "hint" }, IS_MAC ? "3–300 秒。仅在菜单栏显示资源或打开面板时自动刷新。" : "3–300 秒。仅在托盘面板打开时自动刷新。")),
+      h("input", {
+        id: "p-metricsRefreshSec", class: "num", type: "number", min: 3, max: 300, value: p.metricsRefreshSec,
+        onchange: ({ target }) => {
+          const v = target.valueAsNumber;
+          target.value = Number.isFinite(v) ? Math.max(3, Math.min(300, Math.round(v))) : p.metricsRefreshSec;
+          void call("setPref", "metricsRefreshSec", target.valueAsNumber);
+        },
+      })));
   fill(manage.sleep, awakePrefs(p, toggle));
 }
 
@@ -516,8 +563,8 @@ function flushRender() {
   render();
 }
 
-import("../quota-selection.js").then(module => {
-  quotaSelection = module;
+Promise.all([import("../quota-selection.js"), import("../metric-selection.js")]).then(modules => {
+  [quotaSelection, metricSelection] = modules;
   window.loft.onState((s) => {
     state = s;
     render();

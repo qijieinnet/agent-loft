@@ -3,13 +3,15 @@
 // 用临时配置目录启动，检查自己的几个界面真的画得出来、没有脚本报错：
 // 首次启动向导 → 点「只连接其他服务器」→ 设置页的各个区块 → 用量汇总 → 菜单栏面板。
 // 这些界面是普通脚本拼的，没有类型检查，改坏了只会表现成「一片空白、点什么都没反应」。
-import { app, BaseWindow, BrowserWindow, Menu, webContents } from "electron";
+import { app, BaseWindow, Menu, powerMonitor, webContents } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { metricBars } from "./metric-selection.js";
 import { quotaBars, renderQuotaImage, renderQuotaImages } from "./tray-image.js";
-import { setTrayQuota, trayStateForTest } from "./tray.js";
+import { probe, refreshMetrics } from "./servers.js";
+import { hidePopover, metricDetailForTest, setTrayQuota, trayStateForTest } from "./tray.js";
 
 export const smoke = process.env.AGENT_LOFT_DESKTOP_SMOKE === "1";
 
@@ -50,7 +52,7 @@ function junkIn(text) {
   return /.{0,20}(\bnull\b|\bundefined\b|\[object [^\]]*\]|\bNaN\b).{0,20}/.exec(text)?.[0] ?? null;
 }
 
-/** @param {{ openPopover: () => Electron.WebContents }} hooks */
+/** @param {{ openPopover: (show?: boolean) => Electron.WebContents }} hooks */
 export async function runSmoke({ openPopover }) {
   const fail = (msg) => {
     console.error(`冒烟测试失败：${msg}`);
@@ -187,54 +189,101 @@ export async function runSmoke({ openPopover }) {
     if (junk) return fail(`菜单栏面板里有渲染残渣：「${junk}」`);
 
     {
-      const servers = [{ id: "qnap", quotas: [
-        { agent: "codex", windows: [{ short: "7d", percent: 2 }] },
-        { agent: "claude", windows: [{ short: "5h", percent: 20 }, { short: "7d", percent: 45 }] },
-        { agent: "agy", windows: [
-          { id: "3p-weekly", short: "3P 7d", percent: 30 },
-          { id: "gemini-5h", short: "G 5h", percent: 10 },
-          { id: "gemini-weekly", short: "G 7d", percent: 25 },
-        ] },
-      ] }];
+      const servers = [{
+        id: "qnap",
+        status: "online",
+        isAdmin: true,
+        metrics: {
+          cpu: { percent: 34.2, cores: 8, loadAvg: [1.2, 0.9, 0.7] },
+          memory: { percent: 62.5, usedBytes: 10 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+          disk: { percent: 81.0, availableBytes: 120 * 1024 ** 3 },
+          process: { rssBytes: 256 * 1024 ** 2 },
+        },
+        quotas: [
+          { agent: "codex", windows: [{ short: "7d", percent: 2 }] },
+          { agent: "claude", windows: [{ short: "5h", percent: 20 }, { short: "7d", percent: 45 }] },
+          { agent: "agy", windows: [
+            { id: "3p-weekly", short: "3P 7d", percent: 30 },
+            { id: "gemini-5h", short: "G 5h", percent: 10 },
+            { id: "gemini-weekly", short: "G 7d", percent: 25 },
+          ] },
+        ],
+      }];
       const codexOnly = quotaBars(servers, ["qnap:codex"]);
       if (codexOnly.length !== 1 || codexOnly[0].ring !== 98) return fail("只有周额度时应显示剩余 98% 的 Codex 圆环");
       const allBars = quotaBars(servers, ["qnap:codex", "qnap:claude", "qnap:agy:3p-weekly", "qnap:agy:gemini-5h", "qnap:agy:gemini-weekly"]);
       if (allBars.length !== 4 || allBars[1].top !== 80 || allBars[1].bottom !== 55 || allBars[2].top !== 90 || allBars[3].ring !== 70) {
         return fail(`菜单栏额度圆环分组或顺序不对：${JSON.stringify(allBars)}`);
       }
-      const image = await renderQuotaImage(allBars);
-      if (!image || image.isEmpty()) return fail("菜单栏圆环和双半圆图标没有画出来");
-      const splitImages = await renderQuotaImages(allBars);
-      if (!splitImages || splitImages.length !== allBars.length || splitImages.some((img) => !img || img.isEmpty() || img.getSize().width !== 18 || img.getSize().height !== 22)) {
-        return fail("菜单栏独立额度图标尺寸不对（应为每项 18×22 pt）");
+      const resBars = metricBars(servers, ["qnap:cpu", "qnap:mem", "qnap:disk"]);
+      if (resBars.length !== 3 || resBars[0].ring !== 34 || resBars[1].ring !== 63 || resBars[2].ring !== 81) {
+        return fail(`菜单栏设备资源圆环数值不对：${JSON.stringify(resBars)}`);
       }
+      const combinedBars = [...allBars, ...resBars];
+      const image = await renderQuotaImage(combinedBars);
+      if (!image || image.isEmpty()) return fail("菜单栏圆环和设备资源图标没有画出来");
+      const splitImages = await renderQuotaImages(combinedBars);
+      if (!splitImages || splitImages.length !== combinedBars.length || splitImages.some((img) => !img || img.isEmpty() || img.getSize().width !== 18 || img.getSize().height !== 22)) {
+        return fail("菜单栏独立圆环图标尺寸不对（应为每项 18×22 pt）");
+      }
+      // 固定外圈，确认三种中心图标不同。
+      const centers = await renderQuotaImages(resBars.map(b => ({ ...b, ring: 50 })));
+      if (!centers || new Set(centers.map(img => img.toDataURL())).size !== 3) return fail("设备资源中心图标无法区分");
       if (isMac) {
         const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-        await setTrayQuota(servers, ["qnap:codex", "qnap:claude"], "remaining");
-        const two = trayStateForTest();
-        if (two.hasDefault || two.items.length !== 2) return fail(`应渲染 2 个独立菜单栏图标，实际：${JSON.stringify(two)}`);
-        if (new Set(two.items.map((x) => x.guid)).size !== 2 || two.items.some((x) => !uuidRe.test(x.guid || ""))) {
-          return fail(`独立菜单栏图标 GUID 不合法：${JSON.stringify(two.items)}`);
+        await setTrayQuota(servers, ["qnap:codex", "qnap:claude"], "remaining", ["qnap:cpu"]);
+        const three = trayStateForTest();
+        if (three.hasDefault || three.items.length !== 3) return fail(`应渲染 3 个独立菜单栏图标（额度 + 设备资源），实际：${JSON.stringify(three)}`);
+        if (new Set(three.items.map((x) => x.guid)).size !== 3 || three.items.some((x) => !uuidRe.test(x.guid || ""))) {
+          return fail(`独立菜单栏图标 GUID 不合法：${JSON.stringify(three.items)}`);
+        }
+        await setTrayQuota(servers, [], "remaining", ["qnap:cpu"]);
+        const metricOnly = trayStateForTest();
+        if (metricOnly.hasDefault || metricOnly.items.length !== 1 || metricOnly.items[0].key !== '["metric","qnap","cpu"]') {
+          return fail(`只留设备资源项时应仅保留设备资源图标，实际：${JSON.stringify(metricOnly)}`);
         }
         await setTrayQuota(servers, ["qnap:codex"], "remaining");
         const one = trayStateForTest();
         if (one.hasDefault || one.items.length !== 1 || one.items[0].key !== '["qnap","codex",""]') {
-          return fail(`减少额度项后应只保留剩余图标，实际：${JSON.stringify(one)}`);
+          return fail(`只选额度时应只保留额度图标，实际：${JSON.stringify(one)}`);
         }
-        await setTrayQuota(servers, [], "remaining");
+        await setTrayQuota(servers, [], "remaining", []);
         const back = trayStateForTest();
         if (!back.hasDefault || back.items.length !== 0 || !uuidRe.test(back.defaultGuid || "")) {
-          return fail(`清空额度项后应恢复默认图标，实际：${JSON.stringify(back)}`);
+          return fail(`清空额度和设备资源项后应恢复默认图标，实际：${JSON.stringify(back)}`);
         }
       }
     }
 
     // 冷启动：页面先连一个还没监听的端口，服务稍后启动，应该自动恢复并挂回窗口。
     let signedIn = false;
+    let role = "member";
+    let metricRequests = 0;
+    let metricStatus = 200;
+    let minimalMetrics = false;
     const delayed = http.createServer((req, res) => {
       if (req.url === "/api/me") {
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ authed: signedIn }));
+        res.end(JSON.stringify({ authed: signedIn, ...(signedIn ? { user: { id: "u1", name: "smoke", role } } : {}) }));
+      } else if (req.url === "/api/system/metrics") {
+        metricRequests++;
+        if (metricStatus !== 200) {
+          res.writeHead(metricStatus);
+          return res.end();
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          at: Date.now(),
+          hostname: "smoke-host",
+          platform: "darwin",
+          arch: "arm64",
+          cpu: { percent: 28.4, cores: 8, model: "Smoke CPU", loadAvg: [1.2, 0.8, 0.5] },
+          memory: { percent: 75, usedBytes: 12 * 1024 ** 3, totalBytes: 16 * 1024 ** 3, availableBytes: 6.2 * 1024 ** 3, source: "vm_stat" },
+          disk: { path: "/tmp", percent: 90, usedBytes: 180 * 1024 ** 3, totalBytes: 200 * 1024 ** 3, availableBytes: 20 * 1024 ** 3 },
+          process: { rssBytes: 180 * 1024 ** 2, heapUsedBytes: 60 * 1024 ** 2, uptimeSec: 120 },
+          ...(minimalMetrics ? { cpu: { percent: 19, cores: 8, loadAvg: null }, disk: null, process: null } : {}),
+          history: [],
+        }));
       } else if (req.url.startsWith("/api/")) {
         res.setHeader("Content-Type", "application/json");
         const windows = ["G 5h", "G 7d", "3P 5h", "3P 7d"].map((short, i) => ({ short, label: short, id: String(i), percent: i * 10 }));
@@ -265,6 +314,55 @@ export async function runSmoke({ openPopover }) {
     signedIn = true;
     await js('window.loft.call("refresh")');
     await until(() => pop.executeJavaScript('document.querySelectorAll(".quota-row").length === 4'), "菜单栏面板显示全部四个窗口");
+    await js('window.loft.call("manage")');
+    if (isMac) await until(() => js(`document.querySelector('.metric-picks input[value="${delayedId}:cpu"]')?.disabled`), "非管理员不能勾选设备资源");
+    await js(`(() => {
+      const input = document.getElementById("p-metricsRefreshSec");
+      input.value = "3";
+      input.dispatchEvent(new Event("change"));
+    })()`);
+    await until(() => js('window.loft.state().then(s => s.prefs.metricsRefreshSec === 3)'), "设备资源刷新间隔保存");
+    role = "admin";
+    await probe(delayedId);
+    if (metricRequests) return fail("面板未打开且未勾选时不应自动拉取资源");
+    openPopover(true);
+    await until(() => pop.executeJavaScript('document.querySelectorAll(".metric-cell").length === 3 && !document.querySelector(".metric-details")'), "菜单栏面板显示紧凑设备资源条");
+    if (!(await pop.executeJavaScript(`document.querySelector(".metric-cell.warn .pct")?.textContent === "75%" &&
+        document.querySelector(".metric-cell.bad .pct")?.textContent === "90%"`))) return fail("资源告警色阈值不正确");
+    await pop.executeJavaScript('document.querySelector(".metrics-bar").dispatchEvent(new MouseEvent("mouseenter"))');
+    await until(() => {
+      const d = metricDetailForTest();
+      return d.visible && d.serverId === delayedId && !!d.webContents;
+    }, "悬停设备资源条在旁弹出详情 Popover");
+    const detailWc = metricDetailForTest().webContents;
+    await until(() => detailWc.executeJavaScript('!!document.querySelector(".detail-card") && document.body.innerText.includes("RSS 180 MB")'), "侧边详情 Popover 渲染设备资源明细");
+    const detail = await detailWc.executeJavaScript('document.querySelector(".detail-card").innerText');
+    for (const text of ["28.4%", "8 核", "负载 1.2 / 0.8 / 0.5", "已用 12 GB / 16 GB", "可用 20 GB", "RSS 180 MB"]) {
+      if (!detail.includes(text)) return fail(`侧边设备资源详情缺少「${text}」`);
+    }
+    await until(() => metricRequests >= 2, "面板展开期间定时拉取设备资源", 6000);
+    // 只向 Electron 事件监听器发送模拟事件，不触发系统锁屏或休眠。
+    const beforeLock = metricRequests;
+    powerMonitor.emit("lock-screen");
+    powerMonitor.emit("suspend");
+    powerMonitor.emit("resume");
+    await sleep(3300);
+    if (metricRequests !== beforeLock) return fail("休眠恢复后仍锁屏时不应轮询");
+    minimalMetrics = true;
+    powerMonitor.emit("unlock-screen");
+    await until(async () => {
+      const cells = await pop.executeJavaScript('document.querySelectorAll(".metric-cell").length');
+      const txt = await detailWc.executeJavaScript('document.querySelector(".detail-card")?.innerText || ""');
+      return cells === 2 && !txt.includes("RSS") && txt.includes("19%");
+    }, "解锁后立即恢复采样，缺少磁盘、负载和进程时隐藏对应明细", 2500);
+    minimalMetrics = false;
+    await pop.executeJavaScript('document.querySelector(".tool").click()');
+    await until(() => pop.executeJavaScript('document.querySelectorAll(".metric-cell").length === 3'), "面板刷新按钮更新设备资源", 2500);
+    hidePopover();
+    if (metricDetailForTest().visible) return fail("主面板收起后侧边设备资源详情未联动隐藏");
+    const count = metricRequests;
+    await sleep(3300);
+    if (metricRequests !== count) return fail("关闭面板后仍在空闲轮询");
     if (await js('!!document.querySelector("#toolbar-quota")')) return fail("窗口顶栏不应再显示额度按钮");
     if (isMac) {
       await js('window.loft.call("manage")');
@@ -274,12 +372,43 @@ export async function runSmoke({ openPopover }) {
       await until(() => js('window.loft.state().then((s) => s.prefs.trayItems.includes("*:agy:3"))'), "勾选后保存到 trayItems");
       await js(pick + ".click()");
       await until(() => js('window.loft.state().then((s) => !s.prefs.trayItems.includes("*:agy:3"))'), "取消勾选后从 trayItems 移除");
+
+      const metricKey = `${delayedId}:cpu`;
+      const metricPick = `document.querySelector('.metric-picks input[value=${JSON.stringify(metricKey)}]')`;
+      await until(() => js(`!!(${metricPick}) && !(${metricPick}).disabled`), "菜单栏设备资源设置项可用");
+      await js(`(${metricPick}).click()`);
+      await until(() => js(`window.loft.state().then((s) => s.prefs.trayMetricItems.includes(${JSON.stringify(metricKey)}))`), "勾选后保存到 trayMetricItems");
+      await until(() => metricRequests > count && trayStateForTest().items.some(x => x.key === JSON.stringify(["metric", delayedId, "cpu"])), "面板关闭时常驻 CPU 圆环");
+      metricStatus = 403;
+      await refreshMetrics([delayedId]);
+      await js(`(${metricPick}).click()`);
+      await until(() => js(`window.loft.state().then((s) => !s.prefs.trayMetricItems.includes(${JSON.stringify(metricKey)}))`), "取消勾选后从 trayMetricItems 移除");
     }
+    for (const [status, flag] of [[403, "metricsForbidden"], [404, "metricsUnsupported"]]) {
+      metricStatus = status;
+      await refreshMetrics([delayedId]);
+      const before = metricRequests;
+      await probe(delayedId);
+      await refreshMetrics([delayedId]);
+      const s = await connection();
+      if (metricRequests !== before || !s[flag] || s.metrics || s.metricsAt) return fail(`HTTP ${status} 后未清空缓存或停止请求`);
+      role = "member";
+      await probe(delayedId);
+      role = "admin";
+      await probe(delayedId);
+    }
+    metricStatus = 200;
+    await js('window.loft.call("refresh")');
+    await until(async () => (await connection()).metrics?.cpu?.cores === 8, "手动刷新设备资源");
+    metricStatus = 401;
+    await refreshMetrics([delayedId]);
+    const expired = await connection();
+    if (expired.status !== "login" || expired.isAdmin || expired.metrics || expired.quotas) return fail("登录过期后未清理状态");
     delayed.close();
 
     await sleep(500);
     if (errors.length) return fail("界面里有脚本报错");
-    console.log("冒烟测试通过：向导、设置页、菜单栏面板、服务端冷启动重试都正常");
+    console.log("冒烟测试通过：向导、设置页、菜单栏图标和面板、资源轮询与权限、服务端冷启动重试都正常");
     app.exit(0);
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));

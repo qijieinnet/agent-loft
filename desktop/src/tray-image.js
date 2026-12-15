@@ -1,4 +1,4 @@
-// macOS 菜单栏图标换成圆环额度：中间是引擎图标（Claude / Codex / Antigravity），外圈是额度环。
+// macOS 菜单栏圆环：中间是引擎或设备图标，外圈是额度或设备资源已用率。
 // 只有一个额度窗口时外圈画完整一圈；同时有 5 小时和周额度时分成上下两段弧：
 // 顶部半圆显示 5 小时额度（占圆的 40%），底部半圆显示周额度（占 60%）。
 // 默认实心部分是还剩多少（像电池），设置里可以换成实心是用掉多少，另一部分变淡。
@@ -14,7 +14,7 @@ const SCALE = 2;
 // OpenAI 的 Blossom 标志：https://openai.com/brand/
 const CHATGPT_MARK = new URL("../assets/chatgpt-blossom-black.svg", import.meta.url);
 
-/** @typedef {{ key?: string, agent: string, ring: number } | { key?: string, agent: string, top: number, bottom: number }} QuotaBar */
+/** @typedef {{ key?: string, agent: string, ring: number } | { key?: string, agent: string, top: number, bottom: number } | { kind: "metric", metric: string, ring: number }} TrayBar */
 
 export { quotaBars } from "./quota-selection.js";
 
@@ -147,13 +147,49 @@ async function draw(bars, height, scale, logoData, split) {
     ctx.fillText(String(agent || "?").slice(0, 1).toUpperCase(), px(cx), px(cy + 0.5));
   };
 
+  // 10×10 pt，半点对齐 @2x 像素。镂空部分保留透明，让系统为模板图着色。
+  const drawMetric = (metric, cx, cy) => {
+    ctx.save();
+    ctx.translate(px(cx - 5), px(cy - 5));
+    ctx.scale(scale, scale);
+    ctx.fillStyle = "#000";
+    ctx.beginPath();
+    if (metric === "cpu") {
+      ctx.roundRect(1.5, 1.5, 7, 7, 1);
+      ctx.rect(3, 3, 4, 4);
+      ctx.rect(4, 4, 2, 2);
+      for (const n of [2.5, 4.5, 6.5]) {
+        ctx.rect(n, 0, 1, 1.5);
+        ctx.rect(n, 8.5, 1, 1.5);
+        ctx.rect(0, n, 1.5, 1);
+        ctx.rect(8.5, n, 1.5, 1);
+      }
+    } else if (metric === "mem") {
+      ctx.roundRect(0, 2, 10, 5.5, 0.75);
+      for (const x of [1, 4, 7]) ctx.rect(x, 3, 2, 3);
+      for (const x of [1, 2.5, 4, 6.5, 8]) ctx.rect(x, 7.5, 1, 1);
+    } else {
+      // 硬盘侧视图：斜面、前面板和指示灯。
+      ctx.moveTo(0, 5);
+      ctx.lineTo(2, 1);
+      ctx.lineTo(8, 1);
+      ctx.lineTo(10, 5);
+      ctx.closePath();
+      ctx.roundRect(0, 6, 10, 3, 1);
+      ctx.rect(6.5, 7, 2, 1);
+    }
+    ctx.fill("evenodd");
+    ctx.restore();
+  };
+
   const drawBar = (b, cx, cy) => {
     if ("ring" in b) {
       drawSingleRing(cx, cy, b.ring);
     } else {
       drawSplitRing(cx, cy, b.top, b.bottom);
     }
-    drawCenterMark(b.agent, cx, cy);
+    if (b.kind === "metric") drawMetric(b.metric, cx, cy);
+    else drawCenterMark(b.agent, cx, cy);
   };
 
   const cy = height / 2;
@@ -194,7 +230,7 @@ function runDraw(bars, split) {
         `(${draw})(${JSON.stringify(bars)}, ${HEIGHT}, ${SCALE}, ${JSON.stringify(logoData)}, ${Boolean(split)})`,
       );
     } catch (err) {
-      console.warn("[tray] 画额度图标失败:", err instanceof Error ? err.message : err);
+      console.warn("[tray] 画圆环图标失败:", err instanceof Error ? err.message : err);
       return null;
     }
   });
@@ -204,7 +240,7 @@ function runDraw(bars, split) {
 
 /**
  * 画出菜单栏用的模板图（合并成一张）。画不出来返回 null，调用方继续用原来的图标。
- * @param {QuotaBar[]} bars
+ * @param {TrayBar[]} bars
  * @returns {Promise<Electron.NativeImage | null>}
  */
 export async function renderQuotaImage(bars) {
@@ -214,8 +250,8 @@ export async function renderQuotaImage(bars) {
 }
 
 /**
- * 把每一项额度画成各自独立的 18×22 pt 菜单栏模板图，顺序与 bars 一致。画不出来返回 null。
- * @param {QuotaBar[]} bars
+ * 把每一项画成各自独立的 18×22 pt 菜单栏模板图，顺序与 bars 一致。画不出来返回 null。
+ * @param {TrayBar[]} bars
  * @returns {Promise<Electron.NativeImage[] | null>}
  */
 export async function renderQuotaImages(bars) {

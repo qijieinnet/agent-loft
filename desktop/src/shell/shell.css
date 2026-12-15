@@ -403,7 +403,7 @@ form.server-form {
 .switch:checked::after {
   transform: translateX(14px);
 }
-/* 菜单栏显示哪些额度：每台服务器一行 */
+/* 菜单栏额度和设备资源：每台服务器一行 */
 .tray-pick {
   display: flex;
   flex-direction: column;
@@ -1048,4 +1048,6 @@ details.advanced .field input {
 
 .tray-line:has(.quota-picks) { align-items: flex-start; flex-direction: column; gap: 2px; }
 .quota-picks { max-width: 100%; flex-wrap: wrap; }
-.quota-picks label { display: inline-flex; align-items: center; min-height: 44px; gap: 4px; }
+.quota-picks label, .metric-picks label { display: inline-flex; align-items: center; min-height: 44px; gap: 4px; }
+.metric-picks { gap: 14px; font-size: 13px; }
+.metric-picks label:has(:disabled) { color: var(--fg-3); }

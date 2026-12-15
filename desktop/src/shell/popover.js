@@ -1,4 +1,4 @@
-// 菜单栏面板：各服务器的额度、待处理、运行中。鼠标移到菜单栏图标上弹出（不抢焦点），点击固定。
+// 菜单栏面板：各服务器的额度、设备资源、待处理、运行中。鼠标移到菜单栏图标上弹出（不抢焦点），点击固定。
 
 const $root = document.getElementById("root");
 const call = (method, ...args) => window.loft.call(method, ...args);
@@ -8,12 +8,13 @@ let refreshing = false;
 function render() {
   if (!state) return;
   const dup = duplicateQuotas(state.servers);
-  const lastAt = Math.max(0, ...state.servers.map((s) => s.quotaAt ?? 0));
+  const lastAt = Math.max(0, ...state.servers.map(s => Math.max(s.quotaAt ?? 0, s.metricsAt ?? 0)));
 
-  const refreshBtn = h("button", { class: `tool ${refreshing ? "spin" : ""}`, title: "刷新额度", onclick: refresh });
+  const refreshBtn = h("button", { class: `tool ${refreshing ? "spin" : ""}`, title: "刷新额度和设备资源", onclick: refresh });
   refreshBtn.innerHTML =
     '<svg viewBox="0 0 20 20" width="14" height="14"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
+  const scrollTop = document.body.scrollTop;
   fill(
     $root,
     h(
@@ -27,7 +28,51 @@ function render() {
     // 打开主窗口：双击菜单栏图标；设置、退出：右键菜单 / 主窗口里
     h("div", { class: "servers" }, state.servers.length ? state.servers.map((s) => serverBlock(s, dup)) : h("div", { class: "empty" }, "还没有添加服务器")),
   );
+  document.body.scrollTop = scrollTop;
   reportSize();
+}
+
+function metricsBlock(serverId, { cpu, memory, disk }) {
+  const cell = (name, percent) => {
+    if (!Number.isFinite(percent)) return null;
+    const pct = Math.max(0, Math.min(100, percent));
+    const level = pct >= 90 ? "bad" : pct >= 75 ? "warn" : "";
+    return h(
+      "span",
+      { class: `metric-cell ${level}`.trim() },
+      h(
+        "span",
+        { class: "metric-top" },
+        h("span", { class: "label" }, name),
+        h("span", { class: "pct" }, `${Math.round(pct)}%`),
+      ),
+      h("span", { class: "bar" }, h("i", { style: { width: `${Math.max(pct, pct ? 2 : 0)}%` } })),
+    );
+  };
+
+  const cells = [
+    cell("CPU", cpu.percent),
+    cell("内存", memory.percent),
+    disk ? cell("磁盘", disk.percent) : null,
+  ].filter(Boolean);
+
+  return h(
+    "div",
+    { class: "metrics" },
+    h(
+      "div",
+      {
+        class: "metrics-bar",
+        "data-server-id": serverId,
+        onmouseenter: (e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          void call("showMetricDetail", serverId, { top: rect.top, height: rect.height });
+        },
+        onmouseleave: () => void call("hideMetricDetail", false),
+      },
+      h("span", { class: "metric-grid" }, cells),
+    ),
+  );
 }
 
 function serverBlock(s, dup) {
@@ -70,6 +115,7 @@ function serverBlock(s, dup) {
     block.append(h("div", { class: "note" }, s.error));
   }
 
+  if (s.status === "online" && s.isAdmin && s.metrics) block.append(metricsBlock(s.id, s.metrics));
   if (s.server?.updateAvailable && s.server.canUpgrade) {
     block.append(h("button", { class: "note update-note", onclick: () => call("manage") }, `服务端有新版本 ${s.server.latest}，点这里去升级`));
   }
@@ -123,3 +169,4 @@ window.loft.state().then((s) => {
 });
 // 「更新于 x 分钟前」跟着走
 setInterval(render, 30_000);
+document.body.addEventListener("scroll", () => void call("hideMetricDetail", true), { passive: true });
