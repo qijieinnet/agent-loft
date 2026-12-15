@@ -9,7 +9,7 @@ import { npmBin, npmEnv, run } from "../core/npm-run.js";
 import { newer } from "../core/upgrade.js";
 import { agentEnvironment } from "../core/agent-env.js";
 
-export type CliEngine = "codex" | "dsh" | "agy" | "trae";
+export type CliEngine = "codex" | "dsh" | "omp" | "agy" | "trae";
 type Plan = { current: string; latest: string; executable: string; realPath: string; command: string; args: string[] };
 type State = { path: string; checking?: Promise<void>; plan?: Plan; checkedAt?: number; error?: string; restart?: boolean };
 const states = new Map<CliEngine, State>();
@@ -44,6 +44,7 @@ function executablePath(command: string): string {
 async function output(cmd: string, args: string[], timeout = 30_000, id?: CliEngine) {
   const env = agentEnvironment(cmd === npmBin() ? npmEnv() : process.env);
   if (id === "codex" && config().agents.codex.home) env.CODEX_HOME = config().agents.codex.home;
+  if (id === "omp" && config().agents.omp.home) env.PI_CODING_AGENT_DIR = config().agents.omp.home;
   const result = await run(cmd, args, timeout, env);
   if (result.code !== 0) throw new Error(result.out.slice(-600) || "引擎命令执行失败");
   return stripVTControlCharacters(result.out);
@@ -93,6 +94,12 @@ async function check(id: CliEngine, configured: string): Promise<Plan> {
     const arch = process.arch === "x64" ? "amd64" : process.arch;
     const musl = os === "linux" && !(process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime;
     latest = await releaseVersion(`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${os}_${arch}${musl ? "_musl" : ""}.json`);
+  } else if (id === "omp") {
+    const message = await output(executable, ["update", "--check"], 30_000, id);
+    const found = message.match(versions)?.map(v => v.replace(/^v/, "")).filter(v => stable.test(v));
+    latest = found?.sort((a, b) => newer(b, a) ? 1 : newer(a, b) ? -1 : 0)[0] ??
+      (/up[ -]to[ -]date|already.*latest|已是最新/i.test(message) ? current : "");
+    args = ["update"];
   } else if (id === "trae") {
     // Older releases may not implement the read-only 'check' subcommand.
     if (!/\bcheck\b/i.test(await output(executable, ["update", "--help"]))) throw new Error("当前 TRAE CLI 不支持检查更新，请先使用官方更新工具");

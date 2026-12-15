@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { AGENT_IDS, accountBoundEngine, config, listWorkspaceDirs, resolveWorkspacePath, saveConfig, type AppConfig } from "../../core/config.js";
+import { dataDir } from "../../home.js";
 import { expandHomePath } from "../../core/paths.js";
 import { cleanCustomCommands } from "../../core/command-catalog.js";
 import { quickAskApi } from "./quick-ask.js";
@@ -449,6 +450,33 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
           p[key] = key === "path" ? t || "dsh" : t;
         }
         if ("defaultEffort" in p && !["", "off", "low", "high", "max"].includes(String(p.defaultEffort))) throw new HttpError(400, "dsh 的思考程度只能是 off / low / high / max");
+        if ("defaultModel" in p && (typeof p.defaultModel !== "string" || p.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
+      }
+      if (id === "omp") {
+        const p = patch as Record<string, unknown>;
+        for (const key of ["path", "home", "config"] as const) {
+          if (!(key in p)) continue;
+          const v = p[key];
+          if (typeof v !== "string" || v.length > 500) throw new HttpError(400, "路径不对");
+          const t = expandHomePath(v);
+          if (key === "path") {
+            if (t && /[\\/]/.test(t) && !path.isAbsolute(t)) {
+              throw new HttpError(400, "omp 可执行文件只能写命令名（如 omp）或绝对路径（支持 ~/）");
+            }
+            p[key] = t || "omp";
+          } else {
+            if (t && !path.isAbsolute(t)) {
+              throw new HttpError(400, key === "home" ? "OMP 目录要写绝对路径（支持 ~/），留空用 ~/.omp/agent" : "配置覆盖文件要写绝对路径（支持 ~/），留空不加");
+            }
+            if (key === "home" && t && path.resolve(t) === path.resolve(dataDir, "pi")) {
+              throw new HttpError(400, "OMP 目录不能与内置 pi 数据目录（data/pi）重合");
+            }
+            p[key] = t;
+          }
+        }
+        if ("defaultEffort" in p && !["", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(p.defaultEffort))) {
+          throw new HttpError(400, "Oh My Pi 的思考程度只能是 off / auto / minimal / low / medium / high / xhigh / max");
+        }
         if ("defaultModel" in p && (typeof p.defaultModel !== "string" || p.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
       }
       Object.assign(next.agents[id], patch);
@@ -1666,7 +1694,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }));
     return;
   }
-  const restartEngine = /^\/api\/engine-packages\/(claude|pi|workbuddy|codex|agy|dsh|trae)\/restart$/.exec(p);
+  const restartEngine = /^\/api\/engine-packages\/(claude|pi|workbuddy|codex|agy|dsh|omp|trae)\/restart$/.exec(p);
   if (restartEngine && method === "POST") {
     const id = restartEngine[1]!;
     const state = engineIds.includes(id as PackageEngine) ? packageStatus(id as PackageEngine) : cliStatus(id as CliEngine);
@@ -1680,7 +1708,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     sendJson(res, 200, { ok: true });
     return;
   }
-  const cliRoute = /^\/api\/engine-packages\/(codex|agy|dsh|trae)(?:\/(check|install))?$/.exec(p);
+  const cliRoute = /^\/api\/engine-packages\/(codex|agy|dsh|omp|trae)(?:\/(check|install))?$/.exec(p);
   if (cliRoute) {
     const id = cliRoute[1] as CliEngine;
     try {
@@ -2173,6 +2201,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   if (p === "/api/account/memory" && method === "PUT") {
     const body = await readJsonBody<{ enabled?: boolean; about?: string; curate?: Partial<CurateSettings>; chatHistory?: boolean }>(req);
+    if (body.curate && typeof body.curate === "object" && typeof body.curate.agent === "string" && body.curate.agent !== "auto" && !canUseExpert(user.id, body.curate.agent)) {
+      throw new HttpError(403, "当前账号无权使用该引擎进行记忆整理");
+    }
     sendJson(
       res,
       200,

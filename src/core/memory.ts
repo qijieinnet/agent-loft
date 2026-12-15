@@ -107,7 +107,7 @@ export type CurateSettings = {
   idleMinutes: number;
   dailyHour: number;
   /** auto：Claude 能用就用 Claude，否则 Codex */
-  agent: "auto" | "claude" | "codex" | "workbuddy" | "pi" | "dsh";
+  agent: "auto" | "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "omp";
   /** 空 = 这个 agent 最省的默认（Claude 用 Haiku，Codex 用默认模型、思考程度 low） */
   model: string;
   /** 定期全局整顿存量记忆的频率：每周 / 每月 / 仅手动 / 不整顿 */
@@ -139,7 +139,7 @@ function cleanCurate(raw: Partial<CurateSettings> | undefined, base: CurateSetti
     : base.experts;
   const idle = Math.round(Number(r.idleMinutes ?? base.idleMinutes));
   const hour = Math.round(Number(r.dailyHour ?? base.dailyHour));
-  const agent = (["auto", "claude", "codex", "workbuddy", "pi", "dsh"] as const).find((a) => a === r.agent) ?? base.agent;
+  const agent = (["auto", "claude", "codex", "workbuddy", "pi", "dsh", "omp"] as const).find((a) => a === r.agent) ?? base.agent;
   const model = typeof r.model === "string" ? r.model.trim().slice(0, 100) : base.model;
   const consolidateWhen = (["weekly", "monthly", "manual", "off"] as const).find((w) => w === r.consolidateWhen) ?? base.consolidateWhen;
   const consolidateModel = typeof r.consolidateModel === "string" ? r.consolidateModel.trim().slice(0, 100) : base.consolidateModel;

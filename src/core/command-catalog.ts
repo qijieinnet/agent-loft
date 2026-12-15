@@ -42,6 +42,7 @@ export const BUILTIN_COMMANDS: BuiltinSpec[] = [
   { name: "trae", description: "换成 TRAE 企业版专家（开新会话）", multiAgentOnly: true, chatOnly: true },
   { name: "agy", description: "换成 Antigravity 专家（开新会话）", multiAgentOnly: true, chatOnly: true },
   { name: "dsh", description: "换成 dsh 专家（开新会话）", multiAgentOnly: true, chatOnly: true },
+  { name: "omp", description: "换成 Oh My Pi 专家（开新会话）", multiAgentOnly: true, chatOnly: true },
   { name: "web", description: "接上一条 Web 会话，在飞书里查看和回复", feishuOnly: true },
   { name: "bot", args: "[编号|名称|off]", description: "选择并接上你的个人或共享 Bot 对话", chatOnly: true },
   { name: "detach", description: "不再接着 Web / Bot 会话，回到这个聊天自己的会话", chatOnly: true },
@@ -170,7 +171,7 @@ export function buildCatalog(params: {
       (!c.feishuOnly || params.channel === undefined || params.channel === "feishu") &&
       (!c.chatOnly || params.channel !== "web") &&
       // /claude /codex 只在这个渠道能用对应 agent 时才有意义
-      (!["claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae"].includes(c.name) || params.allowedAgents.includes(c.name)),
+      (!["claude", "codex", "workbuddy", "pi", "dsh", "omp", "agy", "trae"].includes(c.name) || params.allowedAgents.includes(c.name)),
   ).map((c) => ({
     name: c.name,
     ...(c.args ? { args: c.args } : {}),

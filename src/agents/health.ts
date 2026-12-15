@@ -15,6 +15,7 @@ import { desktopCli, ENVIRONMENT_LABEL, environment } from "./workbuddy/sdk.js";
 import { listProviders, MIN_NODE, nodeOk } from "./pi/sdk.js";
 import { onOAuthDone } from "./pi/oauth.js";
 import { dshHome } from "./dsh/sdk.js";
+import { ompEnv, ompPath, parseModelsJson } from "./omp/sdk.js";
 import fs from "node:fs";
 
 
@@ -30,7 +31,7 @@ export type AgentFix = {
 };
 
 export type AgentHealth = {
-  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "agy" | "trae";
+  id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "omp" | "agy" | "trae";
   label: string;
   enabled: boolean;
   installed: boolean;
@@ -42,26 +43,35 @@ export type AgentHealth = {
   fix?: AgentFix;
 };
 
-function run(cmd: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ code: number; out: string }> {
+function run(cmd: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ code: number; out: string; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     let out = "";
+    let stdout = "";
+    let stderr = "";
     let child;
     try {
       child = spawn(cmd, args, { env: agentEnvironment(env ?? process.env), stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
-      resolve({ code: -1, out: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      resolve({ code: -1, out: msg, stdout: "", stderr: msg });
       return;
     }
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
+    child.stdout.on("data", (d) => {
+      out += d;
+      stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      out += d;
+      stderr += d;
+    });
     child.on("error", (err) => {
       clearTimeout(timer);
-      resolve({ code: -1, out: err.message });
+      resolve({ code: -1, out: err.message, stdout: stdout.trim(), stderr: err.message });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, out: out.trim() });
+      resolve({ code: code ?? -1, out: out.trim(), stdout: stdout.trim(), stderr: stderr.trim() });
     });
   });
 }
@@ -301,6 +311,58 @@ async function dshHealth(): Promise<AgentHealth> {
   };
 }
 
+/** Oh My Pi（omp）：独立安装的 CLI；通过 `omp --version` 与 `omp models --json` 判定安装与模型可用性 */
+async function ompHealth(): Promise<AgentHealth> {
+  const cfg = config().agents.omp;
+  const base = { id: "omp" as const, label: "Oh My Pi", enabled: cfg.enabled };
+  let cmd: string;
+  let env: NodeJS.ProcessEnv;
+  try {
+    cmd = ompPath();
+    env = ompEnv();
+  } catch (err) {
+    return { ...base, installed: false, loggedIn: null, problem: err instanceof Error ? err.message : String(err) };
+  }
+  const ver = await run(cmd, ["--version"], 15_000, env);
+  if (ver.code !== 0) {
+    return {
+      ...base,
+      installed: false,
+      loggedIn: null,
+      problem: `找不到 ${cmd}`,
+      fix: {
+        action: "install",
+        title: "安装 Oh My Pi（omp）",
+        commands: ["curl -fsSL https://omp.sh/install | sh", "bun install -g @oh-my-pi/pi-coding-agent"],
+        note: "默认安装到 ~/.local/bin/omp。agent-loft 以系统服务运行时 PATH 很短，装好后建议在下面把「omp 可执行文件」填成绝对路径（终端里 command -v omp 可查到）。",
+      },
+    };
+  }
+  const version = (ver.stdout || ver.out).trim().split("\n").pop()?.trim();
+  const extra = cfg.config ? ["--config", cfg.config] : [];
+  const listed = await run(cmd, ["models", "--json", ...extra], 15_000, env);
+  const models = listed.code === 0 ? parseModelsJson(listed.stdout) : [];
+  const loggedIn = models.length > 0;
+  const providers = [...new Set(models.map((m) => m.description).filter((p): p is string => !!p))];
+  const summary = providers.length ? `已配置 ${models.length} 个模型（${providers.slice(0, 4).join("、")}${providers.length > 4 ? " 等" : ""}）` : `已配置 ${models.length} 个模型`;
+  return {
+    ...base,
+    installed: true,
+    ...(version ? { version } : {}),
+    loggedIn,
+    ...(loggedIn
+      ? { account: summary }
+      : {
+          fix: {
+            action: "login" as const,
+            title: "配置 Oh My Pi 模型或登录服务商",
+            commands: [`${quote(cmd)} login`],
+            note: "在服务器上运行 omp login 登录模型服务商，或在 ~/.omp/agent/models.yml 配置自定义服务商 / 代理（如 CPA）。配好后点「重新检查」。",
+          },
+        }),
+  };
+}
+
 onOAuthDone(() => {
   cache = null;
 });
@@ -340,7 +402,9 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
   }
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), agyHealth(), traeHealth()])
+  const omp = () =>
+    config().agents.omp.enabled ? ompHealth() : Promise.resolve<AgentHealth>({ id: "omp", label: "Oh My Pi", enabled: false, installed: true, loggedIn: null });
+  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), omp(), agyHealth(), traeHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

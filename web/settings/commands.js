@@ -50,7 +50,7 @@ export function modelPicker(agent, model, effort, defaultLabel, modelList = api(
     const renderEfforts = (changed = false) => {
       const picked = modelSel.value ? models.find((m) => m.id === modelSel.value) : fallback;
       const efforts = picked?.efforts ?? [];
-      const knownEfforts = (agent === "agy" || agent === "trae") && Array.isArray(picked?.efforts);
+      const knownEfforts = (agent === "agy" || agent === "trae" || agent === "omp") && Array.isArray(picked?.efforts);
       const previous = changed ? effortSel.value : effort;
       const keep = knownEfforts && !efforts.includes(previous) ? "" : previous;
       effortSel.disabled = knownEfforts && !efforts.length;
@@ -78,7 +78,7 @@ export function modelPicker(agent, model, effort, defaultLabel, modelList = api(
 }
 
 /** agent-loft 内置命令名（和服务端 BUILTIN_COMMANDS 一致），自定义命令不能用 */
-const BUILTIN_NAMES = ["new", "status", "stop", "model", "effort", "sessions", "resume", "fork", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae", "cd", "pwd", "permission", "planmode", "autoedit", "web", "detach", "approve", "help"];
+const BUILTIN_NAMES = ["new", "status", "stop", "model", "effort", "sessions", "resume", "fork", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "omp", "agy", "trae", "cd", "pwd", "permission", "planmode", "autoedit", "web", "detach", "approve", "help"];
 
 /**
  * 添加 / 编辑一条自定义命令。onSave 返回 true 才关窗；失败（比如服务端校验没过）留着让用户改。

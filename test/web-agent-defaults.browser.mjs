@@ -26,7 +26,7 @@ for (const width of [390, 1280]) {
       const prefs = () => ({ skills: null, mcp: role === "admin" ? null : [], machineSkills: role === "admin" });
       const data = { agents: { claude: prefs(), codex: prefs() }, skills: [{ id: "s_nas", name: "nas-portainer" }], mcp: [{ id: "m_nas", name: "nas" }], ...(role === "admin" ? { machineMcp: { claude: ["local"], codex: ["local"] }, machinePrefix: "machine:" } : {}) };
       const cfg = { agents: { trae: { enabled: false, path: "traecli", models: [] }, agy: { enabled: false, path: "agy", models: [] }, claude: { enabled: true, models: [], defaultModel: "", defaultEffort: "" }, codex: { enabled: true, models: [], path: "codex", home: "", sandbox: "workspace-write" } }, web: {} };
-      Object.assign(cfg.agents, { pi: { enabled: true }, workbuddy: { enabled: false }, dsh: { enabled: false } });
+      Object.assign(cfg.agents, { pi: { enabled: true }, omp: { enabled: false, path: "omp", home: "", config: "", models: [] }, workbuddy: { enabled: false }, dsh: { enabled: false } });
       const agents = () => Object.entries(cfg.agents).map(([id, { enabled }]) => ({ id, enabled, label: id }));
       let cliChecked = 0;
       const cliInstalls = [];
@@ -91,7 +91,7 @@ for (const width of [390, 1280]) {
       if (role === "admin") {
         const picker = page.getByRole("combobox", { name: "选择引擎" });
         await picker.waitFor();
-        assert.deepEqual(await picker.locator("option").allTextContents(), ["pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
+        assert.deepEqual(await picker.locator("option").allTextContents(), ["pi", "Oh My Pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
         await page.locator('[data-agent="pi"]').waitFor();
         await picker.focus();
         await picker.press("End");

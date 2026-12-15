@@ -119,6 +119,24 @@ export type AppConfig = {
       defaultEffort: string;
       models: string[];
     };
+    /**
+     * Oh My Pi（omp，can1357/oh-my-pi）：独立安装的 CLI，通过标准 ACP 协议接入（`omp --mode acp`）。
+     * 与内置 pi 引擎完全独立，使用自己的 ~/.omp/agent（或 PI_CODING_AGENT_DIR）配置、凭据与会话记录。
+     */
+    omp: {
+      enabled: boolean;
+      /** omp 可执行文件，默认 "omp"（以系统服务运行时建议填绝对路径，如 ~/.local/bin/omp） */
+      path: string;
+      /** PI_CODING_AGENT_DIR，空 = ~/.omp/agent */
+      home: string;
+      /** 额外的 config.yml 覆盖文件路径，空 = 不加 */
+      config: string;
+      /** 「服务商/模型」，空 = omp 默认 */
+      defaultModel: string;
+      /** 思考程度（off / auto / minimal / low / medium / high / xhigh / max），空 = omp 默认 */
+      defaultEffort: string;
+      models: string[];
+    };
   };
   web: {
     enabled: boolean;
@@ -138,7 +156,7 @@ export type AppConfig = {
     quotaEnabled: boolean;
   };
   /** 输入「/」时命令列表的顺序和隐藏项，按 agent 分开（设置 → 命令） */
-  commands: { claude: CommandPrefs; codex: CommandPrefs; workbuddy: CommandPrefs; pi: CommandPrefs; dsh: CommandPrefs; trae: CommandPrefs; agy: CommandPrefs };
+  commands: { claude: CommandPrefs; codex: CommandPrefs; workbuddy: CommandPrefs; pi: CommandPrefs; dsh: CommandPrefs; omp: CommandPrefs; trae: CommandPrefs; agy: CommandPrefs };
   /** 远程控制：网页终端和远程桌面。管理员能用；成员要在 设置 → 用户 里单独开（users.json 的 remote） */
   remote: {
     terminal: boolean;
@@ -181,7 +199,7 @@ export function accountBoundEngine(id: string | undefined): id is "agy" | "trae"
   return id === "agy" || id === "trae";
 }
 
-export const AGENT_IDS = ["claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae"] as const;
+export const AGENT_IDS = ["claude", "codex", "workbuddy", "pi", "dsh", "omp", "agy", "trae"] as const;
 
 export function defaultConfig(): AppConfig {
   return {
@@ -209,9 +227,11 @@ export function defaultConfig(): AppConfig {
       agy: { enabled: false, path: "agy", owner: "", defaultModel: "", defaultEffort: "", models: [] },
       // 默认不开：要先装 dsh、配 DeepSeek API Key
       dsh: { enabled: false, path: "dsh", home: "", patch: "", defaultModel: "", defaultEffort: "", models: [] },
+      // 默认不开：要先装 omp 并配置模型服务商（omp login 或 ~/.omp/agent/models.yml）
+      omp: { enabled: false, path: "omp", home: "", config: "", defaultModel: "", defaultEffort: "", models: [] },
     },
     web: { enabled: true, host: "0.0.0.0", port: 8800, passwordHash: "", trustedProxies: ["127.0.0.1", "::1"], quotaRefreshMin: 10, quotaEnabled: true },
-    commands: { claude: { order: [], hidden: [], custom: [] }, codex: { order: [], hidden: [], custom: [] }, workbuddy: { order: [], hidden: [], custom: [] }, pi: { order: [], hidden: [], custom: [] }, trae: { order: [], hidden: [], custom: [] }, agy: { order: [], hidden: [], custom: [] }, dsh: { order: [], hidden: [], custom: [] } },
+    commands: { claude: { order: [], hidden: [], custom: [] }, codex: { order: [], hidden: [], custom: [] }, workbuddy: { order: [], hidden: [], custom: [] }, pi: { order: [], hidden: [], custom: [] }, trae: { order: [], hidden: [], custom: [] }, agy: { order: [], hidden: [], custom: [] }, dsh: { order: [], hidden: [], custom: [] }, omp: { order: [], hidden: [], custom: [] } },
     remote: {
       terminal: true,
       desktop: true,
@@ -299,6 +319,9 @@ function normalizeAgentPaths(cfg: AppConfig): void {
   cfg.agents.dsh.path = expandHomePath(cfg.agents.dsh.path) || "dsh";
   cfg.agents.dsh.home = expandHomePath(cfg.agents.dsh.home);
   cfg.agents.dsh.patch = expandHomePath(cfg.agents.dsh.patch);
+  cfg.agents.omp.path = expandHomePath(cfg.agents.omp.path) || "omp";
+  cfg.agents.omp.home = expandHomePath(cfg.agents.omp.home);
+  cfg.agents.omp.config = expandHomePath(cfg.agents.omp.config);
 }
 
 let current: AppConfig | null = null;

@@ -16,6 +16,7 @@
 //
 // 定期扫描顺带做维护：补全文索引、到期的记忆归档、清回收站、让别的会话换上 agent 刚记下的记忆。
 import { sql } from "./db.js";
+import { canUseExpert } from "./experts.js";
 import { hub } from "./hub.js";
 import {
   appendRecords,
@@ -532,9 +533,16 @@ export function describeResult(r: CurateResult): string | undefined {
   return parts.length ? `🧠 记忆已更新：${parts.join("；")}。（设置 → 个人 → 记忆与历史 里可以查看、修改和撤销）` : undefined;
 }
 
-/** 按用户的设置挑 agent。指定的那个用不了就是 undefined（不悄悄换成另一个，免得用到他没想用的额度） */
-export function pickDriver(settings: Pick<CurateSettings, "agent">): AgentDriver | undefined {
-  const usable = hub.enabledAgents().filter((d) => d.complete && agentAvailability(d.id as "claude" | "codex" | "workbuddy" | "pi" | "dsh")?.available !== false);
+/** 按用户的设置与成员权限挑 agent。指定或无权使用的返回 undefined（不悄悄绕过成员权限或换用其他额度） */
+export function pickDriver(userId: string, settings: Pick<CurateSettings, "agent">): AgentDriver | undefined {
+  const usable = hub
+    .enabledAgents()
+    .filter(
+      (d) =>
+        d.complete &&
+        canUseExpert(userId, d.id) &&
+        agentAvailability(d.id as "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "omp")?.available !== false,
+    );
   if (settings.agent !== "auto") return usable.find((d) => d.id === settings.agent);
   return usable.find((d) => d.id === "claude") ?? usable[0];
 }
@@ -576,10 +584,10 @@ export async function curateBatch(
     if (readMeta(userId).curateRetry) patchMeta(userId, { curateRetry: undefined });
     return log;
   }
-  const driver = opts.driver ?? pickDriver(memory.curate);
+  const driver = opts.driver ?? pickDriver(userId, memory.curate);
   if (!driver) {
     // 没有能用的 agent：留着，等它能用了再整理
-    log.error = memory.curate.agent === "auto" ? "没有能用的 agent" : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
+    log.error = memory.curate.agent === "auto" ? "没有能用的 agent" : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh", omp: "Oh My Pi" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
     patchMeta(userId, { lastCuration: log });
     return log;
   }
@@ -720,7 +728,7 @@ export async function rollupMonths(userId: string, driver: AgentDriver, now = Da
 async function maybeRollup(userId: string, now: number, force = false): Promise<void> {
   const today = localDate(now);
   if (!force && readMeta(userId).lastRollup === today) return;
-  const driver = pickDriver(readMemory(userId).curate);
+  const driver = pickDriver(userId, readMemory(userId).curate);
   if (!driver) return;
   patchMeta(userId, { lastRollup: today });
   await rollupMonths(userId, driver, now);
@@ -1000,12 +1008,12 @@ export async function consolidateMemory(
   if (editable.length < min) {
     return { ...emptyLog, skipped: `可整顿的记忆不足 ${min} 条，暂时不需要整顿` };
   }
-  const driver = opts.driver ?? pickDriver(memory.curate);
+  const driver = opts.driver ?? pickDriver(userId, memory.curate);
   if (!driver) {
     const error =
       memory.curate.agent === "auto"
         ? "没有能用的 agent"
-        : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
+        : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh", omp: "Oh My Pi" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
     const log: ConsolidateLog = { ...emptyLog, error };
     patchMeta(userId, { lastConsolidation: log });
     return log;

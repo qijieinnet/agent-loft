@@ -1,6 +1,6 @@
 // 目录、对象内标签、旧链接、搜索共用稳定 ID。搜索只使用静态描述与启动时已有的引擎权限。
 export const engineLabels = {
-  pi: "pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code",
+  pi: "pi", omp: "Oh My Pi", codex: "Codex", agy: "Antigravity", claude: "Claude Code",
   workbuddy: "WorkBuddy", dsh: "dsh（DeepSeek）", trae: "TRAE 企业版",
 };
 export const engineIds = Object.keys(engineLabels);
@@ -113,9 +113,9 @@ export const sections = {
   commands: engineIds.map(id => [id, engineLabels[id] + " 斜杠命令", "快捷命令 指令"]),
   engines: [
     ...engineIds.map(id => [id, engineLabels[id] + " 实例配置", "引擎 默认模型 换模型 启用 运行环境 默认思考程度 " +
-      ({ dsh: "DeepSeek Harness", trae: "字节 traecli CLI", agy: "Google agy CLI" }[id] || "")]),
+      ({ dsh: "DeepSeek Harness", omp: "Oh My Pi omp CLI ACP", trae: "字节 traecli CLI", agy: "Google agy CLI" }[id] || "")]),
     ["codex-sandbox", "Codex 沙箱", "沙箱权限限制"], ["codex-path", "Codex 可执行文件", "路径 CLI"],
-    ["pi-providers", "pi 模型服务商", "API Key 订阅登录"], ["workbuddy-site", "WorkBuddy 账号站点", "腾讯 CodeBuddy"], ["dsh-patch", "dsh 补丁文件", "patch"],
+    ["pi-providers", "pi 模型服务商", "API Key 订阅登录"], ["workbuddy-site", "WorkBuddy 账号站点", "腾讯 CodeBuddy"], ["dsh-patch", "dsh 补丁文件", "patch"], ["omp-config", "Oh My Pi 配置覆盖", "omp config models.yml"],
   ],
   sessions: [["workspace", "工作目录", "workspace"], ["approval", "授权等待时间", "授权超时"], ["allowlist", "Claude 总是允许名单", "白名单"]],
   skills: [["shared", "安装共享技能", "安装技能"], ["upload", "上传技能包", "导入技能"]],

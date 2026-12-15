@@ -368,6 +368,19 @@ function engineOptions(cfg, engine, panel, config) {
     );
   }
 
+  let omp = null;
+  if (engine === "omp") {
+    const path = h("input", { value: settings.path ?? "omp", placeholder: "omp" });
+    const home = h("input", { value: settings.home ?? "", placeholder: "留空用 ~/.omp/agent" });
+    const cfgFile = h("input", { "data-section": "omp-config", value: settings.config ?? "", placeholder: "留空不加（额外的 config.yml 覆盖文件）" });
+    omp = { path, home, config: cfgFile };
+    config.append(
+      h("p", { class: "muted" }, "Oh My Pi（omp）：独立的开源编程 agent，通过标准 ACP 协议接入，与内置 pi 引擎完全隔离。使用 ~/.omp/agent 下的配置（omp login 或 models.yml）和会话记录，支持流式输出、原生计划模式、会话分叉、图片附件、MCP 与运行中补充指令（/steer）。暂不支持自定义专家；设成「调用前询问」的 MCP 会跳过加载。"),
+      field("omp 可执行文件", path, "curl -fsSL https://omp.sh/install | sh 安装，默认在 ~/.local/bin/omp；系统服务下建议写绝对路径"),
+      field("PI_CODING_AGENT_DIR", home, "留空使用 ~/.omp/agent；单独指定目录时可完全隔离模型配置与会话"),
+      field("额外的 config.yml 文件", cfgFile, "每次启动 omp 时通过 --config 叠加的配置文件路径，留空不加"),
+    );
+  }
   config.append(h("div", { class: "field" }, h("span", {}, "输入框可选模型"), models.el));
   if (titles) {
     config.append(h("div", { class: "row title-row" }, h("label", { class: "check" }, titles.on, "自动生成会话名称"), titles.model));
@@ -380,16 +393,19 @@ function engineOptions(cfg, engine, panel, config) {
       return false;
     }
     const previousPath = cfg.agents[engine].path;
+    const previousOmp = omp ? JSON.stringify([cfg.agents.omp.path, cfg.agents.omp.home, cfg.agents.omp.config]) : "";
     const saved = await saveConfig(cfg, { agents: { [engine]: {
       models: selected,
       ...(site ? { environment: site.value, cliPath: cliPath.value.trim() } : {}),
       ...(traePath ? { path: traePath.value.trim() || "traecli" } : {}),
       ...(agyPath ? { path: agyPath.value.trim() || "agy" } : {}),
       ...(dsh ? { path: dsh.path.value.trim() || "dsh", home: dsh.home.value.trim(), patch: dsh.patch.value.trim() } : {}),
+      ...(omp ? { path: omp.path.value.trim() || "omp", home: omp.home.value.trim(), config: omp.config.value.trim() } : {}),
       ...(codex ? { path: codex.path.value.trim() || "codex", home: codex.home.value.trim(), sandbox: codex.sandbox.value } : {}),
       ...(titles ? { autoTitle: titles.on.checked, titleModel: titles.pick.model() } : {}),
     } } });
-    if (saved && traePath && previousPath !== cfg.agents[engine].path) {
+    const ompChanged = !!omp && previousOmp !== JSON.stringify([cfg.agents.omp.path, cfg.agents.omp.home, cfg.agents.omp.config]);
+    if (saved && ((traePath && previousPath !== cfg.agents[engine].path) || ompChanged)) {
       const fresh = api(`/api/agents/${engine}/models`);
       const picker = modelPicker(engine, defaults.model(), defaults.effort(), "跟随引擎默认", fresh);
       defaults.modelEl.replaceWith(picker.modelEl);
@@ -399,7 +415,7 @@ function engineOptions(cfg, engine, panel, config) {
       models.el.replaceWith(checklist.el);
       models = checklist;
     }
-    if (saved && previousPath !== cfg.agents[engine].path) void health.refresh();
+    if (saved && (previousPath !== cfg.agents[engine].path || ompChanged)) void health.refresh();
     return saved;
   }
   return { health, save };

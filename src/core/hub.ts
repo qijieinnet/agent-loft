@@ -542,7 +542,7 @@ class Hub extends EventEmitter<{
     const fallback = this.defaultsCache.get(conv.agent);
     if (!fallback) this.loadDefaults(conv.agent);
     const model = peek.model ?? binding.model ?? lastRt.model ?? (defaults?.defaultModel || undefined) ?? fallback?.model;
-    const effort = (conv.agent === "agy" || conv.agent === "trae") && peek.model ? peek.effort : peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
+    const effort = (conv.agent === "agy" || conv.agent === "trae" || conv.agent === "omp") && peek.model ? peek.effort : peek.effort ?? binding.effort ?? lastRt.effort ?? (defaults?.defaultEffort || undefined) ?? fallback?.effort;
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
@@ -1138,7 +1138,7 @@ class Hub extends EventEmitter<{
           this.emitEvent(key, { type: "meta" });
         }
       })();
-    }, delays[attempt]);
+    }, delays[attempt]).unref();
   }
 
   // ---------- 每轮改了什么 ----------
@@ -1351,14 +1351,14 @@ class Hub extends EventEmitter<{
       id: crypto.randomUUID(),
       queued: false,
     };
-    const steering = conv.agent === "agy" && !task && expanded === null && !input.attachments.length
+    const steering = (conv.agent === "agy" || conv.agent === "omp") && !task && expanded === null && !input.attachments.length
       ? /^\/steer(?:\s+([\s\S]+))?$/i.exec(input.text.trim()) : null;
     if (steering) {
-      this.requireDriver(conv);
+      const driver = this.requireDriver(conv);
       const live = this.live.get(key);
       if (!steering[1]) throw new Error("用法：/steer 补充内容");
-      if (live?.agent !== "agy" || !live.session.steer || this.pendingOps.get(key) || this.currentTaskTurn(key)) {
-        throw new Error("当前没有可以补充指令的 AGY 对话轮次。");
+      if (live?.agent !== conv.agent || !live.session.steer || this.pendingOps.get(key) || this.currentTaskTurn(key)) {
+        throw new Error(`当前没有可以补充指令的 ${driver.label} 对话轮次。`);
       }
       if (interactions.listPending(key).length) throw new Error("请先处理当前的审批或提问，再补充指令。");
       live.session.steer(steering[1]);
@@ -1721,7 +1721,7 @@ class Hub extends EventEmitter<{
         ? {}
         : await withTimeout(driver.defaults(), "读取默认配置").catch(() => ({}) as RuntimeInfo);
     const model = runtime.model ?? binding.model ?? (defaults?.defaultModel || undefined) ?? fallback.model;
-    const effort = (conv.agent === "agy" || conv.agent === "trae") && runtime.model ? runtime.effort : runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
+    const effort = (conv.agent === "agy" || conv.agent === "trae" || conv.agent === "omp") && runtime.model ? runtime.effort : runtime.effort ?? binding.effort ?? (defaults?.defaultEffort || undefined) ?? fallback.effort;
     if (runtime.model || runtime.effort) this.lastRuntime.set(key, { agent: conv.agent, runtime });
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
@@ -1850,7 +1850,7 @@ class Hub extends EventEmitter<{
     const fastModel = agentBinding(conv).fastModel === model ? model : undefined;
     session.setFastModel?.(fastModel);
     const previousEffort = agentBinding(conv).effort;
-    const clearEffort = (conv.agent === "agy" || conv.agent === "trae") && previousEffort && session.peekRuntime?.().effort !== previousEffort;
+    const clearEffort = (conv.agent === "agy" || conv.agent === "trae" || conv.agent === "omp") && previousEffort && session.peekRuntime?.().effort !== previousEffort;
     updateAgentBinding(key, conv.agent, { model, fastModel, ...(clearEffort ? { effort: undefined } : {}) });
     this.emitEvent(key, { type: "meta" });
     return `模型已切换为 ${model}。`;
@@ -1970,6 +1970,10 @@ class Hub extends EventEmitter<{
     const nextTurn = conv.agent === "codex" || conv.agent === "trae" ? "下一轮起生效。" : "";
     if (!level) return `已恢复默认：${PERMISSION_LABEL[this.permissionOf(conv)]}。${nextTurn}`;
     if (conv.agent === "trae") return `已选择「${PERMISSION_LABEL[level]}」，下一轮按新的 TRAE 沙箱设置执行。`;
+    if (conv.agent === "omp") {
+      if (level === "full") return "⚠️ 已切换为「完全允许」：Oh My Pi 将自动放行工具调用（如当前有进行中的轮次，下一轮起生效）；开新会话后恢复默认。";
+      return `已切换为「${PERMISSION_LABEL[level]}」：执行命令等高风险工具会在 Loft 弹卡确认，文件读写按 Oh My Pi 默认规则处理。`;
+    }
     if (conv.agent === "agy") {
       if (level === "full") return "已切换为「完全允许」：本会话自动同意 AGY 发来的工具审批。沙箱、本机拒绝规则和问答卡继续生效。";
       if (level === "ask") return "已切换为「逐次询问」：按 AGY 本机规则逐次转交审批，已放行的操作可直接执行。";

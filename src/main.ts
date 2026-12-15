@@ -14,6 +14,7 @@ import { PiDriver } from "./agents/pi/driver.js";
 import { TraeDriver } from "./agents/trae/driver.js";
 import { AgyDriver } from "./agents/agy/driver.js";
 import { DshDriver } from "./agents/dsh/driver.js";
+import { OmpDriver } from "./agents/omp/driver.js";
 import { migrateEnginePackages } from "./agents/engine-migration.js";
 import { agentHealth } from "./agents/health.js";
 import { startFeishu, stopFeishu } from "./channels/feishu/index.js";
@@ -35,7 +36,7 @@ import { startBotChannelOrchestrator, stopBotChannelOrchestrator } from "./core/
 import { startBotAutomationSync, stopBotAutomationServer } from "./core/bot-automation.js";
 import { listening } from "./channels/web/listen.js";
 
-async function startDriver(id: "claude" | "codex" | "workbuddy" | "pi" | "dsh"): Promise<void> {
+async function startDriver(id: "claude" | "codex" | "workbuddy" | "pi" | "dsh" | "omp"): Promise<void> {
   const driver = hub.driver(id);
   if (!driver) return;
   try {
@@ -65,6 +66,7 @@ async function main(): Promise<void> {
   hub.registerDriver(new WorkBuddyDriver());
   hub.registerDriver(new PiDriver());
   hub.registerDriver(new DshDriver());
+  hub.registerDriver(new OmpDriver());
   hub.registerDriver(new AgyDriver());
   hub.registerDriver(new TraeDriver());
   if (config().agents.claude.enabled) await startDriver("claude");
@@ -72,12 +74,14 @@ async function main(): Promise<void> {
   if (config().agents.workbuddy.enabled) void startDriver("workbuddy");
   if (config().agents.pi.enabled) void startDriver("pi");
   if (config().agents.dsh.enabled) void startDriver("dsh");
+  if (config().agents.omp.enabled) void startDriver("omp");
   // Web 上新启用了 Codex：现拉 app-server；WorkBuddy、pi 预先加载 SDK
   onConfigChange((next, prev) => {
     if (next.agents.codex.enabled && !prev.agents.codex.enabled) void startDriver("codex");
     if (next.agents.workbuddy.enabled && !prev.agents.workbuddy.enabled) void startDriver("workbuddy");
     if (next.agents.pi.enabled && !prev.agents.pi.enabled) void startDriver("pi");
     if (next.agents.dsh.enabled && !prev.agents.dsh.enabled) void startDriver("dsh");
+    if (next.agents.omp.enabled && !prev.agents.omp.enabled) void startDriver("omp");
   });
 
   // 资料库：升级时把已有的附件收进来（只一次），再清掉对话没了的、上传了一直没发的

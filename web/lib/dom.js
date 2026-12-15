@@ -117,6 +117,8 @@ ICON.dsh = '<svg viewBox="0.163 1.75 26.634 19.6" fill="none" aria-hidden="true"
 ICON.trae = '<svg viewBox="0 0 28 21" fill="none" aria-hidden="true"><path fill="currentColor" d="M28.002 20.846H4v-3.998H0V.846h28.002zM4 16.848h20.002V4.845H4zm10.002-6.062-2.829 2.828-2.828-2.828 2.828-2.829zm8-.002-2.828 2.828-2.829-2.828 2.829-2.829z"/></svg>';
 /** pi 的头像：圆角方块里一个 π，跟着文字颜色（深色模式下反过来） */
 ICON.pi = '<svg viewBox="0 0 64 64"><rect x="2" y="2" width="60" height="60" rx="14" fill="currentColor"/><path fill="none" stroke="var(--bg, #fff)" stroke-width="6" stroke-linecap="round" d="M15 21h34M25 21v24M40 21v18c0 4 2 6 6 6"/></svg>';
+/** Oh My Pi（omp）的独立标志：暖琥珀圆角徽标里带星火的 π，与 pi 视觉区分（不用 defs id 避免同页重复） */
+ICON.omp = '<svg viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="16" fill="#E86A33"/><path fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" d="M14 25h28M23 25v21M35 25v16c0 3.5 2 5 5 5"/><path fill="#FFE082" d="M48 10l2 4.6L54.6 16.6 50 18.6 48 23.2l-2-4.6-4.6-2 4.6-2z"/></svg>';
 
 /**
  * 汇合加载动画（回复末尾、打开会话时用）；保留函数名供现有调用方使用。

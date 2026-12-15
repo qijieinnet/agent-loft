@@ -529,7 +529,7 @@ export async function sendTextMessage(text) {
 }
 
 /** 会改变当前会话（换会话、换目录、换 agent）的命令，执行完要重拉一遍 */
-const RELOADING_COMMANDS = new Set(["new", "fork", "resume", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "agy", "trae", "cd"]);
+const RELOADING_COMMANDS = new Set(["new", "fork", "resume", "agent", "claude", "codex", "workbuddy", "pi", "dsh", "omp", "agy", "trae", "cd"]);
 
 /** agent-loft 命令的结果：只显示给发命令的这个页面，不进会话记录 */
 async function showCommandReply(key, text, reply, info) {

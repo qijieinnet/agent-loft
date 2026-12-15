@@ -17,6 +17,7 @@ const AGY_DESCRIPTIONS = {
 
 export function permissionDescription(agent, level) {
   if (agent === "trae" && level === "ask") return "使用只读沙箱，TRAE 请求写入等权限时在 Loft 确认";
+  if (agent === "omp" && (level === "ask" || level === "edit")) return "执行命令等高风险工具在 Loft 弹卡确认，文件读写按 OMP 默认规则处理";
   return (agent === "agy" && AGY_DESCRIPTIONS[level]) || PERMISSIONS[level].desc;
 }
 
