@@ -53,7 +53,7 @@ export async function quickAskApi(req: IncomingMessage, res: ServerResponse, use
   const drivers = hub.enabledAgents().filter(d => d.quickAsk && canUseExpert(user.id, d.id)
     && agentAvailability(d.id as AgentHealth["id"])?.available !== false);
   const driver = drivers.find(d => d.id === preferred) ?? drivers.find(d => d.id === "claude") ?? drivers[0];
-  if (!driver?.quickAsk) throw new HttpError(503, "没有可用的快速提问引擎，请启用 Claude、Codex、WorkBuddy 或 pi");
+  if (!driver?.quickAsk) throw new HttpError(503, "没有可用的快速提问引擎，请启用 Claude、Codex、WorkBuddy 或 Pi");
 
   const controller = new AbortController();
   const cancel = () => controller.abort();

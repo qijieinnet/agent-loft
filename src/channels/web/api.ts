@@ -78,6 +78,8 @@ import { WORKBUDDY_ENVIRONMENTS } from "../../agents/workbuddy/sdk.js";
 import { listProviders as piProviders, removeCredential as piRemoveCredential, setApiKey as piSetApiKey } from "../../agents/pi/sdk.js";
 import { CUSTOM_APIS as PI_CUSTOM_APIS, deleteCustom as piDeleteCustom, discoverModels as piDiscoverModels, listCustom as piListCustom, saveCustom as piSaveCustom } from "../../agents/pi/custom.js";
 import { answerOAuth as piAnswerOAuth, cancelOAuth as piCancelOAuth, oauthState as piOAuthState, startOAuth as piStartOAuth } from "../../agents/pi/oauth.js";
+import { deleteOmpProvider, discoverOmpModels, readOmpModelsConfig, saveOmpModelsYaml, saveOmpProvider } from "../../agents/omp/models-config.js";
+import { getOmpInstallStatus, startOmpInstall } from "../../agents/omp/install.js";
 import { beginCliUpdate, checkCliUpdate, cliStatus, cliUpdating, type CliEngine } from "../../agents/cli-updates.js";
 import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage, type PackageEngine } from "../../agents/engine-packages.js";
 import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
@@ -424,7 +426,7 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
         (patch as { cliPath: string }).cliPath = expanded;
       }
       if (id === "pi" && "defaultEffort" in patch && !["", "off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String((patch as { defaultEffort?: unknown }).defaultEffort))) {
-        throw new HttpError(400, "pi 的思考程度只能是 off / minimal / low / medium / high / xhigh / max");
+        throw new HttpError(400, "Pi 的思考程度只能是 off / minimal / low / medium / high / xhigh / max");
       }
       if (id === "pi" && "defaultModel" in patch && (typeof patch.defaultModel !== "string" || patch.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
       if (accountBoundEngine(id)) {
@@ -475,7 +477,7 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
           }
         }
         if ("defaultEffort" in p && !["", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(p.defaultEffort))) {
-          throw new HttpError(400, "Oh My Pi 的思考程度只能是 off / auto / minimal / low / medium / high / xhigh / max");
+          throw new HttpError(400, "OMP 的思考程度只能是 off / auto / minimal / low / medium / high / xhigh / max");
         }
         if ("defaultModel" in p && (typeof p.defaultModel !== "string" || p.defaultModel.length > 300)) throw new HttpError(400, "默认模型不对");
       }
@@ -629,6 +631,9 @@ function adminOnly(p: string): boolean {
     p === "/api/server/upgrade" ||
     p.startsWith("/api/engine-packages/") ||
     p === "/api/agents/codex/install" ||
+    p === "/api/agents/omp/install" ||
+    p === "/api/agents/omp/models-config" ||
+    p.startsWith("/api/agents/omp/models-config/") ||
     p.startsWith("/api/agents/workbuddy/") ||
     p.startsWith("/api/agents/pi/") ||
     p.startsWith("/api/pairing") ||
@@ -1756,6 +1761,83 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     sendJson(res, 200, result);
     return;
   }
+  // OMP（Oh My Pi）：服务端异步安装与探测
+  if (p === "/api/agents/omp/install" && method === "GET") {
+    res.setHeader("cache-control", "no-store");
+    sendJson(res, 200, await getOmpInstallStatus());
+    return;
+  }
+  if (p === "/api/agents/omp/install" && method === "POST") {
+    try {
+      const status = await startOmpInstall();
+      res.setHeader("cache-control", "no-store");
+      sendJson(res, status.busy ? 202 : 200, status);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  // OMP 模型配置（~/.omp/agent/models.yml）：表单 + YAML 双模式读写与模型自动探测
+  if (p === "/api/agents/omp/models-config" && method === "GET") {
+    try {
+      res.setHeader("cache-control", "no-store");
+      sendJson(res, 200, readOmpModelsConfig());
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (p === "/api/agents/omp/models-config/yaml" && method === "PUT") {
+    const body = await readJsonBody<{ raw?: unknown }>(req);
+    try {
+      const next = saveOmpModelsYaml(typeof body.raw === "string" ? body.raw : "");
+      invalidateHealth();
+      res.setHeader("cache-control", "no-store");
+      sendJson(res, 200, next);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (p === "/api/agents/omp/models-config/discover" && method === "POST") {
+    const body = await readJsonBody<{ baseUrl?: unknown; api?: unknown; apiKey?: unknown; id?: unknown }>(req);
+    try {
+      const models = await discoverOmpModels(
+        String(body.baseUrl ?? ""),
+        String(body.api ?? ""),
+        typeof body.apiKey === "string" ? body.apiKey : undefined,
+        typeof body.id === "string" ? body.id : undefined,
+      );
+      sendJson(res, 200, { models });
+    } catch (err) {
+      throw new HttpError(400, `读不到模型列表：${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+  const ompProvider = /^\/api\/agents\/omp\/models-config\/providers\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,60})$/.exec(p);
+  if (ompProvider && method === "PUT") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const next = saveOmpProvider({ ...(body as object), id: ompProvider[1]! } as never);
+      invalidateHealth();
+      res.setHeader("cache-control", "no-store");
+      sendJson(res, 200, next);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (ompProvider && method === "DELETE") {
+    try {
+      const next = deleteOmpProvider(ompProvider[1]!);
+      invalidateHealth();
+      res.setHeader("cache-control", "no-store");
+      sendJson(res, 200, next);
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
   // WorkBuddy 网页登录：先拿登录链接（用户在自己的浏览器里打开），之后轮询状态
   if (p === "/api/agents/workbuddy/login" && method === "POST") {
     try {
@@ -1782,7 +1864,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     try {
       sendJson(res, 200, { providers: await piProviders() });
     } catch (err) {
-      throw new HttpError(500, `读不到 pi 的服务商：${err instanceof Error ? err.message : String(err)}`);
+      throw new HttpError(500, `读不到 Pi 的服务商：${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }

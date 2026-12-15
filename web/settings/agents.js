@@ -1,4 +1,5 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
+import { confirmDialog } from "../lib/overlay.js";
 import { enginePackagesSection } from "./engine-packages.js";
 import { api } from "../lib/api.js";
 import { copyText } from "../lib/markdown.js";
@@ -82,12 +83,13 @@ function modelChecklist(modelList, selected) {
 }
 
 /** Agent 运行环境：装没装、登没登录；没好的给出在终端里执行的命令 */
-function agentHealthSection(engine) {
+function agentHealthSection(engine, { onOmpInstalled } = {}) {
   const details = h("div", { class: "health-row" });
   const recheck = h("button", { type: "button", class: "btn small", onclick: () => load(true) }, "重新检查");
   const box = h("section", { class: "section", "aria-label": "运行环境" },
     h("h4", {}, "运行环境", h("span", { class: "grow" }), recheck), details);
   let cliUpdates;
+  let ompInstaller = null;
   let sequence = 0;
   const load = async (refresh) => {
     const current = ++sequence;
@@ -150,6 +152,7 @@ function agentHealthSection(engine) {
                 }),
                 a.fix.note ? h("small", {}, a.fix.note) : null,
                 a.id === "codex" && a.fix.action === "install" ? installCodexButton(() => load(true)) : null,
+                a.id === "omp" && a.fix.action === "install" && ompInstaller ? ompInstaller.installButton() : null,
                 a.id === "workbuddy" && a.fix.web ? workbuddyLoginButton(() => load(true)) : null,
               )
             : null,
@@ -160,8 +163,151 @@ function agentHealthSection(engine) {
   const packages = ["claude", "workbuddy", "pi"].includes(engine)
     ? enginePackagesSection(engine, () => load(true)) : null;
   if (packages) box.append(packages.box);
+  if (engine === "omp") {
+    ompInstaller = ompInstallSection((state) => {
+      void load(true);
+      onOmpInstalled?.(state);
+    });
+    box.append(ompInstaller.box);
+  }
   void load(false);
-  return { box, packages, refresh: () => load(true) };
+  return {
+    box,
+    packages,
+    prepareEnable: packages ? () => packages.prepareEnable() : ompInstaller ? () => ompInstaller.prepareEnable() : null,
+    refresh: () => load(true),
+  };
+}
+
+/** OMP 服务端异步安装控制：启用开关前确认 + 安装进度轮询 + 失败重试 */
+function ompInstallSection(afterInstall) {
+  const status = h("p", { class: "muted" });
+  const log = h("pre", { class: "omp-install-log", hidden: true });
+  const error = h("p", { class: "error-text", role: "alert" });
+  const controls = h("div", { class: "row" });
+  const box = h("div", { class: "health-row engine-sdk omp-install-box", hidden: true }, status, log, controls, error);
+  let timer = null;
+  let wasBusy = false;
+
+  const stopTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+
+  function render(state) {
+    fill(controls);
+    fill(error);
+    const hasLog = !!state.output?.trim();
+    log.hidden = !hasLog || (!state.busy && !state.error);
+    if (hasLog) {
+      log.textContent = state.output.trim();
+      log.scrollTop = log.scrollHeight;
+    }
+    if (state.busy) {
+      box.hidden = false;
+      fill(status, `正在安装 OMP（${state.via || "自动安装"}）… `, h("span", { class: "spinner", role: "progressbar", "aria-label": "正在安装 OMP" }));
+      return;
+    }
+    if (state.error) {
+      box.hidden = false;
+      fill(status, "OMP 自动安装未完成");
+      fill(error, state.error);
+      controls.append(h("button", { type: "button", class: "btn small primary", onclick: () => void triggerInstall() }, "重试安装"));
+      return;
+    }
+    box.hidden = true;
+  }
+
+  async function poll() {
+    stopTimer();
+    try {
+      const state = await api("/api/agents/omp/install");
+      render(state);
+      if (state.busy && box.isConnected) {
+        wasBusy = true;
+        timer = setTimeout(() => void poll(), 2000);
+        return state;
+      }
+      if (wasBusy && !state.busy) {
+        wasBusy = false;
+        if (state.installed) {
+          toast(`已装好 OMP${state.version ? `（${state.version}）` : ""}`);
+          afterInstall(state);
+        }
+      }
+      return state;
+    } catch (err) {
+      wasBusy = false;
+      box.hidden = false;
+      fill(error, err.message);
+      return null;
+    }
+  }
+
+  async function triggerInstall() {
+    stopTimer();
+    try {
+      const state = await api("/api/agents/omp/install", { method: "POST" });
+      render(state);
+      if (state.busy) {
+        wasBusy = true;
+        timer = setTimeout(() => void poll(), 2000);
+      } else if (state.installed) {
+        toast(`已装好 OMP${state.version ? `（${state.version}）` : ""}`);
+        afterInstall(state);
+      }
+      return true;
+    } catch (err) {
+      box.hidden = false;
+      fill(status, "OMP 自动安装未启动");
+      fill(error, err.message);
+      toast(`安装失败：${err.message}`, 6000);
+      return false;
+    }
+  }
+
+  async function prepareEnable() {
+    const state = await api("/api/agents/omp/install");
+    if (state.installed) {
+      if (state.needsPathUpdate) {
+        const synced = await api("/api/agents/omp/install", { method: "POST" }).catch(() => state);
+        afterInstall(synced);
+      } else {
+        afterInstall(state);
+      }
+      return true;
+    }
+    if (state.busy) {
+      render(state);
+      wasBusy = true;
+      timer = setTimeout(() => void poll(), 2000);
+      return true;
+    }
+    if (!state.platformSupported) {
+      return confirmDialog({
+        title: "尚未检测到 OMP",
+        message: `${state.unsupportedReason || "当前环境暂不支持自动安装 OMP。"}也可以先启用引擎，稍后在终端安装并在下方填写路径。`,
+        confirmText: "仍先启用",
+      });
+    }
+    const ok = await confirmDialog({
+      title: "启用时自动安装 OMP？",
+      message: `服务器尚未安装 OMP，将执行 ${state.method}（默认安装到 ~/.local/bin/omp，装好后自动配置可执行路径）。`,
+      confirmText: "安装并启用",
+    });
+    if (!ok) return false;
+    return triggerInstall();
+  }
+
+  // 如果打开页面时后台正在安装，自动接上轮询进度
+  void poll();
+
+  return {
+    box,
+    prepareEnable,
+    triggerInstall,
+    installButton: () => h("div", {}, h("button", { type: "button", class: "btn small primary", onclick: () => void triggerInstall() }, "直接在服务器上安装 OMP")),
+  };
 }
 
 /** 直接在服务端那台机器上装 Codex（Homebrew 或 npm），装完重新检查 */
@@ -268,7 +414,7 @@ export function agentsTab(cfg, page, section) {
     on.disabled = true;
     try {
       if (engine !== "trae") sync();
-      if (enabled && editor?.health.packages && !(await editor.health.packages.prepareEnable())) return;
+      if (enabled && editor?.health.prepareEnable && !(await editor.health.prepareEnable())) return;
       if (await saveConfig(cfg, { agents: { [engine]: { enabled } } }) && panel.isConnected) ui.settings.refreshHeader();
       if (enabled && cfg.agents[engine].enabled) {
         sync();
@@ -290,7 +436,18 @@ export function agentsTab(cfg, page, section) {
 function engineOptions(cfg, engine, panel, config) {
   const label = engineLabels[engine];
   const settings = cfg.agents[engine];
-  const health = agentHealthSection(engine);
+  let omp = null;
+  let ompModelsWidget = null;
+  let refreshOmpModels = () => {};
+  const health = agentHealthSection(engine, {
+    onOmpInstalled: (state) => {
+      if (omp && state?.path && omp.path.value.trim() !== state.path) {
+        omp.path.value = state.path;
+        cfg.agents.omp.path = state.path;
+      }
+      refreshOmpModels();
+    },
+  });
   panel.append(health.box);
   const modelList = api(`/api/agents/${engine}/models`);
   let defaults = modelPicker(engine, settings.defaultModel ?? "", settings.defaultEffort ?? "", "跟随引擎默认", modelList);
@@ -302,6 +459,16 @@ function engineOptions(cfg, engine, panel, config) {
       defaultModel: defaults.model(), defaultEffort: defaults.effort(),
     } } }), "保存默认模型"))));
   let models = modelChecklist(modelList, settings.models ?? []);
+  refreshOmpModels = () => {
+    const fresh = api(`/api/agents/${engine}/models`);
+    const picker = modelPicker(engine, defaults.model(), defaults.effort(), "跟随引擎默认", fresh);
+    defaults.modelEl.replaceWith(picker.modelEl);
+    defaults.effortEl.replaceWith(picker.effortEl);
+    defaults = picker;
+    const checklist = modelChecklist(fresh, models.value() ?? settings.models ?? []);
+    models.el.replaceWith(checklist.el);
+    models = checklist;
+  };
   let codex = null;
   if (engine === "codex") {
     const path = h("input", { "data-section": "codex-path", value: settings.path });
@@ -339,7 +506,7 @@ function engineOptions(cfg, engine, panel, config) {
   }
   if (engine === "pi") {
     config.append(
-      h("p", { class: "muted" }, "pi（pi.dev）：开源的编程 agent，用官方 SDK 在 agent-loft 进程里运行。不用登录账号，按模型服务商填 API Key（DeepSeek、智谱、Kimi、通义、MiniMax、OpenRouter……），整台服务器共用。凭据和会话记录都存在 agent-loft 的 data/pi/ 下，不读机器上的 ~/.pi。pi 本身没有权限系统，授权卡、计划模式、提问卡是 agent-loft 补上的；跑命令（bash）没有沙箱。暂不支持自定义专家。"),
+      h("p", { class: "muted" }, "Pi（pi.dev）：开源的编程 agent，用官方 SDK 在 agent-loft 进程里运行。不用登录账号，按模型服务商填 API Key（DeepSeek、智谱、Kimi、通义、MiniMax、OpenRouter……），整台服务器共用。凭据和会话记录都存在 agent-loft 的 data/pi/ 下，不读机器上的 ~/.pi。Pi 本身没有权限系统，授权卡、计划模式、提问卡是 agent-loft 补上的；跑命令（bash）没有沙箱。暂不支持自定义专家。"),
       piProvidersSection(),
       piCustomSection(),
     );
@@ -368,14 +535,18 @@ function engineOptions(cfg, engine, panel, config) {
     );
   }
 
-  let omp = null;
   if (engine === "omp") {
     const path = h("input", { value: settings.path ?? "omp", placeholder: "omp" });
     const home = h("input", { value: settings.home ?? "", placeholder: "留空用 ~/.omp/agent" });
     const cfgFile = h("input", { "data-section": "omp-config", value: settings.config ?? "", placeholder: "留空不加（额外的 config.yml 覆盖文件）" });
     omp = { path, home, config: cfgFile };
+    ompModelsWidget = ompModelsSection(() => {
+      refreshOmpModels();
+      void health.refresh();
+    });
     config.append(
-      h("p", { class: "muted" }, "Oh My Pi（omp）：独立的开源编程 agent，通过标准 ACP 协议接入，与内置 pi 引擎完全隔离。使用 ~/.omp/agent 下的配置（omp login 或 models.yml）和会话记录，支持流式输出、原生计划模式、会话分叉、图片附件、MCP 与运行中补充指令（/steer）。暂不支持自定义专家；设成「调用前询问」的 MCP 会跳过加载。"),
+      h("p", { class: "muted" }, "OMP（Oh My Pi）：独立的开源编程 agent，通过标准 ACP 协议接入，与内置 Pi 引擎完全隔离。使用 ~/.omp/agent 下的配置（omp login 或 models.yml）和会话记录，支持流式输出、原生计划模式、会话分叉、图片附件、MCP 与运行中补充指令（/steer）。暂不支持自定义专家；设成「调用前询问」的 MCP 会跳过加载。"),
+      ompModelsWidget.el,
       field("omp 可执行文件", path, "curl -fsSL https://omp.sh/install | sh 安装，默认在 ~/.local/bin/omp；系统服务下建议写绝对路径"),
       field("PI_CODING_AGENT_DIR", home, "留空使用 ~/.omp/agent；单独指定目录时可完全隔离模型配置与会话"),
       field("额外的 config.yml 文件", cfgFile, "每次启动 omp 时通过 --config 叠加的配置文件路径，留空不加"),
@@ -406,14 +577,8 @@ function engineOptions(cfg, engine, panel, config) {
     } } });
     const ompChanged = !!omp && previousOmp !== JSON.stringify([cfg.agents.omp.path, cfg.agents.omp.home, cfg.agents.omp.config]);
     if (saved && ((traePath && previousPath !== cfg.agents[engine].path) || ompChanged)) {
-      const fresh = api(`/api/agents/${engine}/models`);
-      const picker = modelPicker(engine, defaults.model(), defaults.effort(), "跟随引擎默认", fresh);
-      defaults.modelEl.replaceWith(picker.modelEl);
-      defaults.effortEl.replaceWith(picker.effortEl);
-      defaults = picker;
-      const checklist = modelChecklist(fresh, selected);
-      models.el.replaceWith(checklist.el);
-      models = checklist;
+      refreshOmpModels();
+      if (ompChanged) void ompModelsWidget?.reload();
     }
     if (saved && (previousPath !== cfg.agents[engine].path || ompChanged)) void health.refresh();
     return saved;
@@ -528,7 +693,9 @@ function piCustomSection() {
       return;
     }
     const formSlot = h("div");
-    const rows = data.providers.map((p) => {
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const apis = Array.isArray(data.apis) ? data.apis : Object.keys(PI_API_LABEL);
+    const rows = providers.map((p) => {
       const del = h("button", { class: "btn small", onclick: async () => {
         if (!confirm(`删除自定义服务商 ${p.name}？用它的模型的对话会用不了。`)) return;
         try {
@@ -608,6 +775,323 @@ function customForm(apis, src, done) {
     h("div", { class: "row" }, discover),
     h("div", { class: "row" }, h("label", { class: "check" }, reasoning, "支持思考"), h("label", { class: "check" }, image, "支持图片"), field("上下文长度（token）", ctx)),
     h("div", { class: "row" }, save, h("button", { class: "btn small", onclick: done }, "取消")));
+}
+
+const OMP_YAML_TEMPLATES = {
+  openai: `providers:\n  my-openai:\n    baseUrl: https://api.openai.com/v1\n    api: openai-responses\n    apiKey: sk-your-key\n    models:\n      - id: gpt-5.4\n        name: GPT-5.4\n        reasoning: true\n        input:\n          - text\n          - image\n        contextWindow: 200000\n        maxTokens: 65536\n`,
+  anthropic: `providers:\n  my-anthropic:\n    baseUrl: https://api.anthropic.com\n    api: anthropic-messages\n    apiKey: sk-ant-your-key\n    models:\n      - id: claude-sonnet-4-6\n        name: Claude Sonnet 4.6\n        reasoning: true\n        input:\n          - text\n          - image\n        contextWindow: 200000\n        maxTokens: 64000\n`,
+};
+
+/**
+ * OMP 模型配置（~/.omp/agent/models.yml）：表单 + YAML 双模式，在 Agent Loft 内闭环管理。
+ */
+function ompModelsSection(onSaved) {
+  const box = h("div", { class: "field omp-models-box", "data-section": "omp-models", "data-nodirty": "" });
+  const body = h("div", { class: "omp-models-body" }, h("small", { class: "muted" }, "正在读取 models.yml…"));
+  const pathMeta = h("small", { class: "muted omp-models-path" });
+  let mode = "form";
+  let data = null;
+  let yamlDirty = false;
+  let yamlDraft = "";
+
+  const formTab = h("button", { type: "button", class: "active", onclick: () => void switchMode("form") }, "表单");
+  const yamlTab = h("button", { type: "button", onclick: () => void switchMode("yaml") }, "YAML");
+  const switcher = h("div", { class: "segmented-control", role: "tablist", "aria-label": "OMP 模型配置编辑模式" }, formTab, yamlTab);
+
+  box.append(
+    h("div", { class: "omp-models-head" }, h("div", { class: "omp-models-title" }, h("span", {}, "模型配置（models.yml）"), pathMeta), switcher),
+    body,
+  );
+
+  function syncTabs() {
+    formTab.classList.toggle("active", mode === "form");
+    yamlTab.classList.toggle("active", mode === "yaml");
+    formTab.setAttribute("aria-selected", String(mode === "form"));
+    yamlTab.setAttribute("aria-selected", String(mode === "yaml"));
+  }
+
+  async function switchMode(next) {
+    if (next === mode) return;
+    if (mode === "yaml" && yamlDirty) {
+      const discard = await confirmDialog({
+        title: "放弃未保存的 YAML 修改？",
+        message: "切回表单模式会丢弃当前尚未保存的 YAML 编辑内容。",
+        confirmText: "放弃并切换",
+      });
+      if (!discard) return;
+      yamlDirty = false;
+      yamlDraft = data?.raw ?? "";
+    }
+    mode = next;
+    syncTabs();
+    render();
+  }
+
+  async function load() {
+    fill(body, h("small", { class: "muted" }, "正在读取 models.yml…"));
+    try {
+      data = await api("/api/agents/omp/models-config");
+      yamlDraft = data.raw ?? "";
+      yamlDirty = false;
+      pathMeta.textContent = data.path || "";
+      // 若文件存在语法错误，自动切到 YAML 模式便于直接修复
+      if (data.parseError) mode = "yaml";
+      syncTabs();
+      render();
+    } catch (err) {
+      fill(body, h("div", { class: "error-text" }, err.message), h("div", { class: "row" }, h("button", { type: "button", class: "btn small", onclick: () => void load() }, "重试")));
+    }
+  }
+
+  function render() {
+    if (!data) return;
+    if (mode === "yaml") renderYaml();
+    else renderForm();
+  }
+
+  function renderForm() {
+    const formSlot = h("div");
+    if (data.parseError) {
+      fill(
+        body,
+        h("div", { class: "health-fix" },
+          h("div", {}, `当前 models.yml 存在 YAML 语法错误，请先切到 YAML 模式修复：${data.parseError}`),
+          h("div", { class: "row" }, h("button", { type: "button", class: "btn small primary", onclick: () => void switchMode("yaml") }, "切到 YAML 修复"))),
+      );
+      return;
+    }
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const apis = Array.isArray(data.apis) ? data.apis : Object.keys(PI_API_LABEL);
+    const rows = providers.map((p) => {
+      const del = h("button", {
+        type: "button",
+        class: "btn small",
+        onclick: async () => {
+          const ok = await confirmDialog({
+            title: `删除服务商「${p.name}」？`,
+            message: "会从 models.yml 中移除该服务商及其模型配置。",
+            confirmText: "删除",
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            data = await api(`/api/agents/omp/models-config/providers/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+            yamlDraft = data.raw ?? "";
+            yamlDirty = false;
+            toast(`已删除 ${p.name}`);
+            render();
+            onSaved?.();
+          } catch (err) {
+            toast(`删除失败：${err.message}`, 5000);
+          }
+        },
+      }, "删除");
+      const edit = h("button", {
+        type: "button",
+        class: "btn small",
+        onclick: () => fill(formSlot, ompProviderForm(apis, p, (next) => {
+          data = next;
+          yamlDraft = data.raw ?? "";
+          yamlDirty = false;
+          render();
+          onSaved?.();
+        }, () => formSlot.replaceChildren())),
+      }, "编辑");
+      return h("div", { class: "health-row" },
+        h("div", { class: "health-head" },
+          h("b", {}, p.name),
+          h("span", { class: "health-state" }, `${p.models.length} 个模型${p.hasKey ? " · 已填 Key" : ""}`),
+          h("span", { class: "grow" }),
+          edit,
+          del),
+        h("div", { class: "health-meta" }, [p.id, p.api, p.baseUrl].filter(Boolean).join(" · ")));
+    });
+    const add = h("button", {
+      type: "button",
+      class: "btn small",
+      onclick: () => fill(formSlot, ompProviderForm(apis, null, (next) => {
+        data = next;
+        yamlDraft = data.raw ?? "";
+        yamlDirty = false;
+        render();
+        onSaved?.();
+      }, () => formSlot.replaceChildren())),
+    }, "添加服务商");
+    const reloadBtn = h("button", { type: "button", class: "btn small", onclick: () => void load() }, "重新读取");
+    fill(
+      body,
+      rows.length ? rows : h("p", { class: "muted" }, "暂未在 models.yml 中配置自定义服务商，点击下方「添加服务商」或切到 YAML 模式直接编辑。"),
+      h("div", { class: "row" }, add, reloadBtn),
+      formSlot,
+    );
+  }
+
+  function renderYaml() {
+    const errEl = h("div", { class: "error-text", role: "alert" }, data.parseError || "");
+    const editor = h("textarea", {
+      class: "omp-yaml-editor",
+      rows: 14,
+      spellcheck: "false",
+      placeholder: "在此直接编辑 models.yml，例如：\nproviders:\n  my-openai:\n    baseUrl: https://api.openai.com/v1\n    api: openai-responses\n    apiKey: sk-...\n    models:\n      - id: gpt-5.4",
+    }, yamlDraft);
+    const saveBtn = h("button", { type: "button", class: "btn small primary" }, "保存 YAML");
+    const resetBtn = h("button", { type: "button", class: "btn small", disabled: !yamlDirty }, "还原修改");
+    const syncDirty = () => {
+      yamlDraft = editor.value;
+      yamlDirty = editor.value !== (data.raw ?? "");
+      resetBtn.disabled = !yamlDirty;
+    };
+    editor.addEventListener("input", syncDirty);
+    editor.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.value = `${editor.value.slice(0, start)}  ${editor.value.slice(end)}`;
+        editor.selectionStart = editor.selectionEnd = start + 2;
+        syncDirty();
+      }
+    });
+    const insertTemplate = async (kind) => {
+      const tpl = OMP_YAML_TEMPLATES[kind];
+      if (editor.value.trim()) {
+        const ok = await confirmDialog({
+          title: "替换为示例模板？",
+          message: "当前编辑器里已有内容，插入模板会覆盖未保存的文本。",
+          confirmText: "替换",
+        });
+        if (!ok) return;
+      }
+      editor.value = tpl;
+      syncDirty();
+      editor.focus();
+    };
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      fill(errEl);
+      try {
+        data = await api("/api/agents/omp/models-config/yaml", { method: "PUT", body: { raw: editor.value } });
+        yamlDraft = data.raw ?? "";
+        yamlDirty = false;
+        editor.value = yamlDraft;
+        resetBtn.disabled = true;
+        toast(`已保存 models.yml（${data.providers.length} 个服务商）`);
+        onSaved?.();
+      } catch (err) {
+        fill(errEl, err.message);
+        toast(`保存失败：${err.message}`, 6000);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    resetBtn.addEventListener("click", () => {
+      editor.value = data.raw ?? "";
+      syncDirty();
+      fill(errEl, data.parseError || "");
+    });
+    fill(
+      body,
+      h("div", { class: "row omp-yaml-tools" },
+        h("button", { type: "button", class: "btn small", onclick: () => void insertTemplate("openai") }, "OpenAI 模板"),
+        h("button", { type: "button", class: "btn small", onclick: () => void insertTemplate("anthropic") }, "Anthropic 模板"),
+        h("span", { class: "grow" }),
+        h("button", { type: "button", class: "btn small", onclick: () => void load() }, "重新读取")),
+      editor,
+      errEl,
+      h("div", { class: "row" }, saveBtn, resetBtn),
+      h("small", { class: "muted" }, "保存前会自动校验 YAML 语法并以 0600 权限写入；支持所有 OMP 高级字段（headers、compat、cost 等）。"),
+    );
+  }
+
+  void load();
+  return { el: box, reload: load };
+}
+
+function ompProviderForm(apis, src, onSaved, onCancel) {
+  const first = src?.models?.[0] ?? {};
+  const apiChoices = src?.api && !apis.includes(src.api) ? [src.api, ...apis] : apis;
+  const id = h("input", { value: src?.id ?? "", placeholder: "如 cpa-openai、my-gateway", disabled: !!src });
+  const name = h("input", { value: src && src.name !== src.id ? src.name : "", placeholder: "显示名称，留空用 ID" });
+  const baseUrl = h("input", { value: src?.baseUrl ?? "", placeholder: "如 https://api.openai.com/v1" });
+  const apiSel = h("select", {}, apiChoices.map((a) => h("option", { value: a, selected: a === (src?.api || "openai-completions") }, PI_API_LABEL[a] ?? a)));
+  const key = h("input", { type: "password", autocomplete: "off", placeholder: src?.hasKey ? "留空沿用已保存的 Key" : "可选；本地服务可留空" });
+  const clearKey = h("input", { type: "checkbox" });
+  const models = h("textarea", { rows: 4, placeholder: "一行一个模型 id，如 gpt-5.4" }, (src?.models ?? []).map((m) => m.id).join("\n"));
+  const reasoning = h("input", { type: "checkbox", checked: src ? !!first.reasoning : true });
+  const image = h("input", { type: "checkbox", checked: src ? (first.input ?? []).includes("image") : true });
+  const ctx = h("input", { type: "number", min: 1024, step: 1024, value: first.contextWindow ?? "", placeholder: "200000" });
+  const maxOut = h("input", { type: "number", min: 256, step: 256, value: first.maxTokens ?? "", placeholder: "65536" });
+  const discover = h("button", {
+    type: "button",
+    class: "btn small",
+    onclick: async () => {
+      discover.disabled = true;
+      try {
+        const r = await api("/api/agents/omp/models-config/discover", {
+          method: "POST",
+          body: { baseUrl: baseUrl.value, api: apiSel.value, apiKey: key.value, ...(src ? { id: src.id } : {}) },
+        });
+        if (!r.models.length) toast("服务没有返回模型");
+        else {
+          models.value = r.models.join("\n");
+          toast(`读到 ${r.models.length} 个模型，删掉不要的再保存`);
+        }
+      } catch (err) {
+        toast(err.message, 6000);
+      }
+      discover.disabled = false;
+    },
+  }, "从服务读取模型列表");
+  const save = h("button", {
+    type: "button",
+    class: "btn small primary",
+    onclick: async () => {
+      const targetId = src?.id ?? id.value.trim();
+      if (!targetId) {
+        toast("请填写服务商 ID");
+        return;
+      }
+      const ids = models.value.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+      const contextWindow = Number(ctx.value) || undefined;
+      const maxTokens = Number(maxOut.value) || undefined;
+      const body = {
+        name: name.value.trim(),
+        baseUrl: baseUrl.value.trim(),
+        api: apiSel.value,
+        models: ids.map((m) => ({
+          id: m,
+          reasoning: reasoning.checked,
+          image: image.checked,
+          ...(contextWindow ? { contextWindow } : {}),
+          ...(maxTokens ? { maxTokens } : {}),
+        })),
+        ...(key.value.trim() ? { apiKey: key.value.trim() } : clearKey.checked || !src ? { apiKey: "" } : {}),
+      };
+      save.disabled = true;
+      try {
+        const next = await api(`/api/agents/omp/models-config/providers/${encodeURIComponent(targetId)}`, { method: "PUT", body });
+        toast("已保存到 models.yml");
+        onSaved(next);
+      } catch (err) {
+        toast(`保存失败：${err.message}`, 6000);
+        save.disabled = false;
+      }
+    },
+  }, "保存服务商");
+  return h("div", { class: "omp-form-card" },
+    h("div", { class: "row-fields" }, field("服务商 ID", id, src ? "建好后不能改" : "字母、数字、.、_ 和 -"), field("显示名称", name)),
+    field("地址（baseUrl）", baseUrl),
+    field("接口类型（api）", apiSel),
+    field("API Key", key, "表单模式不回显已保存的 Key；需查看原文可切到 YAML 模式"),
+    src?.hasKey ? h("label", { class: "check-item" }, clearKey, "清除已保存的 Key") : null,
+    field("模型列表", models),
+    h("div", { class: "row" }, discover),
+    h("div", { class: "row omp-cap-row" },
+      h("label", { class: "check" }, reasoning, "支持思考"),
+      h("label", { class: "check" }, image, "支持图片"),
+      field("上下文长度", ctx),
+      field("最大输出", maxOut)),
+    h("div", { class: "row" }, save, h("button", { type: "button", class: "btn small", onclick: onCancel }, "取消")));
 }
 
 /**

@@ -125,7 +125,7 @@ test("MCP 隔离覆盖文件与系统提示文件：走 0600 临时文件，写�
   fs.rmSync(overlayDir, { recursive: true, force: true });
   fs.writeFileSync(overlayDir, "not-a-dir");
   try {
-    assert.throws(() => launchSpec({ cwd: root, disableProjectMcp: true }), /无法创建 Oh My Pi 隔离配置文件/);
+    assert.throws(() => launchSpec({ cwd: root, disableProjectMcp: true }), /无法创建 OMP 隔离配置文件/);
   } finally {
     fs.rmSync(overlayDir, { force: true });
   }
@@ -558,4 +558,165 @@ test("OMP 直读本地 JSONL 会话列表与历史：不启动 CLI 进程且容�
     "📖 read: package.json",
     "🔧 $ npm run typecheck",
   ]);
+});
+
+test("OMP models.yml 表单与 YAML 双模式读写：保留高级字段、0600 权限与严格校验", async () => {
+  const { readOmpModelsConfig, saveOmpProvider, deleteOmpProvider, saveOmpModelsYaml, ompModelsFile } = await import("../src/agents/omp/models-config.js");
+  const { config, saveConfig } = await import("../src/core/config.js");
+
+  const ompDir = path.join(root, "omp-models-cfg");
+  const cfg = structuredClone(config());
+  cfg.agents.omp.home = ompDir;
+  saveConfig(cfg);
+
+  // 1) 文件不存在时返回空视图
+  const empty = readOmpModelsConfig();
+  assert.equal(empty.exists, false);
+  assert.equal(empty.providers.length, 0);
+  assert.equal(empty.parseError, null);
+  assert.equal(empty.path, path.join(ompDir, "models.yml"));
+
+  // 2) 通过 YAML 写入含高级字段（headers / cost / name）的配置
+  const initialYaml = [
+    "providers:",
+    "  cpa-openai:",
+    "    baseUrl: https://proxy.example.com/v1",
+    "    api: openai-responses",
+    "    apiKey: sk-secret-123",
+    "    headers:",
+    "      X-Custom: keep-me",
+    "    models:",
+    "      - id: gpt-5.4",
+    "        name: GPT 5.4 Pro",
+    "        reasoning: true",
+    "        input: [text, image]",
+    "        contextWindow: 200000",
+    "        maxTokens: 65536",
+    "        cost:",
+    "          input: 1.5",
+  ].join("\n");
+  const afterYaml = saveOmpModelsYaml(initialYaml);
+  assert.equal(afterYaml.exists, true);
+  assert.equal(afterYaml.providers.length, 1);
+  assert.equal(afterYaml.providers[0]?.id, "cpa-openai");
+  assert.equal(afterYaml.providers[0]?.hasKey, true);
+  assert.equal(afterYaml.providers[0]?.models[0]?.name, "GPT 5.4 Pro");
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(ompModelsFile()).mode & 0o777, 0o600);
+  }
+
+  // 3) 表单编辑：不传 apiKey 时沿用原 Key，且保留 headers、model.name、model.cost 等未编辑字段
+  const afterEdit = saveOmpProvider({
+    id: "cpa-openai",
+    baseUrl: "https://proxy2.example.com/v1/",
+    api: "openai-responses",
+    models: [{ id: "gpt-5.4", reasoning: true, image: true, contextWindow: 256000, maxTokens: 32768 }],
+  });
+  assert.equal(afterEdit.providers[0]?.baseUrl, "https://proxy2.example.com/v1");
+  assert.equal(afterEdit.providers[0]?.hasKey, true);
+  assert.match(afterEdit.raw, /sk-secret-123/);
+  assert.match(afterEdit.raw, /X-Custom: keep-me/);
+  assert.match(afterEdit.raw, /GPT 5\.4 Pro/);
+  assert.match(afterEdit.raw, /input: 1\.5/);
+
+  // 4) 表单新增第二个服务商 & 删除第一个服务商
+  saveOmpProvider({
+    id: "local-ollama",
+    name: "本地 Ollama",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    api: "openai-completions",
+    apiKey: "",
+    models: [{ id: "qwen3-coder", reasoning: false, image: false }],
+  });
+  const afterDel = deleteOmpProvider("cpa-openai");
+  assert.deepEqual(afterDel.providers.map((p) => p.id), ["local-ollama"]);
+  assert.equal(afterDel.providers[0]?.hasKey, false);
+
+  // 5) 非法 YAML 保存时拒绝且不覆盖原文件
+  const beforeBad = fs.readFileSync(ompModelsFile(), "utf8");
+  assert.throws(() => saveOmpModelsYaml("providers:\n  broken: [1, 2"), /YAML 语法有误/);
+  assert.throws(() => saveOmpModelsYaml("- not-a-mapping"), /顶层必须是 YAML 映射对象/);
+  assert.throws(() => saveOmpModelsYaml("providers:\n  bad:\n    models:\n      - name: missing-id"), /非空字符串 id/);
+  assert.equal(fs.readFileSync(ompModelsFile(), "utf8"), beforeBad);
+
+  // 6) 磁盘上存在损坏 YAML 时 readOmpModelsConfig 优雅返回 parseError 而不抛错
+  fs.writeFileSync(ompModelsFile(), "providers:\n  bad: [", "utf8");
+  const broken = readOmpModelsConfig();
+  assert.equal(broken.exists, true);
+  assert.ok(broken.parseError && broken.parseError.includes("YAML 语法有误"));
+  assert.equal(broken.providers.length, 0);
+});
+
+test("OMP 服务端异步安装：单飞防并发、装好自动回填路径、失败返回清晰错误", async (t) => {
+  const { _setOmpInstallerDepsForTest, getOmpInstallStatus, startOmpInstall } = await import("../src/agents/omp/install.js");
+  t.after(() => _setOmpInstallerDepsForTest());
+
+  // 1) 未安装 -> 异步安装成功并自动回填绝对路径
+  let installed = false;
+  let persistedPath = "";
+  let releaseInstall!: () => void;
+  let execCount = 0;
+
+  _setOmpInstallerDepsForTest({
+    probe: async () =>
+      installed
+        ? { installed: true, path: "/home/test/.local/bin/omp", version: "19.6.1", needsPathUpdate: true }
+        : { installed: false },
+    plan: async () => ({
+      supported: true,
+      via: "omp.sh 安装脚本",
+      cmd: "/bin/sh",
+      args: ["-c", "echo ok"],
+      display: "curl -fsSL https://omp.sh/install | sh",
+    }),
+    exec: async (_cmd, _args, _env, onChunk) => {
+      execCount++;
+      onChunk("downloading omp...\n");
+      await new Promise<void>((r) => { releaseInstall = r; });
+      installed = true;
+      onChunk("installed omp 19.6.1\n");
+      return { code: 0, out: "downloading omp...\ninstalled omp 19.6.1\n" };
+    },
+    onInstalled: (p) => { persistedPath = p; },
+  });
+
+  const s0 = await getOmpInstallStatus();
+  assert.equal(s0.installed, false);
+  assert.equal(s0.busy, false);
+
+  const [s1, s2] = await Promise.all([startOmpInstall(), startOmpInstall()]);
+  assert.equal(s1.busy, true);
+  assert.equal(s2.busy, true);
+  assert.equal(execCount, 1);
+
+  releaseInstall();
+  await new Promise((r) => setTimeout(r, 30));
+  const s3 = await getOmpInstallStatus();
+  assert.equal(s3.busy, false);
+  assert.equal(s3.installed, true);
+  assert.equal(s3.ok, true);
+  assert.equal(s3.version, "19.6.1");
+  assert.equal(persistedPath, "/home/test/.local/bin/omp");
+
+  // 2) 安装脚本返回非 0 时记录失败原因
+  _setOmpInstallerDepsForTest({
+    probe: async () => ({ installed: false }),
+    plan: async () => ({
+      supported: true,
+      via: "omp.sh 安装脚本",
+      cmd: "/bin/sh",
+      args: ["-c", "exit 7"],
+      display: "curl -fsSL https://omp.sh/install | sh",
+    }),
+    exec: async () => ({ code: 7, out: "curl: (7) Failed to connect" }),
+  });
+
+  await startOmpInstall();
+  await new Promise((r) => setTimeout(r, 30));
+  const failed = await getOmpInstallStatus();
+  assert.equal(failed.busy, false);
+  assert.equal(failed.installed, false);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /退出码 7/);
+  assert.match(failed.error ?? "", /Failed to connect/);
 });

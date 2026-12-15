@@ -203,13 +203,13 @@ async function workbuddyHealth(): Promise<AgentHealth> {
 
 /** pi：SDK 跟着 agent-loft 装好；「登录」= 至少一家模型服务商配了凭据 */
 async function piHealth(): Promise<AgentHealth> {
-  const base = { id: "pi" as const, label: "pi", enabled: config().agents.pi.enabled };
+  const base = { id: "pi" as const, label: "Pi", enabled: config().agents.pi.enabled };
   if (!nodeOk()) {
     return {
       ...base,
       installed: false,
       loggedIn: null,
-      problem: `pi 需要 Node ${MIN_NODE.join(".")} 以上，现在是 ${process.versions.node}`,
+      problem: `Pi 需要 Node ${MIN_NODE.join(".")} 以上，现在是 ${process.versions.node}`,
       fix: { action: "install", title: "升级 Node.js", commands: [], note: `把运行 agent-loft 的 Node 升级到 ${MIN_NODE.join(".")} 以上，再重启服务。` },
     };
   }
@@ -219,10 +219,10 @@ async function piHealth(): Promise<AgentHealth> {
     web: true,
     title: "填模型服务商的 API Key",
     commands: [],
-    note: "在下面 pi 卡片的「模型服务商」里选一家（DeepSeek、智谱、Kimi、通义、OpenRouter……）填 API Key，保存后点「重新检查」。也可以给 agent-loft 服务设对应的环境变量（如 DEEPSEEK_API_KEY）。",
+    note: "在下面 Pi 卡片的「模型服务商」里选一家（DeepSeek、智谱、Kimi、通义、OpenRouter……）填 API Key，保存后点「重新检查」。也可以给 agent-loft 服务设对应的环境变量（如 DEEPSEEK_API_KEY）。",
   };
   try {
-    const providers = await Promise.race([listProviders(), timeout<never>(25_000, "读取 pi 服务商")]);
+    const providers = await Promise.race([listProviders(), timeout<never>(25_000, "读取 Pi 服务商")]);
     const ready = providers.filter((p) => p.configured);
     return {
       ...base,
@@ -314,7 +314,7 @@ async function dshHealth(): Promise<AgentHealth> {
 /** Oh My Pi（omp）：独立安装的 CLI；通过 `omp --version` 与 `omp models --json` 判定安装与模型可用性 */
 async function ompHealth(): Promise<AgentHealth> {
   const cfg = config().agents.omp;
-  const base = { id: "omp" as const, label: "Oh My Pi", enabled: cfg.enabled };
+  const base = { id: "omp" as const, label: "OMP", enabled: cfg.enabled };
   let cmd: string;
   let env: NodeJS.ProcessEnv;
   try {
@@ -332,7 +332,7 @@ async function ompHealth(): Promise<AgentHealth> {
       problem: `找不到 ${cmd}`,
       fix: {
         action: "install",
-        title: "安装 Oh My Pi（omp）",
+        title: "安装 OMP（omp）",
         commands: ["curl -fsSL https://omp.sh/install | sh", "bun install -g @oh-my-pi/pi-coding-agent"],
         note: "默认安装到 ~/.local/bin/omp。agent-loft 以系统服务运行时 PATH 很短，装好后建议在下面把「omp 可执行文件」填成绝对路径（终端里 command -v omp 可查到）。",
       },
@@ -355,7 +355,7 @@ async function ompHealth(): Promise<AgentHealth> {
       : {
           fix: {
             action: "login" as const,
-            title: "配置 Oh My Pi 模型或登录服务商",
+            title: "配置 OMP 模型或登录服务商",
             commands: [`${quote(cmd)} login`],
             note: "在服务器上运行 omp login 登录模型服务商，或在 ~/.omp/agent/models.yml 配置自定义服务商 / 代理（如 CPA）。配好后点「重新检查」。",
           },
@@ -403,8 +403,8 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
   const dsh = () =>
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
   const omp = () =>
-    config().agents.omp.enabled ? ompHealth() : Promise.resolve<AgentHealth>({ id: "omp", label: "Oh My Pi", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "pi", piHealth), dsh(), omp(), agyHealth(), traeHealth()])
+    config().agents.omp.enabled ? ompHealth() : Promise.resolve<AgentHealth>({ id: "omp", label: "OMP", enabled: false, installed: true, loggedIn: null });
+  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "Pi", piHealth), dsh(), omp(), agyHealth(), traeHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

@@ -314,7 +314,7 @@ function validate(owner: string, input: ExpertInput, prev?: Expert, selfId?: str
   const name = text(pick("name"), EXPERT_LIMITS.name, "名字");
   if (!name) throw new Error("给专家起个名字");
   const engine = pick("engine");
-  if (engine !== "claude" && engine !== "codex" && engine !== "pi") throw new Error(engine === "workbuddy" ? "WorkBuddy 暂不支持自定义专家，用内置的 WorkBuddy 就好" : engine === "dsh" ? "dsh 暂不支持自定义专家，用内置的 dsh 就好" : engine === "omp" ? "Oh My Pi 暂不支持自定义专家，用内置的 Oh My Pi 就好" : "引擎只能是 Claude、Codex 或 pi");
+  if (engine !== "claude" && engine !== "codex" && engine !== "pi") throw new Error(engine === "workbuddy" ? "WorkBuddy 暂不支持自定义专家，用内置的 WorkBuddy 就好" : engine === "dsh" ? "dsh 暂不支持自定义专家，用内置的 dsh 就好" : engine === "omp" ? "OMP 暂不支持自定义专家，用内置的 OMP 就好" : "引擎只能是 Claude、Codex 或 Pi");
   if (prev && prev.engine !== engine) throw new Error("建好之后不能换引擎（用这个专家的对话都是这个引擎的会话）");
   const access = pick("access");
   if (!ACCESS_LEVELS.includes(access as ExpertAccess)) throw new Error("权限不对");

@@ -21,12 +21,12 @@ import { catalog, sweepOverlays, withConnection, withProbe } from "./sdk.js";
 import { OmpSession } from "./session.js";
 
 const COMMANDS: AgentCommand[] = [
-  { name: "steer", args: "<补充内容>", description: "向正在运行的 Oh My Pi 补充指令", builtin: true },
+  { name: "steer", args: "<补充内容>", description: "向正在运行的 OMP 补充指令", builtin: true },
 ];
 
 export class OmpDriver implements AgentDriver {
   readonly id = "omp";
-  readonly label = "Oh My Pi";
+  readonly label = "OMP";
   readonly capabilities = { effort: true, fork: true, cost: true, streaming: true };
 
   async start(): Promise<void> {
@@ -63,10 +63,10 @@ export class OmpDriver implements AgentDriver {
   }
 
   async forkAt(id: string, cwd: string, anchor?: string): Promise<string> {
-    if (anchor) throw new Error("Oh My Pi 暂不支持从指定消息位置分叉，请使用 /fork 分叉当前会话。");
+    if (anchor) throw new Error("OMP 暂不支持从指定消息位置分叉，请使用 /fork 分叉当前会话。");
     return withConnection(cwd, async (conn) => {
       const reply = await conn.request<{ sessionId?: string }>("session/fork", { sessionId: id, cwd, mcpServers: [] });
-      if (!reply.sessionId) throw new Error("Oh My Pi 分叉会话未返回新的会话 ID");
+      if (!reply.sessionId) throw new Error("OMP 分叉会话未返回新的会话 ID");
       return reply.sessionId;
     });
   }
@@ -111,7 +111,7 @@ export class OmpDriver implements AgentDriver {
         if (req.model) {
           const models = flatOptions(options.find((o) => o.id === "model"));
           if (models.length && !models.some((m) => m.value === req.model)) {
-            throw new Error(`Oh My Pi 当前未提供模型「${req.model}」`);
+            throw new Error(`OMP 当前未提供模型「${req.model}」`);
           }
           await conn.request("session/set_config_option", { sessionId, configId: "model", value: req.model });
         }
@@ -135,7 +135,7 @@ export class OmpDriver implements AgentDriver {
         const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
         const start = cleaned.indexOf("{");
         const end = cleaned.lastIndexOf("}");
-        if (start < 0 || end <= start) throw new Error("Oh My Pi 没有返回 JSON");
+        if (start < 0 || end <= start) throw new Error("OMP 没有返回 JSON");
         return JSON.parse(cleaned.slice(start, end + 1)) as unknown;
       },
       { append, noTools: true, noMachineSkills: true, disableProjectMcp: true },
@@ -148,7 +148,7 @@ export class OmpDriver implements AgentDriver {
     if (message === "interrupted") return { chatMessage: "这一轮已中断。", consoleHint: message, kind: "turn_aborted" };
     if (/ENOENT|not found|找不到/i.test(message)) {
       return {
-        chatMessage: "找不到 omp 可执行文件，请在运行 agent-loft 的机器上安装 Oh My Pi（curl -fsSL https://omp.sh/install | sh）并在设置里填写正确路径。",
+        chatMessage: "找不到 omp 可执行文件，请在运行 agent-loft 的机器上安装 OMP（curl -fsSL https://omp.sh/install | sh）并在设置里填写正确路径。",
         consoleHint: message,
         kind: "omp_missing",
       };
@@ -158,7 +158,7 @@ export class OmpDriver implements AgentDriver {
       /no models available|unauthorized|authentication|api key|401/i.test(message);
     if (auth) {
       return {
-        chatMessage: `Oh My Pi 认证或模型配置失败：${message}（请在服务器运行 omp login 或配置 ~/.omp/agent/models.yml）。`,
+        chatMessage: `OMP 认证或模型配置失败：${message}（请在服务器运行 omp login 或配置 ~/.omp/agent/models.yml）。`,
         consoleHint: message,
         kind: "auth",
       };

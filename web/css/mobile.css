@@ -158,6 +158,28 @@
     font-size: 13px;
   }
 
+  .bot-rollover-banner,
+  .session-allows-bar {
+    margin: 0 10px 8px;
+  }
+
+  .bot-rollover-banner {
+    padding: 9px 10px 9px 12px;
+    gap: 8px;
+  }
+
+  .bot-rollover-main {
+    align-items: flex-start;
+  }
+
+  .bot-rollover-ring {
+    margin-top: 2px;
+  }
+
+  .bot-rollover-banner .btn.small {
+    height: 30px;
+  }
+
   .hero-logo svg {
     width: 52px;
     height: 52px;
@@ -197,7 +219,7 @@
   .settings-nav-link { min-height: 46px; padding-inline: 12px; font-size: 15px; }
   .settings-search input[type="search"] { min-height: 44px; font-size: 16px; }
   .settings-body { padding: 12px 16px 28px; }
-  .settings-page :is(.btn, .icon-btn, .check, .seg button, details > summary) { min-height: 40px; }
+  .settings-page :is(.btn, .icon-btn, .check, .seg button, .segmented-control > button, details > summary) { min-height: 40px; }
   .settings-page .icon-btn, .settings-page .us-nav .btn { min-width: 40px; }
   .settings-page .us-nav { gap: 4px; flex-wrap: wrap; }
   .settings-page .us-head h4 { flex-basis: 100%; }

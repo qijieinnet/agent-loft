@@ -25,13 +25,13 @@ import { listSessionFiles, readHistoryFile, rewindParent, SESSION_ID, sessionFil
 import { availableModels, loadSdk, modelKey, modelRuntime, pickModel, SESSIONS_DIR } from "./sdk.js";
 import { PiSession } from "./session.js";
 
-const readCatalog = cachedProbe(60_000, "pi 模型列表", () => availableModels(), [] as ModelInfo[]);
+const readCatalog = cachedProbe(60_000, "Pi 模型列表", () => availableModels(), [] as ModelInfo[]);
 
 const COMMANDS: AgentCommand[] = [{ name: "compact", args: "[说明]", description: "压缩上下文（可以附一句要保留什么）", builtin: true }];
 
 export class PiDriver implements AgentDriver {
   readonly id = "pi";
-  readonly label = "pi";
+  readonly label = "Pi";
   readonly capabilities = { effort: true, fork: true, cost: true, streaming: true };
 
   async start(): Promise<void> {
@@ -122,7 +122,7 @@ export class PiDriver implements AgentDriver {
 
   async forkAt(id: string, cwd: string, anchor?: string): Promise<string> {
     const file = sessionFile(id);
-    if (!file) throw new Error("找不到这条 pi 会话的记录");
+    if (!file) throw new Error("找不到这条 Pi 会话的记录");
     const { pi } = await loadSdk();
     if (!anchor) return pi.SessionManager.forkFrom(file, cwd, SESSIONS_DIR).getSessionId();
     const sm = pi.SessionManager.open(file, SESSIONS_DIR, cwd);
@@ -204,7 +204,7 @@ export class PiDriver implements AgentDriver {
         onDelta(event.delta);
       }
     }
-    return { text, by: `pi · ${model.id}` };
+    return { text, by: `Pi · ${model.id}` };
   }
 
   diagnose(err: unknown) {

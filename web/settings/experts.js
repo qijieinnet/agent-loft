@@ -15,7 +15,7 @@ import { changeCwd } from "../views/conv-actions.js";
 // 专家 = 一份配置：引擎、提示词、权限、技能、MCP、子智能体。新建对话、定时任务时选，对话中途不能换。
 // 内置的 Claude Code / Codex 不在这里改（就是 agent 原装的样子）。
 
-const ENGINE_LABEL = { claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", omp: "Oh My Pi", agy: "Antigravity", trae: "TRAE 企业版", dsh: "dsh" };
+const ENGINE_LABEL = { claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "Pi", omp: "OMP", agy: "Antigravity", trae: "TRAE 企业版", dsh: "dsh" };
 /** 权限的几项勾选。读文件 → 改文件 → 跑命令一级包含一级（跑命令就等于能改任何文件） */
 const PERMS = [
   { id: "webSearch", label: "联网搜索", hint: "用搜索引擎查资料", engines: ["claude", "codex"] },
@@ -315,7 +315,7 @@ function openEditor(data, e, reload, preset) {
   // 「追加在原装后面」的说法跟着引擎变：pi 的原装提示词很短
   const BASE_LABEL = {
     claude: "追加在 Claude Code 原装提示词后面（写代码、干活更稳，每轮多约 1.6 万 token）",
-    pi: "追加在 pi 原装提示词后面（带上 pi 的工具用法和规则，每轮多约 600 token）",
+    pi: "追加在 Pi 原装提示词后面（带上 Pi 的工具用法和规则，每轮多约 600 token）",
   };
   const perms = permChecks(src);
   const codexTools = codexToolChecks(src.codexTools ?? []);

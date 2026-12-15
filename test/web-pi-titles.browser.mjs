@@ -61,12 +61,12 @@ for (const width of [390, 1280]) {
     assert.equal(await picker.locator('option[value=""]').innerText(), "默认（会话模型）");
     await on.uncheck();
     assert.equal(await picker.isVisible(), false);
-    await pi.getByRole("button", { name: "保存 pi 设置", exact: true }).click();
+    await pi.getByRole("button", { name: "保存 Pi 设置", exact: true }).click();
     await pi.locator('[data-form][data-dirty]').waitFor({ state: "detached" });
     assert.equal(puts.at(-1).agents.pi.autoTitle, false);
     await on.check();
     await picker.selectOption("faux/title");
-    await pi.getByRole("button", { name: "保存 pi 设置", exact: true }).click();
+    await pi.getByRole("button", { name: "保存 Pi 设置", exact: true }).click();
     await pi.locator('[data-form][data-dirty]').waitFor({ state: "detached" });
     assert.equal(puts.at(-1).agents.pi.titleModel, "faux/title");
     assert.equal(puts.at(-1).agents.pi.autoTitle, true);

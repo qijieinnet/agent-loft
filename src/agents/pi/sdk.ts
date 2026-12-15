@@ -34,7 +34,7 @@ let sdk: Promise<{ pi: Sdk; ai: Ai }> | null = null;
 
 export function loadSdk(): Promise<{ pi: Sdk; ai: Ai }> {
   sdk ??= (async () => {
-    if (!nodeOk()) throw new Error(`pi 需要 Node ${MIN_NODE.join(".")} 以上，现在是 ${process.versions.node}`);
+    if (!nodeOk()) throw new Error(`Pi 需要 Node ${MIN_NODE.join(".")} 以上，现在是 ${process.versions.node}`);
     const [pi, ai] = await Promise.all([importSdk<Sdk>("pi"), importSdk<Ai>("pi", "@earendil-works/pi-ai")]);
     return { pi, ai };
   })().catch((err) => {

@@ -1971,8 +1971,8 @@ class Hub extends EventEmitter<{
     if (!level) return `已恢复默认：${PERMISSION_LABEL[this.permissionOf(conv)]}。${nextTurn}`;
     if (conv.agent === "trae") return `已选择「${PERMISSION_LABEL[level]}」，下一轮按新的 TRAE 沙箱设置执行。`;
     if (conv.agent === "omp") {
-      if (level === "full") return "⚠️ 已切换为「完全允许」：Oh My Pi 将自动放行工具调用（如当前有进行中的轮次，下一轮起生效）；开新会话后恢复默认。";
-      return `已切换为「${PERMISSION_LABEL[level]}」：执行命令等高风险工具会在 Loft 弹卡确认，文件读写按 Oh My Pi 默认规则处理。`;
+      if (level === "full") return "⚠️ 已切换为「完全允许」：OMP 将自动放行工具调用（如当前有进行中的轮次，下一轮起生效）；开新会话后恢复默认。";
+      return `已切换为「${PERMISSION_LABEL[level]}」：执行命令等高风险工具会在 Loft 弹卡确认，文件读写按 OMP 默认规则处理。`;
     }
     if (conv.agent === "agy") {
       if (level === "full") return "已切换为「完全允许」：本会话自动同意 AGY 发来的工具审批。沙箱、本机拒绝规则和问答卡继续生效。";

@@ -604,6 +604,103 @@ body:has(.settings) > :is(.overlay, .menu) {
   font-size: 12px;
 }
 
+.omp-install-log {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 140px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fg-soft);
+}
+
+.omp-models-box {
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-soft);
+}
+.omp-models-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.omp-models-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.omp-models-path {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+.omp-models-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.omp-models-box .segmented-control {
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.omp-models-box .segmented-control > button.active {
+  background: var(--fg);
+  color: var(--bg);
+}
+.omp-form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.omp-form-card .row-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.omp-cap-row {
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.omp-cap-row .field {
+  flex: 1 1 130px;
+}
+.omp-yaml-tools {
+  flex-wrap: wrap;
+}
+.omp-yaml-editor {
+  width: 100%;
+  min-height: 240px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  tab-size: 2;
+}
+.omp-yaml-editor:focus {
+  outline: none;
+  border-color: var(--fg-soft);
+}
+
 /* ---------- 用量（按日 / 月 / 年统计 Token 和费用） ---------- */
 
 .usage-stats h5 {

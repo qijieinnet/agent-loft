@@ -92,7 +92,7 @@ export async function saveCustom(input: CustomProviderInput): Promise<void> {
   const providers = { ...(file.providers ?? {}) };
   const prev = providers[id];
   // 内置服务商不能在这里改（改了会盖掉它的模型目录）
-  if (!prev && rt.getProvider(id)) throw new Error(`${id} 是 pi 内置的服务商，换个 id`);
+  if (!prev && rt.getProvider(id)) throw new Error(`${id} 是 Pi 内置的服务商，换个 id`);
   const baseUrl = typeof input.baseUrl === "string" ? input.baseUrl.trim().replace(/\/+$/, "") : "";
   if (!/^https?:\/\/[^\s]+$/i.test(baseUrl) || baseUrl.length > 500) throw new Error("地址要以 http:// 或 https:// 开头");
   if (!(CUSTOM_APIS as readonly string[]).includes(input.api)) throw new Error("接口类型不对");

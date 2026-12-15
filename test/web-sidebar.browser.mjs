@@ -2008,3 +2008,47 @@ test("Bot 与频道设置多行表单：超长内容打开即按文字高度展�
   const soulGrownH = await soulTa.evaluate((el) => el.offsetHeight);
   assert.ok(soulGrownH > soulInitial.h + 40, `Bot 人设输入后继续增高：${soulGrownH} > ${soulInitial.h + 40}`);
 });
+
+test("Bot 上下文滚存提示与临时放行条挂载在输入框外上方并支持状态更新与开启新话题", async (t) => {
+  const bot = { id: "b_roll", name: "小D", agent: "codex", members: [], defaultConvKey: "web:roll", mainConvKey: "web:roll" };
+  const conv = {
+    key: "web:roll",
+    botId: bot.id,
+    channel: "web",
+    agent: "codex",
+    cwd: "/workspace",
+    activeAt: 1,
+    sessionId: "s1",
+    context: { used: 89000, window: 100000, percent: 89 },
+    sessionAllows: [{ toolKey: "bash", label: "终端命令", by: "qijie" }],
+  };
+  const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations: [conv] } });
+  page.setDefaultTimeout(6000);
+
+  const banner = page.locator(".composer-box > .bot-rollover-banner");
+  await banner.waitFor();
+  assert.equal(await page.locator(".composer .bot-rollover-banner").count(), 0);
+  assert.equal(await page.locator(".composer-box > .session-allows-bar").count(), 1);
+  assert.equal(await page.locator(".composer .session-allows-bar").count(), 0);
+  assert.equal(await banner.locator(".bot-rollover-pct").textContent(), "上下文已用 89%");
+  assert.equal(await banner.evaluate((el) => el.classList.contains("is-danger")), false);
+
+  // 同一会话内上下文升至 94% 时原地更新文案并切换危险态
+  await page.evaluate(async () => {
+    const c = S.convs.get("web:roll");
+    c.context = { used: 94000, window: 100000, percent: 94 };
+    (await import("/views/topbar.js")).renderContext();
+  });
+  assert.equal(await banner.locator(".bot-rollover-pct").textContent(), "上下文已用 94%");
+  assert.equal(await banner.evaluate((el) => el.classList.contains("is-danger")), true);
+
+  const rollovers = [];
+  await page.route("**/api/bots/b_roll/rollover", (route) => {
+    rollovers.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await banner.getByRole("button", { name: "开启新话题", exact: true }).click();
+  await page.getByText(/已开启新话题，下一条消息/).waitFor();
+  assert.deepEqual(rollovers, [{ convKey: "web:roll" }]);
+  assert.equal(await page.locator(".bot-rollover-banner").count(), 0);
+});

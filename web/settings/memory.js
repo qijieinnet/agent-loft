@@ -582,9 +582,9 @@ function curateSection(mem, reload) {
         ["claude", "Claude Code"],
         ["codex", "Codex"],
         ["workbuddy", "WorkBuddy"],
-        ["pi", "pi"],
+        ["pi", "Pi"],
         ["dsh", "dsh"],
-        ["omp", "Oh My Pi"],
+        ["omp", "OMP"],
       ],
       (v) => save({ agent: v, model: "", consolidateModel: "" }),
     );

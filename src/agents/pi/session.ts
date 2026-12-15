@@ -286,7 +286,7 @@ export class PiSession implements AgentSession {
   }
 
   private async launch(): Promise<PiAgentSession | null> {
-    this.events.onStatus?.("正在启动 pi…");
+    this.events.onStatus?.("正在启动 Pi…");
     const { pi } = await loadSdk();
     const rt = await modelRuntime();
     if (this.disposed) return null;
@@ -301,7 +301,7 @@ export class PiSession implements AgentSession {
     let sessionManager;
     if (resume) {
       const file = sessionFile(resume);
-      if (!file) throw new Error(`找不到 pi 的会话记录 ${resume}`);
+      if (!file) throw new Error(`找不到 Pi 的会话记录 ${resume}`);
       sessionManager = fork ? pi.SessionManager.forkFrom(file, cwd, SESSIONS_DIR) : pi.SessionManager.open(file, SESSIONS_DIR, cwd);
     } else {
       sessionManager = pi.SessionManager.create(cwd, SESSIONS_DIR);
@@ -413,7 +413,7 @@ export class PiSession implements AgentSession {
       execute: async (_id: string, params: Record<string, unknown>) => {
         const questions = parseQuestions(params);
         if (!questions) return text("问题格式不对：每个问题要有 question 和至少两个带 label 的 options。");
-        const outcome = await this.host({ kind: "question", title: "pi 想确认一下", questions });
+        const outcome = await this.host({ kind: "question", title: "Pi 想确认一下", questions });
         const lines = Object.entries(outcome.answers).map(([q, picked]) => `- ${q}：${picked.join("、")}`);
         if (lines.length) return text(`用户的回答：\n${lines.join("\n")}`);
         return text("用户没有作答（超时或主动跳过）。不要重复提同样的问题：按你认为合理的默认继续，并在回复里说明你替他选了什么。");
@@ -429,7 +429,7 @@ export class PiSession implements AgentSession {
       parameters: { type: "object", properties: { plan: { type: "string", description: "The complete plan in markdown" } }, required: ["plan"] },
       execute: async (_id: string, params: Record<string, unknown>) => {
         if (!this.opts.plan) return text("现在不在计划模式，直接动手就行。");
-        const plan = typeof params.plan === "string" && params.plan.trim() ? params.plan : "（pi 没有附上方案正文）";
+        const plan = typeof params.plan === "string" && params.plan.trim() ? params.plan : "（Pi 没有附上方案正文）";
         const outcome = await this.host({ kind: "approval", title: "方案出好了，按这个开始做？", detail: plan, allowLabel: "开始执行", denyLabel: "继续改方案" });
         if (outcome.settlement === "allow-once" || outcome.settlement === "allow-always") {
           this.syncPlan(false);
@@ -679,7 +679,7 @@ export class PiSession implements AgentSession {
   async setModel(model?: string, effort?: string): Promise<void> {
     if (model !== undefined && model) {
       const m = await findModel(model);
-      if (!m) throw new Error(`pi 里没有这个模型：${model}`);
+      if (!m) throw new Error(`Pi 里没有这个模型：${model}`);
       this.opts.model = model;
       this.runtime = { ...this.runtime, model };
       if (this.session) await this.session.setModel(m);

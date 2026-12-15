@@ -86,7 +86,7 @@ export class OmpSession implements AgentSession {
     private events: AgentEvents,
     private host: InteractionHost,
   ) {
-    if (opts.expert) throw new Error("Oh My Pi 暂不支持自定义专家，请使用内置的 Oh My Pi");
+    if (opts.expert) throw new Error("OMP 暂不支持自定义专家，请使用内置的 OMP");
     this.sessionId = opts.resumeId;
   }
 
@@ -156,7 +156,7 @@ export class OmpSession implements AgentSession {
     if (this.conn) await this.stopProcess(this.conn);
     if (this.disposed) throw new Error("会话已关闭");
 
-    this.events.onStatus?.("正在启动 Oh My Pi…");
+    this.events.onStatus?.("正在启动 OMP…");
     const key = this.wantedKey();
     const skills = this.opts.skills;
     const noMachineSkills = !!skills && !(skills.admin && skills.machineSkills !== false);
@@ -225,7 +225,7 @@ export class OmpSession implements AgentSession {
       let reply: SessionReply;
       if (this.opts.fork && !this.forked && this.sessionId) {
         reply = await conn.request<SessionReply>("session/fork", { ...params, sessionId: this.sessionId });
-        if (!reply.sessionId) throw new Error("Oh My Pi 分叉会话未返回新的会话 ID");
+        if (!reply.sessionId) throw new Error("OMP 分叉会话未返回新的会话 ID");
         this.forked = true;
         this.sessionId = reply.sessionId;
         this.sessionCostUsd = 0;
@@ -234,7 +234,7 @@ export class OmpSession implements AgentSession {
         reply = await conn.request<SessionReply>("session/resume", { ...params, sessionId: this.sessionId });
       } else {
         reply = await conn.request<SessionReply>("session/new", params);
-        if (!reply.sessionId) throw new Error("Oh My Pi 没有返回会话 ID");
+        if (!reply.sessionId) throw new Error("OMP 没有返回会话 ID");
         this.sessionId = reply.sessionId;
         this.sessionCostUsd = 0;
         this.events.onSessionId(this.sessionId);
@@ -341,7 +341,7 @@ export class OmpSession implements AgentSession {
       return reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" };
     }
     if (!allow) {
-      this.events.onStep("warning", `Oh My Pi 未提供单次授权选项，已取消操作：${req.toolCall.title || "工具调用"}`);
+      this.events.onStep("warning", `OMP 未提供单次授权选项，已取消操作：${req.toolCall.title || "工具调用"}`);
       return reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" };
     }
     let approved = this.grantSession || this.opts.permission === "full";
@@ -349,7 +349,7 @@ export class OmpSession implements AgentSession {
       const detail = active.details.get(req.toolCall.toolCallId) ?? JSON.stringify(req.toolCall.rawInput ?? req.toolCall, null, 2);
       const decision = await this.host({
         kind: "approval",
-        title: req.toolCall.title || "Oh My Pi 请求授权",
+        title: req.toolCall.title || "OMP 请求授权",
         detail,
         allowSession: !this.opts.noSessionGrant,
       });
@@ -375,17 +375,17 @@ export class OmpSession implements AgentSession {
 
   private async setOption(conn: AcpConnection, id: string, value: string, required = false): Promise<void> {
     if (!this.sessionId) {
-      if (required) throw new Error(`Oh My Pi 会话未就绪，无法设置 ${id}`);
+      if (required) throw new Error(`OMP 会话未就绪，无法设置 ${id}`);
       return;
     }
     const opt = this.options.find((o) => o.id === id);
     if (!opt) {
-      if (required) throw new Error(`Oh My Pi 未提供配置项「${id}」，无法设置为「${value}」`);
+      if (required) throw new Error(`OMP 未提供配置项「${id}」，无法设置为「${value}」`);
       return;
     }
     const valid = flatOptions(opt);
     if (valid.length && !valid.some((o) => o.value === value)) {
-      if (required) throw new Error(`Oh My Pi 不支持 ${id}=「${value}」`);
+      if (required) throw new Error(`OMP 不支持 ${id}=「${value}」`);
       return;
     }
     if (opt.currentValue === value) return;
@@ -396,7 +396,7 @@ export class OmpSession implements AgentSession {
     });
     if (reply.configOptions) this.options = reply.configOptions;
     if (required && this.options.find((o) => o.id === id)?.currentValue !== value) {
-      throw new Error(`Oh My Pi 未能切换到 ${id}=「${value}」`);
+      throw new Error(`OMP 未能切换到 ${id}=「${value}」`);
     }
   }
 
@@ -412,7 +412,7 @@ export class OmpSession implements AgentSession {
     if (this.opts.model) {
       const models = flatOptions(this.options.find((o) => o.id === "model"));
       if (!models.some((m) => m.value === this.opts.model)) {
-        throw new Error(`Oh My Pi 当前未提供模型「${this.opts.model}」`);
+        throw new Error(`OMP 当前未提供模型「${this.opts.model}」`);
       }
       await this.setOption(conn, "model", this.opts.model, true);
     }
@@ -501,7 +501,7 @@ export class OmpSession implements AgentSession {
       this.flushThought(turn);
       if (turn.cancelled || res.stopReason === "cancelled") throw new Error("interrupted");
       if (this.disposed) return;
-      if (res.stopReason !== "end_turn") this.events.onStep("warning", `Oh My Pi 提前结束：${res.stopReason}`);
+      if (res.stopReason !== "end_turn") this.events.onStep("warning", `OMP 提前结束：${res.stopReason}`);
       if (turn.text) this.events.onText(turn.text);
       let costUsd: number | undefined;
       if (turn.latestCostUsd !== undefined) {
@@ -549,11 +549,11 @@ export class OmpSession implements AgentSession {
       turn.cancelled ||
       this.disposed
     ) {
-      throw new Error("Oh My Pi 当前没有可补充指令的进行中轮次。");
+      throw new Error("OMP 当前没有可补充指令的进行中轮次。");
     }
     const previous = turn.result;
     turn.result = this.prompt(conn, turn, [{ type: "text", text }]).catch((err) => {
-      if (!this.disposed && !turn.cancelled) this.events.onStep("warning", `Oh My Pi 未接受本轮补充：${String(err)}`);
+      if (!this.disposed && !turn.cancelled) this.events.onStep("warning", `OMP 未接受本轮补充：${String(err)}`);
       return previous;
     });
     void turn.result.catch(() => {});
@@ -650,7 +650,7 @@ export class OmpSession implements AgentSession {
     const models = await this.listModels();
     const targetModelId = model ?? this.peekRuntime().model;
     const selected = models.find((m) => m.id === targetModelId) ?? (!model ? models.find((m) => m.isDefault) : undefined);
-    if (model && !selected) throw new Error(`Oh My Pi 没有提供模型「${model}」`);
+    if (model && !selected) throw new Error(`OMP 没有提供模型「${model}」`);
     if (effort && selected?.efforts?.length && !selected.efforts.includes(effort)) {
       throw new Error(`模型「${selected.id}」不支持思考程度「${effort}」（可选：${selected.efforts.join(" / ")}）`);
     }

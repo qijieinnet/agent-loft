@@ -91,7 +91,7 @@ for (const width of [390, 1280]) {
       if (role === "admin") {
         const picker = page.getByRole("combobox", { name: "选择引擎" });
         await picker.waitFor();
-        assert.deepEqual(await picker.locator("option").allTextContents(), ["pi", "Oh My Pi", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
+        assert.deepEqual(await picker.locator("option").allTextContents(), ["Pi", "OMP", "Codex", "Antigravity", "Claude Code", "WorkBuddy", "dsh（DeepSeek）", "TRAE 企业版"]);
         await page.locator('[data-agent="pi"]').waitFor();
         await picker.focus();
         await picker.press("End");

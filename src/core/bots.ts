@@ -337,6 +337,7 @@ function resolveExpertEngine(userId: string, expertId: string): { engine: string
       codex: "Codex 助手",
       workbuddy: "WorkBuddy 助手",
       pi: "Pi 助手",
+      omp: "OMP 助手",
       dsh: "DeepSeek 助手",
       agy: "Antigravity 助手",
       trae: "TRAE 助手",

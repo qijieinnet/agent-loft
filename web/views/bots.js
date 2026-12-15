@@ -31,6 +31,11 @@ const FOLD_KEY = "aim.botsFolded";
 let sectionFolded = localStorage.getItem(FOLD_KEY) === "1";
 const dismissedRollover = new Set();
 
+function insertAboveComposer(el) {
+  const anchor = ui.ctxBar?.isConnected ? ui.ctxBar : ui.composer;
+  anchor?.before(el);
+}
+
 /** 在输入框上方显示「本会话已临时放行的同类操作」徽章条，支持一键收回 */
 function syncSessionAllowsBar(conv) {
   const existing = document.querySelector(".session-allows-bar");
@@ -85,8 +90,21 @@ function syncSessionAllowsBar(conv) {
         )
       : null,
   );
-  if (existing) existing.replaceWith(bar);
-  else ui.composer.prepend(bar);
+  if (existing && existing.parentElement === ui.composer.parentElement) existing.replaceWith(bar);
+  else {
+    existing?.remove();
+    insertAboveComposer(bar);
+  }
+}
+
+const ROLLOVER_RING_R = 7;
+const ROLLOVER_RING_LEN = 2 * Math.PI * ROLLOVER_RING_R;
+
+function rolloverRingHtml(pct) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const dash = ((clamped / 100) * ROLLOVER_RING_LEN).toFixed(2);
+  const len = ROLLOVER_RING_LEN.toFixed(2);
+  return `<svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="${ROLLOVER_RING_R}" class="track"/><circle cx="9" cy="9" r="${ROLLOVER_RING_R}" class="bar" stroke-dasharray="${dash} ${len}" transform="rotate(-90 9 9)"/></svg>`;
 }
 
 /** 上下文占用 >= 80% 时，在 Bot 对话输入框上方弹出不打扰的一键滚存提示 */
@@ -106,29 +124,37 @@ export function syncBotRolloverHint(conv) {
     return;
   }
   const pct = Math.round(conv.context.percent);
-  if (existing && existing.dataset.tag === tag) {
-    const label = existing.querySelector(".bot-rollover-text");
-    if (label) label.textContent = `当前上下文已占用 ${pct}%，建议开启新话题（保留聊天记录和工作状态本）以节省 Token。`;
+  const danger = pct >= 90;
+  if (existing && existing.dataset.tag === tag && existing.parentElement === ui.composer.parentElement) {
+    existing.classList.toggle("is-danger", danger);
+    const pctEl = existing.querySelector(".bot-rollover-pct");
+    if (pctEl) pctEl.textContent = `上下文已用 ${pct}%`;
+    const ringEl = existing.querySelector(".bot-rollover-ring");
+    if (ringEl) ringEl.innerHTML = rolloverRingHtml(pct);
     return;
   }
   existing?.remove();
   const rollBtn = h("button", {
-    class: "btn primary small",
+    type: "button",
+    class: "btn primary small bot-rollover-cta",
     onclick: async () => {
       rollBtn.disabled = true;
+      rollBtn.textContent = "开启中…";
       try {
         await api(`/api/bots/${encodeURIComponent(conv.botId)}/rollover`, { method: "POST", body: { convKey: conv.key } });
         dismissedRollover.add(tag);
         banner.remove();
-        toast("已完成上下文滚存，下一条消息将带着最新工作状态本轻装开始");
+        toast("已开启新话题，下一条消息将带着最新工作状态本轻装开始");
       } catch (err) {
         toast(err.message);
         rollBtn.disabled = false;
+        rollBtn.textContent = "开启新话题";
       }
     },
-  }, "立即滚存");
+  }, "开启新话题");
   const skipBtn = h("button", {
-    class: "btn ghost small",
+    type: "button",
+    class: "btn ghost small bot-rollover-skip",
     onclick: () => {
       dismissedRollover.add(tag);
       banner.remove();
@@ -136,12 +162,21 @@ export function syncBotRolloverHint(conv) {
   }, "稍后");
   const banner = h(
     "div",
-    { class: "bot-rollover-banner", "data-tag": tag, role: "status" },
-    h("span", { class: "grow bot-rollover-text" }, `当前上下文已占用 ${pct}%，建议开启新话题（保留聊天记录和工作状态本）以节省 Token。`),
-    rollBtn,
-    skipBtn,
+    { class: `bot-rollover-banner${danger ? " is-danger" : ""}`, "data-tag": tag, role: "status" },
+    h(
+      "div",
+      { class: "bot-rollover-main" },
+      h("span", { class: "bot-rollover-ring", "aria-hidden": "true", html: rolloverRingHtml(pct) }),
+      h(
+        "span",
+        { class: "bot-rollover-text" },
+        h("strong", { class: "bot-rollover-pct" }, `上下文已用 ${pct}%`),
+        h("span", { class: "bot-rollover-desc" }, "开启新话题可节省 Token，保留聊天记录和状态本"),
+      ),
+    ),
+    h("div", { class: "bot-rollover-actions" }, rollBtn, skipBtn),
   );
-  ui.composer.prepend(banner);
+  insertAboveComposer(banner);
 }
 
 /** 把用户选择的本地图片在前端居中裁剪缩放到 128×128 的 data URL（复用后端 avatar 校验） */

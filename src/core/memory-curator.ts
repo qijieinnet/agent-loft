@@ -587,7 +587,7 @@ export async function curateBatch(
   const driver = opts.driver ?? pickDriver(userId, memory.curate);
   if (!driver) {
     // 没有能用的 agent：留着，等它能用了再整理
-    log.error = memory.curate.agent === "auto" ? "没有能用的 agent" : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh", omp: "Oh My Pi" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
+    log.error = memory.curate.agent === "auto" ? "没有能用的 agent" : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "Pi", dsh: "dsh", omp: "OMP" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
     patchMeta(userId, { lastCuration: log });
     return log;
   }
@@ -1013,7 +1013,7 @@ export async function consolidateMemory(
     const error =
       memory.curate.agent === "auto"
         ? "没有能用的 agent"
-        : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "pi", dsh: "dsh", omp: "Oh My Pi" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
+        : `${({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy", pi: "Pi", dsh: "dsh", omp: "OMP" } as Record<string, string>)[memory.curate.agent] ?? memory.curate.agent} 现在用不了（没启用、没装或没登录）`;
     const log: ConsolidateLog = { ...emptyLog, error };
     patchMeta(userId, { lastConsolidation: log });
     return log;

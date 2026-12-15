@@ -129,7 +129,7 @@ export function launchSpec(spec: LaunchSpec): { spawn: AcpSpawn; cleanup: () => 
     }
   } catch (err) {
     cleanup();
-    throw new Error(`无法创建 Oh My Pi 隔离配置文件：${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`无法创建 OMP 隔离配置文件：${err instanceof Error ? err.message : String(err)}`);
   }
 
   return {
@@ -208,7 +208,7 @@ export async function withProbe<T>(
         cwd: probeCwd,
         mcpServers: [],
       });
-      if (!res.sessionId) throw new Error("Oh My Pi 未返回会话 ID");
+      if (!res.sessionId) throw new Error("OMP 未返回会话 ID");
       sessionId = res.sessionId;
       return await fn(activeConn, sessionId, res.configOptions ?? []);
     })();
@@ -220,7 +220,7 @@ export async function withProbe<T>(
         timedOut = true;
         if (sessionId && activeConn.alive) activeConn.notify("session/cancel", { sessionId });
         void activeConn.shutdown(200).catch(() => {});
-        reject(new Error("Oh My Pi 后台调用超时"));
+        reject(new Error("OMP 后台调用超时"));
       }, timeoutMs);
       timer.unref?.();
     });
@@ -357,7 +357,7 @@ export function catalog(): Promise<ModelInfo[]> {
   const c = config().agents.omp;
   const key = JSON.stringify([c.path, c.home, c.config]);
   if (catalogCache?.key !== key) {
-    catalogCache = { key, read: cachedProbe(300_000, "Oh My Pi 模型", probeModels) };
+    catalogCache = { key, read: cachedProbe(300_000, "OMP 模型", probeModels) };
   }
   return catalogCache.read();
 }
