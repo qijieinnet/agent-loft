@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { once } from "node:events";
+import { WebSocket } from "ws";
 import crypto from "node:crypto";
 import type { AgentDriver, AgentEvents, HistoryMessage, SessionOptions, UserInput } from "../src/core/types.js";
 import type { EventEnvelope } from "../src/core/hub.js";
@@ -194,6 +196,51 @@ test("消息编辑：队列撤销、回退、附件回填和账号隔离", { tim
     records.splice(0, 1);
     assert.equal((await request(before)).status, 409);
     assert.equal((await request("limit=0")).status, 400);
+  });
+  await t.test("快照期间 /history 保留上一轮同文输入，WS 从返回的 seq 接上且仍忙碌", async (t) => {
+    const key = "web:preparing";
+    hub.ensure({ key, ...origin, defaultAgent: "claude", owner: alice.id });
+    const repeat = () => hub.send(key, { text: "继续", attachments: [] }, origin);
+    repeat();
+    await tick();
+    const state = states.at(-1)!;
+    state.finish();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const hooks = hub as unknown as { snapshotBeforeTurn(key: string): Promise<void> };
+    t.mock.method(hooks, "snapshotBeforeTurn", () => gate);
+    repeat();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: base, headers: { Cookie: aliceCookie } });
+    try {
+      await once(ws, "message"); // hello
+      const res = await fetch(`${base}/api/conversations/${encodeURIComponent(key)}/history?limit=40`, { headers: { Cookie: aliceCookie } });
+      assert.equal(res.status, 200);
+      const data = await res.json() as { info: { busy: boolean }; messages: HistoryMessage[]; live: EventEnvelope[]; seq: number };
+      assert.equal(hub.isBusy(key), false);
+      assert.equal(data.info.busy, true);
+      assert.deepEqual(data.messages.map(m => m.text), ["继续", "回复 继续"]);
+      assert.deepEqual(data.live.flatMap(({ ev }) => ev.type === "user" ? [ev.text] : []), ["继续"]);
+      state.events.onStatus?.("准备中…");
+      const replay = new Promise<{ busy: boolean; events: EventEnvelope[] }>(resolve => {
+        ws.on("message", raw => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.t === "replay") resolve(msg);
+        });
+      });
+      ws.send(JSON.stringify({ t: "sub", key, since: data.seq }));
+      const back = await replay;
+      assert.equal(back.busy, true);
+      assert.equal(back.events.some(e => e.ev.type === "user"), false);
+      assert.ok(back.events.some(e => e.ev.type === "status" && e.ev.text === "准备中…"));
+    } finally {
+      ws.terminate();
+      release();
+    }
+    await tick();
+    assert.deepEqual(state.delivered, ["继续", "继续"]);
+    state.events.onTurnStart?.();
+    assert.equal(hub.liveTurn(key).some(e => e.ev.type === "status"), false);
+    state.finish();
   });
   await t.test("恢复进行中的会话：保留当前轮全部输出和多条排队输入，队列推进后不重放上一轮", async () => {
     const replayKey = "web:queue-replay";

@@ -117,6 +117,8 @@ export type TurnResult = {
 export type AgentEvents = {
   /** 用户消息在 agent 记录里的位置，用于回退 */
   onUserAnchor?: (input: UserInput, anchor: string) => void;
+  /** 首次输出前的瞬态提示，不记入历史或步骤。 */
+  onStatus?: (text: string) => void;
   /** 一轮开始（agent 真正开始处理） */
   onTurnStart?: () => void;
   /** 过程信息：思考、工具调用等，一行摘要 */
@@ -325,6 +327,8 @@ export type InterruptOptions = { keepQueue?: boolean; first?: UserInput };
 
 export interface AgentSession {
   readonly sessionId: string | undefined;
+  /** 可与工作区快照并行。仅启动、建立或配置会话，不发 prompt，不改工作区文件。 */
+  warmup?(): Promise<void> | void;
   send(input: UserInput): void;
   /** 把指令补充到当前轮，不产生独立的结果或队列项。 */
   steer?(text: string): void;

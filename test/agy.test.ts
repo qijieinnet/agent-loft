@@ -63,6 +63,41 @@ test("Antigravity requires the bound Loft user even for other admins, ownerless 
   assert.deepEqual(hub.expertChoices(owner.id, ["agy"]).map(e => e.id), ["agy"]);
 });
 
+test("Antigravity 预热失败后 send 可重试，预热和发送共享启动且只发一次 prompt", { timeout: 10000 }, async () => {
+  const cli = path.join(root, "warmup-agy");
+  const trace = path.join(root, "warmup.jsonl");
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  const statuses: string[] = [];
+  let result = deferred<string>();
+  const session = driver.createSession({
+    cwd: root, uploadsDir: root, permission: "auto",
+    skills: { userId: "test", admin: false, list: [], env: { AGY_TEST_TRACE: trace } },
+  }, {
+    onSessionId() {}, onText() {}, onTextDelta() {}, onStep() {},
+    onStatus: text => statuses.push(text), onTurnStart: () => statuses.push("start"),
+    onResult: r => result.resolve(r.text), onError: err => result.resolve(String(err)),
+  }, async () => ({ settlement: "deny", answers: {} }));
+  try {
+    await session.warmup(); // 可执行文件尚不存在
+    assert.equal(session.sessionId, undefined);
+    fs.copyFileSync(new URL("./fixtures/agy-acp.mjs", import.meta.url), cli);
+    fs.chmodSync(cli, 0o700);
+    session.send({ text: "mode:", attachments: [] });
+    assert.equal(await result.promise, "autono");
+    assert.deepEqual(statuses, ["正在启动 Antigravity…", "正在启动 Antigravity…", "正在配置会话…", "start"]);
+    await session.setPermission("ask");
+    await session.warmup();
+    const calls = () => fs.readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line)[1]);
+    assert.deepEqual(calls(), ["session/new", "session/prompt"]);
+    result = deferred<string>();
+    session.send({ text: "next:", attachments: [] });
+    assert.equal(await result.promise, "next:no");
+    assert.deepEqual(calls(), ["session/new", "session/prompt", "session/prompt"]);
+  } finally { await session.dispose(); }
+});
+
 test("ACP approval is per turn, streaming joins chunks, and stop settles pending work", { timeout: 15000 }, async () => {
   const cli = path.join(root, "agy");
   fs.copyFileSync(fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url)), cli);

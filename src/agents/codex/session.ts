@@ -380,6 +380,13 @@ export class CodexSession implements AgentSession {
     this.detached = true;
   }
 
+  async warmup(): Promise<void> {
+    // 分叉和接管别的聊天持有的 thread 都留给正式发送。
+    const id = this.threadId ?? this.opts.resumeId;
+    if (this.disposed || this.busy || this.opts.fork || (id && byThread.has(id))) return;
+    await this.open();
+  }
+
   get busy(): boolean {
     return this.phase !== "idle";
   }
@@ -557,6 +564,7 @@ export class CodexSession implements AgentSession {
   }
 
   private async openOnce(): Promise<string> {
+    this.events.onStatus?.("正在启动 Codex…");
     const threadConfig = await this.threadConfig();
     if (this.opts.effort) threadConfig.model_reasoning_effort = this.opts.effort;
     const shared = {

@@ -328,6 +328,7 @@ export async function openConversation(key) {
     replayCards = new Map();
     S.seq.set(key, Math.max(S.seq.get(key) ?? 0, data.seq));
     for (const ix of data.pending) upsertInteraction(ix);
+    if (data.info.busy) currentAi(data.serverTime);
   } finally {
     bulk = false;
   }
@@ -742,7 +743,7 @@ function patchAi(item) {
   if (bodyKey === "md") patchMarkdown(v.body, body, { live: working, enhance: linkReplyFiles, groupImages: true });
 
   // 还在回复：末尾挂上星星动画和实时用时；什么都还没出来时旁边带一句「思考中…」
-  syncThinkingView(v, { working, hasContent: !!(body || item.steps.length > 0), startAt: item.startAt });
+  syncThinkingView(v, { working, hasContent: !!(body || item.steps.length > 0), startAt: item.startAt, hint: item.status });
 
   if (!item.error) v.error = null;
   else if (v.error?.textContent !== item.error) v.error = h("div", { class: "error-box" }, item.error);
@@ -857,10 +858,22 @@ export function applyEvent(env) {
       }
       return;
     }
-    case "turn_start":
+    case "status": {
+      const ai = currentAi(env.ts);
+      ai.status = ev.text;
+      updateItem(ai);
+      return;
+    }
+    case "turn_start": {
       // 包括没有新用户消息、由后台任务触发的轮次。
       setTodos(null);
+      const ai = currentAi(env.ts);
+      if (ai.status) {
+        ai.status = "";
+        updateItem(ai);
+      }
       return;
+    }
     case "step": {
       const ai = currentAi(env.ts);
       ai.steps.push(ev.text);
@@ -935,6 +948,7 @@ export function applyEvent(env) {
       return;
     case "state":
       setBusy(ev.busy);
+      if (ev.busy && (!S.items.length || ui.msgInner.querySelector(".empty"))) currentAi(env.ts);
       if (!ev.busy && S.turnAi && !S.turnAi.done) {
         S.turnAi.done = true;
         updateItem(S.turnAi);

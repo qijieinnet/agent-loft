@@ -21,6 +21,7 @@ export class AgySession implements AgentSession {
   sessionId: string | undefined;
   private conn?: AcpConnection;
   private ready?: Promise<AcpConnection>;
+  private warming?: Promise<void>;
   private options: ConfigOption[] = [];
   private images = false;
   private embedText = false;
@@ -38,9 +39,21 @@ export class AgySession implements AgentSession {
     this.sessionId = opts.resumeId;
   }
 
-  private start(): Promise<AcpConnection> {
+  async warmup() {
+    if (this.disposed || this.active) return;
+    // 与 send 共享启动和配置；预热失败时由正常发送路径重试。
+    this.warming ??= this.start().then(async conn => {
+      if (!this.disposed && this.conn === conn) await this.configure(conn);
+    }).catch(() => {}).finally(() => {
+      this.warming = undefined;
+    });
+    await this.warming;
+  }
+
+  private async start(): Promise<AcpConnection> {
     if (this.disposed) throw new Error("会话已关闭");
     if (this.ready) return this.ready;
+    this.events.onStatus?.("正在启动 Antigravity…");
     const conn = connect(this.opts.cwd, this.opts.skills?.env);
     this.conn = conn;
     conn.onExit = () => {
@@ -103,6 +116,12 @@ export class AgySession implements AgentSession {
       if (earlyContext) conn.onUpdate(earlyContext.id, earlyContext.update);
       return opened;
     }).catch(async err => {
+      // initialize / new 失败不一定触发 onExit。旧进程退出也不能清掉重试的新连接。
+      if (this.conn === conn) {
+        this.conn = undefined;
+        this.ready = undefined;
+        this.grantSession = false;
+      }
       await conn.shutdown(100);
       throw err;
     });
@@ -164,6 +183,7 @@ export class AgySession implements AgentSession {
 
   private async setOption(conn: AcpConnection, id: string, value?: string) {
     if (!value || this.options.find(o => o.id === id)?.currentValue === value) return;
+    if (!this.active?.prompting) this.events.onStatus?.("正在配置会话…");
     const reply = await conn.request<SessionReply>("session/set_config_option", { sessionId: this.sessionId, configId: id, value });
     if (reply.configOptions) this.options = reply.configOptions;
   }
@@ -191,6 +211,8 @@ export class AgySession implements AgentSession {
     this.active = turn;
     const started = Date.now();
     try {
+      if (this.warming) await this.warming;
+      if (turn.cancelled || this.disposed) throw new Error("interrupted");
       const conn = await this.start();
       if (!turn.cancelled && !this.disposed) await this.configure(conn);
       const images = input.attachments.filter(a => this.images && a.kind === "image" && a.size <= 8 * 1024 * 1024 && /^image\/(png|jpeg|webp|gif)$/.test(a.mediaType ?? ""));

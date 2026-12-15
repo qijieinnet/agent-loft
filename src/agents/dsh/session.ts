@@ -76,10 +76,16 @@ export class DshSession implements AgentSession {
     return JSON.stringify([modeOf(this.opts.permission, this.opts.plan), appendPrompt(this.opts)]);
   }
 
+  async warmup(): Promise<void> {
+    if (!this.turnBusy) await this.start();
+  }
+
   private start(): Promise<AcpConnection | null> {
+    // launch 设置 conn 后还要应用模型配置，发送必须等到这一步完成。
+    if (this.starting) return this.starting;
     if (this.conn?.alive && this.launchedKey === this.wantedKey()) return Promise.resolve(this.conn);
     if (this.disposed) return Promise.resolve(null);
-    this.starting ??= (async () => {
+    this.starting = (async () => {
       if (this.conn) await this.stopProcess();
       return this.launch();
     })().finally(() => {
@@ -89,6 +95,7 @@ export class DshSession implements AgentSession {
   }
 
   private async launch(): Promise<AcpConnection | null> {
+    this.events.onStatus?.("正在启动 dsh…");
     const key = this.wantedKey();
     const skills = this.opts.skills;
     const { spawn, cleanup } = launchSpec({
@@ -221,7 +228,7 @@ export class DshSession implements AgentSession {
   private async permission(req: PermissionRequest): Promise<PermissionOutcome> {
     const allow = req.options.find((o) => o.kind === "allow_once") ?? req.options.find((o) => o.kind.startsWith("allow"));
     const reject = req.options.find((o) => o.kind === "reject_once") ?? req.options.find((o) => o.kind.startsWith("reject"));
-    if (req.sessionId !== this.currentId || this.disposed) return { outcome: "cancelled" };
+    if (!this.turnBusy || req.sessionId !== this.currentId || this.disposed) return { outcome: "cancelled" };
     if (allow && this.allowAll && !this.opts.plan) return { outcome: "selected", optionId: allow.optionId };
     const tool = this.tools.get(req.toolCall.toolCallId);
     const name = tool?.name ?? req.toolCall.title ?? "操作";

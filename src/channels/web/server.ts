@@ -600,7 +600,7 @@ function handleClientMessage(client: Client, raw: string): void {
           reset: events === null,
           events: events ?? [],
           seq: hub.currentSeq(),
-          busy: hub.isBusy(key),
+          busy: hub.isBusyForDisplay(key),
           pending: interactions.listPending(key),
         });
         return ack(true);

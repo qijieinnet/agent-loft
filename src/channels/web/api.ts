@@ -1416,7 +1416,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       // 进行中的这一轮，agent 的记录里可能已经写进去了一部分，和 live 重复：
       // 记录里最后一条用户消息就是这一轮的那条时，从它起砍掉，交给 live 来画
       const liveUser = live.find((e) => e.ev.type === "user" && !e.ev.queued)?.ev;
-      if (liveUser?.type === "user") {
+      // 快照期间输入还没交给引擎，即使内容相同，记录里的也是上一轮。
+      if (hub.isBusy(key) && liveUser?.type === "user") {
         const anchor = live.findLast((e) => e.ev.type === "user_anchor" && e.ev.id === liveUser.id)?.ev;
         const lastUser = messages.map((m) => m.role).lastIndexOf("user");
         const norm = (t: string) => t.replace(/\s+/g, " ").trim();

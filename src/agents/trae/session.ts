@@ -25,6 +25,7 @@ export class TraeSession implements AgentSession {
   sessionId: string | undefined;
   private queue: UserInput[] = [];
   private active?: Turn;
+  private prepared?: { conn: AcpConnection; init: ReturnType<typeof initialize>; timer: NodeJS.Timeout };
   private disposed = false;
   private grantSession = false;
   private policyRevision = 0;
@@ -35,6 +36,29 @@ export class TraeSession implements AgentSession {
   constructor(private opts: SessionOptions, private events: AgentEvents, private host: InteractionHost) {
     if (opts.fork || opts.expert) throw new Error("TRAE 目前支持内置专家和原会话续聊");
     this.sessionId = opts.resumeId;
+  }
+
+  // 每轮一个进程。只提前握手，不创建轮次；权限或计划模式改变时必须重启沙箱。
+  async warmup() {
+    if (this.disposed || this.active || this.prepared) return;
+    this.events.onStatus?.("正在启动 TRAE…");
+    const conn = connect(this.opts.cwd, this.opts);
+    const init = initialize(conn);
+    const timer = setTimeout(() => void this.discardPrepared(), 45_000);
+    this.prepared = { conn, init, timer };
+    try {
+      await init;
+    } catch {
+      if (this.prepared?.conn === conn) await this.discardPrepared();
+    }
+  }
+
+  private async discardPrepared() {
+    const prepared = this.prepared;
+    if (!prepared) return;
+    this.prepared = undefined;
+    clearTimeout(prepared.timer);
+    await prepared.conn.shutdown(500);
   }
 
   send(input: UserInput) {
@@ -69,9 +93,16 @@ export class TraeSession implements AgentSession {
     if (!input || this.disposed) return;
     const opts = { ...this.opts };
     const started = Date.now();
+    const prepared = this.prepared;
+    this.prepared = undefined;
+    clearTimeout(prepared?.timer);
     let conn: AcpConnection;
     try {
-      conn = connect(opts.cwd, opts);
+      if (prepared?.conn.alive) conn = prepared.conn;
+      else {
+        this.events.onStatus?.("正在启动 TRAE…");
+        conn = connect(opts.cwd, opts);
+      }
     } catch (err) {
       this.events.onError(err);
       if (this.queue.length) queueMicrotask(() => { if (!this.active) void this.next(); });
@@ -111,7 +142,7 @@ export class TraeSession implements AgentSession {
           }
         }
       };
-      const init = await initialize(conn);
+      const init = await (prepared?.conn === conn ? prepared.init : initialize(conn));
       const params = { cwd: opts.cwd, mcpServers: [] };
       const resuming = !!this.sessionId;
       const reply = this.sessionId
@@ -185,6 +216,7 @@ export class TraeSession implements AgentSession {
     return true;
   }
   async interrupt(opts: InterruptOptions = {}) {
+    if (this.prepared) await this.discardPrepared();
     if (!opts.keepQueue) {
       const count = this.queue.splice(0).length;
       if (count) this.events.onDropped?.(count);
@@ -199,11 +231,13 @@ export class TraeSession implements AgentSession {
     this.policyRevision++;
     this.grantSession = false;
     this.opts.permission = level;
+    await this.discardPrepared();
   }
   async setPlan(on: boolean) {
     this.policyRevision++;
     this.grantSession = false;
     this.opts.plan = on;
+    await this.discardPrepared();
   }
   async setModel(model?: string, effort?: string) {
     const models = await this.listModels();

@@ -388,6 +388,7 @@ export class ClaudeSession implements AgentSession {
 
   private start(): void {
     if (this.q || this.disposed) return;
+    this.events.onStatus?.("正在启动 Claude Code…");
     // 重启时要接着最新的会话，而不是构造时那个 —— 否则中途崩一次，之后都被倒回去
     const resume = this.opts.fork && !this.forked ? this.opts.resumeId : (this.currentId ?? this.opts.resumeId);
     // fork 只在第一次生效：重启再 fork 一次就又分叉一条

@@ -160,6 +160,10 @@ export class WorkBuddySession implements AgentSession {
     return this.currentId;
   }
 
+  async warmup(): Promise<void> {
+    if (!this.opts.fork) await this.start();
+  }
+
   private start(): Promise<V2Session | null> {
     if (this.session) return Promise.resolve(this.session);
     if (this.disposed) return Promise.resolve(null);
@@ -170,6 +174,7 @@ export class WorkBuddySession implements AgentSession {
   }
 
   private async launch(): Promise<V2Session | null> {
+    this.events.onStatus?.("正在启动 WorkBuddy…");
     const sdk = await loadSdk();
     if (this.disposed) return null;
     // 重拉时接着最新的会话；分叉只在第一次

@@ -106,6 +106,97 @@ async function until(cond: () => boolean): Promise<void> {
   assert.ok(cond(), "等待超时");
 }
 
+test("交接准备期：先预热、等快照再发送，只重放本轮输入和瞬态提示", async (t) => {
+  const sent: UserInput[] = [];
+  const driver = fakeDriver("codex", sent, () => []);
+  const create = driver.createSession;
+  let events!: AgentEvents;
+  const order: string[] = [];
+  let release!: () => void;
+  const snapshot = new Promise<void>(resolve => { release = resolve; });
+  const hooks = hub as unknown as { snapshotBeforeTurn(key: string): Promise<void> };
+  t.mock.method(hooks, "snapshotBeforeTurn", () => {
+    order.push("snapshot");
+    return snapshot;
+  });
+  driver.createSession = (opts, callbacks, host) => {
+    events = callbacks;
+    return {
+      ...create(opts, callbacks, host),
+      warmup: async () => {
+        order.push("warmup");
+        events.onStatus?.("正在启动…");
+        await snapshot;
+        throw new Error("预热失败不阻止正常发送");
+      },
+    };
+  };
+  hub.registerDriver(fakeDriver("claude", [], () => [{ role: "user", text: "需求" }]));
+  hub.registerDriver(driver);
+  saveConfig({ ...config(), agents: { ...config().agents, codex: { ...config().agents.codex, enabled: true } } });
+  const origin = { channel: "web", channelId: "web" };
+  hub.ensure({ key: "preparing", ...origin, defaultAgent: "claude", owner: "u1" });
+  updateConversation("preparing", { cwd: root, cwdExplicit: true, title: "准备期" });
+  updateAgentBinding("preparing", "claude", { sessionId: "preparing-s" });
+  t.after(async () => { release(); await hub.shutdown(); });
+  const key = await hub.handoffConversation("preparing", { agent: "codex", label: "Codex" });
+  await until(() => order.includes("snapshot"));
+  assert.deepEqual(order, ["warmup", "snapshot"]);
+  assert.equal(sent.length, 0);
+  assert.equal(hub.isBusy(key), false);
+  assert.equal(hub.info(key)?.busy, true);
+  const live = hub.liveTurn(key).map(e => e.ev);
+  assert.deepEqual(live.map(e => e.type), ["user", "status"]);
+  assert.ok(live[0]?.type === "user" && !live[0].queued && live[0].text === handoffMessage("准备期", "Claude Code"));
+  assert.deepEqual(live[1], { type: "status", text: "正在启动…" });
+  hub.send(key, { text: "撤回", attachments: [] }, origin);
+  const queued = hub.liveTurn(key).find(e => e.ev.type === "user" && e.ev.queued)?.ev;
+  assert.ok(queued?.type === "user" && queued.id);
+  hub.cancelQueued(key, queued.id);
+  assert.deepEqual(hub.liveTurn(key).map(e => e.ev), live);
+  release();
+  await until(() => sent.length === 1);
+  assert.equal(hub.isBusy(key), true);
+  assert.equal(hub.liveTurn(key).filter(e => e.ev.type === "user").length, 1);
+  events.onResult({ text: "完成", durationMs: 1 });
+  const hasStatus = () => hub.eventsSince(key, 0)!.some(e => e.ev.type === "status");
+  assert.equal(hasStatus(), false);
+  hub.emitEvent(key, { type: "notice", text: "旧通知" });
+  hub.emitEvent(key, { type: "step", kind: "warning", text: "旧步骤" });
+  hub.send(key, { text: "下一轮", attachments: [] }, origin);
+  assert.deepEqual(hub.liveTurn(key).map(e => e.ev.type), ["user"]);
+  await until(() => sent.length === 2);
+  assert.equal(hasStatus(), true);
+  assert.equal(hub.liveTurn(key).some(({ ev }) => ev.type === "step" || ev.type === "notice"), false);
+  events.onError(new Error("启动失败"));
+  assert.equal(hasStatus(), false);
+  assert.equal(hub.info(key)?.busy, false);
+  assert.deepEqual(hub.liveTurn(key), []);
+  events.onStatus?.("迟到的提示");
+  assert.equal(hasStatus(), false);
+});
+
+test("慢快照显示检查提示，准备中停止不发 prompt，不残留忙碌或提示", async (t) => {
+  const sent: UserInput[] = [];
+  hub.registerDriver(fakeDriver("claude", sent, () => []));
+  const key = "web:slow-snapshot";
+  const origin = { channel: "web", channelId: "web" };
+  hub.ensure({ key, ...origin, defaultAgent: "claude", owner: "u1" });
+  let release!: () => void;
+  const snapshot = new Promise<void>(resolve => { release = resolve; });
+  const hooks = hub as unknown as { snapshotBeforeTurn(key: string): Promise<void> };
+  t.mock.method(hooks, "snapshotBeforeTurn", () => snapshot);
+  t.after(async () => { release(); await hub.shutdown(); });
+  hub.send(key, { text: "还没发出", attachments: [] }, origin);
+  await until(() => hub.liveTurn(key).some(({ ev }) => ev.type === "status" && ev.text.includes("工作区")));
+  await hub.stop(key);
+  release();
+  await until(() => !hub.info(key)?.busy);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(hub.liveTurn(key), []);
+  assert.equal(hub.eventsSince(key, 0)!.some(({ ev }) => ev.type === "status"), false);
+});
+
 test("hub 交接：新对话归目标智能体并立刻开始，原对话不动；在回复时要确认停止", async () => {
   const toClaude: UserInput[] = [];
   const toCodex: UserInput[] = [];

@@ -272,6 +272,10 @@ export class PiSession implements AgentSession {
     return this.currentId;
   }
 
+  async warmup(): Promise<void> {
+    if (!this.opts.fork) await this.start();
+  }
+
   private start(): Promise<PiAgentSession | null> {
     if (this.session) return Promise.resolve(this.session);
     if (this.disposed) return Promise.resolve(null);
@@ -282,6 +286,7 @@ export class PiSession implements AgentSession {
   }
 
   private async launch(): Promise<PiAgentSession | null> {
+    this.events.onStatus?.("正在启动 pi…");
     const { pi } = await loadSdk();
     const rt = await modelRuntime();
     if (this.disposed) return null;

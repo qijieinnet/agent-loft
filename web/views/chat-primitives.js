@@ -150,14 +150,14 @@ export function syncStepsView(v, steps, { working = false, segment = false, open
 /**
  * 原地同步「思考/回复中」状态指示器（汇合星星动画 + 实时计时 + 空白期「思考中…」）。
  */
-export function syncThinkingView(v, { working = false, hasContent = false, startAt = 0 } = {}) {
+export function syncThinkingView(v, { working = false, hasContent = false, startAt = 0, hint = "思考中…" } = {}) {
   if (!working) {
     v.thinking = null;
     v.hint = null;
     return null;
   }
   if (!v.thinking) {
-    v.hint = h("span", { class: "shimmer" }, "思考中…");
+    v.hint = h("span", { class: "shimmer" });
     v.thinking = h(
       "div",
       { class: "thinking" },
@@ -166,6 +166,7 @@ export function syncThinkingView(v, { working = false, hasContent = false, start
     );
   }
   const showHint = !hasContent;
+  if (showHint) setText(v.hint, hint || "思考中…");
   if (showHint && !v.hint.isConnected) v.thinking.firstChild.after(v.hint);
   else if (!showHint) v.hint.remove();
   return v.thinking;

@@ -460,7 +460,7 @@ export class FeishuBot {
     this.stopped = false;
     const onEvent = (env: EventEnvelope) => {
       // 流式片段飞书不画（回复走整段），先挡掉，免得每个片段都去翻一遍挂载表
-      if (env.ev.type === "delta") return;
+      if (env.ev.type === "delta" || env.ev.type === "status") return;
       if (env.ev.type === "meta") {
         for (const k of watchersOf(env.key, this.prefix)) this.dropStale(k);
         return;

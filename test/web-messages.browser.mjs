@@ -87,6 +87,46 @@ async function fixture(t, viewport, { drafts = false, pending = [], touch = fals
   return page;
 }
 
+test("冷启动：忙碌历史、state、turn_start 都能退出空态，状态原地更新且不进步骤", async (t) => {
+  const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
+  const emit = ev => page.evaluate(ev => {
+    const key = S.current;
+    messages.applyEvent({ key, seq: (S.seq.get(key) ?? 0) + 1, ts: Date.now(), ev });
+    return new Promise(requestAnimationFrame);
+  }, ev);
+  const hint = page.locator(".thinking .shimmer");
+  for (const ev of [{ type: "state", busy: true }, { type: "turn_start" }]) {
+    await emit(ev);
+    assert.equal(await page.locator(".empty").count(), 0);
+    assert.equal(await hint.textContent(), "思考中…");
+    await page.evaluate(() => messages.openConversation(S.current));
+  }
+  let live = [];
+  await page.route("**/history?limit=40", route => route.fulfill({ json: {
+    info: { ...conv, busy: true }, messages: [], allowedAgents: [], live, seq: live.length, pending: [], serverTime: Date.now(),
+  } }));
+  await page.evaluate(() => messages.openConversation(S.current));
+  assert.equal(await hint.textContent(), "思考中…");
+  live = [
+    { type: "user", text: "接手对话", id: "handoff", attachments: [] },
+    { type: "status", text: "正在启动 Antigravity…" },
+  ].map((ev, i) => ({ ev, key: conv.key, seq: i + 1, ts: Date.now() }));
+  await page.evaluate(() => messages.openConversation(S.current));
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await page.locator(".msg-user-group").count(), 1);
+  assert.equal(await hint.textContent(), "正在启动 Antigravity…");
+  const original = await hint.elementHandle();
+  await emit({ type: "status", text: "正在配置会话…" });
+  assert.equal(await original.textContent(), "正在配置会话…");
+  await emit({ type: "turn_start" });
+  assert.equal(await original.textContent(), "思考中…");
+  assert.equal(await original.evaluate(el => el.isConnected), true);
+  assert.deepEqual(await page.evaluate(() => S.turnAi.steps), []);
+  await emit({ type: "delta", text: "你好" });
+  assert.equal(await hint.count(), 0);
+  assert.equal(await page.locator(".thinking").count(), 1);
+});
+
 function approval(id, convKey = otherConv.key, spec = {}) {
   return { id, convKey, createdAt: Date.now(), spec: { kind: "approval", title: id, detail: "检查工作目录", ...spec } };
 }

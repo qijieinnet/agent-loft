@@ -107,6 +107,7 @@ export type ConvEvent =
    */
   | { type: "ix"; id: string }
   | { type: "turn_start" }
+  | { type: "status"; text: string }
   | { type: "step"; kind: StepKind; text: string }
   /** agent 的任务清单变了（改完之后的整份） */
   | { type: "todos"; todos: TodoItem[] }
@@ -163,6 +164,11 @@ type SwitchOp = { at: number; seq: number };
 export type InputGen = { stop: number; boundary: number; at: number };
 
 export type EventEnvelope = { key: string; seq: number; ts: number; ev: ConvEvent };
+
+function endsTurn(ev: ConvEvent): boolean {
+  return ev.type === "result" || ev.type === "error"
+    || (ev.type === "notice" && !!ev.interrupted) || (ev.type === "state" && !ev.busy);
+}
 
 /** 命令的结构化结果。各渠道自己决定怎么画（飞书画卡片，Web 画列表）。 */
 export type CommandReply =
@@ -626,13 +632,13 @@ class Hub extends EventEmitter<{
     const env: EventEnvelope = { key, seq: ++this.seq, ts: Date.now(), ev };
     let buf = this.buffers.get(key);
     if (!buf) this.buffers.set(key, (buf = []));
-    buf.push(env);
-    // 一轮结束后，这轮的流式片段已经被完整文本覆盖，没必要再留着占内存
-    if (ev.type === "result" || ev.type === "error") {
-      const kept = buf.filter((e) => e.ev.type !== "delta");
-      buf.length = 0;
-      buf.push(...kept);
+    // 只需重放最新的准备提示。中断或取消时也要清掉，但保留可能没有完整文本的片段。
+    if (endsTurn(ev) || ev.type === "turn_start" || ev.type === "status") {
+      const dropDelta = ev.type === "result" || ev.type === "error";
+      buf = buf.filter((e) => e.ev.type !== "status" && !(dropDelta && e.ev.type === "delta"));
+      this.buffers.set(key, buf);
     }
+    buf.push(env);
     if (buf.length > BUFFER_MAX) {
       const dropped = buf.splice(0, buf.length - BUFFER_MAX);
       // 记下截断水位：之后再压缩 delta 让数组变短，也不能假装还能补全
@@ -671,16 +677,22 @@ class Hub extends EventEmitter<{
 
   /** 正在进行的这一轮及尚未处理的输入，给刚打开页面的客户端补画用。 */
   liveTurn(key: string): EventEnvelope[] {
-    if (!this.isBusy(key)) return [];
+    const busy = this.isBusy(key);
+    if (!busy && !this.hasPendingInputs(key)) return [];
     const buf = this.buffers.get(key) ?? [];
-    const start = buf.findLastIndex(({ ev }) => ev.type === "result" || ev.type === "error" || (ev.type === "notice" && ev.interrupted)) + 1;
-    const fifo = this.turnFifo.get(key) ?? [];
+    const start = buf.findLastIndex(({ ev }) => endsTurn(ev)) + 1;
+    const fifo = busy ? this.turnFifo.get(key) ?? [] : [];
     const active = fifo[0]?.id;
     const inputs = new Set(fifo.map((entry) => entry.id));
     for (const [id, waiting] of this.pendingInputs.get(key) ?? []) if (!waiting.cancelled) inputs.add(id);
-    return buf.filter(({ ev }, i) => i >= start || (
-      (ev.type === "user" || ev.type === "queue" || ev.type === "user_anchor") && inputs.has(ev.id!)
-    )).map((env) => (
+    // 本轮输入之前可能有上一轮的迟到通知。准备和运行阶段都从本轮开始，避免 /history 误判换轮。
+    const firstInput = buf.findIndex(({ ev }) => ev.type === "user" && (active ? ev.id === active : inputs.has(ev.id!)));
+    const from = Math.max(start, firstInput);
+    return buf.filter(({ ev }, i) => {
+      if (busy && i >= from) return true;
+      if (ev.type === "user" || ev.type === "queue" || ev.type === "user_anchor") return inputs.has(ev.id!);
+      return !busy && i >= from && (ev.type === "status" || ev.type === "step");
+    }).map((env) => (
       // 下一轮的输入可能早在上一轮结束之前就收到了，重放时它已经不再排队。
       env.ev.type === "user" && env.ev.id === active ? { ...env, ev: { ...env.ev, queued: false } } : env
     ));
@@ -688,6 +700,16 @@ class Hub extends EventEmitter<{
 
   isBusy(key: string): boolean {
     return (this.inflight.get(key) ?? 0) > 0;
+  }
+
+  private hasPendingInputs(key: string): boolean {
+    for (const waiting of this.pendingInputs.get(key)?.values() ?? []) if (!waiting.cancelled) return true;
+    return false;
+  }
+
+  /** 页面从接收输入就显示忙碌，内部调度仍按交给引擎的轮次计数。 */
+  isBusyForDisplay(key: string): boolean {
+    return this.isBusy(key) || this.hasPendingInputs(key);
   }
 
   /** 当前正在执行的这一轮是由哪个渠道发起的（供各渠道按来源决定是否发系统提醒）。 */
@@ -701,7 +723,7 @@ class Hub extends EventEmitter<{
     const before = this.isBusy(key);
     this.inflight.set(key, Math.max(0, n));
     const after = this.isBusy(key);
-    if (before !== after) this.emitEvent(key, { type: "state", busy: after });
+    if (before !== after && (after || !this.hasPendingInputs(key))) this.emitEvent(key, { type: "state", busy: after });
   }
 
   // ---------- 会话 ----------
@@ -762,7 +784,7 @@ class Hub extends EventEmitter<{
         const usage = usageOf(binding.sessionId);
         return usage ? { usage } : {};
       })(),
-      busy: this.isBusy(key),
+      busy: this.isBusyForDisplay(key),
       activeAt: conv.activeAt,
       ...(conv.resultAt ? { resultAt: conv.resultAt } : {}),
       idleExpired: !!(binding.sessionId || binding.forkFrom) && isExpired(conv),
@@ -923,6 +945,10 @@ class Hub extends EventEmitter<{
           // 临时会话里的消息：跑完它就不是当前会话了，不能从这里回退
           if (!alive() || !input.id || this.isolatedRuns.has(key)) return;
           this.emitEvent(key, { type: "user_anchor", id: input.id, anchor });
+        },
+        onStatus: (text) => {
+          // 读取模型列表等也可能启动引擎，不为这些后台操作创建回复占位。
+          if (alive() && this.isBusyForDisplay(key)) this.emitEvent(key, { type: "status", text });
         },
         onTurnStart: () => {
           if (!alive()) return;
@@ -1145,6 +1171,32 @@ class Hub extends EventEmitter<{
     return false;
   }
 
+  private async prepareTurn(key: string, warmup: boolean): Promise<void> {
+    let checking = true;
+    let timer: NodeJS.Timeout | undefined;
+    // 引擎仍在启动时优先显示它的提示。快照很快（尤其非仓库）时不闪提示。
+    const prepareSession = async () => {
+      if (warmup) {
+        try {
+          await this.session(key).warmup?.();
+        } catch {
+          // 预热只是优化，失败由 sendNow 正常重试或报错。
+        }
+      }
+      if (!checking) return;
+      timer = setTimeout(() => {
+        if (this.hasPendingInputs(key)) this.emitEvent(key, { type: "status", text: "正在检查工作区状态…" });
+      }, 300);
+    };
+    void prepareSession();
+    try {
+      await this.snapshotBeforeTurn(key);
+    } finally {
+      checking = false;
+      clearTimeout(timer);
+    }
+  }
+
   private async snapshotBeforeTurn(key: string): Promise<void> {
     const conv = getConversation(key);
     if (!conv || !this.tracksChanges(conv)) return;
@@ -1352,11 +1404,11 @@ class Hub extends EventEmitter<{
     }
     // 前面有在跑的、或者还在串行队列里等着的：这条要排队
     shown.queued = this.isBusy(key) || (this.waitingSends.get(key) ?? 0) > 0;
-    this.emitEvent(key, shown);
     const waiting = { input, cancelled: false };
     let pendingInputs = this.pendingInputs.get(key);
     if (!pendingInputs) this.pendingInputs.set(key, (pendingInputs = new Map()));
     pendingInputs.set(shown.id, waiting);
+    this.emitEvent(key, shown);
     const dropped = () => this.emitEvent(key, { type: "queue", id: shown.id, state: "dropped" });
     const gone = (text: string) => {
       dropped();
@@ -1395,13 +1447,14 @@ class Hub extends EventEmitter<{
         }
         const blocked = await this.blockedSlash(key, input.text);
         if (waiting.cancelled) return;
+        if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
         if (blocked) {
           this.emitEvent(key, { type: "notice", text: blocked });
           return gone(blocked);
         }
         // 这一轮开始之前拍一张快照，结束时比较（排队的消息接着上一轮结束时的那张，见 turn-changes.ts）
         if (!this.isBusy(key)) {
-          await this.snapshotBeforeTurn(key);
+          await this.prepareTurn(key, !task?.isolated && !task?.runtime);
           if (waiting.cancelled) return;
           if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
         }
@@ -1422,6 +1475,8 @@ class Hub extends EventEmitter<{
         pendingInputs.delete(shown.id);
         if (!pendingInputs.size) this.pendingInputs.delete(key);
         this.waitingSends.set(key, Math.max(0, (this.waitingSends.get(key) ?? 1) - 1));
+        // 准备中取消、启动失败或引擎同步结束时，由最后一条待发输入负责通知页面恢复空闲。
+        if (!waiting.cancelled && !this.isBusyForDisplay(key)) this.emitEvent(key, { type: "state", busy: false });
       }
     };
     const enter = () =>
@@ -2153,6 +2208,7 @@ class Hub extends EventEmitter<{
     const owner = conv && memoryOwnerOf(conv);
     if (owner) removeHistoryRecord(owner, key, id);
     this.emitEvent(key, { type: "queue", id, state: "removed" });
+    if (!this.isBusyForDisplay(key)) this.emitEvent(key, { type: "state", busy: false });
     return { text: stripContext(input.text), attachments: input.attachments.map(attachmentInfo) };
   }
 
@@ -2508,7 +2564,11 @@ class Hub extends EventEmitter<{
 
     const binding = agentBinding(conv);
     const chat = binding.parked ?? binding;
-    let messages = await withTimeout(this.history(key), "读取对话记录");
+    const [history, git] = await Promise.all([
+      withTimeout(this.history(key), "读取对话记录"),
+      readHandoffGit(conv.cwd),
+    ]);
+    let messages = history;
     // /fork 之后还没发消息：内容还在被分叉的会话里
     if (!messages.length && chat.forkFrom) messages = await withTimeout(this.requireDriver(conv).readHistory(chat.forkFrom, conv.cwd), "读取对话记录");
     if (!messages.length && !work?.unfinished.text.trim()) throw new Error("这条对话还没有可以交接的内容");
@@ -2523,7 +2583,6 @@ class Hub extends EventEmitter<{
 
     const title = conv.title ?? "会话";
     const from = this.label(conv.agent);
-    const git = await readHandoffGit(conv.cwd);
     const owner = opts.owner ?? conv.owner;
     const newKey = `web:${crypto.randomBytes(6).toString("hex")}`;
     ensureConversation({

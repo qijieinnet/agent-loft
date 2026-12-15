@@ -56,6 +56,11 @@ test("TRAE 用原生会话恢复上下文，审批卡包含文件差异，切换
   }, async spec => { requested.resolve(spec); return decision.promise; });
   const send = () => { result = deferred<string>(); session.send({ text: "edit", attachments: [] }); return result.promise; };
   try {
+    await session.setPermission("full");
+    await session.warmup();
+    assert.equal(session.sessionId, undefined);
+    await session.setPermission("ask");
+    await session.warmup();
     const first = send();
     const approval = await requested.promise;
     assert.ok(approval.kind === "approval" && approval.detail?.includes("sample.txt"));
