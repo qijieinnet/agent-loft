@@ -547,7 +547,10 @@ function pushEvent(env: EventEnvelope): void {
 }
 
 function pushInteraction(i: Interaction): void {
-  if (!shouldNotifyWeb(i.convKey, hub.currentTurnOrigin(i.convKey))) return;
+  const origin = hub.currentTurnOrigin(i.convKey);
+  // 委托结果交给主 Bot 汇总，但需用户处理的授权和提问仍要及时提醒。
+  const notify = origin?.channel === "bot-delegate" ? isWebConv(i.convKey) : shouldNotifyWeb(i.convKey, origin);
+  if (!notify) return;
   const name = convName(i.convKey);
   const payload =
     i.spec.kind === "approval"

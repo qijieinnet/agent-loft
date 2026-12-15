@@ -60,6 +60,8 @@ type ActiveRun = {
   botId: string;
   convKey: string;
   messageId: string;
+  /** 发起 Bot 正等待汇总，子回复只记入频道时间线。 */
+  delegated?: boolean;
   taskId?: string;
   rootTaskId?: string;
   chain: string[];
@@ -403,6 +405,7 @@ async function dispatchToChannelBot(params: {
   buildPrompt?: () => string;
   attachments?: SavedAttachment[];
   originName: string;
+  originChannel?: string;
   task?: BotChannelTask;
   replyToId?: string;
   collaborationNotice?: BotChannelMessage;
@@ -420,6 +423,7 @@ async function dispatchToChannelBot(params: {
     buildPrompt,
     attachments = [],
     originName,
+    originChannel = "web",
     task,
     collaborationNotice,
     replyToId = collaborationNotice?.id,
@@ -523,6 +527,7 @@ async function dispatchToChannelBot(params: {
       botId: latestBot.id,
       convKey: cb.convKey,
       messageId: placeholder.id,
+      delegated: originChannel === "bot-delegate",
       ...(task ? { taskId: task.id, rootTaskId: task.rootTaskId } : {}),
       chain,
       depth,
@@ -543,7 +548,7 @@ async function dispatchToChannelBot(params: {
       hub.send(
         cb.convKey,
         { text: finalPrompt, attachments },
-        { channel: "web", channelId: `channel:${latestChannel.id}`, name: originName },
+        { channel: originChannel, channelId: `channel:${latestChannel.id}`, name: originName },
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -621,7 +626,7 @@ function finalizeRun(
   if (updated) {
     lastCompletedMsgByConv.set(convKey, updated.id);
     advanceChannelBotCursor(run.channelId, run.botId, updated.seq);
-    if (outcome.ok) notifyMirrors(run.channelId, updated);
+    if (outcome.ok && !run.delegated) notifyMirrors(run.channelId, updated);
   }
 
   if (run.taskId) {
@@ -1073,6 +1078,7 @@ export async function executeChannelAssign(params: {
     botId: targetBotId,
     promptText,
     originName: `${fromBot?.name || fromBotId} ${transfer ? "转交" : "派单"}`,
+    originChannel: wait ? "bot-delegate" : "web",
     task: subtask,
     collaborationNotice: notice,
     resources,
@@ -1181,6 +1187,7 @@ export async function executeChannelReply(params: {
     botId: targetBotId,
     promptText,
     originName: `${fromBot?.name || fromBotId} 追问`,
+    originChannel: "bot-delegate",
     collaborationNotice: askMsg,
     callerConvKey: fromConvKey,
     chain: [...(callerRun?.chain ?? [fromBotId]), targetBotId],
@@ -1265,6 +1272,7 @@ export async function executeSendToChannel(params: {
       botId,
       promptText,
       originName: senderName,
+      originChannel: wait ? "bot-delegate" : "web",
       task,
       replyToId: userMsg.id,
       chain: [botId],

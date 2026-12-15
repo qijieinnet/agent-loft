@@ -11,6 +11,8 @@ import { WebSocket } from "ws";
 process.env.AGENT_LOFT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aim-push-presence-"));
 const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
 const { createUser } = await import("../src/core/users.js");
+const { createBot } = await import("../src/core/bots.js");
+const { createBotChannel, getChannelBot } = await import("../src/core/bot-channels.js");
 const { createSession } = await import("../src/channels/web/auth.js");
 const { startWeb, stopWeb, shouldNotifyWeb } = await import("../src/channels/web/server.js");
 const { addSubscription } = await import("../src/channels/web/push.js");
@@ -38,6 +40,19 @@ async function serverFixture(t: TestContext) {
     return ws;
   }
   return { base, connect, cookie };
+}
+
+async function ping(socket: WebSocket) {
+  const pong = new Promise<void>((resolve) => {
+    const listener = (raw: Buffer) => {
+      if (JSON.parse(raw.toString()).t !== "pong") return;
+      socket.off("message", listener);
+      resolve();
+    };
+    socket.on("message", listener);
+  });
+  socket.send(JSON.stringify({ t: "ping" }));
+  await pong;
 }
 
 test("跨会话授权只对可见账号同步，同账号另一设备无需订阅会话即可处理", { timeout: 15000 }, async (t) => {
@@ -111,16 +126,7 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
   async function presence(socket: WebSocket, foreground: boolean, pushEndpoint = phone, viewing = "") {
     socket.send(JSON.stringify({ t: "presence", visible: !!viewing, key: viewing, foreground, pushEndpoint }));
     // 等服务端处理完 presence，避免依赖定时等待。
-    const pong = new Promise<void>((resolve) => {
-      const listener = (raw: Buffer) => {
-        if (JSON.parse(raw.toString()).t !== "pong") return;
-        socket.off("message", listener);
-        resolve();
-      };
-      socket.on("message", listener);
-    });
-    socket.send(JSON.stringify({ t: "ping" }));
-    await pong;
+    await ping(socket);
   }
   async function notify() {
     sent.length = 0;
@@ -144,13 +150,15 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
   await presence(ws, true);
   ws.close();
   await once(ws, "close");
+  // 客户端 close 可能先于服务端清理连接，等服务端再处理一轮消息。
+  await ping(other);
   assert.deepEqual(await notify(), [phone, tablet], "断开后不再免打扰");
 });
 
-test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向 Web 推送，Web 发起与兜底告警照常提醒", { timeout: 15000 }, async (t) => {
+async function noticeFixture(t: TestContext, name: string) {
   const { connect } = await serverFixture(t);
-  const alice = createUser({ name: "bot-owner", password: "password-1" });
-  const endpoint = "https://web.push.apple.com/bot-owner-phone";
+  const alice = createUser({ name, password: "password-1" });
+  const endpoint = `https://web.push.apple.com/${name}-phone`;
   const ua = crypto.createECDH("prime256v1");
   ua.generateKeys();
   addSubscription(
@@ -164,11 +172,6 @@ test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向
     return new Response(null, { status: 201 });
   });
 
-  const botKey = "web:bot-main-origin";
-  const wxKey = `weixin:${alice.id}`;
-  hub.ensure({ key: botKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
-  hub.ensure({ key: wxKey, channel: "weixin", channelId: alice.id, defaultAgent: "claude", owner: alice.id });
-
   const ws = await connect(alice.id);
   const notices: Array<{ key: string; title: string; body: string }> = [];
   ws.on("message", (raw) => {
@@ -177,17 +180,63 @@ test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向
   });
   async function flush() {
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const pong = new Promise<void>((resolve) => {
-      const onMsg = (raw: Buffer) => {
-        if (JSON.parse(raw.toString()).t !== "pong") return;
-        ws.off("message", onMsg);
-        resolve();
-      };
-      ws.on("message", onMsg);
-    });
-    ws.send(JSON.stringify({ t: "ping" }));
-    await pong;
+    await ping(ws);
   }
+  return { alice, notices, pushed, endpoint, flush };
+}
+
+test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot 通知", { timeout: 15000 }, async t => {
+  const { alice, notices, pushed, endpoint, flush } = await noticeFixture(t, "delegate-owner");
+  const bot = createBot(alice.id, { expertId: "claude", name: "协作成员" }, ["claude"]);
+  const channel = createBotChannel(alice.id, { name: "协作", botIds: [bot.id] }, ["claude"]);
+  const channelKey = getChannelBot(channel.id, bot.id)!.convKey;
+  const origin = { channel: "bot-delegate", channelId: `channel:${channel.id}` };
+  t.mock.method(hub, "currentTurnOrigin", () => origin);
+
+  for (const key of [bot.mainConvKey, channelKey]) {
+    notices.length = pushed.length = 0;
+    assert.equal(shouldNotifyWeb(key, origin), false);
+    hub.emit("event", { key, seq: 1, ts: Date.now(), ev: { type: "result", text: "子任务完成", footer: "", at: Date.now(), origin } });
+    hub.emit("event", { key, seq: 2, ts: Date.now(), ev: { type: "error", message: "子任务失败", origin } });
+    await flush();
+    assert.equal(notices.length, 0);
+    assert.equal(pushed.length, 0);
+
+    void interactions.create(key, { kind: "approval", title: "读取文件", detail: "a.txt" }, 60_000);
+    void interactions.create(key, {
+      kind: "question", title: "确认范围",
+      questions: [{ id: "scope", header: "范围", question: "检查哪些文件？", options: [], multiSelect: false, allowOther: true }],
+    }, 60_000);
+    interactions.cancelAll(key, "test");
+    await flush();
+    const target = key === channelKey ? `channel/${channel.id}` : key;
+    assert.deepEqual(notices.map(n => [n.key, n.body]), [[target, "读取文件"], [target, "检查哪些文件？"]]);
+    assert.deepEqual(pushed, [endpoint, endpoint]);
+  }
+
+  notices.length = pushed.length = 0;
+  const wxKey = `weixin:${alice.id}`;
+  hub.ensure({ key: wxKey, channel: "weixin", channelId: alice.id, defaultAgent: "claude", owner: alice.id });
+  void interactions.create(wxKey, { kind: "approval", title: "微信授权", detail: "检查文件" }, 60_000);
+  interactions.cancelAll(wxKey, "test");
+  await flush();
+  assert.equal(notices.length, 0, "非 Web 会话的委托授权不应推送到 Web");
+  assert.equal(pushed.length, 0);
+
+  hub.emit("event", { key: channelKey, seq: 3, ts: Date.now(), ev: {
+    type: "result", text: "主 Bot 汇总", footer: "", at: Date.now(), origin: { channel: "web", channelId: origin.channelId },
+  } });
+  await flush();
+  assert.deepEqual(notices.map(n => [n.key, n.body]), [[`channel/${channel.id}`, "主 Bot 汇总"]]);
+  assert.deepEqual(pushed, [endpoint]);
+});
+
+test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向 Web 推送，Web 发起与兜底告警照常提醒", { timeout: 15000 }, async (t) => {
+  const { alice, notices, pushed, flush } = await noticeFixture(t, "bot-owner");
+  const botKey = "web:bot-main-origin";
+  const wxKey = `weixin:${alice.id}`;
+  hub.ensure({ key: botKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
+  hub.ensure({ key: wxKey, channel: "weixin", channelId: alice.id, defaultAgent: "claude", owner: alice.id });
 
   // 1. 微信 / 飞书 / Bot 后台触发发到 Bot（channel: "web"）会话：回复、报错都不推 Web
   hub.emit("event", {

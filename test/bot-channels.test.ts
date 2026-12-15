@@ -57,6 +57,7 @@ const {
   fireChannelScheduledTask,
   jumpChannelMessage,
   parseChannelMentions,
+  registerChannelMirror,
   resolveChannelRecipients,
   sendChannelMessage,
   startBotChannelOrchestrator,
@@ -439,6 +440,41 @@ test("协作消息关联实际发起轮次，互问复用目录锁，异步委�
   const final = messages().find(m => m.id === parent.id)!;
   assert.equal(final.status, "completed");
   assert.equal(final.introLength, undefined, "驱动单独返回最终正文时，从头显示");
+});
+
+test("频道等待汇总的子回复只写时间线，转交、异步派发、普通消息和定时任务照常通知", { timeout: 5000 }, async t => {
+  const ch = createBotChannel(alice.id, {
+    name: "频道通知", botIds: [beBot.id, feBot.id], leadBotId: beBot.id,
+  }, ["claude"]);
+  t.after(() => deleteBotChannel(alice.id, ch.id));
+  const send = t.mock.method(hub, "send");
+  const mirrored: string[] = [];
+  t.after(registerChannelMirror((channel, msg) => {
+    if (channel.id === ch.id) mirrored.push(msg.id);
+  }));
+  const peer = {
+    channelId: ch.id, fromBotId: beBot.id, fromConvKey: getChannelBot(ch.id, beBot.id)!.convKey, targetBotId: feBot.id,
+  };
+  const target = { channelId: ch.id, userId: alice.id, targetBotIds: [feBot.id] };
+  const replies = () => listChannelMessages(ch.id).filter(m => m.authorKind === "bot" && m.status === "completed");
+  const origins = () => send.mock.calls.map(call => call.arguments[2].channel);
+
+  const assigned = await executeChannelAssign({ ...peer, task: "检查日志", wait: true });
+  const reply = await executeChannelReply({ ...peer, text: "确认原因" });
+  const forwarded = await executeSendToChannel({ ...target, text: "汇总数据", wait: true });
+  assert.deepEqual(replies().map(m => m.text), [assigned.text, reply.answer, forwarded.results?.[0]?.text]);
+  assert.deepEqual(origins(), ["bot-delegate", "bot-delegate", "bot-delegate"]);
+  assert.deepEqual(mirrored, []);
+
+  // 同一成员按顺序处理，等待最后的定时任务即可检查前面异步轮次的镜像。
+  await executeChannelTransfer({ ...peer, task: "接手" });
+  await executeChannelAssign({ ...peer, task: "独立跟进", wait: false });
+  await executeSendToChannel({ ...target, text: "另行处理", wait: false });
+  await sendChannelMessage({ ...target, text: "普通消息" });
+  await fireChannelScheduledTask({ channelId: ch.id, botId: feBot.id, taskTitle: "巡检", promptText: "检查", smart: false });
+  assert.deepEqual(origins().slice(3), ["web", "web", "web", "web", "web"]);
+  assert.equal(replies().length, 8);
+  assert.deepEqual(mirrored, replies().slice(3).map(m => m.id));
 });
 
 test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send_to_channel 与定时任务", async () => {
