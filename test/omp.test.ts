@@ -561,7 +561,7 @@ test("OMP 直读本地 JSONL 会话列表与历史：不启动 CLI 进程且容�
 });
 
 test("OMP models.yml 表单与 YAML 双模式读写：保留高级字段、0600 权限与严格校验", async () => {
-  const { readOmpModelsConfig, saveOmpProvider, deleteOmpProvider, saveOmpModelsYaml, ompModelsFile } = await import("../src/agents/omp/models-config.js");
+  const { readOmpModelsConfig, saveOmpProvider, deleteOmpProvider, saveOmpModelsYaml, ompModelsFile, discoverOmpModels } = await import("../src/agents/omp/models-config.js");
   const { config, saveConfig } = await import("../src/core/config.js");
 
   const ompDir = path.join(root, "omp-models-cfg");
@@ -606,13 +606,17 @@ test("OMP models.yml 表单与 YAML 双模式读写：保留高级字段、0600 
   }
 
   // 3) 表单编辑：不传 apiKey 时沿用原 Key，且保留 headers、model.name、model.cost 等未编辑字段
+  await assert.rejects(discoverOmpModels("https://proxy2.example.com/v1", "openai-responses", undefined, "cpa-openai"), /地址已更改/);
+  assert.throws(() => saveOmpProvider({
+    id: "cpa-openai", baseUrl: "https://proxy2.example.com/v1", api: "openai-responses", models: [{ id: "gpt-5.4" }],
+  }), /地址已更改/);
   const afterEdit = saveOmpProvider({
     id: "cpa-openai",
-    baseUrl: "https://proxy2.example.com/v1/",
+    baseUrl: "https://proxy.example.com/v1/",
     api: "openai-responses",
     models: [{ id: "gpt-5.4", reasoning: true, image: true, contextWindow: 256000, maxTokens: 32768 }],
   });
-  assert.equal(afterEdit.providers[0]?.baseUrl, "https://proxy2.example.com/v1");
+  assert.equal(afterEdit.providers[0]?.baseUrl, "https://proxy.example.com/v1");
   assert.equal(afterEdit.providers[0]?.hasKey, true);
   assert.match(afterEdit.raw, /sk-secret-123/);
   assert.match(afterEdit.raw, /X-Custom: keep-me/);

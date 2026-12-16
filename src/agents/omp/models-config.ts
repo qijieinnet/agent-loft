@@ -1,5 +1,6 @@
 // OMP（Oh My Pi）模型配置文件（~/.omp/agent/models.yml）读写、表单管理、YAML 校验与模型自动探测。
 // 始终遵循服务端解析的 ompHome()（含 data/pi 隔离校验），以 0600 权限原子落盘。
+import { checkSavedKeyAddress, fetchProviderModels, mergeProviderModels, type ProviderModelPatch } from "../provider-models.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,7 +34,7 @@ export type OmpProviderInput = {
   api: string;
   /** undefined = 沿用原值；空字符串 = 清除 Key */
   apiKey?: string;
-  models: (OmpModelEntry & { image?: boolean })[];
+  models: ProviderModelPatch[];
 };
 
 export type OmpModelsConfigView = {
@@ -45,7 +46,6 @@ export type OmpModelsConfigView = {
   apis: readonly string[];
 };
 
-type RawModel = Record<string, unknown>;
 type RawProvider = Record<string, unknown>;
 type RawDoc = Record<string, unknown>;
 
@@ -169,52 +169,6 @@ export function readOmpModelsConfig(): OmpModelsConfigView {
   }
 }
 
-function cleanModels(models: unknown, prevModels?: unknown): RawModel[] {
-  if (!Array.isArray(models) || models.length === 0) throw new Error("至少填一个模型");
-  if (models.length > 200) throw new Error("模型最多 200 个");
-  const prevById = new Map<string, RawModel>();
-  if (Array.isArray(prevModels)) {
-    for (const m of prevModels) {
-      if (isRecord(m) && typeof m.id === "string" && m.id.trim()) prevById.set(m.id.trim(), m);
-    }
-  }
-  const seen = new Set<string>();
-  const out: RawModel[] = [];
-  for (const raw of models as Record<string, unknown>[]) {
-    const id = typeof raw?.id === "string" ? raw.id.trim() : "";
-    if (!id || id.length > 200 || /\s/.test(id)) throw new Error(`模型 id 不对：${String(raw?.id ?? "")}`);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    // 保留同 id 模型上未被表单编辑的高级字段（如 cost / compat 等）
-    const prev = prevById.get(id);
-    const next: RawModel = prev ? { ...prev, id } : { id };
-    if (typeof raw.name === "string") {
-      if (raw.name.trim()) next.name = raw.name.trim().slice(0, 100);
-      else delete next.name;
-    }
-    if (raw.reasoning === true) next.reasoning = true;
-    else if (raw.reasoning === false) next.reasoning = false;
-    else delete next.reasoning;
-    if (raw.image === true || (Array.isArray(raw.input) && raw.input.includes("image"))) {
-      next.input = ["text", "image"];
-    } else if (raw.image === false) {
-      next.input = ["text"];
-    } else if (Array.isArray(raw.input)) {
-      const filtered = raw.input.filter((x) => x === "text" || x === "image");
-      if (filtered.length) next.input = filtered;
-      else delete next.input;
-    }
-    const ctx = raw.contextWindow !== undefined && raw.contextWindow !== "" ? Number(raw.contextWindow) : NaN;
-    if (Number.isFinite(ctx) && ctx >= 1024 && ctx <= 10_000_000) next.contextWindow = Math.round(ctx);
-    else delete next.contextWindow;
-    const max = raw.maxTokens !== undefined && raw.maxTokens !== "" ? Number(raw.maxTokens) : NaN;
-    if (Number.isFinite(max) && max >= 256 && max <= 1_000_000) next.maxTokens = Math.round(max);
-    else delete next.maxTokens;
-    out.push(next);
-  }
-  return out;
-}
-
 export function saveOmpProvider(input: OmpProviderInput): OmpModelsConfigView {
   const id = typeof input.id === "string" ? input.id.trim() : "";
   if (!PROVIDER_ID_RE.test(id)) throw new Error("服务商 ID 只能用字母、数字、.、_ 和 -，最长 61 个字符");
@@ -249,9 +203,11 @@ export function saveOmpProvider(input: OmpProviderInput): OmpModelsConfigView {
     const trimmed = input.apiKey.trim();
     if (trimmed) next.apiKey = trimmed;
     else delete next.apiKey;
+  } else if (typeof prev?.apiKey === "string" && prev.apiKey.trim()) {
+    checkSavedKeyAddress(prev.baseUrl, baseUrl);
   }
 
-  next.models = cleanModels(input.models, prev?.models);
+  next.models = mergeProviderModels(input.models, prev?.models);
   providers[id] = next;
 
   const updatedDoc: RawDoc = { ...doc, providers };
@@ -298,37 +254,17 @@ export function saveOmpModelsYaml(raw: string): OmpModelsConfigView {
 }
 
 /** 向自定义服务商拉取 GET /models 列表（支持沿用已保存的 apiKey）。仅管理员调用。 */
-export async function discoverOmpModels(baseUrl: string, api: string, key?: string, savedId?: string): Promise<string[]> {
-  const url = baseUrl.trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/[^\s]+$/i.test(url)) throw new Error("地址要以 http:// 或 https:// 开头");
+export async function discoverOmpModels(baseUrl: string, api: string, key?: string, savedId?: string) {
   let secret = key?.trim() || "";
   if (!secret && savedId) {
-    try {
-      const file = ompModelsFile();
-      const doc = parseDocStrict(fs.readFileSync(file, "utf8"));
-      const saved = isRecord(doc.providers) && isRecord(doc.providers[savedId]) ? doc.providers[savedId]!.apiKey : undefined;
-      if (typeof saved === "string" && saved.trim() && !saved.startsWith("!") && !saved.startsWith("$")) {
-        secret = saved.trim();
-      }
-    } catch {
-      // 忽略读取失败，无 Key 探测
+    const file = ompModelsFile();
+    const doc = fs.existsSync(file) ? parseDocStrict(fs.readFileSync(file, "utf8")) : {};
+    const provider = isRecord(doc.providers) ? doc.providers[savedId] : undefined;
+    const saved = isRecord(provider) && typeof provider.apiKey === "string" ? provider.apiKey.trim() : "";
+    if (saved && !saved.startsWith("!") && !saved.startsWith("$")) {
+      checkSavedKeyAddress(isRecord(provider) && provider.baseUrl, baseUrl);
+      secret = saved;
     }
   }
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (api === "anthropic-messages") {
-    if (secret) headers["x-api-key"] = secret;
-    headers["anthropic-version"] = "2023-06-01";
-  } else if (api === "google-generative-ai") {
-    if (secret) headers["x-goog-api-key"] = secret;
-  } else if (secret) {
-    headers.authorization = `Bearer ${secret}`;
-  }
-  const res = await fetch(`${url}/models`, { headers, signal: AbortSignal.timeout(10_000), redirect: "error" });
-  if (!res.ok) throw new Error(`服务返回 ${res.status}`);
-  const body = (await res.json()) as { data?: { id?: unknown }[]; models?: { id?: unknown; name?: unknown }[] };
-  const ids = [
-    ...(body.data ?? []).map((m) => m?.id),
-    ...(body.models ?? []).map((m) => (typeof m?.id === "string" ? m.id : typeof m?.name === "string" ? m.name.replace(/^models\//, "") : undefined)),
-  ].filter((v): v is string => typeof v === "string" && !!v.trim());
-  return [...new Set(ids)].slice(0, 200);
+  return fetchProviderModels(baseUrl, api, secret);
 }

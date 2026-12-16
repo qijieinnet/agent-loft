@@ -227,7 +227,9 @@ test("OMP 未安装时开启开关弹窗确认自动安装，并支持 models.ym
   await modelsBox.getByLabel("服务商 ID").fill("my-proxy");
   await modelsBox.getByLabel("地址（baseUrl）").fill("https://proxy.example.com/v1");
   await modelsBox.getByLabel("API Key").fill("sk-test");
-  await modelsBox.getByLabel("模型列表").fill("gpt-5.4");
+  await modelsBox.getByRole("button", { name: "手动添加" }).click();
+  await page.locator(".modal").getByLabel("模型 ID").fill("gpt-5.4");
+  await page.locator(".modal").getByRole("button", { name: "添加", exact: true }).click();
   await modelsBox.getByRole("button", { name: "保存服务商", exact: true }).click();
   await modelsBox.getByText("my-proxy · openai-completions · https://proxy.example.com/v1").waitFor();
 

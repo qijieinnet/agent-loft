@@ -429,7 +429,22 @@ test("自定义服务商：存、列、能用、问服务要模型、删；内�
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
   try {
-    assert.deepEqual(await discoverModels(`http://127.0.0.1:${port}/v1`, "openai-completions", undefined, "local"), ["m-a", "m-b"]);
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    await assert.rejects(discoverModels(baseUrl, "openai-completions", undefined, "local"), /地址已更改/);
+    assert.equal(auth, "");
+    const provider = { id: "local", baseUrl, api: "openai-completions", models: [{ id: "a" }, { id: "b" }] };
+    await assert.rejects(saveCustom(provider), /地址已更改/);
+    await saveCustom({ ...provider, apiKey: "$SECRET", models: [
+      { id: "a", reasoning: true, input: ["text", "image"], contextWindow: 131072 },
+      { id: "b", name: "Local", maxTokens: 2048, contextWindow: 8192 },
+    ] });
+    await saveCustom({ ...provider, name: "新名称" });
+    assert.deepEqual(listCustom()[0]?.models, [
+      { id: "a", reasoning: true, input: ["text", "image"], contextWindow: 131072 },
+      { id: "b", name: "Local", maxTokens: 2048, contextWindow: 8192 },
+    ]);
+    assert.deepEqual(await discoverModels(baseUrl + "/", "openai-completions", undefined, "local"),
+      { models: ["m-a", "m-b"], total: 2, truncated: false });
     assert.equal(auth, "Bearer $SECRET");
   } finally {
     server.close();

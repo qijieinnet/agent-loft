@@ -9,6 +9,7 @@ import { defaultEntryName, usableAgents } from "../views/topbar.js";
 import { renderEmpty } from "../views/messages.js";
 import { field, saveButton, saveConfig } from "./common.js";
 import { modelPicker } from "./commands.js";
+import { providerForm } from "./provider-form.js";
 import { engineLabels } from "./tabs.js";
 
 const WORKBUDDY_SITES = [
@@ -438,14 +439,14 @@ function engineOptions(cfg, engine, panel, config) {
   const settings = cfg.agents[engine];
   let omp = null;
   let ompModelsWidget = null;
-  let refreshOmpModels = () => {};
+  let refreshModels = () => {};
   const health = agentHealthSection(engine, {
     onOmpInstalled: (state) => {
       if (omp && state?.path && omp.path.value.trim() !== state.path) {
         omp.path.value = state.path;
         cfg.agents.omp.path = state.path;
       }
-      refreshOmpModels();
+      refreshModels();
     },
   });
   panel.append(health.box);
@@ -459,7 +460,7 @@ function engineOptions(cfg, engine, panel, config) {
       defaultModel: defaults.model(), defaultEffort: defaults.effort(),
     } } }), "保存默认模型"))));
   let models = modelChecklist(modelList, settings.models ?? []);
-  refreshOmpModels = () => {
+  refreshModels = () => {
     const fresh = api(`/api/agents/${engine}/models`);
     const picker = modelPicker(engine, defaults.model(), defaults.effort(), "跟随引擎默认", fresh);
     defaults.modelEl.replaceWith(picker.modelEl);
@@ -508,7 +509,7 @@ function engineOptions(cfg, engine, panel, config) {
     config.append(
       h("p", { class: "muted" }, "Pi（pi.dev）：开源的编程 agent，用官方 SDK 在 agent-loft 进程里运行。不用登录账号，按模型服务商填 API Key（DeepSeek、智谱、Kimi、通义、MiniMax、OpenRouter……），整台服务器共用。凭据和会话记录都存在 agent-loft 的 data/pi/ 下，不读机器上的 ~/.pi。Pi 本身没有权限系统，授权卡、计划模式、提问卡是 agent-loft 补上的；跑命令（bash）没有沙箱。暂不支持自定义专家。"),
       piProvidersSection(),
-      piCustomSection(),
+      piCustomSection(refreshModels),
     );
   }
   let traePath;
@@ -541,7 +542,7 @@ function engineOptions(cfg, engine, panel, config) {
     const cfgFile = h("input", { "data-section": "omp-config", value: settings.config ?? "", placeholder: "留空不加（额外的 config.yml 覆盖文件）" });
     omp = { path, home, config: cfgFile };
     ompModelsWidget = ompModelsSection(() => {
-      refreshOmpModels();
+      refreshModels();
       void health.refresh();
     });
     config.append(
@@ -577,7 +578,7 @@ function engineOptions(cfg, engine, panel, config) {
     } } });
     const ompChanged = !!omp && previousOmp !== JSON.stringify([cfg.agents.omp.path, cfg.agents.omp.home, cfg.agents.omp.config]);
     if (saved && ((traePath && previousPath !== cfg.agents[engine].path) || ompChanged)) {
-      refreshOmpModels();
+      refreshModels();
       if (ompChanged) void ompModelsWidget?.reload();
     }
     if (saved && (previousPath !== cfg.agents[engine].path || ompChanged)) void health.refresh();
@@ -671,18 +672,8 @@ function piProvidersSection() {
   return box;
 }
 
-const PI_API_LABEL = {
-  "openai-completions": "OpenAI 兼容（/chat/completions，Ollama、LM Studio、vLLM、one-api 等）",
-  "openai-responses": "OpenAI Responses（/responses）",
-  "anthropic-messages": "Anthropic 兼容（/messages）",
-  "google-generative-ai": "Google Gemini 兼容",
-};
-
-/**
- * 自定义服务商：写 data/pi/models.json。本地模型、OpenAI 兼容网关都在这里加。
- * 模型的能力（思考、图片、上下文）按整个服务商统一设，够用；要细调可以直接改文件。
- */
-function piCustomSection() {
+// Pi 的自定义服务商写入 data/pi/models.json。
+function piCustomSection(onSaved) {
   const box = h("div", { class: "field pi-custom", "data-nodirty": "" }, h("span", {}, "自定义服务商"), h("small", {}, "正在读取…"));
   const load = async () => {
     let data;
@@ -694,87 +685,34 @@ function piCustomSection() {
     }
     const formSlot = h("div");
     const providers = Array.isArray(data.providers) ? data.providers : [];
-    const apis = Array.isArray(data.apis) ? data.apis : Object.keys(PI_API_LABEL);
+    const open = (provider) => fill(formSlot, providerForm("pi", data, provider, () => {
+      formSlot.replaceChildren();
+      void load();
+      onSaved();
+    }, () => formSlot.replaceChildren()));
     const rows = providers.map((p) => {
       const del = h("button", { class: "btn small", onclick: async () => {
         if (!confirm(`删除自定义服务商 ${p.name}？用它的模型的对话会用不了。`)) return;
         try {
           await api(`/api/agents/pi/custom/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+          onSaved();
           toast(`已删除 ${p.name}`);
         } catch (err) {
           toast(`删除失败：${err.message}`, 5000);
         }
         void load();
       } }, "删除");
-      const edit = h("button", { class: "btn small", onclick: () => fill(formSlot, customForm(data.apis, p, () => { formSlot.replaceChildren(); void load(); })) }, "编辑");
+      const edit = h("button", { class: "btn small", onclick: () => open(p) }, "编辑");
       return h("div", { class: "health-row" },
         h("div", { class: "health-head" }, h("b", {}, p.name), h("span", { class: "health-state" }, `${p.models.length} 个模型${p.hasKey ? " · 有 Key" : ""}`), h("span", { class: "grow" }), edit, del),
         h("div", { class: "health-meta" }, `${p.id} · ${p.baseUrl}`));
     });
-    const add = h("button", { class: "btn small", onclick: () => fill(formSlot, customForm(data.apis, null, () => { formSlot.replaceChildren(); void load(); })) }, "添加自定义服务商");
+    const add = h("button", { class: "btn small", onclick: () => open(null) }, "添加自定义服务商");
     fill(box, h("span", {}, "自定义服务商"), rows, h("div", { class: "row" }, add), formSlot,
       h("small", {}, "本地的 Ollama（http://localhost:11434/v1）、LM Studio、vLLM、llama.cpp，或 one-api 之类的 OpenAI 兼容网关。存在 data/pi/models.json。"));
   };
   void load();
   return box;
-}
-
-function customForm(apis, src, done) {
-  const first = src?.models?.[0] ?? {};
-  const id = h("input", { value: src?.id ?? "", placeholder: "如 ollama、my-gateway", disabled: !!src });
-  const name = h("input", { value: src?.name ?? "", placeholder: "显示名称，留空用 id" });
-  const baseUrl = h("input", { value: src?.baseUrl ?? "", placeholder: "如 http://localhost:11434/v1" });
-  const apiSel = h("select", {}, apis.map((a) => h("option", { value: a, selected: a === (src?.api || "openai-completions") }, PI_API_LABEL[a] ?? a)));
-  const key = h("input", { type: "password", autocomplete: "off", placeholder: src?.hasKey ? "留空沿用已保存的" : "本地服务不用填" });
-  const clearKey = h("input", { type: "checkbox" });
-  const models = h("textarea", { rows: 4, placeholder: "一行一个模型 id，如 qwen2.5-coder:7b" }, (src?.models ?? []).map((m) => m.id).join("\n"));
-  const reasoning = h("input", { type: "checkbox", checked: !!first.reasoning });
-  const image = h("input", { type: "checkbox", checked: (first.input ?? []).includes("image") });
-  const ctx = h("input", { type: "number", min: 1024, step: 1024, value: first.contextWindow ?? "", placeholder: "128000" });
-  const discover = h("button", { class: "btn small", onclick: async () => {
-    discover.disabled = true;
-    try {
-      const r = await api("/api/agents/pi/custom-discover", { method: "POST", body: { baseUrl: baseUrl.value, api: apiSel.value, apiKey: key.value, ...(src ? { id: src.id } : {}) } });
-      if (!r.models.length) toast("服务没有返回模型");
-      else {
-        models.value = r.models.join("\n");
-        toast(`读到 ${r.models.length} 个模型，删掉不要的再保存`);
-      }
-    } catch (err) {
-      toast(err.message, 6000);
-    }
-    discover.disabled = false;
-  } }, "从服务读取模型列表");
-  const save = h("button", { class: "btn small primary", onclick: async () => {
-    const ids = models.value.split(/\n+/).map((x) => x.trim()).filter(Boolean);
-    const contextWindow = Number(ctx.value) || undefined;
-    const body = {
-      name: name.value.trim(),
-      baseUrl: baseUrl.value.trim(),
-      api: apiSel.value,
-      models: ids.map((m) => ({ id: m, reasoning: reasoning.checked, image: image.checked, ...(contextWindow ? { contextWindow } : {}) })),
-      ...(key.value.trim() ? { apiKey: key.value.trim() } : clearKey.checked || !src ? { apiKey: "" } : {}),
-    };
-    save.disabled = true;
-    try {
-      await api(`/api/agents/pi/custom/${encodeURIComponent(src?.id ?? id.value.trim())}`, { method: "PUT", body });
-      toast("已保存。刷新设置页后可以在默认模型里选");
-      done();
-    } catch (err) {
-      toast(`保存失败：${err.message}`, 6000);
-      save.disabled = false;
-    }
-  } }, "保存");
-  return h("div", { class: "health-fix" },
-    h("div", { class: "row-fields" }, field("id", id, src ? "建好后不能改" : "小写字母、数字和 -"), field("名称", name)),
-    field("地址（baseUrl）", baseUrl),
-    field("接口类型", apiSel),
-    field("API Key", key, "只存在服务器上，不会再显示"),
-    src?.hasKey ? h("label", { class: "check-item" }, clearKey, "清除已保存的 Key") : null,
-    field("模型", models),
-    h("div", { class: "row" }, discover),
-    h("div", { class: "row" }, h("label", { class: "check" }, reasoning, "支持思考"), h("label", { class: "check" }, image, "支持图片"), field("上下文长度（token）", ctx)),
-    h("div", { class: "row" }, save, h("button", { class: "btn small", onclick: done }, "取消")));
 }
 
 const OMP_YAML_TEMPLATES = {
@@ -861,7 +799,6 @@ function ompModelsSection(onSaved) {
       return;
     }
     const providers = Array.isArray(data.providers) ? data.providers : [];
-    const apis = Array.isArray(data.apis) ? data.apis : Object.keys(PI_API_LABEL);
     const rows = providers.map((p) => {
       const del = h("button", {
         type: "button",
@@ -889,7 +826,7 @@ function ompModelsSection(onSaved) {
       const edit = h("button", {
         type: "button",
         class: "btn small",
-        onclick: () => fill(formSlot, ompProviderForm(apis, p, (next) => {
+        onclick: () => fill(formSlot, providerForm("omp", data, p, (next) => {
           data = next;
           yamlDraft = data.raw ?? "";
           yamlDirty = false;
@@ -909,7 +846,7 @@ function ompModelsSection(onSaved) {
     const add = h("button", {
       type: "button",
       class: "btn small",
-      onclick: () => fill(formSlot, ompProviderForm(apis, null, (next) => {
+      onclick: () => fill(formSlot, providerForm("omp", data, null, (next) => {
         data = next;
         yamlDraft = data.raw ?? "";
         yamlDirty = false;
@@ -1005,93 +942,6 @@ function ompModelsSection(onSaved) {
 
   void load();
   return { el: box, reload: load };
-}
-
-function ompProviderForm(apis, src, onSaved, onCancel) {
-  const first = src?.models?.[0] ?? {};
-  const apiChoices = src?.api && !apis.includes(src.api) ? [src.api, ...apis] : apis;
-  const id = h("input", { value: src?.id ?? "", placeholder: "如 cpa-openai、my-gateway", disabled: !!src });
-  const name = h("input", { value: src && src.name !== src.id ? src.name : "", placeholder: "显示名称，留空用 ID" });
-  const baseUrl = h("input", { value: src?.baseUrl ?? "", placeholder: "如 https://api.openai.com/v1" });
-  const apiSel = h("select", {}, apiChoices.map((a) => h("option", { value: a, selected: a === (src?.api || "openai-completions") }, PI_API_LABEL[a] ?? a)));
-  const key = h("input", { type: "password", autocomplete: "off", placeholder: src?.hasKey ? "留空沿用已保存的 Key" : "可选；本地服务可留空" });
-  const clearKey = h("input", { type: "checkbox" });
-  const models = h("textarea", { rows: 4, placeholder: "一行一个模型 id，如 gpt-5.4" }, (src?.models ?? []).map((m) => m.id).join("\n"));
-  const reasoning = h("input", { type: "checkbox", checked: src ? !!first.reasoning : true });
-  const image = h("input", { type: "checkbox", checked: src ? (first.input ?? []).includes("image") : true });
-  const ctx = h("input", { type: "number", min: 1024, step: 1024, value: first.contextWindow ?? "", placeholder: "200000" });
-  const maxOut = h("input", { type: "number", min: 256, step: 256, value: first.maxTokens ?? "", placeholder: "65536" });
-  const discover = h("button", {
-    type: "button",
-    class: "btn small",
-    onclick: async () => {
-      discover.disabled = true;
-      try {
-        const r = await api("/api/agents/omp/models-config/discover", {
-          method: "POST",
-          body: { baseUrl: baseUrl.value, api: apiSel.value, apiKey: key.value, ...(src ? { id: src.id } : {}) },
-        });
-        if (!r.models.length) toast("服务没有返回模型");
-        else {
-          models.value = r.models.join("\n");
-          toast(`读到 ${r.models.length} 个模型，删掉不要的再保存`);
-        }
-      } catch (err) {
-        toast(err.message, 6000);
-      }
-      discover.disabled = false;
-    },
-  }, "从服务读取模型列表");
-  const save = h("button", {
-    type: "button",
-    class: "btn small primary",
-    onclick: async () => {
-      const targetId = src?.id ?? id.value.trim();
-      if (!targetId) {
-        toast("请填写服务商 ID");
-        return;
-      }
-      const ids = models.value.split(/\n+/).map((x) => x.trim()).filter(Boolean);
-      const contextWindow = Number(ctx.value) || undefined;
-      const maxTokens = Number(maxOut.value) || undefined;
-      const body = {
-        name: name.value.trim(),
-        baseUrl: baseUrl.value.trim(),
-        api: apiSel.value,
-        models: ids.map((m) => ({
-          id: m,
-          reasoning: reasoning.checked,
-          image: image.checked,
-          ...(contextWindow ? { contextWindow } : {}),
-          ...(maxTokens ? { maxTokens } : {}),
-        })),
-        ...(key.value.trim() ? { apiKey: key.value.trim() } : clearKey.checked || !src ? { apiKey: "" } : {}),
-      };
-      save.disabled = true;
-      try {
-        const next = await api(`/api/agents/omp/models-config/providers/${encodeURIComponent(targetId)}`, { method: "PUT", body });
-        toast("已保存到 models.yml");
-        onSaved(next);
-      } catch (err) {
-        toast(`保存失败：${err.message}`, 6000);
-        save.disabled = false;
-      }
-    },
-  }, "保存服务商");
-  return h("div", { class: "omp-form-card" },
-    h("div", { class: "row-fields" }, field("服务商 ID", id, src ? "建好后不能改" : "字母、数字、.、_ 和 -"), field("显示名称", name)),
-    field("地址（baseUrl）", baseUrl),
-    field("接口类型（api）", apiSel),
-    field("API Key", key, "表单模式不回显已保存的 Key；需查看原文可切到 YAML 模式"),
-    src?.hasKey ? h("label", { class: "check-item" }, clearKey, "清除已保存的 Key") : null,
-    field("模型列表", models),
-    h("div", { class: "row" }, discover),
-    h("div", { class: "row omp-cap-row" },
-      h("label", { class: "check" }, reasoning, "支持思考"),
-      h("label", { class: "check" }, image, "支持图片"),
-      field("上下文长度", ctx),
-      field("最大输出", maxOut)),
-    h("div", { class: "row" }, save, h("button", { type: "button", class: "btn small", onclick: onCancel }, "取消")));
 }
 
 /**

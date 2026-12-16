@@ -1806,13 +1806,13 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/agents/omp/models-config/discover" && method === "POST") {
     const body = await readJsonBody<{ baseUrl?: unknown; api?: unknown; apiKey?: unknown; id?: unknown }>(req);
     try {
-      const models = await discoverOmpModels(
+      const result = await discoverOmpModels(
         String(body.baseUrl ?? ""),
         String(body.api ?? ""),
         typeof body.apiKey === "string" ? body.apiKey : undefined,
         typeof body.id === "string" ? body.id : undefined,
       );
-      sendJson(res, 200, { models });
+      sendJson(res, 200, result);
     } catch (err) {
       throw new HttpError(400, `读不到模型列表：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1904,8 +1904,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/agents/pi/custom-discover" && method === "POST") {
     const body = await readJsonBody<{ baseUrl?: unknown; api?: unknown; apiKey?: unknown; id?: unknown }>(req);
     try {
-      const models = await piDiscoverModels(String(body.baseUrl ?? ""), String(body.api ?? ""), typeof body.apiKey === "string" ? body.apiKey : undefined, typeof body.id === "string" ? body.id : undefined);
-      sendJson(res, 200, { models });
+      const result = await piDiscoverModels(String(body.baseUrl ?? ""), String(body.api ?? ""), typeof body.apiKey === "string" ? body.apiKey : undefined, typeof body.id === "string" ? body.id : undefined);
+      sendJson(res, 200, result);
     } catch (err) {
       throw new HttpError(400, `读不到模型列表：${err instanceof Error ? err.message : String(err)}`);
     }

@@ -658,26 +658,101 @@ body:has(.settings) > :is(.overlay, .menu) {
   background: var(--fg);
   color: var(--bg);
 }
-.omp-form-card {
+/* Pi / OMP 自定义服务商 */
+.provider-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 10px;
+  gap: 14px;
+  padding: 16px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg);
+  font-size: 14px;
+  container-type: inline-size;
 }
-.omp-form-card .row-fields {
+.provider-form .grow, .pm-picker .grow { flex: 1; }
+.pm-title { font-size: 16px; }
+.pm-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
-.omp-cap-row {
-  flex-wrap: wrap;
-  gap: 10px 14px;
+.pm-fields .field { min-width: 0; }
+.pm-fields .field select { height: 42px; line-height: normal; }
+.pm-toolbar { padding-top: 14px; border-top: 1px solid var(--border); }
+.pm-count, .pm-caps span {
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 12px;
 }
-.omp-cap-row .field {
-  flex: 1 1 130px;
+.pm-count { border-radius: 12px; }
+.provider-form .btn.small, .pm-picker .btn.small { min-height: 32px; }
+.provider-form .btn.small svg { width: 15px; height: 15px; }
+.pm-table, .pm-candidates {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overscroll-behavior: contain;
+}
+.pm-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 94px 80px 80px 68px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.pm-row + .pm-row, .pm-choice + .pm-choice { border-top: 1px solid var(--border); }
+.pm-row:hover, .pm-choice:hover { background: var(--bg-side); }
+.pm-head, .pm-head:hover {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 12px;
+}
+.pm-head span:last-child { text-align: center; }
+.pm-id, .pm-choice span { overflow-wrap: anywhere; }
+.pm-id small { display: block; margin-top: 2px; }
+.pm-actions, .pm-caps { display: flex; gap: 4px; }
+.pm-actions .icon-btn { width: 32px; height: 32px; }
+.pm-actions .icon-btn:last-child:hover { color: var(--danger); }
+.pm-actions svg { width: 16px; height: 16px; }
+.pm-empty { padding: 28px 10px; text-align: center; color: var(--fg-soft); font-size: 13px; }
+.pm-picker { max-width: 640px; font-size: 14px; }
+.pm-search { position: relative; }
+.pm-search svg { position: absolute; top: calc(50% - 9px); left: 12px; width: 18px; height: 18px; color: var(--fg-soft); }
+.pm-picker .pm-search input { padding-left: 38px; }
+.pm-candidates { min-height: 96px; }
+.pm-candidates > .btn { display: block; margin: 10px auto; }
+.pm-choice { display: flex; gap: 10px; align-items: center; cursor: pointer; min-height: 44px; padding: 9px 12px; }
+.pm-choice:has(:checked:not(:disabled)) { background: var(--bg-soft); font-weight: 600; }
+.pm-choice:has(:disabled) { color: var(--fg-soft); cursor: default; }
+.pm-choice small { margin-left: auto; white-space: nowrap; }
+.pm-picker .modal-foot { align-items: center; flex-wrap: wrap; }
+.pm-summary { margin-right: auto; font-size: 13px; }
+@container (max-width: 600px) {
+  .pm-table { max-height: 420px; }
+  .pm-row { grid-template-columns: 18px minmax(0, 1fr) minmax(0, 1fr) 68px; gap: 8px; }
+  .pm-id { grid-column: 2 / 4; }
+  .pm-actions { grid-area: 1 / 4; }
+  .pm-caps { grid-column: 2 / -1; }
+  .pm-row [data-label] { grid-column: span 2; color: var(--fg-soft); font-size: 12px; }
+  .pm-row [data-label="最大输出"] { text-align: right; }
+  .pm-row [data-label]::before { content: attr(data-label) " "; }
+  .pm-head span:not(:first-of-type) { display: none; }
+  .provider-form .pm-toolbar .grow { flex-basis: 50%; }
+}
+@container (max-width: 440px) {
+  .pm-fields { grid-template-columns: minmax(0, 1fr); }
+  .pm-toolbar .btn.small { flex: auto; padding-inline: 5px; }
+  .pm-toolbar .btn.small:last-child { flex-basis: 100%; }
+  .provider-form .row small { width: 100%; }
 }
 .omp-yaml-tools {
   flex-wrap: wrap;
