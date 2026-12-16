@@ -1803,6 +1803,52 @@ test("回复中的连续 Markdown 图片组成相册，正文与链接保留各�
   assert.equal(await page.getByRole("link", { name: "有链接的图片" }).getAttribute("href"), "https://example.org/");
 });
 
+test("频道发送纯图片附件：多图封面不塌缩，桌面和窄屏都在气泡上方靠右显示", async t => {
+  const page = await fixture(t, { width: 1280, height: 840 }, { drafts: true });
+  const channel = { id: "album", name: "图片测试", bots: [], userCount: 1 };
+  const names = ["first.png", "second.png"];
+  const attachments = names.map(name => ({ kind: "image", name, path: `/tmp/${name}` }));
+  const text = "请对比一下这两张图片";
+  await page.route("**/api/channels/album", route => route.fulfill({ json: { channel, messages: [], pending: [] } }));
+  await page.route("**/api/channels/album/upload?*", route => {
+    const name = new URL(route.request().url()).searchParams.get("name");
+    return route.fulfill({ json: { id: name, name, kind: "image" } });
+  });
+  await page.route("**/api/channels/album/messages", route => route.fulfill({ json: {} }));
+  await page.route("**/api/file?*", route => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"/>',
+  }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("album"));
+  await page.locator(".ch-composer input[type=file]").setInputFiles(names.map(name =>
+    ({ name, mimeType: "image/png", buffer: Buffer.from("image") })));
+  await page.waitForFunction(() => document.querySelectorAll(".ch-composer .chip-img:not(.uploading)").length === 2);
+  await page.locator(".ch-composer textarea").fill(text);
+  const posted = page.waitForRequest("**/api/channels/album/messages");
+  await page.locator(".ch-composer .send-btn").click();
+  assert.deepEqual((await posted).postDataJSON().uploads, names);
+  await page.evaluate(async message => (await import("/views/channels.js")).onChannelWsEvent({
+    t: "ch-msg", channelId: "album", message,
+  }), { id: "mine", seq: 1, authorKind: "user", authorId: "u1", authorName: "我",
+    status: "completed", createdAt: Date.now(), text, attachments });
+  const group = page.locator('.ch-msg-user[data-msg-id="mine"]');
+  const cover = group.locator(".photo-cover");
+  await cover.waitFor({ state: "attached" });
+  assert.equal(await cover.locator(".photo-print").count(), 2);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 840 });
+    const bounds = await group.evaluate(el => {
+      const card = el.querySelector(".photo-cover").getBoundingClientRect();
+      const bubble = el.querySelector(".msg-user").getBoundingClientRect();
+      return { width: card.width, height: card.height, max: el.clientWidth * 0.85,
+        offset: card.right - bubble.right, gap: bubble.top - card.bottom };
+    });
+    assert.ok(Math.abs(bounds.width - Math.min(bounds.max, 354)) < 1, `${width}px 屏幕相册宽度 ${bounds.width}`);
+    assert.ok(bounds.height > 100 && Math.abs(bounds.offset) < 1 && bounds.gap >= 0);
+  }
+  await cover.click();
+  assert.equal(await page.locator(".photo-count").textContent(), "1 / 2");
+});
+
 test("多图附件堆叠，打开后能切换并下载当前图片", async (t) => {
   const page = await fixture(t, { width: 390, height: 844 });
   await page.route("**/api/file?*", (route) => route.fulfill({

@@ -1,4 +1,5 @@
-.photo-album { width: min(100%, 354px); min-width: 0; margin: 12px 0; }
+/* 附件行会按内容收窄，绝对定位的照片无法撑开它。先给相册固有宽度，再限制到可用空间。 */
+.photo-album { width: 354px; max-width: 100%; min-width: 0; margin: 12px 0; }
 .photo-cover {
   position: relative;
   display: block;
