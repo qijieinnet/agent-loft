@@ -131,7 +131,43 @@ export function revokeConversationToolAllow(convKey: string, toolKey: string): b
   return true;
 }
 
+// 频道授权只存在内存中。会话进程、Bot、话题、发起人都必须一致。
+// 创建者代审时 actorId 仍是实际外部发起人，不能用审批者的身份查授权。
+export type ChannelApprovalScope = {
+  taskId: string;
+  actorId: string;
+  approverId: string;
+  personal: boolean;
+};
+type ChannelGrant = {
+  owner: number;
+  by: string;
+  decision: "allow-task" | "allow-actor-session";
+  taskId?: string;
+};
+const channelGrants = new Map<string, Map<string, ChannelGrant>>();
+
+export function grantChannelApproval(key: string, scope: ChannelApprovalScope, owner: number, decision: ChannelGrant["decision"], by: string): void {
+  const grants = channelGrants.get(key) ?? new Map<string, ChannelGrant>();
+  grants.set(scope.actorId, { owner, by, decision, taskId: decision === "allow-task" ? scope.taskId : undefined });
+  channelGrants.set(key, grants);
+}
+
+export function matchingChannelGrant(key: string, scope: ChannelApprovalScope, owner: number): ChannelGrant | undefined {
+  const grant = channelGrants.get(key)?.get(scope.actorId);
+  if (!grant || grant.owner !== owner) return;
+  if (grant.decision === "allow-task" ? grant.taskId === scope.taskId : scope.personal) return grant;
+}
+
+export function endChannelTaskGrant(key: string, taskId: string): void {
+  const grants = channelGrants.get(key);
+  if (!grants) return;
+  for (const [actorId, grant] of grants) if (grant.taskId === taskId) grants.delete(actorId);
+  if (!grants.size) channelGrants.delete(key);
+}
+
 export function clearConversationToolAllows(convKey: string): void {
+  channelGrants.delete(convKey);
   if (convAllows.delete(convKey)) {
     approvalPolicyEvents.emit("changed", convKey);
   }

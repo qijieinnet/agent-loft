@@ -291,7 +291,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const cards = async (cookie: string) => (await (await req("GET", `/api/channels/${channel.id}`, undefined, cookie)).json() as { pending: {id: string}[] }).pending;
   assert.equal((await cards(memberCookie)).length, 0);
   assert.equal((await cards(adminCookie))[0]?.id, card.id);
-  const decide = async (cookie: string, op: string) => {
+  const decide = async (cookie: string, op: string, id = card.id, decision = "deny") => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: base, headers: { Cookie: cookie } });
     try {
       await once(ws, "message");
@@ -299,7 +299,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
         const m = JSON.parse(raw.toString());
         if (m.t === "ack" && m.rid === "check") resolve(m.ok);
       }));
-      ws.send(JSON.stringify({ t: "ix", rid: "check", op, id: card.id, decision: "deny" }));
+      ws.send(JSON.stringify({ t: "ix", rid: "check", op, id, decision }));
       return await answer;
     } finally { ws.terminate(); }
   };
@@ -308,6 +308,13 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.ok(interactions.isPending(card.id));
   assert.equal(await decide(adminCookie, "decide"), true);
   assert.equal((await approval).settlement, "deny");
+  const regular = { kind: "approval" as const, title: "运行命令", detail: "ls", scopedApproval: true };
+  const scoped = interactions.create(chBotConvKey, regular, 10000, 33);
+  const scopedId = interactions.listPending(chBotConvKey)[0]!.id;
+  assert.equal(await decide(memberCookie, "decide", scopedId, "allow-actor-session"), false);
+  assert.equal(await decide(adminCookie, "decide", scopedId, "allow-actor-session"), true);
+  assert.equal((await scoped).settlement, "allow-once");
+  assert.equal((await interactions.create(chBotConvKey, regular, 10000, 33)).settlement, "allow-once");
   assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true })).status, 400);
   assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true, confirm: channel.id }, memberCookie)).status, 400);
   assert.equal((await req("POST", `/api/conversations/${encodeURIComponent(chBotConvKey)}/action`, { action: "stop" }, memberCookie)).status, 403);

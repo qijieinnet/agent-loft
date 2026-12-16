@@ -237,6 +237,7 @@ export class DshSession implements AgentSession {
       kind: "approval",
       title: `需要授权：${name}`,
       detail: describePermission(name, input),
+      scopedApproval: !this.opts.plan && allow?.kind === "allow_once",
       ...(!this.opts.noSessionGrant ? { allowSession: true } : {}),
     });
     const s = settle(outcome);

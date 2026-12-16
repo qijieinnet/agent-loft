@@ -615,7 +615,8 @@ function onInteractionSettled(ix: Interaction): void {
   const conv = getConversation(ix.convKey);
   if (!conv?.botId) return;
   const st = ix.settled.settlement;
-  const allowed = st === "allow-once" || st === "allow-always" || st === "allow-session" || st === "allow-tool-session";
+  const allowed = st === "allow-once" || st === "allow-always" || st === "allow-session" ||
+    st === "allow-tool-session" || st === "allow-task" || st === "allow-actor-session";
   const riskTag = ix.spec.highRisk && ix.spec.riskLabel ? `[${ix.spec.riskLabel}] ` : "";
   recordBotActivity({
     botId: conv.botId,

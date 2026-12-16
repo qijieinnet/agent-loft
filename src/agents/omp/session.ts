@@ -351,6 +351,7 @@ export class OmpSession implements AgentSession {
         kind: "approval",
         title: req.toolCall.title || "OMP 请求授权",
         detail,
+        scopedApproval: true,
         allowSession: !this.opts.noSessionGrant,
       });
       if (

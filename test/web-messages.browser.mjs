@@ -231,7 +231,7 @@ test("跨会话授权：频道请求打开所属频道，普通成员看不到�
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
   await mockInteractions(page);
   const channel = { id: "ch_test", name: "协作", bots: [{ botId: "b1", name: "成员一", convKey: "ch:ch_test:b1" }] };
-  const ix = approval("运行工具", channel.bots[0].convKey, { alwaysGlobal: true, alwaysLabel: "始终允许" });
+  const ix = approval("运行工具", channel.bots[0].convKey, { alwaysGlobal: true, alwaysLabel: "始终允许", allowTask: true, allowActorSession: true });
   await page.route("**/api/channels/ch_test", route => route.fulfill({ json: { channel, messages: [], pending: [ix] } }));
   await page.evaluate(({ channel, ix }) => {
     window.S.user.role = "member";
@@ -245,6 +245,11 @@ test("跨会话授权：频道请求打开所属频道，普通成员看不到�
   await page.locator(".ch-ix-wrap .ix-card").waitFor();
   assert.equal(await tray.isVisible(), false);
   assert.equal(await page.evaluate(() => window.S.view), "channel");
+  const buttons = page.locator(".ch-ix-wrap .ix-buttons button");
+  assert.deepEqual(await buttons.allTextContents(), ["允许一次", "本次任务全部允许", "我的本会话全部允许", "拒绝"]);
+  assert.ok(await buttons.evaluateAll(els => els.every(el => el.getBoundingClientRect().right <= innerWidth)));
+  await buttons.nth(2).click();
+  assert.equal(await page.evaluate(() => window.sent.at(-1).decision), "allow-actor-session");
 });
 
 test("普通会话草稿保存选区，重载和上传回调只更新原会话", { timeout: 60000 }, async (t) => {

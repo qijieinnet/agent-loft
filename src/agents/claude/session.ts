@@ -617,6 +617,7 @@ export class ClaudeSession implements AgentSession {
       title: `需要授权：${toolName}`,
       detail: describeToolCall(toolName, input),
       ...(rememberable ? { alwaysLabel: alwaysLabelOf(toolName, signature), alwaysGlobal: true } : {}),
+      scopedApproval: sessionable && !this.opts.plan,
       ...(sessionable && !this.opts.noSessionGrant ? { allowSession: true } : {}),
     });
     if (outcome.settlement === "allow-always" && rememberable) rememberAlways(signature);

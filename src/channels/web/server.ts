@@ -749,7 +749,7 @@ function handleClientMessage(client: Client, raw: string): void {
             if (msg.decision === "allow-always" && target.spec.kind === "approval" && target.spec.alwaysGlobal && !isAdmin(user)) {
               return ack(false, { error: GLOBAL_ALWAYS_DENIED });
             }
-            ok = !!interactions.decide(id, String(msg.decision) as Settlement, BY);
+            ok = !!interactions.decide(id, String(msg.decision) as Settlement, BY, user.id);
             break;
           case "select":
             ok = !!interactions.select(id, Number(msg.q), Number(msg.o), msg.v !== false, BY);

@@ -5,6 +5,8 @@
 //   - Hub 事件桥接：把底层各 Bot Conversation 的流式输出、思考步骤、结果、报错与审批卡实时映射回统一频道时间线；
 //   - 频道内协作执行：channel_assign / channel_transfer / channel_reply / send_to_channel / 频道定时任务执行与上下文压缩。
 import crypto from "node:crypto";
+import { endChannelTaskGrant, type ChannelApprovalScope } from "./approval-policy.js";
+import { linkedUser } from "./feishu-links.js";
 import { conflictKey, resourceKey } from "./channel-resources.js";
 import {
   advanceChannelBotCursor,
@@ -59,7 +61,11 @@ type RunWaiter = {
   timer?: NodeJS.Timeout;
 };
 
+// 只从真人消息入口传入，系统任务和跨对话转发不能用频道创建者的个人授权。
+type ApprovalOrigin = { feishu?: { botId: string; chatId: string; openId: string } };
+
 type ActiveRun = {
+  approvalOrigin?: ApprovalOrigin;
   actorId?: string;
   userMessageId?: string;
   topicId?: string;
@@ -426,6 +432,7 @@ async function dispatchToChannelBot(params: {
   actorId?: string;
   topicId?: string;
   resources?: string[];
+  approvalOrigin?: ApprovalOrigin;
   callerConvKey?: string;
   chain?: string[];
   depth?: number;
@@ -450,7 +457,9 @@ async function dispatchToChannelBot(params: {
   } = params;
   const member = getChannelBot(channel.id, botId);
   const topicId = params.topicId ?? collaborationNotice?.topicId;
-  const actorId = params.actorId ?? (callerConvKey ? activeRuns.get(callerConvKey)?.actorId : undefined);
+  const caller = callerConvKey ? activeRuns.get(callerConvKey) : undefined;
+  const actorId = params.actorId ?? caller?.actorId;
+  const approvalOrigin = params.approvalOrigin ?? caller?.approvalOrigin;
   const bot = getBot(botId);
   if (!member || !bot || bot.archivedAt) {
     throw new Error(`频道成员 Bot（${botId}）不可用`);
@@ -563,7 +572,7 @@ async function dispatchToChannelBot(params: {
       botId: latestBot.id,
       convKey: cb.convKey,
       messageId: placeholder.id,
-      userMessageId, actorId, topicId,
+      userMessageId, actorId, topicId, approvalOrigin,
       delegated: originChannel === "bot-delegate",
       ...(task ? { taskId: task.id, rootTaskId: task.rootTaskId } : {}),
       chain,
@@ -656,6 +665,7 @@ function finalizeRun(
     justFinished.set(convKey, run);
     queueMicrotask(() => { if (justFinished.get(convKey) === run) justFinished.delete(convKey); });
   }
+  if (run.taskId) endChannelTaskGrant(convKey, run.taskId);
   activeRuns.delete(convKey);
 
   const cancelled = !!(outcome.cancelled || run.stopping);
@@ -719,6 +729,7 @@ export async function sendChannelMessage(params: {
   quoteText?: string;
   authorNameOverride?: string;
   externalActorId?: string;
+  feishuOrigin?: ApprovalOrigin["feishu"];
   mode?: "queue" | "topic" | "read" | "ask";
 }): Promise<{ userMessage: BotChannelMessage; dispatchedBotIds: string[]; taskIds: string[] }> {
   const { channelId, userId, attachments = [], targetBotIds, replyToId, authorNameOverride } = params;
@@ -831,6 +842,7 @@ export async function sendChannelMessage(params: {
       replyToId: userMessage.id,
       userMessageId: userMessage.id,
       actorId, topicId,
+      approvalOrigin: { feishu: params.feishuOrigin },
       chain: [botId],
       depth: 0,
       wait: false,
@@ -994,7 +1006,11 @@ function channelFollowUp(key: string, id: string, text: string): void {
   if (!grant || grant.run.convKey !== key || grant.run.stopping) return;
   const { channelId, botId, messageId } = grant.run;
   if (!getChannelBot(channelId, botId)) return;
-  void sendChannelMessage({ channelId, userId: grant.userId, text, targetBotIds: [botId], replyToId: messageId })
+  void sendChannelMessage({
+    channelId, userId: grant.userId, text, targetBotIds: [botId], replyToId: messageId,
+    externalActorId: grant.run.actorId?.startsWith("fs:") ? grant.run.actorId : undefined,
+    feishuOrigin: grant.run.approvalOrigin?.feishu,
+  })
     .catch(err => console.error("[bot-channels] 追问未发出", err));
 }
 
@@ -1577,6 +1593,30 @@ function onHubEvent(env: EventEnvelope): void {
   }
 }
 
+function channelApprovalScope(key: string): ChannelApprovalScope | undefined {
+  const run = activeRuns.get(key);
+  if (!run?.taskId || !run.actorId || run.stopping || !run.approvalOrigin || readOnlyTopic(key)) return;
+  const channel = getBotChannel(run.channelId);
+  if (!channel || channel.archivedAt) return;
+  const external = run.actorId.startsWith("fs:");
+  const approverId = external ? channel.owner : run.actorId;
+  if (!canAccessBotChannel(getUser(approverId), channel.id)) return;
+  const fs = run.approvalOrigin.feishu;
+  if (external && !channel.feishuChatId) return;
+  if (fs && (channel.feishuChatId !== fs.chatId || (channel.feishuBotId && channel.feishuBotId !== fs.botId)
+    || (!external && linkedUser(fs.botId, fs.openId)?.id !== run.actorId))) return;
+  return { taskId: run.taskId, actorId: run.actorId, approverId, personal: !external };
+}
+
+/** 只向发起本任务、仍绑定本人的飞书账号私发审批，不把命令详情广播到群。 */
+export function channelApprovalRecipient(ix: Interaction, botId: string): string | undefined {
+  const grant = interactionOwners.get(ix.id);
+  const fs = grant?.run.approvalOrigin?.feishu;
+  if (!grant || !fs || fs.botId !== botId || ix.spec.kind !== "approval" || ix.spec.detached
+    || !canHandleInteraction(grant.userId, ix) || !channelApprovalScope(ix.convKey)?.personal) return;
+  return fs.openId;
+}
+
 function bindInteraction(ix: Interaction): void {
   const run = activeRuns.get(ix.convKey) ?? (ix.spec.detached ? justFinished.get(ix.convKey) : undefined);
   if (!run) return;
@@ -1625,6 +1665,7 @@ export function startBotChannelOrchestrator(): void {
   hub.on("channelFollowUp", channelFollowUp);
   botChannelEvents.on("changed", pumpQueue);
   botChannelEvents.on("retire", retireSession);
+  interactions.channelScope = channelApprovalScope;
   interactions.prependListener("created", bindInteraction);
   interactions.on("created", onInteraction);
   interactions.on("updated", onInteraction);
@@ -1638,6 +1679,7 @@ export function stopBotChannelOrchestrator(): void {
   hub.off("channelFollowUp", channelFollowUp);
   botChannelEvents.off("changed", pumpQueue);
   botChannelEvents.off("retire", retireSession);
+  interactions.channelScope = undefined;
   interactions.off("created", bindInteraction);
   interactionOwners.clear();
   interactions.off("created", onInteraction);

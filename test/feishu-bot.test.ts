@@ -58,7 +58,8 @@ function fakeDriver(id: string): AgentDriver {
             events.onSessionId(`${id}-session`);
             events.onStep("tool", "🔧 做点什么");
             if (input.text.includes("授权")) {
-              const outcome = await host({ kind: "approval", title: "需要授权：Bash", detail: "rm -rf x", alwaysLabel: "总是允许" });
+              const outcome = await host({ kind: "approval", title: "需要授权：Bash",
+                detail: input.text.includes("频道授权测试") ? "git status" : "rm -rf x", scopedApproval: true, alwaysLabel: "总是允许" });
               outcomes.push(outcome);
             }
             let reply = `${id} 收到：${input.text}`;
@@ -716,6 +717,58 @@ test("飞书 /bot 选 Bot 与 1:1 专属绑定（boundBotId）权限隔离", { t
   } finally {
     bot.cfg.boundBotId = prevBound;
     saveConfig(original);
+  }
+});
+
+test("绑定群审批私发本人，核对原卡与当前绑定，未绑定成员不沿用创建者身份", async () => {
+  const { createUser } = await import("../src/core/users.js");
+  const { createLinkCode, redeemLinkCode, unlink } = await import("../src/core/feishu-links.js");
+  const { createBot } = await import("../src/core/bots.js");
+  const { createBotChannel, deleteBotChannel, getChannelBot } = await import("../src/core/bot-channels.js");
+  const { startBotChannelOrchestrator, stopBotChannelOrchestrator } = await import("../src/core/bot-channel-orchestrator.js");
+  const owner = createUser({ name: "fs-approval", password: "password-1", role: "admin" });
+  const member = createBot(owner.id, { engine: "codex", name: "群内测试" }, ["codex"]);
+  const channel = createBotChannel(owner.id, { name: "群审批", botIds: [member.id], feishuBotId: "b1", feishuChatId: "oc_approve" }, ["codex"]);
+  const key = getChannelBot(channel.id, member.id)!.convKey;
+  const allowed = bot.cfg.allowFrom;
+  bot.cfg.allowFrom = [...allowed, "ou_approved", "ou_unlinked"];
+  const bind = () => redeemLinkCode(createLinkCode(owner.id).code, "b1", "ou_approved");
+  startBotChannelOrchestrator();
+  try {
+    bind();
+    sent.length = 0;
+    await groupMessage("ou_approved", "频道授权测试", "oc_approve");
+    for (let i = 0; i < 100 && !sent.some(s => s.chatId === "ou_approved"); i++) await tick(20);
+    const card = sent.find(s => s.chatId === "ou_approved" && s.kind === "card")!;
+    assert.ok(card);
+    assert.match(cardText(card.body), /群审批.*群内测试/);
+    assert.ok(!sent.some(s => s.chatId === "oc_approve" && buttonValue(s.body, "允许一次")));
+    const value = buttonValue(card.body, "我的本会话全部允许");
+    assert.ok(value && buttonValue(card.body, "本次任务全部允许"));
+    const respond = (id: string, messageId = card.messageId) => (bot as any).handleCardAction({
+      token: "t" + ++cardToken, operator: { open_id: id }, context: { open_chat_id: "oc_dm", open_message_id: messageId },
+      action: { value: { ...value, u: id } },
+    });
+    assert.equal((await respond("ou_unlinked")).toast.type, "error");
+    assert.equal((await respond("ou_approved", "other")).toast.type, "error");
+    unlink("b1", "ou_approved");
+    assert.equal((await respond("ou_approved")).toast.type, "error");
+    bind();
+    assert.equal((await respond("ou_approved")).toast.type, "success");
+    await tick();
+    assert.equal(outcomes.at(-1)?.settlement, "allow-once");
+    await groupMessage("ou_unlinked", "频道授权测试", "oc_approve");
+    for (let i = 0; i < 100 && !interactions.listPending(key).length; i++) await tick(20);
+    const ix = interactions.listPending(key)[0]!;
+    assert.ok(ix.spec.kind === "approval" && ix.spec.allowTask && !ix.spec.allowActorSession);
+    assert.ok(!sent.some(s => s.chatId === "ou_unlinked" && buttonValue(s.body, "允许一次")));
+    assert.ok(interactions.decide(ix.id, "allow-task", "代审", owner.id));
+    await tick();
+  } finally {
+    bot.cfg.allowFrom = allowed;
+    unlink("b1", "ou_approved");
+    deleteBotChannel(owner.id, channel.id);
+    stopBotChannelOrchestrator();
   }
 });
 

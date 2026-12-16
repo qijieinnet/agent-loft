@@ -13,6 +13,9 @@ import { EventEmitter } from "node:events";
 import {
   allowToolForConversation,
   classifyApprovalRisk,
+  grantChannelApproval,
+  matchingChannelGrant,
+  type ChannelApprovalScope,
   deriveApprovalToolKey,
   isToolAllowedForConversation,
 } from "./approval-policy.js";
@@ -41,6 +44,7 @@ export type Interaction = {
 };
 
 type Entry = Interaction & {
+  scope?: ChannelApprovalScope;
   resolve: (outcome: InteractionOutcome) => void;
   timer: NodeJS.Timeout;
 };
@@ -52,6 +56,7 @@ export type InteractionEvents = {
 };
 
 class InteractionCenter extends EventEmitter<InteractionEvents> {
+  channelScope?: (key: string) => ChannelApprovalScope | undefined;
   private pending = new Map<string, Entry>();
   /** 已收束的留一小段时间，供渠道回调时给出准确的「已由 xx 处理」提示 */
   private recent = new Map<string, Interaction>();
@@ -60,10 +65,10 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     const id = `req_${crypto.randomBytes(4).toString("hex")}`;
     const now = Date.now();
     let spec: InteractionSpec = rawSpec;
+    let scope: ChannelApprovalScope | undefined;
 
     if (rawSpec.kind === "approval") {
-      // 多人频道或绑定外部飞书群的频道由多位发起人复用，单次授权不能扩展到下一位成员的任务；单人频道不受此限。
-      if (isMultiActorChannelConv(convKey)) rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
+      const shared = isMultiActorChannelConv(convKey);
       const risk = classifyApprovalRisk({ title: rawSpec.title, detail: rawSpec.detail });
       const category = rawSpec.riskCategory ?? risk.category;
       const riskLabel = rawSpec.riskLabel ?? risk.label;
@@ -71,12 +76,23 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       const toolKey = deriveApprovalToolKey(rawSpec.title, rawSpec.toolKey);
       // 资金/凭据类高风险动作绝不放开「本会话全部允许」或「同类临时放行」，每次必须确认
       const strictPerAction = category === "payment" || category === "credential";
+      // 共享引擎不能记住任何人的授权。只有驱动明确标明可放行的普通操作才能复用。
+      const channelEngine = convKey.startsWith("ch:") && owner !== undefined;
+      if (channelEngine && rawSpec.scopedApproval && !rawSpec.detached && !rawSpec.allowLabel &&
+        !rawSpec.denyLabel && !highRisk && !risk.highRisk && category === "normal") {
+        scope = this.channelScope?.(convKey);
+      }
+      if (shared || (channelEngine && !scope)) {
+        rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
+      }
       const allowToolSession =
         rawSpec.allowToolSession !== undefined
           ? rawSpec.allowToolSession && !!toolKey && !strictPerAction
           : !!toolKey && !rawSpec.detached && !rawSpec.allowLabel && !strictPerAction;
       spec = {
         ...rawSpec,
+        allowTask: shared && !!scope,
+        allowActorSession: shared && !!scope?.personal,
         riskCategory: category,
         riskLabel,
         highRisk,
@@ -85,26 +101,24 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
         ...(strictPerAction ? { allowSession: false } : {}),
       };
 
-      // 命中本会话已批准的同类工具放行规则：立即自动放行（仍触发 settled 事件写审计账本）
-      if (allowToolSession && toolKey) {
-        const granted = isToolAllowedForConversation(convKey, toolKey);
-        if (granted && (!highRisk || granted.category === category)) {
-          const autoView: Interaction = {
-            id,
-            convKey,
-            spec,
-            createdAt: now,
-            expiresAt: now,
-            selections: [],
-            freeText: {},
-            settled: { settlement: "allow-tool-session", by: `${granted.by}（本会话已放行）`, at: now },
-            ...(owner !== undefined ? { owner } : {}),
-          };
-          this.recent.set(id, autoView);
-          if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
-          this.emit("settled", autoView);
-          return Promise.resolve({ settlement: "allow-once", answers: {} });
-        }
+      // 单人频道的会话授权也由 Loft 兑现，之后加人或绑定群时可立即清除。
+      const scoped = scope && owner !== undefined ? matchingChannelGrant(convKey, scope, owner) : undefined;
+      const tool = allowToolSession && toolKey ? isToolAllowedForConversation(convKey, toolKey) : undefined;
+      const granted = scoped ?? (tool && (!highRisk || tool.category === category) ? tool : undefined);
+      if (granted) {
+        const autoView: Interaction = {
+          id, convKey, spec, createdAt: now, expiresAt: now, selections: [], freeText: {},
+          settled: {
+            settlement: scoped?.decision ?? "allow-tool-session",
+            by: granted.by + (scoped?.decision === "allow-task" ? "（本次任务已放行）" : "（本会话已放行）"),
+            at: now,
+          },
+          ...(owner !== undefined ? { owner } : {}),
+        };
+        this.recent.set(id, autoView);
+        if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
+        this.emit("settled", autoView);
+        return Promise.resolve({ settlement: "allow-once", answers: {} });
       }
     }
 
@@ -123,6 +137,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       selections: spec.kind === "question" ? spec.questions.map(() => []) : [],
       freeText: {},
       ...(owner !== undefined ? { owner } : {}),
+      scope,
       resolve,
       timer,
     };
@@ -148,11 +163,32 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   }
 
   /** 审批决定。返回 undefined 表示请求已不在（超时、已处理、或进程重启过）。 */
-  decide(id: string, decision: Settlement, by: string): Interaction | undefined {
+  decide(id: string, decision: Settlement, by: string, userId?: string): Interaction | undefined {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
     // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡、多人/外部共享频道）就不认：不能靠手打 /approve 绕过去
-    if (isMultiActorChannelConv(entry.convKey) && decision !== "allow-once" && decision !== "deny") return undefined;
+    const shared = isMultiActorChannelConv(entry.convKey);
+    if (entry.convKey.startsWith("ch:") && decision === "allow-always" && !entry.spec.alwaysLabel) return undefined;
+    const scoped = decision === "allow-task" || decision === "allow-actor-session";
+    const soloSession = !shared && entry.scope && (decision === "allow-session" && entry.spec.allowSession ||
+      decision === "allow-always" && entry.spec.alwaysLabel && !entry.spec.alwaysGlobal);
+    if (scoped || soloSession) {
+      const current = this.channelScope?.(entry.convKey);
+      if (!entry.scope || !current || entry.owner === undefined || current.approverId !== userId ||
+        current.taskId !== entry.scope.taskId || current.actorId !== entry.scope.actorId) return undefined;
+      if (decision === "allow-task" && (!shared || !entry.spec.allowTask)) return undefined;
+      if (decision === "allow-actor-session" && (!shared || !entry.spec.allowActorSession)) return undefined;
+      if (decision !== "allow-task" && !current.personal) return undefined;
+      const grant = decision === "allow-task" ? decision : "allow-actor-session";
+      grantChannelApproval(entry.convKey, current, entry.owner, grant, by);
+      const settled = this.settle(id, grant, by);
+      for (const other of [...this.pending.values()]) {
+        if (other.convKey === entry.convKey && other.owner === entry.owner && other.scope?.taskId === current.taskId &&
+          other.scope.actorId === current.actorId) this.settle(other.id, grant, by);
+      }
+      return settled;
+    }
+    if (shared && decision !== "allow-once" && decision !== "deny") return undefined;
     if (decision === "allow-session" && !entry.spec.allowSession) return undefined;
     if (decision === "allow-tool-session" && (!entry.spec.allowToolSession || !entry.spec.toolKey)) return undefined;
     if (decision === "allow-tool-session" && entry.spec.toolKey) {
@@ -293,8 +329,9 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     const view = publicView(entry);
     this.recent.set(id, view);
     if (this.recent.size > 200) this.recent.delete(this.recent.keys().next().value!);
-    // allow-tool-session 对底层引擎按单次放行兑现，避免触发底层粗粒度「本会话全放行」导致无法按工具收回
-    const driverSettlement: Settlement = settlement === "allow-tool-session" ? "allow-once" : settlement;
+    // 限范围授权永远只向引擎返回单次放行，避免 Codex 等把权限记到共享 thread。
+    const driverSettlement: Settlement = settlement === "allow-tool-session" || settlement === "allow-task" ||
+      settlement === "allow-actor-session" ? "allow-once" : settlement;
     entry.resolve({ settlement: driverSettlement, answers: answersOf(entry),
       ...(entry.convKey.startsWith("ch:") && isDetached(entry) ? { followUpId: id } : {}) });
     this.emit("settled", view);
@@ -360,6 +397,8 @@ export const SETTLEMENT_LABEL: Record<Settlement, string> = {
   "allow-once": "已允许（本次）",
   "allow-always": "已允许",
   "allow-session": "已允许（本会话全部放行）",
+  "allow-task": "已允许（本次任务）",
+  "allow-actor-session": "已允许（仅本人本会话）",
   "allow-tool-session": "已允许（本会话此类操作）",
   deny: "已拒绝",
   timeout: "已超时，按拒绝处理",

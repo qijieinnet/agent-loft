@@ -31,7 +31,7 @@ export type AttachmentInfo = { kind: AttachmentKind; name: string; path: string;
  * （/new、切目录、切 agent、恢复历史、进程重启）后失效。
  * allow-tool-session：仅本会话内放行同一工具/动作类别，不放开其他高危操作，且可随时收回。
  */
-export type ApprovalDecision = "allow-once" | "allow-always" | "allow-session" | "allow-tool-session" | "deny";
+export type ApprovalDecision = "allow-once" | "allow-always" | "allow-session" | "allow-tool-session" | "allow-task" | "allow-actor-session" | "deny";
 
 /** 一个卡点的收束方式。timeout / cancelled 和 deny 一样都是「没放行」，但显示不同。 */
 export type Settlement = ApprovalDecision | "timeout" | "cancelled" | "answered" | "skipped";
@@ -62,6 +62,10 @@ export type InteractionSpec =
       alwaysGlobal?: boolean;
       /** 给了就显示「本会话全部允许」按钮。只有 agent 能真正兑现时才给 */
       allowSession?: boolean;
+      /** 驱动明确允许按次兑现的常规操作。频道根据当前任务归属决定可选范围。 */
+      scopedApproval?: boolean;
+      allowTask?: boolean;
+      allowActorSession?: boolean;
       /** 语义级风险分类（由 interactions 自动标注或调用方传入） */
       riskCategory?: ApprovalRiskCategory;
       riskLabel?: string;
@@ -270,7 +274,7 @@ export type SessionOptions = {
   permission?: PermissionLevel | undefined;
   /** 计划模式：先出方案，用户批准了再按 permission 动手（见 store.ts 的 Conversation.plan） */
   plan?: boolean;
-  /** 不给「本会话全部允许」按钮：有主人的对话，主人不是管理员 */
+  /** 引擎不可记住会话授权。共享频道的任务和个人授权只在交互中枢按次兑现。 */
   noSessionGrant?: boolean;
   /**
    * 自定义专家（core/experts.ts）：提示词、权限、技能、MCP、子智能体都按它来。

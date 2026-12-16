@@ -476,6 +476,7 @@ export class PiSession implements AgentSession {
       kind: "approval",
       title: `需要授权：${toolName}`,
       detail: describePiTool(toolName, input),
+      scopedApproval: gate.sessionable && !this.opts.plan,
       ...(gate.sessionable && !this.opts.noSessionGrant ? { allowSession: true } : {}),
     });
     if (outcome.settlement === "allow-session") {

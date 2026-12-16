@@ -749,6 +749,99 @@ async function waitForTurns(n: number) {
   assert.equal(heldTurns.length, n);
 }
 
+test("单人频道变为多人时撤销会话授权，移除成员后旧卡不能扩大范围", async () => {
+  const { interactions } = await import("../src/core/interactions.js");
+  await withHeldChannel(projDir, async channelId => {
+    removeChannelUser(alice.id, channelId, bob.id);
+    const key = getChannelBot(channelId, feBot.id)!.convKey;
+    await sendChannelMessage({ channelId, userId: alice.id, text: "检查目录" });
+    await waitForTurns(1);
+    const ask = () => interactions.create(key, { kind: "approval", title: "运行命令",
+      detail: "ls", scopedApproval: true, allowSession: true }, 10000, 42);
+    const card = () => interactions.listPending(key)[0]!;
+    const first = ask();
+    assert.ok(interactions.decide(card().id, "allow-session", "甲", alice.id));
+    assert.equal((await first).settlement, "allow-once");
+    assert.equal((await ask()).settlement, "allow-once");
+    addChannelUser(alice.id, channelId, bob.id);
+    const again = ask();
+    assert.ok(interactions.decide(card().id, "deny", "甲"));
+    assert.equal((await again).settlement, "deny");
+    heldTurns.at(-1)!.finish();
+    await sendChannelMessage({ channelId, userId: bob.id, text: "检查目录" });
+    await waitForTurns(2);
+    const pending = ask();
+    const id = card().id;
+    removeChannelUser(alice.id, channelId, bob.id);
+    assert.equal(interactions.decide(id, "allow-task", "乙", bob.id), undefined);
+    assert.equal(interactions.decide(id, "allow-actor-session", "乙", bob.id), undefined);
+    assert.equal(interactions.decide(id, "allow-always", "乙", bob.id), undefined);
+    interactions.cancelAll(key, "已移除");
+    assert.equal((await pending).settlement, "cancelled");
+  });
+});
+
+test("多人频道授权隔离发起人、任务、引擎和高风险操作，重置后重新询问", async () => {
+  const { interactions } = await import("../src/core/interactions.js");
+  await withHeldChannel(projDir, async channelId => {
+    const key = getChannelBot(channelId, feBot.id)!.convKey;
+    const run = async (userId: string, externalActorId?: string) => {
+      const n = heldTurns.length;
+      await sendChannelMessage({ channelId, userId, externalActorId, text: "检查目录" });
+      await waitForTurns(n + 1);
+    };
+    const ask = (detail = "ls", owner = 17, scopedApproval = true) => interactions.create(key,
+      { kind: "approval", title: "运行命令", detail, scopedApproval, alwaysLabel: "总是允许" }, 10000, owner);
+    const pending = () => interactions.listPending(key);
+    await run(alice.id);
+    const first = ask(), parallel = ask(), risk = ask("git push"), forced = ask("MCP", 17, false);
+    const card = pending()[0]!;
+    assert.ok(card.spec.kind === "approval" && card.spec.allowTask && card.spec.allowActorSession && !card.spec.allowSession && !card.spec.alwaysLabel);
+    assert.equal(interactions.decide(card.id, "allow-task", "乙", bob.id), undefined);
+    assert.ok(interactions.decide(card.id, "allow-task", "甲", alice.id));
+    for (const p of [first, parallel, ask()]) assert.equal((await p).settlement, "allow-once");
+    assert.equal(pending().length, 2);
+    for (const ix of pending()) {
+      assert.equal(interactions.decide(ix.id, "allow-actor-session", "甲", alice.id), undefined);
+      assert.ok(interactions.decide(ix.id, "deny", "甲"));
+    }
+    assert.equal((await risk).settlement, "deny");
+    assert.equal((await forced).settlement, "deny");
+    heldTurns.at(-1)!.finish();
+    await run(alice.id);
+    const again = ask();
+    assert.ok(interactions.decide(pending()[0]!.id, "allow-actor-session", "甲", alice.id));
+    assert.equal((await again).settlement, "allow-once");
+    heldTurns.at(-1)!.finish();
+    await run(bob.id);
+    const other = ask();
+    assert.ok(interactions.decide(pending()[0]!.id, "deny", "乙"));
+    assert.equal((await other).settlement, "deny");
+    heldTurns.at(-1)!.finish();
+    await run(alice.id);
+    assert.equal((await ask()).settlement, "allow-once");
+    const changed = ask("ls", 18);
+    assert.ok(interactions.decide(pending()[0]!.id, "deny", "甲"));
+    assert.equal((await changed).settlement, "deny");
+    heldTurns.at(-1)!.finish();
+    resetChannelContext(alice.id, channelId);
+    await run(alice.id);
+    const fresh = ask();
+    assert.ok(interactions.decide(pending()[0]!.id, "deny", "甲"));
+    assert.equal((await fresh).settlement, "deny");
+    heldTurns.at(-1)!.finish();
+    updateBotChannel(alice.id, channelId, { feishuChatId: "oc_scope" });
+    await run(alice.id, "fs:anonymous");
+    const external = ask();
+    const ix = pending()[0]!;
+    assert.ok(ix.spec.kind === "approval" && ix.spec.allowTask && !ix.spec.allowActorSession);
+    assert.equal(interactions.decide(ix.id, "allow-actor-session", "甲", alice.id), undefined);
+    assert.ok(interactions.decide(ix.id, "allow-task", "甲", alice.id));
+    assert.equal((await external).settlement, "allow-once");
+    assert.equal((await ask()).settlement, "allow-once");
+  });
+});
+
 test("跨用户、跨 Bot 的目录锁不能被插队或停止绕过，单项撤销保留原消息与其他目标", async () => {
   await withHeldChannel(projDir, async channelId => {
     const a = await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
@@ -948,6 +1041,14 @@ test("中断 RPC 返回后等待 Codex 终态，迟到事件和补充不跨用�
     assert.deepEqual(await engine.handleServerRequest("item/commandExecution/requestApproval",
       { threadId, turnId: "turn-1", command: "ls" }), { decision: "decline" });
     assert.equal(interactions.listPending(key).length, 0);
+    const command = (n: number) => engine.handleServerRequest("item/commandExecution/requestApproval",
+      { threadId, turnId: "turn-" + n, command: "git status" });
+    const permission = command(2);
+    const approval = interactions.listPending(key)[0]!;
+    assert.ok(approval.spec.kind === "approval" && approval.spec.allowActorSession);
+    assert.ok(interactions.decide(approval.id, "allow-actor-session", "乙", bob.id));
+    assert.deepEqual(await permission, { decision: "accept" });
+    assert.deepEqual(await command(2), { decision: "accept" });
     await steerChannelTask(bob.id, ch.id, b.taskIds[0]!, "补充 B");
     assert.deepEqual(calls, ["turn-2"]);
     for (const n of [2, 3]) {
@@ -978,6 +1079,11 @@ test("中断 RPC 返回后等待 Codex 终态，迟到事件和补充不跨用�
     const other = await sendChannelMessage({ channelId: ch.id, userId: alice.id, text: "甲的任务" });
     end(4);
     await waitTurn(5);
+    const aliceApproval = command(5);
+    const aliceCard = interactions.listPending(key).find(ix => ix.spec.kind === "approval")!;
+    assert.ok(canHandleInteraction(alice.id, aliceCard));
+    assert.ok(interactions.decide(aliceCard.id, "deny", "甲"));
+    assert.deepEqual(await aliceApproval, { decision: "decline" });
     assert.ok(interactions.isPending(pending.id));
     assert.ok(!canHandleInteraction(alice.id, pending));
     assert.ok(canHandleInteraction(bob.id, pending));
@@ -987,6 +1093,7 @@ test("中断 RPC 返回后等待 Codex 终态，迟到事件和补充不跨用�
     assert.ok(channelSchedule(ch.id).some(s => s.actorId === bob.id && s.state === "queued"));
     end(5);
     await waitTurn(6);
+    assert.deepEqual(await command(6), { decision: "accept" });
     assert.ok(channelSchedule(ch.id).some(s => s.actorId === bob.id && s.state === "running"));
     end(6);
     assert.equal(getChannelTask(b.taskIds[0]!)?.state, "completed");

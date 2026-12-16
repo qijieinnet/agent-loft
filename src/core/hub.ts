@@ -873,6 +873,7 @@ class Hub extends EventEmitter<{
     }
     if (existing) {
       interactions.cancelAll(key, "会话已切换");
+      if (conv.botRole === "channel") clearConversationToolAllows(key);
       this.rememberRuntime(key, existing);
       this.live.delete(key);
       void existing.session.dispose();
@@ -1962,6 +1963,7 @@ class Hub extends EventEmitter<{
   private applyPermission(key: string, level: PermissionLevel | undefined): void {
     updateConversation(key, { permission: level, autoEdit: undefined });
     const conv = getConversation(key)!;
+    if (conv.botRole === "channel") clearConversationToolAllows(key);
     const live = this.live.get(key);
     live?.session.setPermission?.(this.effectivePermission(conv))?.catch((err) => {
       // 切换没生效（比如调低时 CLI 没响应）：不能让它带着旧权限继续，空闲下来就按新级别重新拉起

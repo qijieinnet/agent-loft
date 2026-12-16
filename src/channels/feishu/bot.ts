@@ -12,7 +12,7 @@ import { accountBoundEngine, config, type FeishuBotConfig } from "../../core/con
 import { isBuiltin } from "../../core/experts.js";
 import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBot, getBotForUser, listBotsForUser } from "../../core/bots.js";
 import { canAccessBotChannel, findChannelByFeishuChat } from "../../core/bot-channels.js";
-import { registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
+import { channelApprovalRecipient, registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
@@ -685,12 +685,20 @@ export class FeishuBot {
   }
 
   private async showInteraction(i: Interaction): Promise<void> {
+    if (i.convKey.startsWith("ch:")) {
+      const recipient = channelApprovalRecipient(i, this.id);
+      if (recipient && this.isAuthorized(recipient)) await this.showInteractionIn(i, recipient, true);
+      return;
+    }
     for (const chatId of this.chatsOf(i.convKey)) await this.showInteractionIn(i, chatId);
   }
 
-  private async showInteractionIn(i: Interaction, chatId: string): Promise<void> {
+  private async showInteractionIn(i: Interaction, chatId: string, direct = false): Promise<void> {
     if (getConversation(i.convKey)?.assistant && !this.controls(i.convKey, chatId)) return;
-    const messageId = await this.client.sendCard(chatId, this.interactionCard(i, chatId));
+    const ctx = direct ? { operatorOpenId: chatId, expiresAt: i.expiresAt } : undefined;
+    const title = direct ? getConversation(i.convKey)?.title : undefined;
+    const card = title ? { ...i, spec: { ...i.spec, title: title + " · " + i.spec.title } } : i;
+    const messageId = await this.client.sendCard(chatId, this.interactionCard(card, chatId, ctx), direct ? "open_id" : "chat_id");
     if (!messageId) return;
     const list = this.cards.get(i.id) ?? [];
     list.push({ chatId, messageId });
@@ -816,6 +824,7 @@ export class FeishuBot {
           await sendChannelMessage({
             channelId: boundChannel.id,
             userId: actorUserId,
+            feishuOrigin: { botId: this.cfg.id, chatId, openId: operator },
             // A routing fallback must not grant an unlinked sender the owner’s task controls.
             externalActorId: linked?.id === actorUserId ? undefined : "fs:" + createHash("sha256").update(`${chatId}:${operator}`).digest("hex"),
             text,
@@ -1099,6 +1108,15 @@ export class FeishuBot {
     const request = "r" in envelope ? interactions.get(envelope.r) : undefined;
     const targetKey = "k" in envelope ? envelope.k : request?.convKey;
     const target = targetKey ? getConversation(targetKey) : undefined;
+    let channelUserId: string | undefined;
+    if (request?.convKey.startsWith("ch:")) {
+      // 信封可编辑。按服务端记录的发卡消息、当前绑定与原任务三者核对本人。
+      const recipient = channelApprovalRecipient(request, this.id);
+      if (envelope.a !== "approval" || !recipient || recipient !== operatorOpenId?.trim().toLowerCase() ||
+        !this.cards.get(request.id)?.some(c => c.chatId === recipient && c.messageId === data?.context?.open_message_id)) return denied;
+      channelUserId = linkedUser(this.id, recipient)?.id;
+      if (!channelUserId) return denied;
+    }
     if (target && (target.assistant || accountBoundEngine(target.agent)) && (!this.controls(target.key, chatId) || linkedUser(this.id, operatorOpenId)?.id !== target.owner)) return denied;
 
     if (target?.assistant && envelope.a === "approval" && envelope.d === "allow-always"
@@ -1107,7 +1125,7 @@ export class FeishuBot {
     }
     switch (envelope.a) {
       case "approval": {
-        const settled = interactions.decide(envelope.r, envelope.d, by);
+        const settled = interactions.decide(envelope.r, envelope.d, by, channelUserId);
         if (!settled) return stale(interactions.get(envelope.r));
         this.cards.delete(settled.id);
         return {

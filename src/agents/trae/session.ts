@@ -77,7 +77,8 @@ export class TraeSession implements AgentSession {
     let approved = this.grantSession || (this.opts.permission === "full" && turn.full);
     if (allow && !approved) {
       const answer = await this.host({ kind: "approval", title: req.toolCall.title || "TRAE 请求授权",
-        detail: turn.details.get(req.toolCall.toolCallId) ?? JSON.stringify(req.toolCall.rawInput ?? req.toolCall, null, 2), allowSession: !this.opts.noSessionGrant });
+        detail: turn.details.get(req.toolCall.toolCallId) ?? JSON.stringify(req.toolCall.rawInput ?? req.toolCall, null, 2),
+        scopedApproval: true, allowSession: !this.opts.noSessionGrant });
       if (!valid()) return { outcome: "cancelled" };
       const grant = answer.settlement === "allow-session" && !this.opts.noSessionGrant;
       if (grant) this.grantSession = true;

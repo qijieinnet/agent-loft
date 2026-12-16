@@ -907,7 +907,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
   );
 
   const updated = getBotChannel(channelId)!;
-  if (!existing.feishuChatId && updated.feishuChatId) {
+  if (existing.feishuChatId !== updated.feishuChatId || existing.feishuBotId !== updated.feishuBotId) {
     clearChannelToolAllows(channelId);
   }
   // 同步底层 Bot 会话的标题与工作目录
@@ -934,6 +934,7 @@ export function archiveBotChannel(actorId: string, channelId: string): BotChanne
   if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以归档频道");
   const now = Date.now();
   sql("UPDATE bot_channels SET archived_at = ?, updated_at = ? WHERE id = ?").run(now, now, channelId);
+  clearChannelToolAllows(channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return getBotChannel(channelId)!;
 }
@@ -1176,6 +1177,7 @@ export function removeChannelUser(actorId: string, channelId: string, targetUser
   const usersBefore = channelUserIds(channelId);
   const res = sql("DELETE FROM bot_channel_users WHERE channel_id = ? AND user_id = ?").run(channelId, targetUserId);
   if (!res.changes) return false;
+  clearChannelToolAllows(channelId);
   sql("UPDATE bot_channels SET updated_at = ? WHERE id = ?").run(Date.now(), channelId);
   botChannelEvents.emit("changed", usersBefore, channelId);
   return true;
@@ -1550,6 +1552,7 @@ export function updateChannelNotebook(channelId: string, content: string, update
 
 function rolloverAllChannelBotSessions(channelId: string): void {
   for (const key of listChannelBots(channelId).flatMap(cb => memberKeys(cb.convKey))) {
+    clearConversationToolAllows(key);
     const conv = getConversation(key);
     if (!conv) continue;
     const binding = agentBinding(conv);

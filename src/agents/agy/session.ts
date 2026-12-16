@@ -168,6 +168,7 @@ export class AgySession implements AgentSession {
       const decision = await this.host({
         kind: "approval", title: req.toolCall.title || "Antigravity 请求授权",
         detail: JSON.stringify(req.toolCall.rawInput ?? req.toolCall, null, 2),
+        scopedApproval: !this.opts.plan,
         allowSession: !this.opts.plan && !this.opts.noSessionGrant,
       });
       if (revision !== this.permissionRevision || conn !== this.conn || !conn.alive || active !== this.active || active.cancelled || this.disposed) return { outcome: "cancelled" };

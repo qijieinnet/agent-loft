@@ -75,6 +75,8 @@ const SETTLE_LABEL = {
   "allow-once": "已允许（本次）",
   "allow-always": "已允许（总是）",
   "allow-session": "已允许（本会话全部放行）",
+  "allow-task": "已允许（本次任务）",
+  "allow-actor-session": "已允许（仅本人本会话）",
   "allow-tool-session": "已允许（本会话此类操作）",
   deny: "已拒绝",
   timeout: "已超时，按拒绝处理",
@@ -131,6 +133,12 @@ export function renderInteraction(item) {
                 )
               : null,
             h("button", { class: `btn${spec.allowSession ? "" : " primary"}`, onclick: () => decide("allow-once") }, spec.allowLabel ?? "允许一次"),
+            spec.allowTask
+              ? h("button", { class: "btn", title: "仅放行当前任务的常规操作，任务结束即失效", onclick: () => decide("allow-task") }, "本次任务全部允许")
+              : null,
+            spec.allowActorSession
+              ? h("button", { class: "btn", title: "仅放行你在此 Bot 当前会话中发起的常规操作", onclick: () => decide("allow-actor-session") }, "我的本会话全部允许")
+              : null,
             // 会落盘、对所有人生效的「总是允许」只给管理员
             spec.alwaysLabel && (!spec.alwaysGlobal || isAdmin())
               ? h("button", { class: "btn", onclick: () => decide("allow-always") }, spec.alwaysLabel)

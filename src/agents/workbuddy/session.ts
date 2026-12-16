@@ -361,6 +361,7 @@ export class WorkBuddySession implements AgentSession {
       kind: "approval",
       title: `需要授权：${toolName}`,
       detail: describeToolCall(toolName, input),
+      scopedApproval: sessionable && !this.opts.plan,
       ...(sessionable && !this.opts.noSessionGrant ? { allowSession: true } : {}),
     });
     if (outcome.settlement === "allow-session") {
