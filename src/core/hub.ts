@@ -78,7 +78,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock, getBot } from "./bots.js";
-import { channelPromptBlock, getBotChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
+import { channelPromptBlock, getBotChannel, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -937,7 +937,7 @@ class Hub extends EventEmitter<{
         ...(fork ? { fork: true } : {}),
         ...(readOnly ? { permission: "ask" as const } : permission ? { permission } : {}),
         ...(conv.plan ? { plan: true } : {}),
-        ...(conv.botRole === "channel" || (taskOwner && getUser(taskOwner)?.role !== "admin") ? { noSessionGrant: true } : {}),
+        ...((conv.botRole === "channel" && (!conv.botChannelId || isMultiActorChannel(conv.botChannelId))) || (taskOwner && getUser(taskOwner)?.role !== "admin") ? { noSessionGrant: true } : {}),
         ...(expert ? { expert } : {}),
         ...(memory ? { memory } : {}),
         ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),

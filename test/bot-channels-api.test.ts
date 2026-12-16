@@ -174,6 +174,25 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.ok(channel.id.startsWith("ch_"));
   assert.equal(channel.botCount, 1);
 
+  // 2.5 单人管理员频道未绑飞书群时，支持「本会话全部允许」与「本会话允许此类操作」
+  {
+    const { interactions } = await import("../src/core/interactions.js");
+    const { listConversationToolAllows } = await import("../src/core/approval-policy.js");
+    const soloKey = `ch:${channel.id}:${b1.id}`;
+    const p1 = interactions.create(soloKey, { kind: "approval", title: "运行命令：ls", detail: "ls", allowSession: true }, 10000);
+    const c1 = interactions.listPending(soloKey)[0]!;
+    assert.equal(c1.spec.kind === "approval" && c1.spec.allowSession, true);
+    assert.equal(c1.spec.kind === "approval" && c1.spec.allowToolSession, true);
+    assert.ok(interactions.decide(c1.id, "allow-tool-session", "admin"));
+    assert.equal((await p1).settlement, "allow-once");
+    assert.equal(listConversationToolAllows(soloKey).length, 1);
+
+    const p2 = interactions.create(soloKey, { kind: "approval", title: "写入文件：a.ts", detail: "write", allowSession: true }, 10000);
+    const c2 = interactions.listPending(soloKey)[0]!;
+    assert.ok(interactions.decide(c2.id, "allow-session", "admin"));
+    assert.equal((await p2).settlement, "allow-session");
+  }
+
   // 3. 未邀请时，member 无权查看或发消息
   assert.equal((await req("GET", `/api/channels/${channel.id}`, undefined, memberCookie)).status, 404);
   assert.equal((await req("POST", `/api/channels/${channel.id}/messages`, { text: "hi" }, memberCookie)).status, 400);
@@ -218,6 +237,10 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
 
   // 7. 邀请 member 加入多人共享频道，member 可访问详情与附件，也能看到 bootstrap 中的 botChannels
   assert.equal((await req("POST", `/api/channels/${channel.id}/members`, { userId: member.id })).status, 200);
+  {
+    const { listConversationToolAllows } = await import("../src/core/approval-policy.js");
+    assert.equal(listConversationToolAllows(`ch:${channel.id}:${b1.id}`).length, 0, "升级为多人频道后应清空已有会话同类工具放行");
+  }
   const memberDetailRes = await req("GET", `/api/channels/${channel.id}`, undefined, memberCookie);
   assert.equal(memberDetailRes.status, 200);
   const memberFileRes = await req("GET", `/api/file?path=${encodeURIComponent(uploaded.path)}`, undefined, memberCookie);

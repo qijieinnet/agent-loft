@@ -430,77 +430,227 @@ test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离
 
 test("私聊补充只发送给选中轮次，独立问答不走当前发送队列", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 });
+  // 发送框保持极简，不直接显示发送方式选项
+  assert.equal(await page.locator(".composer select, .composer .send-mode-btn").count(), 0);
+  const cancelled = [];
+  await page.route("**/api/conversations/*/cancel-queued", route => {
+    const body = route.request().postDataJSON();
+    cancelled.push(body.id);
+    const text = body.id === "q1" ? "只看本周" : "独立问题";
+    return route.fulfill({ json: { draft: { text, uploads: [] }, queued: true, info: { key: "web:1", channel: "web", channelId: "1", agent: "claude", title: "Test", cwd: "/tmp", activeAt: 1, busy: true } } });
+  });
   await page.evaluate(async () => {
     const { WS } = await import("/lib/ws.js");
     window.sentModes = [];
     WS.request = async msg => { window.sentModes.push(msg); return {}; };
     window.emit({ type: "state", busy: true });
     window.emit({ type: "turn_start", steerId: "active" });
+    window.emit({ type: "user", id: "q1", text: "只看本周", queued: true, origin: { channel: "web" } });
   });
-  const input = page.locator(".main > .composer-wrap textarea");
-  const mode = page.getByLabel("发送方式", { exact: true });
-  await input.fill("只看本周");
-  await mode.selectOption("steer");
-  await page.locator(".main > .composer-wrap .send-btn:visible").click();
+  const q1 = page.locator('[data-msg-id="q1"] .queue-note');
+  await q1.getByRole("button", { name: "补充到当前", exact: true }).click();
+  await page.waitForFunction(() => window.sentModes.length === 1);
+  assert.deepEqual(cancelled, ["q1"]);
   assert.equal(await page.evaluate(() => window.sentModes[0]?.steerId), "active");
   assert.equal(await page.evaluate(() => window.sentModes[0]?.mode), "steer");
-  await page.evaluate(() => window.emit({ type: "user", text: "只看本周", supplement: true, id: "extra" }));
-  await input.fill("再补充一句");
+  assert.equal(await page.evaluate(() => window.sentModes[0]?.text), "只看本周");
+
+  await page.evaluate(() => {
+    window.emit({ type: "user", text: "只看本周", supplement: true, id: "extra" });
+    window.emit({ type: "user", id: "q2", text: "独立问题", queued: true, origin: { channel: "web" } });
+  });
   assert.equal(await page.evaluate(() => window.S.turnAi.steerId), "active");
-  assert.equal(await mode.locator('option[value="steer"]').isDisabled(), false);
   await page.route("**/api/quick-ask", route => route.fulfill({
     contentType: "text/event-stream", body: 'event: done\ndata: {"text":"独立答复","by":"test"}\n\n',
   }));
-  await input.fill("独立问题");
-  await mode.selectOption("ask");
-  await page.locator(".main > .composer-wrap .send-btn:visible").click();
+  await page.locator('[data-msg-id="q2"] .queue-note').getByRole("button", { name: "独立问答", exact: true }).click();
   await page.locator(".quick-ask").getByText("独立答复").waitFor();
+  assert.deepEqual(cancelled, ["q1", "q2"]);
   assert.equal(await page.evaluate(() => window.sentModes.length), 1);
 });
 
 test("频道调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
   const channel = { id: "schedule", name: "调度", busy: true, bots: [{ botId: "b1", name: "小一" }, { botId: "b2", name: "小二" }] };
-  const messages = ["u1", "u2"].map((authorId, index) => ({
-    authorId, authorKind: "user", seq: index + 1, id: "m" + index, text: "测试" + index, status: "completed", createdAt: 1,
-  }));
+  const messages = [
+    { authorId: "u1", authorKind: "user", seq: 1, id: "m0", text: "原任务", status: "completed", createdAt: 1 },
+    { authorId: "u1", authorKind: "user", seq: 2, id: "m1", text: "追加条件", status: "queued", createdAt: 2 },
+    { authorId: "u2", authorKind: "user", seq: 3, id: "m2", text: "他人消息", status: "queued", createdAt: 3 },
+  ];
   const schedule = [
     { actorId: "u1", messageId: "m0", botId: "b1", taskId: "ctask_a", state: "running", canSteer: true },
-    { actorId: "u1", messageId: "m0", botId: "b2", taskId: "ctask_b", state: "queued", reason: "等待共享目录" },
-    { actorId: "u2", messageId: "m1", botId: "b2", taskId: "ctask_c", state: "running", canSteer: true },
+    { actorId: "u1", messageId: "m1", botId: "b1", taskId: "ctask_b", state: "queued", reason: "排队中", mayJump: true, blockerIds: ["r0"] },
+    { actorId: "u1", messageId: "m1", botId: "b2", taskId: "ctask_c", state: "queued", reason: "等待共享目录" },
+    { actorId: "u2", messageId: "m2", botId: "b2", taskId: "ctask_d", state: "queued", reason: "等待共享目录" },
   ];
   const posts = [];
   await page.route("**/api/channels/schedule", route => route.fulfill({ json: { channel, messages, schedule } }));
-  for (const path of ["tasks/ctask_a/steer", "messages"]) {
+  await page.route("**/api/channels/schedule/messages/*/cancel-queued*", route => {
+    const u = new URL(route.request().url());
+    posts.push(["cancel-queued", u.searchParams.get("taskId")]);
+    return route.fulfill({ json: { ok: true, draft: { text: "追加条件", targetBotIds: ["b1"] } } });
+  });
+  for (const path of ["tasks/ctask_a/steer", "tasks/ctask_a/stop", "messages"]) {
     await page.route("**/api/channels/schedule/" + path, route => {
       posts.push([path, route.request().postDataJSON()]);
       return route.fulfill({ json: {} });
     });
   }
   await page.evaluate(async () => (await import("/views/channels.js")).openChannel("schedule"));
-  const own = page.locator('[data-msg-id="m0"] .ch-delivery');
-  assert.match(await own.innerText(), /等待共享目录/);
-  assert.equal(await page.locator('[data-msg-id="m1"] .ch-delivery button').count(), 0);
-  await own.getByText("补充", { exact: true }).click();
-  const input = page.locator(".ch-composer textarea");
-  await input.fill("追加条件");
-  await page.locator(".ch-composer .send-btn").click();
-  await page.waitForFunction(() => !document.querySelector(".ch-composer textarea").value);
-  assert.deepEqual(posts[0], ["tasks/ctask_a/steer", { text: "追加条件" }]);
+  // 发送框保持极简，无模式下拉或发送方式按钮
+  assert.equal(await page.locator(".ch-composer select, .ch-composer .send-mode-btn").count(), 0);
+  // 运行中的原消息下方不常驻状态，停止按钮收在 hover .user-actions 里
+  assert.equal(await page.locator('[data-msg-id="m0"] .ch-delivery').isVisible(), false);
+  assert.equal(await page.locator('[data-msg-id="m0"] .user-actions [aria-label="停止 小一"]').count(), 1);
+  // 他人排队消息不显示任何操作按钮
+  assert.equal(await page.locator('[data-msg-id="m2"] .ch-delivery button').count(), 0);
+
+  // 刚发出去的排队消息下方直接给出轻量选项：补充到当前 / 打断并发送 / 只读运行 / 独立问答
+  const queued = page.locator('[data-msg-id="m1"] .ch-delivery');
+  assert.match(await queued.innerText(), /等待共享目录/);
+  const steerRes = page.waitForResponse("**/api/channels/schedule/tasks/ctask_a/steer");
+  await queued.getByRole("button", { name: "补充到当前", exact: true }).click();
+  await steerRes;
+  assert.deepEqual(posts.slice(0, 2), [
+    ["cancel-queued", "ctask_b"],
+    ["tasks/ctask_a/steer", { text: "追加条件" }],
+  ]);
+
+  // 等待共享目录的排队项支持一键「只读运行」
+  const readRes = page.waitForResponse("**/api/channels/schedule/messages");
+  await queued.getByRole("button", { name: "只读运行", exact: true }).click();
+  await readRes;
+  assert.deepEqual(posts.slice(2, 4), [
+    ["cancel-queued", "ctask_c"],
+    ["messages", { text: "追加条件", mode: "read", targetBotIds: ["b2"] }],
+  ]);
+
+  // 仅剩自己单个运行中任务时，点右下角停止方块直接停止不弹菜单
   await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
-    t: "ch-schedule", channelId: "schedule", schedule: [],
+    t: "ch-schedule", channelId: "schedule",
+    schedule: [{ actorId: "u1", messageId: "m0", botId: "b1", taskId: "ctask_a", state: "running", canSteer: true }],
   }));
-  assert.equal(await own.isVisible(), false);
-  await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
-    t: "ch-task", channelId: "schedule", task: { id: "ctask_b", requestMsgId: "m0", ownerBotId: "b2", state: "cancelled" },
-  }));
-  assert.match(await own.innerText(), /小二 · 已取消/);
-  await page.getByLabel("频道发送方式").selectOption("read");
-  await input.fill("查版本");
+  const stopRes = page.waitForResponse("**/api/channels/schedule/tasks/ctask_a/stop");
   await page.locator(".ch-composer .send-btn").click();
-  await page.waitForFunction(() => !document.querySelector(".ch-composer textarea").value);
-  assert.equal(posts[1][1].mode, "read");
+  await stopRes;
+  assert.equal(await page.locator(".menu").count(), 0);
+  assert.deepEqual(posts[4], ["tasks/ctask_a/stop", {}]);
+
+  await page.evaluate(async () => {
+    const ch = await import("/views/channels.js");
+    ch.onChannelWsEvent({
+      t: "ch-msg", channelId: "schedule",
+      message: { authorId: "u1", authorKind: "user", seq: 2, id: "m1", text: "追加条件", status: "completed", createdAt: 2 },
+    });
+    ch.onChannelWsEvent({ t: "ch-schedule", channelId: "schedule", schedule: [] });
+  });
+  assert.equal(await queued.isVisible(), false);
+  await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
+    t: "ch-task", channelId: "schedule", task: { id: "ctask_c", requestMsgId: "m1", ownerBotId: "b2", state: "cancelled" },
+  }));
+  assert.match(await queued.innerText(), /小二 · 已取消/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test("频道漏收终态 ch-msg 或遭遇旧快照时，自动对账收尾僵尸 streaming 不再永久 loading", { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
+  const channel = { id: "stale", name: "对账", busy: true, bots: [{ botId: "b1", name: "伊娃" }] };
+  const userMsg = { authorId: "u1", authorKind: "user", seq: 1, id: "u_1", text: "做得太重了", status: "completed", createdAt: 1, updatedAt: 1 };
+  const streamingReply = { authorId: "b1", authorKind: "bot", authorName: "伊娃", seq: 2, id: "r_1", replyToId: "u_1", taskId: "ctask_1", text: "", steps: [{ kind: "tool", text: "Run ask_question · 等待中" }], status: "streaming", createdAt: 2, updatedAt: 2 };
+  const cancelledReply = { ...streamingReply, status: "cancelled", text: "已中断。", updatedAt: 50 };
+  let detailCalls = 0;
+  await page.route("**/api/channels/stale", route => {
+    detailCalls++;
+    return route.fulfill({
+      json: {
+        channel,
+        messages: [userMsg, streamingReply],
+        schedule: [{ actorId: "u1", messageId: "u_1", botId: "b1", taskId: "ctask_1", replyId: "r_1", state: "running", canSteer: false }],
+      },
+    });
+  });
+  await page.route("**/api/channels/stale/messages?*", route => route.fulfill({
+    json: { messages: [cancelledReply], hasMore: false },
+  }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("stale"));
+  const reply = page.locator('[data-msg-id="r_1"]');
+  await reply.locator(".thinking").waitFor();
+
+  // 场景 1：服务端任务已停、推送了空 schedule，但前端漏收了 r_1 的 ch-msg(cancelled) -> 自动增量对账收尾
+  const recRes = page.waitForResponse("**/api/channels/stale/messages?*");
+  await page.evaluate(async () => (await import("/views/channels.js")).onChannelWsEvent({
+    t: "ch-schedule", channelId: "stale", schedule: [],
+  }));
+  await recRes;
+  await page.waitForFunction(() => !document.querySelector('[data-msg-id="r_1"] .thinking'));
+  assert.match(await reply.innerText(), /已中断。/);
+  assert.match(await reply.innerText(), /已停止/);
+
+  // 场景 2：此时再到达一份落后的频道详情快照（里面 r_1 还是 streaming），不能把已收尾的 cancelled 复活回 loading
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("stale"));
+  assert.equal(detailCalls, 2);
+  assert.equal(await reply.locator(".thinking").count(), 0);
+  assert.match(await reply.innerText(), /已停止/);
+});
+
+test("频道授权卡结算不重绘整页也不回跳旧消息，侧栏待授权计数同步清零", { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width: 1080, height: 800 }, { drafts: true });
+  const channel = { id: "ixscroll", name: "授权滚动", busy: true, pendingCount: 1, bots: [{ botId: "b1", name: "小D", convKey: "ch:ixscroll:b1" }] };
+  const messages = Array.from({ length: 18 }, (_, i) => ({
+    authorId: i % 2 === 0 ? "u1" : "b1",
+    authorKind: i % 2 === 0 ? "user" : "bot",
+    authorName: i % 2 === 0 ? "qijie" : "小D",
+    seq: i + 1,
+    id: "m_" + i,
+    text: `第 ${i + 1} 条消息\n\n` + "填充内容用于撑开多屏历史记录。".repeat(8),
+    status: "completed",
+    createdAt: 1000 + i,
+    updatedAt: 1000 + i,
+  }));
+  const ix = {
+    id: "req_scroll_1",
+    convKey: "ch:ixscroll:b1",
+    createdAt: 2000,
+    expiresAt: 9999999999999,
+    spec: { kind: "approval", title: "需要授权：执行命令", detail: "npm test", allowSession: true },
+  };
+  let detailCalls = 0;
+  await page.route("**/api/channels/ixscroll", route => {
+    detailCalls++;
+    return route.fulfill({ json: { channel, messages, pending: detailCalls === 1 ? [ix] : [], schedule: [] } });
+  });
+  await page.evaluate(async () => {
+    const { WS } = await import("/lib/ws.js");
+    WS.request = async () => ({ ok: true });
+    window.S.botChannels = [{ id: "ixscroll", name: "授权滚动", busy: true, pendingCount: 1, bots: [{ botId: "b1", name: "小D", convKey: "ch:ixscroll:b1" }] }];
+    await (await import("/views/channels.js")).openChannel("ixscroll");
+  });
+  await page.locator(".ch-ix-wrap .ix-card").waitFor();
+  // 在最后一条消息上放一个标记，验证结算不会销毁重建时间线 DOM
+  await page.evaluate(() => { document.querySelector('[data-msg-id="m_17"]').dataset.kept = "1"; });
+  await page.locator(".ch-ix-wrap .ix-card").getByRole("button", { name: "允许一次" }).click();
+  await page.evaluate(async (settledIx) => {
+    (await import("/views/channels.js")).onChannelWsEvent({
+      t: "ch-ix", channelId: "ixscroll", interaction: { ...settledIx, settled: { settlement: "allow-once", by: "qijie", at: 3000 } },
+    });
+  }, ix);
+  await page.waitForFunction(() => !document.querySelector(".ch-ix-wrap .ix-card"));
+  assert.equal(detailCalls, 1, "点授权卡不应触发整页刷新");
+  assert.equal(await page.evaluate(() => document.querySelector('[data-msg-id="m_17"]')?.dataset.kept), "1", "原有消息 DOM 保持原地不重建");
+  assert.equal(await page.evaluate(() => window.S.botChannels.find(c => c.id === "ixscroll")?.pendingCount), 0);
+  // 滚到中间某条消息后触发后台刷新，视口锚点应停留在原处不回跳
+  const beforeTop = await page.evaluate(() => {
+    const scroller = document.querySelector(".ch-timeline");
+    const target = document.querySelector('[data-msg-id="m_10"]');
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+    scroller.scrollTop = target.offsetTop - 80;
+    return target.getBoundingClientRect().top;
+  });
+  await page.evaluate(async () => (await import("/views/channels.js")).resubscribeActiveChannel());
+  await page.waitForFunction(() => true);
+  await page.waitForTimeout(100);
+  const afterTop = await page.evaluate(() => document.querySelector('[data-msg-id="m_10"]').getBoundingClientRect().top);
+  assert.ok(Math.abs(afterTop - beforeTop) < 8, `刷新后锚点偏移过大：before=${beforeTop}, after=${afterTop}`);
 });
 
 test("打断并发送保留旧回复和中断提示，选中的消息单独开一轮", async (t) => {

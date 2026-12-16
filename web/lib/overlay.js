@@ -25,11 +25,17 @@ export function showMenu(anchor, items) {
     ),
   );
   document.body.append(menu);
-  // anchor 可以是元素（贴着它下沿弹出），也可以是 {x, y}（右键菜单，贴着鼠标弹出）
-  const r = anchor instanceof Element ? anchor.getBoundingClientRect() : { left: anchor.x, bottom: anchor.y };
+  // anchor 可以是元素（贴着它下沿弹出；下方空间不足时翻到上沿），也可以是 {x, y}（右键菜单）
+  const isEl = anchor instanceof Element;
+  const r = isEl ? anchor.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y };
   const w = menu.offsetWidth;
-  menu.style.top = `${Math.max(8, Math.min(r.bottom + (anchor instanceof Element ? 4 : 0), innerHeight - menu.offsetHeight - 8))}px`;
-  menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - w - 8))}px`;
+  const mh = menu.offsetHeight;
+  let top = r.bottom + (isEl ? 4 : 0);
+  if (isEl && top + mh > innerHeight - 8 && r.top - 4 - mh >= 8) top = r.top - mh - 4;
+  let left = r.left;
+  if (isEl && left + w > innerWidth - 8) left = r.right - w;
+  menu.style.top = `${Math.max(8, Math.min(top, innerHeight - mh - 8))}px`;
+  menu.style.left = `${Math.max(8, Math.min(left, innerWidth - w - 8))}px`;
   ui.menu = menu;
   document.addEventListener("keydown", onMenuKey);
   setTimeout(() => {

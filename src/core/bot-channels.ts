@@ -5,6 +5,7 @@
 //   - 多人共享频道与开启记忆隔离的频道严格隔离私人隐私记忆，绝不注入任何人的个人记忆。
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
+import { clearConversationToolAllows } from "./approval-policy.js";
 import { config, resolveWorkspacePath } from "./config.js";
 import { sql, transaction } from "./db.js";
 import { ACCESS_LABEL, expertWorkspacePath, getExpert, isBuiltin } from "./experts.js";
@@ -567,6 +568,19 @@ export function isSharedBotChannel(channelId: string): boolean {
   return (row?.n ?? 0) > 1;
 }
 
+/** 频道是否存在多位成员或绑定外部飞书群：此类共享场景不得跨任务沿用会话级授权 */
+export function isMultiActorChannel(channelId: string): boolean {
+  const ch = getBotChannel(channelId);
+  if (!ch) return true;
+  return isSharedBotChannel(channelId) || !!ch.feishuChatId;
+}
+
+function clearChannelToolAllows(channelId: string): void {
+  for (const cb of listChannelBots(channelId)) {
+    for (const key of memberKeys(cb.convKey)) clearConversationToolAllows(key);
+  }
+}
+
 export function listChannelBots(channelId: string): BotChannelBot[] {
   const rows = sql("SELECT * FROM bot_channel_bots WHERE channel_id = ? ORDER BY added_at ASC").all(channelId) as ChannelBotRow[];
   return rows.map(rowToChannelBot);
@@ -893,6 +907,9 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
   );
 
   const updated = getBotChannel(channelId)!;
+  if (!existing.feishuChatId && updated.feishuChatId) {
+    clearChannelToolAllows(channelId);
+  }
   // 同步底层 Bot 会话的标题与工作目录
   for (const cb of listChannelBots(channelId)) {
     const bot = getBot(cb.botId);
@@ -1142,6 +1159,7 @@ export function addChannelUser(actorId: string, channelId: string, targetUserId:
   sql(
     "INSERT INTO bot_channel_users (channel_id, user_id, role, read_seq, joined_at) VALUES (?, ?, 'member', ?, ?)",
   ).run(channelId, targetUserId, curSeq, now);
+  clearChannelToolAllows(channelId);
   sql("UPDATE bot_channels SET updated_at = ? WHERE id = ?").run(now, channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return getChannelUser(channelId, targetUserId)!;

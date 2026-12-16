@@ -262,6 +262,47 @@ test("Codex 补充绑定原轮次，不创建新轮，未确认时不自动重�
   }
 });
 
+test("Codex 单人管理员频道允许本会话全部允许，多人频道（noSessionGrant）拒绝跨任务沿用", async () => {
+  calls.length = 0;
+  let asked = 0;
+  const { session: solo } = makeSession({
+    tasks: { userId: "admin", convKey: "ch:solo:b1", channelId: "solo" },
+  }, async () => {
+    asked++;
+    return { settlement: "allow-session", answers: {} };
+  });
+  try {
+    solo.send({ text: "改文件", attachments: [] });
+    const { threadId, turnId } = await startTurn();
+    assert.deepEqual(await solo.handleServerRequest("item/commandExecution/requestApproval", { turnId, command: "git status" }), { decision: "acceptForSession" });
+    assert.deepEqual(await solo.handleServerRequest("item/commandExecution/requestApproval", { turnId, command: "npm test" }), { decision: "accept" });
+    assert.equal(asked, 1, "单人频道点一次「本会话全部允许」后，后续命令直接放行");
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+  } finally {
+    const disposing = solo.dispose();
+    await tick();
+    take("thread/unsubscribe").resolve({});
+    await disposing;
+  }
+
+  calls.length = 0;
+  const { session: shared } = makeSession({
+    noSessionGrant: true,
+    tasks: { userId: "admin", convKey: "ch:shared:b1", channelId: "shared" },
+  }, async () => ({ settlement: "allow-session", answers: {} }));
+  try {
+    shared.send({ text: "改文件", attachments: [] });
+    const { threadId, turnId } = await startTurn();
+    assert.deepEqual(await shared.handleServerRequest("item/commandExecution/requestApproval", { turnId, command: "git status" }), { decision: "decline" });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+  } finally {
+    const disposing = shared.dispose();
+    await tick();
+    take("thread/unsubscribe").resolve({});
+    await disposing;
+  }
+});
+
 let threadN = 0;
 async function startTurn(threadId?: string): Promise<{ threadId: string; turnId: string }> {
   await tick();

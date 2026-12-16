@@ -1290,20 +1290,26 @@ a.att-file:hover {
   }
 }
 
-/* 排队中的消息：「排队中 · 打断并发送」 */
+/* 排队中的消息：「排队中」+ 图标操作 */
 .queue-note {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-top: -2px;
   font-size: 12px;
   color: var(--fg-faint);
   flex-wrap: wrap;
 }
 
+.queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .queue-note .icon-btn {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
 }
 
 .queue-note .icon-btn svg {
@@ -1325,6 +1331,59 @@ a.att-file:hover {
 
 .queue-jump:hover {
   color: var(--fg);
+}
+
+/* 消息下方图标的轻量悬浮名称（与 .ctx-ring .tip 风格统一） */
+.queue-note .icon-btn[data-tip],
+.user-actions .icon-btn[data-tip] {
+  position: relative;
+}
+
+@media (hover: hover) {
+  .queue-note .icon-btn[data-tip]::after,
+  .user-actions .icon-btn[data-tip]::after {
+    content: attr(data-tip);
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 50%;
+    transform: translate(-50%, -4px);
+    padding: 4px 8px;
+    border-radius: 7px;
+    background: #1f2023;
+    color: #f2f2f2;
+    font-size: 11.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.12s, transform 0.12s, visibility 0.12s;
+    z-index: 30;
+  }
+
+  .queue-note .icon-btn[data-tip]:last-child::after,
+  .user-actions .icon-btn[data-tip]:last-child::after {
+    left: auto;
+    right: 0;
+    transform: translateY(-4px);
+  }
+
+  .queue-note .icon-btn[data-tip]:hover::after,
+  .queue-note .icon-btn[data-tip]:focus-visible::after,
+  .user-actions .icon-btn[data-tip]:hover::after,
+  .user-actions .icon-btn[data-tip]:focus-visible::after {
+    opacity: 1;
+    visibility: visible;
+    transform: translate(-50%, 0);
+  }
+
+  .queue-note .icon-btn[data-tip]:last-child:hover::after,
+  .queue-note .icon-btn[data-tip]:last-child:focus-visible::after,
+  .user-actions .icon-btn[data-tip]:last-child:hover::after,
+  .user-actions .icon-btn[data-tip]:last-child:focus-visible::after {
+    transform: translateY(0);
+  }
 }
 
 /* ---------- 回复里提到的文件：能点开预览（views/file-preview.js） ---------- */

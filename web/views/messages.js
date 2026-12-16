@@ -12,6 +12,7 @@ import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility,
 import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
 import { parseQuote } from "../lib/quote.js";
 import { quoteInComposer, replaceComposerUploads, sendTextMessage, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
+import { openQuickAsk } from "./quick-ask.js";
 import { renderScheduled } from "./schedule.js";
 import { changeCwd, doAction, forkConversation } from "./conv-actions.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -617,20 +618,93 @@ async function editUserMessage(item, queued, button) {
 function editButton(item, queued = false) {
   const label = queued ? "撤销并编辑" : "回退到此处";
   return h("button", {
-    class: "icon-btn", title: label, "aria-label": label,
+    type: "button",
+    class: "icon-btn",
+    "data-tip": label,
+    "aria-label": label,
     onclick: (e) => void editUserMessage(item, queued, e.currentTarget),
   }, icon("undo"));
 }
 
-/** 排队中的消息可立即发送或撤销编辑；停止后没发出去的显示「没有发出」 */
+async function steerQueuedMessage(item, btn) {
+  const key = S.current;
+  const steerId = S.turnAi?.steerId;
+  if (!key || !item.id || !steerId || S.turnAi?.done) return toast("原任务已结束");
+  if (btn) btn.disabled = true;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(key)}/cancel-queued`, {
+      method: "POST",
+      body: { id: item.id },
+    });
+    const text = result?.draft?.text || item.text || "";
+    try {
+      await WS.request({ t: "send", key, text, uploads: [], mode: "steer", steerId }, 45000);
+      toast("已补充到当前回复");
+    } catch (err) {
+      if (S.current === key && ui.input && text) {
+        ui.input.value = ui.input.value.trim() ? `${ui.input.value}\n${text}` : text;
+        ui.input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      toast(err.message);
+    }
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+async function askQueuedMessage(item, btn) {
+  const key = S.current;
+  const anchor = item.el?.getBoundingClientRect() ?? ui.input.getBoundingClientRect();
+  if (!key || !item.id) return;
+  if (btn) btn.disabled = true;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(key)}/cancel-queued`, {
+      method: "POST",
+      body: { id: item.id },
+    });
+    const text = result?.draft?.text || item.text || "";
+    if (S.current !== key || !text) return;
+    openQuickAsk(
+      { initialQuestion: text, selectedText: "独立问答", surroundingText: "", convKey: key, last: anchor },
+      (question) => S.current === key && quoteInComposer(null, question),
+      () => {},
+    );
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+function refreshQueuedNotes() {
+  for (const it of S.items) {
+    if (it.type === "user" && it.queued && it.el) setQueueState(it, "queued");
+  }
+}
+
+/** 排队中的消息可补充到当前、打断并发送、独立问答或撤销编辑；停止后没发出去的显示「没有发出」 */
 function queueNote(item, state) {
   if (state === "dropped") return h("div", { class: "queue-note dropped" }, "没有发出");
+  const curConv = S.convs.get(S.current);
+  const plain = !item.files?.length && !!item.text?.trim();
+  const canSteer = plain && !!S.turnAi?.steerId && !S.turnAi.done && curConv?.botRole !== "shared";
+  const canAsk = plain && item.text.length <= 4000;
   return h(
     "div",
     { class: "queue-note" },
     h("span", { class: "shimmer" }, "排队中，等上一条回复完"),
-    h("button", { class: "queue-jump", title: "停掉正在进行的回复，马上处理这条", onclick: () => void doAction("jump", item.id) }, "打断并发送"),
-    editButton(item, true),
+    h(
+      "span",
+      { class: "queue-actions" },
+      canSteer
+        ? h("button", { type: "button", class: "icon-btn", "data-tip": "补充到当前", "aria-label": "补充到当前", onclick: (e) => void steerQueuedMessage(item, e.currentTarget) }, icon("steer"))
+        : null,
+      h("button", { type: "button", class: "icon-btn", "data-tip": "打断并发送", "aria-label": "打断并发送", onclick: () => void doAction("jump", item.id) }, icon("bolt")),
+      canAsk
+        ? h("button", { type: "button", class: "icon-btn", "data-tip": "独立问答", "aria-label": "独立问答", onclick: (e) => void askQueuedMessage(item, e.currentTarget) }, icon("spark"))
+        : null,
+      editButton(item, true),
+    ),
   );
 }
 
@@ -682,7 +756,7 @@ function renderItem(item) {
         (item.queueEl = item.queued ? queueNote(item, "queued") : null),
         hasActions
           ? h("div", { class: "user-actions", hidden: item.queued },
-              displayText ? h("button", { class: "icon-btn", title: "复制", onclick: () => copyText(displayText) }, icon("copy")) : null,
+              displayText ? h("button", { type: "button", class: "icon-btn", "data-tip": "复制", "aria-label": "复制", onclick: () => copyText(displayText) }, icon("copy")) : null,
               canRewind ? editButton(item) : null,
             )
           : null,
@@ -870,6 +944,7 @@ export function applyEvent(env) {
       const ai = currentAi(env.ts);
       ai.turnId = ev.turnId ?? ai.turnId;
       ai.steerId = ev.steerId;
+      refreshQueuedNotes();
       updateSendBtn();
       if (ai.status) {
         ai.status = "";

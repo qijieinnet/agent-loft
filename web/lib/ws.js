@@ -14,7 +14,7 @@ import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
 import { reloadPersonalBots } from "../views/bots.js";
-import { currentChannelSummary, hasActiveChannelInput, onChannelWsEvent, resubscribeActiveChannel } from "../views/channels.js";
+import { currentChannelSummary, hasActiveChannelInput, onChannelWsEvent, resubscribeActiveChannel, scheduleReconcileStreaming } from "../views/channels.js";
 
 function activeViewingKey() {
   if (ui.settings) return "";
@@ -206,10 +206,14 @@ document.addEventListener("visibilitychange", () => {
   WS.presence();
   clearAppNotifications();
   if (document.visibilityState === "visible") void WS.refreshPushPresence();
-  // 手机切回前台：连接多半已经被系统掐了，立刻重连而不是等退避
-  if (document.visibilityState === "visible" && WS.sock?.readyState !== 1) {
-    WS.backoff = 300;
-    WS.connect();
+  // 手机切回前台：连接多半已经被系统掐了，立刻重连而不是等退避；连接仍活着也对账一下流式消息，防止后台挂起漏帧
+  if (document.visibilityState === "visible") {
+    if (WS.sock?.readyState !== 1) {
+      WS.backoff = 300;
+      WS.connect();
+    } else {
+      scheduleReconcileStreaming(100);
+    }
   }
 });
 

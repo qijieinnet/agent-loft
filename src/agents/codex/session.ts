@@ -1016,7 +1016,7 @@ export class CodexSession implements AgentSession {
   /** 审批都走这里：带上「本会话全部允许」按钮，点了就记住。 */
   private async ask(spec: Extract<InteractionSpec, { kind: "approval" }>): Promise<InteractionOutcome> {
     const outcome = await this.host({ ...spec, ...(this.opts.noSessionGrant ? {} : { allowSession: true }) });
-    if (this.opts.tasks?.channelId && outcome.settlement !== "allow-once") return { settlement: "deny", answers: {} };
+    if (this.opts.noSessionGrant && outcome.settlement !== "allow-once") return { settlement: "deny", answers: {} };
     if (outcome.settlement === "allow-session") {
       if (!this.allowAll) this.events.onStep("warning", "🔓 本会话内后续操作不再询问（/new 或切换会话后恢复逐条确认）");
       this.allowAll = true;

@@ -175,7 +175,6 @@ export function saveChannelDraft() {
     ...inputDraftState(C.textareaEl),
     replyTo: C.replyTo,
     selectedBots: [...C.selectedBots],
-    deliveryMode: C.modeEl?.value,
   });
 }
 
@@ -187,7 +186,6 @@ function discardChannelDraft(id) {
     restoreDraftInput(C.textareaEl, {});
     C.replyTo = null;
     C.selectedBots.clear();
-    if (C.modeEl) C.modeEl.value = "queue";
     C.uploads = [];
     autosizeChannelInput();
     renderChannelComposer();
@@ -393,7 +391,84 @@ export function renderChannelSidebarItems() {
 
 // ---------- 进入与退出频道视图 ----------
 
+let reconcileTimer = 0;
+let reconciling = false;
+
+function isTerminalStatus(status) {
+  return status === "completed" || status === "cancelled" || status === "error";
+}
+
+function isNewerMessage(candidate, current) {
+  if (!current) return true;
+  if (isTerminalStatus(current.status) && !isTerminalStatus(candidate.status)) return false;
+  if (isTerminalStatus(candidate.status) && !isTerminalStatus(current.status)) return true;
+  return (candidate.updatedAt ?? 0) >= (current.updatedAt ?? 0);
+}
+
+/**
+ * 原地对账过时的 streaming 消息：当 ch-schedule/ch-task/新回复表明某条流式消息在服务端已结束，
+ * 但前端因漏帧或旧快照竞态仍停在 streaming 时，只增量拉取受影响区间并原地修补，不重绘整页。
+ */
+export function scheduleReconcileStreaming(delayMs = 300) {
+  if (S.view !== "channel" || !C.id) return;
+  clearTimeout(reconcileTimer);
+  reconcileTimer = setTimeout(() => {
+    reconcileTimer = 0;
+    void reconcileStaleStreaming();
+  }, delayMs);
+}
+
+async function reconcileStaleStreaming() {
+  if (reconciling || S.view !== "channel" || !C.id) return;
+  const id = C.id;
+  const streaming = C.messages.filter((m) => m.status === "streaming");
+  if (!streaming.length) return;
+  const minSeq = Math.min(...streaming.map((m) => m.seq ?? 0).filter((s) => s > 0));
+  if (!Number.isFinite(minSeq)) return;
+  reconciling = true;
+  try {
+    const data = await api(`/api/channels/${encodeURIComponent(id)}/messages?afterSeq=${Math.max(0, minSeq - 1)}&limit=40`);
+    if (S.view !== "channel" || C.id !== id || !Array.isArray(data?.messages)) return;
+    let changed = false;
+    for (const incoming of data.messages) {
+      const idx = C.messages.findIndex((x) => x.id === incoming.id);
+      if (idx < 0) continue;
+      const cur = C.messages[idx];
+      if (!isNewerMessage(incoming, cur)) continue;
+      if (cur.status === incoming.status && cur.text === incoming.text && (cur.steps?.length ?? 0) === (incoming.steps?.length ?? 0)) continue;
+      C.messages[idx] = incoming;
+      const entry = C.msgViews.get(incoming.id);
+      if (entry?.root?.isConnected && entry.kind === "ai") {
+        entry.m = incoming;
+        patchChannelAi(entry);
+        changed = true;
+      } else if (entry?.root?.isConnected && entry.kind === "user") {
+        entry.m = incoming;
+        entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(incoming));
+        entry.root.querySelector(".user-actions")?.replaceWith(renderChannelUserActions(incoming));
+        changed = true;
+      }
+    }
+    if (changed) {
+      syncChannelTimeline();
+      syncChannelBusy();
+      afterChannelLayout();
+    }
+  } catch {
+    // 静默容错，下次事件或重连再对齐
+  } finally {
+    reconciling = false;
+  }
+}
+
+function hasOrphanStreaming() {
+  const liveReplyIds = new Set((C.detail?.schedule ?? []).filter((t) => t.state === "running" && t.replyId).map((t) => t.replyId));
+  return C.messages.some((m) => m.status === "streaming" && !liveReplyIds.has(m.id));
+}
+
 function cleanupChannelDom() {
+  clearTimeout(reconcileTimer);
+  reconcileTimer = 0;
   closeSelectionActions();
   saveChannelDraft();
   drafts.flush();
@@ -425,7 +500,6 @@ function cleanupChannelDom() {
   C.toBottomEl = null;
   C.composerHostEl = null;
   C.composerEl = null;
-  C.modeEl = null;
   C.targetBarEl = null;
   C.replyBarEl = null;
   C.chipsEl = null;
@@ -696,8 +770,12 @@ async function refreshCurrentChannel(scrollBottom = false) {
     if (Number.isFinite(data.serverTime)) setServerTime(data.serverTime);
     const editing = C.detail?.channel.isOwner === data.channel.isOwner
       && C.drawerHostEl?.querySelector(".sheet-form:is([data-dirty], :focus-within)");
+    const prevById = C.detail?.channel?.id === id ? new Map(C.messages.map((m) => [m.id, m])) : null;
     C.detail = data;
-    C.messages = data.messages ?? [];
+    C.messages = (data.messages ?? []).map((incoming) => {
+      const prev = prevById?.get(incoming.id);
+      return prev && !isNewerMessage(incoming, prev) ? prev : incoming;
+    });
     C.hasMore = !!data.hasMore;
     C.pending = data.pending ?? [];
     // 同步侧栏里的摘要
@@ -715,6 +793,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
         saveChannelDraft();
       }
     }
+    const anchor = !scrollBottom && !C.follow ? captureChannelScrollAnchor() : null;
     renderChannelTopbarExtra();
     renderTimeline();
     renderChannelInteractions();
@@ -723,7 +802,10 @@ async function refreshCurrentChannel(scrollBottom = false) {
     scheduleSidebar();
 
     if (scrollBottom) scrollTimelineToBottom(true);
-    else updateChannelToBottomBtn();
+    else {
+      if (anchor) restoreChannelScrollAnchor(anchor);
+      updateChannelToBottomBtn();
+    }
     // 标记已读
     if (data.channel.latestSeq > 0) {
       void api(`/api/channels/${encodeURIComponent(id)}/read`, {
@@ -745,6 +827,27 @@ async function refreshCurrentChannel(scrollBottom = false) {
   } finally {
     if (my === C.token) C.loading = false;
   }
+}
+
+function captureChannelScrollAnchor() {
+  if (!C.timelineEl) return null;
+  const viewTop = C.timelineEl.getBoundingClientRect().top;
+  for (const m of C.messages) {
+    const el = C.msgViews.get(m.id)?.root;
+    if (!el?.isConnected) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > viewTop + 12) return { id: m.id, offset: rect.top - viewTop };
+  }
+  return null;
+}
+
+function restoreChannelScrollAnchor(anchor) {
+  if (!anchor || !C.timelineEl) return;
+  const el = C.msgViews.get(anchor.id)?.root;
+  if (!el?.isConnected) return;
+  const viewTop = C.timelineEl.getBoundingClientRect().top;
+  const delta = el.getBoundingClientRect().top - viewTop - anchor.offset;
+  if (Math.abs(delta) > 1) C.timelineEl.scrollTop += delta;
 }
 
 function scrollTimelineToBottom(forceFollow = false) {
@@ -940,7 +1043,6 @@ function quoteChannelMessage(message, quoteText, question) {
   if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return false;
   const { id, authorName, text } = message;
   C.replyTo = { id, authorName, text, quoteText };
-  C.modeEl.value = "queue";
   saveChannelDraft();
   syncChannelReplyBar();
   appendQuestion(C.textareaEl, question);
@@ -1020,7 +1122,7 @@ function patchChannelAi(entry) {
       { class: "ch-ai-head" },
       avatar,
       h("span", { class: "ch-ai-author" }, m.authorName),
-      m.topicId ? h("span", { class: "ch-task-pill" }, topicLabel(m.topicId)) : null,
+      m.topicId ? h("span", { class: "ch-topic-tag" }, topicLabel(m.topicId)) : null,
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
   }
@@ -1138,7 +1240,6 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
         syncChannelReplyBar();
       }
       C.selectedBots = new Set(res.draft.targetBotIds);
-      C.modeEl.value = m.topicId && !m.replyToId ? m.topicId.split("_")[0] : "queue";
       syncChannelTargetBar();
       C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
       autosizeChannelInput();
@@ -1172,56 +1273,165 @@ async function stopOneTask(task) {
   } catch (err) { toast(err.message); }
 }
 
+async function steerQueuedChannelMsg(m, queuedTask, runningTask, btn) {
+  const channelId = C.id;
+  if (!channelId || !m?.id || !queuedTask?.taskId || !runningTask?.taskId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued?taskId=${encodeURIComponent(queuedTask.taskId)}`, {
+      method: "POST",
+      body: {},
+    });
+    const text = (res?.draft?.text ?? m.text ?? "").trim();
+    if (!text) return;
+    try {
+      await api(`/api/channels/${encodeURIComponent(channelId)}/tasks/${encodeURIComponent(runningTask.taskId)}/steer`, {
+        method: "POST",
+        body: { text },
+      });
+      toast("已补充到当前回复");
+    } catch (err) {
+      if (C.id === channelId && C.textareaEl) {
+        C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
+        autosizeChannelInput();
+        saveChannelDraft();
+        syncChannelSendBtn();
+      }
+      toast(err.message);
+    }
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+async function requeueChannelMsgWithMode(m, queuedTask, mode, btn) {
+  const channelId = C.id;
+  if (!channelId || !m?.id || !queuedTask?.taskId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued?taskId=${encodeURIComponent(queuedTask.taskId)}`, {
+      method: "POST",
+      body: {},
+    });
+    const text = (res?.draft?.text ?? m.text ?? "").trim();
+    if (!text) return;
+    try {
+      await api(`/api/channels/${encodeURIComponent(channelId)}/messages`, {
+        method: "POST",
+        body: { text, mode, targetBotIds: [queuedTask.botId] },
+      });
+    } catch (err) {
+      if (C.id === channelId && C.textareaEl) {
+        C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
+        autosizeChannelInput();
+        saveChannelDraft();
+        syncChannelSendBtn();
+      }
+      toast(err.message);
+    }
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
+}
+
+function renderChannelUserActions(m) {
+  const schedule = C.detail?.schedule ?? [];
+  const active = schedule.filter((t) => t.messageId === m.id);
+  const hasQueued = m.status === "queued" || active.some((t) => t.state !== "running");
+  const myRunning = m.authorId === S.user?.id ? active.filter((t) => t.state === "running" && !t.stopping) : [];
+  return h(
+    "div",
+    { class: "user-actions", hidden: hasQueued },
+    ...myRunning.map((task) => {
+      const name = findBotInChannel(task.botId)?.name ?? "Bot";
+      const label = `停止 ${name}`;
+      return h(
+        "button",
+        {
+          type: "button",
+          class: "icon-btn",
+          "data-tip": label,
+          "aria-label": label,
+          onclick: () => void stopOneTask(task),
+        },
+        icon("stopCircle"),
+      );
+    }),
+    h("button", { type: "button", class: "icon-btn", "data-tip": "引用回复", "aria-label": "引用回复", onclick: () => quoteChannelMessage(m) }, icon("reply")),
+    m.text ? h("button", { type: "button", class: "icon-btn", "data-tip": "复制", "aria-label": "复制", onclick: () => copyText(m.text) }, icon("copy")) : null,
+  );
+}
+
 function renderChannelQueueNote(m) {
   const controls = [];
-  if (m.topicId) controls.push(h("span", { class: "ch-task-pill" }, topicLabel(m.topicId)));
-  if (m.taskId) controls.push(h("span", {}, "已发送补充"));
+  if (m.topicId) controls.push(h("span", { class: "ch-topic-tag" }, topicLabel(m.topicId)));
+  if (m.taskId) controls.push(h("span", { class: "ch-delivery-meta" }, "已补充"));
   const schedule = C.detail?.schedule ?? [];
-  const active = schedule.filter(t => t.messageId === m.id);
+  const active = schedule.filter((t) => t.messageId === m.id);
   const mine = m.authorId === S.user?.id;
+  const plain = !m.attachments?.length && !m.replyToId && !!m.text?.trim();
   for (const task of active) {
     const busy = task.state === "running";
+    // 运行中的操作收在 hover .user-actions 里，气泡下方不常驻冗余状态
+    if (busy && !task.stopping) continue;
     const name = findBotInChannel(task.botId)?.name ?? "Bot";
-    const action = (label, onclick) => h("button", { type: "button", class: "queue-jump", onclick }, label);
-    controls.push(h("div", { class: "queue-note" },
-      h("span", {}, name + " · " + (task.stopping ? "正在停止" : busy ? "运行中" : task.reason ?? "排队中")),
-      mine && busy && task.canSteer && action("补充", () => {
-        C.modeEl.value = "steer:" + task.taskId;
-        C.textareaEl.focus();
-      }),
-      mine && busy && !task.stopping && action("停止", () => void stopOneTask(task)),
-      mine && !busy && task.mayJump && action("打断并发送", e => void jumpQueuedChannelMessage(m.id, e.currentTarget, task.taskId, task.blockerIds)),
-      mine && !busy && action("撤销并编辑", e => void cancelQueuedChannelMsg(m, e.currentTarget, task.taskId)),
-    ));
+    if (task.stopping) {
+      controls.push(h("div", { class: "queue-note" }, h("span", {}, `${name} · 正在停止…`)));
+      continue;
+    }
+    const runningPeer = mine && plain
+      ? schedule.find((t) => t.botId === task.botId && t.state === "running" && !t.stopping && t.canSteer && t.actorId === S.user?.id)
+      : null;
+    const canReadOnly = mine && plain && !m.topicId && task.reason === "等待共享目录";
+    const canAsk = mine && plain && !m.topicId;
+    const actions = mine
+      ? h(
+          "span",
+          { class: "queue-actions" },
+          runningPeer
+            ? h("button", { type: "button", class: "icon-btn", "data-tip": "补充到当前", "aria-label": "补充到当前", onclick: (e) => void steerQueuedChannelMsg(m, task, runningPeer, e.currentTarget) }, icon("steer"))
+            : null,
+          task.mayJump
+            ? h("button", { type: "button", class: "icon-btn", "data-tip": "打断并发送", "aria-label": "打断并发送", onclick: (e) => void jumpQueuedChannelMessage(m.id, e.currentTarget, task.taskId, task.blockerIds) }, icon("bolt"))
+            : null,
+          canReadOnly
+            ? h("button", { type: "button", class: "icon-btn", "data-tip": "只读运行", "aria-label": "只读运行", onclick: (e) => void requeueChannelMsgWithMode(m, task, "read", e.currentTarget) }, icon("eye"))
+            : null,
+          canAsk
+            ? h("button", { type: "button", class: "icon-btn", "data-tip": "独立问答", "aria-label": "独立问答", onclick: (e) => void requeueChannelMsgWithMode(m, task, "ask", e.currentTarget) }, icon("spark"))
+            : null,
+          h("button", { type: "button", class: "icon-btn", "data-tip": "撤销并编辑", "aria-label": "撤销并编辑", onclick: (e) => void cancelQueuedChannelMsg(m, e.currentTarget, task.taskId) }, icon("undo")),
+        )
+      : null;
+    controls.push(
+      h(
+        "div",
+        { class: "queue-note" },
+        h("span", { class: "shimmer" }, `${name} · ${task.reason ?? "排队中"}`),
+        actions,
+      ),
+    );
   }
   for (const task of C.detail?.tasks ?? []) {
-    if (task.requestMsgId !== m.id || task.parentTaskId || active.some(t => t.taskId === task.id)) continue;
-    const label = task.state === "cancelled" ? "已取消" : task.state === "failed" ? "执行失败"
-      : task.state === "completed" && active.length ? "已完成" : "";
+    if (task.requestMsgId !== m.id || task.parentTaskId || active.some((t) => t.taskId === task.id)) continue;
+    const label =
+      task.state === "cancelled"
+        ? "已取消"
+        : task.state === "failed"
+          ? "执行失败"
+          : task.state === "completed" && active.length
+            ? "已完成"
+            : "";
     if (label && m.status !== "cancelled") {
       const name = findBotInChannel(task.ownerBotId)?.name ?? "Bot";
-      controls.push(h("span", { class: "queue-note" }, name + " · " + label));
+      controls.push(h("span", { class: "queue-note" }, `${name} · ${label}`));
     }
   }
   if (m.status === "cancelled") controls.push(h("span", { class: "queue-note dropped" }, "没有发出"));
-  if (!active.length && m.status === "queued") controls.push(h("span", {}, "排队中"));
+  if (!active.length && m.status === "queued") controls.push(h("span", { class: "queue-note" }, "排队中"));
   return h("div", { class: "ch-delivery", hidden: !controls.length }, controls);
-}
-
-function updateChannelModes() {
-  const select = C.modeEl;
-  if (!select || !C.detail) return;
-  const previous = select.value;
-  const options = [["queue", C.replyTo ? "引用回复" : C.detail.channel.busy ? "下一轮发送" : "普通发送"],
-    ["ask", "独立问答（不使用工具）"], ["read", "新建只读话题"], ["topic", "新建独立话题"]];
-  for (const task of C.detail.schedule ?? []) {
-    if (task.canSteer && task.actorId === S.user?.id) options.push(["steer:" + task.taskId, "补充 · " + taskLabel(task)]);
-  }
-  if (previous.startsWith("steer:") && !options.some(([value]) => value === previous)) {
-    options.push([previous, "补充目标已失效"]);
-  }
-  fill(select, options.map(([value, label]) => h("option", { value }, label)));
-  select.value = previous || "queue";
 }
 
 function buildMessageEntry(m) {
@@ -1257,12 +1467,7 @@ function buildMessageEntry(m) {
       ? (entry.bubble = h("div", { class: "msg-user" }, origin ? h("span", { class: "origin" }, origin) : null, m.text))
       : null;
     const queueNoteEl = renderChannelQueueNote(m);
-    const actions = h(
-      "div",
-      { class: "user-actions", hidden: queued },
-      h("button", { type: "button", class: "icon-btn", title: "引用回复", "aria-label": "引用回复", onclick: () => quoteChannelMessage(m) }, icon("reply")),
-      m.text ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(m.text) }, icon("copy")) : null,
-    );
+    const actions = renderChannelUserActions(m);
     entry.root = h(
       "div",
       { class: "msg-user-group ch-msg-user", "data-msg-id": m.id },
@@ -1345,8 +1550,15 @@ function renderTimeline() {
 function renderChannelInteractions() {
   if (!C.ixWrapEl) return;
   const open = (C.pending ?? []).filter((ix) => !ix.settled);
+  const sideCh = (S.botChannels ?? []).find((x) => x.id === C.id);
+  if (C.detail?.channel) C.detail.channel.pendingCount = open.length;
+  if (sideCh && sideCh.pendingCount !== open.length) {
+    sideCh.pendingCount = open.length;
+    scheduleSidebar();
+  }
   if (!open.length) {
     fill(C.ixWrapEl);
+    afterChannelLayout();
     return;
   }
   fill(
@@ -1361,6 +1573,7 @@ function renderChannelInteractions() {
       );
     }),
   );
+  afterChannelLayout();
   if (C.follow) scrollTimelineToBottom();
 }
 
@@ -1394,7 +1607,6 @@ function syncChannelSendBtn() {
         ? "输入 @ 点名成员，随心输入"
         : "随心输入";
   }
-  if (C.modeEl) C.modeEl.disabled = archived || sending;
   if (C.addBtnEl) C.addBtnEl.disabled = archived || sending;
   if (C.micBtnEl) C.micBtnEl.disabled = archived || sending;
   if (!C.sendBtnEl) return;
@@ -1405,13 +1617,14 @@ function syncChannelSendBtn() {
     return;
   }
   const stop = isBusy && !draft && !archived;
+  const { mine, hasOther } = stoppableChannelTasks();
+  const singleDirectStop = mine.length === 1 && !(ch?.isOwner && hasOther);
   C.sendBtnEl.innerHTML = stop ? ICON.stop : ICON.send;
-  C.sendBtnEl.title = stop ? "选择要停止的任务" : "发送";
+  C.sendBtnEl.title = stop ? (singleDirectStop ? "停止当前运行" : "选择要停止的任务") : "发送";
   C.sendBtnEl.disabled = !ch || archived || (!stop && !draft);
 }
 
 function syncChannelReplyBar() {
-  updateChannelModes();
   syncChannelTargetBar();
   if (!C.replyBarEl) return;
   renderQuoteBar(C.replyBarEl, C.replyTo, () => {
@@ -1592,9 +1805,6 @@ function mountChannelComposer() {
     },
   });
 
-  C.modeEl = h("select", { class: "delivery-mode", "aria-label": "频道发送方式", onchange: saveChannelDraft,
-    title: "普通消息按会话排队。引用话题内消息可继续该话题。只读和无工具问答仅支持 Claude 和 Codex。" });
-  if (draft.deliveryMode) C.modeEl.append(h("option", { value: draft.deliveryMode }, draft.deliveryMode));
   C.composerEl = h(
     "div",
     { class: "composer ch-composer" },
@@ -1607,7 +1817,6 @@ function mountChannelComposer() {
       { class: "composer-row" },
       C.addBtnEl,
       C.fileInputEl,
-      C.modeEl,
       h("span", { class: "spacer" }),
       C.micBtnEl,
       C.sendBtnEl,
@@ -1622,20 +1831,41 @@ function mountChannelComposer() {
   renderChannelComposer();
 }
 
+function stoppableChannelTasks() {
+  const schedule = C.detail?.schedule ?? [];
+  const mine = schedule.filter((t) => t.state === "running" && !t.stopping && t.actorId === S.user?.id);
+  const hasOther = schedule.some((t) => !t.stopping && (t.actorId !== S.user?.id || t.state !== "running"));
+  return { mine, hasOther };
+}
+
 function stopCurrentChannelRuns() {
   const id = C.id;
-  const items = (C.detail?.schedule ?? [])
-    .filter(t => t.state === "running" && !t.stopping && t.actorId === S.user?.id)
-    .map(t => ({ label: "停止 " + taskLabel(t), onclick: () => { if (id === C.id) void stopOneTask(t); } }));
-  if (C.detail?.channel.isOwner) items.push({
-    label: "停止全频道并清空排队…", danger: true, onclick: async () => {
-      if (!await confirmDialog({ title: "停止全频道？", message: "所有成员正在执行和等待中的任务都会取消。", confirmText: "停止全部" })) return;
-      try {
-        await api(`/api/channels/${encodeURIComponent(id)}/stop`, { method: "POST", body: { all: true, confirm: id } });
-        toast("已请求停止全频道");
-      } catch (err) { toast(err.message); }
+  const { mine, hasOther } = stoppableChannelTasks();
+  // 只有自己一个任务在跑（且没有其他待处理的排队/他人任务）时，直接停止，不再多弹一层菜单
+  if (mine.length === 1 && !(C.detail?.channel.isOwner && hasOther)) {
+    void stopOneTask(mine[0]);
+    return;
+  }
+  const items = mine.map((t) => ({
+    label: "停止 " + taskLabel(t),
+    onclick: () => {
+      if (id === C.id) void stopOneTask(t);
     },
-  });
+  }));
+  if (C.detail?.channel.isOwner) {
+    if (items.length) items.push("sep");
+    items.push({
+      label: "停止全频道并清空排队…",
+      danger: true,
+      onclick: async () => {
+        if (!await confirmDialog({ title: "停止全频道？", message: "所有成员正在执行和等待中的任务都会取消。", confirmText: "停止全部" })) return;
+        try {
+          await api(`/api/channels/${encodeURIComponent(id)}/stop`, { method: "POST", body: { all: true, confirm: id } });
+          toast("已请求停止全频道");
+        } catch (err) { toast(err.message); }
+      },
+    });
+  }
   if (items.length) showMenu(C.sendBtnEl, items);
   else toast("没有你可以停止的运行任务。可在原消息下撤销排队。");
 }
@@ -1731,11 +1961,6 @@ async function sendCurrentChannelMessage() {
     toast("附件还在上传，稍等");
     return;
   }
-  const mode = C.modeEl.value || "queue";
-  const steer = mode.startsWith("steer:");
-  const task = steer && C.detail.schedule?.find(t => t.taskId === mode.slice(6) && t.canSteer);
-  if (steer && !task) return toast("补充目标已结束或正在等待处理，请重新选择发送方式");
-  if (steer && (C.uploads.length || C.selectedBots.size || C.replyTo)) return toast("补充时只发送纯文本，请先移除附件、引用和收件人");
   const uploadIds = C.uploads.map((u) => u.id);
   const targetBotIds = [...C.selectedBots];
   const replyToId = C.replyTo?.id;
@@ -1746,11 +1971,10 @@ async function sendCurrentChannelMessage() {
   syncChannelSendBtn();
 
   try {
-    const endpoint = steer ? "tasks/" + encodeURIComponent(task.taskId) + "/steer" : "messages";
-    await api(`/api/channels/${encodeURIComponent(id)}/${endpoint}`, {
+    await api(`/api/channels/${encodeURIComponent(id)}/messages`, {
       method: "POST",
-      body: steer ? { text } : {
-        text, ...(mode !== "queue" ? { mode } : {}),
+      body: {
+        text,
         uploads: uploadIds,
         ...(targetBotIds.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId, quoteText: C.replyTo.quoteText } : {}),
@@ -2648,10 +2872,13 @@ export function onChannelWsEvent(msg) {
     C.detail.schedule = msg.schedule;
     for (const id of affected) {
       const entry = C.msgViews.get(id);
-      if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+      if (entry?.kind === "user") {
+        entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+        entry.root.querySelector(".user-actions")?.replaceWith(renderChannelUserActions(entry.m));
+      }
     }
     syncChannelBusy();
-    updateChannelModes();
+    if (hasOrphanStreaming()) scheduleReconcileStreaming(350);
     return;
   }
 
@@ -2659,6 +2886,7 @@ export function onChannelWsEvent(msg) {
     const incoming = msg.message;
     if (incoming.status === "divider") C.pinMessageId = null;
     const idx = C.messages.findIndex((x) => x.id === incoming.id);
+    if (idx >= 0 && !isNewerMessage(incoming, C.messages[idx])) return;
     if (idx >= 0) C.messages[idx] = incoming;
     else C.messages.push(incoming);
 
@@ -2697,6 +2925,12 @@ export function onChannelWsEvent(msg) {
 
     // 同步 Bot 忙碌状态（同步顶栏、发送/目标槽位及侧边栏，不重建输入框）
     syncChannelBusy();
+    if (incoming.authorKind === "bot") {
+      const staleSameBot = C.messages.some(
+        (m) => m.id !== incoming.id && m.status === "streaming" && m.authorId === incoming.authorId && (m.topicId ?? "") === (incoming.topicId ?? "") && m.seq < incoming.seq,
+      );
+      if (staleSameBot) scheduleReconcileStreaming(200);
+    }
     if (pinIncoming) pinChannelToTop(incoming.id);
     else afterChannelLayout();
     void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
@@ -2746,6 +2980,10 @@ export function onChannelWsEvent(msg) {
       C.detail.tasks = list;
       const entry = C.msgViews.get(msg.task.requestMsgId);
       if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+      if (["completed", "failed", "cancelled"].includes(msg.task.state)) {
+        const stuck = C.messages.some((m) => m.taskId === msg.task.id && m.status === "streaming");
+        if (stuck) scheduleReconcileStreaming(250);
+      }
       if (C.drawerOpen && C.drawerTab === "tasks") renderChannelDrawer();
     }
     return;

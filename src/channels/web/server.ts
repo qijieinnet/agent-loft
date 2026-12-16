@@ -957,7 +957,7 @@ export async function startWeb(): Promise<void> {
       if (!allowed.has(client.user.id)) continue;
       if (!canHandleInteraction(client.user.id, interaction as Interaction)) continue;
       if (client.channelSubs.has(channelId)) send(client, { t: "ch-ix", channelId, interaction });
-      send(client, { t: "channels", channelId });
+      else send(client, { t: "channels", channelId });
     }
   };
   const broadcastChannelMsgDeleted = (channelId: string, messageId: string) => {

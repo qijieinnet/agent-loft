@@ -16,7 +16,14 @@ import {
   deriveApprovalToolKey,
   isToolAllowedForConversation,
 } from "./approval-policy.js";
+import { isMultiActorChannel } from "./bot-channels.js";
 import type { InteractionOutcome, InteractionSpec, QuestionSpec, Settlement } from "./types.js";
+
+function isMultiActorChannelConv(convKey: string): boolean {
+  if (!convKey.startsWith("ch:")) return false;
+  const channelId = convKey.split(":")[1];
+  return !channelId || isMultiActorChannel(channelId);
+}
 
 export type Interaction = {
   id: string;
@@ -55,8 +62,8 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     let spec: InteractionSpec = rawSpec;
 
     if (rawSpec.kind === "approval") {
-      // 频道会话由多个发起人复用，单次授权不能扩展到下一位成员的任务。
-      if (convKey.startsWith("ch:")) rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
+      // 多人频道或绑定外部飞书群的频道由多位发起人复用，单次授权不能扩展到下一位成员的任务；单人频道不受此限。
+      if (isMultiActorChannelConv(convKey)) rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
       const risk = classifyApprovalRisk({ title: rawSpec.title, detail: rawSpec.detail });
       const category = rawSpec.riskCategory ?? risk.category;
       const riskLabel = rawSpec.riskLabel ?? risk.label;
@@ -144,8 +151,8 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   decide(id: string, decision: Settlement, by: string): Interaction | undefined {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
-    // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡）就不认：不能靠手打 /approve 绕过去
-    if (entry.convKey.startsWith("ch:") && decision !== "allow-once" && decision !== "deny") return undefined;
+    // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡、多人/外部共享频道）就不认：不能靠手打 /approve 绕过去
+    if (isMultiActorChannelConv(entry.convKey) && decision !== "allow-once" && decision !== "deny") return undefined;
     if (decision === "allow-session" && !entry.spec.allowSession) return undefined;
     if (decision === "allow-tool-session" && (!entry.spec.allowToolSession || !entry.spec.toolKey)) return undefined;
     if (decision === "allow-tool-session" && entry.spec.toolKey) {
