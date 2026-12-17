@@ -161,6 +161,8 @@ test("SystemMetricsSampler：首次并发共享、缓存复用、历史截断、
     readProcess: () => ({ rssBytes: 128 * 1024 ** 2, heapUsedBytes: 64 * 1024 ** 2, uptimeSec: 120 }),
   });
 
+  // 首次采样的计时器使用 unref。独立运行这条用例时没有 HTTP 监听器，需要保持事件循环直到断言结束。
+  const keepAlive = setTimeout(() => {}, 20_000);
   try {
     // 1. 两个并发首次请求应共享同一次短窗口采样，无竞争且只记录 1 条历史
     const [a, b] = await Promise.all([sampler.get(home), sampler.get(home)]);
@@ -208,6 +210,7 @@ test("SystemMetricsSampler：首次并发共享、缓存复用、历史截断、
     await pending;
     assert.equal(sampler.active, false, "stop() 后在途请求落盘不得重新开启定时器");
   } finally {
+    clearTimeout(keepAlive);
     sampler.stop();
   }
 });
