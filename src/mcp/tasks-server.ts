@@ -440,7 +440,7 @@ const CHANNEL_TOOLS = [
   {
     name: "channel_assign",
     description:
-      "将当前任务中的一部分子任务派发给同频道另一位专业 Bot（对方会在频道内执行并展示过程），你继续作为负责人汇总结果。" +
+      "将当前任务中的一部分子任务派发给同频道另一位专业 Bot（对方会在频道内执行并展示过程），立即返回任务 ID。同批任务派完后结束本轮，系统将自动唤醒你汇总。不要轮询或提前答复。" +
       "涉及修改共享目录文件时，可在 resources 中声明 workspace:<目录路径> 以自动串行防冲突。",
     inputSchema: {
       type: "object",
@@ -449,7 +449,8 @@ const CHANNEL_TOOLS = [
         task: { type: "string", description: "交给对方的明确子任务说明" },
         expected_result: { type: "string", description: "期望对方返回的结果格式或验收标准" },
         resources: { type: "array", items: { type: "string" }, description: "可选资源锁，如 workspace:/path/to/repo 或 browser" },
-        wait: { type: "boolean", description: "是否同步等待对方返回结果（默认 true）" },
+        depends_on: { type: "array", items: { type: "string" }, description: "本轮已有的必要委托 ID。仅当前置任务全部成功后才启动，例如审核依赖开发。" },
+        wait: { type: "boolean", description: "是否纳入本轮自动等待和汇总（默认 true）。false 为独立派发，不唤醒负责人。" },
       },
       required: ["target_bot_id", "task"],
       additionalProperties: false,

@@ -2,7 +2,7 @@ import { h, icon } from "../lib/dom.js";
 import { placeChildren } from "./chat-primitives.js";
 
 const labels = { assign: "委托", reply: "核对", transfer: "整单转交" };
-const states = { queued: "排队中", streaming: "处理中", completed: "已完成", error: "执行失败", cancelled: "已停止" };
+const states = { queued: "排队中", waiting: "等待协作", streaming: "处理中", completed: "已完成", error: "执行失败", cancelled: "已停止" };
 
 export function collaborationEntry(m) {
   const { kind, subject, targetName } = m.collaboration;
@@ -42,6 +42,7 @@ export function syncChannelCollaboration(messages, views, container, patchAi) {
     participants.add(child);
   }
 
+  const byTask = new Map(notices.filter(n => n.m.taskId).map(n => [n.m.taskId, n]));
   for (const notice of notices) {
     const { m, root, child } = notice;
     const { kind, parentMessageId } = m.collaboration;
@@ -49,9 +50,12 @@ export function syncChannelCollaboration(messages, views, container, patchAi) {
     const parent = source?.kind === "ai" && source.m.authorId === m.authorId ? source : null;
     const transfer = kind === "transfer";
     const state = child?.m.status ?? (m.status === "completed" ? "dispatched" : m.status);
+    const dependencies = state === "queued" && m.collaboration.dependsOn?.map(id => byTask.get(id))
+      .filter(n => n && n.child?.m.status !== "completed").map(n => n.m.collaboration.targetName);
+    if (dependencies?.length) notice.status.textContent = "等待" + dependencies.join("、") + "完成";
+    else notice.status.textContent = states[state] ?? "已派发";
     if (state !== notice.state) {
       notice.state = state;
-      notice.status.textContent = states[state] ?? "已派发";
       root.dataset.state = state;
     }
     const failed = state === "error" || state === "cancelled";
@@ -102,9 +106,11 @@ export function collaborationBlock(entry) {
   const completed = branches.filter(b => b.state === "completed").length;
   v.count.textContent = `协作任务 · ${completed}/${branches.length} 已完成`;
   placeChildren(v.group, [branches.length > 1 && v.count, ...branches.map(b => b.root)]);
-  const waiting = branches.filter(b => b.m.collaboration.wait && ["queued", "streaming"].includes(b.state));
+  const waiting = branches.filter(b => b.m.collaboration.wait && ["queued", "streaming", "waiting"].includes(b.state));
   v.resume ??= h("div", { class: "ch-collab-resume" });
-  const label = m.status === "streaming" && waiting.length ? `等待${waiting.map(b => b.m.collaboration.targetName).join("、")}回复`
+  const label = ["waiting", "streaming"].includes(m.status) && waiting.length ? `等待${waiting.map(b => b.m.collaboration.targetName).join("、")}回复`
+    : m.status === "waiting" ? "等待汇总"
+    : m.status === "streaming" && branches.some(b => b.m.collaboration.wait && b.m.collaboration.kind === "assign") ? "正在汇总"
     : m.status === "streaming" ? "继续处理" : m.status === "completed" ? "汇总答复" : "";
   v.resume.textContent = label ? `${m.authorName} · ${label}` : m.authorName;
   return v.group;

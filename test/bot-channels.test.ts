@@ -112,7 +112,7 @@ hub.registerDriver({
             input: input.text,
             interrupted: false,
             finish: () => {
-              if (turn.interrupted) return;
+              if (turn.interrupted || activeTurn !== turn) return;
               activeTurn = null;
               complete();
             },
@@ -120,7 +120,7 @@ hub.registerDriver({
           activeTurn = turn;
           heldTurns.push(turn);
           setTimeout(() => {
-            if (turn.interrupted) return;
+            if (turn.interrupted || activeTurn !== turn) return;
             events.onSessionId(sid);
             events.onTurnStart?.();
             events.onTextDelta(`处理中:${input.text.slice(-20)}`);
@@ -438,14 +438,18 @@ test("协作消息关联实际发起轮次，互问复用目录锁，异步委�
   const assigned = await executeChannelAssign({ ...params, task: "检查日志" });
   const notice = messages().find(m => m.collaboration?.kind === "assign")!;
   assert.deepEqual(notice.collaboration, { kind: "assign", parentMessageId: parent.id, targetName: feBot.name, subject: "检查日志", wait: true });
-  assert.equal(messages().find(m => m.id === assigned.messageId)?.replyToId, notice.id);
+  assert.equal(assigned.messageId, notice.id);
+  assert.equal(assigned.waited, false);
   await executeChannelAssign({ ...params, task: "另行复查", wait: false });
   await executeChannelTransfer({ ...params, task: "接手" });
   const pending = messages().filter(m => m.status === "queued");
-  assert.deepEqual(pending.map(m => m.collaboration?.kind), ["assign", "transfer"]);
+  assert.deepEqual(pending.map(m => m.collaboration?.kind), ["assign", "assign", "transfer"]);
   stopChannelRuns(alice.id, ch.id, feBot.id);
   assert.ok(messages().filter(m => pending.some(q => q.id === m.id)).every(m => m.status === "cancelled"));
   heldTurns[0]!.finish();
+  assert.equal(messages().find(m => m.id === parent.id)?.status, "waiting");
+  const deadline = Date.now() + 2000;
+  while (getChannelTask(parent.taskId!)?.state !== "completed" && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
   const final = messages().find(m => m.id === parent.id)!;
   assert.equal(final.status, "completed");
   assert.equal(final.introLength, undefined, "驱动单独返回最终正文时，从头显示");
@@ -1103,38 +1107,266 @@ test("中断 RPC 返回后等待 Codex 终态，迟到事件和补充不跨用�
   }
 });
 
-test("同步子任务在父任务被停止后仍保留目录锁", async () => {
+function delegate(channelId: string, task: string, targetBotId = beBot.id, dependsOn: string[] = []) {
+  return executeChannelAssign({ channelId, fromBotId: feBot.id, fromConvKey: getChannelBot(channelId, feBot.id)!.convKey,
+    targetBotId, task, dependsOn });
+}
+
+const reviewBot = createBot(alice.id, { expertId: "claude", name: "复审专家", soul: "审核" }, ["claude"]);
+
+test("委托立即返回，释放目录后再开发，审核收到前置结果，原消息仅汇总一次", async t => {
   await withHeldChannel(projDir, async channelId => {
-    const a = await sendChannelMessage({ channelId, userId: alice.id, text: "A" });
+    addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+    const mirrored: string[] = [];
+    t.after(registerChannelMirror((ch, m) => { if (ch.id === channelId) mirrored.push(m.id); }));
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "开发及审核" });
     await waitForTurns(1);
-    const child = executeChannelAssign({ channelId, fromBotId: feBot.id,
-      fromConvKey: getChannelBot(channelId, feBot.id)!.convKey, targetBotId: beBot.id, task: "子任务", wait: true });
+    const parent = () => listChannelMessages(channelId).find(m => m.taskId === root.taskIds[0])!;
+    const id = parent().id;
+    const dev = await delegate(channelId, "开发");
+    assert.equal(dev.waited, false);
+    await assert.rejects(delegate(channelId, "错误依赖", reviewBot.id, ["unknown"]), /同一轮/);
+    const review = await delegate(channelId, "审核", reviewBot.id, [dev.taskId]);
+    assert.equal(getChannelTask(dev.taskId)?.state, "queued");
+    assert.equal(getChannelTask(review.taskId)?.state, "queued");
+    heldTurns[0]!.finish();
     await waitForTurns(2);
-    const c = await sendChannelMessage({ channelId, userId: bob.id, text: "C" });
-    await stopChannelTask(alice.id, channelId, a.taskIds[0]!);
-    assert.equal(getChannelTask(c.taskIds[0]!)?.state, "queued");
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "waiting");
+    assert.equal(parent().status, "waiting");
+    assert.equal(channelSchedule(channelId)[0]?.state, "waiting");
+    assert.equal(getChannelTask(review.taskId)?.state, "queued");
+    assert.equal(getChannelTask(dev.taskId)?.state, "running");
+    assert.deepEqual(mirrored, []);
     heldTurns[1]!.finish();
-    assert.ok((await child).ok);
     await waitForTurns(3);
+    assert.ok(heldTurns[2]!.input.includes(dev.taskId));
+    assert.ok(heldTurns[2]!.input.includes(getChannelTask(dev.taskId)!.resultText!.slice(0, 6)));
+    assert.equal(parent().status, "waiting");
+    heldTurns[2]!.finish();
+    botChannelEvents.emit("changed", [], channelId);
+    botChannelEvents.emit("changed", [], channelId);
+    await waitForTurns(4);
+    assert.ok(heldTurns[3]!.input.includes(review.taskId));
+    assert.equal(parent().status, "streaming");
+    assert.deepEqual(mirrored, []);
+    heldTurns[3]!.finish();
+    assert.equal(parent().status, "completed");
+    assert.deepEqual(mirrored, [id]);
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "completed");
   });
 });
 
-test("同步派单超时会先中断正在使用目录的子任务，再返回父任务", async t => {
-  await withHeldChannel(projDir, async channelId => {
-    await sendChannelMessage({ channelId, userId: alice.id, text: "父任务" });
+test("无目录冲突的两项委托可并行，用户新消息等待原会话汇总", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+    const first = await sendChannelMessage({ channelId, userId: alice.id, text: "并行检查" });
     await waitForTurns(1);
+    const next = await sendChannelMessage({ channelId, userId: bob.id, text: "其他需求" });
+    const a = await delegate(channelId, "检查 A");
+    const b = await delegate(channelId, "检查 B", reviewBot.id);
+    await waitForTurns(3);
+    assert.equal(getChannelTask(a.taskId)?.state, "running");
+    assert.equal(getChannelTask(b.taskId)?.state, "running");
+    heldTurns[0]!.finish();
+    heldTurns[1]!.finish();
+    heldTurns[2]!.finish();
+    await waitForTurns(4);
+    assert.equal(getChannelTask(first.taskIds[0]!)?.state, "running");
+    assert.equal(getChannelTask(next.taskIds[0]!)?.state, "queued");
+    assert.ok(heldTurns[3]!.input.includes(a.taskId) && heldTurns[3]!.input.includes(b.taskId));
+    heldTurns[3]!.finish();
+    await waitForTurns(5);
+    assert.match(heldTurns[4]!.input, /其他需求/);
+    heldTurns[4]!.finish();
+    assert.deepEqual(channelBusyBotIds(channelId), []);
+  });
+});
+
+test("依赖失败跳过审核，负责人收到原因并可继续派发下一轮", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+    await sendChannelMessage({ channelId, userId: alice.id, text: "处理" });
+    await waitForTurns(1);
+    const dev = await delegate(channelId, "开发");
+    const review = await delegate(channelId, "审核", reviewBot.id, [dev.taskId]);
+    await waitForTurns(2);
+    await stopChannelTask(alice.id, channelId, dev.taskId);
+    assert.equal(getChannelTask(review.taskId)?.state, "cancelled");
+    heldTurns[0]!.finish();
+    await waitForTurns(3);
+    assert.match(heldTurns[2]!.input, /前置任务未成功/);
+    await assert.rejects(delegate(channelId, "跨轮引用", reviewBot.id, [dev.taskId]), /同一轮/);
+    const retry = await delegate(channelId, "修复");
+    await waitForTurns(4);
+    heldTurns[3]!.finish();
+    assert.equal(getChannelTask(retry.taskId)?.state, "completed");
+    heldTurns[2]!.finish();
+    await waitForTurns(5);
+    assert.ok(heldTurns[4]!.input.includes(retry.taskId));
+    heldTurns[4]!.finish();
+  });
+});
+
+test("停止等待中的主任务会联动取消必要委托，不允许他人停止，不重复唤醒", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "处理" });
+    await waitForTurns(1);
+    const dev = await delegate(channelId, "开发");
+    const review = await delegate(channelId, "审核", beBot.id, [dev.taskId]);
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    await assert.rejects(stopChannelTask(bob.id, channelId, root.taskIds[0]!), /自己/);
+    await stopChannelTask(alice.id, channelId, root.taskIds[0]!);
+    await new Promise(r => setTimeout(r, 25));
+    for (const id of [root.taskIds[0]!, dev.taskId, review.taskId]) assert.equal(getChannelTask(id)?.state, "cancelled");
+    assert.ok(heldTurns[1]!.interrupted);
+    assert.equal(heldTurns.length, 2);
+    assert.deepEqual(channelBusyBotIds(channelId), []);
+  });
+});
+
+test("必要委托不可整单转交，中断失败后不能继续派单，重试停止仍有效", async t => {
+  await withHeldChannel(projDir, async channelId => {
+    addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "开发" });
+    await waitForTurns(1);
+    const dev = await delegate(channelId, "开发");
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    const next = { channelId, fromBotId: beBot.id, fromConvKey: getChannelBot(channelId, beBot.id)!.convKey,
+      targetBotId: reviewBot.id, task: "代做" };
+    await assert.rejects(executeChannelTransfer(next), /不能整单转交/);
+    const stop = t.mock.method(hub, "stop", async () => { throw new Error("模拟中断失败"); });
+    try {
+      await assert.rejects(stopChannelTask(alice.id, channelId, root.taskIds[0]!), /重试停止/);
+      assert.equal(getChannelTask(root.taskIds[0]!)?.state, "waiting");
+      await assert.rejects(executeChannelAssign(next), /正在停止/);
+    } finally { stop.mock.restore(); }
+    await stopChannelTask(alice.id, channelId, root.taskIds[0]!);
+    assert.equal(getChannelTask(dev.taskId)?.state, "cancelled");
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "cancelled");
+    assert.equal(heldTurns.length, 2);
+  });
+});
+
+test("派单后负责人仍在推理时停止，立即阻止下级派单，中断失败时保留重试入口", async t => {
+  for (const delayed of [false, true]) {
+    await withHeldChannel(undefined, async channelId => {
+      addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+      const root = await sendChannelMessage({ channelId, userId: alice.id, text: "并行开发" });
+      const rootId = root.taskIds[0]!;
+      await waitForTurns(1);
+      const dev = await delegate(channelId, "开发");
+      await waitForTurns(2);
+      const childKey = getChannelBot(channelId, beBot.id)!.convKey;
+      const actual = hub.stop.bind(hub);
+      const stop = t.mock.method(hub, "stop", async (key: string) => {
+        if (key === childKey) throw new Error("模拟成员停止失败");
+        return delayed ? "已请求中断，等待终态" : actual(key);
+      });
+      try {
+        await assert.rejects(stopChannelTask(alice.id, channelId, rootId), /重试停止/);
+        await assert.rejects(executeChannelAssign({ channelId, fromBotId: beBot.id, fromConvKey: childKey,
+          targetBotId: reviewBot.id, task: "代做" }), /正在停止/);
+        if (delayed) heldTurns[0]!.finish();
+        assert.equal(getChannelTask(rootId)?.state, "waiting");
+        assert.equal(channelSchedule(channelId).find(i => i.taskId === rootId)?.state, "waiting");
+      } finally { stop.mock.restore(); }
+      await stopChannelTask(alice.id, channelId, rootId);
+      assert.equal(getChannelTask(dev.taskId)?.state, "cancelled");
+      assert.equal(getChannelTask(rootId)?.state, "cancelled");
+      assert.deepEqual(channelBusyBotIds(channelId), []);
+      assert.equal(heldTurns.length, 2);
+    });
+  }
+});
+
+test("上级未保存等待点就重启，必要下级不得单独唤醒", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    addBotToChannel(alice.id, channelId, reviewBot.id, "", ["claude"]);
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "开发" });
+    await waitForTurns(1);
+    const dev = await delegate(channelId, "开发");
+    await waitForTurns(2);
+    await executeChannelAssign({ channelId, fromBotId: beBot.id, fromConvKey: getChannelBot(channelId, beBot.id)!.convKey,
+      targetBotId: reviewBot.id, task: "核查" });
+    await waitForTurns(3);
+    heldTurns[1]!.finish();
+    assert.equal(getChannelTask(dev.taskId)?.state, "waiting");
+    stopBotChannelOrchestrator();
+    // 模拟旧进程关闭，丢弃驱动尚未发出的 turn_start。
+    await Promise.all([feBot, reviewBot].map(bot => hub.stop(getChannelBot(channelId, bot.id)!.convKey)));
+    startBotChannelOrchestrator();
+    await new Promise(r => setImmediate(r));
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "cancelled");
+    assert.equal(getChannelTask(dev.taskId)?.state, "cancelled");
+    assert.deepEqual(channelBusyBotIds(channelId), []);
+  });
+});
+
+test("新对话不会恢复分隔线之前的汇总", async () => {
+  await withHeldChannel(projDir, async channelId => {
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "旧请求" });
+    await waitForTurns(1);
+    await delegate(channelId, "旧任务");
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
+    resetChannelContext(alice.id, channelId);
+    heldTurns[1]!.finish();
+    await new Promise(r => setImmediate(r));
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "cancelled");
+    assert.equal(heldTurns.length, 2);
+  });
+});
+
+test("飞书已绑定用户在等待及汇总中途换群均不镜像到新群", async t => {
+  const { createLinkCode, redeemLinkCode, unlink } = await import("../src/core/feishu-links.js");
+  const origin = { botId: "fs_join", openId: "ou_join", chatId: "oc_original" };
+  redeemLinkCode(createLinkCode(alice.id).code, origin.botId, origin.openId);
+  t.after(() => { unlink(origin.botId, origin.openId); });
+  for (const late of [false, true]) {
+    await withHeldChannel(projDir, async channelId => {
+      const sent: string[] = [];
+      t.after(registerChannelMirror((ch, m) => { if (ch.id === channelId) sent.push(m.id); }));
+      updateBotChannel(alice.id, channelId, { feishuChatId: origin.chatId, feishuBotId: origin.botId });
+      const root = await sendChannelMessage({ channelId, userId: alice.id, text: "核对", feishuOrigin: origin });
+      await waitForTurns(1);
+      await delegate(channelId, "开发");
+      heldTurns[0]!.finish();
+      await waitForTurns(2);
+      if (late) {
+        heldTurns[1]!.finish();
+        await waitForTurns(3);
+      }
+      updateBotChannel(alice.id, channelId, { feishuChatId: "oc_new" });
+      heldTurns[late ? 2 : 1]!.finish();
+      await new Promise(r => setImmediate(r));
+      if (!late) assert.equal(getChannelTask(root.taskIds[0]!)?.state, "cancelled");
+      assert.deepEqual(sent, []);
+    });
+  }
+});
+
+test("长时间开发不会因派发计时被中止，重启恢复等待中的负责人且不重跑未确认的操作", async t => {
+  await withHeldChannel(projDir, async channelId => {
+    const root = await sendChannelMessage({ channelId, userId: alice.id, text: "处理" });
+    await waitForTurns(1);
+    const dev = await delegate(channelId, "开发");
+    heldTurns[0]!.finish();
+    await waitForTurns(2);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     try {
-      const child = executeChannelAssign({ channelId, fromBotId: feBot.id,
-        fromConvKey: getChannelBot(channelId, feBot.id)!.convKey, targetBotId: beBot.id, task: "超时的子任务", wait: true });
-      const deadline = Date.now() + 5000;
-      while (heldTurns.length < 2 && Date.now() < deadline) await new Promise(r => setImmediate(r));
-      assert.equal(heldTurns.length, 2);
-      t.mock.timers.tick(30 * 60_000);
-      assert.equal((await child).ok, false);
-      assert.equal(heldTurns[1]!.interrupted, true);
-      assert.equal(heldTurns[0]!.interrupted, false);
+      t.mock.timers.tick(3 * 60 * 60_000);
+      assert.equal(getChannelTask(dev.taskId)?.state, "running");
+      assert.equal(heldTurns[1]!.interrupted, false);
     } finally { t.mock.timers.reset(); }
+    stopBotChannelOrchestrator();
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "waiting");
+    startBotChannelOrchestrator();
+    await waitForTurns(3);
+    assert.match(heldTurns[2]!.input, /cancelled/);
+    heldTurns[2]!.finish();
+    assert.equal(getChannelTask(root.taskIds[0]!)?.state, "completed");
   });
 });
 

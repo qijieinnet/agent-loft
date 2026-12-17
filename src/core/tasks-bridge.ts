@@ -39,6 +39,7 @@ import {
 } from "./bot-channels.js";
 import {
   executeChannelAssign,
+  currentChannelRunOf,
   executeChannelReply,
   executeChannelTransfer,
   executeSendToChannel,
@@ -519,7 +520,11 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       const wait = args.wait !== false;
       if (!targetBotId || !task) return fail("请提供 target_bot_id 和 task。");
       try {
+        if (!currentChannelRunOf(convKey)?.taskId) return fail("当前没有可派单的频道任务。");
+        const deps = args.depends_on ?? [];
+        if (!Array.isArray(deps) || deps.some(id => typeof id !== "string" || !id.trim())) return fail("depends_on 应为前置任务 ID 数组。");
         const res = await executeChannelAssign({
+          dependsOn: deps,
           channelId: chId,
           fromBotId: conv.botId,
           fromConvKey: convKey,

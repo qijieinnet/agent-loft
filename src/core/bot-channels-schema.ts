@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS bot_channel_tasks (
   id TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL,
   parent_task_id TEXT,
+  continuation_json TEXT,
   root_task_id TEXT NOT NULL,
   owner_bot_id TEXT,
   request_msg_id TEXT,

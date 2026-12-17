@@ -421,7 +421,7 @@ export function scheduleReconcileStreaming(delayMs = 300) {
 async function reconcileStaleStreaming() {
   if (reconciling || S.view !== "channel" || !C.id) return;
   const id = C.id;
-  const streaming = C.messages.filter((m) => m.status === "streaming");
+  const streaming = C.messages.filter((m) => m.status === "streaming" || m.status === "waiting");
   if (!streaming.length) return;
   const minSeq = Math.min(...streaming.map((m) => m.seq ?? 0).filter((s) => s > 0));
   if (!Number.isFinite(minSeq)) return;
@@ -462,8 +462,8 @@ async function reconcileStaleStreaming() {
 }
 
 function hasOrphanStreaming() {
-  const liveReplyIds = new Set((C.detail?.schedule ?? []).filter((t) => t.state === "running" && t.replyId).map((t) => t.replyId));
-  return C.messages.some((m) => m.status === "streaming" && !liveReplyIds.has(m.id));
+  const liveReplyIds = new Set((C.detail?.schedule ?? []).filter((t) => t.state !== "queued" && t.replyId).map((t) => t.replyId));
+  return C.messages.some((m) => (m.status === "streaming" || m.status === "waiting") && !liveReplyIds.has(m.id));
 }
 
 function cleanupChannelDom() {
@@ -1186,7 +1186,7 @@ function patchChannelAi(entry) {
     v.cancelled = null;
   }
 
-  if (working) {
+  if (working || m.status === "waiting") {
     v.actions = null;
   } else if (!v.actions || v.actionsText !== m.text || v.actionsFooter !== m.footer || v.actionsAt !== m.createdAt) {
     v.actionsText = m.text;
@@ -1339,8 +1339,8 @@ async function requeueChannelMsgWithMode(m, queuedTask, mode, btn) {
 function renderChannelUserActions(m) {
   const schedule = C.detail?.schedule ?? [];
   const active = schedule.filter((t) => t.messageId === m.id);
-  const hasQueued = m.status === "queued" || active.some((t) => t.state !== "running");
-  const myRunning = m.authorId === S.user?.id ? active.filter((t) => t.state === "running" && !t.stopping) : [];
+  const hasQueued = m.status === "queued" || active.some((t) => t.state === "queued");
+  const myRunning = m.authorId === S.user?.id ? active.filter((t) => t.state !== "queued" && !t.stopping) : [];
   return h(
     "div",
     { class: "user-actions", hidden: hasQueued },
@@ -1373,7 +1373,7 @@ function renderChannelQueueNote(m) {
   const mine = m.authorId === S.user?.id;
   const plain = !m.attachments?.length && !m.replyToId && !!m.text?.trim();
   for (const task of active) {
-    const busy = task.state === "running";
+    const busy = task.state !== "queued";
     // 运行中的操作收在 hover .user-actions 里，气泡下方不常驻冗余状态
     if (busy && !task.stopping) continue;
     const name = findBotInChannel(task.botId)?.name ?? "Bot";
@@ -1833,8 +1833,8 @@ function mountChannelComposer() {
 
 function stoppableChannelTasks() {
   const schedule = C.detail?.schedule ?? [];
-  const mine = schedule.filter((t) => t.state === "running" && !t.stopping && t.actorId === S.user?.id);
-  const hasOther = schedule.some((t) => !t.stopping && (t.actorId !== S.user?.id || t.state !== "running"));
+  const mine = schedule.filter((t) => t.state !== "queued" && !t.stopping && t.actorId === S.user?.id);
+  const hasOther = schedule.some((t) => !t.stopping && (t.actorId !== S.user?.id || t.state === "queued"));
   return { mine, hasOther };
 }
 
@@ -2981,7 +2981,7 @@ export function onChannelWsEvent(msg) {
       const entry = C.msgViews.get(msg.task.requestMsgId);
       if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
       if (["completed", "failed", "cancelled"].includes(msg.task.state)) {
-        const stuck = C.messages.some((m) => m.taskId === msg.task.id && m.status === "streaming");
+        const stuck = C.messages.some((m) => m.taskId === msg.task.id && (m.status === "streaming" || m.status === "waiting"));
         if (stuck) scheduleReconcileStreaming(250);
       }
       if (C.drawerOpen && C.drawerTab === "tasks") renderChannelDrawer();

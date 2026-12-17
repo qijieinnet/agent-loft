@@ -1572,7 +1572,7 @@ test("草稿的快速模式应用于第一轮，下一条新对话默认关闭",
 test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作对应当前回复", async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 });
   const userActions = page.locator(".msg-user-group").filter({ has: page.getByText("active", { exact: true }) }).locator(".user-actions button");
-  assert.deepEqual(await userActions.evaluateAll(els => els.map(el => el.title)), ["复制", "回退到此处"]);
+  assert.deepEqual(await userActions.evaluateAll(els => els.map(el => el.getAttribute("aria-label"))), ["复制", "回退到此处"]);
   await page.route("**/api/memos/sources", route => route.fulfill({ json: [] }));
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: text => { window.copied = text; } } });
@@ -2159,6 +2159,13 @@ for (const width of [1280, 390]) test(`频道协作：流式分支、最终答�
   assert.match(await branch.innerText(), /瓦力 → 伊娃/);
   assert.match(await branch.innerText(), /排队中/);
   assert.match(await feed.innerText(), /等待伊娃回复/);
+  parent.status = "waiting";
+  notice.taskId = "dev";
+  const review = { ...notice, taskId: "review", id: "review", seq: 4, collaboration: { ...notice.collaboration, targetName: "审核员", dependsOn: ["dev"] } };
+  await send([msg(parent), msg(notice), msg(review)]);
+  assert.match(await feed.innerText(), /等待伊娃完成/);
+  assert.doesNotMatch(await feed.innerText(), /汇总答复/);
+  await send([{ t: "ch-msg-del", messageId: review.id }]);
   notice.status = "completed";
   await send([msg(child), msg(notice), delta("c", "正在读取日志")]);
   await reply.getByText("正在读取日志").waitFor();
@@ -2167,7 +2174,9 @@ for (const width of [1280, 390]) test(`频道协作：流式分支、最终答�
   assert.ok(await feed.evaluate(el => el.scrollWidth <= el.clientWidth));
   child.status = "completed";
   child.text = "日志正常";
-  await send([msg(child), delta("p", "都成功了。")]);
+  parent.status = "streaming";
+  await send([msg(child), msg(parent), delta("p", "都成功了。")]);
+  assert.match(await feed.innerText(), /正在汇总/);
   await feed.getByText("都成功了。").waitFor();
   const live = await feed.innerText();
   assert.ok(live.indexOf("我来核对") < live.indexOf("日志正常") && live.indexOf("日志正常") < live.indexOf("都成功了"));

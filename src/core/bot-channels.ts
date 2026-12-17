@@ -79,7 +79,7 @@ export type BotChannelUser = {
 };
 
 export type BotChannelMessageKind = "user" | "bot" | "system" | "task";
-export type BotChannelMessageStatus = "queued" | "streaming" | "completed" | "error" | "cancelled" | "divider";
+export type BotChannelMessageStatus = "queued" | "streaming" | "waiting" | "completed" | "error" | "cancelled" | "divider";
 
 export type BotChannelStep = {
   kind: string;
@@ -92,6 +92,7 @@ export type ChannelCollaboration = {
   parentMessageId?: string;
   targetName: string;
   subject: string;
+  dependsOn?: string[];
   wait: boolean;
 };
 
@@ -121,6 +122,18 @@ export type BotChannelMessage = {
 };
 
 export type BotChannelTaskState = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";
+
+/** 当前派单轮次的恢复点。仅留在数据库，不向客户端暴露发起者的授权上下文。 */
+export type ChannelContinuation = {
+  actorId: string;
+  messageId: string;
+  userMessageId?: string;
+  chain: string[];
+  childIds: string[];
+  cancelling?: boolean;
+  delegated?: boolean;
+  approvalOrigin?: { feishu?: { botId: string; chatId: string; openId: string } };
+};
 
 export type BotChannelTask = {
   id: string;
@@ -1367,9 +1380,9 @@ export function updateChannelMessage(
 /** 服务重启后，把上次进程遗留的 queued / streaming 状态收尾，避免页面永久卡在排队或转圈 */
 export function cleanupStaleChannelMessages(): void {
   const now = Date.now();
-  sql("UPDATE bot_channel_tasks SET state = 'cancelled', error = '服务重启，任务已取消', updated_at = ? WHERE state IN ('queued','running','waiting')").run(now);
+  sql("UPDATE bot_channel_tasks SET state = 'cancelled', error = '服务重启，任务已取消', updated_at = ? WHERE state IN ('queued','running','waiting') AND continuation_json IS NULL").run(now);
   sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'queued'").run(now);
-  sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status = 'streaming'").run(now);
+  sql("UPDATE bot_channel_messages SET status = 'cancelled', updated_at = ? WHERE status IN ('streaming','waiting') AND NOT EXISTS (SELECT 1 FROM bot_channel_tasks t WHERE t.id = bot_channel_messages.task_id AND t.state = 'waiting' AND t.continuation_json IS NOT NULL)").run(now);
 }
 
 export function deleteChannelMessage(actorId: string, channelId: string, messageId: string): boolean {
@@ -1432,20 +1445,29 @@ export function getChannelTask(id: string): BotChannelTask | undefined {
   return row ? rowToTask(row) : undefined;
 }
 
+export function pendingChannelContinuations() {
+  const rows = sql("SELECT * FROM bot_channel_tasks WHERE state = 'waiting' AND continuation_json IS NOT NULL")
+    .all() as (ChannelTaskRow & { continuation_json: string })[];
+  return rows.map(row => ({ task: rowToTask(row), context: JSON.parse(row.continuation_json) as ChannelContinuation }));
+}
+
 export function updateChannelTask(
   id: string,
-  patch: Partial<{ ownerBotId: string; state: BotChannelTaskState; resultText: string; error: string }>,
+  patch: Partial<{ ownerBotId: string; state: BotChannelTaskState; resultText: string; error: string; continuation: ChannelContinuation }>,
 ): BotChannelTask | undefined {
   const existing = getChannelTask(id);
   if (!existing) return undefined;
   const now = Date.now();
   sql(
-    `UPDATE bot_channel_tasks SET owner_bot_id = ?, state = ?, result_text = ?, error = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE bot_channel_tasks SET owner_bot_id = ?, state = ?, result_text = ?, error = ?,
+      continuation_json = CASE WHEN ? IS NULL THEN continuation_json ELSE ? END, updated_at = ? WHERE id = ?`,
   ).run(
     patch.ownerBotId ?? existing.ownerBotId ?? null,
     patch.state ?? existing.state,
     patch.resultText !== undefined ? patch.resultText.slice(0, 32_000) : existing.resultText ?? null,
     patch.error !== undefined ? patch.error.slice(0, 2000) : existing.error ?? null,
+    patch.state ?? null,
+    patch.continuation ? JSON.stringify(patch.continuation) : null,
     now,
     id,
   );
@@ -1714,7 +1736,7 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
   lines.push(
     "",
     "### 频道协作工具说明",
-    "- `channel_assign`：当请求的某一部分更适合同频道另一位专业 Bot 处理时，派发子任务给对方并等待结果返回，再由你整合汇报给用户；如涉及共享目录修改，可在 `resources` 中声明 `workspace:<目录>` 防止并发冲突。",
+    "- `channel_assign`：当请求的某一部分更适合同频道另一位专业 Bot 处理时，登记子任务后立即返回任务 ID。开发后审核等有先后关系的任务必须用 depends_on 指定前置任务 ID。派完同批任务就结束本轮，不要自行补做、轮询或提前汇总。系统会在所有必要子任务结束后自动唤醒你验收，必要时可再派修复和复审；如涉及共享目录修改，可在 `resources` 中声明 `workspace:<目录>` 防止并发冲突。",
     "- `channel_transfer`：当整个请求完全属于另一位成员的职责范围时，将任务整单转交给对方，然后直接结束本轮回复。",
     "- `channel_reply`：需要向同频道另一位成员快速提问、核对细节或确认接口时发起简短追问（每轮最多 2 次）。",
     "- `channel_history`：翻阅更早的频道消息记录。",
