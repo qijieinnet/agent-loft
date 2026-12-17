@@ -81,7 +81,10 @@ self.addEventListener("notificationclick", event => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const existing = windows.find(w => {
       const page = localUrl(w.url);
-      return page?.pathname === "/";
+      // 同一台既可能独立打开，也可能正作为另一台的 iframe 或在后台同步订阅。
+      // 嵌入页不监听通知，激活它会吞掉这次跳转。
+      return w.frameType !== "nested" && page?.pathname === "/" &&
+        !page.searchParams.has("loft-relay") && !page.searchParams.has("allow-embed");
     });
     if (existing) {
       await existing.focus().catch(() => {});

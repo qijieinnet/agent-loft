@@ -6,7 +6,7 @@ import { baseName } from "./topbar.js";
 import { newDraft, openConversation } from "./messages.js";
 import { convExpert, expertIcon, setDraftExpert } from "./experts.js";
 import { leaveRemote } from "./remote.js";
-import { reportShellState } from "../lib/shell.js";
+import { HOME, reportShellState } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
@@ -501,7 +501,9 @@ function weixinState(id) {
 export function bootstrapQuery() {
   const q = new URLSearchParams({ recent: String(pages.recent.show), open: JSON.stringify(sideState.open.map((d) => [d, dirState(d).show])) });
   // 正开着的会话；刚打开页面时是地址里带的那条（可能在后面几页）
-  const current = S.current ?? decodeURIComponent(contentHash().slice(1));
+  // 其他机台的通知只由目标机台解析，不能把它的会话 key 带到入口的请求里。
+  const srv = new URLSearchParams(location.search).get("srv");
+  const current = S.current ?? (srv && srv !== HOME ? "" : decodeURIComponent(contentHash().slice(1)));
   if (current) q.set("current", current);
   return `?${q}`;
 }

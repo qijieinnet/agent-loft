@@ -8,7 +8,7 @@ import { renderTopbar } from "../views/topbar.js";
 import { applyEvent, openConversation, renderIdleNotice } from "../views/messages.js";
 import { upsertInteraction } from "../views/interaction.js";
 import { setBusy } from "../views/composer.js";
-import { SH, shownHere } from "./shell.js";
+import { applyShellInfo, SH, shownHere } from "./shell.js";
 import { currentPushSub } from "./push.js";
 import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
@@ -73,8 +73,11 @@ export const WS = {
       if (this.stopped) return;
       // 握手被拒（401）在浏览器里只表现为 1006：问一下是不是登录态没了
       try {
-        const me = await (await fetch("/api/me", { credentials: "same-origin" })).json();
-        if (!me.authed) {
+        const response = await fetch("/api/me", { credentials: "same-origin" });
+        const me = response.ok ? await response.json() : null;
+        // 503 等错误也可能返回 JSON，只有明确的登录失效才能清空离线机台目录。
+        if (this.sock !== sock || this.stopped) return;
+        if (response.status === 401 || me?.authed === false) {
           this.stopped = true;
           showAuth();
           return;
@@ -221,6 +224,13 @@ document.addEventListener("visibilitychange", () => {
 async function resync() {
   try {
     const data = await api(`/api/bootstrap${bootstrapQuery()}`);
+    if (WS.stopped) return;
+    if (S.user?.id && data.user?.id && data.user.id !== S.user.id) {
+      // 另一标签页已切换账号，不能把新账号的数据合并进旧工作台。
+      location.reload();
+      return;
+    }
+    if ("servers" in data) applyShellInfo(data.servers);
     applyBootstrap(data);
     S.remote = data.remote ?? null;
     const live = new Set(data.pending.map((i) => i.id));

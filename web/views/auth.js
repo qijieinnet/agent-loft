@@ -1,16 +1,17 @@
 import { $app, fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { S } from "../state.js";
+import { desktop, framed, S } from "../state.js";
 import { WS } from "../lib/ws.js";
 import { boot } from "./layout.js";
 import { closeSelectionActions } from "./selection-actions.js";
-import { mountSwitcher } from "../lib/shell.js";
+import { mountSwitcher, resetShell } from "../lib/shell.js";
 
 // ---------- 登录 ----------
 
 export async function showAuth() {
-  closeSelectionActions();
   WS.stopped = true;
+  if (!desktop && !framed) void resetShell();
+  closeSelectionActions();
   WS.sock?.close();
   let me = { needsSetup: false };
   try {

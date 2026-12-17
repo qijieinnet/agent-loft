@@ -1,7 +1,9 @@
 import { $app, fill, h, icon } from "./dom.js";
 import { api } from "./api.js";
 import { closeMenu, showMenu } from "./overlay.js";
-import { currentPushSub } from "./push.js";
+import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
+import { LAST, clearDirectory, saveDirectory } from "./shell-cache.js";
+import { currentPushSub, releaseForeignPushSub } from "./push.js";
 import { desktop, framed, isAdmin, S, ui } from "../state.js";
 
 // ---------- 多服务器：左上角切换到别的 agent-loft ----------
@@ -20,7 +22,7 @@ import { desktop, framed, isAdmin, S, ui } from "../state.js";
 const NS = "agent-loft";
 /** 外壳自己在列表里的 id（和服务端 core/servers.ts 的 SELF_ID 一致） */
 export const HOME = "home";
-const LAST = "aim.server";
+
 /** 页面加载完了还没报到：多半是被拒绝嵌入、卡在登录网关，或者连不上 */
 const READY_WAIT_MS = 4000;
 /** 一直没加载完 */
@@ -29,8 +31,10 @@ const LOAD_WAIT_MS = 25000;
 export const SH = {
   /** "host"：外壳；"guest"：被嵌着；null：没有多服务器 */
   role: null,
-  /** [{ id, name, icon, url?, pending, busy, state }]，第一个是外壳自己。state：ready / loading / down */
+  /** [{ id, name, icon, url?, pending, busy, state }]，第一个是外壳自己。state：idle / ready / loading / down */
   servers: [],
+  /** 仅有本地目录时不向 iframe 分发任何订阅。 */
+  cached: false,
   /** 外壳上正在显示哪台 */
   current: HOME,
   /** 被嵌时：这台在外壳列表里的 id，外壳现在是不是正显示着这台，外壳的地址 */
@@ -330,6 +334,13 @@ addEventListener("resize", () => {
   for (const f of frames.values()) padFrame(f);
 });
 
+// 未访问过的机台不加载工作台。切走后保留已经打开的页面、终端和输入框。
+function ensureFrame(id) {
+  const s = SH.servers.find(server => server.id === id);
+  if (s && id !== HOME && !frames.has(id)) createFrame(s);
+  return frames.get(id);
+}
+
 function showCurrent() {
   if (!box) return;
   // 跟着当前历史记录保存：刷新沿用这台，新打开的对话链接仍可直接定位本机。
@@ -344,9 +355,11 @@ function showCurrent() {
 export function switchServer(id) {
   if (SH.role !== "host" || !SH.servers.some((s) => s.id === id)) return;
   closeMenu();
+  ensureFrame(id);
+  // 冷启动时 applyShellInfo 已经选中通知对应的机台，仍要记住这次选择。
+  localStorage.setItem(LAST, id);
   if (id !== SH.current) {
     SH.current = id;
-    localStorage.setItem(LAST, id);
     showCurrent();
     for (const f of frames.values()) if (f.ready) post(f, { t: "active", current: id });
     emit("aim:shell-active");
@@ -365,9 +378,9 @@ export function switchServer(id) {
  */
 export function routeToServer(srv, key) {
   if (SH.role !== "host" || !srv || srv === HOME) return false;
+  switchServer(srv);
   const f = frames.get(srv);
   if (!f) return false;
-  switchServer(srv);
   if (key) sendWhenReady(f, { t: "open", key });
   return true;
 }
@@ -376,29 +389,25 @@ export function routeToServer(srv, key) {
  * 服务端给的列表（bootstrap 的 servers）。启动时、设置里改了之后调；null 就是没有别的服务器了。
  * 首次调用时 want 是想先显示哪台（通知点进来的、上次看的）
  */
-export function applyShellInfo(info, want) {
+export function applyShellInfo(info, want, cached = false) {
   if (desktop || framed) return;
+  SH.cached = cached;
+  if (!cached && S.user) void saveDirectory(S.user.id, info);
   frameable ??= new Set((info?.list ?? []).map((s) => s.url));
-  if (!info?.list?.length) {
-    if (SH.role !== "host") return;
-    const cleanup = Promise.all([...frames.values()].map(dropFrame));
-    SH.role = null;
-    SH.servers = [];
-    SH.current = HOME;
-    showCurrent();
-    const oldBox = box;
-    box = null;
-    void cleanup.then(() => oldBox?.remove());
-    emit("aim:shell-active");
-    rerender();
-    return;
+  if (SH.push) {
+    for (const s of SH.servers) {
+      if (s.id === HOME || info?.list.some(next => next.id === s.id && next.url === s.url)) continue;
+      forgetRelay(s);
+      if (!frames.has(s.id)) syncRelay(s, SH.push, S.user?.id, true);
+    }
   }
+  if (!info?.list?.length) return closeHost();
   const first = SH.role !== "host";
   SH.role = "host";
   const old = new Map(SH.servers.map((s) => [s.id, s]));
   SH.servers = [
-    { id: HOME, name: info.self.name, icon: info.self.icon, ...local, state: "ready" },
-    ...info.list.map((s) => ({ pending: 0, busy: 0, state: "loading", ...old.get(s.id), ...s })),
+    { id: HOME, name: info.self.name, icon: info.self.icon, ...local, state: cached ? "loading" : "ready" },
+    ...info.list.map((s) => ({ pending: 0, busy: 0, state: "idle", ...old.get(s.id), ...s })),
   ];
   if (!box) {
     box = h("div", { class: "server-frames", hidden: true });
@@ -409,7 +418,6 @@ export function applyShellInfo(info, want) {
     if (!s || s.url !== f.s.url) dropFrame(f);
     else f.s = s;
   }
-  for (const s of SH.servers) if (s.id !== HOME && !frames.has(s.id)) createFrame(s);
   for (const f of frames.values()) {
     f.iframe.title = f.s.name;
     setFrameState(f);
@@ -420,12 +428,47 @@ export function applyShellInfo(info, want) {
     const pick = want ?? last ?? HOME;
     SH.current = SH.servers.some((s) => s.id === pick) ? pick : HOME;
   } else if (!SH.servers.some((s) => s.id === SH.current)) SH.current = HOME;
+  const selected = ensureFrame(SH.current);
   showCurrent();
-  if (SH.current !== HOME) padFrame(frames.get(SH.current));
+  if (selected) padFrame(selected);
   emit("aim:shell-active");
   rerender();
   broadcastServers();
-  void refreshShellPush();
+  if (!cached) void refreshShellPush();
+}
+
+function closeHost() {
+  SH.cached = false;
+  if (SH.role !== "host") return;
+  const cleanup = Promise.all([...frames.values()].map(dropFrame));
+  SH.push = null;
+  SH.role = null;
+  SH.servers = [];
+  SH.current = HOME;
+  showCurrent();
+  const oldBox = box;
+  box = null;
+  void cleanup.then(() => oldBox?.remove());
+  emit("aim:shell-active");
+  rerender();
+}
+
+/** 网络失败保留目录。入口失去登录或切换账号时立即丢弃旧页面，不影响各机台自己的登录。 */
+export function resetShell() {
+  if (SH.cached) fill($app);
+  relayRevision++;
+  cancelRelays();
+  SH.push = null;
+  closeHost();
+  frameable = null;
+  return clearDirectory();
+}
+
+export function markHomeOffline() {
+  if (!SH.cached) return;
+  SH.servers[0].state = "down";
+  rerender();
+  broadcastServers();
 }
 
 function onGuestMessage(f, m) {
@@ -483,22 +526,38 @@ export function reportShellState(pending, busy) {
 
 const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+let relayRevision = 0;
+
 /** 这个浏览器的通知订阅开了 / 关了：告诉各台。设置里开关通知后、启动时调 */
 export async function refreshShellPush() {
-  if (SH.role !== "host") return;
+  if (SH.role !== "host" || SH.cached) return;
+  const revision = ++relayRevision;
   let next = null;
-  const sub = await currentPushSub();
-  if (sub) {
-    try {
+  try {
+    const sub = await currentPushSub({ strict: true });
+    if (revision !== relayRevision || SH.role !== "host") return;
+    // 先检查归属，避免转发上一个账号的订阅。确认失效时也撤销之前已转发的订阅。
+    if (sub && await releaseForeignPushSub(sub)) {
+      if (revision !== relayRevision) return;
       const vapid = await api("/api/push/relay-key");
       // 订阅得是对着这台的公钥开的，各台用这把密钥签名才推得过去
       const key = sub.options?.applicationServerKey;
       if (!key || b64url(key) === vapid.publicKey) next = { subscription: sub.toJSON(), vapid };
-    } catch {
-      // 拿不到就先不转
+    }
+  } catch {
+    // 读取浏览器订阅或服务端密钥失败时维持原订阅。
+    return;
+  }
+  if (SH.role !== "host" || SH.cached || revision !== relayRevision) return;
+  const old = SH.push;
+  const push = next ?? old;
+  if (push) {
+    for (const s of SH.servers) {
+      if (s.id === HOME || !canFrame(s.url)) continue;
+      if (!next) forgetRelay(s);
+      if (!frames.has(s.id)) syncRelay(s, push, S.user?.id, !next);
     }
   }
-  const old = SH.push;
   if (old?.subscription.endpoint === next?.subscription.endpoint) return;
   SH.push = next;
   for (const f of frames.values()) {
@@ -610,10 +669,11 @@ export function shellBooted() {
   relayStopped = false;
   toHost({ t: "state", ...local });
   applyRelayPush();
-  if (pendingOpen) {
-    emit("aim:shell-open", pendingOpen);
-    pendingOpen = null;
-  }
+  if (!pendingOpen) return false;
+  const key = pendingOpen;
+  pendingOpen = null;
+  emit("aim:shell-open", key);
+  return true;
 }
 
 window.addEventListener("message", (e) => {

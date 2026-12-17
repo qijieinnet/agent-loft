@@ -245,3 +245,14 @@
     grid-column: 1 / -1;
   }
 }
+
+/* 入口未连接时，目录仍可用于打开其他机台。 */
+.shell-status {
+  overflow: auto;
+  padding-block: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-bottom));
+}
+
+.shell-status .btn {
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}

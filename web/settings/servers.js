@@ -1,4 +1,6 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
+import { desktop, framed } from "../state.js";
+import { offlineReady } from "../lib/shell-cache.js";
 import { canFrame, openForAuth } from "../lib/shell.js";
 import { markDirty, saveButton, saveConfig, settingsLink } from "./common.js";
 
@@ -15,6 +17,18 @@ export function serversTab(cfg, panel) {
   fill(panel, listSection(cfg), embeddersSection(cfg));
 }
 
+async function updateCacheStatus() {
+  const status = document.querySelector(".srv-cache-status");
+  if (status) status.textContent = await offlineReady()
+    ? "本设备已缓存启动页面和服务器列表，入口离线时仍可切换。"
+    : "离线入口尚未就绪，请保持联网并允许本地存储。";
+}
+
+navigator.serviceWorker?.addEventListener("message", event => {
+  if (event.data?.type === "shell-cache-checked") void updateCacheStatus();
+});
+document.addEventListener("aim:shell-cache", updateCacheStatus);
+
 /** 这台能切到哪几台 */
 function listSection(cfg) {
   const box = h("div", { class: "section", "data-form": "" });
@@ -22,6 +36,7 @@ function listSection(cfg) {
   const selfName = h("input", { "aria-label": "本机名称", value: cfg.servers.selfName, placeholder: "空着用主机名" });
   const rows = h("div", { class: "srv-rows" });
   const list = cfg.servers.list.map((s) => ({ ...s }));
+  if (list.length && !desktop && !framed) requestAnimationFrame(updateCacheStatus);
   const opened = new Set();
   const records = new WeakMap();
 
@@ -136,6 +151,7 @@ function listSection(cfg) {
     box,
     h("h4", {}, "切换服务器"),
     h("div", { class: "muted" }, HINT),
+    list.length && !desktop && !framed ? h("small", { class: "srv-cache-status", role: "status" }) : null,
     h("div", { class: "settings-related" }, "需要同步数据？", settingsLink("links", "设置跨实例同步")),
     h("div", { class: "field", role: "group", "aria-label": "这台服务器" }, h("span", {}, "这台"),
       h("div", { class: "srv-edit-fields self" }, selfIcon, selfName), h("small", {}, "左上角列表里这台的图标（一个 emoji）和名字")),

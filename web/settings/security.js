@@ -3,7 +3,8 @@ import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { confirmDialog } from "../lib/overlay.js";
 import { copyText } from "../lib/markdown.js";
-import { isAdmin, S } from "../state.js";
+import { resetShell } from "../lib/shell.js";
+import { desktop, framed, isAdmin, S } from "../state.js";
 import { dropPushSub } from "../lib/push.js";
 import { field, loadError, markClean, saveButton } from "./common.js";
 
@@ -16,6 +17,7 @@ export async function accountTab(page) {
     try {
       const localPushEndpoints = await dropPushSub().catch(() => []);
       await api("/api/logout", { method: "POST", body: { localPushEndpoints } });
+      if (!desktop && !framed) await resetShell();
       location.reload();
     } catch (err) {
       toast(err.message);

@@ -26,7 +26,8 @@ import { openConvContextMenu, runDesktopMenu, syncDesktopMenu } from "./topbar.j
 import { selectRightPanel } from "./workspace-entry.js";
 import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
-import { applyShellInfo, handleAllowEmbed, HOME, mountSwitcher, refreshShellPush, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
+import { cachedOwner, readDirectory } from "../lib/shell-cache.js";
+import { SH, applyShellInfo, markHomeOffline, resetShell, handleAllowEmbed, HOME, mountSwitcher, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { registerSelectionActions } from "./selection-actions.js";
 import { quoteInComposer, bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
@@ -192,15 +193,133 @@ export function openChannelView(channelId) {
   return import("./channels.js").then((m) => m.openChannel(channelId), (err) => toast(`群组加载失败：${err.message}`));
 }
 
+// 服务端响应前也要能处理通知。未知机台的会话 ID 不能在本机打开。
+let pendingNotice = null;
+let homeReady = false;
+let deferHomeView = false;
+
+// 只在第一次切回入口时加载它的默认对话。直接点击本机通知时由通知接管。
+document.addEventListener("aim:shell-active", () => {
+  if (!deferHomeView || SH.current !== HOME) return;
+  deferHomeView = false;
+  if (!WS.stopped) void openInitialView().then(preloadCommands).catch(err => toast(err.message));
+});
+let retryHome = null;
+function openNotice(url) {
+  const srv = url.searchParams.get("srv");
+  if (srv && srv !== HOME) {
+    if (!routeNotice(url) && !homeReady) pendingNotice = url;
+    return;
+  }
+  if (url.hash) deferHomeView = false;
+  switchServer(HOME);
+  if (homeReady && !WS.stopped) showConversation(decodeURIComponent(url.hash.slice(1)));
+  else pendingNotice = url;
+}
+
+if (!framed && !desktop && navigator.serviceWorker) {
+  navigator.serviceWorker.addEventListener("message", e => {
+    if (e.data?.type !== "open") return;
+    const url = new URL(e.data.url, location.origin);
+    if (url.origin !== location.origin || url.pathname !== "/") return;
+    pendingNotice = null;
+    openNotice(url);
+  });
+  window.addEventListener("online", () => retryHome?.());
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) retryHome?.();
+  });
+}
+
+function homeStatus(failed) {
+  const home = SH.servers[0];
+  const card = h("div", { class: "auth-card", role: "status" },
+    h("h1", {}, failed ? `暂时连不上 ${home.name}` : `正在连接 ${home.name}…`),
+    h("p", {}, "可从本地保存的列表打开其他服务器。"),
+    ...SH.servers.slice(1).map(server => h("button", {
+      class: "btn", onclick: () => switchServer(server.id),
+    }, server.name)),
+    failed ? h("button", { class: "btn primary", onclick: () => retryHome?.() }, "重新连接") : null,
+  );
+  fill($app, h("div", { class: "auth shell-status" }, card));
+}
+
+function applyLanding(info, cached) {
+  const url = new URL(location.href);
+  const srv = url.searchParams.get("srv");
+  const want = srv || history.state?.loftServer || (url.hash.length > 1 ? HOME : undefined);
+  applyShellInfo(info, want, cached);
+  if (srv && (!cached || srv === HOME || info.list.some(s => s.id === srv))) {
+    if (srv !== HOME) routeNotice(url);
+    url.searchParams.delete("srv");
+    history.replaceState(history.state, "", url.pathname + url.search + (srv === HOME ? url.hash : ""));
+  }
+  const queuedServer = pendingNotice?.searchParams.get("srv");
+  if (queuedServer && queuedServer !== HOME && (routeNotice(pendingNotice) || !cached)) pendingNotice = null;
+}
+
+function checkShellOwner(user) {
+  if (framed || desktop) return;
+  const owner = cachedOwner();
+  if (!owner || owner === user?.id) return;
+  pendingNotice = null;
+  void resetShell();
+}
+
+async function getHome() {
+  const controller = new AbortController();
+  const timeout = SH.cached ? setTimeout(() => controller.abort(), 12000) : null;
+  const opts = { signal: controller.signal };
+  try {
+    const me = await api("/api/me", opts).catch(err => {
+      if (err.status === 401) return { authed: false };
+      throw err;
+    });
+    if (typeof me?.authed !== "boolean") throw new Error("无法获取登录状态");
+    if (!me.authed) return null;
+    checkShellOwner(me.user);
+    const data = await api(`/api/bootstrap${bootstrapQuery()}`, opts);
+    if (!data || !Array.isArray(data.pending)) throw new Error("无法获取工作台配置");
+    if (data.user?.id !== me.user?.id) checkShellOwner(data.user ?? me.user);
+    return { me, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function boot() {
   stopSidebarMetrics(true);
-  const me = await api("/api/me");
-  if (!me.authed) return showAuth();
+  WS.stopped = true;
+  retryHome = null;
+  if (!desktop && !framed && !SH.cached && cachedOwner()) {
+    // IndexedDB 被其他标签页阻塞时，仍能回到正常在线启动。
+    const cached = await Promise.race([readDirectory(), new Promise(resolve => setTimeout(resolve, 500, null))]);
+    if (cached) applyLanding(cached, true);
+  }
+  if (SH.cached) homeStatus(false);
+  let result;
+  try {
+    result = await getHome();
+  } catch (err) {
+    if (err.status === 401) return; // api 已切回登录页
+    if (!SH.cached) throw err;
+    markHomeOffline();
+    retryHome = () => void boot().catch(err => toast(err.message));
+    homeStatus(true);
+    return;
+  }
+  if (!result) {
+    pendingNotice = null;
+    return showAuth();
+  }
+  const { me, data } = result;
+  if (!framed && !desktop && navigator.serviceWorker) {
+    void navigator.serviceWorker.register("/sw.js").then(() => clearAppNotifications()).catch(() => {});
+  }
   clearCommandCache();
   WS.stopped = false;
   WS.epoch = null;
   WS.hellos = 0;
-  const data = await api(`/api/bootstrap${bootstrapQuery()}`);
   WS.pendingReads.clear();
   S.resultReads.clear();
   S.displayedResult = null;
@@ -212,14 +331,7 @@ export async function boot() {
   S.quotaRefreshMin = data.quotaRefreshMin ?? 10;
   S.quotaEnabled = data.quotaEnabled !== false;
   S.remote = data.remote ?? null;
-  // 通知优先；刷新保留当前历史记录里的服务器；新打开的本机会话链接显示本机。
-  const landing = new URL(location.href);
-  const srv = landing.searchParams.get("srv");
-  if (srv) {
-    landing.searchParams.delete("srv");
-    history.replaceState(history.state, "", `${landing.pathname}${landing.search}${srv === HOME ? landing.hash : ""}`);
-  }
-  applyShellInfo(data.servers, srv || history.state?.loftServer || (location.hash.length > 1 ? HOME : undefined));
+  applyLanding(data.servers, false);
   applyBootstrap(data);
   S.pending = new Map(data.pending.map((i) => [i.id, i]));
   S.experts = data.experts ?? [];
@@ -234,7 +346,34 @@ export async function boot() {
     closeSide();
     void openSettings("service");
   });
-  if (srv && srv !== HOME) routeToServer(srv, decodeURIComponent(landing.hash.slice(1)));
+  homeReady = true;
+  // 嵌入页在请求登录和配置时就可能收到目标会话。先消费通知，避免等待默认会话的历史。
+  const homeNotice = pendingNotice;
+  pendingNotice = null;
+  if (homeNotice) openNotice(homeNotice);
+  deferHomeView = SH.role === "host" && SH.current !== HOME && !location.hash;
+  if (!shellBooted() && !deferHomeView && !homeNotice?.hash) await openInitialView();
+  requestAnimationFrame(() => {
+    ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
+  });
+  if (!deferHomeView) preloadCommands();
+  // 点了桌面端的系统通知 / 菜单栏里的待处理项：跳到对应会话
+  desktop?.onOpen((key) => {
+    // 不要求在 S.convs 里：侧栏分页，那条可能还没拉到；openConversation 会去服务端拿
+    showConversation(key);
+  });
+  // 页面的「更多」菜单在桌面端顶栏的「更多」里：点了哪项
+  if (desktopMenu) desktop.onMenu(runDesktopMenu);
+  if (desktopSettings) desktop.onOpenSettings(() => void openSettings());
+  // 多服务器的外层已在 refreshShellPush 中检查订阅，避免重复领取密钥。
+  if (navigator.serviceWorker && !framed && !desktop) {
+    if (SH.role !== "host") void releaseForeignPushSub().catch(() => {});
+    void WS.refreshPushPresence();
+  }
+  void handleAllowEmbed(confirmDialog, toast);
+}
+
+async function openInitialView() {
   const restoreSettings = /^#(settings|assistants)(?:\/(.*))?$/.exec(location.hash);
   const fromHash = decodeURIComponent(contentHash().slice(1));
   // 地址里指定的会话或视图优先；首页优先打开正在运行的对话。
@@ -259,40 +398,8 @@ export async function boot() {
   else if (landingTarget?.kind === "channel") await openChannelView(landingTarget.id);
   else if (landingTarget?.kind === "conv") await openConversation(landingTarget.key);
   else newDraft();
-  requestAnimationFrame(() => {
-    ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
-  });
-  preloadCommands();
   // 以前的技能页地址：技能现在在设置里
   if (fromHash === "skills") openSettings("技能");
-  // 点了桌面端的系统通知 / 菜单栏里的待处理项：跳到对应会话
-  desktop?.onOpen((key) => {
-    // 不要求在 S.convs 里：侧栏分页，那条可能还没拉到；openConversation 会去服务端拿
-    showConversation(key);
-  });
-  // 页面的「更多」菜单在桌面端顶栏的「更多」里：点了哪项
-  if (desktopMenu) desktop.onMenu(runDesktopMenu);
-  if (desktopSettings) desktop.onOpenSettings(() => void openSettings());
-  // 被嵌在别的服务器的页面里时，通知、角标都归外壳管
-  if ("serviceWorker" in navigator && !framed) {
-    navigator.serviceWorker.register("/sw.js").then(() => clearAppNotifications()).catch(() => {});
-    void releaseForeignPushSub()
-      .catch(() => {})
-      .then(() => WS.refreshPushPresence())
-      .then(() => refreshShellPush());
-    // 点了系统通知、页面本来就开着：跳到通知对应的会话
-    navigator.serviceWorker.addEventListener("message", (e) => {
-      if (e.data?.type !== "open") return;
-      const url = new URL(e.data.url, location.origin);
-      if (routeNotice(url)) return;
-      // 这台自己的通知：外壳正显示着别的服务器的话切回来
-      switchServer(HOME);
-      const key = decodeURIComponent(url.hash.slice(1));
-      showConversation(key);
-    });
-  }
-  shellBooted();
-  void handleAllowEmbed(confirmDialog, toast);
 }
 
 function renderLayout() {

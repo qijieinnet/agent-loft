@@ -25,11 +25,12 @@ function swReady(ms = 8000) {
   ]);
 }
 
-export async function currentPushSub() {
+export async function currentPushSub({ strict = false } = {}) {
   if (!pushSupport().ok) return null;
   try {
     return await (await swReady()).pushManager.getSubscription();
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return null;
   }
 }
@@ -76,9 +77,12 @@ export async function disableWorkbenchPush(endpoint, localSubscription) {
  * 登录后：这个浏览器上的通知订阅如果不是当前账号的（上一个人没退出就换了账号），
  * 退订掉 —— 推送服务随后会让服务端那条订阅失效，上一个人的通知就不会再推到这里。
  */
-export async function releaseForeignPushSub() {
-  const sub = await currentPushSub();
-  if (!sub) return;
+export async function releaseForeignPushSub(subscription) {
+  const sub = subscription ?? await currentPushSub();
+  if (!sub) return false;
   const { subscriptions } = await api("/api/push");
-  if (!subscriptions.some((d) => d.endpoint === sub.endpoint)) await sub.unsubscribe().catch(() => {});
+  if (subscriptions.some(d => d.endpoint === sub.endpoint)) return true;
+  // 即使浏览器暂时不能退订，也不能将旧账号的订阅交给这次登录的机台。
+  await sub.unsubscribe().catch(() => {});
+  return false;
 }

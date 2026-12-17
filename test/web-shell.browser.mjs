@@ -69,7 +69,7 @@ async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = 
       </script>`) });
     if (url.origin === host && url.pathname === "/lib/push.js") return route.fulfill({
       contentType: "text/javascript",
-      body: "export async function currentPushSub() { return window.mockSub; } export async function releaseForeignPushSub() {}",
+      body: "export async function currentPushSub() { return window.mockSub; } export async function releaseForeignPushSub() { return true; }",
     });
     try {
       return route.fulfill({ contentType: url.pathname.endsWith(".css") ? "text/css" : "text/javascript", body: await fs.readFile(new URL(vendor[url.pathname] ?? `web${url.pathname}`, root), "utf8") });
@@ -83,10 +83,12 @@ async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = 
   page.on("pageerror", (e) => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, []));
   const registered = guestAuthed && !guestDown ? page.waitForResponse((r) => r.url() === `${guest}/api/push/relay`) : Promise.resolve();
-  await page.goto(`${host}/#web%3A1`);
+  // 这组用例测试已打开的机台，先按通知进入，再切回入口。
+  await page.goto(`${host}/?srv=${serverId}`);
   await page.waitForFunction((down) => window.booted && (down || window.shell.SH.servers[1]?.state === "ready"), guestDown);
   const frame = page.frames().find((f) => f.url().startsWith(guest));
   if (!guestDown) await frame.waitForFunction(() => window.booted && window.shell.SH.push, null, { polling: 50 });
+  await page.evaluate(() => window.shell.switchServer("home"));
   return { page, frame, context, calls, subscriptions, registered };
 }
 

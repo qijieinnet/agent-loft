@@ -112,7 +112,13 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     assert.equal(page.headers.get("x-frame-options"), null);
     assert.match(page.headers.get("content-security-policy")!, /frame-src 'self' https:\/\/nas.example.com;/);
     assert.match(page.headers.get("content-security-policy")!, /frame-ancestors https:\/\/host.example.com;/);
-    await page.arrayBuffer();
+    const html = await page.text();
+    assert.match(html, /<meta name="loft-shell" content="[^"]*lib\/shell-cache\.js/);
+    const sync = await fetch(base + "/?loft-relay=1");
+    assert.equal(sync.headers.get("content-security-policy"), page.headers.get("content-security-policy"));
+    const relay = await sync.text();
+    assert.match(relay, /src="\/relay\.js"/);
+    assert.doesNotMatch(relay, /app\.js/);
     const bootstrap = await json<{ servers: { self: { id: string }; list: { name: string }[] } }>(call("/api/bootstrap", alice));
     assert.equal(bootstrap.servers.list[0]!.name, "NAS");
     assert.equal(bootstrap.servers.self.id, "home");

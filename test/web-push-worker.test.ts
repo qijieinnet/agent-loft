@@ -8,12 +8,12 @@ const botOrigin = "https://loft.test:8810";
 const systemOrigin = "https://loft.test";
 type Notice = { title:string; data:{url:string}; close:()=>void };
 
-function worker(origin: string) {
+function worker(origin: string, clients = {}) {
   const notices = new Map<string,Notice>();
   const listeners = new Map<string,(event:Record<string,unknown>)=>void>();
   let badge = 0;
   const self = {
-    location:{origin}, addEventListener:(kind:string,fn:(e:Record<string,unknown>)=>void) => listeners.set(kind,fn),
+    clients, location:{origin}, addEventListener:(kind:string,fn:(e:Record<string,unknown>)=>void) => listeners.set(kind,fn),
     registration:{
       scope:origin+"/", getNotifications: async () => [...notices.values()],
       showNotification: async (title:string,body:{tag:string;data:{url:string}}) => {
@@ -31,6 +31,7 @@ function worker(origin: string) {
   return {
     notices, badge:()=>badge,
     push:(tag:string,url:string,purpose = "workbench")=>dispatch("push",{data:{json:()=>({title:tag,body:"通知",tag,url,purpose})}}),
+    click:(notification:Notice)=>dispatch("notificationclick",{notification}),
     read:(page:string,data:object)=>dispatch("message",{source:{url:new URL(page, origin).href},data}),
   };
 }
@@ -50,4 +51,22 @@ test("工作台保留通知和角标，旧 Bot 推送不展示正文或跳转地
   await workbench.push("before sign-out", "/");
   await workbench.read("/", { type:"session-ended" });
   assert.equal(workbench.badge(), 0);
+});
+
+test("通知点击只交给顶层工作台，忽略嵌入页、授权页和同步页", async () => {
+  const calls: string[] = [];
+  function client(path: string, frameType: string) {
+    return { url: systemOrigin + path, frameType, focus: async () => {}, postMessage: () => calls.push(path) };
+  }
+  const pages = [client("/", "nested"), client("/?loft-relay=1", "top-level"), client("/?allow-embed=test", "auxiliary")];
+  const workbench = worker(systemOrigin, {
+    matchAll: async () => pages, openWindow: async (url: string) => calls.push(url),
+  });
+  const target = "/?srv=one#web%3A2";
+  await workbench.push("notification", target);
+  await workbench.click(workbench.notices.get("notification")!);
+  pages.push(client("/#welcome", "top-level"));
+  await workbench.push("notification", target);
+  await workbench.click(workbench.notices.get("notification")!);
+  assert.deepEqual(calls, [systemOrigin + target, "/#welcome"]);
 });

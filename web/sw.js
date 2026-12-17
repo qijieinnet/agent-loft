@@ -1,1 +1,1 @@
-importScripts("/lib/push-worker.js");
+importScripts("/lib/push-worker.js", "/lib/shell-worker.js");

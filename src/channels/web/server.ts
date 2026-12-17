@@ -41,7 +41,7 @@ import { currentUser, handleApi, takeUploads } from "./api.js";
 import { authEvents, ensureSetupToken, sessionUser } from "./auth.js";
 import { canSeeKey, sessionVisibleTo } from "./access.js";
 import { cookies } from "./http.js";
-import { assetToken, parseVersioned, stampIndex } from "./assets.js";
+import { webAssets, parseVersioned, stampIndex } from "./assets.js";
 import { compressedFile, compressibleExt, MIN_SIZE, pickEncoding } from "./compress.js";
 import { COOKIE } from "./api.js";
 import { HttpError, pageHeaders, sameOrigin, SECURITY_HEADERS, sendJson } from "./http.js";
@@ -165,13 +165,13 @@ function vendorFiles(): string[] {
 }
 
 /** 最近一次算出的指纹。每次打开页面都重算；带指纹的请求只跟它比，不用每个文件都扫一遍目录 */
-let latestToken: Promise<string> | undefined;
+let latestAssets: ReturnType<typeof webAssets> | undefined;
 
-function refreshToken(): Promise<string> {
-  const job = assetToken(RUNNING_VERSION, webRoot, vendorFiles());
-  latestToken = job;
+function refreshAssets() {
+  const job = webAssets(RUNNING_VERSION, webRoot, vendorFiles());
+  latestAssets = job;
   job.catch(() => {
-    if (latestToken === job) latestToken = undefined;
+    if (latestAssets === job) latestAssets = undefined;
   });
   return job;
 }
@@ -182,8 +182,8 @@ function refreshToken(): Promise<string> {
  */
 function serveIndex(req: http.IncomingMessage, res: http.ServerResponse, file: string): void {
   void (async () => {
-    const [token, stat] = await Promise.all([refreshToken(), fs.promises.stat(file)]);
-    const read = async () => Buffer.from(stampIndex(await fs.promises.readFile(file, "utf8"), token));
+    const [{ token, assets }, stat] = await Promise.all([refreshAssets(), fs.promises.stat(file)]);
+    const read = async () => Buffer.from(stampIndex(await fs.promises.readFile(file, "utf8"), token, assets));
     const encoding = stat.size >= MIN_SIZE ? pickEncoding(req.headers) : undefined;
     const body = encoding ? await compressedFile(`${file}#${token}`, stat.mtimeMs, stat.size, encoding, read) : await read();
     if (res.headersSent || res.destroyed) return;
@@ -216,11 +216,11 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: U
       res.end();
       return;
     }
-    void (latestToken ?? refreshToken())
+    void (latestAssets ?? refreshAssets())
       .catch(() => undefined)
-      .then((token) => {
+      .then((assets) => {
         try {
-          servePath(req, res, versioned.pathname, token === versioned.token);
+          servePath(req, res, versioned.pathname, assets?.token === versioned.token);
         } catch (err) {
           console.error("[web] 静态文件出错:", err);
           if (!res.headersSent) res.writeHead(500);
@@ -228,6 +228,10 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: U
         }
       });
     return;
+  }
+  // 切换器可以在不启动对方整个工作台的情况下同步推送。旧版忽略参数，仍能通过原有握手注册。
+  if (url.pathname === "/" && url.searchParams.get("loft-relay") === "1") {
+    return serveFile(req, res, path.join(webRoot, "relay.html"));
   }
   servePath(req, res, url.pathname, false);
 }
