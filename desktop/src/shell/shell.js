@@ -13,10 +13,41 @@ const call = (method, ...args) => window.loft.call(method, ...args);
 
 // ---------- 顶栏 ----------
 
+// 屏幕坐标和窗口位置由主进程处理，这里只上报实际可见布局（包括横向滚动）。
+let reportedTabs = "";
+function reportTabs() {
+  if (sortDragging || !state) return;
+  const rects = [...$servers.children].map(el => {
+    const { left, right } = el.getBoundingClientRect();
+    return { left, right };
+  });
+  const signature = JSON.stringify([window.devicePixelRatio, rects]);
+  if (reportedTabs === signature) return;
+  reportedTabs = signature;
+  window.loft.tabRects(rects);
+}
+function updateTabLayout() {
+  document.documentElement.style.setProperty("--shell-zoom", String(window.loft.zoomFactor()));
+  reportTabs();
+}
+updateTabLayout();
+window.addEventListener("resize", updateTabLayout);
+$servers.addEventListener("scroll", reportTabs);
+new ResizeObserver(reportTabs).observe($servers);
+const tabMarker = h("div", { class: "tab-marker", hidden: true });
+document.body.append(tabMarker);
+window.loft.onTabMarker(x => {
+  tabMarker.hidden = x == null;
+  if (x == null) return;
+  const bounds = $servers.getBoundingClientRect();
+  tabMarker.style.left = Math.max(bounds.left, Math.min(x, bounds.right)) + "px";
+});
+
 function renderBar() {
   document.body.classList.toggle("fullscreen", !!state.fullscreen);
+  const tabs = new Set(state.tabIds);
   $servers.replaceChildren(
-    ...state.servers.map((s) => {
+    ...state.servers.filter(s => tabs.has(s.id)).map((s) => {
       const active = s.id === state.activeId && !state.managing;
       const count = s.unread || s.pending.length;
       const detail = [STATUS_TEXT[s.status] ?? s.status, s.busy ? `${s.busy} 个运行中` : "", s.pending.length ? `${s.pending.length} 个待处理` : ""]
@@ -24,7 +55,15 @@ function renderBar() {
         .join(" · ");
       return h(
         "button",
-        { class: `tab ${s.status} ${active ? "active" : ""}`, "data-id": s.id, title: `${s.name}\n${detail}`, onclick: () => call("select", s.id) },
+        {
+          class: `tab ${s.status} ${active ? "active" : ""}`, "data-id": s.id,
+          title: [s.name, detail, state.servers.length > 1 ? "拖出标签栏可分窗，拖到其他窗口的标签栏可合并" : ""].filter(Boolean).join("\n"),
+          onclick: () => call("select", s.id),
+          oncontextmenu: e => {
+            e.preventDefault();
+            void call("tabMenu", s.id);
+          },
+        },
         serverIcon(s, "avatar"),
         h("span", { class: "name" }, s.name),
         h("span", { class: `status` }),
@@ -34,6 +73,7 @@ function renderBar() {
   );
   // 选中的标签滚进可见范围（标签多、窗口窄时）
   $servers.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  reportTabs();
   $usage.classList.toggle("on", state.managing && state.panel === "usage");
   $settings.classList.toggle("on", state.managing && state.panel === "manage");
   // 有新版本：设置按钮上一个小红点
@@ -54,7 +94,12 @@ $servers.addEventListener("click", (e) => {
   }
   lastTab = { id, at: now };
 });
-sortable($servers, { axis: "x", item: ".tab", onDrop: (id, to) => void call("moveServer", id, to), onEnd: flushRender });
+sortable($servers, {
+  axis: "x", item: ".tab",
+  onDrop: (id, to) => void call("moveTab", id, to),
+  onOutside: (phase, id, event) => window.loft.tabDrag(phase, id, event?.clientX, event?.clientY),
+  onEnd: flushRender,
+});
 
 // 用量汇总：已经开着再点一下回到当前服务器
 $usage.addEventListener("click", () => void call("toggleUsage"));

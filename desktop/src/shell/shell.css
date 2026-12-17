@@ -1,6 +1,6 @@
-/* 顶栏高度，和 main.js 里的 BAR 一致；红绿灯竖直居中在这一条里 */
+/* 对应 main.js 的 BAR 和 tab-layout.js 的最小高度，缩小时也给原生窗口按钮留出位置。 */
 :root {
-  --bar: 40px;
+  --bar: max(40px, 32px / var(--shell-zoom, 1));
 }
 
 body {
@@ -39,7 +39,7 @@ body {
   align-items: center;
   gap: 4px;
   /* 左边让出红绿灯，和第一个标签之间留点空 */
-  padding: 0 8px 0 86px;
+  padding: 0 8px 0 calc(86px / var(--shell-zoom, 1));
   -webkit-app-region: drag;
 }
 /* 全屏时没有红绿灯 */
@@ -289,6 +289,21 @@ html.os-darwin .bar-btn {
   background: var(--tab-active);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
   color: var(--fg);
+}
+.tab.sorting.outside {
+  opacity: 0.38;
+  box-shadow: none;
+}
+.tab-marker {
+  position: fixed;
+  top: 6px;
+  height: calc(var(--bar) - 12px);
+  width: 3px;
+  border-radius: 2px;
+  transform: translateX(-1px);
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 10;
 }
 /* 让位的项滑过去；拖着的那项紧跟鼠标，不加过渡 */
 .sorting-active > :not(.sorting) {

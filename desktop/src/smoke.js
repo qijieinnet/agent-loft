@@ -3,7 +3,7 @@
 // 用临时配置目录启动，检查自己的几个界面真的画得出来、没有脚本报错：
 // 首次启动向导 → 点「只连接其他服务器」→ 设置页的各个区块 → 用量汇总 → 菜单栏面板。
 // 这些界面是普通脚本拼的，没有类型检查，改坏了只会表现成「一片空白、点什么都没反应」。
-import { app, BaseWindow, Menu, powerMonitor, webContents } from "electron";
+import { app, BaseWindow, Menu, powerMonitor, screen, webContents } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -112,15 +112,16 @@ export async function runSmoke({ openPopover }) {
     await until(() => js(`document.querySelectorAll(".server-list > .server-item").length === 3 && document.querySelectorAll("#servers .tab").length === 3`), "三台服务器");
     const names = () => js(`window.loft.state().then((s) => s.servers.map((x) => x.name).join(","))`);
     const center = (sel) => js(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
-    const drag = async ([x0, y0], [x1, y1]) => {
-      shell.sendInputEvent({ type: "mouseDown", x: Math.round(x0), y: Math.round(y0), button: "left", clickCount: 1 });
+    const drag = async ([x0, y0], [x1, y1], wc = shell, beforeDrop) => {
+      wc.sendInputEvent({ type: "mouseDown", x: Math.round(x0), y: Math.round(y0), button: "left", clickCount: 1 });
       for (let i = 1; i <= 12; i++) {
         const x = Math.round(x0 + ((x1 - x0) * i) / 12);
         const y = Math.round(y0 + ((y1 - y0) * i) / 12);
-        shell.sendInputEvent({ type: "mouseMove", x, y, modifiers: ["leftButtonDown"] });
+        wc.sendInputEvent({ type: "mouseMove", x, y, modifiers: ["leftButtonDown"] });
         await sleep(16);
       }
-      shell.sendInputEvent({ type: "mouseUp", x: Math.round(x1), y: Math.round(y1), button: "left", clickCount: 1 });
+      await beforeDrop?.();
+      wc.sendInputEvent({ type: "mouseUp", x: Math.round(x1), y: Math.round(y1), button: "left", clickCount: 1 });
       await sleep(300);
     };
     // 第一行（名字上按住）拖到最后一行下半截
@@ -311,6 +312,129 @@ export async function runSmoke({ openPopover }) {
     const loaded = webContents.getAllWebContents().find((wc) => wc.getURL() === `${delayedUrl}/`);
     if (!loaded || !(await loaded.executeJavaScript('document.body.innerText.includes("服务端已启动")'))) return fail("自动重试后没有加载服务端页面");
     if (!BaseWindow.getAllWindows().some((w) => w.contentView.children.some((v) => v.webContents === loaded))) return fail("自动重试成功后页面没有显示在窗口里");
+    // 在真实窗口之间拖动同一个已加载的服务器，页面内存和原生视图都要保留。
+    const containing = wc => BaseWindow.getAllWindows().find(w => w.contentView.children.some(v => v.webContents === wc));
+    const original = containing(shell);
+    const area = screen.getPrimaryDisplay().workArea;
+    original.setBounds({ x: area.x, y: area.y, width: 780, height: 510 });
+    const page = original.contentView.children.find(v => v.webContents === loaded);
+    shell.setBackgroundThrottling(false);
+    await sleep(250);
+    for (const zoom of [1.5, 0.8, 0.5, 1]) {
+      shell.setZoomFactor(zoom);
+      await until(async () => {
+        const [width, bottom, left] = await js('[innerWidth, document.querySelector(".topbar").getBoundingClientRect().bottom, document.querySelector("#servers").getBoundingClientRect().left]');
+        const bounds = page.getBounds();
+        return Math.abs(width * zoom - bounds.width) < 2 && Math.round(bottom * zoom) === bounds.y &&
+          bounds.y >= 32 && (!isMac || Math.round(left * zoom) === 86);
+      }, `缩放 ${zoom} 时标签栏与服务页面、窗口按钮互不遮挡`, 3000);
+    }
+    await loaded.executeJavaScript(`document.body.append(document.createElement("textarea"));
+      document.querySelector("textarea").value = "保留草稿";`);
+    const detachedShell = () => webContents.getAllWebContents().find(w => w !== shell && w.getURL().endsWith("shell/index.html"));
+    const split = async () => {
+      const start = await center(`#servers .tab[data-id="${delayedId}"]`);
+      await drag(start, [start[0], 190]);
+      const other = await until(detachedShell, "拖出标签栏生成新窗口", 5000);
+      await until(() => other.executeJavaScript('document.querySelectorAll("#servers .tab").length === 1'), "独立窗口只显示被拖出的标签");
+      if (containing(loaded) !== containing(other) || !(await js('document.querySelectorAll("#servers .tab").length === 3'))) {
+        return fail("拆分后标签或服务器页面归属错误");
+      }
+      return other;
+    };
+    await sleep(250);
+    const other = await split();
+    const detached = containing(other);
+    const menuServers = () => Menu.getApplicationMenu().items.find(m => m.label === "服务器").submenu.items;
+    const firstShortcut = () => menuServers().find(m => m.accelerator === "CmdOrCtrl+1")?.label;
+    await until(() => firstShortcut() === "启动重试测试", "分窗数字快捷键指向本窗口第一个标签", 3000);
+    // CI 中分窗可能没有系统焦点，避免 pointermove 被合并到松手之后。
+    other.setBackgroundThrottling(false);
+    detached.setBounds({ x: area.x + 32, y: area.y + 100, width: 780, height: 500 });
+    await js('window.loft.call("manage")');
+    if (firstShortcut() !== "冒烟测试") return fail("切回原窗口后数字快捷键未恢复");
+    if (!(await js('document.querySelectorAll(".server-list > .server-item").length === 4')) ||
+        await other.executeJavaScript('window.loft.state().then(s => s.managing)')) return fail("多窗口设置页未独立或遗漏服务器");
+    await other.executeJavaScript('window.loft.call("manage")');
+    if (containing(loaded)) return fail("切到设置页后仍挂着服务器页面");
+    await pop.executeJavaScript(`window.loft.call("open", "${delayedId}", "smoke")`);
+    await until(() => detached.isVisible() && containing(loaded) === detached, "托盘入口定位到独立窗口", 2500);
+    const from = detached.getContentBounds();
+    const to = original.getContentBounds();
+    shell.setZoomFactor(1.5);
+    await until(async () => {
+      // innerWidth 先变化，resize 回调再计算原生窗口按钮的留白。等布局稳定后测量落点。
+      const [width, left] = await js('[innerWidth, document.querySelector("#servers").getBoundingClientRect().left]');
+      return Math.abs(width * 1.5 - to.width) < 2 && (!isMac || Math.round(left * 1.5) === 86);
+    }, "目标窗口放大到 150%", 3000);
+    if (other.getZoomFactor() !== 1) return fail("缩放目标窗口时影响了源窗口");
+    const start = await other.executeJavaScript(`(() => {
+      const r = document.querySelector("#servers .tab").getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    })()`);
+    const left = await js('document.querySelector("#servers .tab:nth-child(2)").getBoundingClientRect().left');
+    // y=50 在放大到 150% 后才属于标签栏。
+    const destination = [to.x - from.x + left * 1.5, to.y - from.y + 50];
+    const marker = () => until(() => js(`(() => {
+      const line = document.querySelector(".tab-marker");
+      return !line.hidden && Math.abs(parseFloat(line.style.left) - ${left}) < 1;
+    })()`), "目标窗口第二个标签前显示插入线", 2500);
+    await drag(start, destination, other, async () => {
+      await marker();
+      const move = ([x, y]) => other.sendInputEvent({ type: "mouseMove", x: Math.round(x), y: Math.round(y), modifiers: ["leftButtonDown"] });
+      move(start);
+      await until(() => js('document.querySelector(".tab-marker").hidden'), "拖回源窗口后清除插入线", 2500);
+      move(destination);
+      await marker();
+      other.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+      other.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+      await until(() => js('document.querySelector(".tab-marker").hidden'), "Esc 取消拖动", 2500);
+    });
+    if (containing(loaded) !== detached) return fail("取消拖动后页面归属发生了变化");
+    await drag(start, destination, other, marker);
+    await until(() => other.isDestroyed() && containing(loaded) === original, "拖回后关闭空窗口并恢复页面");
+    await until(() => js(`document.querySelector("#servers .tab:nth-child(2).active")?.dataset.id === "${delayedId}"`), "拖回后在第二个位置激活标签，当前顺序 " + await names(), 3000);
+    shell.setZoomFactor(1);
+    await until(() => page.getBounds().y === 40, "合并后恢复缩放", 3000);
+    const again = await split();
+    // 在松手前关闭目标窗口，迟到的 mouseUp 不应再拆出一个新窗口。
+    const target = containing(again);
+    target.setPosition(area.x, area.y);
+    original.setPosition(area.x, area.y + 100);
+    await js('window.loft.call("manage")');
+    const offset = target.getContentBounds().y - original.getContentBounds().y;
+    await drag(await center("#servers .tab"), [180, offset + 20], shell, async () => {
+      await until(() => again.executeJavaScript('!document.querySelector(".tab-marker").hidden'), "拖动时命中待关闭的分窗", 3000);
+      target.close();
+      await until(() => again.isDestroyed(), "松手前关闭目标窗口", 3000);
+    });
+    await until(() => js('document.querySelectorAll("#servers .tab").length === 4'), "取消后标签自动归回", 3000);
+    if (detachedShell()) return fail("关闭拖动目标后意外弹出了新窗口");
+
+    // 截取右键菜单，执行实际的菜单项，避免原生弹出菜单阻塞 CI。
+    const chooseTabMenu = async (id, label) => {
+      const popup = Menu.prototype.popup;
+      let menu;
+      try {
+        Menu.prototype.popup = function () { menu = this; };
+        await js(`window.loft.call("tabMenu", "${id}")`);
+      } finally {
+        Menu.prototype.popup = popup;
+      }
+      const action = menu?.items.find(item => item.label === label);
+      if (!action?.enabled) throw new Error("找不到标签菜单项 " + label);
+      action.click();
+    };
+    await chooseTabMenu(delayedId, "移到新窗口");
+    const multi = await until(detachedShell, "右键移到新窗口");
+    await until(() => multi.executeJavaScript('document.querySelectorAll("#servers .tab").length === 1'), "标签菜单创建分窗");
+    await chooseTabMenu(await js('document.querySelector("#servers .tab").dataset.id'), "移到窗口「启动重试测试」");
+    await until(() => multi.executeJavaScript('document.querySelectorAll("#servers .tab").length === 2'), "分窗中有两个标签");
+    await multi.executeJavaScript(`window.loft.call("select", "${delayedId}")`);
+    containing(multi).close();
+    await until(() => multi.isDestroyed() && js('document.querySelectorAll("#servers .tab").length === 4'), "关闭多标签分窗后全部归回");
+    await js(`window.loft.call("select", "${delayedId}")`);
+    if (containing(loaded) !== original || !(await loaded.executeJavaScript('document.querySelector("textarea")?.value === "保留草稿"'))) return fail("跨窗口移动时页面被重新加载");
     signedIn = true;
     await js('window.loft.call("refresh")');
     await until(() => pop.executeJavaScript('document.querySelectorAll(".quota-row").length === 4'), "菜单栏面板显示全部四个窗口");
@@ -408,7 +532,7 @@ export async function runSmoke({ openPopover }) {
 
     await sleep(500);
     if (errors.length) return fail("界面里有脚本报错");
-    console.log("冒烟测试通过：向导、设置页、菜单栏图标和面板、资源轮询与权限、服务端冷启动重试都正常");
+    console.log("冒烟测试通过：向导、设置页、标签分窗和合并、菜单栏图标和面板、资源轮询与权限、服务端冷启动重试都正常");
     app.exit(0);
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));
