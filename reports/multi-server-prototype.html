@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Loft · 多服务器工作台原型</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#192f34;--muted:#5f7478;--line:#dde6e5;--teal:#066656;--green:#16846b;--pale:#e0f2eb;--paper:#f5f8f7;--amber:#975010}
+body{margin:0;color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft Yahei",sans-serif;background:#ebf0ef}
+button,select,textarea,input{font:inherit;color:inherit;min-width:0}
+button,select{cursor:pointer;border-radius:9px;border:1px solid var(--line);background:white;padding:8px 13px;font-weight:500}
+button:hover:not(:disabled){background:#ebf4f1;border-color:#a8c9be}
+button:disabled{opacity:.48;cursor:default}
+input,textarea{border:0;background:transparent;outline:none}
+:focus-visible{outline:2px solid #399b85;outline-offset:2px}
+button.primary,.primary:hover:not(:disabled){background:var(--teal);color:white;border-color:transparent}
+.primary:hover{filter:brightness(1.1)}
+button.flat{background:transparent;border:0;padding:6px 8px}
+.flex,button,.brand,.pill,.line{display:flex;gap:8px;align-items:center}
+.spread{justify-content:space-between}
+.grow{flex:1;min-width:0}
+.muted,small{color:var(--muted);font-size:12px}
+svg{width:17px;height:17px;flex-shrink:0}
+#app{display:grid;grid-template-columns:300px minmax(0,1fr);height:100dvh;min-height:470px;max-width:1550px;margin:auto;background:white}
+aside,main{display:flex;flex-direction:column;min-height:0;min-width:0}
+aside{background:var(--paper);border-right:1px solid var(--line);padding:17px 14px 12px}
+.brand{font-weight:720;font-size:18px;letter-spacing:-.5px}
+.logo,.avatar{display:grid;place-items:center;width:31px;height:31px;border-radius:10px;color:white;background:var(--teal)}
+.logo svg{width:23px;height:23px}
+.search{border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--muted);padding:0 10px;margin:18px 0 10px}
+.search input{width:100%;height:37px;color:var(--ink)}
+.search:focus-within,.composer:focus-within{border-color:#6aab9d}
+#tabs{display:flex;gap:4px}
+#tabs button{font-size:13px;flex:auto;justify-content:center;white-space:nowrap;padding:6px 4px}
+#tabs .active{background:#fff;box-shadow:0 1px 4px #233d3b18;color:var(--teal);font-weight:650}
+#list{overflow:auto;flex:1;margin:4px -3px 8px;padding:0 3px}
+.group{font-size:12px;margin:19px 8px 5px;font-weight:600;color:var(--muted)}
+.row{display:block;width:100%;text-align:left;border:0;background:transparent;margin:2px 0;padding:10px 11px}
+.ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.active{background:var(--pale);color:#094e44}
+.row.active:hover{background:#d6ede5}
+.row .line{margin-top:4px;font-size:12px;color:var(--muted)}
+.dot{display:inline-block;border-radius:50%;width:7px;height:7px;background:#93a7aa;flex:none}
+.dot.live{background:var(--green)}
+.dot.wait{background:#d78b2b}
+.waiting{font-size:12px;color:var(--amber);font-weight:600}
+.count,.pill{border-radius:7px;padding:3px 8px;background:#ebf2f0;font-size:12px;white-space:nowrap}
+.count{background:#f9e9ce;color:var(--amber);padding:0 5px}
+#hosts{border-top:1px solid var(--line);padding-top:10px}
+#hosts select{width:100%;font-size:13px}
+#hosts .line{margin:10px 4px 0;gap:5px;font-size:12px;color:var(--muted)}
+#hosts .dot:not(:first-child){margin-left:8px}
+header{border-bottom:1px solid var(--line);padding:15px 22px}
+header h2{font-size:16px;line-height:1.45;margin:0 0 2px}
+#content{flex:1;overflow:auto;padding:22px clamp(18px,4vw,64px)}
+.inner{width:min(100%,735px);margin:auto}
+.crumb{margin:4px 0 26px;font-size:12px;color:var(--muted);gap:6px;flex-wrap:wrap}
+.user{max-width:87%;width:fit-content;margin:14px 0 22px auto;background:#edf3f2;border-radius:15px 15px 4px 15px;padding:12px 17px;overflow-wrap:anywhere;white-space:pre-wrap}
+.avatar{background:#d9f0e7;color:var(--teal);width:30px;height:30px;font-weight:700;font-size:13px}
+.reply{margin:6px 0 24px 38px;line-height:1.8;overflow-wrap:anywhere}
+.card{margin:14px 0;padding:16px 18px;background:#f8faf9;border:1px solid var(--line);border-radius:13px}
+.card.ask{background:#fffaf1;border-color:#f1d4a6}
+.card p{margin:6px 0 15px}
+code{font:13px/1.7 ui-monospace,monospace;overflow-wrap:anywhere}
+#compose{padding:10px clamp(16px,4vw,64px) 20px}
+.composer{padding:12px 14px;border-radius:16px;box-shadow:0 4px 18px #1e39350a;border:1px solid #c8d8d5}
+textarea{resize:vertical;width:100%;min-height:58px;font-size:15px}
+footer{background:var(--paper);border-top:1px solid var(--line);padding:8px 16px;flex-wrap:wrap}
+footer button{font-size:12px}
+#mobile{display:none}
+.blank{padding:26px 10px;text-align:center;color:var(--muted)}
+h1{font-size:23px;margin:12px 0 6px}
+.target{width:100%;text-align:left;margin-top:10px;padding:12px}
+.target.selected{border-color:var(--green);background:#eef8f4}
+#back{color:var(--teal);font-size:13px}
+@media(max-width:900px){#app{grid-template-columns:265px minmax(0,1fr)}aside{padding:14px 10px}header{padding:12px}#content{padding:17px}.reply{margin-left:0}.crumb{margin-bottom:14px}#compose{padding:10px 15px}footer{gap:3px}}
+@media(max-width:690px){#app{display:flex}aside,main{width:100%}#app:not(.detail) main,#app.detail aside{display:none}#mobile{display:flex}footer{padding:6px 10px}.reply{margin-bottom:12px}header .pill{display:none}.card{padding:12px}#hosts .line{justify-content:center}.user{margin-bottom:14px}#back{max-width:112px}#back span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}h1{font-size:20px}#compose .pill{font-size:11px}}
+</style></head>
+<body>
+<div id="app">
+<aside>
+<div class="flex spread"><div class="brand"><span class="logo" data-icon="loft"></span>Agent Loft</div><button class="primary" data-action="new"><span data-icon="plus"></span>新任务</button></div>
+<label class="search flex"><span data-icon="search"></span><input id="query" type="search" placeholder="搜索所有已加载的标题" aria-label="搜索最近标题"></label>
+<nav id="tabs"></nav><div id="list"></div>
+<div id="hosts"><select id="filter" aria-label="按服务器筛选"></select><div class="line" id="lights"></div></div>
+<div class="flex spread muted" style="margin-top:14px">交互原型 · 模拟数据<button class="flat" data-action="reset">重置</button></div>
+</aside>
+<main>
+<header class="flex"><button id="mobile" class="flat" data-action="list" aria-label="显示会话列表" data-icon="list"></button><div id="heading" class="grow"></div><div id="nav"></div></header>
+<div id="content"><div id="thread" class="inner"></div></div>
+<div id="compose"></div>
+<footer class="flex spread"><small>本地演示 · 不连接真实服务器</small><div class="flex"><button class="flat" id="toggle" data-action="toggle"></button><button class="flat" data-action="reset">重置</button></div></footer>
+</main></div>
+<script>
+const $=id=>document.getElementById(id);
+const paths={loft:'M3 11L12 4L21 11M5 12V20H19V12M9 13L12 11L15 13V20',plus:'M5 12H19M12 5V19',search:'M17 17L21 21M18 10A8 8 0 1 1 2 10A8 8 0 1 1 18 10',list:'M4 6H20M4 12H20M4 18H20',arrow:'M5 12H19M12 5L19 12L12 19',back:'M19 12H5M12 5L5 12L12 19',folder:'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z',host:'M4 3H20V10H4ZM4 14H20V21H4ZM7 6.5H8M7 17.5H8'};
+const svg=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>';
+document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=svg(el.dataset.icon));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const hosts={sg:'Singapore',mac:'Mac Studio',nas:'NAS'};
+const dirs={sg:'/home/ubuntu/project/agent-loft',mac:'~/Projects/agent-loft',nas:'/volume1/dev/agent-loft'};
+const seed=[
+{id:1,h:'mac',p:'Agent Loft',name:'桌面端侧栏调整',bot:'小D',state:'已完成',time:'14:32',q:'把服务器切换收进侧栏，先看看小屏幕上怎么排。',a:'我做了两种布局。宽屏保留常驻会话列表，小屏点进对话后收起列表。草稿留在当前会话里。',draft:'再看一下 13 英寸屏幕上的效果，我想保留'},
+{id:2,h:'sg',p:'Agent Loft',name:'消息调度回归测试',bot:'Codex',state:'待审批',time:'14:31',q:'在最新提交上运行频道的回归测试。',a:'已确认当前分支为 main，工作区干净。测试需要在 Singapore 上运行。'},
+{id:3,h:'nas',p:'Agent Loft',name:'夜间备份检查',bot:'小D',state:'运行中',time:'14:25',q:'检查昨晚的备份是否完整。',a:'正在比对备份清单与文件校验值，预计还需两分钟。'},
+{id:4,h:'mac',p:'个人工作',name:'整理本周设计笔记',bot:'小D',state:'已完成',time:'13:47',q:'帮我把设计讨论整理成一份清单。',a:'已按移动端、桌面端和待确认的问题整理好清单。'},
+{id:5,h:'sg',p:'个人工作',name:'运行日志归档',bot:'Codex',state:'运行中',time:'13:26',q:'按日期整理上周的应用日志。',a:'正在统计最近一周的日志，原始文件会保留。'}];
+let originList,rows,active,tab,offline,historyStack,target,composeDraft;
+const current=()=>rows.find(r=>r.id===active);
+const down=h=>offline&&h==='sg';
+const status=r=>down(r.h)?'状态未知':r.state;
+const wait=r=>status(r)==='待审批';
+const busy=r=>status(r)==='运行中';
+const dot=cl=>'<span class="dot '+cl+'"></span>';
+function reset(){
+ rows=structuredClone(seed);active=1;tab=0;offline=false;historyStack=[];target='sg';composeDraft='';
+ $('query').value='';$('filter').innerHTML='<option value="">全部服务器</option>'+Object.entries(hosts).map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('');
+ $('app').className='';render();rememberList();
+}
+function sidebar(){
+ const q=$('query').value.trim().toLowerCase();
+ const visible=rows.filter(r=>(!$('filter').value||r.h===$('filter').value)&&r.name.toLowerCase().includes(q));
+ const lists=[visible,visible.filter(wait),visible.filter(busy)];
+ $('tabs').innerHTML=['最近','待我处理','运行中'].map((t,i)=>'<button data-action="tab" data-value="'+i+'" class="flat '+(tab===i?'active':'')+'">'+t+(i?' <span class="'+(i===1&&lists[i].length?'count':'muted')+'">'+lists[i].length+'</span>':'')+'</button>').join('');
+ $('list').innerHTML=Array.from(new Set(lists[tab].map(r=>r.p))).map(p=>'<div class="flex group">'+svg('folder')+p+'</div>'+lists[tab].filter(r=>r.p===p).map(r=>
+ '<button data-action="open" data-value="'+r.id+'" class="row '+(active===r.id?'active':'')+'"><div class="flex">'+dot(wait(r)?'wait':busy(r)?'live':'')+'<b class="grow ell">'+esc(r.name)+'</b><small>'+r.time+'</small></div><div class="line"><span class="grow ell">'+r.bot+' · '+hosts[r.h]+'</span><span class="'+(wait(r)?'waiting':'')+'">'+status(r)+'</span></div></button>').join('')).join('')||'<div class="blank">当前范围没有匹配的会话</div>';
+ $('lights').innerHTML=Object.entries(hosts).map(([k,v])=>dot(down(k)?'':'live')+v+(down(k)?' 离线':'')).join('');
+}
+function render(scroll=0){
+ sidebar();
+ const r=current(), h=r?r.h:target, disabled=down(h)?' disabled':'';
+ $('heading').innerHTML='<h2 class="ell">'+(r?esc(r.name):'新任务')+'</h2><div class="muted ell">'+(r?r.p:'Agent Loft')+'　/　'+hosts[h]+' · '+(r?status(r):'选择执行位置')+'</div>';
+ $('nav').innerHTML=historyStack.length?'<button class="flat" data-action="back" id="back">'+svg('back')+'<span>返回'+(historyStack.at(-1).draft?'草稿':'上一页')+'</span></button>':'<span class="pill">'+dot(down(h)?'':'live')+hosts[h]+'</span>';
+ $('toggle').textContent=offline?'恢复 Singapore':'模拟 Singapore 离线';
+ let html='';
+ if(!r){
+ html='<h1>在哪里执行？</h1><small>Agent Loft · Codex · 新对话。不会带入其他会话的消息或草稿。</small>'+Object.entries(hosts).map(([k,v])=>
+ '<button data-action="pick" class="target '+(target===k?'selected':'')+'" data-value="'+k+'" '+(down(k)?'disabled':'')+'>'+dot(down(k)?'':'live')+'<div class="grow">'+v+'<div class="muted">'+dirs[k]+'</div></div>'+(down(k)?'离线':target===k?'已选':'选择')+'</button>').join('');
+ }else{
+ html='<div class="flex crumb">'+svg('host')+' qijie @ '+hosts[h]+'　/　'+(r.p==='Agent Loft'?dirs[h]+' · main':'个人工作')+'</div>';
+ if(down(h))html+='<div class="card ask"><b>无法连接 Singapore</b><p>上次更新于 '+r.time+'。任务可能仍在运行，恢复连接后再确认。草稿已保留。</p><button data-action="toggle">重新连接</button></div>';
+ else{
+ html+='<div class="user">'+esc(r.q)+'</div><div class="flex"><span class="avatar">'+r.bot.slice(0,1)+'</span><b>'+r.bot+'</b><small>'+hosts[h]+' · '+r.time+'</small></div><div class="reply">'+r.a;
+ if(wait(r))html+='<div class="card ask"><b class="flex">'+dot('wait')+'Singapore 请求本次执行授权</b><p><code>npm test</code><br><small>发起人 qijie · 仅限当前任务 · 演示审批</small></p><div class="flex"><button class="primary" data-action="allow">允许一次</button><button data-action="deny">拒绝</button></div></div>';
+ if(r.decision)html+='<div class="card">'+r.decision+'</div>';
+ html+='</div>';
+ for(const m of r.extra||[])html+='<div class="user">'+esc(m)+'</div><div class="muted">已提交至 '+hosts[h]+' 的原会话（模拟）</div>';
+ }
+ }
+ $('thread').innerHTML=html;
+ $('content').scrollTop=scroll;
+ $('compose').innerHTML='<div class="inner"><div class="composer"><textarea id="draft" aria-label="消息草稿" rows="2" placeholder="'+(r?'回复 '+r.bot+'…':'输入新任务…')+'"></textarea><div class="flex spread"><span class="pill">'+svg('host')+(r?'原会话 · ':'执行位置 · ')+hosts[h]+'</span><button class="primary" data-action="send" id="send"'+disabled+'>'+(r?'发送':'新建')+svg('arrow')+'</button></div></div></div>';
+ const input=$('draft');input.value=r?r.draft||'':composeDraft;
+ input.oninput=()=>{if(r)r.draft=input.value;else composeDraft=input.value;$('send').disabled=down(h)||!input.value.trim()};input.oninput();
+}
+function rememberList(){
+ originList={tab,query:$('query').value,filter:$('filter').value,list:$('list').scrollTop};
+}
+function save(){
+ if($('list').querySelector('.row.active'))rememberList();
+ historyStack.push({...originList,active,target,scroll:$('content').scrollTop,draft:active?current().draft:composeDraft});
+}
+$('filter').onchange=sidebar;$('query').oninput=sidebar;
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button[data-action]');if(!b||b.disabled)return;
+ const a=b.dataset.action,v=b.dataset.value,r=current();
+ if(a==='reset')return reset();
+ if(a==='list')return $('app').classList.remove('detail');
+ if(a==='tab'){tab=Number(v);sidebar();return}
+ if(a==='back'){
+ const item=historyStack.pop();active=item.active;tab=item.tab;target=item.target;
+ $('query').value=item.query;$('filter').value=item.filter;render(item.scroll);$('list').scrollTop=item.list;rememberList();return;
+ }
+ if(a==='open'||a==='new'){
+ const next=a==='new'?0:Number(v);if(active!==next){save();active=next;}
+ if(!active)target=$('filter').value||'sg';
+ $('app').classList.add('detail');
+ }
+ if(a==='pick')target=v;
+ if(a==='toggle')offline=!offline;
+ if((a==='allow'||a==='deny')&&r&&wait(r)){
+ r.state=a==='allow'?'运行中':'已拒绝';r.decision=a==='allow'?'已允许一次。测试在 Singapore 上运行中。':'已拒绝。没有启动测试。';
+ }
+ if(a==='send'){
+ if(down(r?r.h:target))return;
+ const q=$('draft').value.trim();if(!q)return;
+ if(r){(r.extra??=[]).push(q);r.draft='';if(!wait(r))r.state='运行中'}
+ else{
+ active=rows.length+1;
+ rows.unshift({id:active,h:target,p:'Agent Loft',name:q.split('\n')[0].slice(0,32),bot:'Codex',state:'运行中',time:'刚刚',q,a:'任务已在 '+hosts[target]+' 上开始（模拟）。'});
+ composeDraft='';tab=0;$('filter').value='';$('query').value='';
+ }
+ }
+ render(a==='send'?1e7:0);
+ if(a==='open'||a==='new'||(a==='send'&&!r))rememberList();
+});
+reset();
+</script></body></html>
