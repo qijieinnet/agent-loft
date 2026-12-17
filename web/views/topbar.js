@@ -292,7 +292,7 @@ function usageSummary() {
   return { total: parts.reduce((sum, p) => sum + p.n, 0), parts, usage: u };
 }
 
-/** 渲染 Token 用量分布块（普通会话与 Bot 频道信息卡共用） */
+/** 渲染 Token 用量分布块（普通会话与 Bot 群组信息卡共用） */
 export function renderUsageBlock(usage, { title = "本会话 Token", emptyText = "本会话还没有 token 用量记录" } = {}) {
   const parts = USAGE_PARTS.map((p) => ({ ...p, n: usage?.[p.key] ?? 0 })).filter((p) => p.n > 0);
   const total = parts.reduce((sum, p) => sum + p.n, 0);

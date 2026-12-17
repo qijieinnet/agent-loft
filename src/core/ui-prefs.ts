@@ -58,7 +58,7 @@ export function appendDirOrder(userId: string, dirs: unknown): string[] {
   return dirOrder;
 }
 
-/** Bot 和频道的侧栏混排顺序，仅影响当前账号。 */
+/** Bot 和群组的侧栏混排顺序，仅影响当前账号。 */
 export function getBotItemOrder(userId: string): string[] {
   return load()[userId]?.botItemOrder ?? [];
 }

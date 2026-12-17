@@ -2,7 +2,7 @@
 //
 // - 按需懒加载 web/vendor-built/openui.js（打包自 src/core/openui-library.ts + @openuidev/lang-core/runtime）；
 // - 支持流式增量解析（in-place 更新，不销毁重画）、$variable 响应式双向绑定、表单校验与中文 IME 组合保护；
-// - 支持 @Set / @Reset / @OpenUrl（仅放行 http/https）/ @ToAssistant（通过冒泡事件回传给当前会话或频道）；
+// - 支持 @Set / @Reset / @OpenUrl（仅放行 http/https）/ @ToAssistant（通过冒泡事件回传给当前会话或群组）；
 // - Chart 组件直接复用 web/lib/diagrams.js 的 ECharts 管线（深浅色联动、缩放预览、数据表格）。
 import DOMPurify from "../vendor/purify.js";
 import { marked } from "../vendor/marked.js";

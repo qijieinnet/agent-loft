@@ -127,7 +127,7 @@ export const WS = {
       this.raw({ t: "read-result", ...result });
       scheduleSidebar();
     }
-    // 在定时任务、远程控制页上：没在看哪条对话；在频道页上报 channel/<id>
+    // 在定时任务、远程控制页上：没在看哪条对话；在群组页上报 channel/<id>
     this.raw({
       t: "presence", visible, key: activeViewingKey(),
       // 前台免打扰按设备判断，不受正在看哪条会话、是否空闲的影响。
@@ -353,7 +353,7 @@ function onWsMessage(msg) {
       document.dispatchEvent(new Event("aim:skills"));
       return;
     case "notice":
-      // 正看着这条会话或频道就不打扰；普通网页靠 Web Push，这里只给桌面端
+      // 正看着这条会话或群组就不打扰；普通网页靠 Web Push，这里只给桌面端
       if (!desktop) return;
       if (document.visibilityState === "visible" && document.hasFocus() && msg.key === activeViewingKey()) return;
       desktop.notify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });

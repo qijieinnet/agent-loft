@@ -726,7 +726,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   }
   if ((accountBoundEngine(effectiveEngine) || accountBoundEngine(nextScoutAgent)) && sql(
     "SELECT 1 FROM bot_channel_bots b JOIN bot_channel_users u ON u.channel_id = b.channel_id WHERE b.bot_id = ? GROUP BY b.channel_id HAVING COUNT(*) > 1",
-  ).get(botId)) throw new Error("已加入共享频道的 Bot 不能使用个人账号绑定引擎");
+  ).get(botId)) throw new Error("已加入共享群组的 Bot 不能使用个人账号绑定引擎");
   if (isShared && accountBoundEngine(effectiveEngine)) {
     throw new Error("已开启多人共享的 Bot 不能切换到个人账号绑定引擎（如 Antigravity），请新建个人 Bot 使用");
   }
@@ -1131,7 +1131,7 @@ export function botPromptBlock(
     `## 当前身份：常驻 Bot「${bot.name}」`,
     "",
     conv.botRole === "channel"
-      ? "- 你正在一个多 Bot 频道中工作。请结合下方频道专属指令、共享目录与频道成员信息协作完成任务。"
+      ? "- 你正在一个多 Bot 群组中工作。请结合下方群组专属指令、共享目录与群组成员信息协作完成任务。"
       : conv.botRole === "shared"
         ? "- 这是一个**多人共享 Bot 对话**。消息可能来自不同成员，请尊重每位成员；**绝不要假设或泄露任何单个成员的私人隐私记忆**。"
         : conv.botRole === "analysis"
@@ -1153,7 +1153,7 @@ export function botPromptBlock(
     lines.push(
       "",
       "- **跨 Bot 协作**：当你缺少某项权限、资料库或专业能力（例如需要查询另一位 Bot 才拥有访问权的账本、笔记或系统）时，可先不带参数调用 `bot_delegate` 查看用户有哪些其他 Bot 及其能力，再经用户审批后向目标 Bot 发起委托并同步取回结果。",
-      "- **跨频道投递**：用户要求把某项专门工作交给某个频道处理时，可先调用 `list_channels` 查看频道，再用 `send_to_channel` 将完整任务简报发往目标频道。",
+      "- **跨群组投递**：用户要求把某项专门工作交给某个群组处理时，可先调用 `list_channels` 查看群组，再用 `send_to_channel` 将完整任务简报发往目标群组。",
       "- **非阻塞请求收件箱**：如遇到需要用户稍后确认的问题、外部链接步骤（仅限 https）或凭据配置，可调用 `bot_raise_request` 记入请求收件箱（不阻塞当前轮次，用户事后回应会自动续传）。",
     );
   }

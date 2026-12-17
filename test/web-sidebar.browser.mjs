@@ -275,7 +275,7 @@ test("触屏头像单击查看信息，双击沿用当前配置打开新会话",
 });
 
 for (const mobile of [false, true]) {
-  test(`Bot 与频道头像双击执行当前会话的操作 · ${mobile ? "触屏" : "鼠标"}`, async (t) => {
+  test(`Bot 与群组头像双击执行当前会话的操作 · ${mobile ? "触屏" : "鼠标"}`, async (t) => {
     const bot = { id: "b1", name: "瓦力", agent: "codex", members: [], defaultConvKey: "web:1", mainConvKey: "web:1" };
     const conv = { key: "web:1", botId: bot.id, channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1 };
     const channel = { id: "c1", name: "开发协作", bots: [], botCount: 0, userCount: 1, folders: [] };
@@ -459,7 +459,7 @@ test("侧栏时钟：专用对话和当前聊天关联的定时任务均显示�
 });
 
 for (const mobile of [false, true]) {
-  test(`${mobile ? "触屏" : "桌面"}从频道进入远程控制时工具栏紧贴顶栏，退出后回到频道`, async (t) => {
+  test(`${mobile ? "触屏" : "桌面"}从群组进入远程控制时工具栏紧贴顶栏，退出后回到群组`, async (t) => {
     const remote = { allowed: true, desktop: { allowed: true, available: true }, terminal: { allowed: true } };
     const { page } = await fixture(t, { mobile, bootstrap: { remote } });
     await page.route("**/vendor/novnc/core/rfb.js", route => route.fulfill({ contentType: "text/javascript", body: "export default class RFB {}" }));
@@ -1694,7 +1694,7 @@ test("AGY 问答卡点选时提交问题和选项序号", async t => {
 });
 
 for (const mobile of [false, true]) {
-  test(`Bot 与频道设置 · ${mobile ? "手机底部浮层" : "桌面侧面板"}`, async (t) => {
+  test(`Bot 与群组设置 · ${mobile ? "手机底部浮层" : "桌面侧面板"}`, async (t) => {
     const { page } = await fixture(t, { mobile });
     page.setDefaultTimeout(6000);
     if (mobile) await page.evaluate(async () => (await import("/views/sidebar.js")).closeSide());
@@ -1812,12 +1812,12 @@ for (const mobile of [false, true]) {
 
     await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
     await page.locator(".top-more").click();
-    await page.getByRole("button", { name: "频道设置", exact: true }).click();
-    await panel.getByLabel("频道简介").fill("日常开发");
+    await page.getByRole("button", { name: "群组设置", exact: true }).click();
+    await panel.getByLabel("群组简介").fill("日常开发");
     rejectPatch = true;
     await save.click();
     await page.getByText("保存失败，请重试", { exact: true }).waitFor();
-    assert.equal(await panel.getByLabel("频道简介").inputValue(), "日常开发");
+    assert.equal(await panel.getByLabel("群组简介").inputValue(), "日常开发");
     rejectPatch = false;
     await save.click();
     await save.waitFor({ state: "hidden" });
@@ -1834,20 +1834,20 @@ for (const mobile of [false, true]) {
     await save.waitFor({ state: "hidden" });
     assert.deepEqual(patch, { instructions: "", isolated: true, autoRoute: false });
     await panel.getByRole("button", { name: "返回设置" }).click();
-    await panel.getByRole("button", { name: "删除频道", exact: true }).click();
+    await panel.getByRole("button", { name: "删除群组", exact: true }).click();
     await page.getByRole("button", { name: "取消", exact: true }).click();
     await panel.getByRole("button", { name: "关闭", exact: true }).click();
     channel.isOwner = false;
     await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
     await page.locator(".top-more").click();
-    await page.getByRole("button", { name: "频道设置", exact: true }).click();
-    assert.equal(await panel.getByLabel("频道名称").isDisabled(), true);
-    assert.equal(await panel.getByRole("button", { name: "删除频道" }).count(), 0);
+    await page.getByRole("button", { name: "群组设置", exact: true }).click();
+    assert.equal(await panel.getByLabel("群组名称").isDisabled(), true);
+    assert.equal(await panel.getByRole("button", { name: "删除群组" }).count(), 0);
   });
 }
 
 for (const mobile of [false, true]) {
-  test(`新建 Bot 和频道共用分组抽屉 · ${mobile ? "手机" : "桌面"}`, async (t) => {
+  test(`新建 Bot 和群组共用分组抽屉 · ${mobile ? "手机" : "桌面"}`, async (t) => {
     const bots = [{ id: "one", name: "瓦力" }, { id: "two", name: "伊娃" }];
     const { page } = await fixture(t, { mobile, bootstrap: {
       agents: [{ id: "codex", label: "Codex", enabled: true, available: true }], personalBots: bots,
@@ -1863,7 +1863,7 @@ for (const mobile of [false, true]) {
     });
     await page.route("**/api/channels", (route) => {
       if (route.request().method() !== "POST") return route.fulfill({ json: { channels: [channel] } });
-      if (failChannel) return route.fulfill({ status: 500, json: { error: "创建频道失败" } });
+      if (failChannel) return route.fulfill({ status: 500, json: { error: "创建群组失败" } });
       posts.push(route.request().postDataJSON());
       return route.fulfill({ json: { channel } });
     });
@@ -1873,7 +1873,7 @@ for (const mobile of [false, true]) {
     } }));
     const open = async (label) => {
       if (!mobile) await page.locator(".bot-group-row").hover();
-      await page.getByRole("button", { name: "新建 Bot 或频道" }).click();
+      await page.getByRole("button", { name: "新建 Bot 或群组" }).click();
       await page.getByRole("button", { name: label, exact: true }).click();
     };
     await open("新建 Bot");
@@ -1921,29 +1921,29 @@ for (const mobile of [false, true]) {
     assert.match(posts[0].soul, /代码巡检员/);
     if (mobile) await page.locator(".topbar .menu-btn").click();
 
-    await open("新建频道");
-    await panel.getByRole("button", { name: "创建频道" }).click();
-    assert.equal(await panel.getByLabel("频道名称", { exact: true }).evaluate((el) => el.validity.valueMissing), true);
-    await panel.getByLabel("频道名称", { exact: true }).fill(channel.name);
+    await open("新建群组");
+    await panel.getByRole("button", { name: "创建群组" }).click();
+    assert.equal(await panel.getByLabel("群组名称", { exact: true }).evaluate((el) => el.validity.valueMissing), true);
+    await panel.getByLabel("群组名称", { exact: true }).fill(channel.name);
     await panel.getByRole("button", { name: /成员 Bot/ }).click();
     await panel.getByLabel("伊娃").check();
-    await panel.getByLabel(/频道负责人/).selectOption("two");
+    await panel.getByLabel(/群组负责人/).selectOption("two");
     await panel.getByRole("button", { name: "返回新建" }).click();
     await panel.getByRole("button", { name: /协作规则/ }).click();
     await panel.getByLabel(/启用多 Bot 智能路由/).uncheck();
-    await panel.getByLabel("频道专属指令").fill("先检查测试");
+    await panel.getByLabel("群组专属指令").fill("先检查测试");
     await panel.getByRole("button", { name: "返回新建" }).click();
-    await panel.getByRole("button", { name: "创建频道" }).click();
-    await page.getByText("创建频道失败", { exact: true }).waitFor();
+    await panel.getByRole("button", { name: "创建群组" }).click();
+    await page.getByText("创建群组失败", { exact: true }).waitFor();
     failChannel = false;
-    await panel.getByRole("button", { name: "创建频道" }).click();
+    await panel.getByRole("button", { name: "创建群组" }).click();
     await page.waitForURL("**/#channel/created");
     assert.deepEqual(posts[1], { name: channel.name, title: "", instructions: "先检查测试", icon: "#",
       botIds: ["one", "two"], leadBotId: "two", isolated: true, autoRoute: false });
   });
 }
 
-test("Bot 与频道设置多行表单：超长内容打开即按文字高度展开，输入时自动变高并保留最小高度", async (t) => {
+test("Bot 与群组设置多行表单：超长内容打开即按文字高度展开，输入时自动变高并保留最小高度", async (t) => {
   const longText = Array.from({ length: 14 }, (_, i) => `第 ${i + 1} 行规范说明：保持清晰、完整并按步骤执行。`).join("\n");
   const bot = {
     id: "b_grow", name: "小D", description: "简介", soul: longText, isOwner: true,
@@ -1952,7 +1952,7 @@ test("Bot 与频道设置多行表单：超长内容打开即按文字高度展�
   };
   const conv = { key: "web:1", botId: bot.id, channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1 };
   const channel = {
-    id: "c_grow", name: "开发频道", title: "短介绍", instructions: longText, isOwner: true,
+    id: "c_grow", name: "开发群组", title: "短介绍", instructions: longText, isOwner: true,
     bots: [], botCount: 0, userCount: 1, folders: [], isolated: true, autoRoute: true,
   };
   const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations: [conv], botChannels: [channel] } });
@@ -1965,13 +1965,13 @@ test("Bot 与频道设置多行表单：超长内容打开即按文字高度展�
     json: { bot, requests: [], boundFeishuBots: [], weixinBinding: null },
   }));
 
-  // 1) 频道设置：频道简介输入自动变高与删空缩回最小高度；频道专属指令打开即按长内容展开
+  // 1) 群组设置：群组简介输入自动变高与删空缩回最小高度；群组专属指令打开即按长内容展开
   await page.evaluate(async () => {
     const ch = await import("/views/channels.js");
     await ch.openChannel("c_grow");
     await ch.toggleChannelDrawer(true, "settings");
   });
-  const titleTa = page.locator(".ch-drawer").getByLabel("频道简介");
+  const titleTa = page.locator(".ch-drawer").getByLabel("群组简介");
   await titleTa.waitFor();
   const minTitleH = await titleTa.evaluate((el) => el.offsetHeight);
   await titleTa.fill("第1行\n第2行\n第3行\n第4行\n第5行\n第6行");
@@ -1985,7 +1985,7 @@ test("Bot 与频道设置多行表单：超长内容打开即按文字高度展�
   // 取消脏标记后切到专属指令页
   await page.evaluate(() => { delete document.querySelector(".ch-drawer .sheet-form")?.dataset.dirty; });
   await page.evaluate(async () => (await import("/views/channels.js")).toggleChannelDrawer(true, "rules"));
-  const instTa = page.locator(".ch-drawer").getByLabel("频道专属指令");
+  const instTa = page.locator(".ch-drawer").getByLabel("群组专属指令");
   await instTa.waitFor();
   const instInitial = await instTa.evaluate((el) => ({ h: el.offsetHeight, overflow: el.scrollHeight - el.clientHeight }));
   assert.ok(instInitial.h > 260, `长专属指令打开即展开：${instInitial.h}`);

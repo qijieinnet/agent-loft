@@ -95,7 +95,7 @@ export function approvalCard(interaction: Interaction, ctx: CardCtx) {
       { tag: "hr" },
       buttonRow(buttons),
       { tag: "markdown", content: interaction.convKey.startsWith("ch:")
-        ? "仅限本人处理。也可在 Agent Loft 对应频道查看。"
+        ? "仅限本人处理。也可在 Agent Loft 对应群组查看。"
         : `请求 \`${id}\`　按钮失效时可发送：\`/approve ${id} allow-once\`` },
     ],
     { title: spec.title, template: spec.highRisk ? "red" : "orange" },

@@ -103,7 +103,7 @@ hub.registerDriver({
         const complete = () => {
           events.onSessionId(sid);
           events.onTurnStart?.();
-          events.onStep("thinking", "正在分析频道上下文");
+          events.onStep("thinking", "正在分析群组上下文");
           events.onTextDelta(reply);
           events.onResult({ text: reply, durationMs: 12 });
         };
@@ -159,7 +159,7 @@ const bob = getUser(createUser({ name: "ch-bob", password: "password-1", role: "
 const feBot = createBot(alice.id, { expertId: "claude", name: "前端专家", soul: "精通 Web 前端 UI 与 CSS" }, ["claude"]);
 const beBot = createBot(alice.id, { expertId: "claude", name: "后端专家", soul: "精通 Node.js 与 SQLite" }, ["claude"]);
 
-test("Bot 频道数据库表正确初始化", () => {
+test("Bot 群组数据库表正确初始化", () => {
   const db = database();
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name);
   for (const tbl of [
@@ -175,7 +175,7 @@ test("Bot 频道数据库表正确初始化", () => {
   }
 });
 
-test("旧频道表兼容引用和协作字段，已有消息仍可读，重复启动安全", () => {
+test("旧群组表兼容引用和协作字段，已有消息仍可读，重复启动安全", () => {
   database().exec(`DROP INDEX IF EXISTS bot_channel_messages_topic;
     ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
     ALTER TABLE bot_channel_messages DROP COLUMN collaboration_json;
@@ -195,7 +195,7 @@ test("旧频道表兼容引用和协作字段，已有消息仍可读，重复�
   }
 });
 
-test("频道 CRUD、成员 Bot 管理、共享目录、飞书绑定与底层隐藏会话豁免过期", () => {
+test("群组 CRUD、成员 Bot 管理、共享目录、飞书绑定与底层隐藏会话豁免过期", () => {
   const ch = createBotChannel(
     alice.id,
     {
@@ -254,14 +254,14 @@ test("频道 CRUD、成员 Bot 管理、共享目录、飞书绑定与底层隐�
   assert.equal(getBotChannel(ch.id), undefined);
 });
 
-test("频道记忆隔离、多人共享隐私边界与系统提示拼装", () => {
+test("群组记忆隔离、多人共享隐私边界与系统提示拼装", () => {
   setMemoryOptions(alice.id, { enabled: true });
   addMemoryEntry(alice.id, "Alice 的私人密码提示绝不能泄露", "user", { tier: "core" });
 
   const ch = createBotChannel(
     alice.id,
     {
-      name: "隐私隔离测试频道",
+      name: "隐私隔离测试群组",
       instructions: "只讨论公开项目",
       cwd: projDir,
       botIds: [feBot.id],
@@ -278,28 +278,28 @@ test("频道记忆隔离、多人共享隐私边界与系统提示拼装", () =>
   // 开启隔离时 sessionMemory 严格返回 undefined（不注入个人私有记忆）
   assert.equal(sessionMemory(conv), undefined);
 
-  // channelPromptBlock 注入频道指令、目录、成员、Notebook 和频道专属记忆
+  // channelPromptBlock 注入群组指令、目录、成员、Notebook 和群组专属记忆
   const block = channelPromptBlock(conv)!;
-  assert.match(block, /隐私隔离测试频道/);
+  assert.match(block, /隐私隔离测试群组/);
   assert.match(block, /只讨论公开项目/);
   assert.match(block, /已完成数据库表设计/);
   assert.match(block, /本项目测试命令为 npm test/);
 
-  // 关闭隔离且为个人私有频道时，可访问个人/Bot 记忆；但一旦邀请 Bob 成为多人共享频道，立即强制禁止个人记忆
+  // 关闭隔离且为个人私有群组时，可访问个人/Bot 记忆；但一旦邀请 Bob 成为多人共享群组，立即强制禁止个人记忆
   updateBotChannel(alice.id, ch.id, { isolated: false });
   assert.ok(sessionMemory(conv));
 
   addChannelUser(alice.id, ch.id, bob.id);
   assert.equal(canAccessBotChannel(bob, ch.id), true);
   assert.equal(canSeeConv(bob, conv), true);
-  assert.equal(sessionMemory(conv), undefined, "多人共享频道绝不能注入创建者个人私有记忆");
-  assert.match(channelPromptBlock(conv)!, /多人共享频道安全边界/);
+  assert.equal(sessionMemory(conv), undefined, "多人共享群组绝不能注入创建者个人私有记忆");
+  assert.match(channelPromptBlock(conv)!, /多人共享群组安全边界/);
 
   // 移除 Bob
   removeChannelUser(alice.id, ch.id, bob.id);
   assert.equal(canAccessBotChannel(bob, ch.id), false);
 
-  // 频道记忆删除
+  // 群组记忆删除
   const mems = listChannelMemories(ch.id);
   assert.equal(mems.length, 1);
   assert.equal(deleteChannelMemory(ch.id, mems[0]!.id), true);
@@ -313,7 +313,7 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   const ch = createBotChannel(
     alice.id,
     {
-      name: "研发协作频道",
+      name: "研发协作群组",
       instructions: "前后端协同开发",
       cwd: projDir,
       botIds: [feBot.id, beBot.id],
@@ -394,7 +394,7 @@ test("@提及解析、单/多 Bot 路由、through_seq 增量同步、上下文�
   assert.equal(divider.status, "divider");
   assert.equal(getBotChannel(ch.id)?.resetSeq, divider.seq);
 
-  // 清空历史：消息清空但频道配置和记忆保留
+  // 清空历史：消息清空但群组配置和记忆保留
   addChannelMemory(ch.id, "保留这条记忆", "manual", alice.id);
   clearChannelHistory(alice.id, ch.id);
   assert.equal(listChannelMessages(ch.id).length, 0);
@@ -455,9 +455,9 @@ test("协作消息关联实际发起轮次，互问复用目录锁，异步委�
   assert.equal(final.introLength, undefined, "驱动单独返回最终正文时，从头显示");
 });
 
-test("频道等待汇总的子回复只写时间线，转交、异步派发、普通消息和定时任务照常通知", { timeout: 5000 }, async t => {
+test("群组等待汇总的子回复只写时间线，转交、异步派发、普通消息和定时任务照常通知", { timeout: 5000 }, async t => {
   const ch = createBotChannel(alice.id, {
-    name: "频道通知", botIds: [beBot.id, feBot.id], leadBotId: beBot.id,
+    name: "群组通知", botIds: [beBot.id, feBot.id], leadBotId: beBot.id,
   }, ["claude"]);
   t.after(() => deleteBotChannel(alice.id, ch.id));
   const send = t.mock.method(hub, "send");
@@ -490,11 +490,11 @@ test("频道等待汇总的子回复只写时间线，转交、异步派发、�
   assert.deepEqual(mirrored, replies().slice(3).map(m => m.id));
 });
 
-test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send_to_channel 与定时任务", async () => {
+test("群组内多 Bot 协作（assign / transfer / reply 上限保护）、send_to_channel 与定时任务", async () => {
   const ch = createBotChannel(
     alice.id,
     {
-      name: "协作验证频道",
+      name: "协作验证群组",
       cwd: projDir,
       botIds: [feBot.id, beBot.id],
       leadBotId: beBot.id,
@@ -503,13 +503,13 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
   );
   const beCb = getChannelBot(ch.id, beBot.id)!;
 
-  // 1. channel_assign（同步等待返回结果，并在频道中公开记录）
+  // 1. channel_assign（同步等待返回结果，并在群组中公开记录）
   const assigned = await executeChannelAssign({
     channelId: ch.id,
     fromBotId: beBot.id,
     fromConvKey: beCb.convKey,
     targetBotId: feBot.id,
-    task: "实现频道卡片组件",
+    task: "实现群组卡片组件",
     expectedResult: "返回组件路径",
     resources: [`workspace:${projDir}`],
     wait: true,
@@ -563,7 +563,7 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
     /上限/,
   );
 
-  // 5. send_to_channel（从私聊 Bot 把任务投递进频道并等待结果）
+  // 5. send_to_channel（从私聊 Bot 把任务投递进群组并等待结果）
   const forwarded = await executeSendToChannel({
     userId: alice.id,
     fromBotName: "私人助理",
@@ -571,11 +571,11 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
     text: "请统计本周代码提交情况",
     wait: true,
   });
-  assert.equal(forwarded.channelName, "协作验证频道");
+  assert.equal(forwarded.channelName, "协作验证群组");
   assert.equal(forwarded.results?.length, 1);
   assert.equal(forwarded.results?.[0]?.ok, true);
 
-  // 6. 频道定时任务执行
+  // 6. 群组定时任务执行
   const taskRes = await fireChannelScheduledTask({
     channelId: ch.id,
     taskTitle: "每日巡检",
@@ -585,7 +585,7 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
   assert.equal(taskRes.ok, true);
   assert.equal(taskRes.status, "notified");
 
-  // 7. 删除某个 Bot 时自动从频道移除并重选负责人
+  // 7. 删除某个 Bot 时自动从群组移除并重选负责人
   const tempBot = createBot(alice.id, { expertId: "claude", name: "临时测试Bot" }, ["claude"]);
   addBotToChannel(alice.id, ch.id, tempBot.id, "", ["claude"]);
   updateChannelBot(alice.id, ch.id, tempBot.id, { isLead: true });
@@ -597,7 +597,7 @@ test("频道内多 Bot 协作（assign / transfer / reply 上限保护）、send
   deleteBotChannel(alice.id, ch.id);
 });
 
-test("频道运行被中断或底层会话空闲时，自动结束流式状态并清除忙碌标记", () => {
+test("群组运行被中断或底层会话空闲时，自动结束流式状态并清除忙碌标记", () => {
   const ch = createBotChannel(
     alice.id,
     {
@@ -627,12 +627,12 @@ test("频道运行被中断或底层会话空闲时，自动结束流式状态�
   deleteBotChannel(alice.id, ch.id);
 });
 
-test("无目录锁的频道连发消息按 Bot 串行排队不串流，支持打断并发送（插队）、撤销排队与停止取消", async () => {
+test("无目录锁的群组连发消息按 Bot 串行排队不串流，支持打断并发送（插队）、撤销排队与停止取消", async () => {
   // 故意不配 cwd，验证即使没有 workspace 锁，同一 Bot 连发也会按 convKey 严格串行排队
   const ch = createBotChannel(
     alice.id,
     {
-      name: "无目录排队与插队频道",
+      name: "无目录排队与插队群组",
       botIds: [feBot.id],
       leadBotId: feBot.id,
     },
@@ -753,7 +753,7 @@ async function waitForTurns(n: number) {
   assert.equal(heldTurns.length, n);
 }
 
-test("单人频道变为多人时撤销会话授权，移除成员后旧卡不能扩大范围", async () => {
+test("单人群组变为多人时撤销会话授权，移除成员后旧卡不能扩大范围", async () => {
   const { interactions } = await import("../src/core/interactions.js");
   await withHeldChannel(projDir, async channelId => {
     removeChannelUser(alice.id, channelId, bob.id);
@@ -785,7 +785,7 @@ test("单人频道变为多人时撤销会话授权，移除成员后旧卡不�
   });
 });
 
-test("多人频道授权隔离发起人、任务、引擎和高风险操作，重置后重新询问", async () => {
+test("多人群组授权隔离发起人、任务、引擎和高风险操作，重置后重新询问", async () => {
   const { interactions } = await import("../src/core/interactions.js");
   await withHeldChannel(projDir, async channelId => {
     const key = getChannelBot(channelId, feBot.id)!.convKey;
@@ -884,7 +884,7 @@ test("B 的上下文不会提前读取排队的 C，单任务停止保留后续�
   });
 });
 
-test("同一 Bot 跨话题并行，回复沿用话题，主会话不注入话题内容，删除频道清理话题", async () => {
+test("同一 Bot 跨话题并行，回复沿用话题，主会话不注入话题内容，删除群组清理话题", async () => {
   let key = "";
   await withHeldChannel(undefined, async channelId => {
     const post = (text: string) => sendChannelMessage({ channelId, userId: alice.id, text });
@@ -1477,7 +1477,7 @@ test("父子工作区与路径别名互斥，同级目录可并行", async () =>
   assert.ok(resourcesConflict(resourceKey("workspace:" + projDir), resourceKey("workspace:" + projDir + "/../demo-repo")));
 });
 
-test("修改 Bot 引擎同步已有频道会话并保留频道工作目录", () => {
+test("修改 Bot 引擎同步已有群组会话并保留群组工作目录", () => {
   const bot = createBot(alice.id, { engine: "claude", name: "引擎测试" }, ["claude"]);
   const channel = createBotChannel(alice.id, { name: "引擎测试", cwd: projDir, botIds: [bot.id] }, ["claude"]);
   const key = getChannelBot(channel.id, bot.id)!.convKey;

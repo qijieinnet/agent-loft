@@ -25,7 +25,7 @@ function preferredEngine(user: User, body: Record<string, unknown>) {
     return conv.agent;
   }
   if (channelId) {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无法访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无法访问此群组");
     const messageId = field(body.messageId);
     const source = messageId ? getChannelMessage(messageId) : undefined;
     const members = listChannelBots(channelId);

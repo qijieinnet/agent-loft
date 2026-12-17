@@ -406,7 +406,7 @@ function moveBotItem(from, target, after) {
     try {
       await api("/api/ui/bot-item-order", { method: "PUT", body: { order } });
     } catch (err) {
-      toast(`保存 Bot 和频道顺序失败：${err.message}`);
+      toast(`保存 Bot 和群组顺序失败：${err.message}`);
     } finally {
       pendingBotOrders--;
     }

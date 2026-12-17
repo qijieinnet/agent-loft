@@ -86,7 +86,7 @@ export function syncChannelCollaboration(messages, views, container, patchAi) {
 
   for (const entry of participants) {
     entry.nested = nested.has(entry);
-    // 普通新消息到达时，避免重新解析整个频道历史中的 Markdown。
+    // 普通新消息到达时，避免重新解析整个群组历史中的 Markdown。
     const layout = [entry.relation?.id, entry.transferred?.m.id,
       ...(entry.branches ?? []).map(b => b.m.id + ":" + b.state)].join("|");
     if (entry.collaborationLayout !== layout) {

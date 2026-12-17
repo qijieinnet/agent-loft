@@ -909,7 +909,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       bots: admin ? config().feishu.bots.map((b) => ({ id: b.id, name: b.name, agents: b.agents, enabled: b.enabled })) : [],
       // 个人与共享常驻 Bot（侧栏「Bot」固定分区）
       personalBots,
-      // Bot 频道（侧栏「频道」固定分区）
+      // Bot 群组（侧栏「群组」固定分区）
       botChannels,
       // 自己的和共享的专家（新对话、定时任务里选）。内置的 Claude Code / Codex 就是上面的 agents
       experts: availableExperts(user.id).map(expertBrief),
@@ -954,7 +954,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/ui/bot-item-order" && method === "PUT") {
     const { order } = await readJsonBody<{ order?: unknown }>(req);
     if (!Array.isArray(order) || order.length > 2000 || order.some((id) => typeof id !== "string" || id.length > 200 || !/^(bot|channel):.+$/.test(id))) {
-      throw new HttpError(400, "排序必须是 Bot 和频道的 ID 列表");
+      throw new HttpError(400, "排序必须是 Bot 和群组的 ID 列表");
     }
     sendJson(res, 200, { order: setBotItemOrder(user.id, order) });
     return;
@@ -1292,7 +1292,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const conv = conversationOr404(key);
     // 别人的会话：当它不存在
     if (!visible(conv)) throw new HttpError(404, "会话不存在");
-    if (conv.botRole === "channel" && method !== "GET") throw new HttpError(403, "请通过频道操作任务");
+    if (conv.botRole === "channel" && method !== "GET") throw new HttpError(403, "请通过群组操作任务");
 
     if (sub === "session-allows") {
       if (method === "GET") {

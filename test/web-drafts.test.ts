@@ -180,7 +180,7 @@ test("引用协议保留嵌套符号、空行和缩进，不拆普通文本和 M
   }
 });
 
-test("无正文的引用随新对话迁移，替换选段、频道局部引用和取消会落盘", () => {
+test("无正文的引用随新对话迁移，替换选段、群组局部引用和取消会落盘", () => {
   const options = { storage: fakeStorage(), userId: "q" };
   const drafts = createDraftStore(options);
   const conv = conversationDraftKey("q");

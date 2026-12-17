@@ -74,9 +74,9 @@ export type Task = {
   assistantKey?: string;
   /** 归属的 Bot id（见 core/bots.ts） */
   botId?: string;
-  /** 归属的 Bot 频道 id（见 core/bot-channels.ts）；填了之后到点自动发入该频道 */
+  /** 归属的 Bot 群组 id（见 core/bot-channels.ts）；填了之后到点自动发入该群组 */
   channelId?: string;
-  /** 频道定时任务指定执行的成员 Bot id（空则由频道负责人执行） */
+  /** 群组定时任务指定执行的成员 Bot id（空则由群组负责人执行） */
   channelBotId?: string;
   /** 目标型任务（Goal）：达成此验收条件后自动完成并停止后续调度 */
   goalCondition?: string;

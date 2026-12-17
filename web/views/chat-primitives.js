@@ -1,4 +1,4 @@
-// 普通聊天与 Bot 频道共用的消息/附件/步骤/输入框展示原语。
+// 普通聊天与 Bot 群组共用的消息/附件/步骤/输入框展示原语。
 import { h, starsLoader } from "../lib/dom.js";
 import { liveDuration, serverNow } from "../lib/time.js";
 import { renderAlbum } from "../lib/albums.js";

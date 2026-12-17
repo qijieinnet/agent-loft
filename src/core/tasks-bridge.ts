@@ -402,10 +402,10 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     }
   }
 
-  // ---------- 频道发现与跨频道投递（所有 Bot 对话可用） ----------
+  // ---------- 群组发现与跨群组投递（所有 Bot 对话可用） ----------
   if (tool === "list_channels") {
     const list = listBotChannelsForUser(user.id);
-    if (!list.length) return { text: "当前用户还没有创建或加入任何 Bot 频道。" };
+    if (!list.length) return { text: "当前用户还没有创建或加入任何 Bot 群组。" };
     const lines = list.map(({ channel, bots }) => {
       const botNames = bots
         .map((cb) => {
@@ -415,13 +415,13 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
         .join("、");
       return `- [${channel.id}] **#${channel.name}**${channel.title ? `（${channel.title}）` : ""}${channel.cwd ? ` · 目录：\`${channel.cwd}\`` : ""}\n  成员：${botNames || "（暂无成员）"}${channel.instructions ? `\n  指令：${channel.instructions.slice(0, 140)}` : ""}`;
     });
-    return { text: `可用 Bot 频道（共 ${list.length} 个）：\n${lines.join("\n")}` };
+    return { text: `可用 Bot 群组（共 ${list.length} 个）：\n${lines.join("\n")}` };
   }
   if (tool === "send_to_channel") {
-    if (inTaskTurn || inEventTurn) return fail("后台定时任务或事件分析轮次不能主动跨频道投递任务。");
+    if (inTaskTurn || inEventTurn) return fail("后台定时任务或事件分析轮次不能主动跨群组投递任务。");
     const targetChId = typeof args.channel_id === "string" ? args.channel_id.trim() : "";
     const brief = typeof args.text === "string" ? args.text.trim() : "";
-    if (!targetChId || !brief) return fail("请提供目标频道 channel_id 和完整任务说明 text。");
+    if (!targetChId || !brief) return fail("请提供目标群组 channel_id 和完整任务说明 text。");
     const targetBotIds = Array.isArray(args.target_bot_ids)
       ? args.target_bot_ids.map((s) => String(s).trim()).filter(Boolean)
       : undefined;
@@ -438,38 +438,38 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       });
       if (wait && res.results?.length) {
         return {
-          text: `已投递到频道「#${res.channelName}」并收到回复：\n\n${res.results
+          text: `已投递到群组「#${res.channelName}」并收到回复：\n\n${res.results
             .map((r) => `【${r.botName}（${r.ok ? "完成" : "出错"}）】\n${r.text}`)
             .join("\n\n---\n\n")}`,
         };
       }
-      return { text: `已将任务简报投递到频道「#${res.channelName}」（消息 ${res.messageId}），已分派给 ${res.botIds.length} 位成员处理。` };
+      return { text: `已将任务简报投递到群组「#${res.channelName}」（消息 ${res.messageId}），已分派给 ${res.botIds.length} 位成员处理。` };
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
   }
 
-  // ---------- 频道内专属协作、记忆与状态本工具 ----------
+  // ---------- 群组内专属协作、记忆与状态本工具 ----------
   if (tool.startsWith("channel_")) {
     if (conv.botRole !== "channel" || !conv.botChannelId || !conv.botId) {
-      return fail("该工具仅可在 Bot 频道会话中使用。");
+      return fail("该工具仅可在 Bot 群组会话中使用。");
     }
     const chId = conv.botChannelId;
     const ch = getBotChannel(chId);
-    if (!ch || ch.archivedAt) return fail("当前频道不存在或已归档。");
+    if (!ch || ch.archivedAt) return fail("当前群组不存在或已归档。");
 
     if (tool === "channel_history") {
       const topicId = conv.key.split(":topic:")[1];
       const msgId = typeof args.message_id === "string" ? args.message_id.trim() : "";
       if (msgId) {
         const m = getChannelMessage(msgId);
-        if (!m || m.channelId !== chId || !channelContextVisible(m, topicId)) return fail("找不到指定的频道消息。");
+        if (!m || m.channelId !== chId || !channelContextVisible(m, topicId)) return fail("找不到指定的群组消息。");
         return { text: `[#${m.seq} | ${m.id} | ${m.authorName} (${m.authorKind})]\n${m.text}` };
       }
       const beforeSeq = typeof args.before_seq === "number" && Number.isFinite(args.before_seq) ? Math.floor(args.before_seq) : undefined;
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
       const msgs = listChannelContext(chId, { topicId, beforeSeq, limit });
-      if (!msgs.length) return { text: "没有更早的频道消息了。" };
+      if (!msgs.length) return { text: "没有更早的群组消息了。" };
       return {
         text: msgs
           .map((m) => `[#${m.seq} | ${m.id} | ${m.authorName} (${m.authorKind})]\n${m.text.slice(0, 2000)}`)
@@ -479,7 +479,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
 
     if (tool === "channel_memories") {
       const list = listChannelMemories(chId);
-      if (!list.length) return { text: `频道「#${ch.name}」目前没有保存专属记忆。` };
+      if (!list.length) return { text: `群组「#${ch.name}」目前没有保存专属记忆。` };
       return { text: list.map((m) => `- [${m.id}] ${m.text}`).join("\n") };
     }
 
@@ -488,7 +488,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       if (!content) return fail("请提供要记住的内容（text）。");
       try {
         const saved = addChannelMemory(chId, content, "agent", conv.botId);
-        return { text: `已保存频道专属记忆 [${saved.id}]：${saved.text}` };
+        return { text: `已保存群组专属记忆 [${saved.id}]：${saved.text}` };
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }
@@ -496,20 +496,20 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
 
     if (tool === "channel_forget_memory") {
       const memId = typeof args.memory_id === "string" ? args.memory_id.trim() : "";
-      if (!memId) return fail("请提供要删除的频道记忆 ID（memory_id）。");
+      if (!memId) return fail("请提供要删除的群组记忆 ID（memory_id）。");
       const removed = deleteChannelMemory(chId, memId);
-      return removed ? { text: `已删除频道记忆 ${memId}。` } : fail("找不到指定的频道记忆。");
+      return removed ? { text: `已删除群组记忆 ${memId}。` } : fail("找不到指定的群组记忆。");
     }
 
     if (tool === "channel_read_notebook") {
       const nb = readChannelNotebook(chId);
-      return { text: nb.content ? `频道状态本（rev ${nb.rev}）：\n\n${nb.content}` : "频道工作状态本当前为空。" };
+      return { text: nb.content ? `群组状态本（rev ${nb.rev}）：\n\n${nb.content}` : "群组工作状态本当前为空。" };
     }
 
     if (tool === "channel_update_notebook") {
       const content = typeof args.content === "string" ? args.content : "";
       const nb = updateChannelNotebook(chId, content, `bot:${conv.botId}`);
-      return { text: `已更新频道工作状态本（rev ${nb.rev}，共 ${nb.content.length} 字）。` };
+      return { text: `已更新群组工作状态本（rev ${nb.rev}，共 ${nb.content.length} 字）。` };
     }
 
     if (tool === "channel_assign") {
@@ -520,7 +520,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       const wait = args.wait !== false;
       if (!targetBotId || !task) return fail("请提供 target_bot_id 和 task。");
       try {
-        if (!currentChannelRunOf(convKey)?.taskId) return fail("当前没有可派单的频道任务。");
+        if (!currentChannelRunOf(convKey)?.taskId) return fail("当前没有可派单的群组任务。");
         const deps = args.depends_on ?? [];
         if (!Array.isArray(deps) || deps.some(id => typeof id !== "string" || !id.trim())) return fail("depends_on 应为前置任务 ID 数组。");
         const res = await executeChannelAssign({
@@ -536,7 +536,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
         });
         if (!res.waited) return { text: res.text };
         if (!res.ok) return fail(`成员执行子任务（${res.taskId}）失败：${res.error || res.text}`);
-        return { text: `【频道子任务 ${res.taskId} 结果（消息 ${res.messageId}）】\n\n${res.text}` };
+        return { text: `【群组子任务 ${res.taskId} 结果（消息 ${res.messageId}）】\n\n${res.text}` };
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

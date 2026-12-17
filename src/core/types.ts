@@ -62,7 +62,7 @@ export type InteractionSpec =
       alwaysGlobal?: boolean;
       /** 给了就显示「本会话全部允许」按钮。只有 agent 能真正兑现时才给 */
       allowSession?: boolean;
-      /** 驱动明确允许按次兑现的常规操作。频道根据当前任务归属决定可选范围。 */
+      /** 驱动明确允许按次兑现的常规操作。群组根据当前任务归属决定可选范围。 */
       scopedApproval?: boolean;
       allowTask?: boolean;
       allowActorSession?: boolean;
@@ -94,7 +94,7 @@ export type InteractionSpec =
     };
 
 export type InteractionOutcome = {
-  /** 频道的异步追问用原卡片定位发起人和话题。 */
+  /** 群组的异步追问用原卡片定位发起人和话题。 */
   followUpId?: string;
   settlement: Settlement;
   /** 仅提问：问题 id → 选中的答案（多选为多个） */
@@ -274,7 +274,7 @@ export type SessionOptions = {
   permission?: PermissionLevel | undefined;
   /** 计划模式：先出方案，用户批准了再按 permission 动手（见 store.ts 的 Conversation.plan） */
   plan?: boolean;
-  /** 引擎不可记住会话授权。共享频道的任务和个人授权只在交互中枢按次兑现。 */
+  /** 引擎不可记住会话授权。共享群组的任务和个人授权只在交互中枢按次兑现。 */
   noSessionGrant?: boolean;
   /**
    * 自定义专家（core/experts.ts）：提示词、权限、技能、MCP、子智能体都按它来。

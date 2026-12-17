@@ -1,9 +1,9 @@
-// Bot 频道编排引擎：
+// Bot 群组编排引擎：
 //   - 统一消息入站：@提及解析、回复定向、单 Bot 直通、多 Bot 并行与负责人路由；
-//   - 增量上下文同步：按每个 Bot 的 through_seq / summary_version 仅注入自上次以来频道内的新消息；
+//   - 增量上下文同步：按每个 Bot 的 through_seq / summary_version 仅注入自上次以来群组内的新消息；
 //   - 资源串行锁：同一共享目录/资源（workspace:<path> / browser）的写任务自动排队，避免多 Bot 互相覆盖；
-//   - Hub 事件桥接：把底层各 Bot Conversation 的流式输出、思考步骤、结果、报错与审批卡实时映射回统一频道时间线；
-//   - 频道内协作执行：channel_assign / channel_transfer / channel_reply / send_to_channel / 频道定时任务执行与上下文压缩。
+//   - Hub 事件桥接：把底层各 Bot Conversation 的流式输出、思考步骤、结果、报错与审批卡实时映射回统一群组时间线；
+//   - 群组内协作执行：channel_assign / channel_transfer / channel_reply / send_to_channel / 群组定时任务执行与上下文压缩。
 import crypto from "node:crypto";
 import { endChannelTaskGrant, type ChannelApprovalScope } from "./approval-policy.js";
 import { linkedUser } from "./feishu-links.js";
@@ -64,7 +64,7 @@ type RunWaiter = {
   timer?: NodeJS.Timeout;
 };
 
-// 只从真人消息入口传入，系统任务和跨对话转发不能用频道创建者的个人授权。
+// 只从真人消息入口传入，系统任务和跨对话转发不能用群组创建者的个人授权。
 type ApprovalOrigin = { feishu?: { botId: string; chatId: string; openId: string } };
 
 type ActiveRun = {
@@ -76,7 +76,7 @@ type ActiveRun = {
   botId: string;
   convKey: string;
   messageId: string;
-  /** 发起 Bot 正等待汇总，子回复只记入频道时间线。 */
+  /** 发起 Bot 正等待汇总，子回复只记入群组时间线。 */
   delegated?: boolean;
   taskId?: string;
   rootTaskId?: string;
@@ -120,7 +120,7 @@ type QueuedDispatch = {
   cancel: (reason: string) => void;
 };
 
-/** convKey -> 当前正在频道中执行的 Bot 轮次 */
+/** convKey -> 当前正在群组中执行的 Bot 轮次 */
 const activeRuns = new Map<string, ActiveRun>();
 /** convKey -> 最近完成的消息 id（用于承接 result 之后晚到的 turn_changes 事件） */
 const lastCompletedMsgByConv = new Map<string, string>();
@@ -131,7 +131,7 @@ const heldResources = new Map<string, Reservation>();
 /** 显式等待调度队列（支持按 Bot / 共享目录串行、无冲突并行、插队与撤销） */
 const pendingQueue: QueuedDispatch[] = [];
 
-/** 外部镜像钩子（例如飞书群聊绑定到频道时，把频道 Bot 回复镜像回飞书群） */
+/** 外部镜像钩子（例如飞书群聊绑定到群组时，把群组 Bot 回复镜像回飞书群） */
 type ChannelMirrorFn = (channel: BotChannel, message: BotChannelMessage) => void | Promise<void>;
 const mirrorListeners = new Set<ChannelMirrorFn>();
 
@@ -286,7 +286,7 @@ function pumpQueue(): void {
       if (keys) item.resourceKeys = keys;
       else {
         pendingQueue.splice(pendingQueue.indexOf(item), 1);
-        item.cancel("成员或频道已不可用");
+        item.cancel("成员或群组已不可用");
       }
     }
     for (;;) {
@@ -395,7 +395,7 @@ export function resolveChannelRecipients(params: {
   const availList = channelBots.map((cb) => cb.botId).filter((id) => availableIds.has(id));
   if (availList.length === 1) return { botIds: availList, reason: "single" };
 
-  // 5. 多成员未点名：交给频道负责人（Lead），由负责人直接答复或通过 channel_transfer / channel_assign 调度专业成员
+  // 5. 多成员未点名：交给群组负责人（Lead），由负责人直接答复或通过 channel_transfer / channel_assign 调度专业成员
   if (channel.leadBotId && availableIds.has(channel.leadBotId)) {
     return { botIds: [channel.leadBotId], reason: "lead" };
   }
@@ -432,13 +432,13 @@ export function buildChannelTurnPrompt(params: {
   const { channel, cb, triggerMsg, upToSeq, directInstruction, senderLabel, isLeadRouting, extraGuidance } = params;
   const parts: string[] = [];
 
-  // 如果频道做过上下文压缩且该 Bot 还没看到新版摘要，注入精简摘要
+  // 如果群组做过上下文压缩且该 Bot 还没看到新版摘要，注入精简摘要
   const topicId = triggerMsg?.topicId;
   if (!topicId && channel.summaryVersion > cb.summaryVersion && channel.summaryText.trim()) {
     parts.push(`<channel-summary version="${channel.summaryVersion}" through_seq="${channel.summaryThroughSeq}">\n${channel.summaryText.trim()}\n</channel-summary>`);
   }
 
-  // 拉取自上次 through_seq 之后（且在 reset_seq 之后）的频道增量消息（排除当前触发消息自身）
+  // 拉取自上次 through_seq 之后（且在 reset_seq 之后）的群组增量消息（排除当前触发消息自身）
   const recent = listChannelContext(channel.id, { topicId, beforeSeq: upToSeq + 1, limit: DELTA_MAX_MESSAGES });
   const cursor = topicId ? recent.findLast(m => m.topicId === topicId && m.authorKind === "bot"
     && m.authorId === cb.botId && m.status === "completed")?.seq : cb.throughSeq;
@@ -458,14 +458,14 @@ export function buildChannelTurnPrompt(params: {
     }
     if (rendered.length > 0) {
       parts.push(
-        `<channel-recent-messages>\n以下是自你上次查看以来频道 #${channel.name} 中的新消息（供同步上下文）：\n${rendered.join("\n\n")}\n</channel-recent-messages>`,
+        `<channel-recent-messages>\n以下是自你上次查看以来群组 #${channel.name} 中的新消息（供同步上下文）：\n${rendered.join("\n\n")}\n</channel-recent-messages>`,
       );
     }
   }
 
   if (!topicId && isLeadRouting && channel.autoRoute) {
     parts.push(
-      `（路由提示：你是频道「${channel.name}」的负责人，本条消息未点名具体 Bot。如果其他成员明显更擅长该任务，优先用 \`channel_transfer\` 整单转交，或用 \`channel_assign\` 拆分协作后汇总；若属于你职责范围或简单问题，直接回复即可。）`,
+      `（路由提示：你是群组「${channel.name}」的负责人，本条消息未点名具体 Bot。如果其他成员明显更擅长该任务，优先用 \`channel_transfer\` 整单转交，或用 \`channel_assign\` 拆分协作后汇总；若属于你职责范围或简单问题，直接回复即可。）`,
     );
   }
   if (extraGuidance) parts.push(extraGuidance);
@@ -483,7 +483,7 @@ export function buildChannelTurnPrompt(params: {
   return parts.join("\n\n");
 }
 
-// ---------- 核心派发到单个频道内 Bot ----------
+// ---------- 核心派发到单个群组内 Bot ----------
 
 async function dispatchToChannelBot(params: {
   dependsOn?: string[];
@@ -532,7 +532,7 @@ async function dispatchToChannelBot(params: {
   const approvalOrigin = params.approvalOrigin ?? caller?.approvalOrigin;
   const bot = getBot(botId);
   if (!member || !bot || bot.archivedAt) {
-    throw new Error(`频道成员 Bot（${botId}）不可用`);
+    throw new Error(`群组成员 Bot（${botId}）不可用`);
   }
   const enabled = hub.enabledAgents().map((d) => d.id);
   const unavail = botUnavailableReason(bot, enabled);
@@ -540,7 +540,7 @@ async function dispatchToChannelBot(params: {
 
   const cb = topicId ? { ...member, convKey: ensureChannelBotConversation(channel, bot, topicId) } : member;
   const conv = getConversation(cb.convKey);
-  if (!conv) throw new Error(`频道 Bot 底层会话丢失：${cb.convKey}`);
+  if (!conv) throw new Error(`群组 Bot 底层会话丢失：${cb.convKey}`);
 
   const parent = callerConvKey && wait ? heldResources.get(callerConvKey) : undefined;
   const ancestors = parent ? [...parent.ancestors, parent] : [];
@@ -572,7 +572,7 @@ async function dispatchToChannelBot(params: {
           if (parent) {
             const queued = pendingQueue.findIndex(q => q.id === queueId);
             if (queued >= 0) {
-              pendingQueue.splice(queued, 1)[0]!.cancel("等待频道成员回复超时");
+              pendingQueue.splice(queued, 1)[0]!.cancel("等待群组成员回复超时");
               pumpQueue();
               publishSchedule(channel.id);
               return;
@@ -585,7 +585,7 @@ async function dispatchToChannelBot(params: {
           }
           const idx = waiters.indexOf(waiter);
           if (idx >= 0) waiters.splice(idx, 1);
-          resolve({ ok: false, text: "", messageId: "", error: "等待频道成员回复超时" });
+          resolve({ ok: false, text: "", messageId: "", error: "等待群组成员回复超时" });
         }, COLLAB_TIMEOUT_MS),
       };
       waiter.timer?.unref();
@@ -763,7 +763,7 @@ function queueContinuation(task: BotChannelTask, resume: Resume) {
   };
   if (!channel || !botId || !msg || msg.taskId !== task.id || msg.authorId !== botId ||
       channel.archivedAt || (resume.approvalOrigin?.feishu && resume.approvalOrigin.feishu.chatId !== channel.feishuChatId)) {
-    fail("原频道或汇总消息已不可用");
+    fail("原群组或汇总消息已不可用");
     return;
   }
   void dispatchToChannelBot({
@@ -872,7 +872,7 @@ function finalizeRun(
   }
 }
 
-// ---------- 外部 API：向频道发消息 / 停止运行 / 压缩上下文 ----------
+// ---------- 外部 API：向群组发消息 / 停止运行 / 压缩上下文 ----------
 
 export async function sendChannelMessage(params: {
   channelId: string;
@@ -890,16 +890,16 @@ export async function sendChannelMessage(params: {
   const { channelId, userId, attachments = [], targetBotIds, replyToId, authorNameOverride } = params;
   const user = getUser(userId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (channel.archivedAt) throw new Error("该频道已归档，请先恢复后再发送消息");
-  if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该频道发送消息");
+  if (!channel) throw new Error("群组不存在");
+  if (channel.archivedAt) throw new Error("该群组已归档，请先恢复后再发送消息");
+  if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该群组发送消息");
 
-  if (replyToId && getChannelMessage(replyToId)?.channelId !== channelId) throw new Error("引用消息不在当前频道");
+  if (replyToId && getChannelMessage(replyToId)?.channelId !== channelId) throw new Error("引用消息不在当前群组");
   const text = String(params.text ?? "").trim();
   if (!text && !attachments.length) throw new Error("消息内容不能为空");
 
   const channelBots = listChannelBots(channelId);
-  if (!channelBots.length) throw new Error("该频道还没有成员 Bot，请先在频道设置中添加至少一个 Bot");
+  if (!channelBots.length) throw new Error("该群组还没有成员 Bot，请先在群组设置中添加至少一个 Bot");
 
   const resolved = resolveChannelRecipients({
     channel,
@@ -909,7 +909,7 @@ export async function sendChannelMessage(params: {
     ...(replyToId ? { replyToId } : {}),
   });
   if (!resolved.botIds.length) {
-    throw new Error("频道中没有当前可用的成员 Bot（请检查引擎是否已启用）");
+    throw new Error("群组中没有当前可用的成员 Bot（请检查引擎是否已启用）");
   }
 
   const attachmentInfos: AttachmentInfo[] = attachments.map((a) => ({
@@ -968,7 +968,7 @@ export async function sendChannelMessage(params: {
       ownerBotId: botId,
       requestMsgId: userMessage.id,
       instruction: text || `[附件] ${attachmentInfos.map((a) => a.name).join(", ")}`,
-      expectedResult: "完成频道内用户请求并直接回复结论。",
+      expectedResult: "完成群组内用户请求并直接回复结论。",
       state: "queued",
     });
     taskIds.push(task.id);
@@ -987,7 +987,7 @@ export async function sendChannelMessage(params: {
           triggerMsg: userMessage,
           upToSeq: latestSeq,
           directInstruction: text || "请处理用户上传的附件。",
-          senderLabel: `用户「${authorName}」在频道 #${latestCh.name} 中发来消息`,
+          senderLabel: `用户「${authorName}」在群组 #${latestCh.name} 中发来消息`,
           isLeadRouting,
         });
       },
@@ -1046,7 +1046,7 @@ async function interruptEngine(run: ActiveRun): Promise<void> {
 
 function requireChannelMember(actorId: string, channelId: string) {
   const channel = getBotChannel(channelId);
-  if (!channel || !canAccessBotChannel(getUser(actorId), channelId)) throw new Error("无权操作此频道");
+  if (!channel || !canAccessBotChannel(getUser(actorId), channelId)) throw new Error("无权操作此群组");
   return channel;
 }
 
@@ -1133,7 +1133,7 @@ export async function jumpChannelMessage(
     if (!targets.some(q => conflictKey(q.resourceKeys, held.keys))) continue;
     const run = activeRuns.get(key);
     if (!run || run.stopping || run.channelId !== channelId || run.actorId !== actorId) {
-      throw new Error("不能打断其他人的任务、其他频道或正在停止的任务");
+      throw new Error("不能打断其他人的任务、其他群组或正在停止的任务");
     }
     blockers.push(run);
   }
@@ -1173,10 +1173,10 @@ export function cancelQueuedChannelMessage(actorId: string, channelId: string, m
   };
 }
 
-/** 批量停止默认限本人。全频道停止必须由创建者显式提交。 */
+/** 批量停止默认限本人。停止群组内所有任务必须由创建者显式提交。 */
 export function stopChannelRuns(actorId: string, channelId: string, botId?: string, all = false): string[] {
   const channel = requireChannelMember(actorId, channelId);
-  if (all && channel.owner !== actorId) throw new Error("只有频道创建者可以停止全部任务");
+  if (all && channel.owner !== actorId) throw new Error("只有群组创建者可以停止全部任务");
   const matches = (item: ActiveRun | QueuedDispatch) => item.channelId === channelId &&
     (!botId || item.botId === botId) && (all || item.actorId === actorId);
   const stopped = new Set<string>();
@@ -1238,12 +1238,12 @@ export function channelPendingInteractions(channelId: string, userId: string): I
     canHandleInteraction(userId, ix));
 }
 
-/** 压缩频道上下文：提炼近期消息要点写入频道摘要并滚存所有成员 Bot 会话 */
+/** 压缩群组上下文：提炼近期消息要点写入群组摘要并滚存所有成员 Bot 会话 */
 export function compactChannelContext(actorId: string, channelId: string): { channel: BotChannel; compactedCount: number } {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
+  if (!channel) throw new Error("群组不存在");
+  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此群组");
 
   const sinceSeq = Math.max(channel.resetSeq, channel.summaryThroughSeq);
   const msgs = listChannelContext(channelId, { afterSeq: sinceSeq, limit: 120, summary: true });
@@ -1269,7 +1269,7 @@ export function compactChannelContext(actorId: string, channelId: string): { cha
   return { channel: updated, compactedCount: msgs.length };
 }
 
-// ---------- 频道内协作工具实现（供 tasks-bridge.ts 调用） ----------
+// ---------- 群组内协作工具实现（供 tasks-bridge.ts 调用） ----------
 
 export function currentChannelRunOf(convKey: string): ActiveRun | undefined {
   return activeRuns.get(convKey);
@@ -1292,7 +1292,7 @@ async function dispatchCollaboration(params: Parameters<typeof dispatchToChannel
   }
 }
 
-/** 派发子任务给同频道另一位成员 Bot */
+/** 派发子任务给本群组另一位成员 Bot */
 export async function executeChannelAssign(params: {
   channelId: string;
   fromBotId: string;
@@ -1309,11 +1309,11 @@ export async function executeChannelAssign(params: {
   const wait = !transfer && params.wait !== false;
   if (fromBotId === targetBotId) throw new Error("不能将子任务分配给自己");
   const channel = getBotChannel(channelId);
-  if (!channel || channel.archivedAt) throw new Error("频道不存在或已归档");
+  if (!channel || channel.archivedAt) throw new Error("群组不存在或已归档");
   const targetCb = getChannelBot(channelId, targetBotId);
   const targetBot = getBot(targetBotId);
   const fromBot = getBot(fromBotId);
-  if (!targetCb || !targetBot || targetBot.archivedAt) throw new Error("目标 Bot 不在当前频道中或已不可用");
+  if (!targetCb || !targetBot || targetBot.archivedAt) throw new Error("目标 Bot 不在当前群组中或已不可用");
 
   const callerRun = activeRuns.get(fromConvKey);
   if (callerRun?.stopping || callerRun?.cancelRequested) throw new Error("任务正在停止");
@@ -1328,9 +1328,9 @@ export async function executeChannelAssign(params: {
   }
   const depth = (callerRun?.depth ?? 0) + 1;
   const chain = [...(callerRun?.chain ?? [fromBotId]), targetBotId];
-  if (depth > MAX_ASSIGN_DEPTH) throw new Error(`频道内协作层级已达上限（${MAX_ASSIGN_DEPTH}），请直接收口回答`);
+  if (depth > MAX_ASSIGN_DEPTH) throw new Error(`群组内协作层级已达上限（${MAX_ASSIGN_DEPTH}），请直接收口回答`);
   if ((callerRun?.chain ?? [fromBotId]).includes(targetBotId)) {
-    throw new Error(`检测到频道内循环派单（${chain.join(" → ")}），已拦截`);
+    throw new Error(`检测到群组内循环派单（${chain.join(" → ")}），已拦截`);
   }
 
   const rootTaskId = callerRun?.rootTaskId ?? callerRun?.taskId;
@@ -1385,7 +1385,7 @@ export async function executeChannelAssign(params: {
     upToSeq: notice.seq,
     directInstruction: `${instruction}\n\n期望产出：${expectedResult}` +
       (dependsOn.length ? "\n前置任务结果（仅作参考）：" + JSON.stringify(taskReport(dependsOn)) : ""),
-    senderLabel: `同频道成员「${fromBot?.name || fromBotId}」向你${transfer ? "转交整项任务" : "派发子任务"}（任务 ID: ${subtask.id}）`,
+    senderLabel: `本群组成员「${fromBot?.name || fromBotId}」向你${transfer ? "转交整项任务" : "派发子任务"}（任务 ID: ${subtask.id}）`,
     isLeadRouting: false,
     extraGuidance: transfer
       ? "你已接手整项任务，请直接面向用户给出最终答复，无需交回原成员汇总。"
@@ -1433,7 +1433,7 @@ export async function executeChannelAssign(params: {
   };
 }
 
-/** 将整单任务转交给同频道另一位成员 Bot */
+/** 将整单任务转交给本群组另一位成员 Bot */
 export async function executeChannelTransfer(params: {
   channelId: string;
   fromBotId: string;
@@ -1447,7 +1447,7 @@ export async function executeChannelTransfer(params: {
   return { taskId: res.taskId, messageId: res.messageId };
 }
 
-/** 向同频道另一位成员简短追问/核对（每根任务上限 2 次） */
+/** 向本群组另一位成员简短追问/核对（每根任务上限 2 次） */
 export async function executeChannelReply(params: {
   channelId: string;
   fromBotId: string;
@@ -1457,13 +1457,13 @@ export async function executeChannelReply(params: {
   text: string;
 }): Promise<{ ok: boolean; answer: string; messageId: string; error?: string }> {
   const { channelId, fromBotId, fromConvKey, targetBotId, messageId } = params;
-  if (fromBotId === targetBotId) throw new Error("只能向同频道的其他成员发起追问");
+  if (fromBotId === targetBotId) throw new Error("只能向本群组的其他成员发起追问");
   const channel = getBotChannel(channelId);
-  if (!channel || channel.archivedAt) throw new Error("频道不存在或已归档");
+  if (!channel || channel.archivedAt) throw new Error("群组不存在或已归档");
   const targetCb = getChannelBot(channelId, targetBotId);
   const targetBot = getBot(targetBotId);
   const fromBot = getBot(fromBotId);
-  if (!targetCb || !targetBot || targetBot.archivedAt) throw new Error("目标 Bot 不在当前频道中");
+  if (!targetCb || !targetBot || targetBot.archivedAt) throw new Error("目标 Bot 不在当前群组中");
 
   const question = params.text.trim().slice(0, 2000);
   if (!question) throw new Error("追问内容不能为空");
@@ -1473,7 +1473,7 @@ export async function executeChannelReply(params: {
   const rootKey = callerRun?.rootTaskId ?? callerRun?.messageId ?? fromConvKey;
   const used = rootReplyCounts.get(rootKey) ?? 0;
   if (used >= MAX_PEER_REPLIES_PER_ROOT) {
-    throw new Error(`本轮请求已达到同频道互问次数上限（${MAX_PEER_REPLIES_PER_ROOT} 次），请基于已有信息直接完成回答`);
+    throw new Error(`本轮请求已达到本群组互问次数上限（${MAX_PEER_REPLIES_PER_ROOT} 次），请基于已有信息直接完成回答`);
   }
   rootReplyCounts.set(rootKey, used + 1);
   if (rootReplyCounts.size > 500) {
@@ -1505,9 +1505,9 @@ export async function executeChannelReply(params: {
     triggerMsg: askMsg,
     upToSeq: askMsg.seq,
     directInstruction: question,
-    senderLabel: `同频道成员「${fromBot?.name || fromBotId}」向你发起简短核对`,
+    senderLabel: `本群组成员「${fromBot?.name || fromBotId}」向你发起简短核对`,
     isLeadRouting: false,
-    extraGuidance: "这是同频道成员的内部核对提问（不是用户的新需求）。请用简短清晰的答复直接回答对方问题，不要再调用 channel_reply / channel_assign / channel_transfer。",
+    extraGuidance: "这是本群组成员的内部核对提问（不是用户的新需求）。请用简短清晰的答复直接回答对方问题，不要再调用 channel_reply / channel_assign / channel_transfer。",
   });
 
   const dispatched = await dispatchCollaboration({
@@ -1531,7 +1531,7 @@ export async function executeChannelReply(params: {
   };
 }
 
-/** 从私聊 Bot 或其他会话把工作直接投递到指定频道 */
+/** 从私聊 Bot 或其他会话把工作直接投递到指定群组 */
 export async function executeSendToChannel(params: {
   userId: string;
   fromBotName?: string;
@@ -1543,14 +1543,14 @@ export async function executeSendToChannel(params: {
   const { userId, fromBotName, channelId, targetBotIds, wait = false } = params;
   const user = getUser(userId);
   const channel = getBotChannel(channelId);
-  if (!channel || channel.archivedAt) throw new Error("目标频道不存在或已归档");
-  if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该频道发送工作");
+  if (!channel || channel.archivedAt) throw new Error("目标群组不存在或已归档");
+  if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该群组发送工作");
 
   const text = params.text.trim();
-  if (!text) throw new Error("发送到频道的任务说明不能为空");
+  if (!text) throw new Error("发送到群组的任务说明不能为空");
 
   const channelBots = listChannelBots(channelId);
-  if (!channelBots.length) throw new Error("目标频道还没有添加任何成员 Bot");
+  if (!channelBots.length) throw new Error("目标群组还没有添加任何成员 Bot");
 
   const resolved = resolveChannelRecipients({
     channel,
@@ -1558,7 +1558,7 @@ export async function executeSendToChannel(params: {
     text,
     ...(targetBotIds ? { explicitBotIds: targetBotIds } : {}),
   });
-  if (!resolved.botIds.length) throw new Error("目标频道中没有可用的成员 Bot");
+  if (!resolved.botIds.length) throw new Error("目标群组中没有可用的成员 Bot");
 
   const senderName = fromBotName ? `${user?.name || userId}（经 ${fromBotName} 转交）` : (user?.name || userId);
   const userMsg = appendChannelMessage({
@@ -1583,7 +1583,7 @@ export async function executeSendToChannel(params: {
       ownerBotId: botId,
       requestMsgId: userMsg.id,
       instruction: text,
-      expectedResult: "完成跨对话转交到本频道的工作并回复结论。",
+      expectedResult: "完成跨对话转交到本群组的工作并回复结论。",
       state: "queued",
     });
     const promptText = buildChannelTurnPrompt({
@@ -1622,7 +1622,7 @@ export async function executeSendToChannel(params: {
   };
 }
 
-/** 定时任务发到频道时执行，并把结果写入统一频道消息流 */
+/** 定时任务发到群组时执行，并把结果写入统一群组消息流 */
 export async function fireChannelScheduledTask(params: {
   channelId: string;
   botId?: string;
@@ -1632,7 +1632,7 @@ export async function fireChannelScheduledTask(params: {
 }): Promise<{ ok: boolean; status: "notified" | "silent" | "error"; text: string; messageId?: string }> {
   const channel = getBotChannel(params.channelId);
   if (!channel || channel.archivedAt) {
-    return { ok: false, status: "error", text: "目标频道不存在或已归档" };
+    return { ok: false, status: "error", text: "目标群组不存在或已归档" };
   }
   const bots = listChannelBots(channel.id);
   const chosenBotId =
@@ -1640,10 +1640,10 @@ export async function fireChannelScheduledTask(params: {
     channel.leadBotId ??
     bots[0]?.botId;
   if (!chosenBotId) {
-    return { ok: false, status: "error", text: "频道中没有成员 Bot" };
+    return { ok: false, status: "error", text: "群组中没有成员 Bot" };
   }
   const cb = getChannelBot(channel.id, chosenBotId);
-  if (!cb) return { ok: false, status: "error", text: "频道成员 Bot 丢失" };
+  if (!cb) return { ok: false, status: "error", text: "群组成员 Bot 丢失" };
 
   const triggerMsg = appendChannelMessage({
     channelId: channel.id,
@@ -1670,7 +1670,7 @@ export async function fireChannelScheduledTask(params: {
     triggerMsg,
     upToSeq: triggerMsg.seq,
     directInstruction: params.promptText,
-    senderLabel: `频道定时任务「${params.taskTitle}」触发`,
+    senderLabel: `群组定时任务「${params.taskTitle}」触发`,
     isLeadRouting: false,
   });
 
@@ -1858,7 +1858,7 @@ export function channelApprovalRecipient(ix: Interaction, botId: string): string
 function bindInteraction(ix: Interaction): void {
   const run = activeRuns.get(ix.convKey) ?? (ix.spec.detached ? justFinished.get(ix.convKey) : undefined);
   if (!run) return;
-  // 外部未绑定用户和系统任务由频道创建者处理。
+  // 外部未绑定用户和系统任务由群组创建者处理。
   const userId = run.actorId && !run.actorId.startsWith("fs:") ? run.actorId : getBotChannel(run.channelId)?.owner;
   if (userId) interactionOwners.set(ix.id, { userId, run });
 }
@@ -1876,12 +1876,12 @@ function retireSession(key: string, remove: () => void): void {
   for (const item of pendingQueue.filter(q => q.convKey === key)) {
     if (!pendingQueue.includes(item)) continue;
     pendingQueue.splice(pendingQueue.indexOf(item), 1);
-    item.cancel("频道或成员已移除");
+    item.cancel("群组或成员已移除");
   }
   const run = activeRuns.get(key);
   const cleanup = () => {
     lastCompletedMsgByConv.delete(key);
-    void hub.drop(key, "频道或成员已移除");
+    void hub.drop(key, "群组或成员已移除");
     if (!run || !getChannelBot(run.channelId, run.botId)) remove();
   };
   if (!run) return cleanup();

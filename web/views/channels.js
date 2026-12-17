@@ -2,11 +2,11 @@ import { collaborationBlock, collaborationEntry, syncChannelCollaboration } from
 import { closeSelectionActions, registerSelectionActions } from "./selection-actions.js";
 import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
-// Bot 频道前端视图：
-//   - 侧栏「频道」固定分区 + 新建频道弹窗；
+// Bot 群组前端视图：
+//   - 侧栏「群组」固定分区 + 新建群组弹窗；
 //   - 多 Bot 统一消息时间线（流式输出、思考过程折叠、附件上传预览、回复引用、审批/提问卡内嵌）；
 //   - 输入框 @Bot 智能补全与目标 Bot 快捷切换；
-//   - 右侧频道管理抽屉（设置/专属指令/共享目录/飞书绑定、Bot 成员与负责人、状态本与隔离记忆、定时任务与协作记录、多人共享成员）。
+//   - 右侧群组管理抽屉（设置/专属指令/共享目录/飞书绑定、Bot 成员与负责人、状态本与隔离记忆、定时任务与协作记录、多人共享成员）。
 import { api } from "../lib/api.js";
 import { channelDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
@@ -237,13 +237,13 @@ export async function reloadBotChannels(changedChannelId) {
 
 export function renderChannelFoldedStatus() {
   const list = S.botChannels ?? [];
-  if (list.some((c) => c.pendingCount > 0)) return h("span", { class: "dot ask", title: "频道中有待处理授权" });
-  if (list.some((c) => c.busy)) return h("span", { class: "conv-spin", title: "频道成员运行中" });
-  if (list.some((c) => c.unreadCount > 0)) return h("span", { class: "dot unread", title: "频道有未读消息" });
+  if (list.some((c) => c.pendingCount > 0)) return h("span", { class: "dot ask", title: "群组中有待处理授权" });
+  if (list.some((c) => c.busy)) return h("span", { class: "conv-spin", title: "群组成员运行中" });
+  if (list.some((c) => c.unreadCount > 0)) return h("span", { class: "dot unread", title: "群组有未读消息" });
   return null;
 }
 
-/** 侧栏频道行 hover 时尾部横向叠加展示的成员 Bot 头像组 */
+/** 侧栏群组行 hover 时尾部横向叠加展示的成员 Bot 头像组 */
 function renderChannelBotStack(bots) {
   if (!bots?.length) return null;
   const MAX = 4;
@@ -295,9 +295,9 @@ export function renderChannelSidebarItems() {
             const moves = sidebarMoveMenu(`channel:${ch.id}`, true);
             showMenu({ x: e.clientX, y: e.clientY }, [
               ...moves, ...(moves.length ? ["sep"] : []),
-              { label: "打开频道", onclick: () => void openChannel(ch.id) },
+              { label: "打开群组", onclick: () => void openChannel(ch.id) },
               {
-                label: "频道设置",
+                label: "群组设置",
                 onclick: async () => {
                   await openChannel(ch.id);
                   toggleChannelDrawer(true, "settings");
@@ -308,7 +308,7 @@ export function renderChannelSidebarItems() {
                 onclick: async () => {
                   try {
                     await api(`/api/channels/${encodeURIComponent(ch.id)}/reset`, { method: "POST" });
-                    toast("已在频道中开启新对话");
+                    toast("已在群组中开启新对话");
                     if (C.id === ch.id) await refreshCurrentChannel(true);
                   } catch (err) {
                     toast(err.message);
@@ -320,38 +320,38 @@ export function renderChannelSidebarItems() {
                     "sep",
                     ch.archivedAt
                       ? {
-                          label: "恢复频道",
+                          label: "恢复群组",
                           onclick: async () => {
                             try {
                               await api(`/api/channels/${encodeURIComponent(ch.id)}/restore`, { method: "POST" });
                               await reloadBotChannels();
-                              toast("已恢复频道");
+                              toast("已恢复群组");
                             } catch (err) {
                               toast(err.message);
                             }
                           },
                         }
                       : {
-                          label: "归档频道",
+                          label: "归档群组",
                           onclick: async () => {
                             try {
                               await api(`/api/channels/${encodeURIComponent(ch.id)}/archive`, { method: "POST" });
                               discardChannelDraft(ch.id);
                               if (C.id === ch.id) leaveChannelView();
                               await reloadBotChannels();
-                              toast("已归档频道");
+                              toast("已归档群组");
                             } catch (err) {
                               toast(err.message);
                             }
                           },
                         },
                     {
-                      label: "删除频道…",
+                      label: "删除群组…",
                       danger: true,
                       onclick: async () => {
                         const ok = await confirmDialog({
-                          title: "删除频道",
-                          message: `确认彻底删除频道「#${ch.name}」及其所有消息记录？频道中的 Bot 本身不会被删除。`,
+                          title: "删除群组",
+                          message: `确认彻底删除群组「#${ch.name}」及其所有消息记录？群组中的 Bot 本身不会被删除。`,
                           confirmText: "删除",
                           danger: true,
                         });
@@ -361,7 +361,7 @@ export function renderChannelSidebarItems() {
                           discardChannelDraft(ch.id);
                           if (C.id === ch.id) leaveChannelView();
                           await reloadBotChannels();
-                          toast("已删除频道");
+                          toast("已删除群组");
                         } catch (err) {
                           toast(err.message);
                         }
@@ -389,7 +389,7 @@ export function renderChannelSidebarItems() {
   return rows;
 }
 
-// ---------- 进入与退出频道视图 ----------
+// ---------- 进入与退出群组视图 ----------
 
 let reconcileTimer = 0;
 let reconciling = false;
@@ -532,7 +532,7 @@ document.addEventListener("aim:leave-view", () => {
   }
 });
 
-// 触屏点频道消息才展开操作栏；点其它消息或空白处收起（与 messages.js 保持一致）。
+// 触屏点群组消息才展开操作栏；点其它消息或空白处收起（与 messages.js 保持一致）。
 document.addEventListener("click", (e) => {
   if (S.view !== "channel" || !C.timelineEl || !matchMedia("(hover: none)").matches) return;
   const message = C.timelineEl.contains(e.target) ? e.target.closest(".ch-msg-user, .ch-msg-ai") : null;
@@ -604,7 +604,7 @@ function channelUserScrolled() {
 
 function fitChannelSpacer() {
   if (!C.spacerEl || !C.timelineEl) return;
-  // 排队转执行、重连和频道刷新都会替换消息节点。定位跟随消息 ID，不持有旧节点。
+  // 排队转执行、重连和群组刷新都会替换消息节点。定位跟随消息 ID，不持有旧节点。
   const entry = C.msgViews.get(C.pinMessageId);
   const pin = entry?.root;
   if (!pin?.isConnected || entry.m.seq <= C.detail?.channel.resetSeq) {
@@ -702,7 +702,7 @@ function mountChannelShell() {
     const msgEl = e.target instanceof Element ? e.target.closest("[data-msg-id]") : null;
     const replyToId = msgEl?.dataset?.msgId || undefined;
     const refMsg = replyToId ? C.msgViews.get(replyToId)?.m : null;
-    // 明确绑定发起该 OpenUI 卡片的 Bot，避免表单内容里的 @ 提及劫持频道路由
+    // 明确绑定发起该 OpenUI 卡片的 Bot，避免表单内容里的 @ 提及劫持群组路由
     const targetBotIds = refMsg?.authorKind === "bot" && refMsg.authorId ? [refMsg.authorId] : undefined;
     e.preventDefault();
     e.detail.promise = sendChannelActionMessage(e.detail.message, replyToId, targetBotIds);
@@ -822,7 +822,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
     }
   } catch (err) {
     if (my === C.token && C.timelineInnerEl) {
-      fill(C.timelineInnerEl, h("div", { class: "empty" }, `加载频道失败：${err.message}`));
+      fill(C.timelineInnerEl, h("div", { class: "empty" }, `加载群组失败：${err.message}`));
     }
   } finally {
     if (my === C.token) C.loading = false;
@@ -878,7 +878,7 @@ function renderChannelInfoCardBody(pop, ch) {
   const bots = ch.bots ?? [];
   const lead = bots.find((b) => b.isLead) ?? bots[0];
   const subText = [
-    ch.isShared ? `共享频道（${ch.userCount} 人）` : "频道",
+    ch.isShared ? `共享群组（${ch.userCount} 人）` : "群组",
     bots.length ? `${bots.length} 个 Bot` : null,
   ]
     .filter(Boolean)
@@ -903,10 +903,10 @@ function renderChannelInfoCardBody(pop, ch) {
       bots.length === 1 && lead?.agent ? row("引擎", agentLabel(lead.agent)) : null,
       bots.length === 1 && modelText ? row("模型", modelText) : null,
       cwd ? row("工作目录", h("span", { class: "ec-cwd", title: cwd }, cwd)) : null,
-      row("记忆", ch.isolated ? "频道隔离" : "与个人共享"),
+      row("记忆", ch.isolated ? "群组隔离" : "与个人共享"),
       bots.length > 1 ? row("路由", ch.autoRoute ? "负责人智能路由" : "默认由负责人回复") : null,
     ),
-    renderUsageBlock(ch.usage, { title: "本频道 Token", emptyText: "本频道还没有 token 用量记录" }),
+    renderUsageBlock(ch.usage, { title: "本群组 Token", emptyText: "本群组还没有 token 用量记录" }),
   );
 }
 
@@ -941,7 +941,7 @@ function channelAvatarButton(ch, reset) {
     {
       type: "button",
       class: "conv-expert-icon",
-      "aria-label": `频道：${ch.name}`,
+      "aria-label": `群组：${ch.name}`,
       onclick: (e) => {
         clearTimeout(chHoverCard.timer);
         handleAvatarClick(e, `channel:${ch.id}`, (anchor) => {
@@ -971,7 +971,7 @@ function channelAvatarButton(ch, reset) {
 
 export function renderChannelTopbar() {
   const ch = currentChannelSummary();
-  if (!ch) return h("span", { class: "conv-name" }, "频道");
+  if (!ch) return h("span", { class: "conv-name" }, "群组");
   return h("span", { class: "conv-name", title: ch.name }, ch.name);
 }
 
@@ -997,7 +997,7 @@ export function renderChannelTopActions() {
   const reset = () => channelSessionAction(ch, "reset");
   return h(
     "div",
-    { class: "top-actions", role: "group", "aria-label": "频道操作" },
+    { class: "top-actions", role: "group", "aria-label": "群组操作" },
     channelAvatarButton(ch, reset),
     h(
       "button",
@@ -1011,7 +1011,7 @@ export function renderChannelTopActions() {
             { label: "开启新对话", icon: "chat", onclick: reset },
             { label: "压缩上下文", icon: "outline", onclick: () => void channelSessionAction(ch, "compact") },
             "sep",
-            { label: C.drawerOpen ? "收起频道设置" : "频道设置", icon: "gear", onclick: () => toggleChannelDrawer(!C.drawerOpen, "settings") },
+            { label: C.drawerOpen ? "收起群组设置" : "群组设置", icon: "gear", onclick: () => toggleChannelDrawer(!C.drawerOpen, "settings") },
             { label: "成员 Bot", icon: "spark", onclick: () => toggleChannelDrawer(true, "bots") },
             { label: "状态本与记忆", icon: "notebook", onclick: () => toggleChannelDrawer(true, "memory") },
             { label: "定时与任务", icon: "clock", onclick: () => toggleChannelDrawer(true, "tasks") },
@@ -1568,7 +1568,7 @@ function renderChannelInteractions() {
       return h(
         "div",
         {},
-        bot ? h("div", { class: "ch-ix-owner" }, `来自频道成员「${bot.name}」的请求：`) : null,
+        bot ? h("div", { class: "ch-ix-owner" }, `来自群组成员「${bot.name}」的请求：`) : null,
         renderInteraction({ ix }),
       );
     }),
@@ -1602,7 +1602,7 @@ function syncChannelSendBtn() {
     C.textareaEl.classList.toggle("sending", sending);
     const bots = ch?.bots ?? [];
     C.textareaEl.placeholder = archived
-      ? "频道已归档，请先恢复后再发送消息"
+      ? "群组已归档，请先恢复后再发送消息"
       : bots.length > 1
         ? "输入 @ 点名成员，随心输入"
         : "随心输入";
@@ -1672,7 +1672,7 @@ function syncChannelTargetBar() {
     }, "@" + bot.name)));
 }
 
-/** 仅同步频道输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
+/** 仅同步群组输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
 function renderChannelComposer() {
   syncChannelTargetBar();
   syncChannelReplyBar();
@@ -1855,13 +1855,13 @@ function stopCurrentChannelRuns() {
   if (C.detail?.channel.isOwner) {
     if (items.length) items.push("sep");
     items.push({
-      label: "停止全频道并清空排队…",
+      label: "停止本群组的所有任务…",
       danger: true,
       onclick: async () => {
-        if (!await confirmDialog({ title: "停止全频道？", message: "所有成员正在执行和等待中的任务都会取消。", confirmText: "停止全部" })) return;
+        if (!await confirmDialog({ title: "停止本群组的所有任务？", message: "所有成员正在执行和等待中的任务都会取消。", confirmText: "停止全部" })) return;
         try {
           await api(`/api/channels/${encodeURIComponent(id)}/stop`, { method: "POST", body: { all: true, confirm: id } });
-          toast("已请求停止全频道");
+          toast("已请求停止本群组的所有任务");
         } catch (err) { toast(err.message); }
       },
     });
@@ -1994,13 +1994,13 @@ async function sendCurrentChannelMessage() {
   }
 }
 
-/** 供频道内 OpenUI 交互按钮 / 表单回传使用：直接发送至当前频道，不改动草稿 */
+/** 供群组内 OpenUI 交互按钮 / 表单回传使用：直接发送至当前群组，不改动草稿 */
 async function sendChannelActionMessage(text, replyToId, targetBotIds) {
   const id = C.id;
   const channel = C.detail?.channel;
   const body = String(text ?? "").trim();
   if (!id || !channel || !body) return;
-  if (channel.archivedAt) throw new Error("频道已归档，请先恢复后再操作");
+  if (channel.archivedAt) throw new Error("群组已归档，请先恢复后再操作");
   if (sendingChannels.has(id)) throw new Error("上一条消息正在发送中，请稍候");
   sendingChannels.add(id);
   C.pinNext = true;
@@ -2028,10 +2028,10 @@ async function sendChannelActionMessage(text, replyToId, targetBotIds) {
   }
 }
 
-// ---------- 右侧频道管理抽屉 ----------
+// ---------- 右侧群组管理抽屉 ----------
 
 const channelPages = {
-  settings: "频道信息", bots: "成员 Bot", members: "共享成员", memory: "状态本与记忆", tasks: "定时与任务",
+  settings: "群组信息", bots: "成员 Bot", members: "共享成员", memory: "状态本与记忆", tasks: "定时与任务",
   rules: "协作规则", folders: "工作目录", feishu: "飞书群聊绑定", history: "会话与历史",
 };
 
@@ -2049,7 +2049,7 @@ function renderChannelDrawer() {
   const close = () => toggleChannelDrawer(false);
   const back = C.drawerTab === "settings" ? null : () => toggleChannelDrawer(true, "settings");
   fill(C.drawerHostEl, sheetBackdrop(close),
-    h("aside", { class: "ch-drawer settings-sheet", "aria-label": "频道设置", onkeydown: (e) => sheetKeydown(e, back, close) },
+    h("aside", { class: "ch-drawer settings-sheet", "aria-label": "群组设置", onkeydown: (e) => sheetKeydown(e, back, close) },
       sheetHeader(channelPages[C.drawerTab], { back, close }),
       h("div", { class: "ch-drawer-body sheet-body" }, pages[C.drawerTab]()),
     ));
@@ -2064,7 +2064,7 @@ function channelForm(ch, fields, values) {
       renderChannelTopbarExtra();
       renderTimeline();
     }
-    toast("频道设置已保存");
+    toast("群组设置已保存");
     await reloadBotChannels(ch.id);
   } : null);
 }
@@ -2073,10 +2073,10 @@ function renderDrawerSettings() {
   const ch = C.detail.channel;
   const disabled = !ch.isOwner;
   const name = h("input", { value: ch.name, maxlength: 60, required: true, disabled });
-  const title = h("textarea", { rows: 2, maxlength: 160, placeholder: "一句话介绍这个频道", disabled }, ch.title);
-  const avatar = createAvatarControl(ch.avatar, disabled, renderChannelBadge(ch, "sheet-avatar"), "频道图标");
-  const profile = channelForm(ch, [avatar.el, sheetField("频道名称", name), sheetField("频道简介", title)], () => {
-    if (!name.value.trim()) throw new Error("频道名称不能为空");
+  const title = h("textarea", { rows: 2, maxlength: 160, placeholder: "一句话介绍这个群组", disabled }, ch.title);
+  const avatar = createAvatarControl(ch.avatar, disabled, renderChannelBadge(ch, "sheet-avatar"), "群组图标");
+  const profile = channelForm(ch, [avatar.el, sheetField("群组名称", name), sheetField("群组简介", title)], () => {
+    if (!name.value.trim()) throw new Error("群组名称不能为空");
     return { name: name.value.trim(), title: title.value.trim(), ...(avatar.isDirty() ? { avatar: avatar.getValue() } : {}) };
   });
   const row = (page, glyph, detail) => sheetRow(channelPages[page], glyph, detail, () => toggleChannelDrawer(true, page));
@@ -2088,7 +2088,7 @@ function renderDrawerSettings() {
       row("folders", "folder", ch.cwd || "工作区默认目录"),
       C.detail.feishuBots?.length ? row("feishu", "plug", ch.feishuChatId ? "已绑定群聊" : "未绑定") : null),
     sheetGroup(null, row("history", "outline")),
-    ch.isOwner ? sheetGroup(null, sheetRow("删除频道", "trash", null, () => deleteChannel(ch), true)) : null,
+    ch.isOwner ? sheetGroup(null, sheetRow("删除群组", "trash", null, () => deleteChannel(ch), true)) : null,
   ];
 }
 
@@ -2098,8 +2098,8 @@ function channelRules() {
   const instructions = h("textarea", { rows: 4, disabled, placeholder: "约定项目规范、术语或协作方式…" }, ch.instructions);
   const iso = h("input", { type: "checkbox", checked: ch.isolated, disabled });
   const route = h("input", { type: "checkbox", checked: ch.autoRoute, disabled });
-  return channelForm(ch, [sheetField("频道专属指令", instructions),
-    h("label", { class: "ch-check" }, iso, h("span", {}, "频道记忆隔离", h("small", {}, "成员在这里学到的记忆仅保存在本频道。"))),
+  return channelForm(ch, [sheetField("群组专属指令", instructions),
+    h("label", { class: "ch-check" }, iso, h("span", {}, "群组记忆隔离", h("small", {}, "成员在这里学到的记忆仅保存在本群组。"))),
     h("label", { class: "ch-check" }, route, h("span", {}, "多 Bot 自动路由", h("small", {}, "未 @ 点名时，由负责人决定直接处理或转交其他成员。"))),
   ], () => ({ instructions: instructions.value.trim(), isolated: iso.checked, autoRoute: route.checked }));
 }
@@ -2189,8 +2189,8 @@ function channelFolders() {
 
 async function deleteChannel(ch) {
   const ok = await confirmDialog({
-    title: "删除频道",
-    message: `确认彻底删除频道「#${ch.name}」？频道内的 Bot 不会被删除。`,
+    title: "删除群组",
+    message: `确认彻底删除群组「#${ch.name}」？群组内的 Bot 不会被删除。`,
     confirmText: "删除",
     danger: true,
   });
@@ -2200,7 +2200,7 @@ async function deleteChannel(ch) {
     discardChannelDraft(ch.id);
     if (C.id === ch.id) leaveChannelView();
     await reloadBotChannels();
-    toast("已删除频道");
+    toast("已删除群组");
   } catch (err) {
     toast(err.message);
   }
@@ -2213,8 +2213,8 @@ function channelHistory() {
       sheetRow("压缩上下文", "outline", null, () => channelSessionAction(ch, "compact"))),
     ch.isOwner ? sheetGroup(null, sheetRow("清空历史", "trash", null, async () => {
       const ok = await confirmDialog({
-        title: "清空频道历史",
-        message: "将删除本频道所有聊天记录和任务历史，频道配置、记忆、状态本与定时任务保持不变。",
+        title: "清空群组历史",
+        message: "将删除本群组所有聊天记录和任务历史，群组配置、记忆、状态本与定时任务保持不变。",
         confirmText: "清空",
         danger: true,
       });
@@ -2244,7 +2244,7 @@ function renderDrawerBots() {
     const roleIn = h("input", {
       type: "text",
       value: b.roleNote || "",
-      placeholder: "在本频道的职责分工备注（如：负责前端 UI）",
+      placeholder: "在本群组的职责分工备注（如：负责前端 UI）",
       disabled: !ch.isOwner,
     });
     nodes.push(
@@ -2283,7 +2283,7 @@ function renderDrawerBots() {
                             });
                             renderChannelDrawer();
                             renderChannelTopbarExtra();
-                            toast(`已将「${b.name}」设为频道负责人`);
+                            toast(`已将「${b.name}」设为群组负责人`);
                           } catch (err) {
                             toast(err.message);
                           }
@@ -2357,12 +2357,12 @@ function renderDrawerBots() {
       h("option", { value: "" }, available.length ? "选择要加入的 Bot…" : "没有更多可添加的 Bot"),
       ...available.map((b) => h("option", { value: b.id }, b.name)),
     );
-    const noteIn = h("input", { type: "text", placeholder: "可选：该 Bot 在本频道的分工说明" });
+    const noteIn = h("input", { type: "text", placeholder: "可选：该 Bot 在本群组的分工说明" });
     nodes.push(
       h(
         "div",
         { class: "ch-card" },
-        h("strong", { style: "font-size:12.5px" }, "添加 Bot 到频道"),
+        h("strong", { style: "font-size:12.5px" }, "添加 Bot 到群组"),
         h("div", { class: "ch-field" }, sel),
         h("div", { class: "ch-field" }, noteIn),
         h(
@@ -2382,7 +2382,7 @@ function renderDrawerBots() {
                 renderTimeline();
                 renderChannelComposer();
                 await reloadBotChannels();
-                toast("已添加到频道");
+                toast("已添加到群组");
               } catch (err) {
                 toast(err.message);
               }
@@ -2400,14 +2400,14 @@ function renderDrawerMemory() {
   const ch = C.detail.channel;
   const nb = C.detail.notebook ?? { content: "", rev: 1 };
   const memories = C.detail.memories ?? [];
-  const nbIn = h("textarea", { style: "min-height:130px", placeholder: "记录项目约定、进展、接口地址或待办，频道内所有 Bot 实时可见…" }, nb.content);
-  const memIn = h("input", { type: "text", placeholder: "添加一条频道专属记忆…" });
+  const nbIn = h("textarea", { style: "min-height:130px", placeholder: "记录项目约定、进展、接口地址或待办，群组内所有 Bot 实时可见…" }, nb.content);
+  const memIn = h("input", { type: "text", placeholder: "添加一条群组专属记忆…" });
 
   return [
     h(
       "div",
       { class: "ch-card" },
-      h("div", { class: "ch-card-row" }, h("strong", { style: "font-size:13px" }, "频道共享状态本（Notebook）"), h("span", { class: "ch-hint-text" }, `rev ${nb.rev}`)),
+      h("div", { class: "ch-card-row" }, h("strong", { style: "font-size:13px" }, "群组共享状态本（Notebook）"), h("span", { class: "ch-hint-text" }, `rev ${nb.rev}`)),
       h("div", { class: "ch-field" }, nbIn),
       h(
         "button",
@@ -2437,7 +2437,7 @@ function renderDrawerMemory() {
       h(
         "div",
         { class: "ch-card-row" },
-        h("strong", { style: "font-size:13px" }, `频道记忆（${memories.length}）`),
+        h("strong", { style: "font-size:13px" }, `群组记忆（${memories.length}）`),
         h("span", { class: "ch-tag" }, ch.isolated ? "已隔离" : "共享"),
       ),
       h(
@@ -2459,7 +2459,7 @@ function renderDrawerMemory() {
                 });
                 C.detail.memories = res.memories;
                 renderChannelDrawer();
-                toast("已添加频道记忆");
+                toast("已添加群组记忆");
               } catch (err) {
                 toast(err.message);
               }
@@ -2497,7 +2497,7 @@ function renderDrawerMemory() {
               ),
             ),
           )
-        : h("div", { class: "ch-hint-text" }, "还没有频道记忆。Bot 也可以通过 channel_remember 自动保存。"),
+        : h("div", { class: "ch-hint-text" }, "还没有群组记忆。Bot 也可以通过 channel_remember 自动保存。"),
     ),
   ];
 }
@@ -2509,12 +2509,12 @@ function renderDrawerTasks() {
   const bots = ch.bots ?? [];
 
   const titleIn = h("input", { type: "text", placeholder: "例如：每日代码与依赖健康巡检" });
-  const promptIn = h("textarea", { style: "min-height:68px", placeholder: "到点时在频道内执行的指令…" });
+  const promptIn = h("textarea", { style: "min-height:68px", placeholder: "到点时在群组内执行的指令…" });
   const timeIn = h("input", { type: "time", value: "09:00" });
   const botSel = h(
     "select",
     {},
-    h("option", { value: "" }, "默认由频道负责人执行"),
+    h("option", { value: "" }, "默认由群组负责人执行"),
     ...bots.map((b) => h("option", { value: b.botId }, b.name)),
   );
 
@@ -2522,7 +2522,7 @@ function renderDrawerTasks() {
     h(
       "div",
       { class: "ch-card" },
-      h("strong", { style: "font-size:13px" }, `频道定时任务（${scheduled.length}）`),
+      h("strong", { style: "font-size:13px" }, `群组定时任务（${scheduled.length}）`),
       ...scheduled.map((t) =>
         h(
           "div",
@@ -2551,7 +2551,7 @@ function renderDrawerTasks() {
           ),
         ),
       ),
-      h("div", { class: "ch-field" }, h("label", {}, "新建每日频道定时任务"), titleIn),
+      h("div", { class: "ch-field" }, h("label", {}, "新建每日群组定时任务"), titleIn),
       h("div", { class: "ch-field" }, promptIn),
       h(
         "div",
@@ -2578,19 +2578,19 @@ function renderDrawerTasks() {
               });
               C.detail.scheduledTasks = res.scheduledTasks;
               renderChannelDrawer();
-              toast("已创建频道定时任务");
+              toast("已创建群组定时任务");
             } catch (err) {
               toast(err.message);
             }
           },
         },
-        "创建频道定时任务",
+        "创建群组定时任务",
       ),
     ),
     h(
       "div",
       { class: "ch-card" },
-      h("strong", { style: "font-size:13px" }, `近期频道协作任务（${tasks.length}）`),
+      h("strong", { style: "font-size:13px" }, `近期群组协作任务（${tasks.length}）`),
       tasks.length
         ? h(
             "div",
@@ -2630,8 +2630,8 @@ function renderDrawerMembers() {
     h(
       "div",
       { class: "ch-card" },
-      h("strong", { style: "font-size:13px" }, `频道成员（${members.length} 人）`),
-      h("div", { class: "ch-hint-text" }, "多人共享频道会严格隔离所有成员的私人记忆，仅共享本频道指令、目录、状态本与频道记忆。"),
+      h("strong", { style: "font-size:13px" }, `群组成员（${members.length} 人）`),
+      h("div", { class: "ch-hint-text" }, "多人共享群组会严格隔离所有成员的私人记忆，仅共享本群组指令、目录、状态本与群组记忆。"),
       ...members.map((m) =>
         h(
           "div",
@@ -2650,7 +2650,7 @@ function renderDrawerMembers() {
                         discardChannelDraft(ch.id);
                         if (C.id === ch.id) leaveChannelView();
                         await reloadBotChannels();
-                        toast("已退出频道");
+                        toast("已退出群组");
                       } else {
                         C.detail = res;
                         renderChannelDrawer();
@@ -2671,9 +2671,9 @@ function renderDrawerMembers() {
       ? h(
           "div",
           { class: "ch-card" },
-          h("strong", { style: "font-size:12.5px" }, "邀请站内成员共享此频道"),
+          h("strong", { style: "font-size:12.5px" }, "邀请站内成员共享此群组"),
           ch.sharingBlocked
-            ? h("div", { style: "font-size:12px;color:var(--danger)" }, "频道中包含绑定个人专属账号引擎的 Bot，暂不可多人共享。")
+            ? h("div", { style: "font-size:12px;color:var(--danger)" }, "群组中包含绑定个人专属账号引擎的 Bot，暂不可多人共享。")
             : h(
                 "div",
                 { class: "ch-inline-row" },
@@ -2693,7 +2693,7 @@ function renderDrawerMembers() {
                         });
                         renderChannelDrawer();
                         await reloadBotChannels();
-                        toast("已邀请成员加入频道");
+                        toast("已邀请成员加入群组");
                       } catch (err) {
                         toast(err.message);
                       }
@@ -2707,7 +2707,7 @@ function renderDrawerMembers() {
   ].filter(Boolean);
 }
 
-// ---------- 新建频道弹窗 ----------
+// ---------- 新建群组弹窗 ----------
 
 export function openCreateChannelModal(opener) {
   const bots = S.personalBots ?? [];
@@ -2715,13 +2715,13 @@ export function openCreateChannelModal(opener) {
   const selectedIds = new Set(availableBots.length ? [availableBots[0].id] : []);
   let leadId = availableBots[0]?.id ?? "";
 
-  const nameIn = h("input", { type: "text", maxlength: "60", required: true, pattern: ".*\\S.*", title: "请填写频道名称", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
-  const titleIn = h("textarea", { rows: 2, maxlength: "160", placeholder: "一句话说明这个频道专门做什么" });
+  const nameIn = h("input", { type: "text", maxlength: "60", required: true, pattern: ".*\\S.*", title: "请填写群组名称", placeholder: "例如：Agent Loft 开发、财务月报、运维值守" });
+  const titleIn = h("textarea", { rows: 2, maxlength: "160", placeholder: "一句话说明这个群组专门做什么" });
   const instIn = h("textarea", {
     rows: 3,
-    placeholder: "填写频道专属指令（例如：本频道专门负责某仓库开发与维护，默认工作目录为 …）",
+    placeholder: "填写群组专属指令（例如：本群组专门负责某仓库开发与维护，默认工作目录为 …）",
   });
-  const iconCtrl = createAvatarControl("", false, renderChannelBadge({ icon: "#" }, "sheet-avatar"), "频道图标");
+  const iconCtrl = createAvatarControl("", false, renderChannelBadge({ icon: "#" }, "sheet-avatar"), "群组图标");
   const cwdCtrl = createCwdPickerControl({
     value: "",
     placeholder: "点击选择目录（留空使用工作区默认）",
@@ -2730,7 +2730,7 @@ export function openCreateChannelModal(opener) {
   const routeIn = h("input", { type: "checkbox", checked: true });
 
   const leadSel = h("select", {});
-  const leadField = h("label", { class: "field" }, h("span", {}, "频道负责人（未 @ 点名时默认路由）"), leadSel);
+  const leadField = h("label", { class: "field" }, h("span", {}, "群组负责人（未 @ 点名时默认路由）"), leadSel);
   const syncLeadSelect = () => {
     const chosen = availableBots.filter((b) => selectedIds.has(b.id));
     if (!chosen.some((b) => b.id === leadId)) leadId = chosen[0]?.id ?? "";
@@ -2778,21 +2778,21 @@ export function openCreateChannelModal(opener) {
           );
         }),
       )
-    : h("div", { class: "ch-hint-text" }, "还没有创建 Bot，可以先建空频道稍后再添加 Bot。");
+    : h("div", { class: "ch-hint-text" }, "还没有创建 Bot，可以先建空群组稍后再添加 Bot。");
   syncLeadSelect();
 
   openCreationSheet({
     opener,
-    title: "新建 Bot 频道",
-    submitText: "创建频道",
-    fields: [iconCtrl.el, sheetField("频道名称", nameIn), sheetField("频道简介", titleIn)],
+    title: "新建群组",
+    submitText: "创建群组",
+    fields: [iconCtrl.el, sheetField("群组名称", nameIn), sheetField("群组简介", titleIn)],
     groups: [
       { label: "成员 Bot", icon: "spark", summary: () => `${selectedIds.size} 个 Bot`, fields: [
-        h("div", { class: "field" }, h("span", {}, "加入频道的 Bot（可多选）"), botChecks), leadField,
+        h("div", { class: "field" }, h("span", {}, "加入群组的 Bot（可多选）"), botChecks), leadField,
       ] },
       { label: "协作规则", icon: "shield", summary: () => routeIn.checked ? "自动路由已开启" : "自动路由已关闭", fields: [
-        sheetField("频道专属指令", instIn),
-        h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离频道记忆", h("small", {}, "频道内学到的记忆仅留在本频道"))),
+        sheetField("群组专属指令", instIn),
+        h("label", { class: "ch-check" }, isoIn, h("span", {}, "隔离群组记忆", h("small", {}, "群组内学到的记忆仅留在本群组"))),
         h("label", { class: "ch-check" }, routeIn, h("span", {}, "启用多 Bot 智能路由", h("small", {}, "负责人可根据分工自动转交或拆分任务"))),
       ] },
       { label: "工作目录", icon: "folder", summary: () => cwdCtrl.getValue() || "工作区默认目录", fields: [
@@ -2815,14 +2815,14 @@ export function openCreateChannelModal(opener) {
     onCreated: async ({ channel }) => {
       await reloadBotChannels();
       await openChannel(channel.id);
-      toast(`已创建频道「#${channel.name}」`);
+      toast(`已创建群组「#${channel.name}」`);
     },
   });
 }
 
 // ---------- WebSocket 实时事件处理 ----------
 
-/** 根据当前频道消息列表同步顶栏、输入槽与侧边栏的忙碌状态 */
+/** 根据当前群组消息列表同步顶栏、输入槽与侧边栏的忙碌状态 */
 function syncChannelBusy() {
   const anyStreaming = C.messages.some((x) => x.status === "streaming");
   const anyQueued = C.messages.some((x) => x.status === "queued");

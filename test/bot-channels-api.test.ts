@@ -18,7 +18,7 @@ const { hub } = await import("../src/core/hub.js");
 const { startBotChannelOrchestrator, stopBotChannelOrchestrator } = await import("../src/core/bot-channel-orchestrator.js");
 loadConfig();
 
-test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本、记忆、定时任务、共享权限与重置压缩）", { timeout: 25_000 }, async (t) => {
+test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本、记忆、定时任务、共享权限与重置压缩）", { timeout: 25_000 }, async (t) => {
   const root = path.join(home, "workspace");
   fs.mkdirSync(root, { recursive: true });
   const probe = net.createServer();
@@ -158,7 +158,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
     holdApiTurn = false;
   });
 
-  // 2. 创建频道
+  // 2. 创建群组
   const createRes = await req("POST", "/api/channels", {
     name: "核心项目组",
     title: "负责主仓迭代",
@@ -174,7 +174,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.ok(channel.id.startsWith("ch_"));
   assert.equal(channel.botCount, 1);
 
-  // 2.5 单人管理员频道未绑飞书群时，支持「本会话全部允许」与「本会话允许此类操作」
+  // 2.5 单人管理员群组未绑飞书群时，支持「本会话全部允许」与「本会话允许此类操作」
   {
     const { interactions } = await import("../src/core/interactions.js");
     const { listConversationToolAllows } = await import("../src/core/approval-policy.js");
@@ -199,13 +199,13 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
 
   assert.equal((await req("POST", "/api/quick-ask", { selectedText: "摘录", question: "解释", channelId: channel.id }, memberCookie)).status, 403);
 
-  // 4. 添加第二个 Bot 到频道
+  // 4. 添加第二个 Bot 到群组
   const addBotRes = await req("POST", `/api/channels/${channel.id}/bots`, { botId: b2.id, roleNote: "负责回归测试" });
   assert.equal(addBotRes.status, 200);
   const afterAddBot = (await addBotRes.json()) as { channel: { botCount: number } };
   assert.equal(afterAddBot.channel.botCount, 2);
 
-  // 5. 上传附件并发送频道消息
+  // 5. 上传附件并发送群组消息
   const uploadRes = await fetch(`${base}/api/channels/${channel.id}/upload?name=spec.txt`, {
     method: "POST",
     headers: { Cookie: adminCookie, Origin: base, "Content-Type": "text/plain" },
@@ -223,8 +223,8 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.deepEqual(sent.dispatchedBotIds, [b2.id]);
   await new Promise((r) => setTimeout(r, 60));
 
-  // 6. 频道状态本、专属记忆、频道定时任务
-  assert.equal((await req("PUT", `/api/channels/${channel.id}/notebook`, { content: "本周目标：上线频道功能" })).status, 200);
+  // 6. 群组状态本、专属记忆、群组定时任务
+  assert.equal((await req("PUT", `/api/channels/${channel.id}/notebook`, { content: "本周目标：上线群组功能" })).status, 200);
   const memRes = await req("POST", `/api/channels/${channel.id}/memories`, { text: "使用 node:test 跑单测" });
   assert.equal(memRes.status, 201);
   const taskRes = await req("POST", `/api/channels/${channel.id}/tasks`, {
@@ -235,11 +235,11 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   });
   assert.equal(taskRes.status, 201);
 
-  // 7. 邀请 member 加入多人共享频道，member 可访问详情与附件，也能看到 bootstrap 中的 botChannels
+  // 7. 邀请 member 加入多人共享群组，member 可访问详情与附件，也能看到 bootstrap 中的 botChannels
   assert.equal((await req("POST", `/api/channels/${channel.id}/members`, { userId: member.id })).status, 200);
   {
     const { listConversationToolAllows } = await import("../src/core/approval-policy.js");
-    assert.equal(listConversationToolAllows(`ch:${channel.id}:${b1.id}`).length, 0, "升级为多人频道后应清空已有会话同类工具放行");
+    assert.equal(listConversationToolAllows(`ch:${channel.id}:${b1.id}`).length, 0, "升级为多人群组后应清空已有会话同类工具放行");
   }
   const memberDetailRes = await req("GET", `/api/channels/${channel.id}`, undefined, memberCookie);
   assert.equal(memberDetailRes.status, 200);
@@ -250,7 +250,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   const boot = (await bootRes.json()) as { botChannels: Array<{ id: string; bots: Array<{ convKey: string }> }> };
   const foundBootCh = boot.botChannels.find((c) => c.id === channel.id);
   assert.ok(foundBootCh);
-  // 频道成员底层会话的通知目标应映射到对应频道而非底层单 Bot 会话
+  // 群组成员底层会话的通知目标应映射到对应群组而非底层单 Bot 会话
   const chBotConvKey = foundBootCh.bots[0]!.convKey;
   assert.deepEqual(resolveNoticeTarget(chBotConvKey), {
     key: `channel/${channel.id}`,
@@ -346,7 +346,7 @@ test("Bot 频道 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal(steers.length, 1);
   await new Promise((r) => setTimeout(r, 80));
 
-  // 8. 压缩上下文 & 开启新对话 & 删除频道
+  // 8. 压缩上下文 & 开启新对话 & 删除群组
   assert.equal((await req("POST", `/api/channels/${channel.id}/compact`, {})).status, 200);
   assert.equal((await req("POST", `/api/channels/${channel.id}/reset`, {})).status, 200);
   assert.equal((await req("DELETE", `/api/channels/${channel.id}`, undefined, memberCookie)).status, 400);

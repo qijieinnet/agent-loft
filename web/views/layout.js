@@ -64,7 +64,7 @@ async function navigate(action) {
   return action();
 }
 
-/** 从通知 key / hash 中提取频道 id（兼容 channel/<id> 与旧通知的 ch:<id>:<botId>） */
+/** 从通知 key / hash 中提取群组 id（兼容 channel/<id> 与旧通知的 ch:<id>:<botId>） */
 function channelIdFromTarget(raw) {
   if (!raw || typeof raw !== "string") return null;
   if (raw.startsWith("channel/")) {
@@ -87,7 +87,7 @@ function showConversation(key) {
   });
 }
 
-/** 返回授权来源，正在看的对话或频道用原位卡片。 */
+/** 返回授权来源，正在看的对话或群组用原位卡片。 */
 function approvalSource(key) {
   const channelId = channelIdFromTarget(key);
   if (channelId) {
@@ -189,7 +189,7 @@ export function openMemosView(target) {
 }
 
 export function openChannelView(channelId) {
-  return import("./channels.js").then((m) => m.openChannel(channelId), (err) => toast(`频道加载失败：${err.message}`));
+  return import("./channels.js").then((m) => m.openChannel(channelId), (err) => toast(`群组加载失败：${err.message}`));
 }
 
 export async function boot() {

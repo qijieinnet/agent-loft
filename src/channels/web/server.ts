@@ -453,7 +453,7 @@ export function plainPreview(text: string, max = 40): string {
 
 /**
  * 把通知归属的底层会话 key 映射为前端点击跳转目标：
- * 频道成员底层隐藏会话（botRole="channel"）统一指向对应频道（channel/<id> 与 /#channel/<id>），
+ * 群组成员底层隐藏会话（botRole="channel"）统一指向对应群组（channel/<id> 与 /#channel/<id>），
  * 避免点开推送后跳进底层的单 Bot 接收会话。
  */
 export function resolveNoticeTarget(key: string): { key: string; url: string; channelId?: string } {
@@ -632,7 +632,7 @@ function handleClientMessage(client: Client, raw: string): void {
 
       case "ch-sub": {
         const channelId = typeof msg.channelId === "string" ? msg.channelId : "";
-        if (!channelId || !canAccessBotChannel(user, channelId)) return ack(false, { error: "频道不存在或无权访问" });
+        if (!channelId || !canAccessBotChannel(user, channelId)) return ack(false, { error: "群组不存在或无权访问" });
         client.channelSubs.add(channelId);
         return ack(true);
       }

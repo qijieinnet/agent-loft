@@ -131,7 +131,7 @@ export function revokeConversationToolAllow(convKey: string, toolKey: string): b
   return true;
 }
 
-// 频道授权只存在内存中。会话进程、Bot、话题、发起人都必须一致。
+// 群组授权只存在内存中。会话进程、Bot、话题、发起人都必须一致。
 // 创建者代审时 actorId 仍是实际外部发起人，不能用审批者的身份查授权。
 export type ChannelApprovalScope = {
   taskId: string;

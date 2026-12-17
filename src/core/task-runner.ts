@@ -114,14 +114,14 @@ function fire(task: Task, manual: boolean, now = Date.now()): string | undefined
     record(task, "skipped", "账号已停用", now);
     return "账号已停用";
   }
-  // 频道定时任务：直接通过频道编排引擎发入频道统一消息流
+  // 群组定时任务：直接通过群组编排引擎发入群组统一消息流
   if (task.channelId) {
     waiting.delete(task.id);
     const run = pushRun(task, { id: runId(), at: now, status: "running", ...(manual ? { note: "手动运行" } : {}) });
     const channelId = task.channelId;
     const channelKey = `channel:${channelId}`;
     running.set(task.id, { runId: run.id, key: channelKey, at: now });
-    console.log(`[定时任务] ${task.id}「${task.title}」${manual ? "手动运行" : "到点运行"}，发到频道 ${channelId}`);
+    console.log(`[定时任务] ${task.id}「${task.title}」${manual ? "手动运行" : "到点运行"}，发到群组 ${channelId}`);
     void fireChannelScheduledTask({
       channelId,
       ...(task.channelBotId ? { botId: task.channelBotId } : {}),

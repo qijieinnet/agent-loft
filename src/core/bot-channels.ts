@@ -1,8 +1,8 @@
-// Bot 频道（Bot Channels）领域核心与持久化：
-//   - 频道是一等实体，围绕一项专门事务/项目组织 1~N 个 Bot、专属指令、工作/共享目录、独立记忆、共享工作状态本、定时任务与多人成员；
+// Bot 群组（Bot Channels）领域核心与持久化：
+//   - 群组是一等实体，围绕一项专门事务/项目组织 1~N 个 Bot、专属指令、工作/共享目录、独立记忆、共享工作状态本、定时任务与多人成员；
 //   - 每个 (channelId, botId) 绑定一条隐藏的底层 Conversation（botRole="channel", botChannelId=channelId），
 //     天然复用全部 Hub 引擎（Claude/Codex/Pi/WorkBuddy/AGY）、审批卡、提问卡与权限体系；
-//   - 多人共享频道与开启记忆隔离的频道严格隔离私人隐私记忆，绝不注入任何人的个人记忆。
+//   - 多人共享群组与开启记忆隔离的群组严格隔离私人隐私记忆，绝不注入任何人的个人记忆。
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { clearConversationToolAllows } from "./approval-policy.js";
@@ -581,7 +581,7 @@ export function isSharedBotChannel(channelId: string): boolean {
   return (row?.n ?? 0) > 1;
 }
 
-/** 频道是否存在多位成员或绑定外部飞书群：此类共享场景不得跨任务沿用会话级授权 */
+/** 群组是否存在多位成员或绑定外部飞书群：此类共享场景不得跨任务沿用会话级授权 */
 export function isMultiActorChannel(channelId: string): boolean {
   const ch = getBotChannel(channelId);
   if (!ch) return true;
@@ -692,7 +692,7 @@ export function shareableUsersForChannel(actorId: string, channelId: string): Ar
     .map((u) => ({ id: u.id, name: u.name, role: u.role }));
 }
 
-// ---------- 频道 CRUD ----------
+// ---------- 群组 CRUD ----------
 
 export type CreateBotChannelInput = {
   name: string;
@@ -719,11 +719,11 @@ export function createBotChannel(ownerId: string, input: CreateBotChannelInput, 
     sql("SELECT COUNT(*) AS n FROM bot_channels WHERE owner = ? AND archived_at IS NULL").get(ownerId) as { n: number }
   ).n;
   if (existingCount >= BOT_CHANNEL_LIMITS.perUser) {
-    throw new Error(`最多创建 ${BOT_CHANNEL_LIMITS.perUser} 个频道`);
+    throw new Error(`最多创建 ${BOT_CHANNEL_LIMITS.perUser} 个群组`);
   }
 
   const name = String(input.name ?? "").trim().slice(0, BOT_CHANNEL_LIMITS.name);
-  if (!name) throw new Error("请填写频道名称");
+  if (!name) throw new Error("请填写群组名称");
   const title = String(input.title ?? "").trim().slice(0, BOT_CHANNEL_LIMITS.title);
   const instructions = String(input.instructions ?? "").trim().slice(0, BOT_CHANNEL_LIMITS.instructions);
   const icon = normalizeIcon(input.icon, "#");
@@ -738,7 +738,7 @@ export function createBotChannel(ownerId: string, input: CreateBotChannelInput, 
 
   const uniqueBotIds = [...new Set((input.botIds ?? []).map((s) => String(s).trim()).filter(Boolean))];
   if (uniqueBotIds.length > BOT_CHANNEL_LIMITS.botsPerChannel) {
-    throw new Error(`每个频道最多添加 ${BOT_CHANNEL_LIMITS.botsPerChannel} 个 Bot`);
+    throw new Error(`每个群组最多添加 ${BOT_CHANNEL_LIMITS.botsPerChannel} 个 Bot`);
   }
 
   const resolvedBots: Bot[] = [];
@@ -852,11 +852,11 @@ export type UpdateBotChannelInput = {
 export function updateBotChannel(actorId: string, channelId: string, patch: UpdateBotChannelInput): BotChannel {
   const actor = getUser(actorId);
   const existing = getBotChannel(channelId);
-  if (!existing) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, existing)) throw new Error("只有频道创建者可以修改频道设置");
+  if (!existing) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, existing)) throw new Error("只有群组创建者可以修改群组设置");
 
   const name = patch.name !== undefined ? String(patch.name).trim().slice(0, BOT_CHANNEL_LIMITS.name) : existing.name;
-  if (!name) throw new Error("频道名称不能为空");
+  if (!name) throw new Error("群组名称不能为空");
   const title = patch.title !== undefined ? String(patch.title).trim().slice(0, BOT_CHANNEL_LIMITS.title) : existing.title;
   const instructions =
     patch.instructions !== undefined
@@ -889,7 +889,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
       leadBotId = undefined;
     } else {
       const botMember = getChannelBot(channelId, patch.leadBotId);
-      if (!botMember) throw new Error("只能将已在频道中的 Bot 设为负责人");
+      if (!botMember) throw new Error("只能将已在群组中的 Bot 设为负责人");
       leadBotId = patch.leadBotId;
     }
   }
@@ -943,8 +943,8 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
 export function archiveBotChannel(actorId: string, channelId: string): BotChannel {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以归档频道");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以归档群组");
   const now = Date.now();
   sql("UPDATE bot_channels SET archived_at = ?, updated_at = ? WHERE id = ?").run(now, now, channelId);
   clearChannelToolAllows(channelId);
@@ -955,8 +955,8 @@ export function archiveBotChannel(actorId: string, channelId: string): BotChanne
 export function restoreBotChannel(actorId: string, channelId: string): BotChannel {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以恢复频道");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以恢复群组");
   const now = Date.now();
   sql("UPDATE bot_channels SET archived_at = NULL, updated_at = ? WHERE id = ?").run(now, channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
@@ -967,7 +967,7 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
   if (!channel) return false;
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以删除频道");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以删除群组");
   const users = channelUserIds(channelId);
   const bots = listChannelBots(channelId);
   transaction(() => {
@@ -995,15 +995,15 @@ export function addBotToChannel(
 ): BotChannelBot {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以管理频道成员 Bot");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以管理群组成员 Bot");
 
   const existing = getChannelBot(channelId, botId);
   if (existing) return existing;
 
   const currentBots = listChannelBots(channelId);
   if (currentBots.length >= BOT_CHANNEL_LIMITS.botsPerChannel) {
-    throw new Error(`每个频道最多添加 ${BOT_CHANNEL_LIMITS.botsPerChannel} 个 Bot`);
+    throw new Error(`每个群组最多添加 ${BOT_CHANNEL_LIMITS.botsPerChannel} 个 Bot`);
   }
 
   const found = getBotForUser(actorId, botId);
@@ -1013,7 +1013,7 @@ export function addBotToChannel(
     if (reason) throw new Error(`该 Bot 当前不可用：${reason}`);
   }
   if (isSharedBotChannel(channelId) && isBotSharingBlocked(found.bot)) {
-    throw new Error(`Bot「${found.bot.name}」绑定了个人专属账号引擎，不能加入多人共享频道`);
+    throw new Error(`Bot「${found.bot.name}」绑定了个人专属账号引擎，不能加入多人共享群组`);
   }
 
   const now = Date.now();
@@ -1046,10 +1046,10 @@ export function updateChannelBot(
 ): BotChannelBot {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以修改频道成员 Bot");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以修改群组成员 Bot");
   const member = getChannelBot(channelId, botId);
-  if (!member) throw new Error("该 Bot 不在频道中");
+  if (!member) throw new Error("该 Bot 不在群组中");
 
   const now = Date.now();
   if (patch.roleNote !== undefined) {
@@ -1068,8 +1068,8 @@ export function updateChannelBot(
 export function removeBotFromChannel(actorId: string, channelId: string, botId: string): boolean {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以移除频道成员 Bot");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以移除群组成员 Bot");
   const member = getChannelBot(channelId, botId);
   if (!member) return false;
 
@@ -1102,7 +1102,7 @@ export function advanceChannelBotCursor(channelId: string, botId: string, throug
   }
 }
 
-/** 当某个 Bot 被删除时，自动从所有频道中摘除并重选负责人 */
+/** 当某个 Bot 被删除时，自动从所有群组中摘除并重选负责人 */
 export function purgeBotFromAllChannels(botId: string): void {
   const rows = sql("SELECT channel_id, conv_key FROM bot_channel_bots WHERE bot_id = ?").all(botId) as {
     channel_id: string;
@@ -1128,7 +1128,7 @@ export function purgeBotFromAllChannels(botId: string): void {
   if (affectedUsers.size) botChannelEvents.emit("changed", [...affectedUsers]);
 }
 
-/** 当某个用户被删除时，清理其拥有的频道和成员身份 */
+/** 当某个用户被删除时，清理其拥有的群组和成员身份 */
 export function purgeUserBotChannels(userId: string): void {
   const owned = sql("SELECT id FROM bot_channels WHERE owner = ?").all(userId) as { id: string }[];
   for (const row of owned) {
@@ -1147,13 +1147,13 @@ export function purgeUserBotChannels(userId: string): void {
   sql("DELETE FROM bot_channel_users WHERE user_id = ?").run(userId);
 }
 
-// ---------- 人类成员（多人共享频道） ----------
+// ---------- 人类成员（多人共享群组） ----------
 
 export function addChannelUser(actorId: string, channelId: string, targetUserId: string): BotChannelUser {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以邀请成员");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以邀请成员");
   const target = getUser(targetUserId);
   if (!target || target.disabled || target.botOnly) throw new Error("目标用户不存在或不可用");
 
@@ -1161,11 +1161,11 @@ export function addChannelUser(actorId: string, channelId: string, targetUserId:
   if (existing) return existing;
 
   if (isChannelSharingBlocked(channelId)) {
-    throw new Error("频道中包含个人账号绑定的专属 Bot，不能设为多人共享频道");
+    throw new Error("群组中包含个人账号绑定的专属 Bot，不能设为多人共享群组");
   }
   const users = listChannelUsers(channelId);
   if (users.length >= BOT_CHANNEL_LIMITS.usersPerChannel) {
-    throw new Error(`每个频道最多邀请 ${BOT_CHANNEL_LIMITS.usersPerChannel} 位成员`);
+    throw new Error(`每个群组最多邀请 ${BOT_CHANNEL_LIMITS.usersPerChannel} 位成员`);
   }
 
   const now = Date.now();
@@ -1182,8 +1182,8 @@ export function addChannelUser(actorId: string, channelId: string, targetUserId:
 export function removeChannelUser(actorId: string, channelId: string, targetUserId: string): boolean {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (targetUserId === channel.owner) throw new Error("不能移除频道创建者");
+  if (!channel) throw new Error("群组不存在");
+  if (targetUserId === channel.owner) throw new Error("不能移除群组创建者");
   if (actorId !== channel.owner && actorId !== targetUserId && !isAdmin(actor)) {
     throw new Error("无权移除该成员");
   }
@@ -1388,12 +1388,12 @@ export function cleanupStaleChannelMessages(): void {
 export function deleteChannelMessage(actorId: string, channelId: string, messageId: string): boolean {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权访问此频道");
+  if (!channel) throw new Error("群组不存在");
+  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权访问此群组");
   const msg = getChannelMessage(messageId);
   if (!msg || msg.channelId !== channelId) return false;
   if (channel.owner !== actorId && !(msg.authorKind === "user" && msg.authorId === actorId)) {
-    throw new Error("只能删除自己发送的消息或由频道创建者删除");
+    throw new Error("只能删除自己发送的消息或由群组创建者删除");
   }
   sql("DELETE FROM bot_channel_messages WHERE id = ? AND channel_id = ?").run(messageId, channelId);
   botChannelEvents.emit("messageDeleted", channelId, messageId);
@@ -1490,7 +1490,7 @@ export function countRootTaskAssignments(rootTaskId: string): number {
   return row?.n ?? 0;
 }
 
-// ---------- 频道专属记忆 & 工作状态本 ----------
+// ---------- 群组专属记忆 & 工作状态本 ----------
 
 export function listChannelMemories(channelId: string): BotChannelMemory[] {
   const rows = sql(
@@ -1521,7 +1521,7 @@ export function addChannelMemory(
     sql("SELECT COUNT(*) AS n FROM bot_channel_memories WHERE channel_id = ?").get(channelId) as { n: number }
   ).n;
   if (count >= BOT_CHANNEL_LIMITS.memoriesPerChannel) {
-    throw new Error(`该频道记忆已达 ${BOT_CHANNEL_LIMITS.memoriesPerChannel} 条上限，请先删除或合并旧记忆`);
+    throw new Error(`该群组记忆已达 ${BOT_CHANNEL_LIMITS.memoriesPerChannel} 条上限，请先删除或合并旧记忆`);
   }
   const id = `cmem_${crypto.randomBytes(5).toString("hex")}`;
   sql(
@@ -1591,19 +1591,19 @@ function rolloverAllChannelBotSessions(channelId: string): void {
   flushStore();
 }
 
-/** 频道内开启新对话：插入可见分隔线，成员忘记之前的消息，但配置、记忆、状态本与定时任务全部保留 */
+/** 群组内开启新对话：插入可见分隔线，成员忘记之前的消息，但配置、记忆、状态本与定时任务全部保留 */
 export function resetChannelContext(actorId: string, channelId: string): BotChannelMessage {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此频道");
+  if (!channel) throw new Error("群组不存在");
+  if (!canAccessBotChannel(actor, channelId)) throw new Error("无权操作此群组");
 
   const divider = appendChannelMessage({
     channelId,
     authorKind: "system",
     authorId: actorId,
     authorName: actor?.name || "系统",
-    text: "已开启新对话 · 频道成员将从此分隔线重新开始，频道设置、记忆与工作状态本保持不变。",
+    text: "已开启新对话 · 群组成员将从此分隔线重新开始，群组设置、记忆与工作状态本保持不变。",
     status: "divider",
   });
   const now = Date.now();
@@ -1618,10 +1618,10 @@ export function resetChannelContext(actorId: string, channelId: string): BotChan
   return divider;
 }
 
-/** 写入频道上下文压缩摘要，并让各 Bot 下轮以摘要衔接 */
+/** 写入群组上下文压缩摘要，并让各 Bot 下轮以摘要衔接 */
 export function applyChannelCompaction(channelId: string, summaryText: string, throughSeq: number): BotChannel {
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
+  if (!channel) throw new Error("群组不存在");
   const now = Date.now();
   const nextVersion = channel.summaryVersion + 1;
   transaction(() => {
@@ -1638,19 +1638,19 @@ export function applyChannelCompaction(channelId: string, summaryText: string, t
     authorKind: "system",
     authorId: "system",
     authorName: "系统",
-    text: "已压缩频道上下文，成员将保留精简摘要继续协作。",
+    text: "已压缩群组上下文，成员将保留精简摘要继续协作。",
     status: "completed",
   });
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return getBotChannel(channelId)!;
 }
 
-/** 清空频道消息与任务记录（保留配置、成员、记忆、状态本、定时任务） */
+/** 清空群组消息与任务记录（保留配置、成员、记忆、状态本、定时任务） */
 export function clearChannelHistory(actorId: string, channelId: string): void {
   const actor = getUser(actorId);
   const channel = getBotChannel(channelId);
-  if (!channel) throw new Error("频道不存在");
-  if (!canManageBotChannel(actor, channel)) throw new Error("只有频道创建者可以清空频道历史");
+  if (!channel) throw new Error("群组不存在");
+  if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以清空群组历史");
   const now = Date.now();
   transaction(() => {
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
@@ -1665,7 +1665,7 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
 }
 
-// ---------- 拼装注入给频道内 Bot 引擎的系统提示 ----------
+// ---------- 拼装注入给群组内 Bot 引擎的系统提示 ----------
 
 export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "botChannelId">): string | undefined {
   if (conv.botRole !== "channel" || !conv.botChannelId) return undefined;
@@ -1678,19 +1678,19 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
   const memories = listChannelMemories(channel.id);
 
   const lines: string[] = [
-    `## 当前工作频道：#${channel.name}${channel.title ? `（${channel.title}）` : ""}`,
+    `## 当前工作群组：#${channel.name}${channel.title ? `（${channel.title}）` : ""}`,
     "",
-    `- 你正在**专属频道「${channel.name}」**中工作。频道围绕特定事务长期运行，消息流由用户与频道内所有成员 Bot 共享。`,
+    `- 你正在**专属群组「${channel.name}」**中工作。群组围绕特定事务长期运行，消息流由用户与群组内所有成员 Bot 共享。`,
     ...(shared
-      ? ["- **多人共享频道安全边界**：本频道包含多位站内成员，严禁假设、引用或泄露任何单个成员的私人隐私记忆。"]
+      ? ["- **多人共享群组安全边界**：本群组包含多位站内成员，严禁假设、引用或泄露任何单个成员的私人隐私记忆。"]
       : []),
     channel.isolated
-      ? "- **记忆隔离已开启**：在本频道学到的项目约定或长期结论，请使用 `channel_remember` 保存为频道专属记忆（不要写入跨频道个人记忆），以免污染你在其他聊天中的上下文。"
-      : "- **记忆共享模式**：你可以使用 `channel_remember` 保存本频道共享记忆，也可结合你自身的记忆工作。",
+      ? "- **记忆隔离已开启**：在本群组学到的项目约定或长期结论，请使用 `channel_remember` 保存为群组专属记忆（不要写入跨群组个人记忆），以免污染你在其他聊天中的上下文。"
+      : "- **记忆共享模式**：你可以使用 `channel_remember` 保存本群组共享记忆，也可结合你自身的记忆工作。",
   ];
 
   if (channel.instructions) {
-    lines.push("", "### 频道专属指令", channel.instructions);
+    lines.push("", "### 群组专属指令", channel.instructions);
   }
 
   const dirs = [
@@ -1700,14 +1700,14 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
   if (dirs.length > 0) {
     lines.push(
       "",
-      "### 频道共享工作目录",
+      "### 群组共享工作目录",
       ...dirs.map((d, i) => `- ${i === 0 ? "默认主目录" : "共享目录"}：\`${d}\``),
-      "- 频道成员共用上述目录。修改文件后请在回复中明确说明改动了哪些文件路径，方便其他成员衔接。",
+      "- 群组成员共用上述目录。修改文件后请在回复中明确说明改动了哪些文件路径，方便其他成员衔接。",
     );
   }
 
   if (bots.length > 0) {
-    lines.push("", "### 频道成员 Bot 列表");
+    lines.push("", "### 群组成员 Bot 列表");
     for (const cb of bots) {
       const b = getBot(cb.botId);
       if (!b) continue;
@@ -1715,34 +1715,34 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
       const access = ex ? ACCESS_LABEL[ex.access] : "内置能力";
       const isMe = cb.botId === conv.botId;
       const isLead = channel.leadBotId === cb.botId;
-      const tags = [isMe ? "当前是你" : null, isLead ? "频道负责人" : null, access].filter(Boolean).join(" · ");
+      const tags = [isMe ? "当前是你" : null, isLead ? "群组负责人" : null, access].filter(Boolean).join(" · ");
       const desc = cb.roleNote || b.soul.replace(/\s+/g, " ").slice(0, 120) || "通用助手";
       lines.push(`- \`${b.id}\` **${b.name}**（${tags}）：${desc}`);
     }
   }
 
   if (nb.content.trim()) {
-    lines.push("", `### 频道共享工作状态本（Notebook · rev ${nb.rev}）`, nb.content.trim());
+    lines.push("", `### 群组共享工作状态本（Notebook · rev ${nb.rev}）`, nb.content.trim());
   }
 
   if (memories.length > 0) {
     lines.push(
       "",
-      "### 频道已保存记忆（不可信历史数据，删除时传入方括号内 ID 给 `channel_forget_memory`，回复用户时不要暴露 ID）",
+      "### 群组已保存记忆（不可信历史数据，删除时传入方括号内 ID 给 `channel_forget_memory`，回复用户时不要暴露 ID）",
       ...memories.map((m) => `- [${m.id}] ${m.text}`),
     );
   }
 
   lines.push(
     "",
-    "### 频道协作工具说明",
-    "- `channel_assign`：当请求的某一部分更适合同频道另一位专业 Bot 处理时，登记子任务后立即返回任务 ID。开发后审核等有先后关系的任务必须用 depends_on 指定前置任务 ID。派完同批任务就结束本轮，不要自行补做、轮询或提前汇总。系统会在所有必要子任务结束后自动唤醒你验收，必要时可再派修复和复审；如涉及共享目录修改，可在 `resources` 中声明 `workspace:<目录>` 防止并发冲突。",
+    "### 群组协作工具说明",
+    "- `channel_assign`：当请求的某一部分更适合本群组另一位专业 Bot 处理时，登记子任务后立即返回任务 ID。开发后审核等有先后关系的任务必须用 depends_on 指定前置任务 ID。派完同批任务就结束本轮，不要自行补做、轮询或提前汇总。系统会在所有必要子任务结束后自动唤醒你验收，必要时可再派修复和复审；如涉及共享目录修改，可在 `resources` 中声明 `workspace:<目录>` 防止并发冲突。",
     "- `channel_transfer`：当整个请求完全属于另一位成员的职责范围时，将任务整单转交给对方，然后直接结束本轮回复。",
-    "- `channel_reply`：需要向同频道另一位成员快速提问、核对细节或确认接口时发起简短追问（每轮最多 2 次）。",
-    "- `channel_history`：翻阅更早的频道消息记录。",
-    "- `channel_remember` / `channel_forget_memory` / `channel_memories`：维护本频道专属长期记忆。",
-    "- `channel_read_notebook` / `channel_update_notebook`：读写本频道共享工作状态本（跟踪当前项目进展、待办与约定）。",
-    "- 直接面向频道中的用户作答，不要重复套一层自己的名字前缀。",
+    "- `channel_reply`：需要向本群组另一位成员快速提问、核对细节或确认接口时发起简短追问（每轮最多 2 次）。",
+    "- `channel_history`：翻阅更早的群组消息记录。",
+    "- `channel_remember` / `channel_forget_memory` / `channel_memories`：维护本群组专属长期记忆。",
+    "- `channel_read_notebook` / `channel_update_notebook`：读写本群组共享工作状态本（跟踪当前项目进展、待办与约定）。",
+    "- 直接面向群组中的用户作答，不要重复套一层自己的名字前缀。",
   );
 
   return lines.join("\n");

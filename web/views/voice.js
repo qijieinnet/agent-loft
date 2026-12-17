@@ -24,7 +24,7 @@ const voice = { rec: null, want: false, before: "", after: "", committed: "", ta
 export function toggleVoice(rawOpts) {
   const opts = rawOpts && !(rawOpts instanceof Event) ? rawOpts : null;
   const nextTarget = opts?.input ?? ui.input;
-  // 切换到了另一个输入框（如从普通聊天切到频道）：先停掉旧的
+  // 切换到了另一个输入框（如从普通聊天切到群组）：先停掉旧的
   if (voice.rec && voice.target && voice.target !== nextTarget) cancelVoice();
   // 点过停止、正在等收尾（按钮已经不亮了）：再点就是要重新开始，先丢掉旧的
   if (voice.rec && !voice.want) cancelVoice();

@@ -38,7 +38,7 @@ export function memoryOwnerOf(conv: Pick<Conversation, "owner" | "channel">): st
 export function sessionMemory(
   conv: Pick<Conversation, "owner" | "channel" | "botId" | "botRole" | "botChannelId"> & { key?: string },
 ): { userId: string; prompt: string; search?: boolean; convKey?: string; botId?: string; sharedBot?: boolean } | undefined {
-  // Bot 频道会话：开启记忆隔离或多人共享频道时，严禁加载个人私有记忆（频道专属记忆由 channelPromptBlock 注入）
+  // Bot 群组会话：开启记忆隔离或多人共享群组时，严禁加载个人私有记忆（群组专属记忆由 channelPromptBlock 注入）
   if (conv.botRole === "channel" && conv.botChannelId) {
     const ch = getBotChannel(conv.botChannelId);
     if (!ch || ch.archivedAt || ch.isolated || isSharedBotChannel(ch.id)) {

@@ -439,15 +439,15 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
     "button",
     {
       class: "proj-new",
-      title: "新建 Bot 或频道",
-      "aria-label": "新建 Bot 或频道",
+      title: "新建 Bot 或群组",
+      "aria-label": "新建 Bot 或群组",
       "aria-haspopup": "menu",
       onclick: (e) => {
         e.stopPropagation();
         if (ui.menu?.anchor === addBtn) return closeMenu();
         showMenu(addBtn, [
           { label: "新建 Bot", onclick: () => openCreateBotModal(addBtn) },
-          ...(onCreateChannel ? [{ label: "新建频道", onclick: () => onCreateChannel(addBtn) }] : []),
+          ...(onCreateChannel ? [{ label: "新建群组", onclick: () => onCreateChannel(addBtn) }] : []),
         ]);
         if (ui.menu) ui.menu.anchor = addBtn;
       },
@@ -461,7 +461,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
       "button",
       {
         class: "conv-item proj",
-        title: "Bot 与频道\n拖动可调整顺序，右键更多操作",
+        title: "Bot 与群组\n拖动可调整顺序，右键更多操作",
         "aria-expanded": String(!sectionFolded),
         onclick: () => {
           sectionFolded = !sectionFolded;
@@ -557,7 +557,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
   }
 
   for (const [id, row] of channelItems()) items.set(id, [row]);
-  return [head, ...(items.size ? renderItems(items) : [h("div", { class: "conv-empty sub" }, "还没有 Bot 或频道")])];
+  return [head, ...(items.size ? renderItems(items) : [h("div", { class: "conv-empty sub" }, "还没有 Bot 或群组")])];
 }
 
 // ---------- 顶栏「更多」与侧栏右键菜单里的 Bot 操作 ----------

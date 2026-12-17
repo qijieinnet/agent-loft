@@ -1,4 +1,4 @@
-// Bot 频道 Web REST API（/api/channels/*）。
+// Bot 群组 Web REST API（/api/channels/*）。
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -70,7 +70,7 @@ function mapErr(err: unknown): never {
   throw new HttpError(400, err instanceof Error ? err.message : String(err));
 }
 
-/** 频道内暂存的上传附件：uploadId -> { channelId, attachment } */
+/** 群组内暂存的上传附件：uploadId -> { channelId, attachment } */
 const channelUploads = new Map<string, { channelId: string; attachment: SavedAttachment; at: number }>();
 
 function resolveChannelUploads(channelId: string, ids: unknown): SavedAttachment[] {
@@ -225,7 +225,7 @@ function withLiveContent(message: BotChannelMessage): BotChannelMessage {
 
 function buildChannelDetail(user: User, channelId: string) {
   const found = getBotChannelForUser(user.id, channelId);
-  if (!found) throw new HttpError(404, "频道不存在或无权访问");
+  if (!found) throw new HttpError(404, "群组不存在或无权访问");
   const { channel, membership, bots, users } = found;
   const enabled = hub.enabledAgents().map((d) => d.id);
   const summary = buildChannelSummary(user.id, channel, membership, bots, users);
@@ -370,7 +370,7 @@ export async function handleBotChannelsApi(
   if (!sub && method === "DELETE") {
     try {
       const ok = deleteBotChannel(user.id, channelId);
-      if (!ok) throw new HttpError(404, "频道不存在");
+      if (!ok) throw new HttpError(404, "群组不存在");
       sendJson(res, 200, { ok: true });
     } catch (err) {
       mapErr(err);
@@ -400,7 +400,7 @@ export async function handleBotChannelsApi(
 
   // GET /api/channels/:id/messages
   if (sub === "messages" && method === "GET") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const beforeSeq = url.searchParams.get("beforeSeq") ? Number(url.searchParams.get("beforeSeq")) : undefined;
     const afterSeq = url.searchParams.get("afterSeq") ? Number(url.searchParams.get("afterSeq")) : undefined;
     const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 60;
@@ -493,7 +493,7 @@ export async function handleBotChannelsApi(
   const msgMatch = /^messages\/([^/]+)$/.exec(sub);
   if (msgMatch && method === "DELETE") {
     try {
-      if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+      if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
       const messageId = decodeURIComponent(msgMatch[1]!);
       if (channelSchedule(channelId).some(t => t.messageId === messageId || ("replyId" in t && t.replyId === messageId))) {
         throw new HttpError(409, "请先停止对应任务或撤销排队，再删除消息");
@@ -509,7 +509,7 @@ export async function handleBotChannelsApi(
 
   // POST /api/channels/:id/upload
   if (sub === "upload" && method === "POST") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const name = decodeURIComponent(url.searchParams.get("name") || "file");
     const mediaType = req.headers["content-type"]?.split(";")[0]?.trim() || undefined;
     const raw = await readBody(req, 50 * 1024 * 1024);
@@ -540,7 +540,7 @@ export async function handleBotChannelsApi(
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
-      if (body.all === true && body.confirm !== channelId) throw new HttpError(400, "请确认停止全频道");
+      if (body.all === true && body.confirm !== channelId) throw new HttpError(400, "请确认停止本群组的所有任务");
       const stopped = stopChannelRuns(user.id, channelId, botId, body.all === true);
       sendJson(res, 200, { stopped });
     } catch (err) {
@@ -551,7 +551,7 @@ export async function handleBotChannelsApi(
 
   // POST /api/channels/:id/read
   if (sub === "read" && method === "POST") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
     const seq = typeof body.seq === "number" && Number.isFinite(body.seq) ? body.seq : undefined;
     const readSeq = markChannelRead(user.id, channelId, seq);
@@ -564,7 +564,7 @@ export async function handleBotChannelsApi(
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const botId = String(body.botId ?? "").trim();
-      if (!botId) throw new Error("请选择要加入频道的 Bot");
+      if (!botId) throw new Error("请选择要加入群组的 Bot");
       const roleNote = typeof body.roleNote === "string" ? body.roleNote : "";
       const enabled = hub.enabledAgents().map((d) => d.id);
       addBotToChannel(user.id, channelId, botId, roleNote, enabled);
@@ -630,7 +630,7 @@ export async function handleBotChannelsApi(
 
   // PUT /api/channels/:id/notebook
   if (sub === "notebook" && method === "PUT") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const notebook = updateChannelNotebook(channelId, String(body.content ?? ""), user.id);
@@ -643,7 +643,7 @@ export async function handleBotChannelsApi(
 
   // POST /api/channels/:id/memories | DELETE /api/channels/:id/memories/:memId | DELETE /api/channels/:id/memories
   if (sub === "memories" && method === "POST") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const memory = addChannelMemory(channelId, String(body.text ?? ""), "manual", user.id);
@@ -655,24 +655,24 @@ export async function handleBotChannelsApi(
   }
   if (sub === "memories" && method === "DELETE") {
     const ch = getBotChannel(channelId);
-    if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有频道创建者可以清空频道记忆");
+    if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有群组创建者可以清空群组记忆");
     clearChannelMemories(channelId);
     sendJson(res, 200, { ok: true, memories: [] });
     return;
   }
   const memMatch = /^memories\/([^/]+)$/.exec(sub);
   if (memMatch && method === "DELETE") {
-    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const ok = deleteChannelMemory(channelId, decodeURIComponent(memMatch[1]!));
     if (!ok) throw new HttpError(404, "记忆不存在");
     sendJson(res, 200, { ok: true, memories: listChannelMemories(channelId) });
     return;
   }
 
-  // POST /api/channels/:id/tasks — 在频道中新建定时任务
+  // POST /api/channels/:id/tasks — 在群组中新建定时任务
   if (sub === "tasks" && method === "POST") {
     const ch = getBotChannel(channelId);
-    if (!ch || !canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此频道");
+    if (!ch || !canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
       const bots = listChannelBots(channelId);
@@ -715,7 +715,7 @@ export async function handleBotChannelsApi(
     return;
   }
 
-  // POST /api/channels/:id/compact — 压缩频道上下文
+  // POST /api/channels/:id/compact — 压缩群组上下文
   if (sub === "compact" && method === "POST") {
     try {
       const resData = compactChannelContext(user.id, channelId);
@@ -726,7 +726,7 @@ export async function handleBotChannelsApi(
     return;
   }
 
-  // POST /api/channels/:id/clear-history — 清空频道聊天历史（保留配置、记忆与任务）
+  // POST /api/channels/:id/clear-history — 清空群组聊天历史（保留配置、记忆与任务）
   if (sub === "clear-history" && method === "POST") {
     try {
       clearChannelHistory(user.id, channelId);

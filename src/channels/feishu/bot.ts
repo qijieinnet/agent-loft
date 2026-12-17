@@ -482,7 +482,7 @@ export class FeishuBot {
       interactions.off("updated", onUpdated);
       interactions.off("settled", onSettled);
     });
-    // 飞书群聊 ↔ Bot 频道双向镜像：频道内 Bot 回复完成后自动镜像到绑定的飞书群
+    // 飞书群聊 ↔ Bot 群组双向镜像：群组内 Bot 回复完成后自动镜像到绑定的飞书群
     const offMirror = registerChannelMirror(async (ch, msg) => {
       if (!ch.feishuChatId) return;
       if (ch.feishuBotId && ch.feishuBotId !== this.cfg.id) return;
@@ -490,7 +490,7 @@ export class FeishuBot {
       try {
         await this.client.sendCard(ch.feishuChatId, replyCard(`**${msg.authorName}**（#${ch.name}）\n\n${msg.text}`));
       } catch (err) {
-        console.error(`${this.tag} 镜像频道消息到飞书群失败:`, err instanceof Error ? err.message : err);
+        console.error(`${this.tag} 镜像群组消息到飞书群失败:`, err instanceof Error ? err.message : err);
       }
     });
     this.offs.push(offMirror);
@@ -810,7 +810,7 @@ export class FeishuBot {
       return;
     }
 
-    // 飞书群聊绑定到 Bot 频道：自动将群消息送入对应频道，由频道内 Bot 处理并镜像回复
+    // 飞书群聊绑定到 Bot 群组：自动将群消息送入对应群组，由群组内 Bot 处理并镜像回复
     if (!p2p) {
       const boundChannel = findChannelByFeishuChat(this.cfg.id, chatId);
       if (boundChannel) {
@@ -832,7 +832,7 @@ export class FeishuBot {
             authorNameOverride: senderDisplay,
           });
         } catch (err) {
-          await this.client.sendText(chatId, `频道「${boundChannel.name}」处理失败：${err instanceof Error ? err.message : String(err)}`);
+          await this.client.sendText(chatId, `群组「${boundChannel.name}」处理失败：${err instanceof Error ? err.message : String(err)}`);
         }
         return;
       }

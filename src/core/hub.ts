@@ -1520,7 +1520,7 @@ class Hub extends EventEmitter<{
           // 从这里到 sendNow 没有 await：换下去的会话一定等得到这一轮的结束（见 endIsolatedRun）
           this.parkChatSession(key, task.runId);
         }
-        // 拉起引擎和拍摄快照期间，频道配置或成员身份仍可能变化。
+        // 拉起引擎和拍摄快照期间，群组配置或成员身份仍可能变化。
         if (opts.canDispatch && !opts.canDispatch()) {
           this.emitEvent(key, { type: "error", message: "工作目录或成员权限已改变，任务未执行，请重新发送。" });
           return;
@@ -2395,7 +2395,7 @@ class Hub extends EventEmitter<{
       if (active) active.interrupted = false;
       throw err;
     }
-    // 频道调度器必须等驱动的终态事件。中断请求得到应答时引擎仍可能在执行。
+    // 群组调度器必须等驱动的终态事件。中断请求得到应答时引擎仍可能在执行。
     if (channel) return "已请求中断，等待引擎结束。";
     // 和 inflight 一起清零：被打断的那一轮不一定还会报结果，留着的话下一轮的结果会被当成定时任务的
     for (const tag of this.turnTags.get(key) ?? []) if (tag) this.emit("task", { ...tag, key, status: "interrupted", text: "被停止了" });

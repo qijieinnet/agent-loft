@@ -209,7 +209,7 @@ test("备忘录 MCP 写入走审批，未挂载备忘录的会话直接拒绝", 
   }
 });
 
-test("Codex 频道独立问答关闭项目 MCP 和文件工具，只读话题只恢复读取能力", async () => {
+test("Codex 群组独立问答关闭项目 MCP 和文件工具，只读话题只恢复读取能力", async () => {
   for (const access of ["web", "read"] as const) {
     calls.length = 0;
     const { session } = makeSession({ expert: { ...expert(), id: "channel-readonly", mcp: {}, access } });
@@ -262,7 +262,7 @@ test("Codex 补充绑定原轮次，不创建新轮，未确认时不自动重�
   }
 });
 
-test("Codex 单人管理员频道允许本会话全部允许，多人频道（noSessionGrant）拒绝跨任务沿用", async () => {
+test("Codex 单人管理员群组允许本会话全部允许，多人群组（noSessionGrant）拒绝跨任务沿用", async () => {
   calls.length = 0;
   let asked = 0;
   const { session: solo } = makeSession({
@@ -276,7 +276,7 @@ test("Codex 单人管理员频道允许本会话全部允许，多人频道（no
     const { threadId, turnId } = await startTurn();
     assert.deepEqual(await solo.handleServerRequest("item/commandExecution/requestApproval", { turnId, command: "git status" }), { decision: "acceptForSession" });
     assert.deepEqual(await solo.handleServerRequest("item/commandExecution/requestApproval", { turnId, command: "npm test" }), { decision: "accept" });
-    assert.equal(asked, 1, "单人频道点一次「本会话全部允许」后，后续命令直接放行");
+    assert.equal(asked, 1, "单人群组点一次「本会话全部允许」后，后续命令直接放行");
     notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
   } finally {
     const disposing = solo.dispose();

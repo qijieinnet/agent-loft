@@ -95,7 +95,7 @@ function visibleBotConvKeys() {
   return keys;
 }
 
-/** 是否是用户侧栏可见的常规会话（含普通 Web/IM 会话和未归档 Bot 主聊/共享/私聊；排除协助、分析、频道底层及已归档 Bot） */
+/** 是否是用户侧栏可见的常规会话（含普通 Web/IM 会话和未归档 Bot 主聊/共享/私聊；排除协助、分析、群组底层及已归档 Bot） */
 export function isUserFacingConversation(c, botKeys = visibleBotConvKeys()) {
   if (!c || c.hidden) return false;
   if (c.botId) {
@@ -112,7 +112,7 @@ export function latestConversation(channel) {
     .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0))[0];
 }
 
-/** 首页优先打开最近活跃的运行中会话或频道；都空闲时按最近活跃时间选。 */
+/** 首页优先打开最近活跃的运行中会话或群组；都空闲时按最近活跃时间选。 */
 export function latestLandingTarget() {
   let latest = null;
   let running = null;

@@ -1,11 +1,11 @@
-// Bot 频道核心数据表：
-//   - bot_channels：频道实体（专属指令、工作目录/共享目录、负责人 Bot、记忆隔离、智能路由、飞书群绑定、上下文重置与摘要）；
-//   - bot_channel_bots：频道内 Bot 成员及其独立底层会话（conv_key）与增量阅读游标（through_seq）；
-//   - bot_channel_users：频道内人类成员（支持单人专职频道与多人共享频道）及已读游标；
-//   - bot_channel_messages：频道统一有序消息时间线（用户 / 多 Bot / 系统调度 / 定时任务 / 上下文分隔线）；
-//   - bot_channel_tasks：频道协作任务树（派单、转交、依赖、资源锁与执行状态）；
-//   - bot_channel_memories：频道专属记忆（开启隔离时仅留本频道）；
-//   - bot_channel_notebooks：频道共享工作状态本。
+// Bot 群组核心数据表：
+//   - bot_channels：群组实体（专属指令、工作目录/共享目录、负责人 Bot、记忆隔离、智能路由、飞书群绑定、上下文重置与摘要）；
+//   - bot_channel_bots：群组内 Bot 成员及其独立底层会话（conv_key）与增量阅读游标（through_seq）；
+//   - bot_channel_users：群组内人类成员（支持单人专职群组与多人共享群组）及已读游标；
+//   - bot_channel_messages：群组统一有序消息时间线（用户 / 多 Bot / 系统调度 / 定时任务 / 上下文分隔线）；
+//   - bot_channel_tasks：群组协作任务树（派单、转交、依赖、资源锁与执行状态）；
+//   - bot_channel_memories：群组专属记忆（开启隔离时仅留本群组）；
+//   - bot_channel_notebooks：群组共享工作状态本。
 
 export const botChannelsSchema = `
 CREATE TABLE IF NOT EXISTS bot_channels (

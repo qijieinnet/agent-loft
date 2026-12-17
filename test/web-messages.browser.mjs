@@ -227,7 +227,7 @@ test("跨会话授权：启动快照、切换会话与断线期间的异端处�
   assert.equal(await page.evaluate(() => window.sent.length), 0);
 });
 
-test("跨会话授权：频道请求打开所属频道，普通成员看不到全局放行", { timeout: 30000 }, async t => {
+test("跨会话授权：群组请求打开所属群组，普通成员看不到全局放行", { timeout: 30000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
   await mockInteractions(page);
   const channel = { id: "ch_test", name: "协作", bots: [{ botId: "b1", name: "成员一", convKey: "ch:ch_test:b1" }] };
@@ -345,11 +345,11 @@ test("新会话创建期间切走时迁移原草稿，发送确认保留另一�
   assert.equal(await page.locator(".composer .chip").count(), 0);
 });
 
-test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离", { timeout: 60000 }, async (t) => {
+test("群组草稿恢复引用和 Bot 选择，发送及刷新保持群组隔离", { timeout: 60000 }, async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
   const id = "channel-1";
   const bots = [{ botId: "b1", name: "成员一" }, { botId: "b2", name: "成员二" }];
-  const channel = { id, name: "测试频道", isOwner: true, bots, botCount: 2, latestSeq: 0, unreadCount: 3 };
+  const channel = { id, name: "测试群组", isOwner: true, bots, botCount: 2, latestSeq: 0, unreadCount: 3 };
   let deleted = false;
   await page.route("**/api/channels", (route) => route.fulfill({ json: { channels: deleted ? [] : [channel] } }));
   const message = { id: "ref", authorKind: "user", authorName: "发言者", text: "原消息", status: "done", createdAt: 1 };
@@ -388,7 +388,7 @@ test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离
   await page.getByRole("button", { name: "引用回复" }).click();
   await page.getByRole("button", { name: "@成员一", exact: true }).click();
   await page.getByRole("button", { name: "@成员二", exact: true }).click();
-  await channelInput.fill("频道里写的内容");
+  await channelInput.fill("群组里写的内容");
   await channelInput.evaluate((el) => el.setSelectionRange(2, 4));
   await page.locator(".ch-composer input[type=file]").setInputFiles({ name: "channel.png", mimeType: "image/png", buffer: Buffer.from("image") });
   await uploading.promise;
@@ -400,7 +400,7 @@ test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离
   releaseUpload.resolve();
   await page.waitForFunction(async () => (await import("/views/drafts.js")).drafts.getUploads("channel:channel-1")[0]?.id === "image-a");
   await open();
-  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["频道里写的内容", 2, 4]);
+  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["群组里写的内容", 2, 4]);
   assert.match(await page.locator(".ch-reply-bar-text").textContent(), /发言者：原消息/);
   assert.equal(await page.locator(".ch-composer .chip-img").count(), 1);
   await page.evaluate(async () => {
@@ -410,23 +410,23 @@ test("频道草稿恢复引用和 Bot 选择，发送及刷新保持频道隔离
     }
   });
   await page.getByRole("button", { name: "服务端已升级到 1.1，点这里刷新页面" }).waitFor();
-  assert.equal(await channelInput.inputValue(), "频道里写的内容");
+  assert.equal(await channelInput.inputValue(), "群组里写的内容");
   bots.pop();
   await page.reload();
   await page.waitForFunction(() => window.booted);
-  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["频道里写的内容", 2, 4]);
+  assert.deepEqual(await channelInput.evaluate((el) => [el.value, el.selectionStart, el.selectionEnd]), ["群组里写的内容", 2, 4]);
   assert.match(await page.locator(".ch-reply-bar-text").textContent(), /发言者：原消息/);
   assert.equal(await page.locator(".ch-composer .chip-img").count(), 0);
   await page.locator(".ch-composer .send-btn").click();
-  assert.deepEqual(await sending.promise, { text: "频道里写的内容", uploads: [], replyToId: "ref", targetBotIds: ["b1"] });
+  assert.deepEqual(await sending.promise, { text: "群组里写的内容", uploads: [], replyToId: "ref", targetBotIds: ["b1"] });
   await page.evaluate(() => window.messages.openConversation("web:1"));
   releaseSend.resolve();
   await page.waitForFunction(async () => !(await import("/views/drafts.js")).drafts.hasDraft("channel:channel-1"));
   assert.equal(await convInput.inputValue(), "普通会话里写的内容");
   await open();
-  await channelInput.fill("随频道删除的内容");
+  await channelInput.fill("随群组删除的内容");
   await row.click({ button: "right" });
-  await page.getByRole("button", { name: "删除频道…", exact: true }).click();
+  await page.getByRole("button", { name: "删除群组…", exact: true }).click();
   await page.getByRole("button", { name: "删除", exact: true }).click();
   await page.waitForURL("**/#new");
   assert.equal(await convInput.inputValue(), "保留新对话草稿");
@@ -474,7 +474,7 @@ test("私聊补充只发送给选中轮次，独立问答不走当前发送队�
   assert.equal(await page.evaluate(() => window.sentModes.length), 1);
 });
 
-test("频道调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
+test("群组调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
   const channel = { id: "schedule", name: "调度", busy: true, bots: [{ botId: "b1", name: "小一" }, { botId: "b2", name: "小二" }] };
   const messages = [
@@ -557,7 +557,7 @@ test("频道调度按目标更新状态、保护他人任务，补充与新话�
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
-test("频道漏收终态 ch-msg 或遭遇旧快照时，自动对账收尾僵尸 streaming 不再永久 loading", { timeout: 25000 }, async t => {
+test("群组漏收终态 ch-msg 或遭遇旧快照时，自动对账收尾僵尸 streaming 不再永久 loading", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
   const channel = { id: "stale", name: "对账", busy: true, bots: [{ botId: "b1", name: "伊娃" }] };
   const userMsg = { authorId: "u1", authorKind: "user", seq: 1, id: "u_1", text: "做得太重了", status: "completed", createdAt: 1, updatedAt: 1 };
@@ -591,14 +591,14 @@ test("频道漏收终态 ch-msg 或遭遇旧快照时，自动对账收尾僵尸
   assert.match(await reply.innerText(), /已中断。/);
   assert.match(await reply.innerText(), /已停止/);
 
-  // 场景 2：此时再到达一份落后的频道详情快照（里面 r_1 还是 streaming），不能把已收尾的 cancelled 复活回 loading
+  // 场景 2：此时再到达一份落后的群组详情快照（里面 r_1 还是 streaming），不能把已收尾的 cancelled 复活回 loading
   await page.evaluate(async () => (await import("/views/channels.js")).openChannel("stale"));
   assert.equal(detailCalls, 2);
   assert.equal(await reply.locator(".thinking").count(), 0);
   assert.match(await reply.innerText(), /已停止/);
 });
 
-test("频道授权卡结算不重绘整页也不回跳旧消息，侧栏待授权计数同步清零", { timeout: 25000 }, async t => {
+test("群组授权卡结算不重绘整页也不回跳旧消息，侧栏待授权计数同步清零", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 1080, height: 800 }, { drafts: true });
   const channel = { id: "ixscroll", name: "授权滚动", busy: true, pendingCount: 1, bots: [{ botId: "b1", name: "小D", convKey: "ch:ixscroll:b1" }] };
   const messages = Array.from({ length: 18 }, (_, i) => ({
@@ -1569,7 +1569,7 @@ test("草稿的快速模式应用于第一轮，下一条新对话默认关闭",
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
-test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作对应当前回复", async (t) => {
+test("普通会话、Bot 和群组回复只显示复制与更多，菜单操作对应当前回复", async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 });
   const userActions = page.locator(".msg-user-group").filter({ has: page.getByText("active", { exact: true }) }).locator(".user-actions button");
   assert.deepEqual(await userActions.evaluateAll(els => els.map(el => el.getAttribute("aria-label"))), ["复制", "回退到此处"]);
@@ -1579,11 +1579,11 @@ test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作�
   });
   const channel = { id: "review", name: "讨论", icon: "#", bots: [], userCount: 1, botCount: 0 };
   await page.route("**/api/channels/review", route => route.fulfill({ json: { channel, pending: [], messages: [
-    { id: "msg", authorKind: "bot", authorId: "bot", authorName: "助手", text: "频道回复", status: "done", createdAt: 1 },
+    { id: "msg", authorKind: "bot", authorId: "bot", authorName: "助手", text: "群组回复", status: "done", createdAt: 1 },
   ] } }));
-  for (const kind of ["普通会话", "Bot", "频道"]) {
+  for (const kind of ["普通会话", "Bot", "群组"]) {
     const text = kind + "回复";
-    if (kind === "频道") {
+    if (kind === "群组") {
       await page.evaluate(async () => (await import("/views/channels.js")).openChannel("review"));
     } else {
       await page.evaluate(({ text, kind }) => {
@@ -1602,7 +1602,7 @@ test("普通会话、Bot 和频道回复只显示复制与更多，菜单操作�
     const menu = page.locator(".menu");
     assert.equal(await menu.locator("button > :first-child svg:visible").count(), kind === "Bot" ? 1 : 2);
     assert.equal(await menu.getByText("从这里分叉成新对话").count(), kind === "普通会话" ? 1 : 0);
-    assert.equal(await menu.getByText("引用回复").count(), kind === "频道" ? 1 : 0);
+    assert.equal(await menu.getByText("引用回复").count(), kind === "群组" ? 1 : 0);
     await menu.getByRole("button", { name: "保存到备忘录" }).click();
     const dialog = page.getByRole("dialog", { name: "保存到备忘录" });
     assert.equal(await dialog.locator("textarea").inputValue(), text);
@@ -1658,11 +1658,11 @@ for (const width of [390, 1280]) test(`长会话按页加载并保持阅读位�
   assert.equal(await page.evaluate(() => window.S.items.length), 0);
 });
 
-test("频道向上翻页保留回复节点并补上跨页引用", async t => {
+test("群组向上翻页保留回复节点并补上跨页引用", async t => {
   const page = await fixture(t, { width: 390, height: 800 });
   const channel = { id: "paged", name: "讨论", bots: [], userCount: 1, botCount: 0 };
   const records = Array.from({ length: 90 }, (_, i) => ({ id: "m" + i, seq: i + 1, authorKind: i % 2 ? "bot" : "user",
-    authorName: i % 2 ? "助手" : "用户", status: "done", text: "频道消息 " + i, createdAt: i + 1 }));
+    authorName: i % 2 ? "助手" : "用户", status: "done", text: "群组消息 " + i, createdAt: i + 1 }));
   records[10].replyToId = "m0";
   await page.route("**/api/channels/paged", route => route.fulfill({ json: { channel, messages: records.slice(10), pending: [], hasMore: true } }));
   await page.route("**/api/channels/paged/messages?beforeSeq=11&limit=50", route => route.fulfill({ json: { messages: records.slice(0, 10), hasMore: false } }));
@@ -1678,13 +1678,13 @@ test("频道向上翻页保留回复节点并补上跨页引用", async t => {
   assert.equal(await area.locator("[data-msg-id]").count(), 90);
   assert.equal(await area.locator(".history-more").count(), 0);
   assert.equal(await area.locator('[data-msg-id="m10"]').evaluate(el => el === window.channelAnchor), true);
-  assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：频道消息 0");
+  assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：群组消息 0");
 });
 
-test("频道右侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
+test("群组右侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
   const page = await fixture(t, { width: 1280, height: 800 });
   const channel = {
-    id: "navch", name: "定位频道", userCount: 1, botCount: 2,
+    id: "navch", name: "定位群组", userCount: 1, botCount: 2,
     bots: [
       { botId: "b1", name: "小D", busy: false },
       { botId: "b2", name: "Codex bot", busy: false },
@@ -1713,7 +1713,7 @@ test("频道右侧快速定位尺：显示已加载用户消息、新对话轻�
 
   const nav = page.locator(".ch-stage > .msg-nav");
   await nav.locator(".msg-nav-tick").first().waitFor();
-  assert.equal(await page.locator(".ch-target-bar").isHidden(), true, "多 Bot 频道不再显示重复的「发送给」栏");
+  assert.equal(await page.locator(".ch-target-bar").isHidden(), true, "多 Bot 群组不再显示重复的「发送给」栏");
   assert.equal(await nav.isVisible(), true);
   assert.equal(await nav.locator(".msg-nav-tick").count(), 3);
   assert.deepEqual(
@@ -1747,14 +1747,14 @@ test("频道右侧快速定位尺：显示已加载用户消息、新对话轻�
   await page.waitForFunction(() => document.querySelectorAll(".ch-stage > .msg-nav .msg-nav-tick").length === 4);
   assert.equal(await nav.locator(".msg-nav-sep").count(), 2);
 
-  // 离开频道后销毁频道尺子
+  // 离开群组后销毁群组尺子
   await page.evaluate(() => window.messages.newDraft());
   assert.equal(await page.locator(".ch-stage > .msg-nav").count(), 0);
 });
 
-test("390px 手机端：频道快速定位短轨道手动滚动唤出并支持键盘跳转", async t => {
+test("390px 手机端：群组快速定位短轨道手动滚动唤出并支持键盘跳转", async t => {
   const page = await fixture(t, { width: 390, height: 844 });
-  const channel = { id: "navmob", name: "手机频道", bots: [], userCount: 1, botCount: 0 };
+  const channel = { id: "navmob", name: "手机群组", bots: [], userCount: 1, botCount: 0 };
   const filler = "移动端回复\n\n".repeat(16);
   const messages = [];
   for (let i = 1; i <= 5; i++) {
@@ -1808,7 +1808,7 @@ test("回复中的连续 Markdown 图片组成相册，正文与链接保留各�
   assert.equal(await page.getByRole("link", { name: "有链接的图片" }).getAttribute("href"), "https://example.org/");
 });
 
-test("频道发送纯图片附件：多图封面不塌缩，桌面和窄屏都在气泡上方靠右显示", async t => {
+test("群组发送纯图片附件：多图封面不塌缩，桌面和窄屏都在气泡上方靠右显示", async t => {
   const page = await fixture(t, { width: 1280, height: 840 }, { drafts: true });
   const channel = { id: "album", name: "图片测试", bots: [], userCount: 1 };
   const names = ["first.png", "second.png"];
@@ -2055,12 +2055,12 @@ for (const width of [1280, 390]) test(`划词操作：清理代码、追问、�
   assert.equal(await page.locator(".msg-user").textContent(), "原有草稿\n能举例吗");
 });
 
-for (const width of [1280, 390]) test(`频道划词引用：定位源消息、恢复局部引用并携带原消息 ID（${width}px）`, async t => {
+for (const width of [1280, 390]) test(`群组划词引用：定位源消息、恢复局部引用并携带原消息 ID（${width}px）`, async t => {
   const page = await fixture(t, { width, height: 800 }, { drafts: true, touch: width === 390 });
   page.setDefaultTimeout(6000);
   const channel = { id: "review", name: "讨论", bots: [], userCount: 1, botCount: 0 };
   await page.route("**/api/channels/review", route => route.fulfill({ json: { channel, pending: [], messages: [
-    { id: "src", authorKind: "bot", authorId: "bot", authorName: "助手", text: "频道回复", status: "done", createdAt: 1 },
+    { id: "src", authorKind: "bot", authorId: "bot", authorName: "助手", text: "群组回复", status: "done", createdAt: 1 },
     { id: "ref", authorKind: "user", authorName: "小王", text: "展开说说", replyToId: "src", quoteText: "回复", status: "done", createdAt: 2 },
   ] } }));
   let sent;
@@ -2076,11 +2076,11 @@ for (const width of [1280, 390]) test(`频道划词引用：定位源消息、�
   await page.locator(".selection-actions").getByText("引用").click();
   await page.evaluate(() => window.messages.openConversation("web:1"));
   await open();
-  assert.equal(await page.locator(".ch-composer .ch-reply-bar-text").textContent(), "引用 助手：频道");
+  assert.equal(await page.locator(".ch-composer .ch-reply-bar-text").textContent(), "引用 助手：群组");
   await page.locator(".ch-composer textarea").fill("请解释");
   await page.locator(".ch-composer .send-btn").click();
   assert.equal(sent.replyToId, "src");
-  assert.equal(sent.quoteText, "频道");
+  assert.equal(sent.quoteText, "群组");
 });
 
 test("划词浮条随滚动消失，问答卡支持拖动、停止与主动关闭", async t => {
@@ -2132,7 +2132,7 @@ test("划词浮条随滚动消失，问答卡支持拖动、停止与主动关�
   await card.waitFor({ state: "hidden" });
 });
 
-for (const width of [1280, 390]) test(`频道协作：流式分支、最终答复、历史恢复和整单交接（${width}px）`, { timeout: 30000 }, async t => {
+for (const width of [1280, 390]) test(`群组协作：流式分支、最终答复、历史恢复和整单交接（${width}px）`, { timeout: 30000 }, async t => {
   const page = await fixture(t, { width, height: 840 }, { drafts: true });
   const channel = { id: "team", name: "开发", bots: [], userCount: 1 };
   const parent = { id: "p", seq: 1, authorKind: "bot", authorName: "瓦力", authorId: "w", status: "streaming",
@@ -2230,9 +2230,9 @@ for (const width of [1280, 390]) test(`频道协作：流式分支、最终答�
   assert.equal(await feed.locator('[data-msg-id="c"]').count(), 1);
 });
 
-for (const width of [1280, 390]) test(`频道发送定位：排队转执行、重连与流式回复不让短消息回落（${width}px）`, { timeout: 25000 }, async t => {
+for (const width of [1280, 390]) test(`群组发送定位：排队转执行、重连与流式回复不让短消息回落（${width}px）`, { timeout: 25000 }, async t => {
   const page = await fixture(t, { width, height: 840 }, { drafts: true });
-  const channel = { id: "pin", name: "频道定位", bots: [], userCount: 1 };
+  const channel = { id: "pin", name: "群组定位", bots: [], userCount: 1 };
   const previous = { id: "old", seq: 1, authorKind: "bot", authorId: "bot", authorName: "助手",
     text: "上一轮内容\n\n".repeat(45), status: "completed", createdAt: Date.now() };
   const user = { id: "mine", seq: 2, authorKind: "user", authorId: "u1", authorName: "我",
@@ -2293,9 +2293,9 @@ for (const width of [1280, 390]) test(`频道发送定位：排队转执行、�
   await assertPinned("长回复收起后");
 });
 
-test("频道普通发送：晚到的重连快照不能覆盖刚顶到上方的消息", { timeout: 15000 }, async t => {
+test("群组普通发送：晚到的重连快照不能覆盖刚顶到上方的消息", { timeout: 15000 }, async t => {
   const page = await fixture(t, { width: 390, height: 800 }, { drafts: true });
-  const channel = { id: "lag", name: "频道", bots: [], userCount: 1, resetSeq: 0 };
+  const channel = { id: "lag", name: "群组", bots: [], userCount: 1, resetSeq: 0 };
   const older = { id: "prior", seq: 1, authorKind: "bot", authorName: "助手", text: "旧消息\n\n".repeat(35), status: "completed", createdAt: 1 };
   const user = { id: "new", seq: 2, authorKind: "user", authorId: "u1", authorName: "我", text: "新消息", status: "completed", createdAt: 2 };
   const answer = { ...older, id: "ack", seq: 3, text: "最新答复", replyToId: user.id };

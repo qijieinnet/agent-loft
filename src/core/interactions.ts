@@ -101,7 +101,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
         ...(strictPerAction ? { allowSession: false } : {}),
       };
 
-      // 单人频道的会话授权也由 Loft 兑现，之后加人或绑定群时可立即清除。
+      // 单人群组的会话授权也由 Loft 兑现，之后加人或绑定群时可立即清除。
       const scoped = scope && owner !== undefined ? matchingChannelGrant(convKey, scope, owner) : undefined;
       const tool = allowToolSession && toolKey ? isToolAllowedForConversation(convKey, toolKey) : undefined;
       const granted = scoped ?? (tool && (!highRisk || tool.category === category) ? tool : undefined);
@@ -166,7 +166,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   decide(id: string, decision: Settlement, by: string, userId?: string): Interaction | undefined {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
-    // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡、多人/外部共享频道）就不认：不能靠手打 /approve 绕过去
+    // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡、多人/外部共享群组）就不认：不能靠手打 /approve 绕过去
     const shared = isMultiActorChannelConv(entry.convKey);
     if (entry.convKey.startsWith("ch:") && decision === "allow-always" && !entry.spec.alwaysLabel) return undefined;
     const scoped = decision === "allow-task" || decision === "allow-actor-session";
@@ -302,7 +302,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   /** 用户发了新消息：不阻塞的提问不再需要回答，撤掉。 */
   dismissDetached(convKey: string, note: string): void {
     for (const entry of [...this.pending.values()]) {
-      // 频道内下一条消息可能属于另一位成员。异步问题保留到显式回答、跳过或超时。
+      // 群组内下一条消息可能属于另一位成员。异步问题保留到显式回答、跳过或超时。
       if (convKey.startsWith("ch:") && entry.spec.kind === "question") continue;
       if (entry.convKey === convKey && isDetached(entry)) this.settle(entry.id, "skipped", note);
     }

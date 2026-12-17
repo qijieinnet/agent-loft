@@ -22,7 +22,7 @@
   color: var(--danger);
 }
 
-/* Bot / 频道侧栏列表里跟在名称后的简介（弱化显示） */
+/* Bot / 群组侧栏列表里跟在名称后的简介（弱化显示） */
 .bot-item-desc {
   margin-left: 6px;
   font-size: 12px;
@@ -489,7 +489,7 @@
   margin-left: 4px;
 }
 
-/* 工作目录选择行（与频道设置目录选择器风格统一） */
+/* 工作目录选择行（与群组设置目录选择器风格统一） */
 .bot-cwd-row {
   position: relative;
   display: flex;

@@ -398,34 +398,34 @@ const BOT_TOOLS = [
   },
   {
     name: "list_channels",
-    description: "列出当前用户有权访问的所有 Bot 频道（名称、简介、成员 Bot 与负责人、默认目录）。",
+    description: "列出当前用户有权访问的所有 Bot 群组（名称、简介、成员 Bot 与负责人、默认目录）。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    annotations: { title: "列出 Bot 频道", readOnlyHint: true, openWorldHint: false },
+    annotations: { title: "列出 Bot 群组", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "send_to_channel",
     description:
-      "将一项明确的工作简报投递到指定的 Bot 频道中处理。频道成员看不到当前私聊上下文，请把目标、背景、关键路径与期望结果写完整。" +
-      "可选指定 target_bot_ids；不传则由频道负责人决定。wait=true 时等待频道处理完成并取回结论。",
+      "将一项明确的工作简报投递到指定的 Bot 群组中处理。群组成员看不到当前私聊上下文，请把目标、背景、关键路径与期望结果写完整。" +
+      "可选指定 target_bot_ids；不传则由群组负责人决定。wait=true 时等待群组处理完成并取回结论。",
     inputSchema: {
       type: "object",
       properties: {
-        channel_id: { type: "string", description: "目标频道 ID（从 list_channels 获取，ch_ 开头）" },
+        channel_id: { type: "string", description: "目标群组 ID（从 list_channels 获取，ch_ 开头）" },
         text: { type: "string", description: "完整工作简报与要求" },
-        target_bot_ids: { type: "array", items: { type: "string" }, description: "可选：指定由频道内哪几个 Bot 处理" },
+        target_bot_ids: { type: "array", items: { type: "string" }, description: "可选：指定由群组内哪几个 Bot 处理" },
         wait: { type: "boolean", description: "是否等待结果返回（默认 false 异步投递）" },
       },
       required: ["channel_id", "text"],
       additionalProperties: false,
     },
-    annotations: { title: "向频道投递任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { title: "向群组投递任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
 ];
 
 const CHANNEL_TOOLS = [
   {
     name: "channel_history",
-    description: "查看当前频道更早的共享消息记录，或按 message_id 读取单条被截断的完整消息。只读，不唤醒其他成员。",
+    description: "查看当前群组更早的共享消息记录，或按 message_id 读取单条被截断的完整消息。只读，不唤醒其他成员。",
     inputSchema: {
       type: "object",
       properties: {
@@ -435,17 +435,17 @@ const CHANNEL_TOOLS = [
       },
       additionalProperties: false,
     },
-    annotations: { title: "查看频道历史", readOnlyHint: true, openWorldHint: false },
+    annotations: { title: "查看群组历史", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "channel_assign",
     description:
-      "将当前任务中的一部分子任务派发给同频道另一位专业 Bot（对方会在频道内执行并展示过程），立即返回任务 ID。同批任务派完后结束本轮，系统将自动唤醒你汇总。不要轮询或提前答复。" +
+      "将当前任务中的一部分子任务派发给本群组另一位专业 Bot（对方会在群组内执行并展示过程），立即返回任务 ID。同批任务派完后结束本轮，系统将自动唤醒你汇总。不要轮询或提前答复。" +
       "涉及修改共享目录文件时，可在 resources 中声明 workspace:<目录路径> 以自动串行防冲突。",
     inputSchema: {
       type: "object",
       properties: {
-        target_bot_id: { type: "string", description: "同频道目标成员 Bot ID" },
+        target_bot_id: { type: "string", description: "本群组目标成员 Bot ID" },
         task: { type: "string", description: "交给对方的明确子任务说明" },
         expected_result: { type: "string", description: "期望对方返回的结果格式或验收标准" },
         resources: { type: "array", items: { type: "string" }, description: "可选资源锁，如 workspace:/path/to/repo 或 browser" },
@@ -455,15 +455,15 @@ const CHANNEL_TOOLS = [
       required: ["target_bot_id", "task"],
       additionalProperties: false,
     },
-    annotations: { title: "频道内派发子任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { title: "群组内派发子任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "channel_transfer",
-    description: "将当前整单任务直接转交给同频道更合适的另一位 Bot 负责。调用后即可简短说明已转交并结束本轮回复。",
+    description: "将当前整单任务直接转交给本群组更合适的另一位 Bot 负责。调用后即可简短说明已转交并结束本轮回复。",
     inputSchema: {
       type: "object",
       properties: {
-        target_bot_id: { type: "string", description: "同频道接手成员 Bot ID" },
+        target_bot_id: { type: "string", description: "本群组接手成员 Bot ID" },
         task: { type: "string", description: "转交的完整任务说明与上下文" },
         expected_result: { type: "string", description: "期望产出" },
         resources: { type: "array", items: { type: "string" }, description: "可选资源锁" },
@@ -471,32 +471,32 @@ const CHANNEL_TOOLS = [
       required: ["target_bot_id", "task"],
       additionalProperties: false,
     },
-    annotations: { title: "频道内转交任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { title: "群组内转交任务", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "channel_reply",
-    description: "向同频道另一位成员 Bot 发起一次简短核对或提问（每轮上限 2 次），同步等待对方简短答复后继续完成你的任务。",
+    description: "向本群组另一位成员 Bot 发起一次简短核对或提问（每轮上限 2 次），同步等待对方简短答复后继续完成你的任务。",
     inputSchema: {
       type: "object",
       properties: {
-        target_bot_id: { type: "string", description: "同频道成员 Bot ID" },
+        target_bot_id: { type: "string", description: "本群组成员 Bot ID" },
         text: { type: "string", description: "简短问题或核对内容（最多 2000 字）" },
         message_id: { type: "string", description: "可选：引用的对方消息 ID" },
       },
       required: ["target_bot_id", "text"],
       additionalProperties: false,
     },
-    annotations: { title: "频道内成员互问", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { title: "群组内成员互问", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "channel_memories",
-    description: "列出当前频道已保存的全部专属记忆（含 memoryId）。",
+    description: "列出当前群组已保存的全部专属记忆（含 memoryId）。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    annotations: { title: "查看频道记忆", readOnlyHint: true, openWorldHint: false },
+    annotations: { title: "查看群组记忆", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "channel_remember",
-    description: "保存一条专属于当前频道的长期记忆（项目规范、仓库路径、接口约定等），同频道所有成员可见。",
+    description: "保存一条专属于当前群组的长期记忆（项目规范、仓库路径、接口约定等），本群组所有成员可见。",
     inputSchema: {
       type: "object",
       properties: {
@@ -505,30 +505,30 @@ const CHANNEL_TOOLS = [
       required: ["text"],
       additionalProperties: false,
     },
-    annotations: { title: "写入频道记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: "写入群组记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "channel_forget_memory",
-    description: "删除当前频道中过时或错误的某条专属记忆。",
+    description: "删除当前群组中过时或错误的某条专属记忆。",
     inputSchema: {
       type: "object",
       properties: {
-        memory_id: { type: "string", description: "频道记忆 ID（cmem_ 开头）" },
+        memory_id: { type: "string", description: "群组记忆 ID（cmem_ 开头）" },
       },
       required: ["memory_id"],
       additionalProperties: false,
     },
-    annotations: { title: "删除频道记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: "删除群组记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "channel_read_notebook",
-    description: "读取当前频道的共享工作状态本（Notebook），了解项目最新进展与待办。",
+    description: "读取当前群组的共享工作状态本（Notebook），了解项目最新进展与待办。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    annotations: { title: "读取频道状态本", readOnlyHint: true, openWorldHint: false },
+    annotations: { title: "读取群组状态本", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "channel_update_notebook",
-    description: "更新当前频道的共享工作状态本（Notebook），记录阶段性结论、变更文件与后续待办。",
+    description: "更新当前群组的共享工作状态本（Notebook），记录阶段性结论、变更文件与后续待办。",
     inputSchema: {
       type: "object",
       properties: {
@@ -537,7 +537,7 @@ const CHANNEL_TOOLS = [
       required: ["content"],
       additionalProperties: false,
     },
-    annotations: { title: "更新频道状态本", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: "更新群组状态本", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
