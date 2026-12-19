@@ -40,7 +40,7 @@ import { transaction } from "../../core/db.js";
 import { dailyUsage } from "../../core/usage.js";
 import { localUsage } from "../../core/local-usage.js";
 import { builtinAgentDefaults } from "../../core/builtin-agents.js";
-import { appendDirOrder, getBotItemOrder, getDirOrder, getExpertOrder, getSidebarNav, setBotItemOrder, setDirOrder, setSidebarNav } from "../../core/ui-prefs.js";
+import { appendDirOrder, getBotItemOrder, getDirOrder, getExpertOrder, getSidebarNav, setBotItemOrder, setDirOrder, setSidebarNav, storedTaskTimeZone } from "../../core/ui-prefs.js";
 import {
   addMemoryItem,
   clearMemory,
@@ -931,6 +931,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       botItemOrder: getBotItemOrder(user.id),
       dirOrder: getDirOrder(user.id) ?? null,
       sidebarNav: getSidebarNav(user.id),
+      taskTimeZone: storedTaskTimeZone(user.id) ?? null,
       // 新对话没选级别时按哪一级（设置 → Agent），按引擎
       defaultPermission: Object.fromEntries(Object.entries(builtinAgentDefaults(user.id)).map(([engine, d]) => [engine, d.permission])),
       pending,

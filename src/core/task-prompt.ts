@@ -4,7 +4,7 @@
 // hub 看到它就把这一轮标成 silent，推送和飞书都不发。没写暗号一律当成要提醒 —— 宁可多提醒一次，
 // 也不能漏掉。
 import { wrapContext } from "./expert-prompt.js";
-import { formatDateTime, serverTimeZone } from "./task-schedule.js";
+import { formatDateTime, serverTimeZone, taskTimeZone } from "./task-schedule.js";
 
 export const SILENT_MARK = "[[静默]]";
 
@@ -38,12 +38,13 @@ export function stripSilentMark(text: string): string {
 }
 
 export function taskMessage(
-  task: { id?: string; title: string; prompt: string; notify: "smart" | "always"; goalCondition?: string; goalProgress?: string },
+  task: { owner?: string; id?: string; title: string; prompt: string; notify: "smart" | "always"; goalCondition?: string; goalProgress?: string },
   opts: { now?: number; manual?: boolean; version?: string; fresh?: boolean } = {},
 ): string {
   const now = opts.now ?? Date.now();
+  const tz = task.owner ? taskTimeZone(task.owner) : serverTimeZone();
   const lines = [
-    `这条消息是定时任务「${task.title}」${opts.manual ? "（用户刚才手动点了「立即运行」）" : "到点自动发来的"}，现在是 ${formatDateTime(now)}（${serverTimeZone()}）。${opts.manual ? "" : "用户此刻多半不在屏幕前，不要向他提问等待即时回答；如确实需要他事后处理，可调用非阻塞工具 `bot_raise_request` 写入请求收件箱。"}`,
+    `这条消息是定时任务「${task.title}」${opts.manual ? "（用户刚才手动点了「立即运行」）" : "到点自动发来的"}，现在是 ${formatDateTime(now, tz)}（${tz}）。${opts.manual ? "" : "用户此刻多半不在屏幕前，不要向他提问等待即时回答；如确实需要他事后处理，可调用非阻塞工具 `bot_raise_request` 写入请求收件箱。"}`,
     ...(opts.version ? [`agent-loft 服务端当前版本：${opts.version}。`] : []),
     opts.fresh
       ? "按上面的要求做；这个任务设置了每次运行都不带之前的上下文，你看不到以前运行的结果，不要假设有过上一次。"

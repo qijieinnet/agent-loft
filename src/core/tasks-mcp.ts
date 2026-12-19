@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { taskTimeZone } from "./task-schedule.js";
 import { home } from "../home.js";
 import { MCP_HUB_DEFINITIONS } from "../mcp/hub-tools.js";
 import { tsxLoader, type StdioSpawn } from "./memory-mcp.js";
@@ -102,7 +103,7 @@ export function tasksMcpSpawn(userId: string, convKey: string, via: string, opts
       AGENT_LOFT_TASKS_CONV: convKey,
       AGENT_LOFT_TASKS_SIG: signTaskCaller(userId, convKey),
       AGENT_LOFT_TASKS_VIA: via,
-      AGENT_LOFT_TZ: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+      AGENT_LOFT_TZ: taskTimeZone(userId),
       ...(opts.botId ? { AGENT_LOFT_BOT_ID: opts.botId } : {}),
       ...(opts.channelId ? { AGENT_LOFT_CHANNEL_ID: opts.channelId } : {}),
     },

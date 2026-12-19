@@ -335,6 +335,7 @@ function onWsMessage(msg) {
       upsertInteraction(msg.interaction);
       return;
     case "tasks":
+      if (msg.tz) S.taskTimeZone = msg.tz;
       // 自己的定时任务变了：定时任务页开着的话会去重新拉（views/tasks.js）
       document.dispatchEvent(new Event("aim:tasks"));
       return;

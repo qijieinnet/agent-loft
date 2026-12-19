@@ -1,12 +1,12 @@
 // 每个用户的界面偏好，跟着账号走（换手机、换浏览器、桌面端都一样）。
-// 侧栏菜单的显示、顺序，以及项目和飞书分组的混合顺序。
+// 包括定时任务时区、侧栏菜单和项目分组顺序。
 import path from "node:path";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 
 export type SidebarNavItem = { id: string; visible: boolean };
 const NAV_IDS = ["search", "tasks", "library", "memos", "remote", "settings"];
 export type MemoSourcePrefs = { stars: string[]; recent: string[] };
-type Prefs = { dirOrder?: string[]; botItemOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
+type Prefs = { taskTimeZone?: string; dirOrder?: string[]; botItemOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
 
 const prefsPath = path.join(dataDir, "ui-prefs.json");
 let cache: Record<string, Prefs> | null = null;
@@ -21,6 +21,16 @@ function load(): Record<string, Prefs> {
 
 function save(): void {
   writeJsonAtomic(prefsPath, cache ?? {});
+}
+
+export function storedTaskTimeZone(userId: string): string | undefined {
+  return load()[userId]?.taskTimeZone;
+}
+
+export function saveTaskTimeZone(userId: string, tz: string): void {
+  const all = load();
+  all[userId] = { ...all[userId], taskTimeZone: tz };
+  save();
 }
 
 const MAX_DIRS = 2000;

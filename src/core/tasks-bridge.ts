@@ -19,7 +19,7 @@ import { closeMcpHub, mcpHubToolCall } from "./mcp-hub.js";
 import { memoryOwnerOf } from "./personal.js";
 import { expertIdOf, getConversation } from "./store.js";
 import { forgetTask } from "./task-runner.js";
-import { describeSchedule, formatDateTime, nextRun, normalizeSchedule, parseLocalDateTime, serverTimeZone, type TaskSchedule } from "./task-schedule.js";
+import { describeSchedule, formatDateTime, nextRun, normalizeSchedule, parseLocalDateTime, serverTimeZone, taskTimeZone, type TaskSchedule } from "./task-schedule.js";
 import { MCP_HUB_TOOL_NAMES, TASK_TOOL_TIMEOUT_SEC, tasksSocketPath, verifyTaskCaller } from "./tasks-mcp.js";
 import { createTask, DEFAULT_PUSH, deleteTask, getTask, listTasks, PUSH_CHANNELS, taskPush, TASKS_PER_USER, updateTask, updateTaskGoal, type PushChannel, type Task, type TaskInput } from "./tasks.js";
 import { getUser } from "./users.js";
@@ -63,12 +63,12 @@ const STATUS: Record<string, string> = {
 };
 
 /** agent 给的频率：「一次」的时间是字符串或者「多少分钟后」，换成时间戳再校验 */
-function scheduleArg(raw: unknown, now: number): TaskSchedule {
+function scheduleArg(raw: unknown, now: number, tz: string): TaskSchedule {
   const r = { ...((raw ?? {}) as Record<string, unknown>) };
   if (r.kind === "once") {
-    r.at = r.in_minutes !== undefined ? now + Number(r.in_minutes) * 60_000 : parseLocalDateTime(String(r.at ?? ""));
+    r.at = r.in_minutes !== undefined ? now + Number(r.in_minutes) * 60_000 : parseLocalDateTime(String(r.at ?? ""), tz);
   }
-  return normalizeSchedule(r, now);
+  return normalizeSchedule(r, now, tz);
 }
 
 function whereText(task: Task, convKey: string): string {
@@ -88,16 +88,16 @@ function pushArg(v: unknown): PushChannel[] | undefined {
   return Array.isArray(v) ? PUSH_CHANNELS.filter((c) => v.includes(c)) : undefined;
 }
 
-function describeTask(task: Task, convKey: string): string {
+function describeTask(task: Task, convKey: string, tz: string): string {
   const last = task.runs[0];
   return [
-    `- [${task.id}]「${task.title}」${describeSchedule(task.schedule)}`,
-    task.enabled && task.nextRunAt ? `下次 ${formatDateTime(task.nextRunAt)}` : "已暂停",
+    `- [${task.id}]「${task.title}」${describeSchedule(task.schedule, tz)}`,
+    task.enabled && task.nextRunAt ? `下次 ${formatDateTime(task.nextRunAt, tz)}` : "已暂停",
     task.notify === "smart" ? "有需要才提醒" : "每次都提醒",
     `推送到${pushText(taskPush(task))}`,
     `结果发到${whereText(task, convKey)}`,
     ...(task.freshContext ? ["每次运行不带之前的上下文"] : []),
-    ...(last ? [`最近一次 ${formatDateTime(last.at)} ${STATUS[last.status] ?? last.status}${last.preview ? `：${last.preview}` : last.note ? `（${last.note}）` : ""}`] : []),
+    ...(last ? [`最近一次 ${formatDateTime(last.at, tz)} ${STATUS[last.status] ?? last.status}${last.preview ? `：${last.preview}` : last.note ? `（${last.note}）` : ""}`] : []),
   ].join(" · ") + `\n  提示词：${task.prompt.replace(/\s+/g, " ").slice(0, 200)}`;
 }
 
@@ -128,12 +128,12 @@ function contextLine(task: { fresh: boolean; dedicated: boolean }): string {
   return task.dedicated ? "不携带（每次都从头开始）" : "不携带（每次在独立的会话里运行，看不到聊天内容，结果仍显示在这条对话）";
 }
 
-function card(fields: { schedule?: TaskSchedule; notify?: string; push?: PushChannel[]; where?: string; expert?: string; permission?: string; context?: string; prompt?: string; enabled?: boolean }, now: number): string {
+function card(fields: { schedule?: TaskSchedule; notify?: string; push?: PushChannel[]; where?: string; expert?: string; permission?: string; context?: string; prompt?: string; enabled?: boolean }, now: number, tz: string): string {
   const lines: string[] = [];
   if (fields.schedule) {
-    const next = nextRun(fields.schedule, now);
-    lines.push(`**频率**：${describeSchedule(fields.schedule)}（${serverTimeZone()}）`);
-    if (next) lines.push(`**下次运行**：${formatDateTime(next)}`);
+    const next = nextRun(fields.schedule, now, tz);
+    lines.push(`**频率**：${describeSchedule(fields.schedule, tz)}（${tz}）`);
+    if (next) lines.push(`**下次运行**：${formatDateTime(next, tz)}`);
   }
   if (fields.notify) lines.push(`**提醒**：${fields.notify === "always" ? "每次都提醒" : "有需要才提醒（由 agent 判断）"}`);
   if (fields.push) lines.push(`**推送到**：${pushText(fields.push)}`);
@@ -586,11 +586,12 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     }
   }
 
+  const tz = taskTimeZone(user.id);
   if (tool === "list_tasks") {
     const tasks = listTasks(user.id);
-    const head = `现在是 ${formatDateTime(now)}（${serverTimeZone()}）。`;
+    const head = `现在是 ${formatDateTime(now, tz)}（${tz}）。`;
     if (tasks.length === 0) return { text: `${head}用户还没有定时任务。` };
-    return { text: `${head}用户有 ${tasks.length} 个定时任务（最多 ${TASKS_PER_USER} 个）：\n\n${tasks.map((t) => describeTask(t, convKey)).join("\n")}` };
+    return { text: `${head}用户有 ${tasks.length} 个定时任务（最多 ${TASKS_PER_USER} 个）：\n\n${tasks.map((t) => describeTask(t, convKey, tz)).join("\n")}` };
   }
 
   if (inTaskTurn || inEventTurn || inDelegationTurn) return fail("这一轮是后台自动任务、事件分析或跨 Bot 协助在运行，不能新建、修改或删除定时任务或事件监听。需要的话告诉用户，让他来操作。");
@@ -659,7 +660,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     if (listTasks(user.id).length >= TASKS_PER_USER) return fail(`用户已经有 ${TASKS_PER_USER} 个定时任务了，到上限了，请他先删掉几个。`);
     let schedule: TaskSchedule;
     try {
-      schedule = scheduleArg(args.schedule, now);
+      schedule = scheduleArg(args.schedule, now, tz);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -698,13 +699,15 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
           prompt,
         },
         now,
+        tz,
       ),
     );
     if (!ok) return fail("用户没有同意，任务没有建。");
+    if (taskTimeZone(user.id) !== tz) return fail("确认期间任务时区已改变，请按新时区重新确认。");
     try {
       const task = createTask(user.id, input, "agent");
       return {
-        text: `已建好 [${task.id}]「${task.title}」：${describeSchedule(task.schedule)}，${task.nextRunAt ? `下次 ${formatDateTime(task.nextRunAt)}` : "没有下次"}。用户可以在网页侧栏「定时任务」里查看和修改。`,
+        text: `已建好 [${task.id}]「${task.title}」：${describeSchedule(task.schedule, tz)}，${task.nextRunAt ? `下次 ${formatDateTime(task.nextRunAt, tz)}` : "没有下次"}。用户可以在网页侧栏「定时任务」里查看和修改。`,
       };
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
@@ -720,7 +723,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     const ok = await confirm(
       convKey,
       `删除定时任务「${task.title}」`,
-      `${card({ schedule: task.schedule, prompt: task.prompt }, now)}\n\n删除后不会再运行，之前运行的结果还留在对话里。`,
+      `${card({ schedule: task.schedule, prompt: task.prompt }, now, tz)}\n\n删除后不会再运行，之前运行的结果还留在对话里。`,
     );
     if (!ok) return fail("用户没有同意，任务没有删。");
     // 等用户点卡片的时候，任务可能已经在网页上删掉了
@@ -732,7 +735,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
   if (tool === "update_task") {
     const patch: TaskInput = {};
     try {
-      if (args.schedule !== undefined) patch.schedule = scheduleArg(args.schedule, now);
+      if (args.schedule !== undefined) patch.schedule = scheduleArg(args.schedule, now, tz);
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
@@ -762,14 +765,16 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
             ...(patch.prompt !== undefined ? { prompt: String(patch.prompt) } : {}),
           },
           now,
+          tz,
         ) + (patch.title !== undefined ? `\n\n**新名称**：${String(patch.title)}` : "") + (restoring ? `\n\n${KEEP_CONTEXT_NOTE}` : ""),
       );
       if (!ok) return fail("用户没有同意，任务没有改。");
+      if (patch.schedule && taskTimeZone(user.id) !== tz) return fail("确认期间任务时区已改变，请按新时区重新确认。");
     }
     try {
       const updated = updateTask(user.id, task.id, patch);
       return {
-        text: `已改好「${updated.title}」：${describeSchedule(updated.schedule)}，${updated.enabled && updated.nextRunAt ? `下次 ${formatDateTime(updated.nextRunAt)}` : "已暂停"}。${restoring ? `告诉用户：${KEEP_CONTEXT_NOTE}` : ""}`,
+        text: `已改好「${updated.title}」：${describeSchedule(updated.schedule, tz)}，${updated.enabled && updated.nextRunAt ? `下次 ${formatDateTime(updated.nextRunAt, tz)}` : "已暂停"}。${restoring ? `告诉用户：${KEEP_CONTEXT_NOTE}` : ""}`,
       };
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));

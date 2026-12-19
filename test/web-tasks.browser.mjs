@@ -14,14 +14,14 @@ const vendor = {
 };
 const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
 
-async function fixture(t, width, colorScheme = "light", tasks = []) {
+async function fixture(t, width, colorScheme = "light", tasks = [], taskTimeZone = "Asia/Hong_Kong") {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
     args: ["--no-sandbox"],
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", deviceScaleFactor: 2, colorScheme, serviceWorkers: "block" });
+  const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", timezoneId: "UTC", deviceScaleFactor: 2, colorScheme, serviceWorkers: "block" });
   const calls = [];
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
@@ -37,9 +37,14 @@ async function fixture(t, width, colorScheme = "light", tasks = []) {
       if (url.pathname === "/api/me") data = { authed: true, user: { id: "u1", role: "admin" } };
       if (url.pathname === "/api/bootstrap") data = {
         user: { id: "u1", role: "admin" }, agents: [{ id: "claude", enabled: true, available: true }], bots: [], pending: [], conversations: [],
-        workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
+        taskTimeZone, workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
       };
-      if (url.pathname === "/api/tasks" && route.request().method() === "GET") data = { tasks, tz: "Asia/Hong_Kong" };
+      if (url.pathname === "/api/tasks/timezone") {
+        taskTimeZone = route.request().postDataJSON().tz;
+        data = { tz: taskTimeZone };
+      }
+      if (url.pathname === "/api/web-sessions") data = [];
+      if (url.pathname === "/api/tasks" && route.request().method() === "GET") data = { tasks, tz: taskTimeZone };
       return route.fulfill({ json: data });
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
@@ -59,6 +64,39 @@ async function fixture(t, width, colorScheme = "light", tasks = []) {
   await page.waitForFunction(() => window.booted);
   return { page, calls };
 }
+
+test("UTC 浏览器使用保存的香港时区显示计划、历史和一次性任务表单", async (t) => {
+  const at = Date.parse("2030-12-20T02:00Z");
+  const { page, calls } = await fixture(t, 1280, "light", [{
+    id: "t_tz", enabled: true, title: "时区检查", prompt: "提醒", agent: "claude",
+    target: { kind: "dedicated" }, schedule: { kind: "once", at }, nextRunAt: at,
+    runs: [{ at: at - 3600000, status: "notified" }],
+  }]);
+  assert.equal(calls.some((c) => c.path === "/api/tasks/timezone"), false);
+  assert.match(await page.locator(".task-meta").textContent(), /下次 .*10:00/);
+  assert.match(await page.locator(".task-run-at").first().textContent(), /09:00/);
+  await page.locator(".task-title").click();
+  const time = page.locator('input[type="datetime-local"]');
+  assert.equal(await time.inputValue(), "2030-12-20T10:00");
+  await time.fill("2030-12-20T11:30");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.locator(".overlay").waitFor({ state: "detached" });
+  assert.deepEqual(calls.find((c) => c.method === "PATCH").body.schedule, { kind: "once", at: "2030-12-20T11:30" });
+});
+
+test("首次打开初始化时区，账号设置可切换到北京时间", async (t) => {
+  const { page, calls } = await fixture(t, 390, "light", [], null);
+  assert.deepEqual(calls.find((c) => c.path === "/api/tasks/timezone").body, { tz: "UTC", initialize: true });
+  await page.evaluate(async () => {
+    const { openSettings } = await import("/settings/index.js");
+    await openSettings("account");
+  });
+  const zone = page.getByRole("combobox", { name: "定时任务时区" });
+  await zone.selectOption("Asia/Shanghai", { timeout: 5000 });
+  await page.getByRole("button", { name: "保存时区" }).click({ timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector(".tasks-head")?.textContent.includes("Asia/Shanghai"), null, { timeout: 5000 });
+  assert.deepEqual(calls.filter((c) => c.path === "/api/tasks/timezone").at(-1).body, { tz: "Asia/Shanghai" });
+});
 
 for (const width of [1280, 390, 320]) {
   for (const colorScheme of ["light", "dark"]) {

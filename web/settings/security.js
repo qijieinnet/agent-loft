@@ -8,6 +8,25 @@ import { desktop, framed, isAdmin, S } from "../state.js";
 import { dropPushSub } from "../lib/push.js";
 import { field, loadError, markClean, saveButton } from "./common.js";
 
+function taskTimeZoneSection() {
+  const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const current = S.taskTimeZone || local || "UTC";
+  const names = new Set([current, local, "UTC", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Singapore", ...(Intl.supportedValuesOf?.("timeZone") ?? [])]);
+  const zone = h("select", { "aria-label": "定时任务时区" }, [...names].filter(Boolean).map((tz) =>
+    h("option", { value: tz }, tz + (tz === local ? "（本设备）" : tz === "Asia/Shanghai" ? "（北京时间）" : ""))));
+  zone.value = current;
+  return h("div", { class: "section", "data-section": "timezone", "data-form": "" },
+    h("h4", {}, "定时任务时区"),
+    field("时区", zone, "所有设备共用。保存后，周期任务按新时区重新计算下次运行时间，一次性任务的实际执行时刻保持不变。"),
+    saveButton(async () => {
+      const result = await api("/api/tasks/timezone", { method: "PUT", body: { tz: zone.value } });
+      S.taskTimeZone = result.tz;
+      document.dispatchEvent(new Event("aim:tasks"));
+      toast("定时任务时区已保存");
+    }, "保存时区"),
+  );
+}
+
 /** 设置 → 个人 → 账号与设备。管理员可在「成员与权限」查看他人的设备 */
 export async function accountTab(page) {
   const logout = h("button", { class: "btn small danger" }, "退出登录");
@@ -85,6 +104,7 @@ export async function accountTab(page) {
       nameForm,
       passwordForm,
     ),
+    taskTimeZoneSection(),
     devicesBox,
   );
   const loadDevices = async () => {

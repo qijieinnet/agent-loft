@@ -513,6 +513,7 @@ export function applyBootstrap(data) {
     S.resultReads.set(key, Math.max(at, S.resultReads.get(key) ?? 0));
   }
   S.sidebarNav = data.sidebarNav ?? null;
+  S.taskTimeZone = data.taskTimeZone ?? null;
   S.defaultPermission = data.defaultPermission ?? null;
   S.personalBots = data.personalBots ?? [];
   S.botChannels = data.botChannels ?? [];

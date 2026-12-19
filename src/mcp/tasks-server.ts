@@ -24,7 +24,7 @@ type Request = { jsonrpc: "2.0"; id?: string | number | null; method: string; pa
 const SCHEDULE = {
   type: "object",
   description:
-    `什么时候运行，时间一律按 ${tz} 解释。kind 选一种：` +
+    `什么时候运行，按账号定时任务时区解释（会话启动时为 ${tz}，最新时区和当前时间以 list_tasks 为准）。kind 选一种：` +
     "once（一次：at 写「YYYY-MM-DD HH:MM」，或者 in_minutes 写多少分钟后）、" +
     "daily（每天 time 或 times）、weekdays（工作日 time 或 times）、weekly（每周 days 的 time 或 times，days 里 0=周日…6=周六）、" +
     "monthly（每月 day 日的 time 或 times）、hourly（每 every 小时一次，在第 minute 分）、cron（5 段 cron 表达式 expr）。" +

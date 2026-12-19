@@ -297,6 +297,10 @@ test("P1-1: 统一 Routines 视图 + 自然语言一句解析 + Goal 目标型�
     ["claude"],
   );
 
+  const tomorrow = parseRoutineSentence("明天 09:00 提醒我", Date.parse("2026-12-19T17:30Z"), "Asia/Shanghai");
+  assert.ok(tomorrow.outcome === "ready" && tomorrow.draft.draftKind === "task");
+  assert.deepEqual(tomorrow.draft.schedule, { kind: "once", at: Date.parse("2026-12-21T01:00Z") });
+
   // 自然语言解析：定时 + Goal
   const pGoal = parseRoutineSentence("每天早上 9 点检查发布进度，直到 v1.5 正式上线");
   assert.equal(pGoal.outcome, "ready");

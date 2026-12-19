@@ -9,7 +9,8 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
-import { describeSchedule, nextRun, normalizeSchedule, type TaskSchedule } from "./task-schedule.js";
+import { describeSchedule, nextRun, normalizeSchedule, taskTimeZone, type TaskSchedule } from "./task-schedule.js";
+import { saveTaskTimeZone, storedTaskTimeZone } from "./ui-prefs.js";
 import { config } from "./config.js";
 import { canUseExpert, getExpert, isBuiltin } from "./experts.js";
 import { listLinks } from "./feishu-links.js";
@@ -129,6 +130,35 @@ export function taskExpertId(t: Pick<Task, "agent" | "expert">): string {
 function save(owner?: string, convKeys?: (string | undefined)[]): void {
   writeJsonAtomic(storePath, load());
   if (owner) taskEvents.emit("changed", owner, convKeys?.filter((key): key is string => !!key));
+}
+
+/** 首次从浏览器取值。以后只有用户主动保存才能改，避免不同设备互相覆盖。 */
+export function setTaskTimeZone(owner: string, value: unknown, initialize = false, now = Date.now()): string {
+  const saved = storedTaskTimeZone(owner);
+  if (initialize && saved) return saved;
+  if (typeof value !== "string" || value.length > 100 || !/^[A-Za-z][A-Za-z0-9_+./-]*$/.test(value)) {
+    throw new Error("请选择有效的时区");
+  }
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+  } catch {
+    throw new Error("不支持这个时区");
+  }
+  if (saved === value) return saved;
+  const changes = [];
+  if (taskTimeZone(owner) !== value) {
+    for (const task of listTasks(owner)) {
+      if (!task.enabled || task.schedule.kind === "once") continue;
+      const next = nextRun(task.schedule, now, value);
+      if (next === undefined) throw new Error(`无法计算「${task.title}」在新时区的下次运行时间`);
+      changes.push({ task, next });
+    }
+  }
+  saveTaskTimeZone(owner, value);
+  for (const { task, next } of changes) task.nextRunAt = next;
+  if (changes.length) save(owner);
+  else taskEvents.emit("changed", owner);
+  return value;
 }
 
 export function resetTasksForTest(): void {
@@ -267,7 +297,8 @@ function cleanTarget(v: unknown, prev?: TaskTarget): TaskTarget {
 export function createTask(owner: string, input: TaskInput, by: "user" | "agent", now = Date.now()): Task {
   if (listTasks(owner).length >= TASKS_PER_USER) throw new Error(`每人最多 ${TASKS_PER_USER} 个定时任务，先删掉几个不用的`);
   const prompt = cleanPrompt(input.prompt);
-  const schedule = normalizeSchedule(input.schedule, now);
+  const tz = taskTimeZone(owner);
+  const schedule = normalizeSchedule(input.schedule, now, tz);
   const picked = cleanExpert(owner, input.expert ?? input.agent);
   // agent 建的一律从默认开始：要放宽得用户自己到页面上改
   const permission = by === "user" ? cleanPermission(input.permission) : undefined;
@@ -297,7 +328,7 @@ export function createTask(owner: string, input: TaskInput, by: "user" | "agent"
     ...(str(input.goalProgress) ? { goalProgress: str(input.goalProgress).slice(0, 400) } : {}),
     runs: [],
   };
-  task.nextRunAt = task.enabled ? nextRun(schedule, now) : undefined;
+  task.nextRunAt = task.enabled ? nextRun(schedule, now, tz) : undefined;
   load().push(task);
   save(owner, [task.target.key]);
   return task;
@@ -311,7 +342,7 @@ export function updateTask(owner: string, id: string, patch: TaskInput, now = Da
   const next: Task = { ...task };
   if (patch.prompt !== undefined) next.prompt = cleanPrompt(patch.prompt);
   if (patch.title !== undefined) next.title = cleanTitle(patch.title, next.prompt);
-  if (patch.schedule !== undefined) next.schedule = normalizeSchedule(patch.schedule, now);
+  if (patch.schedule !== undefined) next.schedule = normalizeSchedule(patch.schedule, now, taskTimeZone(owner));
   if (patch.notify !== undefined) next.notify = patch.notify === "always" ? "always" : "smart";
   if (patch.push !== undefined || patch.feishuBot !== undefined) {
     const fields = cleanPushFields(owner, patch.push, patch.feishuBot, task);
@@ -378,7 +409,7 @@ export function updateTask(owner: string, id: string, patch: TaskInput, now = Da
     next.target = { kind: "dedicated" };
   }
   next.updatedAt = now;
-  next.nextRunAt = next.enabled ? nextRun(next.schedule, now) : undefined;
+  next.nextRunAt = next.enabled ? nextRun(next.schedule, now, taskTimeZone(owner)) : undefined;
   // 「一次」的时间已经过了还要启用：没有下一次
   if (next.enabled && next.nextRunAt === undefined) throw new Error("这个任务已经没有下一次运行时间了，改一下时间");
   // 整个换成 next：Object.assign 不会删掉 next 里去掉了的字段（清空目录 / 模型时）
@@ -439,7 +470,7 @@ export function finishRun(taskId: string, id: string, patch: Partial<TaskRun>): 
 
 /** 到点了：算出再下一次（「一次」跑完就停用） */
 export function advance(task: Task, now = Date.now()): void {
-  task.nextRunAt = nextRun(task.schedule, now);
+  task.nextRunAt = nextRun(task.schedule, now, taskTimeZone(task.owner));
   if (task.nextRunAt === undefined) task.enabled = false;
   save(task.owner);
 }
@@ -480,5 +511,5 @@ export function updateTaskGoal(
 export type TaskView = Task & { summary: string };
 
 export function viewOf(task: Task): TaskView {
-  return { ...task, summary: describeSchedule(task.schedule) };
+  return { ...task, summary: describeSchedule(task.schedule, taskTimeZone(task.owner)) };
 }

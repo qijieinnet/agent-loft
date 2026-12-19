@@ -14,6 +14,7 @@ import { GLOBAL_ALWAYS_DENIED, hub, type EventEnvelope, type Origin } from "../.
 import { interactions, type Interaction } from "../../core/interactions.js";
 import { weixinEvents } from "../weixin/events.js";
 import { getConversation, updateConversation } from "../../core/store.js";
+import { taskTimeZone } from "../../core/task-schedule.js";
 import { findTask, taskEvents, taskPush } from "../../core/tasks.js";
 import { approvalPolicyEvents } from "../../core/approval-policy.js";
 import { activityEvents } from "../../core/bot-activity.js";
@@ -392,7 +393,7 @@ function broadcastInteraction(i: Interaction): void {
 
 /** 某人的定时任务变了（增删改、跑完一次）：只告诉他自己开着的页面，页面自己去重新拉 */
 function broadcastTasks(owner: string): void {
-  for (const client of clients) if (client.user.id === owner) send(client, { t: "tasks" });
+  for (const client of clients) if (client.user.id === owner) send(client, { t: "tasks", tz: taskTimeZone(owner) });
 }
 
 function broadcastProjectDeleted(project: { owner: string; path: string; keys: string[] }): void {

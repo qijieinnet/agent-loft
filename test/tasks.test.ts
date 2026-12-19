@@ -38,6 +38,63 @@ test("频率：结构化写法换成 cron，按本地时间算下一次", () => 
   assert.equal(sched.nextRun({ kind: "once", at: from - 60_000 }, from), undefined);
 });
 
+test("账号时区：跨日、工作日、每周、每月、多时刻和 cron 都按当地日历匹配", () => {
+  const now = Date.parse("2026-12-19T11:12Z");
+  const zone = "Asia/Shanghai";
+  assert.equal(sched.nextRun({ kind: "daily", time: "10:00" }, now, zone), Date.parse("2026-12-20T02:00Z"));
+  assert.equal(sched.nextRun({ kind: "daily", time: "07:00", times: ["07:00", "12:05", "17:10"] }, now, zone), Date.parse("2026-12-19T23:00Z"));
+  assert.equal(sched.nextRun({ kind: "weekdays", time: "07:00" }, now, zone), Date.parse("2026-12-20T23:00Z"));
+  assert.equal(sched.nextRun({ kind: "weekly", days: [1], time: "08:00" }, now, zone), Date.parse("2026-12-21T00:00Z"));
+  assert.equal(sched.nextRun({ kind: "monthly", day: 1, time: "00:05" }, now, zone), Date.parse("2026-12-31T16:05Z"));
+  assert.equal(sched.nextRun({ kind: "cron", expr: "0 0 * * 1" }, now, zone), Date.parse("2026-12-20T16:00Z"));
+  assert.equal(sched.nextRun({ kind: "hourly", every: 6, minute: 5 }, now, "Asia/Kathmandu"), Date.parse("2026-12-19T12:20Z"));
+  assert.equal(sched.parseLocalDateTime("2026-12-20 10:00", zone), Date.parse("2026-12-20T02:00Z"));
+  assert.equal(sched.parseLocalDateTime("2026-12-20T10:00-05:00", zone), Date.parse("2026-12-20T15:00Z"));
+  assert.deepEqual(sched.normalizeSchedule({ kind: "once", at: "2026-12-20T10:00" }, now, zone), { kind: "once", at: Date.parse("2026-12-20T02:00Z") });
+});
+
+test("夏令时：不存在的时刻跳过，回拨日相同时刻不重复执行", () => {
+  const zone = "America/New_York";
+  assert.ok(Number.isNaN(sched.parseLocalDateTime("2026-03-08 02:30", zone)));
+  assert.equal(sched.nextRun({ kind: "daily", time: "02:30" }, Date.parse("2026-03-08T05:00Z"), zone), Date.parse("2026-03-09T06:30Z"));
+  const daily = { kind: "daily", time: "01:30" } as const;
+  const first = Date.parse("2026-11-01T05:30Z");
+  assert.equal(sched.nextRun(daily, first - 1, zone), first);
+  for (const from of [first, Date.parse("2026-11-01T06:10Z")]) {
+    assert.equal(sched.nextRun(daily, from, zone), Date.parse("2026-11-02T06:30Z"));
+  }
+});
+
+test("首次识别及手动改时区只重排本人的周期任务，持久化后继续按新时区推进", async () => {
+  const owner = createTaskUser({ name: "tz-owner", password: "test-password" }).id;
+  const now = Date.parse("2026-12-19T11:12Z");
+  const daily = { prompt: "新闻", schedule: { kind: "daily", time: "10:00" } };
+  const other = tasks.createTask(ownerB!, daily, "user", now);
+  const previous = other.nextRunAt;
+  const task = tasks.createTask(owner, daily, "user", now);
+  const paused = tasks.createTask(owner, { ...daily, enabled: false }, "user", now);
+  const once = tasks.createTask(owner, { prompt: "一次", schedule: { kind: "once", at: now + 3600000 } }, "user", now);
+  tasks.setTaskTimeZone(owner, "Asia/Shanghai", true, now);
+  assert.equal(task.nextRunAt, Date.parse("2026-12-20T02:00Z"));
+  assert.match(taskMessage(task, { now }), /2026-12-19 19:12（Asia[/]Shanghai）/);
+  assert.equal(tasks.setTaskTimeZone(owner, "UTC", true, now), "Asia/Shanghai");
+  assert.throws(() => tasks.setTaskTimeZone(owner, "Bad/Zone"), /时区/);
+  tasks.setTaskTimeZone(owner, "America/New_York", false, now);
+  assert.equal(other.nextRunAt, previous);
+  assert.equal(paused.nextRunAt, undefined);
+  assert.equal(once.nextRunAt, now + 3600000);
+  assert.equal(task.nextRunAt, Date.parse("2026-12-19T15:00Z"));
+  tasks.resetTasksForTest();
+  (await import("../src/core/ui-prefs.js")).resetUiPrefsForTest();
+  const saved = tasks.getTask(owner, task.id)!;
+  assert.equal(saved.nextRunAt, task.nextRunAt);
+  tasks.advance(saved, saved.nextRunAt!);
+  assert.equal(saved.nextRunAt, Date.parse("2026-12-20T15:00Z"));
+  assert.equal(tasks.updateTask(owner, paused.id, { enabled: true }, now).nextRunAt, task.nextRunAt);
+  tasks.deleteUserTasks(owner);
+  tasks.deleteTask(ownerB!, other.id);
+});
+
 test("频率：校验不合规的写法，太频繁的拒绝", () => {
   const now = at(2026, 10, 23, 10, 30);
   assert.deepEqual(sched.normalizeSchedule({ kind: "daily", time: "2:05" }, now), { kind: "daily", time: "02:05" });
@@ -606,6 +663,7 @@ test("agent 的工具：经 MCP 子进程转给主进程，建任务要用户点
   const { tasksMcpSpawn } = await import("../src/core/tasks-mcp.js");
 
   const bob = createUser({ name: "bob", password: "password-123", role: "member" });
+  tasks.setTaskTimeZone(bob.id, "Asia/Hong_Kong");
   const key = "web:bob-chat";
   hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: bob.id });
   startTasksBridge();
@@ -640,7 +698,7 @@ test("agent 的工具：经 MCP 子进程转给主进程，建任务要用户点
     assert.deepEqual(tools.result.tools.map((t: { name: string }) => t.name), ["list_tasks", "create_task", "update_task", "delete_task"]);
 
     const listed = await mcp.call("tools/call", { name: "list_tasks", arguments: {} });
-    assert.match(listed.result.content[0].text, /还没有定时任务/);
+    assert.match(listed.result.content[0].text, /Asia[/]Hong_Kong.*还没有定时任务/);
 
     // 建任务：等授权卡，点了允许才建
     const creating = mcp.call("tools/call", {
@@ -655,7 +713,7 @@ test("agent 的工具：经 MCP 子进程转给主进程，建任务要用户点
     assert.ok(card, "弹了授权卡");
     assert.equal(card.spec.kind, "approval");
     assert.equal((card.spec as { alwaysLabel?: string }).alwaysLabel, undefined, "没有「总是允许」");
-    assert.match((card.spec as { detail: string }).detail, /每天 02:00/);
+    assert.match((card.spec as { detail: string }).detail, /每天 02:00（Asia[/]Hong_Kong）/);
     interactions.decide(card.id, "allow-once", "test");
     const created = await creating;
     assert.equal(created.result.isError, undefined, created.result.content[0].text);

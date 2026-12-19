@@ -5,7 +5,8 @@
 import type { Bot, BotMember } from "./bots.js";
 import { tasksOfBotForUser } from "./bots.js";
 import { listTriggers, redactTrigger, type BotTrigger } from "./bot-triggers.js";
-import { describeSchedule, nextRun, type TaskSchedule } from "./task-schedule.js";
+import { Temporal } from "@js-temporal/polyfill";
+import { describeSchedule, formatDateTime, nextRun, serverTimeZone, taskTimeZone, type TaskSchedule } from "./task-schedule.js";
 import type { Task } from "./tasks.js";
 
 export type RoutineItemKind = "schedule" | "goal" | "trigger" | "checkin";
@@ -35,6 +36,7 @@ export type BotRoutineItem = {
 };
 
 function taskToRoutine(t: Task): BotRoutineItem {
+  const tz = taskTimeZone(t.owner);
   const isGoal = !!t.goalCondition;
   const last = t.runs[0];
   const isRunning = last?.status === "running";
@@ -63,7 +65,7 @@ function taskToRoutine(t: Task): BotRoutineItem {
   } else {
     band = 3;
     status = "active";
-    fact = t.nextRunAt ? `下次：${new Date(t.nextRunAt).toLocaleString("zh-CN", { hour12: false })}` : describeSchedule(t.schedule);
+    fact = t.nextRunAt ? `下次：${formatDateTime(t.nextRunAt, tz)}（${tz}）` : describeSchedule(t.schedule, tz);
   }
 
   return {
@@ -75,7 +77,7 @@ function taskToRoutine(t: Task): BotRoutineItem {
     fact,
     parts: {
       what: t.prompt.replace(/\s+/g, " ").slice(0, 120),
-      starts: describeSchedule(t.schedule),
+      starts: describeSchedule(t.schedule, tz),
       does: t.notify === "always" ? "每次运行并主动汇报" : "按需判断，有更新才提醒",
       until: isGoal ? `达成条件后自动停止：${t.goalCondition}` : "直到你手动暂停或删除",
     },
@@ -248,7 +250,7 @@ function parseTimeHHMM(text: string): string | undefined {
   return undefined;
 }
 
-function parseScheduleFromSentence(text: string, now: number): TaskSchedule | undefined {
+function parseScheduleFromSentence(text: string, now: number, tz: string): TaskSchedule | undefined {
   const time = parseTimeHHMM(text) ?? "09:00";
   const hasExplicitTime = parseTimeHHMM(text) !== undefined;
 
@@ -266,10 +268,11 @@ function parseScheduleFromSentence(text: string, now: number): TaskSchedule | un
 
   // 明天 / 明早
   if (/明天|明早|tomorrow/i.test(text)) {
-    const d = new Date(now + 24 * 3600_000);
-    const [hh, mm] = time.split(":").map(Number);
-    d.setHours(hh!, mm!, 0, 0);
-    return { kind: "once", at: d.getTime() };
+    const tomorrow = Temporal.Instant.fromEpochMilliseconds(now).toZonedDateTimeISO(tz).toPlainDate().add({ days: 1 });
+    const local = tomorrow.toPlainDateTime(time);
+    const at = local.toZonedDateTime(tz);
+    if (!at.toPlainDateTime().equals(local)) return undefined;
+    return { kind: "once", at: at.epochMilliseconds };
   }
 
   // 每 N 小时
@@ -326,7 +329,7 @@ function extractGoalCondition(text: string): string | undefined {
 }
 
 /** 只读自然语言解析：把一句话解析为定时任务 / 目标型任务 / 监听触发器草案 */
-export function parseRoutineSentence(rawSentence: string, now = Date.now()): RoutineParseResult {
+export function parseRoutineSentence(rawSentence: string, now = Date.now(), tz = serverTimeZone()): RoutineParseResult {
   const sentence = rawSentence.trim().replace(/\s+/g, " ");
   if (!sentence) return { outcome: "refused", detail: "请先输入一句话描述你想让 Bot 定期或监听做什么。" };
   if (sentence.length > 2000) return { outcome: "refused", detail: "输入内容过长（最多 2000 字）。" };
@@ -386,7 +389,7 @@ export function parseRoutineSentence(rawSentence: string, now = Date.now()): Rou
   }
 
   // 3. 定时任务 / 目标型任务（Goal）
-  const schedule = parseScheduleFromSentence(sentence, now);
+  const schedule = parseScheduleFromSentence(sentence, now, tz);
   const goalCondition = extractGoalCondition(sentence);
   const notify: "smart" | "always" = /每次都提醒|每次提醒|每次汇报|总是提醒|always/i.test(sentence) ? "always" : "smart";
   const title = sentence.slice(0, 40);
@@ -406,7 +409,7 @@ export function parseRoutineSentence(rawSentence: string, now = Date.now()): Rou
     };
   }
 
-  const next = nextRun(schedule, now);
+  const next = nextRun(schedule, now, tz);
   if (next === undefined) {
     return {
       outcome: "needsMore",
@@ -417,14 +420,14 @@ export function parseRoutineSentence(rawSentence: string, now = Date.now()): Rou
         title,
         prompt: sentence,
         schedule,
-        scheduleText: describeSchedule(schedule),
+        scheduleText: describeSchedule(schedule, tz),
         notify,
         ...(goalCondition ? { goalCondition } : {}),
       },
     };
   }
 
-  const scheduleText = describeSchedule(schedule);
+  const scheduleText = describeSchedule(schedule, tz);
   return {
     outcome: "ready",
     draft: {

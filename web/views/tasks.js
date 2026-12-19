@@ -1,6 +1,5 @@
 import { fill, h, icon, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { clockTime } from "../lib/time.js";
 import { confirmDialog, modal, showMenu } from "../lib/overlay.js";
 import { isAdmin, S, setContentHash, ui } from "../state.js";
 import { WS } from "../lib/ws.js";
@@ -16,7 +15,7 @@ import { capOfAccess, fullWarningFor, permissionDescription, minPermission, PERM
 // 到点让 agent 按提示词干活，结果回到一条对话里；「有需要才提醒」时由 agent 判断这次要不要打扰你。
 // 列表只有自己的任务（服务端按人过滤）。任务有变化时服务端推 { t: "tasks" }，这里重新拉一遍。
 
-const T = { list: [], tz: "", token: 0, reloadTimer: 0, channels: null };
+const T = { list: [], token: 0, reloadTimer: 0, channels: null };
 
 /** 结果推送的渠道。飞书 / 微信要先在设置里绑定 */
 const PUSH = [
@@ -69,24 +68,30 @@ const EXAMPLES = [
   },
 ];
 
-/** 「今天 09:00」「明天 02:00」「10月25日 08:30」 */
+// 表单、下次执行和历史记录都用同一账号时区，浏览器所在时区可能不同。
+function taskDate(ms, timeZone = S.taskTimeZone) {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timeZone || undefined, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  });
+  return Object.fromEntries(fmt.formatToParts(ms).map(({ type, value }) => [type, value]));
+}
+
 function whenText(ms) {
-  const d = new Date(ms);
-  const now = new Date();
-  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = Math.round((day(d) - day(now)) / 86400000);
+  const d = taskDate(ms);
+  const now = taskDate(Date.now());
+  const hm = `${d.hour}:${d.minute}`;
+  const day = (x) => Date.UTC(x.year, x.month - 1, x.day);
+  const diff = (day(d) - day(now)) / 86400000;
   if (diff === 0) return `今天 ${hm}`;
   if (diff === 1) return `明天 ${hm}`;
   if (diff === 2) return `后天 ${hm}`;
-  return d.getFullYear() === now.getFullYear() ? `${d.getMonth() + 1}月${d.getDate()}日 ${hm}` : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  return `${d.year === now.year ? "" : d.year + "年"}${Number(d.month)}月${Number(d.day)}日 ${hm}`;
 }
 
-/** <input type="datetime-local"> 要的本地时间格式 */
-function toLocalInput(ms) {
-  const d = new Date(ms);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+function toLocalInput(ms, tz) {
+  const d = taskDate(ms, tz);
+  return `${d.year}-${d.month}-${d.day}T${d.hour}:${d.minute}`;
 }
 
 export async function openTasks() {
@@ -119,7 +124,7 @@ async function reload() {
     const data = await api("/api/tasks");
     if (my !== T.token || S.view !== "tasks") return;
     T.list = data.tasks;
-    T.tz = data.tz;
+    S.taskTimeZone = data.tz;
     T.channels = data.channels ?? null;
     render();
   } catch (err) {
@@ -147,7 +152,7 @@ function render() {
           "div",
           { class: "grow" },
           h("h2", {}, "定时任务"),
-          h("p", {}, `到点让 agent 自动去做，结果发回对话；可以只在有需要时才提醒你。时间按服务端时区（${T.tz}）。`),
+          h("p", {}, `到点让 agent 自动去做，结果发回对话；可以只在有需要时才提醒你。任务时区为 ${S.taskTimeZone}，可在「设置 → 账号与设备」修改。`),
         ),
         h("button", { class: "btn primary", onclick: () => openTaskForm() }, icon("plus"), "新建"),
       ),
@@ -193,7 +198,7 @@ function runLine(run, compact) {
       ...(run.convKey ? { title: "打开这次运行所在的对话", onclick: () => openConv(run.convKey) } : {}),
     },
     h("span", { class: `task-status ${st.cls}` }, run.status === "running" ? h("span", { class: "conv-spin" }) : null, st.text),
-    h("span", { class: "task-run-at" }, clockTime(run.at)),
+    h("span", { class: "task-run-at" }, whenText(run.at)),
     detail ? h("span", { class: "task-run-text" }, detail) : null,
   );
 }
@@ -276,7 +281,7 @@ async function runNow(t) {
 export async function editTaskById(id) {
   try {
     const data = await api("/api/tasks");
-    T.tz = data.tz;
+    S.taskTimeZone = data.tz;
     const task = data.tasks.find((t) => t.id === id);
     if (!task) return toast("这个任务不存在了");
     openTaskForm(task);
@@ -381,6 +386,7 @@ function convTargetInfo(key, task) {
 /** task：编辑这个；preset：新建时预填（例子） */
 export function openTaskForm(task, preset) {
   const src = task ?? preset ?? {};
+  const tz = S.taskTimeZone;
   const experts = expertChoices();
   const title = h("input", { value: src.title ?? "", maxlength: "60", placeholder: "比如：检查 agent-loft 更新" });
   const prompt = h("textarea", { rows: 5, maxlength: "4000", placeholder: "到点让 agent 做什么。写成完整的指令：那时你多半不在，它没法再问你。" });
@@ -466,8 +472,8 @@ export function openTaskForm(task, preset) {
     const parts = [];
     let focusEl = null;
     if (sch.kind === "once") {
-      const at = h("input", { type: "datetime-local", value: toLocalInput(sch.at) });
-      at.oninput = () => (sch.at = new Date(at.value).getTime());
+      const at = h("input", { type: "datetime-local", value: typeof sch.at === "number" ? toLocalInput(sch.at, tz) : sch.at });
+      at.oninput = () => (sch.at = at.value);
       parts.push(at);
     } else if (["daily", "weekdays", "weekly"].includes(sch.kind)) {
       const clock = renderTimesSection(focusTimeIdx);
@@ -527,7 +533,7 @@ export function openTaskForm(task, preset) {
     renderFreq();
   };
   renderFreq();
-  const freqHint = `按服务端时区（${T.tz || "本地时间"}）。两次运行至少隔 15 分钟。`;
+  const freqHint = `任务时区为 ${tz || "服务端本地时间"}。两次运行至少隔 15 分钟。`;
 
   // ---- 提醒 ----
   const notify = h(
@@ -728,7 +734,8 @@ export function openTaskForm(task, preset) {
               : sch.kind === "hourly"
                 ? { kind: "hourly", every: sch.every, minute: sch.minute }
                 : { kind: "cron", expr: sch.expr };
-    if (schedule.kind === "once" && !(schedule.at > Date.now())) return toast("运行时间要在现在之后");
+    if (tz !== S.taskTimeZone) return toast("任务时区已改变，请重新打开表单");
+    if (schedule.kind === "once" && !schedule.at) return toast("请填写运行时间");
     if (schedule.kind === "weekly" && !schedule.days.length) return toast("至少选择一个执行星期");
     const dedicated = target.value === "dedicated";
     if (dedicated && !expert.value) return toast("选一个专家");

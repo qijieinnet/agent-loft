@@ -7,9 +7,9 @@ import { exceedsPermission, isPermissionLevel, PERMISSION_LABEL, permissionCapOf
 import { memoryOwnerOf } from "../../core/personal.js";
 import { expertIdOf, getConversation } from "../../core/store.js";
 import { forgetTask, isTaskRunning, releaseTaskConv, runTaskNow } from "../../core/task-runner.js";
-import { serverTimeZone } from "../../core/task-schedule.js";
+import { taskTimeZone } from "../../core/task-schedule.js";
 import { getBotForUser } from "../../core/bots.js";
-import { createTask, deleteTask, getTask, listTasks, pushOptions, updateTask, viewOf, type Task, type TaskInput } from "../../core/tasks.js";
+import { createTask, deleteTask, getTask, listTasks, pushOptions, setTaskTimeZone, updateTask, viewOf, type Task, type TaskInput } from "../../core/tasks.js";
 import type { User } from "../../core/users.js";
 import { HttpError, readJsonBody, sendJson } from "./http.js";
 
@@ -97,10 +97,19 @@ const bad = (err: unknown) => (err instanceof HttpError ? err : new HttpError(40
 /** 处理了就返回 true */
 export async function handleTasksApi(req: IncomingMessage, res: ServerResponse, p: string, user: User): Promise<boolean> {
   const method = req.method ?? "GET";
+  if (p === "/api/tasks/timezone" && method === "PUT") {
+    const body = await readJsonBody<{ tz: unknown; initialize?: boolean }>(req);
+    try {
+      sendJson(res, 200, { tz: setTaskTimeZone(user.id, body.tz, body.initialize === true) });
+    } catch (err) {
+      throw bad(err);
+    }
+    return true;
+  }
   if (p === "/api/tasks" && method === "GET") {
     // 能推送到哪些渠道：飞书 / 微信要先绑定（设置里）
     const channels = pushOptions(user.id);
-    sendJson(res, 200, { tasks: listTasks(user.id).map(view), tz: serverTimeZone(), now: Date.now(), channels });
+    sendJson(res, 200, { tasks: listTasks(user.id).map(view), tz: taskTimeZone(user.id), now: Date.now(), channels });
     return true;
   }
   if (p === "/api/tasks" && method === "POST") {

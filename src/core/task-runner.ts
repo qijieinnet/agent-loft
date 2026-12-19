@@ -13,7 +13,7 @@ import { interactions, isDetached } from "./interactions.js";
 import { PERMISSION_LABEL } from "./permission.js";
 import { memoryOwnerOf } from "./personal.js";
 import { getConversation, updateAgentBinding, updateConversation, type Conversation } from "./store.js";
-import { formatDateTime } from "./task-schedule.js";
+import { formatDateTime, taskTimeZone } from "./task-schedule.js";
 import { stripSilentMark, taskMessage } from "./task-prompt.js";
 import { advance, allTasks, finishRun, pauseTask, persistTask, pushRun, runId, type Task, type TaskRun } from "./tasks.js";
 import { RUNNING_VERSION } from "./upgrade.js";
@@ -278,7 +278,7 @@ export function startTaskRunner(): void {
     }
     if (dirty) persistTask(task);
     if (task.enabled && task.nextRunAt !== undefined && task.nextRunAt < now - CATCHUP_MS) {
-      record(task, "skipped", `服务没在运行，错过了 ${formatDateTime(task.nextRunAt)} 这一次`, now);
+      record(task, "skipped", `服务没在运行，错过了 ${formatDateTime(task.nextRunAt, taskTimeZone(task.owner))} 这一次`, now);
       advance(task, now);
     }
   }

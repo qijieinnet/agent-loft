@@ -77,6 +77,19 @@ test("定时任务接口：发到已有对话时专家和目录以对话为准�
   assert.equal(task.convPermissionMax, "edit", "成员最高到自动改文件");
   assert.ok(task.convExpert.name);
 
+  await t.test("时区仅首次自动识别，可手动覆盖，非法值不改变计划", async () => {
+    const zone = (tz: string, initialize = false) => call("PUT", "/api/tasks/timezone", { tz, initialize });
+    assert.deepEqual(await (await zone("Asia/Shanghai", true)).json(), { tz: "Asia/Shanghai" });
+    assert.deepEqual(await (await zone("UTC", true)).json(), { tz: "Asia/Shanghai" });
+    assert.deepEqual(await (await zone("Asia/Singapore")).json(), { tz: "Asia/Singapore" });
+    const next = getTask(member.id, task.id)!.nextRunAt!;
+    assert.equal(new Date(next).getUTCHours(), 0);
+    assert.equal((await zone("Mars/Invalid")).status, 400);
+    assert.equal(getTask(member.id, task.id)!.nextRunAt, next);
+    const data = await (await call("GET", "/api/tasks", undefined)).json() as { tz: string };
+    assert.equal(data.tz, "Asia/Singapore");
+  });
+
   // 权限：成员不能选完全允许，失败时任务也不改
   const full = await call("PATCH", `/api/tasks/${task.id}`, { title: "新名字", target: { kind: "conv", key: "web:mine" }, convPermission: "full" });
   assert.equal(full.status, 403);

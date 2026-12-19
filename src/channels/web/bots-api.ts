@@ -39,6 +39,7 @@ import {
 } from "../../core/bot-triggers.js";
 import { listBotActivities, recordBotActivity, type BotActivityKind } from "../../core/bot-activity.js";
 import { countOpenBotRequests, listBotRequests, respondBotRequest, type RespondBotRequestAction } from "../../core/bot-requests.js";
+import { taskTimeZone } from "../../core/task-schedule.js";
 import { listBotRoutines, parseRoutineSentence } from "../../core/bot-routines.js";
 import { drainBotRunner, pollHttpTrigger } from "../../core/bot-runner.js";
 import { config } from "../../core/config.js";
@@ -591,7 +592,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     }
     if (subId === "parse" && method === "POST") {
       const body = await readJsonBody<{ sentence?: unknown }>(req);
-      const parsed = parseRoutineSentence(String(body.sentence ?? ""));
+      const parsed = parseRoutineSentence(String(body.sentence ?? ""), Date.now(), taskTimeZone(user.id));
       sendJson(res, 200, parsed);
       return;
     }

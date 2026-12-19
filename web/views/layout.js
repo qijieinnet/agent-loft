@@ -281,6 +281,15 @@ async function getHome() {
     const data = await api(`/api/bootstrap${bootstrapQuery()}`, opts);
     if (!data || !Array.isArray(data.pending)) throw new Error("无法获取工作台配置");
     if (data.user?.id !== me.user?.id) checkShellOwner(data.user ?? me.user);
+    // 只初始化一次。后端也检查是否已设置，防止同时登录的设备覆盖彼此。
+    if (data.taskTimeZone === null) {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) {
+        const saved = await api("/api/tasks/timezone", { ...opts, method: "PUT", body: { tz, initialize: true } }).catch(() => null);
+        data.taskTimeZone = saved?.tz ?? null;
+        if (!data.taskTimeZone) toast("未能保存定时任务时区，暂用服务器时区。请在「账号与设备」中设置。", 6000);
+      }
+    }
     return { me, data };
   } finally {
     clearTimeout(timeout);
