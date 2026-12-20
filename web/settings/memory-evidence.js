@@ -1,4 +1,4 @@
-// 记忆证据溯源抽屉：展示某条记忆的元数据、多源原始对话上下文摘录（支持一键跳转）与修改演化历史。
+// 记忆证据溯源抽屉：展示某条记忆的元数据、多源原始对话上下文摘录（支持一键跳转）与修改演化时间线。
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
@@ -7,7 +7,7 @@ import { showConversation } from "../views/layout.js";
 
 const KIND_LABELS = { fact: "事实", preference: "偏好", constraint: "禁区" };
 const TIER_LABELS = { core: "核心", active: "活跃", archive: "归档" };
-const ACTORS = { user: "你", agent: "AI 助手", auto: "自动整理", system: "系统" };
+const ACTORS = { user: "你", agent: "AI", auto: "自动", system: "系统" };
 
 function fmtDay(ts) {
   if (!ts) return "";
@@ -16,13 +16,13 @@ function fmtDay(ts) {
 }
 
 function describeLog(e) {
-  const note = e.note ? `（${e.note}）` : "";
-  if (e.action === "add") return `新增：${e.newText ?? ""}${note}`;
-  if (e.action === "update") return `更新为：${e.newText ?? ""}${e.oldText ? `\n原内容：${e.oldText}` : ""}${note}`;
+  const note = e.note ? ` · ${e.note}` : "";
+  if (e.action === "add") return `新增${note}`;
+  if (e.action === "update") return `更新${note}`;
   if (e.action === "delete") return `移入回收站${note}`;
-  if (e.action === "restore") return `从回收站恢复${note}`;
+  if (e.action === "restore") return `恢复${note}`;
   if (e.action === "tier") {
-    return `层级调整：${TIER_LABELS[e.oldTier] ?? e.oldTier} → ${TIER_LABELS[e.newTier] ?? e.newTier}${note}`;
+    return `${TIER_LABELS[e.oldTier] ?? e.oldTier} → ${TIER_LABELS[e.newTier] ?? e.newTier}${note}`;
   }
   return `${e.action}${note}`;
 }
@@ -34,16 +34,20 @@ function evidenceEndpoint(scope, itemId) {
   return `/api/account/memory/items/${id}/evidence`;
 }
 
-/** 打开右侧证据溯源抽屉。scope: { type: 'user'|'bot'|'channel', id?: string, label?: string } */
+/** 打开右侧证据溯源抽屉 */
 export function openEvidenceDrawer(scope, itemId) {
   document.querySelector(".mem-drawer-backdrop")?.remove();
 
-  const body = h("div", { class: "mem-drawer-body" }, h("div", { class: "row" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "正在加载记忆来源与证据…")));
-  const closeBtn = h("button", { class: "icon-btn", "aria-label": "关闭", onclick: close }, icon("x"));
+  const body = h(
+    "div",
+    { class: "mem-drawer-body" },
+    h("div", { class: "mem-empty-inline" }, h("span", { class: "spinner" })),
+  );
+  const closeBtn = h("button", { type: "button", class: "icon-btn", "aria-label": "关闭", onclick: close }, icon("x"));
   const drawer = h(
     "aside",
-    { class: "mem-drawer", role: "dialog", "aria-modal": "true", "aria-label": "记忆来源追溯" },
-    h("header", { class: "mem-drawer-head" }, h("h4", {}, "记忆来源追溯"), closeBtn),
+    { class: "mem-drawer", role: "dialog", "aria-modal": "true", "aria-label": "来源追溯" },
+    h("header", { class: "mem-drawer-head" }, h("h4", {}, "来源追溯"), closeBtn),
     body,
   );
   const backdrop = h(
@@ -75,22 +79,22 @@ export function openEvidenceDrawer(scope, itemId) {
     .then((detail) => {
       const it = detail.item;
       const tags = [
-        h("span", { class: "mem-badge" }, TIER_LABELS[it.tier] ?? it.tier),
-        h("span", { class: `mem-badge kind-${it.kind ?? "fact"}` }, KIND_LABELS[it.kind ?? "fact"] ?? "事实"),
-        it.locked || it.source === "user" || it.source === "asked" ? h("span", { class: "mem-badge ok" }, "受保护") : null,
+        h("span", { class: "mem-pill" }, TIER_LABELS[it.tier] ?? it.tier),
+        it.kind && it.kind !== "fact" ? h("span", { class: `mem-kind-tag kind-${it.kind}` }, KIND_LABELS[it.kind]) : null,
+        it.locked || it.source === "user" || it.source === "asked" ? h("span", { class: "status-tag ok" }, "受保护") : null,
       ].filter(Boolean);
 
       const itemCard = h(
         "div",
         { class: "mem-drawer-card" },
-        h("div", { class: "row", style: { gap: "6px" } }, ...tags, h("span", { class: "grow" }), h("span", { class: "muted" }, it.id)),
+        h("div", { class: "mem-drawer-tags" }, ...tags, h("span", { class: "grow" }), h("span", { class: "mem-id-tag" }, it.id)),
         h("div", { class: "mem-drawer-text" }, it.text),
         h(
           "div",
-          { class: "muted" },
+          { class: "mem-row-meta" },
           [
-            `更新于 ${relTime(it.updatedAt)}`,
-            it.observedAt ? `发生于 ${fmtDay(it.observedAt).slice(0, 10)}` : "",
+            relTime(it.updatedAt),
+            it.observedAt ? `发生 ${fmtDay(it.observedAt).slice(0, 10)}` : "",
             it.validUntil ? `有效期至 ${fmtDay(it.validUntil).slice(0, 10)}` : "",
           ]
             .filter(Boolean)
@@ -101,14 +105,15 @@ export function openEvidenceDrawer(scope, itemId) {
       const sources = detail.sources ?? [];
       const sourceNodes =
         sources.length === 0
-          ? [h("div", { class: "muted" }, "该条目为手动添加或早期历史记录，暂无关联对话片段。")]
+          ? [h("div", { class: "mem-empty-inline" }, "暂无关联对话")]
           : sources.map((src) => {
               const jumpTarget = src.kind === "channel" && src.channelId ? `channel/${src.channelId}` : src.convKey;
               const jumpBtn = src.deleted
-                ? null
+                ? h("span", { class: "mem-pill" }, "已删除")
                 : h(
                     "button",
                     {
+                      type: "button",
                       class: "btn small",
                       onclick: async () => {
                         close();
@@ -116,34 +121,33 @@ export function openEvidenceDrawer(scope, itemId) {
                         showConversation(jumpTarget);
                       },
                     },
-                    src.kind === "channel" ? "前往群组" : "前往原对话",
+                    src.kind === "channel" ? "打开群组" : "打开对话",
                   );
               const snippetNodes = src.deleted
-                ? [h("div", { class: "muted" }, "原对话或群组已删除/归档，出于隐私保护不再展示原话内容。")]
+                ? [h("div", { class: "mem-empty-inline" }, "原对话已删除，内容已隐去")]
                 : src.snippets?.length
                   ? src.snippets.map((sn) =>
                       h(
                         "div",
-                        { class: `mem-ev-snippet ${sn.highlight ? "hit" : ""} role-${sn.role}` },
+                        { class: `mem-ev-snippet ${sn.highlight ? "hit" : ""}` },
                         h(
                           "div",
                           { class: "mem-ev-snippet-meta" },
-                          h("strong", {}, sn.author || (sn.role === "user" ? "用户" : "助手")),
-                          h("span", { class: "muted" }, fmtDay(sn.at)),
+                          h("strong", {}, sn.author || (sn.role === "user" ? "你" : "助手")),
+                          h("span", { class: "mem-row-meta" }, fmtDay(sn.at)),
                         ),
                         h("div", { class: "mem-ev-snippet-text" }, sn.text),
                       ),
                     )
-                  : [h("div", { class: "muted" }, src.excerpt || "已关联该对话，但未定位到具体聊天索引片段。")];
+                  : [h("div", { class: "mem-empty-inline" }, src.excerpt || "已关联此对话")];
 
               return h(
                 "div",
                 { class: "mem-drawer-card" },
                 h(
                   "div",
-                  { class: "row" },
+                  { class: "mem-drawer-src-head" },
                   h("strong", { class: "grow" }, src.title || src.convKey),
-                  h("span", { class: "muted" }, fmtDay(src.at)),
                   jumpBtn,
                 ),
                 ...snippetNodes,
@@ -153,27 +157,28 @@ export function openEvidenceDrawer(scope, itemId) {
       const logs = detail.logs ?? [];
       const logNodes =
         logs.length === 0
-          ? [h("div", { class: "muted" }, "暂无改动记录。")]
+          ? [h("div", { class: "mem-empty-inline" }, "暂无演化记录")]
           : logs.map((e) =>
               h(
                 "div",
                 { class: "mem-ev-log" },
-                h("div", { class: "mem-ev-log-text" }, describeLog(e)),
-                h("div", { class: "muted" }, `${ACTORS[e.actor] ?? e.actor} · ${fmtDay(e.at)}${e.undoneAt ? " · 已撤销" : ""}`),
+                h("div", { class: "mem-ev-log-head" }, h("span", { class: "mem-ev-log-act" }, describeLog(e)), h("span", { class: "mem-row-meta" }, `${ACTORS[e.actor] ?? e.actor} · ${fmtDay(e.at)}${e.undoneAt ? " · 已撤销" : ""}`)),
+                e.newText ? h("div", { class: "mem-ev-log-text" }, e.newText) : null,
+                e.action === "update" && e.oldText ? h("div", { class: "mem-ev-log-old" }, e.oldText) : null,
               ),
             );
 
       fill(
         body,
         itemCard,
-        h("h5", { class: "mem-drawer-sub" }, `原始对话证据（${sources.length}）`),
+        h("div", { class: "mem-drawer-section-title" }, h("span", {}, "原始对话"), h("span", { class: "mem-pill" }, String(sources.length))),
         ...sourceNodes,
-        h("h5", { class: "mem-drawer-sub" }, `演化历史（${logs.length}）`),
-        h("div", { class: "mem-drawer-card" }, ...logNodes),
+        h("div", { class: "mem-drawer-section-title" }, h("span", {}, "演化历史"), h("span", { class: "mem-pill" }, String(logs.length))),
+        h("div", { class: "mem-drawer-card mem-ev-timeline" }, ...logNodes),
       );
     })
     .catch((err) => {
       toast(err.message);
-      fill(body, h("div", { class: "error-text" }, `加载溯源失败：${err.message}`));
+      fill(body, h("div", { class: "error-text" }, err.message));
     });
 }

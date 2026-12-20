@@ -1248,8 +1248,62 @@ a.memory-link {
   .metrics-v.warn { color: #f59f00; }
 }
 
-/* ---------- 记忆工作台：多视角切换、综合画像、划词纠偏与溯源抽屉 ---------- */
+/* ---------- 记忆工作台（极简黑白设置风格：多视角、综合画像、事实台账、划词纠偏与溯源抽屉） ---------- */
 
+/* 通用微标签与状态点 */
+.mem-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mem-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-faint);
+  flex-shrink: 0;
+}
+.mem-dot.ok { background: var(--ok); }
+.mem-dot.pending { background: #d97706; }
+.mem-dot.bad { background: var(--danger); }
+@media (prefers-color-scheme: dark) {
+  .mem-dot.pending { background: #f59f00; }
+}
+
+.mem-seg-num {
+  margin-left: 5px;
+  font-size: 11.5px;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+.segmented-control > button.active .mem-seg-num {
+  color: var(--fg-soft);
+}
+
+.mem-empty-inline {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--fg-faint);
+  font-size: 13px;
+}
+
+.mem-load-more {
+  align-self: center;
+  margin-top: 6px;
+}
+
+/* 顶部作用域切换条 + 主工具栏 */
 .mem-scope-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1260,124 +1314,237 @@ a.memory-link {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: 5px 10px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--bg-soft);
+  background: var(--bg);
   color: var(--fg-soft);
   font-size: 13px;
+  line-height: 1.3;
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
-
+.mem-scope-chip svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
 .mem-scope-chip:hover {
-  border-color: var(--fg-faint);
+  background: var(--bg-soft);
   color: var(--fg);
 }
-
 .mem-scope-chip.active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--fg);
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
   font-weight: 500;
 }
-
 .mem-scope-count {
   font-size: 11px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--fg-faint) 18%, transparent);
-  color: var(--fg-soft);
+  opacity: 0.72;
   font-variant-numeric: tabular-nums;
 }
 
-.mem-view-tabs {
+.mem-top-bar {
   display: flex;
-  gap: 6px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 6px;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-top-bar > .grow {
+  flex: 1;
+}
+.mem-scope-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+}
+.mem-scope-heading svg {
+  width: 16px;
+  height: 16px;
+  color: var(--fg-soft);
 }
 
-.mem-view-tab {
+.mem-mode-seg > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mem-sync-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
   color: var(--fg-soft);
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
+  transition: background 0.12s, color 0.12s;
 }
-
-.mem-view-tab:hover {
+.mem-sync-chip:hover {
   background: var(--bg-soft);
   color: var(--fg);
 }
 
-.mem-view-tab.active {
-  background: var(--bg-soft);
-  border-color: var(--border);
+/* 可视化流程冷启动横幅（L1 事实 → MEMORY.md） */
+.mem-flow-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-side);
+}
+.mem-flow-card.is-compact {
+  padding: 8px 10px;
+  border-radius: 10px;
+  gap: 8px;
+}
+.mem-flow-steps,
+.mem-stage-visual {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mem-flow-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg-soft);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.mem-flow-node b {
   color: var(--fg);
   font-weight: 600;
 }
-
-.mem-tab-pill {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
+.mem-flow-node.accent {
+  border-color: var(--fg);
+  color: var(--fg);
   font-weight: 500;
 }
+.mem-flow-node svg {
+  width: 14px;
+  height: 14px;
+}
+.mem-flow-arrow {
+  color: var(--fg-faint);
+  font-size: 13px;
+}
+.mem-coldstart-btn svg {
+  width: 14px;
+  height: 14px;
+}
 
+/* 综合画像（MEMORY.md）文档画布 */
 .mem-profile-wrap {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
+.mem-doc-shell {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.mem-empty-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 36px 20px;
+}
+.mem-profile-compact .mem-empty-stage {
+  padding: 20px 12px;
+  gap: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+.mem-empty-stage .btn svg {
+  width: 14px;
+  height: 14px;
+}
 
-.mem-profile-head {
+.mem-doc-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-side);
 }
-
-.mem-profile-title-row {
+.mem-profile-compact .mem-doc-bar {
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
+}
+.mem-doc-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  gap: 7px;
   flex-wrap: wrap;
+  min-width: 0;
 }
-
-.mem-profile-title-row h4,
-.mem-profile-title-row strong {
-  margin: 0;
+.mem-doc-name {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
 }
-
-.mem-profile-actions {
+.mem-doc-time {
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+.mem-doc-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
 }
-
-.mem-profile-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  font-size: 12px;
-  color: var(--fg-soft);
+.mem-doc-actions .btn svg {
+  width: 14px;
+  height: 14px;
+}
+.mem-doc-actions .icon-btn {
+  width: 30px;
+  height: 30px;
 }
 
-.mem-profile-tip {
-  color: var(--fg-faint);
+.mem-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.mem-status-pill.pending {
+  cursor: pointer;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.mem-status-pill.pending:hover {
+  background: var(--bg-hover);
 }
 
 .mem-profile-compact {
@@ -1386,99 +1553,111 @@ a.memory-link {
   gap: 8px;
 }
 
-.mem-profile-empty {
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--bg-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.mem-profile-compact .mem-profile-empty {
-  background: var(--bg);
-  border: 1px dashed var(--border);
-  font-size: 12.5px;
-}
-
-.mem-profile-empty p {
-  margin: 0;
-}
-
 .mem-profile-doc {
-  padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--bg-input);
+  padding: 20px 24px;
+  background: var(--bg);
   line-height: 1.75;
   font-size: 14px;
   user-select: text;
   overflow-wrap: anywhere;
 }
-
 .mem-profile-doc.is-compact {
-  padding: 12px 13px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--bg);
   font-size: 13px;
   line-height: 1.65;
-  max-height: 54vh;
+  max-height: 52vh;
   overflow-y: auto;
 }
-
 .mem-profile-doc h1,
-.mem-profile-doc h2,
-.mem-profile-doc h3 {
-  margin-top: 1em;
-  margin-bottom: 0.4em;
+.mem-profile-doc h2 {
+  font-size: 15px;
+  font-weight: 650;
+  margin: 1.25em 0 0.45em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border);
 }
-
+.mem-profile-doc h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 1em 0 0.35em;
+}
 .mem-profile-doc.is-compact h1,
 .mem-profile-doc.is-compact h2 {
-  font-size: 14px;
+  font-size: 13.5px;
 }
-
 .mem-profile-doc.is-compact h3 {
   font-size: 13px;
 }
-
-.mem-profile-doc > :first-child {
-  margin-top: 0;
+.mem-profile-doc > :first-child { margin-top: 0; }
+.mem-profile-doc > :last-child { margin-bottom: 0; }
+.mem-profile-doc ul,
+.mem-profile-doc ol {
+  padding-left: 1.3em;
+  margin: 0.4em 0;
+}
+.mem-profile-doc li {
+  margin: 0.25em 0;
 }
 
-.mem-profile-doc > :last-child {
-  margin-bottom: 0;
-}
-
-.mem-rev-details {
-  padding-top: 4px;
+/* 文档底部引用条与极简交互提示 */
+.mem-doc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
   border-top: 1px solid var(--border);
-  font-size: 12.5px;
+  background: var(--bg-side);
+  font-size: 12px;
+  color: var(--fg-soft);
 }
-
-.mem-rev-title {
-  font-weight: 600;
-  font-size: 12.5px;
+.mem-profile-compact .mem-doc-foot {
+  padding: 2px 0 0;
+  border-top: 0;
+  background: transparent;
+}
+.mem-foot-label,
+.mem-foot-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.mem-foot-label svg,
+.mem-foot-cue svg {
+  width: 13px;
+  height: 13px;
 }
 
 .mem-cite {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
   padding: 0 4px;
   margin: 0 2px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-  font-size: 11px;
-  line-height: 1.5;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
   vertical-align: super;
   cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
-
 .mem-cite:hover {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
 }
 
 .mem-cite-strip {
@@ -1486,96 +1665,46 @@ a.memory-link {
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  padding-top: 2px;
-  font-size: 12px;
 }
-
 .mem-cite-chip {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg-soft);
-  color: var(--fg-soft);
-  font-size: 11px;
-  padding: 1px 6px;
-  cursor: pointer;
-}
-
-.mem-cite-chip:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-/* 首次冷启动一键综合引导横幅 */
-.mem-coldstart-banner {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
-  background: color-mix(in srgb, var(--accent) 7%, var(--bg-soft));
-}
-
-.mem-coldstart-banner.is-compact {
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px 11px;
-  border-radius: 10px;
-}
-
-.mem-coldstart-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
-  flex-shrink: 0;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg-soft);
+  font-size: 11px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
 }
-
-.mem-coldstart-icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-.mem-coldstart-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.mem-coldstart-title {
-  font-size: 13px;
-  font-weight: 600;
+.mem-cite-chip:hover {
+  border-color: var(--fg);
   color: var(--fg);
 }
 
-.mem-coldstart-desc {
-  font-size: 12px;
-  color: var(--fg-soft);
-  line-height: 1.45;
-}
-
-.mem-coldstart-btn {
-  flex-shrink: 0;
-}
-
-/* 跟随选区的悬浮划词工具条（对齐 ChatGPT & .selection-actions 风格） */
+/* 跟随选区的悬浮划词工具条与就地纠偏卡 */
 .mem-float-bar,
 .mem-float-card {
   position: fixed;
   z-index: 38;
-  background: var(--bg-input);
+  background: var(--bg);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow, 0 8px 28px rgba(0, 0, 0, 0.18));
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
   color: var(--fg);
   font-size: 13px;
   line-height: 1.5;
   animation: picker-open 120ms ease-out;
+}
+@media (prefers-color-scheme: dark) {
+  .mem-float-bar,
+  .mem-float-card {
+    background: var(--bg-input);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+  }
 }
 
 .mem-float-bar {
@@ -1583,9 +1712,16 @@ a.memory-link {
   align-items: center;
   gap: 2px;
   padding: 4px;
-  border-radius: 13px;
+  border-radius: 12px;
   max-width: calc(100vw - 20px);
   user-select: none;
+}
+
+.mem-float-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--border);
 }
 
 .mem-float-btn {
@@ -1596,38 +1732,32 @@ a.memory-link {
   padding: 5px 10px;
   min-height: 30px;
   border: none;
-  border-radius: 9px;
+  border-radius: 8px;
   background: transparent;
   color: var(--fg);
   font: inherit;
   font-size: 12.5px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
+  transition: background 0.12s, opacity 0.12s;
 }
-
 .mem-float-btn:hover {
-  background: var(--bg-soft);
+  background: var(--bg-hover);
 }
-
 .mem-float-btn.primary {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  background: var(--fg);
+  color: var(--bg);
   font-weight: 500;
 }
-
 .mem-float-btn.primary:hover {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  opacity: 0.88;
 }
-
 .mem-float-btn.danger {
   color: var(--danger);
 }
-
 .mem-float-btn.danger:hover {
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
-
 .mem-float-btn svg,
 .mem-float-head svg {
   width: 14px;
@@ -1635,130 +1765,496 @@ a.memory-link {
   flex-shrink: 0;
 }
 
-/* 就地悬浮纠偏卡（锚定在选区附近，不跳回顶部） */
 .mem-float-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   width: min(380px, calc(100vw - 20px));
   max-height: min(420px, calc(100dvh - 20px));
   overflow-y: auto;
   padding: 12px 14px;
   border-radius: 16px;
 }
-
 .mem-float-head {
   display: flex;
   align-items: center;
   gap: 7px;
   font-size: 13.5px;
 }
-
+.mem-float-head > .grow { flex: 1; }
 .mem-float-head .icon-btn {
   width: 28px;
   height: 28px;
   min-width: 28px;
   min-height: 28px;
 }
-
 .mem-float-excerpt {
-  padding: 6px 10px;
-  border-left: 2px solid var(--accent);
+  padding: 7px 10px;
+  border-left: 2px solid var(--fg-faint);
   border-radius: 0 8px 8px 0;
   background: var(--bg-soft);
   color: var(--fg-soft);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-
-.mem-float-meta {
-  font-size: 11.5px;
-  color: var(--fg-faint);
-}
-
 .mem-float-textarea {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-  min-height: 64px;
+  min-height: 68px;
+  font-size: 13.5px;
 }
-
-.mem-float-check {
-  font-size: 12px;
+.mem-float-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mem-float-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
   color: var(--fg-soft);
 }
-
 .mem-float-actions {
   display: flex;
-  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* 事实台账：一体化添加栏、搜索过滤与极简分割列表 */
+.mem-ledger-section {
+  gap: 12px;
+}
+
+.mem-composer {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  padding-top: 2px;
-}
-
-.mem-kind-select {
-  width: auto !important;
-  flex-shrink: 0;
-}
-
-.mem-kind-filter {
-  display: inline-flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.mem-filter-pill {
-  padding: 4px 9px;
+  padding: 5px 6px 5px 12px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: 11px;
+  background: var(--bg-input);
+  transition: border-color 0.12s;
+}
+.mem-composer:focus-within {
+  border-color: var(--fg-soft);
+}
+.mem-composer.is-compact {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 10px;
+}
+.mem-composer-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
   background: transparent;
-  color: var(--fg-soft);
-  font-size: 12px;
-  cursor: pointer;
+  padding: 6px 0;
+  font-size: 14px;
+  outline: none;
+}
+.mem-composer.is-compact .mem-composer-input {
+  font-size: 13px;
+  padding: 2px 0;
+}
+.mem-composer-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.mem-composer.is-compact .mem-composer-right {
+  justify-content: space-between;
 }
 
-.mem-filter-pill.active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+.mem-kind-seg {
+  padding: 2px;
+  border-radius: 8px;
+  gap: 2px;
+}
+.mem-kind-seg > button {
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.mem-kind-seg > button.is-constraint.active {
+  color: var(--danger);
+}
+
+.mem-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mem-search {
+  position: relative;
+  flex: 1;
+  min-width: 180px;
+}
+.mem-search svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--fg-faint);
+  pointer-events: none;
+}
+.mem-search .input {
+  padding: 7px 12px 7px 34px;
+  font-size: 13.5px;
+  height: 36px;
+}
+.mem-filter-seg {
+  flex-shrink: 0;
+}
+.mem-filter-seg > button {
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+
+.mem-list-host {
+  display: flex;
+  flex-direction: column;
+}
+.mem-list {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.mem-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  transition: background 0.1s;
+}
+.mem-row + .mem-row {
+  border-top: 1px solid var(--border);
+}
+.mem-row:hover {
+  background: var(--bg-side);
+}
+.mem-row.is-core {
+  box-shadow: inset 2px 0 0 var(--fg);
+}
+.mem-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mem-row-text {
+  display: block;
+  width: 100%;
+  padding: 0;
+  text-align: start;
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--fg);
 }
+.mem-row-text-static {
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+.mem-row-meta {
+  font-size: 12px;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+.mem-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-top: -2px;
+}
+.mem-row-icon {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 8px;
+  color: var(--fg-soft);
+}
+.mem-row-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.mem-row-icon.danger:hover {
+  color: var(--danger);
+}
+.mem-ev-icon {
+  width: auto;
+  padding: 0 7px;
+  gap: 4px;
+  opacity: 0.45;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.mem-row:hover .mem-ev-icon,
+.mem-ev-icon.has-ev,
+.mem-ev-icon:focus-visible {
+  opacity: 1;
+}
+.mem-ev-icon.has-ev {
+  color: var(--fg);
+}
+.mem-ev-num {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+@media (hover: none) {
+  .mem-ev-icon { opacity: 1; }
+}
 
-.mem-badge {
+.mem-kind-tag {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
   margin-right: 6px;
-  border-radius: 999px;
+  border-radius: 5px;
   font-size: 11px;
+  font-weight: 500;
+  vertical-align: 1px;
   background: var(--bg-soft);
   color: var(--fg-soft);
-  border: 1px solid var(--border);
-  vertical-align: middle;
 }
-
-.mem-badge.ok {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
-}
-
-.mem-badge.kind-preference {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-}
-
-.mem-badge.kind-constraint {
+.mem-kind-tag.kind-constraint {
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
-.mem-ev-btn {
-  flex-shrink: 0;
+.mem-rev-row {
+  align-items: center;
+}
+.mem-rev-head,
+.mem-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.mem-rev-note {
+  color: var(--fg);
+  font-weight: 500;
 }
 
-.mem-ev-btn.has-ev {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  color: var(--accent);
+/* 统一分组折叠区（归档 / 回收站 / 改动记录 / 摘要 / 版本历史） */
+.mem-disclosure-group {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.mem-disclosure + .mem-disclosure {
+  border-top: 1px solid var(--border);
+}
+.mem-disclosure-sum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
+  user-select: none;
+  transition: background 0.1s;
+}
+.mem-disclosure-sum::-webkit-details-marker {
+  display: none;
+}
+.mem-disclosure-sum:hover {
+  background: var(--bg-side);
+}
+.mem-disclosure-sum > .grow { flex: 1; }
+.mem-disclosure-sum svg {
+  width: 15px;
+  height: 15px;
+  color: var(--fg-faint);
+  transition: transform 0.15s;
+}
+details[open] > .mem-disclosure-sum svg {
+  transform: rotate(180deg);
+}
+.mem-disclosure-body {
+  padding: 0 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mem-rev-details {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+.mem-rev-details > .mem-disclosure-sum {
+  padding: 6px 2px;
+  font-size: 12.5px;
+  justify-content: space-between;
+}
+.mem-rev-details > .mem-disclosure-sum:hover {
+  background: transparent;
+}
+
+.mem-danger-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+/* 记忆偏好 Tab：原生开关、可视化边界矩阵与双栏管道配置 */
+.mem-pref-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-pref-head h4 {
+  margin: 0;
+}
+.mem-pref-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+.mem-pref-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+.mem-pref-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.mem-pref-grid .field select {
+  height: 40px;
+  line-height: 38px;
+}
+.mem-curate-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mem-action-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-expert-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mem-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-pref-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.mem-pref-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mem-boundary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.mem-boundary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-side);
+  border: 1px solid var(--border);
+}
+.mem-boundary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-soft);
+}
+.mem-boundary-label.ok {
+  color: var(--ok);
+}
+.mem-boundary-label svg {
+  width: 14px;
+  height: 14px;
+}
+.mem-boundary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mem-boundary-pills .mem-pill {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+
+/* 导入导出 Tab */
+.mem-data-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mem-data-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.mem-data-card {
+  gap: 12px;
+}
+.mem-data-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mem-data-head svg {
+  width: 16px;
+  height: 16px;
+  color: var(--fg-soft);
+}
+.mem-metric-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-side);
+  font-size: 13px;
 }
 
 /* 右侧证据溯源抽屉 */
@@ -1766,21 +2262,20 @@ a.memory-link {
   position: fixed;
   inset: 0;
   z-index: 45;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgba(0, 0, 0, 0.28);
   display: flex;
   justify-content: flex-end;
+  animation: fade-in 120ms ease-out;
 }
-
 .mem-drawer {
-  width: min(480px, 94vw);
+  width: min(460px, 94vw);
   height: 100%;
   background: var(--bg);
   border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.16);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.14);
 }
-
 .mem-drawer-head {
   display: flex;
   align-items: center;
@@ -1788,12 +2283,11 @@ a.memory-link {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
 }
-
 .mem-drawer-head h4 {
   margin: 0;
   font-size: 15px;
+  font-weight: 600;
 }
-
 .mem-drawer-body {
   flex: 1;
   overflow-y: auto;
@@ -1802,23 +2296,43 @@ a.memory-link {
   flex-direction: column;
   gap: 12px;
 }
-
-.mem-drawer-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
+.mem-drawer-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--fg-soft);
 }
-
 .mem-drawer-card {
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: var(--bg-soft);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--bg-side);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-
+.mem-drawer-tags,
+.mem-drawer-src-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mem-drawer-tags > .grow,
+.mem-drawer-src-head > .grow {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mem-id-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-faint);
+}
 .mem-drawer-text {
   font-size: 14px;
   line-height: 1.6;
@@ -1828,47 +2342,119 @@ a.memory-link {
 .mem-ev-snippet {
   padding: 8px 10px;
   border-radius: 8px;
-  background: var(--bg-input);
+  background: var(--bg);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  font-size: 12.5px;
 }
-
 .mem-ev-snippet.hit {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg-input));
+  border-color: var(--fg-faint);
+  border-left: 3px solid var(--fg);
 }
-
 .mem-ev-snippet-meta {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 11.5px;
 }
-
 .mem-ev-snippet-text {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
+.mem-ev-timeline {
+  gap: 10px;
+}
 .mem-ev-log {
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
+  position: relative;
+  padding-left: 14px;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 12px;
+  font-size: 12.5px;
 }
-
-.mem-ev-log:last-child {
-  padding-bottom: 0;
-  border-bottom: none;
+.mem-ev-log::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-faint);
 }
-
+.mem-ev-log:first-child::before {
+  background: var(--fg);
+}
+.mem-ev-log + .mem-ev-log {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.mem-ev-log + .mem-ev-log::before {
+  top: 17px;
+}
+.mem-ev-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mem-ev-log-act {
+  font-weight: 500;
+  color: var(--fg);
+}
 .mem-ev-log-text {
   white-space: pre-wrap;
   line-height: 1.5;
+  color: var(--fg-soft);
+}
+.mem-ev-log-old {
+  white-space: pre-wrap;
+  line-height: 1.45;
+  color: var(--fg-faint);
+  text-decoration: line-through;
+}
+
+.mem-top-bar .segmented-control,
+.mem-filter-seg,
+.mem-pref-head .segmented-control,
+.mem-kind-seg {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mem-top-bar .segmented-control::-webkit-scrollbar,
+.mem-filter-seg::-webkit-scrollbar,
+.mem-pref-head .segmented-control::-webkit-scrollbar,
+.mem-kind-seg::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .mem-composer {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 8px 10px;
+  }
+  .mem-composer-right {
+    justify-content: space-between;
+  }
+  .mem-pref-grid,
+  .mem-boundary-grid,
+  .mem-data-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mem-profile-doc {
+    padding: 14px 16px;
+  }
+  .mem-pref-head .segmented-control > button,
+  .mem-filter-seg > button {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
 }

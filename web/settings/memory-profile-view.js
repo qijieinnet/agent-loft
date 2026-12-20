@@ -1,8 +1,8 @@
 // 综合记忆文档（MEMORY.md）可复用视图：
-//   - Markdown 渲染 + TreeWalker 安全注入可点击 [1] 来源角标；
-//   - 跟随选区的悬浮划词工具条（纠正此处 / 不再提及 / 查看来源）与就地悬浮纠偏卡（对齐 ChatGPT 交互体验）；
-//   - 首次冷启动一键综合引导横幅；
-//   - 适用于设置页记忆工作台（宽屏）与群组右侧抽屉（紧凑模式）。
+//   - 极简文档画布（与 Agent Loft 黑白极简设置风格一致）+ TreeWalker 安全注入可点击 [1] 来源角标；
+//   - 跟随选区的悬浮划词胶囊（纠正 / 不再提及 / 来源）与就地悬浮纠偏卡；
+//   - 可视化流程冷启动横幅（以图示代替长段说明文字）；
+//   - 适用于设置页记忆库（宽屏）与群组右侧抽屉（紧凑模式）。
 import { api } from "../lib/api.js";
 import { fill, h, icon, isTouch, toast } from "../lib/dom.js";
 import { renderMarkdown } from "../lib/markdown.js";
@@ -10,11 +10,11 @@ import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { openEvidenceDrawer } from "./memory-evidence.js";
 
-const ACTORS = { user: "你", agent: "AI 助手", auto: "自动整理", system: "系统" };
+const ACTORS = { user: "你", agent: "AI", auto: "自动", system: "系统" };
 const VIEW_PAD = 10;
 const BAR_GAP = 8;
 
-// ---------- 全局悬浮划词控制器（单例，弱引用各文档节点，零监听器泄漏） ----------
+// ---------- 全局悬浮划词控制器（单例，弱引用文档节点，零监听器泄漏） ----------
 
 const docRegistry = new WeakMap();
 const activeInputs = new Set();
@@ -43,7 +43,7 @@ function clearFloatCard() {
   floatCard = null;
 }
 
-/** 关闭所有悬浮划词工具条与就地纠偏卡（切换标签、关闭抽屉或离开页面时调用） */
+/** 关闭所有悬浮划词工具条与就地纠偏卡 */
 export function closeProfileSelection() {
   clearFloatBar();
   cardBusy = false;
@@ -61,7 +61,6 @@ function findRegisteredDoc(node) {
   return null;
 }
 
-/** 收集选区内及所在段落/列表项引用的所有角标 ID */
 function citedIdsInSelection(sel, root) {
   const ids = new Set();
   if (!sel || sel.rangeCount === 0) return [];
@@ -109,6 +108,12 @@ function placeNearRect(el, anchor, preferBelow = false) {
   el.style.visibility = "";
 }
 
+function nativeSwitch(checked, ariaLabel) {
+  const input = h("input", { type: "checkbox", checked, "aria-label": ariaLabel });
+  const wrap = h("label", { class: "switch" }, input, h("span", { class: "slider" }));
+  return { input, wrap };
+}
+
 function openFloatingCorrectionCard(ctx, selection, mode) {
   clearFloatBar();
   clearFloatCard();
@@ -117,51 +122,33 @@ function openFloatingCorrectionCard(ctx, selection, mode) {
   const isForbid = mode === "forbid";
   const closeBtn = h(
     "button",
-    {
-      type: "button",
-      class: "icon-btn",
-      "aria-label": "关闭",
-      onclick: () => clearFloatCard(),
-    },
+    { type: "button", class: "icon-btn", "aria-label": "关闭", onclick: () => clearFloatCard() },
     icon("x"),
   );
 
   const input = h("textarea", {
     class: "input mem-float-textarea",
     rows: isForbid ? 2 : 3,
-    placeholder: isForbid
-      ? "可选：补充说明不希望 AI 提及的范围或原因"
-      : "告诉我正确的信息（将保存为受保护的核心事实并更新画像）",
+    placeholder: isForbid ? "备注禁区范围（可选）" : "输入正确信息…",
   });
-  const recompile = h("input", { type: "checkbox", checked: true });
-  const cancelBtn = h(
-    "button",
-    {
-      type: "button",
-      class: "btn small",
-      onclick: () => clearFloatCard(),
-    },
-    "取消",
-  );
+  const recompileSw = nativeSwitch(true, "重编译整篇文档");
+  const cancelBtn = h("button", { type: "button", class: "btn small", onclick: () => clearFloatCard() }, "取消");
   const submitBtn = h(
     "button",
-    {
-      type: "button",
-      class: isForbid ? "btn small danger" : "btn small primary",
-    },
-    isForbid ? "确认不再提及" : "保存纠偏",
+    { type: "button", class: isForbid ? "btn small danger" : "btn small primary" },
+    isForbid ? "设为禁区" : "保存纠偏",
   );
 
   const submit = async () => {
     const val = input.value.trim();
     if (!isForbid && !val) {
-      toast("请填写纠正后的内容");
+      toast("请输入纠正后的内容");
       input.focus();
       return;
     }
     cardBusy = true;
-    submitBtn.disabled = cancelBtn.disabled = closeBtn.disabled = input.readOnly = true;
-    submitBtn.textContent = recompile.checked ? "更新并重编译中…" : "保存中…";
+    submitBtn.disabled = cancelBtn.disabled = closeBtn.disabled = input.readOnly = recompileSw.input.disabled = true;
+    submitBtn.textContent = recompileSw.input.checked ? "重编译中…" : "保存中…";
     try {
       const res = await api(ctx.ep.correct(), {
         method: "POST",
@@ -170,10 +157,10 @@ function openFloatingCorrectionCard(ctx, selection, mode) {
           selectedText: selection.text,
           correction: val,
           citedItemIds: selection.citedIds,
-          recompile: recompile.checked,
+          recompile: recompileSw.input.checked,
         },
       });
-      toast(isForbid ? "已设为禁区并更新文档" : `已纠偏${res.recompiled ? "并重编译画像" : "并即时更新文档"}`);
+      toast(isForbid ? "已设为禁区" : res.recompiled ? "已纠偏并重编译画像" : "已更新画像");
       cardBusy = false;
       clearFloatCard();
       window.getSelection()?.removeAllRanges();
@@ -181,8 +168,8 @@ function openFloatingCorrectionCard(ctx, selection, mode) {
     } catch (err) {
       toast(err.message);
       cardBusy = false;
-      submitBtn.disabled = cancelBtn.disabled = closeBtn.disabled = input.readOnly = false;
-      submitBtn.textContent = isForbid ? "确认不再提及" : "保存纠偏";
+      submitBtn.disabled = cancelBtn.disabled = closeBtn.disabled = input.readOnly = recompileSw.input.disabled = false;
+      submitBtn.textContent = isForbid ? "设为禁区" : "保存纠偏";
     }
   };
   submitBtn.onclick = submit;
@@ -193,31 +180,30 @@ function openFloatingCorrectionCard(ctx, selection, mode) {
     }
   };
 
-  const excerpt = selection.text.length > 140 ? `${selection.text.slice(0, 140)}…` : selection.text;
-  const citeNote = selection.citedIds.length
-    ? h("div", { class: "mem-float-meta" }, `关联 ${selection.citedIds.length} 条原事实，确认后将自动归档旧条目`)
+  const excerpt = selection.text.length > 120 ? `${selection.text.slice(0, 120)}…` : selection.text;
+  const citeTag = selection.citedIds.length
+    ? h("span", { class: "mem-pill" }, `归档 ${selection.citedIds.length} 条旧事实`)
     : null;
 
   const card = h(
     "div",
-    { class: "mem-float-card", role: "dialog", "aria-label": isForbid ? "标记不再提及" : "纠正记忆内容" },
+    { class: "mem-float-card", role: "dialog", "aria-label": isForbid ? "不再提及" : "纠正记忆" },
     h(
       "header",
       { class: "mem-float-head" },
       icon(isForbid ? "shield" : "edit"),
-      h("strong", { class: "grow" }, isForbid ? "标记为不再提及" : "纠正此处记忆"),
+      h("strong", { class: "grow" }, isForbid ? "不再提及" : "纠正此处"),
+      citeTag,
       closeBtn,
     ),
-    h("div", { class: "mem-float-excerpt" }, `「${excerpt}」`),
-    citeNote,
+    h("div", { class: "mem-float-excerpt" }, excerpt),
     input,
     h(
-      "label",
-      { class: "check mem-float-check" },
-      recompile,
-      "同时由 AI 重编译整篇综合文档",
+      "div",
+      { class: "mem-float-foot" },
+      h("div", { class: "mem-float-toggle" }, recompileSw.wrap, h("span", {}, "同步重编译")),
+      h("div", { class: "mem-float-actions" }, cancelBtn, submitBtn),
     ),
-    h("div", { class: "mem-float-actions" }, cancelBtn, submitBtn),
   );
 
   floatCard = card;
@@ -267,7 +253,7 @@ function evaluateSelection() {
         onclick: () => openFloatingCorrectionCard(ctx, selection, "correct"),
       },
       icon("edit"),
-      h("span", {}, "纠正此处"),
+      h("span", {}, "纠正"),
     ),
     h(
       "button",
@@ -283,6 +269,7 @@ function evaluateSelection() {
   ];
   if (citedIds.length > 0) {
     buttons.push(
+      h("span", { class: "mem-float-sep", "aria-hidden": "true" }),
       h(
         "button",
         {
@@ -295,7 +282,7 @@ function evaluateSelection() {
           },
         },
         icon("eye"),
-        h("span", {}, "查看来源"),
+        h("span", {}, "来源"),
       ),
     );
   }
@@ -411,7 +398,7 @@ export function decorateCitations(container, scope) {
           type: "button",
           class: "mem-cite",
           "data-cite-id": id,
-          title: `查看来源事实 ${id}`,
+          title: "查看来源对话",
           onclick: (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -419,7 +406,7 @@ export function decorateCitations(container, scope) {
             openEvidenceDrawer(scope, id);
           },
         },
-        `[${num}]`,
+        `${num}`,
       );
       frag.append(btn);
       last = m.index + m[0].length;
@@ -430,11 +417,11 @@ export function decorateCitations(container, scope) {
   return [...indexMap.entries()];
 }
 
-// ---------- 首次冷启动一键综合引导横幅 ----------
+// ---------- 可视化冷启动引导条（用流程节点直观表达 L1 → L2） ----------
 
-export function renderColdStartBanner({ scope, itemCount, synthesizeUrl, reload, onGenerated, compact = false }) {
+export function renderColdStartBanner({ itemCount, synthesizeUrl, reload, onGenerated, compact = false }) {
   if (!itemCount || itemCount <= 0) return null;
-  const btn = h("button", { type: "button", class: "btn small primary mem-coldstart-btn" }, "立即生成");
+  const btn = h("button", { type: "button", class: "btn small primary mem-coldstart-btn" }, icon("spark"), "生成画像");
   btn.onclick = async () => {
     btn.disabled = true;
     btn.textContent = "生成中…";
@@ -443,7 +430,7 @@ export function renderColdStartBanner({ scope, itemCount, synthesizeUrl, reload,
       if (r.error) toast(`综合失败：${r.error}`);
       else if (r.skipped) toast(r.skipped);
       else {
-        toast(`已生成综合记忆文档（v${r.profile?.rev ?? 1}）`);
+        toast(`已生成综合画像 v${r.profile?.rev ?? 1}`);
         onGenerated?.(r.profile);
       }
       await reload();
@@ -451,25 +438,25 @@ export function renderColdStartBanner({ scope, itemCount, synthesizeUrl, reload,
       toast(err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = "立即生成";
+      fill(btn, icon("spark"), "生成画像");
     }
   };
-  const label = scope.type === "channel" ? `#${scope.name} 综合记忆文档` : "长期综合画像（MEMORY.md）";
+
   return h(
     "div",
-    { class: `mem-coldstart-banner${compact ? " is-compact" : ""}` },
-    h("span", { class: "mem-coldstart-icon" }, icon("spark")),
+    { class: `mem-flow-card${compact ? " is-compact" : ""}` },
     h(
       "div",
-      { class: "mem-coldstart-body" },
-      h("div", { class: "mem-coldstart-title" }, `已有 ${itemCount} 条记忆，可一键合成「${label}」`),
-      h("div", { class: "mem-coldstart-desc" }, "将零散条目融合为一份可读 Markdown 文档，支持点击角标追溯原对话、选中文本悬浮纠偏或设为不再提及。"),
+      { class: "mem-flow-steps" },
+      h("span", { class: "mem-flow-node" }, h("b", {}, String(itemCount)), " 条事实"),
+      h("span", { class: "mem-flow-arrow", "aria-hidden": "true" }, "→"),
+      h("span", { class: "mem-flow-node accent" }, icon("spark"), "MEMORY.md"),
     ),
     btn,
   );
 }
 
-// ---------- 主视图：综合记忆文档渲染器 ----------
+// ---------- 版本历史折叠区 ----------
 
 function buildRevisionDetails(ep, profile, reload, lazySection, scope, compact) {
   const loadRevs = async (body) => {
@@ -478,36 +465,40 @@ function buildRevisionDetails(ep, profile, reload, lazySection, scope, compact) 
       const data = await api(ep.profile());
       const revs = data.revisions ?? [];
       if (!revs.length) {
-        fill(body, h("div", { class: "muted" }, "暂无历史版本。"));
+        fill(body, h("div", { class: "mem-empty-inline" }, "暂无历史版本"));
         return;
       }
       fill(
         body,
-        ...revs.map((r) => {
-          const btn = h("button", { type: "button", class: "btn small" }, "恢复");
-          btn.onclick = async () => {
-            btn.disabled = true;
-            try {
-              await api(ep.restoreRev(r.id), { method: "POST" });
-              toast(`已恢复到 v${r.rev}`);
-              await reload();
-            } catch (err) {
-              toast(err.message);
-              btn.disabled = false;
-            }
-          };
-          return h(
-            "div",
-            { class: compact ? "ch-mem-row" : "list-item memory-item" },
-            h(
+        h(
+          "div",
+          { class: "mem-list" },
+          ...revs.map((r) => {
+            const btn = h("button", { type: "button", class: "btn small" }, "恢复");
+            btn.onclick = async () => {
+              btn.disabled = true;
+              try {
+                await api(ep.restoreRev(r.id), { method: "POST" });
+                toast(`已恢复至 v${r.rev}`);
+                await reload();
+              } catch (err) {
+                toast(err.message);
+                btn.disabled = false;
+              }
+            };
+            return h(
               "div",
-              { class: "grow", style: { minWidth: "0" } },
-              h("div", { class: compact ? "mem-rev-title" : "t" }, `v${r.rev}${r.note ? ` · ${r.note}` : ""}`),
-              h("div", { class: compact ? "ch-hint-text" : "s" }, `${ACTORS[r.actor] ?? r.actor} · ${relTime(r.at)} · ${r.content.length} 字`),
-            ),
-            r.rev === profile.rev ? h("span", { class: "status-tag ok" }, "当前") : btn,
-          );
-        }),
+              { class: "mem-row mem-rev-row" },
+              h(
+                "div",
+                { class: "mem-row-main" },
+                h("div", { class: "mem-rev-head" }, h("span", { class: "mem-pill" }, `v${r.rev}`), r.note ? h("span", { class: "mem-rev-note" }, r.note) : null),
+                h("div", { class: "mem-row-meta" }, `${ACTORS[r.actor] ?? r.actor} · ${relTime(r.at)} · ${r.content.length} 字`),
+              ),
+              r.rev === profile.rev ? h("span", { class: "status-tag ok" }, "当前") : btn,
+            );
+          }),
+        ),
       );
     } catch (err) {
       fill(body, h("div", { class: "error-text" }, err.message));
@@ -515,13 +506,13 @@ function buildRevisionDetails(ep, profile, reload, lazySection, scope, compact) 
   };
 
   if (lazySection) {
-    return lazySection(`${scope.type}:${scope.id}:revisions`, "画像版本历史与回滚", loadRevs);
+    return lazySection(`${scope.type}:${scope.id}:revisions`, "版本历史", loadRevs);
   }
   const body = h("div", { class: "memory-more-body" });
   const details = h(
     "details",
     { class: "mem-rev-details" },
-    h("summary", { class: "memory-more" }, "版本历史与回滚"),
+    h("summary", { class: "mem-disclosure-sum" }, h("span", {}, "版本历史"), icon("down")),
     body,
   );
   let loaded = false;
@@ -533,63 +524,71 @@ function buildRevisionDetails(ep, profile, reload, lazySection, scope, compact) 
   return details;
 }
 
-/**
- * 渲染 ChatGPT 风格的综合记忆文档视图（支持设置页宽屏模式与群组抽屉紧凑模式）。
- */
+// ---------- 主视图：综合记忆文档 ----------
+
 export function renderProfileView({ scope, profile: rawProfile, unsynthesizedCount = 0, itemCount = 0, ep, reload, compact = false, lazySection }) {
   ensureGlobalListeners();
   const profile = rawProfile ?? { content: "", rev: 0, updatedAt: 0, sourceItemIds: [] };
-  const titleText = scope.type === "channel" ? (compact ? "群组综合记忆文档" : `#${scope.name} 综合记忆文档`) : "长期综合画像（MEMORY.md）";
 
-  const synthBtn = h(
-    "button",
-    { type: "button", class: `btn small ${profile.content ? "" : "primary"}` },
-    profile.content ? "重新综合" : "立即生成",
-  );
-  synthBtn.onclick = async () => {
-    synthBtn.disabled = true;
-    synthBtn.textContent = "综合中…";
+  const runSynth = async (btn, idleNodes) => {
+    btn.disabled = true;
+    btn.textContent = "综合中…";
     try {
       const r = await api(ep.synthesize(), { method: "POST" });
       if (r.error) toast(`综合失败：${r.error}`);
       else if (r.skipped) toast(r.skipped);
-      else toast(`已更新综合文档（v${r.profile?.rev ?? "?"}）${r.note ? `：${r.note}` : ""}`);
+      else toast(`已更新至 v${r.profile?.rev ?? "?"}`);
       await reload();
     } catch (err) {
       toast(err.message);
     } finally {
-      synthBtn.disabled = false;
-      synthBtn.textContent = profile.content ? "重新综合" : "立即生成";
+      btn.disabled = false;
+      fill(btn, ...idleNodes);
     }
   };
 
+  // 空状态：以可视化节点流程代替长篇介绍
   if (!profile.content) {
+    const genBtn = h("button", { type: "button", class: "btn small primary" }, icon("spark"), "生成综合画像");
+    genBtn.onclick = () => void runSynth(genBtn, [icon("spark"), "生成综合画像"]);
     return h(
       "div",
-      { class: compact ? "mem-profile-compact" : "section mem-profile-section" },
+      { class: compact ? "mem-profile-compact" : "section mem-doc-shell" },
       h(
         "div",
-        { class: "mem-profile-head" },
-        h("div", { class: "mem-profile-title-row" }, h(compact ? "strong" : "h4", {}, titleText)),
-        synthBtn,
-      ),
-      h(
-        "div",
-        { class: "mem-profile-empty" },
-        h("p", {}, itemCount > 0
-          ? `当前已有 ${itemCount} 条底层记忆。点击「立即生成」，AI 会将它们自动整合成一份按主题组织的 Markdown 综合文档，消除过时矛盾并保留可点击的来源角标。`
-          : "综合画像会把零散的记忆条目按主题融合成一份结构化 Markdown 文档，自动消除时间矛盾并附带可点击的来源角标。"),
-        h("p", { class: "muted" }, "生成后可直接在文档中选中任意文字，呼出悬浮栏一键「纠正」或设为「不再提及」。"),
+        { class: "mem-empty-stage" },
+        h(
+          "div",
+          { class: "mem-stage-visual" },
+          h("span", { class: "mem-flow-node" }, h("b", {}, String(itemCount)), " 条事实"),
+          h("span", { class: "mem-flow-arrow", "aria-hidden": "true" }, "→"),
+          h("span", { class: "mem-flow-node accent" }, icon("spark"), "MEMORY.md"),
+          h("span", { class: "mem-flow-arrow", "aria-hidden": "true" }, "→"),
+          h("span", { class: "mem-flow-node" }, icon("edit"), "划词纠偏"),
+        ),
+        genBtn,
       ),
     );
   }
+
+  const synthIdle = [icon("refresh"), compact ? "更新" : "重新综合"];
+  const synthBtn = h(
+    "button",
+    {
+      type: "button",
+      class: `btn small ${unsynthesizedCount > 0 ? "primary" : ""}`,
+      title: unsynthesizedCount > 0 ? `合入 ${unsynthesizedCount} 条新增事实` : "重新综合全部事实",
+    },
+    ...synthIdle,
+  );
+  synthBtn.onclick = () => void runSynth(synthBtn, synthIdle);
 
   const moreBtn = h(
     "button",
     {
       type: "button",
       class: "icon-btn",
-      "aria-label": "更多画像操作",
+      "aria-label": "更多操作",
       onclick: () =>
         showMenu(moreBtn, [
           { label: "重新综合画像", onclick: () => synthBtn.click() },
@@ -599,9 +598,9 @@ export function renderProfileView({ scope, profile: rawProfile, unsynthesizedCou
             danger: true,
             onclick: async () => {
               const sure = await confirmDialog({
-                title: "清空综合记忆文档？",
-                message: "只清空 AI 生成的综合文档，底层记住的事全部保留，对话会自动回退为按条目注入模式。",
-                confirmText: "清空文档",
+                title: "清空综合文档？",
+                message: "仅清空综合文档，底层记忆条目全部保留。",
+                confirmText: "清空",
                 danger: true,
               });
               if (!sure) return;
@@ -626,59 +625,54 @@ export function renderProfileView({ scope, profile: rawProfile, unsynthesizedCou
   const citations = decorateCitations(docBox, scope);
   docRegistry.set(docBox, { scope, ep, reload, docEl: docBox });
 
-  const metaLine = [
-    `v${profile.rev}`,
-    profile.updatedAt ? `更新于 ${relTime(profile.updatedAt)}` : "",
-    unsynthesizedCount > 0 ? `${unsynthesizedCount} 条新事实待合入` : "已同步最新事实",
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  const citeStrip = citations.length
-    ? h(
-        "div",
-        { class: "mem-cite-strip" },
-        h("span", { class: "muted" }, `引用了 ${citations.length} 条事实，点角标可溯源：`),
-        ...citations.map(([id, num]) =>
-          h(
-            "button",
-            { type: "button", class: "mem-cite-chip", onclick: () => openEvidenceDrawer(scope, id) },
-            `[${num}]`,
-          ),
-        ),
-      )
-    : null;
-
-  const revNode = buildRevisionDetails(ep, profile, reload, lazySection, scope, compact);
+  const statusPill = unsynthesizedCount > 0
+    ? h("button", { type: "button", class: "mem-status-pill pending", title: "点击合入最新变动", onclick: () => synthBtn.click() },
+        h("i", { class: "mem-dot pending" }), `+${unsynthesizedCount} 待合入`)
+    : h("span", { class: "mem-status-pill synced" }, h("i", { class: "mem-dot ok" }), "已同步");
 
   const head = h(
     "div",
-    { class: "mem-profile-head" },
+    { class: "mem-doc-bar" },
     h(
       "div",
-      { class: "mem-profile-title-row" },
-      h(compact ? "strong" : "h4", {}, titleText),
-      h("span", { class: "mem-tab-pill" }, `v${profile.rev}`),
-      unsynthesizedCount > 0 ? h("span", { class: "mem-badge kind-preference" }, `+${unsynthesizedCount} 待合入`) : null,
+      { class: "mem-doc-meta" },
+      h("span", { class: "mem-doc-name" }, "MEMORY.md"),
+      h("span", { class: "mem-pill" }, `v${profile.rev}`),
+      statusPill,
+      profile.updatedAt ? h("span", { class: "mem-doc-time" }, relTime(profile.updatedAt)) : null,
     ),
-    h("div", { class: "mem-profile-actions" }, synthBtn, moreBtn),
+    h("div", { class: "mem-doc-actions" }, synthBtn, moreBtn),
   );
 
-  const hint = h(
+  const foot = h(
     "div",
-    { class: "mem-profile-meta" },
-    h("span", {}, metaLine),
-    h("span", { class: "mem-profile-tip" }, "选中文档文字可悬浮纠偏或设为不再提及"),
+    { class: "mem-doc-foot" },
+    citations.length
+      ? h(
+          "div",
+          { class: "mem-cite-strip" },
+          h("span", { class: "mem-foot-label" }, icon("eye"), `${citations.length} 处来源`),
+          ...citations.map(([id, num]) =>
+            h(
+              "button",
+              { type: "button", class: "mem-cite-chip", title: "追溯原对话", onclick: () => openEvidenceDrawer(scope, id) },
+              `${num}`,
+            ),
+          ),
+        )
+      : h("span"),
+    h("span", { class: "mem-foot-cue" }, icon("edit"), "划词纠偏 / 设禁区"),
   );
+
+  const revNode = buildRevisionDetails(ep, profile, reload, lazySection, scope, compact);
 
   if (compact) {
     return h(
       "div",
       { class: "mem-profile-compact" },
       head,
-      hint,
       docBox,
-      citeStrip,
+      foot,
       revNode,
     );
   }
@@ -686,7 +680,7 @@ export function renderProfileView({ scope, profile: rawProfile, unsynthesizedCou
   return h(
     "div",
     { class: "mem-profile-wrap" },
-    h("div", { class: "section mem-profile-section" }, head, hint, docBox, citeStrip),
+    h("div", { class: "section mem-doc-shell" }, head, docBox, foot),
     revNode,
   );
 }

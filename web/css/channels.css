@@ -745,55 +745,20 @@ button.ch-reply-quote:hover {
   border: 1px solid var(--border);
   font-size: 12.5px;
 }
-.ch-mem-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--bg);
-  border: 1px solid var(--border);
+.ch-mem-seg {
+  width: 100%;
 }
-.ch-mem-tab {
+.ch-mem-seg > button {
   flex: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 5px 8px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--fg-soft);
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.ch-mem-tab.active {
-  background: var(--bg-soft);
-  color: var(--fg);
-  font-weight: 600;
+  gap: 4px;
 }
 .ch-mem-items-wrap {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-.ch-inline-row > select.ch-mem-kind {
-  flex: 0 0 auto;
-  width: auto;
-  min-width: 68px;
-}
-.ch-mem-text {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
-}
-.ch-mem-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
 }
 .ch-folder-path {
   overflow: hidden;

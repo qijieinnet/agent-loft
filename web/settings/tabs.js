@@ -21,7 +21,7 @@ const groups = {
   个人: [
     entry("account", "账号与设备", "shield", "账号 登录 退出 改名 改密码 登录设备 下线", security, "accountTab"),
     entry("notifications", "通知", "chat", "系统通知 开启通知 推送 测试通知 已订阅设备 提醒", () => import("./notify.js"), "notifyTab"),
-    entry("memory", "记忆与历史", "clipboard", "记住的事 归档 回收站 摘要 日志", memory, "memoryTab", { tab: "记忆条目" }),
+    entry("memory", "记忆与历史", "clipboard", "记忆库 画像 MEMORY 记住的事 归档 回收站 摘要 日志 溯源", memory, "memoryTab", { tab: "记忆库" }),
     entry("memory-prefs", "记忆偏好", "edit", "关于我 记忆开关 聊天历史 自动整理 自我介绍 整顿", memory, "memoryPrefsTab", { parent: "memory", tab: "记忆偏好" }),
     entry("memory-data", "个人数据导入导出", "clipboard", "导入记忆 导出记忆 导出聊天记录", memory, "memoryDataTab", { parent: "memory", tab: "导入导出" }),
   ],
