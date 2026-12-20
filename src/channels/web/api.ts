@@ -43,14 +43,19 @@ import { builtinAgentDefaults } from "../../core/builtin-agents.js";
 import { appendDirOrder, getBotItemOrder, getDirOrder, getExpertOrder, getSidebarNav, setBotItemOrder, setDirOrder, setSidebarNav, storedTaskTimeZone } from "../../core/ui-prefs.js";
 import {
   addMemoryItem,
+  botScope,
+  channelScope,
   clearMemory,
   countMemoryItems,
+  countScopedMemoryItems,
   exportMemory,
   getMemoryItem,
   importMemory,
   listMemoryItems,
+  listUnsynthesizedItems,
   localDate,
   MEMORY_LIMITS,
+  normalizeKind,
   purgeMemoryItem,
   readMemory,
   readMemoryLog,
@@ -60,8 +65,17 @@ import {
   setMemoryTier,
   undoMemoryChange,
   updateMemoryItem,
+  userScope,
   type CurateSettings,
 } from "../../core/memory.js";
+import { getMemoryItemEvidence } from "../../core/memory-evidence.js";
+import {
+  applyProfileCorrection,
+  clearMemoryProfile,
+  listMemoryProfileRevisions,
+  readMemoryProfile,
+  restoreMemoryProfileRevision,
+} from "../../core/memory-profile.js";
 import { createLinkCode, listLinks, unlink, unlinkUser } from "../../core/feishu-links.js";
 import { getWeixinAccount, patchWeixinAccount, removeWeixinAccount, weixinKey } from "../../core/weixin-accounts.js";
 import { purgeConversationData, purgeUserData } from "../../core/personal.js";
@@ -70,7 +84,7 @@ import { backupNow, backupStatus, resolveLocalBackupFile, syncBackupsNow } from 
 import { mergeBackupConfigPatch, parseBackupTarget, pruneBackupSyncState, publicBackupConfig } from "../../core/backup-config.js";
 import { testBackupTarget } from "../../core/backup-remote.js";
 import { countSummaries, deleteSummary, exportSummaries, listSummaries, purgeSummaries, readSummary, upsertSummary, type MemorySummary } from "../../core/memory-summaries.js";
-import { consolidateNow, curateNow, pendingCount } from "../../core/memory-curator.js";
+import { consolidateNow, curateNow, pendingCount, pickDriver, synthesizeProfileNow } from "../../core/memory-curator.js";
 import { listAllowlist, setAllowlist } from "../../agents/claude/permissions.js";
 import { isPermissionLevel, type PermissionLevel } from "../../core/permission.js";
 import { agentAvailability, agentHealth, invalidateHealth } from "../../agents/health.js";
@@ -126,8 +140,8 @@ import { handleTasksApi } from "./tasks-api.js";
 import { clearConversationToolAllows, listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { handleBotsApi, handleBotWebhook, listBotSummariesForUser } from "./bots-api.js";
 import { handleBotChannelsApi, listChannelSummariesForUser } from "./bot-channels-api.js";
-import { canAccessBotChannel } from "../../core/bot-channels.js";
-import { getBot } from "../../core/bots.js";
+import { canAccessBotChannel, listBotChannelsForUser } from "../../core/bot-channels.js";
+import { getBot, listBotsForUser } from "../../core/bots.js";
 import { handleMemosApi } from "./memos-api.js";
 import { handleLibraryApi } from "./library-api.js";
 import { attachToConversation, canSeeFile, deleteConversationFiles, getLibraryFile } from "../../core/library.js";
@@ -2083,11 +2097,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   // ----- 我的记忆：每个人只能看、改自己的 -----
   if (p === "/api/account/memory" && method === "GET") {
     const meta = readMeta(user.id);
+    const scope = userScope(user.id);
+    const profile = readMemoryProfile(scope);
     sendJson(res, 200, {
       ...readMemory(user.id),
       limits: MEMORY_LIMITS,
       counts: countMemoryItems(user.id),
       summaries: countSummaries(user.id),
+      profile,
+      unsynthesizedCount: listUnsynthesizedItems(scope).length,
       // 等着整理的对话有几段、上次整理和全局整顿的结果（设置页显示）
       pending: pendingCount(user.id),
       ...(meta.lastCuration ? { lastCuration: meta.lastCuration } : {}),
@@ -2098,6 +2116,104 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       // 备份是整个数据库的，只给管理员看
       ...(isAdmin(user) ? { backup: backupStatus() } : {}),
     });
+    return;
+  }
+  if (p === "/api/account/memory/scopes" && method === "GET") {
+    const userCounts = countMemoryItems(user.id);
+    const userProfile = readMemoryProfile(userScope(user.id));
+    const bots = listBotsForUser(user.id).map(({ bot, membership }) => {
+      const memOwner = bot.sharedConvKey ? bot.owner : user.id;
+      const counts = countScopedMemoryItems(botScope(memOwner, bot.id));
+      return {
+        id: bot.id,
+        name: bot.name,
+        shared: !!bot.sharedConvKey,
+        isOwner: membership.role === "owner",
+        counts,
+      };
+    });
+    const channels = listBotChannelsForUser(user.id).map(({ channel, membership }) => {
+      const sc = channelScope(channel.owner, channel.id);
+      const counts = countScopedMemoryItems(sc);
+      const prof = readMemoryProfile(sc);
+      return {
+        id: channel.id,
+        name: channel.name,
+        icon: channel.icon,
+        isolated: channel.isolated,
+        isOwner: membership.role === "owner",
+        counts,
+        profileRev: prof.rev,
+        profileUpdatedAt: prof.updatedAt,
+      };
+    });
+    sendJson(res, 200, {
+      user: { id: user.id, name: user.name, counts: userCounts, profileRev: userProfile.rev, profileUpdatedAt: userProfile.updatedAt },
+      bots,
+      channels,
+    });
+    return;
+  }
+  if (p === "/api/account/memory/profile" && method === "GET") {
+    const scope = userScope(user.id);
+    sendJson(res, 200, {
+      profile: readMemoryProfile(scope),
+      revisions: listMemoryProfileRevisions(scope, 15),
+      unsynthesizedCount: listUnsynthesizedItems(scope).length,
+    });
+    return;
+  }
+  if (p === "/api/account/memory/profile/synthesize" && method === "POST") {
+    const outcome = await synthesizeProfileNow(user.id);
+    sendJson(res, 200, {
+      ...outcome,
+      revisions: listMemoryProfileRevisions(userScope(user.id), 15),
+    });
+    return;
+  }
+  if (p === "/api/account/memory/profile/correct" && method === "POST") {
+    const body = await readJsonBody<{ mode?: unknown; selectedText?: unknown; correction?: unknown; citedItemIds?: unknown; recompile?: unknown }>(req);
+    const mode = body.mode === "forbid" ? "forbid" : "correct";
+    const memory = readMemory(user.id);
+    const driver = body.recompile === false ? undefined : pickDriver(user.id, memory.curate);
+    const model = memory.curate.consolidateModel || memory.curate.model || undefined;
+    try {
+      const result = await applyProfileCorrection(userScope(user.id), {
+        mode,
+        selectedText: String(body.selectedText ?? ""),
+        ...(typeof body.correction === "string" ? { correction: body.correction } : {}),
+        ...(Array.isArray(body.citedItemIds) ? { citedItemIds: body.citedItemIds.map(String) } : {}),
+        ...(driver ? { driver } : {}),
+        ...(model ? { model } : {}),
+        about: memory.about,
+      });
+      hub.memoryChanged(user.id);
+      sendJson(res, 200, {
+        ...result,
+        revisions: listMemoryProfileRevisions(userScope(user.id), 15),
+      });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  {
+    const m = /^\/api\/account\/memory\/profile\/revisions\/(\d+)\/restore$/.exec(p);
+    if (m && method === "POST") {
+      try {
+        const profile = restoreMemoryProfileRevision(userScope(user.id), Number(m[1]), "user");
+        hub.memoryChanged(user.id);
+        sendJson(res, 200, { profile, revisions: listMemoryProfileRevisions(userScope(user.id), 15) });
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+  }
+  if (p === "/api/account/memory/profile" && method === "DELETE") {
+    clearMemoryProfile(userScope(user.id));
+    hub.memoryChanged(user.id);
+    sendJson(res, 200, { ok: true, profile: readMemoryProfile(userScope(user.id)), revisions: [] });
     return;
   }
   if (p === "/api/system/backup" && method === "GET") {
@@ -2326,22 +2442,47 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     return;
   }
   if (p === "/api/account/memory/items" && method === "POST") {
-    const body = await readJsonBody<{ text?: string }>(req);
-    sendJson(res, 200, memoryOp(user.id, () => addMemoryItem(user.id, String(body.text ?? ""), "user")));
+    const body = await readJsonBody<{ text?: string; kind?: string; tier?: string }>(req);
+    const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
+    const tier = body.tier === "core" || body.tier === "active" ? body.tier : undefined;
+    sendJson(
+      res,
+      200,
+      memoryOp(user.id, () =>
+        addMemoryItem(user.id, String(body.text ?? ""), "user", {
+          ...(kind ? { kind } : {}),
+          ...(tier ? { tier } : {}),
+        }),
+      ),
+    );
     return;
   }
   {
+    const evMatch = /^\/api\/account\/memory\/items\/(m_[a-f0-9]+)\/evidence$/.exec(p);
+    if (evMatch && method === "GET") {
+      const detail = getMemoryItemEvidence(userScope(user.id), evMatch[1]!);
+      if (!detail) throw new HttpError(404, "这条记忆不存在");
+      sendJson(res, 200, detail);
+      return;
+    }
     const m = /^\/api\/account\/memory\/items\/(m_[a-f0-9]+)$/.exec(p);
     if (m && method === "PATCH") {
-      const body = await readJsonBody<{ text?: string; tier?: string }>(req);
+      const body = await readJsonBody<{ text?: string; tier?: string; kind?: string }>(req);
       const tier = body.tier === "core" || body.tier === "active" || body.tier === "archive" ? body.tier : undefined;
       if (body.tier !== undefined && !tier) throw new HttpError(400, "tier 只能是 core、active 或 archive");
+      const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
       sendJson(
         res,
         200,
         memoryOp(user.id, () => {
           if (tier) setMemoryTier(user.id, m[1]!, tier);
-          return typeof body.text === "string" ? updateMemoryItem(user.id, m[1]!, body.text) : getMemoryItem(user.id, m[1]!);
+          if (typeof body.text === "string" || kind) {
+            const cur = getMemoryItem(user.id, m[1]!);
+            return updateMemoryItem(user.id, m[1]!, typeof body.text === "string" ? body.text : (cur?.text ?? ""), {
+              ...(kind ? { kind } : {}),
+            });
+          }
+          return getMemoryItem(user.id, m[1]!);
         }),
       );
       return;

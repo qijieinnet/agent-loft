@@ -36,19 +36,28 @@ import {
 import {
   addMemoryEntry,
   agentChangesSince,
+  channelScope,
   isProtected,
   localDate,
   looksSecret,
   maintainMemory,
   MEMORY_LIMITS,
+  mergeItemEvidence,
   readMemory,
   removeMemoryItem,
   setMemoryTier,
   updateMemoryItem,
+  userScope,
   type CurateSettings,
   type MemoryItem,
   type UserMemory,
 } from "./memory.js";
+import {
+  readMemoryProfile,
+  synthesizeMemoryProfile,
+  type SynthesizeOutcome,
+} from "./memory-profile.js";
+import { botChannelEvents, getBotChannel } from "./bot-channels.js";
 import { parseDay } from "./memory-dates.js";
 import {
   convSummariesOfMonth,
@@ -932,6 +941,7 @@ export function applyConsolidation(userId: string, raw: unknown, snapshot?: Map<
       continue;
     }
     touched.add(keep.id);
+    mergeItemEvidence(userId, keep.id, drops);
     let dropped = 0;
     for (const dropId of drops) {
       if (removeMemoryItem(userId, dropId, { actor: "auto", note: formatNote(`整顿合并入 ${keep.id}`, m.reason) })) {
@@ -1104,12 +1114,131 @@ const seenChanges = new Map<string, number>();
 
 function refreshOtherSessions(userId: string): void {
   const before = seenChanges.get(userId);
-  const { maxId } = agentChangesSince(userId, before ?? Number.MAX_SAFE_INTEGER);
+  const { maxId, convs, bots, channels } = agentChangesSince(userId, before ?? Number.MAX_SAFE_INTEGER);
   seenChanges.set(userId, maxId);
   // 第一次只记进度：启动时会话都是刚拉起的
   if (before === undefined || maxId <= before) return;
-  const changes = agentChangesSince(userId, before);
-  if (changes.convs.size > 0) hub.memoryChanged(userId, { except: changes.convs });
+  if (convs.size > 0) hub.memoryChanged(userId, { except: convs });
+  for (const botId of bots) hub.botMemoryChanged(botId);
+  for (const chId of channels) botChannelEvents.emit("contextChanged", chId);
+}
+
+/** 定时自动综合个人与群组 L2 综合画像（Dreaming）：仅对已启用综合文档的作用域每日增量刷新，避免未启用时偷跑额度或清空后被悄悄重建 */
+async function maybeSynthesizeProfiles(userId: string, now: number, driver?: AgentDriver): Promise<void> {
+  const memory = readMemory(userId);
+  const c = memory.curate;
+  if (!memory.enabled || c.when === "off" || c.when === "manual") return;
+  const today = localDate(now);
+  if (readMeta(userId).lastProfileSynthDay === today) return;
+
+  const userSc = userScope(userId);
+  const hasUserProfile = !!readMemoryProfile(userSc).content.trim();
+  const channels = sql("SELECT id, name, instructions FROM bot_channels WHERE owner = ? AND archived_at IS NULL").all(userId) as {
+    id: string;
+    name: string;
+    instructions: string;
+  }[];
+  const activeChannels = channels.filter((ch) => !!readMemoryProfile(channelScope(userId, ch.id)).content.trim());
+  if (!hasUserProfile && activeChannels.length === 0) return;
+
+  const chosen = driver ?? pickDriver(userId, c);
+  if (!chosen) return;
+  patchMeta(userId, { lastProfileSynthDay: today });
+  const model = c.consolidateModel || c.model || undefined;
+  const recentMonths = listSummaries(userId, { kind: "month", limit: 2 });
+
+  if (hasUserProfile) {
+    try {
+      const userRes = await synthesizeMemoryProfile(userSc, {
+        driver: chosen,
+        ...(model ? { model } : {}),
+        about: memory.about,
+        recentMonths,
+        now,
+      });
+      if (userRes.updated) {
+        hub.memoryChanged(userId);
+        console.log(`[记忆] ${userId}：个人长期画像已综合更新（v${userRes.profile.rev}）`);
+      }
+    } catch (err) {
+      console.warn(`[记忆] 自动综合 ${userId} 个人画像失败:`, err instanceof Error ? err.message : err);
+    }
+  }
+  for (const ch of activeChannels) {
+    try {
+      const chRes = await synthesizeMemoryProfile(channelScope(userId, ch.id), {
+        driver: chosen,
+        ...(model ? { model } : {}),
+        channelName: ch.name,
+        channelInstructions: ch.instructions,
+        now,
+      });
+      if (chRes.updated) {
+        botChannelEvents.emit("contextChanged", ch.id);
+        console.log(`[记忆] 群组 #${ch.name}：综合记忆文档已更新（v${chRes.profile.rev}）`);
+      }
+    } catch (err) {
+      console.warn(`[记忆] 自动综合群组 #${ch.name} 画像失败:`, err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+/** 用户手动触发「立即综合个人画像」 */
+export function synthesizeProfileNow(userId: string, opts: { driver?: AgentDriver; now?: number } = {}): Promise<SynthesizeOutcome> {
+  return exclusive(async () => {
+    const memory = readMemory(userId);
+    const scope = userScope(userId);
+    if (!memory.enabled) {
+      return { updated: false, error: "记忆已关闭", profile: readMemoryProfile(scope), itemCount: memory.items.length };
+    }
+    const driver = opts.driver ?? pickDriver(userId, memory.curate);
+    if (!driver) {
+      return { updated: false, error: "当前没有可用的 AI 引擎执行综合", profile: readMemoryProfile(scope), itemCount: memory.items.length };
+    }
+    const model = memory.curate.consolidateModel || memory.curate.model || undefined;
+    const recentMonths = listSummaries(userId, { kind: "month", limit: 2 });
+    const res = await synthesizeMemoryProfile(scope, {
+      driver,
+      ...(model ? { model } : {}),
+      about: memory.about,
+      recentMonths,
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+      force: true,
+      actor: "user",
+    });
+    if (res.updated) hub.memoryChanged(userId);
+    return res;
+  });
+}
+
+/** 用户手动触发「立即综合群组记忆文档」 */
+export function synthesizeChannelProfileNow(
+  userId: string,
+  channelId: string,
+  opts: { driver?: AgentDriver; now?: number } = {},
+): Promise<SynthesizeOutcome> {
+  return exclusive(async () => {
+    const ch = getBotChannel(channelId);
+    if (!ch || ch.archivedAt) throw new Error("群组不存在或已归档");
+    const scope = channelScope(ch.owner, ch.id);
+    const memory = readMemory(userId);
+    const driver = opts.driver ?? pickDriver(userId, memory.curate);
+    if (!driver) {
+      return { updated: false, error: "当前没有可用的 AI 引擎执行综合", profile: readMemoryProfile(scope), itemCount: 0 };
+    }
+    const model = memory.curate.consolidateModel || memory.curate.model || undefined;
+    const res = await synthesizeMemoryProfile(scope, {
+      driver,
+      ...(model ? { model } : {}),
+      channelName: ch.name,
+      channelInstructions: ch.instructions,
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+      force: true,
+      actor: "user",
+    });
+    if (res.updated) botChannelEvents.emit("contextChanged", ch.id);
+    return res;
+  });
 }
 
 /** 同一时间只整理一件事：定时的和用户点的「现在整理」不能撞在一起，同一段对话整理两次 */
@@ -1152,6 +1281,7 @@ export function sweepOnce(opts: { now?: number; driver?: AgentDriver } = {}): Pr
           await curateBatch(user.id, collect(user.id, c.idleMinutes * 60_000, now), { notify: true, separately: true, now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
           await maybeConsolidate(user.id, now, opts.driver, opts.now !== undefined);
+          await maybeSynthesizeProfiles(user.id, now, opts.driver);
         } else if (c.when === "daily") {
           const today = localDate(now);
           if (new Date(now).getHours() < c.dailyHour) continue;
@@ -1162,6 +1292,7 @@ export function sweepOnce(opts: { now?: number; driver?: AgentDriver } = {}): Pr
           await curateBatch(user.id, collect(user.id, SETTLE_MS, now), { now, ...(opts.driver ? { driver: opts.driver } : {}) });
           await maybeRollup(user.id, now);
           await maybeConsolidate(user.id, now, opts.driver, opts.now !== undefined);
+          await maybeSynthesizeProfiles(user.id, now, opts.driver);
         }
       } catch (err) {
         console.error(`[记忆] 整理 ${user.id} 出错:`, err);

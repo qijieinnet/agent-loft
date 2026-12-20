@@ -168,6 +168,8 @@ const TASK_TOOLS = new Set([
   "channel_reply",
   "channel_memories",
   "channel_remember",
+  "channel_update_memory",
+  "channel_search_memory",
   "channel_forget_memory",
   "channel_read_notebook",
   "channel_update_notebook",

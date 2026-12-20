@@ -38,6 +38,8 @@ import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { draftIndicator, drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
 import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow, syncAutoSizeTextareas } from "./settings-sheet.js";
+import { openEvidenceDrawer } from "../settings/memory-evidence.js";
+import { closeProfileSelection, renderColdStartBanner, renderProfileView } from "../settings/memory-profile-view.js";
 
 let showArchived = false;
 
@@ -51,6 +53,7 @@ const C = {
   token: 0,
   drawerOpen: false,
   drawerTab: "settings",
+  drawerMemTab: null,
   replyTo: null,
   selectedBots: new Set(),
   uploads: [],
@@ -470,6 +473,7 @@ function cleanupChannelDom() {
   clearTimeout(reconcileTimer);
   reconcileTimer = 0;
   closeSelectionActions();
+  closeProfileSelection();
   saveChannelDraft();
   drafts.flush();
   cancelVoice();
@@ -564,6 +568,7 @@ export async function openChannel(channelId) {
   S.items = [];
   S.turnAi = null;
   C.id = channelId;
+  C.drawerMemTab = null;
   C.follow = true;
   C.pinMessageId = null;
   C.pinNext = false;
@@ -1029,6 +1034,7 @@ function renderChannelTopbarExtra() {
 
 export function toggleChannelDrawer(open, tab) {
   return leaveSheet(C.drawerHostEl, () => {
+    closeProfileSelection();
     const previous = C.drawerOpen && C.drawerTab;
     C.drawerOpen = open ?? !C.drawerOpen;
     C.drawerTab = tab || "settings";
@@ -2396,12 +2402,184 @@ function renderDrawerBots() {
   return nodes;
 }
 
+const CH_MEM_KIND_LABELS = { fact: "事实", preference: "偏好", constraint: "禁区" };
+
 function renderDrawerMemory() {
   const ch = C.detail.channel;
   const nb = C.detail.notebook ?? { content: "", rev: 1 };
   const memories = C.detail.memories ?? [];
-  const nbIn = h("textarea", { style: "min-height:130px", placeholder: "记录项目约定、进展、接口地址或待办，群组内所有 Bot 实时可见…" }, nb.content);
-  const memIn = h("input", { type: "text", placeholder: "添加一条群组专属记忆…" });
+  const profile = C.detail.memoryProfile;
+  const unsynthesizedCount = C.detail.memoryUnsynthesizedCount ?? 0;
+  const scope = { type: "channel", id: ch.id, name: ch.name, isOwner: ch.isOwner };
+  const base = `/api/channels/${encodeURIComponent(ch.id)}`;
+  const ep = {
+    profile: () => `${base}/memory-profile`,
+    synthesize: () => `${base}/memory-profile/synthesize`,
+    correct: () => `${base}/memory-profile/correct`,
+    restoreRev: (revId) => `${base}/memory-profile/revisions/${revId}/restore`,
+    clearProfile: () => `${base}/memory-profile`,
+  };
+
+  const reloadChannelMemory = async () => {
+    const res = await api(`${base}/memories?view=live`);
+    if (C.id !== ch.id || !C.detail) return;
+    C.detail.memories = res.memories ?? [];
+    C.detail.memoryCounts = res.counts ?? C.detail.memoryCounts;
+    C.detail.memoryProfile = res.profile;
+    C.detail.memoryUnsynthesizedCount = res.unsynthesizedCount ?? 0;
+    renderChannelDrawer();
+  };
+
+  const activeTab = C.drawerMemTab ?? (profile?.content ? "profile" : "items");
+  const nbIn = h("textarea", { style: "min-height:108px", placeholder: "记录项目约定、进展、接口地址或待办，群组内所有 Bot 实时可见…" }, nb.content);
+
+  const memTabs = h(
+    "div",
+    { class: "ch-mem-tabs", role: "tablist" },
+    h(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(activeTab === "profile"),
+        class: `ch-mem-tab ${activeTab === "profile" ? "active" : ""}`,
+        onclick: () => {
+          closeProfileSelection();
+          C.drawerMemTab = "profile";
+          renderChannelDrawer();
+        },
+      },
+      "综合文档",
+      profile?.rev ? h("span", { class: "mem-tab-pill" }, `v${profile.rev}`) : null,
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(activeTab === "items"),
+        class: `ch-mem-tab ${activeTab === "items" ? "active" : ""}`,
+        onclick: () => {
+          closeProfileSelection();
+          C.drawerMemTab = "items";
+          renderChannelDrawer();
+        },
+      },
+      `条目（${memories.length}）`,
+    ),
+  );
+
+  let memBody;
+  if (activeTab === "profile") {
+    memBody = renderProfileView({
+      scope,
+      profile,
+      unsynthesizedCount,
+      itemCount: memories.length,
+      ep,
+      reload: reloadChannelMemory,
+      compact: true,
+    });
+  } else {
+    const kindSel = h(
+      "select",
+      { class: "ch-mem-kind", "aria-label": "记忆类型" },
+      h("option", { value: "fact" }, "事实"),
+      h("option", { value: "preference" }, "偏好"),
+      h("option", { value: "constraint" }, "禁区"),
+    );
+    const memIn = h("input", { type: "text", placeholder: "添加一条群组专属记忆…" });
+    const addBtn = h("button", { type: "button", class: "btn small" }, "添加");
+    const submitAdd = async () => {
+      const text = memIn.value.trim();
+      if (!text) return;
+      addBtn.disabled = true;
+      try {
+        await api(`${base}/memories`, {
+          method: "POST",
+          body: { text, kind: kindSel.value },
+        });
+        memIn.value = "";
+        kindSel.value = "fact";
+        await reloadChannelMemory();
+        toast("已添加群组记忆");
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        addBtn.disabled = false;
+      }
+    };
+    addBtn.onclick = submitAdd;
+    memIn.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.isComposing) void submitAdd();
+    };
+
+    const coldStart =
+      !profile?.content && memories.length > 0
+        ? renderColdStartBanner({
+            scope,
+            itemCount: memories.length,
+            synthesizeUrl: ep.synthesize(),
+            reload: reloadChannelMemory,
+            onGenerated: () => {
+              C.drawerMemTab = "profile";
+            },
+            compact: true,
+          })
+        : null;
+
+    memBody = h(
+      "div",
+      { class: "ch-mem-items-wrap" },
+      coldStart,
+      h("div", { class: "ch-inline-row" }, kindSel, memIn, addBtn),
+      memories.length
+        ? h(
+            "div",
+            { style: "display:flex;flex-direction:column;gap:6px" },
+            ...memories.map((m) => {
+              const kind = m.kind ?? "fact";
+              const kindBadge = kind !== "fact" ? h("span", { class: `mem-badge kind-${kind}` }, CH_MEM_KIND_LABELS[kind] ?? kind) : null;
+              return h(
+                "div",
+                { class: "ch-mem-row" },
+                h("div", { class: "ch-mem-text" }, kindBadge, m.text),
+                h(
+                  "div",
+                  { class: "ch-mem-row-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn ghost small",
+                      title: "查看原对话来源与修改演化史",
+                      onclick: () => openEvidenceDrawer(scope, m.id),
+                    },
+                    "溯源",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "btn ghost small",
+                      onclick: async () => {
+                        try {
+                          await api(`${base}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+                          await reloadChannelMemory();
+                        } catch (err) {
+                          toast(err.message);
+                        }
+                      },
+                    },
+                    "删",
+                  ),
+                ),
+              );
+            }),
+          )
+        : h("div", { class: "ch-hint-text" }, "还没有群组记忆。Bot 也可以通过 channel_remember 自动保存。"),
+    );
+  }
 
   return [
     h(
@@ -2416,7 +2594,7 @@ function renderDrawerMemory() {
           class: "btn primary small",
           onclick: async () => {
             try {
-              const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/notebook`, {
+              const res = await api(`${base}/notebook`, {
                 method: "PUT",
                 body: { content: nbIn.value },
               });
@@ -2437,67 +2615,11 @@ function renderDrawerMemory() {
       h(
         "div",
         { class: "ch-card-row" },
-        h("strong", { style: "font-size:13px" }, `群组记忆（${memories.length}）`),
+        h("strong", { style: "font-size:13px" }, "群组长期记忆"),
         h("span", { class: "ch-tag" }, ch.isolated ? "已隔离" : "共享"),
       ),
-      h(
-        "div",
-        { class: "ch-inline-row" },
-        memIn,
-        h(
-          "button",
-          {
-            type: "button",
-            class: "btn small",
-            onclick: async () => {
-              const text = memIn.value.trim();
-              if (!text) return;
-              try {
-                const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/memories`, {
-                  method: "POST",
-                  body: { text },
-                });
-                C.detail.memories = res.memories;
-                renderChannelDrawer();
-                toast("已添加群组记忆");
-              } catch (err) {
-                toast(err.message);
-              }
-            },
-          },
-          "添加",
-        ),
-      ),
-      memories.length
-        ? h(
-            "div",
-            { style: "display:flex;flex-direction:column;gap:6px" },
-            ...memories.map((m) =>
-              h(
-                "div",
-                { class: "ch-mem-row" },
-                h("span", {}, m.text),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "btn ghost small",
-                    onclick: async () => {
-                      try {
-                        const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
-                        C.detail.memories = res.memories;
-                        renderChannelDrawer();
-                      } catch (err) {
-                        toast(err.message);
-                      }
-                    },
-                  },
-                  "删",
-                ),
-              ),
-            ),
-          )
-        : h("div", { class: "ch-hint-text" }, "还没有群组记忆。Bot 也可以通过 channel_remember 自动保存。"),
+      memTabs,
+      memBody,
     ),
   ];
 }

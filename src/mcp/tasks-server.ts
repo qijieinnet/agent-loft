@@ -490,17 +490,20 @@ const CHANNEL_TOOLS = [
   },
   {
     name: "channel_memories",
-    description: "列出当前群组已保存的全部专属记忆（含 memoryId）。",
+    description: "列出当前群组已保存的全部专属记忆（含 memoryId、分层与类型）。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { title: "查看群组记忆", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "channel_remember",
-    description: "保存一条专属于当前群组的长期记忆（项目规范、仓库路径、接口约定等），本群组所有成员可见。",
+    description: "保存一条专属于当前群组的长期记忆（项目规范、仓库路径、接口约定或禁区等），本群组所有成员可见。",
     inputSchema: {
       type: "object",
       properties: {
         text: { type: "string", description: "要记住的精简事实（最多 500 字）" },
+        core: { type: "boolean", description: "是否为长期核心约定（核心条目优先常驻群组上下文）" },
+        kind: { type: "string", enum: ["fact", "preference", "constraint"], description: "语义类型：fact 事实（默认）、preference 偏好/规范、constraint 禁区约束" },
+        valid_until: { type: "string", description: "可选到期日期（YYYY-MM 或 YYYY-MM-DD），到期后自动归档" },
       },
       required: ["text"],
       additionalProperties: false,
@@ -508,8 +511,39 @@ const CHANNEL_TOOLS = [
     annotations: { title: "写入群组记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "channel_update_memory",
+    description: "更新当前群组中已有的一条专属记忆（旧内容会自动留在改动历史中供检索与撤销）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        memory_id: { type: "string", description: "群组记忆 ID（cmem_ 开头）" },
+        text: { type: "string", description: "更新后的精简内容（最多 500 字）" },
+        core: { type: "boolean", description: "可选：设为 true 提升为核心记忆，false 设为活跃记忆" },
+        kind: { type: "string", enum: ["fact", "preference", "constraint"], description: "可选：调整语义类型" },
+        valid_until: { type: "string", description: "可选到期日期（YYYY-MM 或 YYYY-MM-DD）" },
+      },
+      required: ["memory_id", "text"],
+      additionalProperties: false,
+    },
+    annotations: { title: "更新群组记忆", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "channel_search_memory",
+    description: "按关键词检索当前群组的全部专属记忆（包括未注入系统提示的、已归档的以及历史改写前的旧内容）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "搜索关键词，多个词用空格分隔" },
+        limit: { type: "number", description: "最多返回几条（默认 10，最多 30）" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: { title: "搜索群组记忆", readOnlyHint: true, openWorldHint: false },
+  },
+  {
     name: "channel_forget_memory",
-    description: "删除当前群组中过时或错误的某条专属记忆。",
+    description: "删除当前群组中过时或错误的某条专属记忆（软删除进回收站，可撤销或恢复）。",
     inputSchema: {
       type: "object",
       properties: {

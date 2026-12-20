@@ -6,14 +6,24 @@ import { agentCatalog } from "../views/topbar.js";
 import { expertChoices } from "../views/experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
 import { field, loadError, markClean, markDirty, saveButton } from "./common.js";
+import { openEvidenceDrawer } from "./memory-evidence.js";
+import { closeProfileSelection, renderColdStartBanner, renderProfileView } from "./memory-profile-view.js";
 
-// ---------- 记忆（每个人自己的） ----------
+// ---------- 记忆工作台（支持个人 / 群组 / Bot 多视角 + 综合画像 / 事实台账双视图 + 溯源与划词纠偏） ----------
 
 /** 列表一次先显示这么多条 */
 const PAGE = 50;
 
-/** 筛选词和显示了多少条：改了东西页面会刷新，刷新后还是原样 */
-const listState = { filter: "", shown: PAGE };
+/** 筛选词、类型和显示条数：刷新后保留 */
+const listState = { filter: "", kind: "all", shown: PAGE };
+
+/** 当前工作台视角与视图模式 */
+const viewState = {
+  scope: { type: "user", id: "me", name: "个人记忆" },
+  mode: null, // null 表示按是否已有画像自动决定；用户切换后记住 "profile" | "items"
+};
+
+const KIND_LABELS = { fact: "事实", preference: "偏好", constraint: "禁区" };
 
 function dayText(ts) {
   const d = new Date(ts);
@@ -38,34 +48,98 @@ function lazySection(key, title, load) {
   return h("div", { class: "section" }, details);
 }
 
+/** 根据当前作用域构造对应 REST 路径 */
+function scopeApi(scope) {
+  if (scope.type === "channel") {
+    const base = `/api/channels/${encodeURIComponent(scope.id)}`;
+    return {
+      supportsProfile: true,
+      listView: (view) => `${base}/memories?view=${view}`,
+      addItem: () => `${base}/memories`,
+      patchItem: (id) => `${base}/memories/${encodeURIComponent(id)}`,
+      deleteItem: (id) => `${base}/memories/${encodeURIComponent(id)}`,
+      restoreItem: (id) => `${base}/memories/${encodeURIComponent(id)}/restore`,
+      clearAll: () => `${base}/memories`,
+      log: (before) => `${base}/memories/log${before ? `?before=${before}` : ""}`,
+      undoLog: (logId) => `${base}/memories/log/${logId}/undo`,
+      profile: () => `${base}/memory-profile`,
+      synthesize: () => `${base}/memory-profile/synthesize`,
+      correct: () => `${base}/memory-profile/correct`,
+      restoreRev: (revId) => `${base}/memory-profile/revisions/${revId}/restore`,
+      clearProfile: () => `${base}/memory-profile`,
+      canPurge: false,
+      extractList: (res) => res.memories ?? [],
+    };
+  }
+  if (scope.type === "bot") {
+    const base = `/api/bots/${encodeURIComponent(scope.id)}`;
+    return {
+      supportsProfile: false,
+      listView: (view) => `${base}/memories?view=${view}`,
+      addItem: () => `${base}/memories`,
+      patchItem: (id) => `${base}/memories/${encodeURIComponent(id)}`,
+      deleteItem: (id) => `${base}/memories/${encodeURIComponent(id)}`,
+      restoreItem: (id) => `${base}/memories/${encodeURIComponent(id)}/restore`,
+      clearAll: null,
+      log: (before) => `${base}/memories/log${before ? `?before=${before}` : ""}`,
+      undoLog: (logId) => `${base}/memories/log/${logId}/undo`,
+      canPurge: false,
+      extractList: (res) => res.items ?? [],
+    };
+  }
+  return {
+    supportsProfile: true,
+    listView: (view) => `/api/account/memory/items?view=${view}`,
+    addItem: () => "/api/account/memory/items",
+    patchItem: (id) => `/api/account/memory/items/${encodeURIComponent(id)}`,
+    deleteItem: (id, purge) => `/api/account/memory/items/${encodeURIComponent(id)}${purge ? "?purge=1" : ""}`,
+    restoreItem: (id) => `/api/account/memory/items/${encodeURIComponent(id)}/restore`,
+    clearAll: () => "/api/account/memory",
+    log: (before) => `/api/account/memory/log${before ? `?before=${before}` : ""}`,
+    undoLog: (logId) => `/api/account/memory/log/${logId}/undo`,
+    profile: () => "/api/account/memory/profile",
+    synthesize: () => "/api/account/memory/profile/synthesize",
+    correct: () => "/api/account/memory/profile/correct",
+    restoreRev: (revId) => `/api/account/memory/profile/revisions/${revId}/restore`,
+    clearProfile: () => "/api/account/memory/profile",
+    canPurge: true,
+    extractList: (res) => res.items ?? [],
+  };
+}
+
 /** 归档和回收站：点开才读 */
-function otherItemsSection(title, view, count, hint, reload, run) {
-  return lazySection(view, `${title}（${count}）`, async (body) => {
+function otherItemsSection(scope, title, view, count, hint, reload, run) {
+  const ep = scopeApi(scope);
+  return lazySection(`${scope.type}:${scope.id}:${view}`, `${title}（${count}）`, async (body) => {
     fill(body, h("span", { class: "spinner" }));
     let items;
     try {
-      items = (await api(`/api/account/memory/items?view=${view}`)).items;
+      const res = await api(ep.listView(view));
+      items = ep.extractList(res);
     } catch (err) {
       fill(body, h("div", { class: "error-text" }, err.message));
       return;
     }
     const row = (it) => {
       const restore = h("button", { class: "btn small" }, "恢复");
-      const buttons = [restore];
+      const evBtn = h("button", { class: "btn small", onclick: () => openEvidenceDrawer(scope, it.id) }, "溯源");
+      const buttons = [evBtn, restore];
       if (view === "archive") {
-        restore.onclick = run(restore, () => api(`/api/account/memory/items/${it.id}`, { method: "PATCH", body: { tier: "active" } }));
+        restore.onclick = run(restore, () => api(ep.patchItem(it.id), { method: "PATCH", body: { tier: "active" } }));
         const del = h("button", { class: "btn small danger" }, "删除");
-        del.onclick = run(del, () => api(`/api/account/memory/items/${it.id}`, { method: "DELETE" }));
+        del.onclick = run(del, () => api(ep.deleteItem(it.id, false), { method: "DELETE" }));
         buttons.push(del);
       } else {
-        restore.onclick = run(restore, () => api(`/api/account/memory/items/${it.id}/restore`, { method: "POST" }));
-        const purge = h("button", { class: "btn small danger" }, "彻底删除");
-        purge.onclick = run(purge, async () => {
-          const sure = await confirmDialog({ title: "彻底删除这条？", message: "连同它的改动记录一起删掉，不能恢复。", confirmText: "彻底删除", danger: true });
-          if (!sure) return false;
-          await api(`/api/account/memory/items/${it.id}?purge=1`, { method: "DELETE" });
-        });
-        buttons.push(purge);
+        restore.onclick = run(restore, () => api(ep.restoreItem(it.id), { method: "POST" }));
+        if (ep.canPurge) {
+          const purge = h("button", { class: "btn small danger" }, "彻底删除");
+          purge.onclick = run(purge, async () => {
+            const sure = await confirmDialog({ title: "彻底删除这条？", message: "连同它的改动记录一起删掉，不能恢复。", confirmText: "彻底删除", danger: true });
+            if (!sure) return false;
+            await api(ep.deleteItem(it.id, true), { method: "DELETE" });
+          });
+          buttons.push(purge);
+        }
       }
       const when = view === "trash" ? `删于 ${relTime(it.deletedAt)}` : relTime(it.updatedAt);
       return h("div", { class: "list-item memory-item" }, h("div", { class: "grow" }, h("div", { class: "t", style: { whiteSpace: "pre-wrap" } }, it.text), h("div", { class: "s" }, when)), ...buttons);
@@ -89,8 +163,9 @@ function describeChange(e) {
 }
 
 /** 改动记录：谁在什么时候改了什么，可以撤销 */
-function logSection(reload) {
-  return lazySection("log", "改动记录", async (body) => {
+function logSection(scope, reload) {
+  const ep = scopeApi(scope);
+  return lazySection(`${scope.type}:${scope.id}:log`, "改动记录", async (body) => {
     const list = h("div");
     let before;
     const more = h("button", { class: "btn small" }, "再看更早的");
@@ -99,7 +174,7 @@ function logSection(reload) {
       undo.onclick = async () => {
         undo.disabled = true;
         try {
-          await api(`/api/account/memory/log/${e.id}/undo`, { method: "POST" });
+          await api(ep.undoLog(e.id), { method: "POST" });
           toast("已撤销");
           await reload();
         } catch (err) {
@@ -116,7 +191,7 @@ function logSection(reload) {
     };
     const page = async () => {
       try {
-        const { log } = await api(`/api/account/memory/log${before ? `?before=${before}` : ""}`);
+        const { log } = await api(ep.log(before));
         if (!before && log.length === 0) list.append(h("div", { class: "muted" }, "还没有改动。"));
         for (const e of log) list.append(row(e));
         before = log.at(-1)?.id;
@@ -126,7 +201,7 @@ function logSection(reload) {
       }
     };
     more.onclick = page;
-    fill(body, h("div", { class: "muted" }, "记忆的每一次改动都在这里，自动整理改错了可以撤销。"), list, more);
+    fill(body, h("div", { class: "muted" }, "记忆的每一次改动都在这里，改错了可以一键撤销。"), list, more);
     await page();
   });
 }
@@ -219,6 +294,8 @@ function dataSection(mem, reload) {
   );
 }
 
+// ---------- 入口 Tab ----------
+
 export async function memoryTab(panel) {
   const status = h("span", { class: "muted grow" }, "正在读取同步状态…");
   const shortcut = h("div", { class: "row memory-sync-shortcut" }, status,
@@ -229,14 +306,13 @@ export async function memoryTab(panel) {
       state.conflicts?.length ? state.conflicts.length + " 个冲突" : null].filter(Boolean).join(" · ");
   }, () => { status.textContent = "跨实例同步 · 状态暂不可用"; });
   const edits = new Map();
-  await loadMemory(panel, false, (...args) => renderItems(...args, shortcut, edits));
+  await loadWorkbench(panel, false, shortcut, edits);
 }
 export const memoryDataTab = panel => loadMemory(panel, false, (el, mem, reload) => fill(el, dataSection(mem, reload)));
 export const memoryPrefsTab = panel => loadMemory(panel, false, renderPreferences);
 
 async function loadMemory(panel, refresh, render) {
   const box = h("div", { class: "section" }, h("h4", {}, "记忆"), h("span", { class: "spinner" }));
-  // 更新时保留旧内容，避免加载占位让页面变短、滚动位置被浏览器压回顶部。
   if (!refresh) fill(panel, box);
   let mem;
   try {
@@ -257,9 +333,440 @@ async function loadMemory(panel, refresh, render) {
       btn.disabled = false;
     }
   };
-
   await render(panel, mem, reload, run);
 }
+
+/** 加载统一多视角工作台（个人 / 群组 / Bot） */
+async function loadWorkbench(panel, refresh, shortcut, edits) {
+  const box = h("div", { class: "section" }, h("h4", {}, "记忆工作台"), h("span", { class: "spinner" }));
+  if (!refresh) fill(panel, box);
+
+  const scopesData = await api("/api/account/memory/scopes").catch(() => null);
+  // 若当前选中的群组或 Bot 已被删，自动回退到个人记忆
+  if (viewState.scope.type === "channel" && scopesData && !scopesData.channels?.some((c) => c.id === viewState.scope.id)) {
+    viewState.scope = { type: "user", id: "me", name: "个人记忆" };
+  }
+  if (viewState.scope.type === "bot" && scopesData && !scopesData.bots?.some((b) => b.id === viewState.scope.id)) {
+    viewState.scope = { type: "user", id: "me", name: "个人记忆" };
+  }
+
+  const scope = viewState.scope;
+  let state;
+  try {
+    if (scope.type === "user") {
+      const mem = await api("/api/account/memory");
+      state = {
+        items: mem.items ?? [],
+        counts: mem.counts ?? { core: 0, active: 0, archive: 0, trash: 0 },
+        limits: mem.limits ?? { item: 500 },
+        profile: mem.profile,
+        unsynthesizedCount: mem.unsynthesizedCount ?? 0,
+        summaries: mem.summaries,
+        rawMem: mem,
+      };
+    } else if (scope.type === "channel") {
+      const res = await api(`/api/channels/${encodeURIComponent(scope.id)}/memories?view=live`);
+      state = {
+        items: res.memories ?? [],
+        counts: res.counts ?? { core: 0, active: 0, archive: 0, trash: 0 },
+        limits: { item: 500 },
+        profile: res.profile,
+        unsynthesizedCount: res.unsynthesizedCount ?? 0,
+      };
+    } else {
+      const res = await api(`/api/bots/${encodeURIComponent(scope.id)}/memories?view=live`);
+      state = {
+        items: res.items ?? [],
+        counts: res.counts ?? { core: 0, active: 0, archive: 0, trash: 0 },
+        limits: { item: 500 },
+      };
+    }
+  } catch (err) {
+    if (refresh) toast(err.message);
+    else fill(box, h("h4", {}, "记忆工作台"), loadError(err, () => loadWorkbench(panel, false, shortcut, edits)));
+    return;
+  }
+
+  const reload = () => loadWorkbench(panel, true, shortcut, edits);
+  const run = (btn, fn) => async () => {
+    btn.disabled = true;
+    try {
+      if ((await fn()) !== false) await reload();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  renderWorkbench(panel, scope, scopesData, state, reload, run, shortcut, edits);
+}
+
+function renderScopeBar(scope, scopesData, onPick) {
+  if (!scopesData) return null;
+  const chips = [];
+  const totalOf = (c) => (c?.core ?? 0) + (c?.active ?? 0);
+
+  const mkChip = (s, label, badge) => {
+    const active = scope.type === s.type && (s.type === "user" || scope.id === s.id);
+    return h(
+      "button",
+      {
+        type: "button",
+        class: `mem-scope-chip ${active ? "active" : ""}`,
+        onclick: () => {
+          if (active) return;
+          onPick(s);
+        },
+      },
+      label,
+      badge !== undefined ? h("span", { class: "mem-scope-count" }, String(badge)) : null,
+    );
+  };
+
+  chips.push(mkChip({ type: "user", id: "me", name: "个人记忆" }, "个人记忆", totalOf(scopesData.user?.counts)));
+  for (const ch of scopesData.channels ?? []) {
+    chips.push(mkChip({ type: "channel", id: ch.id, name: ch.name, isOwner: ch.isOwner }, `#${ch.name}`, totalOf(ch.counts)));
+  }
+  for (const b of scopesData.bots ?? []) {
+    chips.push(
+      mkChip(
+        { type: "bot", id: b.id, name: b.name, shared: b.shared, isOwner: b.isOwner },
+        `${b.name}${b.shared ? " · 共享" : ""}`,
+        totalOf(b.counts),
+      ),
+    );
+  }
+  if (chips.length <= 1) return null;
+  return h("div", { class: "mem-scope-bar", role: "tablist", "aria-label": "记忆作用域切换" }, ...chips);
+}
+
+function renderWorkbench(panel, scope, scopesData, state, reload, run, shortcut, edits) {
+  const ep = scopeApi(scope);
+  const activeMode = !ep.supportsProfile
+    ? "items"
+    : viewState.mode ?? (state.profile?.content ? "profile" : "items");
+
+  const scopeBar = renderScopeBar(scope, scopesData, (next) => {
+    closeProfileSelection();
+    viewState.scope = next;
+    viewState.mode = null;
+    listState.filter = "";
+    listState.kind = "all";
+    listState.shown = PAGE;
+    edits.clear();
+    void reload();
+  });
+
+  const modeTabs = ep.supportsProfile
+    ? h(
+        "div",
+        { class: "mem-view-tabs", role: "tablist" },
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(activeMode === "profile"),
+            class: `mem-view-tab ${activeMode === "profile" ? "active" : ""}`,
+            onclick: () => {
+              closeProfileSelection();
+              viewState.mode = "profile";
+              renderWorkbench(panel, scope, scopesData, state, reload, run, shortcut, edits);
+            },
+          },
+          "综合画像（MEMORY.md）",
+          state.profile?.rev ? h("span", { class: "mem-tab-pill" }, `v${state.profile.rev}`) : null,
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(activeMode === "items"),
+            class: `mem-view-tab ${activeMode === "items" ? "active" : ""}`,
+            onclick: () => {
+              closeProfileSelection();
+              viewState.mode = "items";
+              renderWorkbench(panel, scope, scopesData, state, reload, run, shortcut, edits);
+            },
+          },
+          `事实台账（${state.items.length}）`,
+        ),
+      )
+    : null;
+
+  const scroller = panel.closest(".settings-body");
+  const scrollTop = scroller?.scrollTop ?? 0;
+
+  if (activeMode === "profile") {
+    fill(
+      panel,
+      scope.type === "user" ? shortcut : null,
+      scopeBar,
+      modeTabs,
+      renderProfileView({
+        scope,
+        profile: state.profile,
+        unsynthesizedCount: state.unsynthesizedCount,
+        itemCount: state.items.length,
+        ep,
+        reload,
+        lazySection,
+      }),
+      logSection(scope, reload),
+      scope.type === "user" && state.rawMem ? summariesSection(state.rawMem) : null,
+    );
+    if (scroller) scroller.scrollTop = scrollTop;
+    return;
+  }
+
+  // ---------- 事实台账视图 ----------
+  const newItem = h("input", { class: "input", maxlength: state.limits.item, style: { flex: "1", minWidth: "0" }, placeholder: scope.type === "channel" ? `向 #${scope.name} 添加一条群组记忆` : scope.type === "bot" ? `向 ${scope.name} 添加一条专属记忆` : "手动加一条记忆" });
+  const newKind = h(
+    "select",
+    { class: "mem-kind-select", "aria-label": "记忆类型" },
+    h("option", { value: "fact" }, "事实"),
+    h("option", { value: "preference" }, "偏好"),
+    h("option", { value: "constraint" }, "禁区"),
+  );
+  const addBtn = h("button", { class: "btn" }, "添加");
+  const addRow = h("div", { class: "row memory-add", "data-form": "" }, newKind, newItem, addBtn);
+  newItem.dataset.nodirty = "";
+  newItem.setAttribute("aria-label", "添加记忆");
+  newItem.value = panel.querySelector(".memory-add input")?.value ?? "";
+  newItem.oninput = () => {
+    addBtn.disabled = !newItem.value.trim();
+    if (addBtn.disabled) markClean(addRow);
+    else markDirty(addRow);
+  };
+  newItem.oninput();
+  addBtn.onclick = run(addBtn, async () => {
+    if (!newItem.value.trim()) return false;
+    newItem.readOnly = true;
+    try {
+      await api(ep.addItem(), { method: "POST", body: { text: newItem.value, kind: newKind.value } });
+      newItem.value = "";
+      newKind.value = "fact";
+      markClean(addRow);
+    } finally {
+      newItem.readOnly = false;
+    }
+  });
+  newItem.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing) addBtn.click();
+  };
+
+  const items = [...state.items].sort((a, b) => Math.max(b.updatedAt, b.lastUsedAt ?? 0) - Math.max(a.updatedAt, a.lastUsedAt ?? 0));
+  const patchItem = (it, body) => api(ep.patchItem(it.id), { method: "PATCH", body });
+
+  const itemMeta = (it) => {
+    const from =
+      it.origin === "manual" || it.source === "user"
+        ? "手动添加"
+        : it.source === "asked"
+          ? "明确要求记的"
+          : it.source === "auto"
+            ? "自动整理的"
+            : "AI 记的";
+    return [
+      it.tier === "core" ? (it.locked ? "已置顶" : "核心") : "",
+      from,
+      relTime(it.updatedAt),
+      it.observedAt ? `发生于 ${dayText(it.observedAt)}` : "",
+      it.validUntil ? `至 ${dayText(it.validUntil)} 过期` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
+
+  const itemRow = (it) => {
+    const kind = it.kind ?? "fact";
+    const kindBadge = kind !== "fact" ? h("span", { class: `mem-badge kind-${kind}` }, KIND_LABELS[kind]) : null;
+    const evCount = it.evidence?.length || (it.sourceConv ? 1 : 0);
+    const evBtn = h(
+      "button",
+      {
+        type: "button",
+        class: `btn small mem-ev-btn ${evCount ? "has-ev" : ""}`,
+        title: "查看记忆来源与修改演化史",
+        onclick: () => openEvidenceDrawer(scope, it.id),
+      },
+      evCount ? `溯源 (${evCount})` : "溯源",
+    );
+    const edit = h("button", { class: "memory-text", "data-memory": it.id, "aria-label": "编辑：" + it.text }, kindBadge, it.text);
+    const body = h("div", { class: "grow", "data-form": "" }, edit, h("div", { class: "s" }, itemMeta(it)));
+    const canEdit = !(scope.type === "bot" && scope.shared && !scope.isOwner);
+    const more = canEdit
+      ? h("button", { class: "icon-btn", "aria-label": "更多操作", onclick: () => showMenu(more, [
+          { label: it.tier === "core" ? "取消置顶" : "置顶为核心", onclick: run(more, () => patchItem(it, { tier: it.tier === "core" ? "active" : "core" })) },
+          {
+            label: "切换语义类型",
+            children: [
+              { label: "事实（默认）", onclick: run(more, () => patchItem(it, { kind: "fact" })) },
+              { label: "偏好", onclick: run(more, () => patchItem(it, { kind: "preference" })) },
+              { label: "禁区（不再提及）", onclick: run(more, () => patchItem(it, { kind: "constraint" })) },
+            ],
+          },
+          { label: "查看来源追溯", onclick: () => openEvidenceDrawer(scope, it.id) },
+          "sep",
+          { label: "归档", onclick: run(more, () => patchItem(it, { tier: "archive" })) },
+          { label: "删除", danger: true, onclick: run(more, () => api(ep.deleteItem(it.id, false), { method: "DELETE" })) },
+        ]) }, icon("more"))
+      : null;
+
+    const showEditor = (focus) => {
+      if (!canEdit) return;
+      if (more) more.hidden = true;
+      const input = h("textarea", { class: "input", rows: 2, maxlength: state.limits.item });
+      input.setAttribute("aria-label", "编辑记忆");
+      input.value = edits.get(it.id) ?? it.text;
+      input.dataset.nodirty = "";
+      const ok = h("button", { class: "btn small primary" }, "保存");
+      input.oninput = () => {
+        edits.set(it.id, input.value);
+        ok.disabled = !input.value.trim() || input.value === it.text;
+        if (input.value === it.text) markClean(body);
+        else markDirty(body);
+      };
+      input.oninput();
+      const cancel = h("button", { class: "btn small", onclick: () => {
+        edits.delete(it.id);
+        renderList();
+        listBox.querySelector('[data-memory="' + CSS.escape(it.id) + '"]')?.focus({ preventScroll: true });
+      } }, "取消");
+      ok.onclick = run(ok, async () => {
+        input.readOnly = cancel.disabled = true;
+        try {
+          await patchItem(it, { text: input.value });
+          edits.delete(it.id);
+          markClean(body);
+        } finally {
+          input.readOnly = cancel.disabled = false;
+        }
+      });
+      fill(body, input, h("div", { class: "row" }, ok, cancel));
+      if (focus) input.focus();
+    };
+    edit.onclick = () => showEditor(true);
+    if (edits.has(it.id)) showEditor(false);
+    return h("div", { class: "list-item memory-item" }, body, evBtn, more);
+  };
+
+  const listBox = h("div");
+  const filter = h("input", { class: "input", style: { flex: "1", minWidth: "0" }, placeholder: "筛选记住的事" });
+  filter.value = listState.filter;
+  const kindFilter = h(
+    "div",
+    { class: "mem-kind-filter" },
+    ...[["all", "全部"], ["fact", "事实"], ["preference", "偏好"], ["constraint", "禁区"]].map(([k, label]) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `mem-filter-pill ${listState.kind === k ? "active" : ""}`,
+          onclick: () => {
+            listState.kind = k;
+            listState.shown = PAGE;
+            for (const b of kindFilter.children) b.classList.toggle("active", b.dataset.k === k);
+            renderList();
+          },
+          "data-k": k,
+        },
+        label,
+      ),
+    ),
+  );
+
+  const renderList = () => {
+    const q = filter.value.trim().toLowerCase();
+    const hit = items.filter((it) => {
+      if (listState.kind !== "all" && (it.kind ?? "fact") !== listState.kind) return false;
+      return !q || it.text.toLowerCase().includes(q);
+    });
+    const visible = hit.slice(0, listState.shown);
+    const pinned = items.filter(it => edits.has(it.id) && !visible.includes(it));
+    fill(
+      listBox,
+      pinned.map(itemRow),
+      hit.length ? visible.map(itemRow) : h("div", { class: "muted" }, q || listState.kind !== "all" ? "没有匹配的条目。" : "还没有记忆条目。聊天时说「记住……」，或者在上面手动添加。"),
+      hit.length > listState.shown ? h("button", { class: "btn small", onclick: () => ((listState.shown += PAGE), renderList()) }, `再显示一些（还有 ${hit.length - listState.shown} 条）`) : null,
+    );
+  };
+  filter.oninput = () => {
+    listState.filter = filter.value;
+    listState.shown = PAGE;
+    renderList();
+  };
+  renderList();
+
+  const canClear = ep.clearAll && (scope.type === "user" || (scope.type === "channel" && scope.isOwner));
+  const clearBtn = canClear
+    ? h("button", { class: "btn danger" }, scope.type === "channel" ? "清空本群组记忆" : "清空全部个人记忆")
+    : null;
+  if (clearBtn) {
+    clearBtn.onclick = run(clearBtn, async () => {
+      const sure = await confirmDialog({
+        title: scope.type === "channel" ? `清空 #${scope.name} 的群组记忆？` : "清空全部个人记忆？",
+        message: scope.type === "channel"
+          ? "将删除该群组全部记忆条目、改动记录与综合文档（不影响群组消息和个人记忆），不能恢复。"
+          : "「关于我」、所有个人全局记忆（包括归档和回收站）、综合画像、改动记录和摘要都会彻底删除，不能恢复（各 Bot 与群组记忆不受影响）。",
+        confirmText: "清空",
+        danger: true,
+      });
+      if (!sure) return false;
+      await api(ep.clearAll(), { method: "DELETE" });
+      toast("已清空");
+    });
+  }
+
+  const coldStart =
+    ep.supportsProfile && !state.profile?.content && items.length > 0
+      ? renderColdStartBanner({
+          scope,
+          itemCount: items.length,
+          synthesizeUrl: ep.synthesize(),
+          reload,
+          onGenerated: () => {
+            viewState.mode = "profile";
+          },
+        })
+      : null;
+
+  fill(
+    panel,
+    scope.type === "user" ? shortcut : null,
+    scopeBar,
+    modeTabs,
+    coldStart,
+    h(
+      "div",
+      { class: "section" },
+      h("h4", {}, `${scope.type === "channel" ? `#${scope.name} 群组记忆` : scope.type === "bot" ? `${scope.name} 专属记忆` : "记住的事"}（${items.length}）`),
+      h("div", { class: "muted" }, "点击条目可编辑，点「溯源」可查看原始对话上下文与演化历史。置顶和禁区条目受保护，不会被自动整理改写。"),
+      addRow,
+      items.length > 0 ? h("div", { class: "row" }, filter, kindFilter) : null,
+      listBox,
+    ),
+    otherItemsSection(scope, "归档", "archive", state.counts?.archive ?? 0, "过时或被替代的记忆。不常驻系统提示，AI 需要回顾旧事时可按需检索。", reload, run),
+    otherItemsSection(scope, "回收站", "trash", state.counts?.trash ?? 0, "删掉的条目保留 30 天，期间随时可恢复。", reload, run),
+    logSection(scope, reload),
+    scope.type === "user" && state.rawMem ? summariesSection(state.rawMem) : null,
+    clearBtn
+      ? h(
+          "div",
+          { class: "section" },
+          scope.type === "user"
+            ? h("div", { class: "muted" }, "注意：和多用户一样，这不是操作系统级安全隔离 —— 具有本地文件读取权限的引擎可读取本机数据库文件。")
+            : null,
+          h("div", { class: "row" }, clearBtn),
+        )
+      : null,
+  );
+  if (scroller) scroller.scrollTop = scrollTop;
+}
+
+// ---------- 记忆偏好与自动整理 ----------
 
 async function renderPreferences(panel, mem, reload, run) {
   const enabled = h("input", { type: "checkbox", checked: mem.enabled });
@@ -327,12 +834,12 @@ async function renderPreferences(panel, mem, reload, run) {
       h(
         "div",
         { class: "muted" },
-        "像 ChatGPT 的记忆：对话时 agent 会参考你的「关于我」和记住的事，聊天里遇到长期有用的信息也会主动记一条（会在回复里告诉你）。Claude 和 Codex、Web 和飞书共用这一份。",
+        "双层记忆架构：底层原子事实库记录精确来源与演化历史，后台周期综合生成结构化「长期综合画像（MEMORY.md）」。各 AI 引擎与多渠道共用同一份个人记忆；Bot 与群组记忆按作用域严格隔离。",
       ),
       h(
         "div",
         { class: "muted" },
-        "用在哪些对话：你在 Web 上的对话；在「连接与同步 → 飞书」绑定账号后，和机器人的私聊也会用。飞书群聊不用。别人（包括管理员）看不到你的记忆，管理员只能清空它。",
+        "用在哪些对话：你在 Web 上的个人对话，以及绑定的飞书/微信私聊。多人共享 Bot、隔离群组与飞书群聊严禁注入个人私有记忆。",
       ),
     ),
     h(
@@ -349,161 +856,8 @@ async function renderPreferences(panel, mem, reload, run) {
       ),
       h("div", { class: "row" }, clearHistory),
     ),
-    draft || h("div", { class: "section", "data-section": "about", "data-form": "" }, h("h4", {}, "关于我"), field("写给 agent 看的自我介绍：你是谁、在做什么、希望它怎么回答", about, `每次对话都会带上，最多 ${mem.limits.about} 字`), h("div", { class: "row" }, saveAbout)),
+    draft || h("div", { class: "section", "data-section": "about", "data-form": "" }, h("h4", {}, "关于我"), field("写给 agent 看的自我介绍：你是谁、在做什么、希望它怎么回答（始终置顶，不被 AI 覆盖）", about, `每次对话都会带上，最多 ${mem.limits.about} 字`), h("div", { class: "row" }, saveAbout)),
   );
-}
-
-function renderItems(panel, mem, reload, run, shortcut, edits) {
-  const newItem = h("input", { class: "input", maxlength: mem.limits.item, style: { flex: "1", minWidth: "0" }, placeholder: "手动加一条记忆" });
-  const addBtn = h("button", { class: "btn" }, "添加");
-  const addRow = h("div", { class: "row memory-add", "data-form": "" }, newItem, addBtn);
-  newItem.dataset.nodirty = "";
-  newItem.setAttribute("aria-label", "添加记忆");
-  newItem.value = panel.querySelector(".memory-add input")?.value ?? "";
-  newItem.oninput = () => {
-    addBtn.disabled = !newItem.value.trim();
-    if (addBtn.disabled) markClean(addRow);
-    else markDirty(addRow);
-  };
-  newItem.oninput();
-  addBtn.onclick = run(addBtn, async () => {
-    if (!newItem.value.trim()) return false;
-    newItem.readOnly = true;
-    try {
-      await api("/api/account/memory/items", { method: "POST", body: { text: newItem.value } });
-      newItem.value = "";
-      markClean(addRow);
-    } finally {
-      newItem.readOnly = false;
-    }
-  });
-  newItem.onkeydown = (e) => {
-    if (e.key === "Enter" && !e.isComposing) addBtn.click();
-  };
-
-  const items = [...mem.items].sort((a, b) => Math.max(b.updatedAt, b.lastUsedAt ?? 0) - Math.max(a.updatedAt, a.lastUsedAt ?? 0));
-  const patchItem = (it, body) => api(`/api/account/memory/items/${it.id}`, { method: "PATCH", body });
-  const itemMeta = (it) => {
-    const from = { user: "你加的", asked: "你让记的", agent: "agent 在聊天里记的", auto: "聊完后自动整理的" }[it.source] ?? "agent 记的";
-    return [
-      it.tier === "core" ? (it.locked ? "已置顶" : "长期") : "",
-      from,
-      relTime(it.updatedAt),
-      it.observedAt ? `事情发生在 ${dayText(it.observedAt)}` : "",
-      it.validUntil ? `到 ${dayText(it.validUntil)} 过期` : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
-  const itemRow = (it) => {
-    const edit = h("button", { class: "memory-text", "data-memory": it.id, "aria-label": "编辑：" + it.text }, it.text);
-    const body = h("div", { class: "grow", "data-form": "" }, edit, h("div", { class: "s" }, itemMeta(it)));
-    const more = h("button", { class: "icon-btn", "aria-label": "更多操作", onclick: () => showMenu(more, [
-      { label: it.tier === "core" ? "取消置顶" : "置顶", onclick: run(more, () => patchItem(it, { tier: it.tier === "core" ? "active" : "core" })) },
-      { label: "归档", onclick: run(more, () => patchItem(it, { tier: "archive" })) },
-      { label: "删除", danger: true, onclick: run(more, () => api("/api/account/memory/items/" + it.id, { method: "DELETE" })) },
-    ]) }, icon("more"));
-    const showEditor = (focus) => {
-      more.hidden = true;
-      const input = h("textarea", { class: "input", rows: 2, maxlength: mem.limits.item });
-      input.setAttribute("aria-label", "编辑记忆");
-      input.value = edits.get(it.id) ?? it.text;
-      input.dataset.nodirty = "";
-      const ok = h("button", { class: "btn small primary" }, "保存");
-      input.oninput = () => {
-        edits.set(it.id, input.value);
-        ok.disabled = !input.value.trim() || input.value === it.text;
-        if (input.value === it.text) markClean(body);
-        else markDirty(body);
-      };
-      input.oninput();
-      const cancel = h("button", { class: "btn small", onclick: () => {
-        edits.delete(it.id);
-        renderList();
-        listBox.querySelector('[data-memory="' + CSS.escape(it.id) + '"]')?.focus({ preventScroll: true });
-      } }, "取消");
-      ok.onclick = run(ok, async () => {
-        input.readOnly = cancel.disabled = true;
-        try {
-          await patchItem(it, { text: input.value });
-          edits.delete(it.id);
-          markClean(body);
-        } finally {
-          input.readOnly = cancel.disabled = false;
-        }
-      });
-      fill(body, input, h("div", { class: "row" }, ok, cancel));
-      if (focus) input.focus();
-    };
-    edit.onclick = () => showEditor(true);
-    if (edits.has(it.id)) showEditor(false);
-    return h("div", { class: "list-item memory-item" }, body, more);
-  };
-
-  // 条目多了要能找：输入就筛，一次先显示前 PAGE 条
-  const listBox = h("div");
-  const filter = h("input", { class: "input", style: { flex: "1", minWidth: "0" }, placeholder: "筛选记住的事" });
-  filter.value = listState.filter;
-  const renderList = () => {
-    const q = filter.value.trim().toLowerCase();
-    const hit = q ? items.filter((it) => it.text.toLowerCase().includes(q)) : items;
-    // 搜索和分页只筛选普通条目，尚未提交的编辑器始终可见。
-    const visible = hit.slice(0, listState.shown);
-    const pinned = items.filter(it => edits.has(it.id) && !visible.includes(it));
-    fill(
-      listBox,
-      pinned.map(itemRow),
-      hit.length ? visible.map(itemRow) : h("div", { class: "muted" }, q ? "没有匹配的。" : "还没有。聊天时说「记住……」，或者在上面手动加。"),
-      hit.length > listState.shown ? h("button", { class: "btn small", onclick: () => ((listState.shown += PAGE), renderList()) }, `再显示一些（还有 ${hit.length - listState.shown} 条）`) : null,
-    );
-  };
-  filter.oninput = () => {
-    listState.filter = filter.value;
-    listState.shown = PAGE;
-    renderList();
-  };
-  renderList();
-
-  const clearBtn = h("button", { class: "btn danger" }, "清空全部记忆");
-  clearBtn.onclick = run(clearBtn, async () => {
-    const sure = await confirmDialog({
-      title: "清空全部记忆？",
-      message: "「关于我」、所有记住的事（包括归档和回收站）、改动记录和摘要都会彻底删除，不能恢复。想留一份的话先导出。",
-      confirmText: "清空",
-      danger: true,
-    });
-    if (!sure) return false;
-    await api("/api/account/memory", { method: "DELETE" });
-    toast("已清空");
-  });
-
-  // 数据都已就绪再替换；保留用户在等待接口期间滚动到的位置。
-  const scroller = panel.closest(".settings-body");
-  const scrollTop = scroller?.scrollTop ?? 0;
-  fill(
-    panel,
-    shortcut,
-    h(
-      "div",
-      { class: "section" },
-      h("h4", {}, `记住的事（${items.length}）`),
-      h("div", { class: "muted" }, "点击条目可编辑，用更多菜单置顶、归档或删除。长期和置顶条目会随每次对话发送。自动整理会保留手动添加、明确要求记住和置顶的条目。"),
-      addRow,
-      items.length > 8 || filter.value ? h("div", { class: "row" }, filter) : null,
-      listBox,
-    ),
-    otherItemsSection("归档", "archive", mem.counts?.archive ?? 0, "过时了的事。不放进系统提示，agent 问到以前的情况时能搜到。", reload, run),
-    otherItemsSection("回收站", "trash", mem.counts?.trash ?? 0, "删掉的放在这里 30 天，之后彻底删除。", reload, run),
-    logSection(reload),
-    summariesSection(mem),
-    h(
-      "div",
-      { class: "section" },
-      h("div", { class: "muted" }, "注意：和多用户一样，这不是安全隔离 —— 能读文件的专家（包括内置的 Claude Code / Codex）能读到这台机器上的文件，也包括记忆文件。"),
-      h("div", { class: "row" }, clearBtn),
-    ),
-  );
-  if (scroller) scroller.scrollTop = scrollTop;
 }
 
 /** 记忆页里的「整理记忆」：什么时候整理、用哪个 agent 的哪个模型、现在整理、上次的结果 */
@@ -540,7 +894,6 @@ function curateSection(mem, reload) {
       ],
       (v) => save({ when: v }),
     );
-    // 换了范围，等着整理的段数也跟着变：重新读一遍
     const scope = select(
       c.scope,
       [
@@ -549,7 +902,6 @@ function curateSection(mem, reload) {
       ],
       (v) => save({ scope: v, experts: c.experts ?? [] }).then(reload),
     );
-    // 选哪些专家：内置的（Claude Code / Codex）和自己的
     const expertPicks =
       c.scope === "experts"
         ? h(
@@ -660,7 +1012,7 @@ function curateSection(mem, reload) {
                 }
               })
               .catch(() => sel.append(h("option", { value: "", disabled: true }, "（这个 agent 没启用，读不到模型列表）")));
-            return field("整顿用模型", sel, "整顿频率低，需要跨条目发现重复和矛盾，可以单独选更强一点的模型");
+            return field("整顿与画像综合用模型", sel, "整顿和综合画像频率低，需要跨条目发现重复、演化与矛盾，可以单独选更强一点的模型");
           })();
     const consolidateBtn = h("button", { class: "btn small" }, "现在整顿");
     refreshActions = () => {
@@ -707,7 +1059,7 @@ function curateSection(mem, reload) {
         "div",
         { class: "muted" },
         {
-          daily: "攒一天再整理：每次整理都要把你现有的记忆整份带上，合起来一次最省额度，几段对话放在一起看也更容易合并重复。改了什么只显示在这里，不打扰对话。",
+          daily: "攒一天再整理：每次整理都要把你现有的记忆整份带上，合起来一次最省额度，几段对话放在一起看也更容易合并重复。整理完成后也会自动综合更新长期画像。",
           idle: "每段对话停下来就整理一次，改了什么会在那条对话里告诉你。最及时，但聊得多时调用次数也多。",
           manual: "聊过的内容会攒着，你点「现在整理」时一次整理完。",
           off: "不整理，聊过的内容也不攒着。聊天里 agent 照样可以自己用 remember 记东西。",
@@ -718,12 +1070,12 @@ function curateSection(mem, reload) {
       c.when === "off" ? null : field("用哪个 agent", agent),
       c.when === "off" ? null : model,
       h("div", { class: "row", style: { alignItems: "center", gap: "10px" } }, nowBtn, h("span", { class: "muted" }, `${mem.pending ? `有 ${mem.pending} 段对话等着整理。` : ""}${lastText}`)),
-      h("div", { class: "muted" }, "整理时会对照现有记忆补充、更新、归档过时的条目，顺带给每段对话写摘要。你加的、你让记的、置顶的它不会动；需要撤销时，请到「记忆条目」查看改动记录。"),
+      h("div", { class: "muted" }, "整理时会对照现有记忆补充、更新、归档过时的条目，顺带给每段对话写摘要。你加的、你让记的、置顶的和禁区条目不会被改写。"),
       field("定期整顿存量记忆", consolidateWhen),
       h(
         "div",
         { class: "muted" },
-        "定期通读已有记忆，把同主题的碎片合并精简、归档过时事项、清理重复或误记条目，降低每轮对话占用的字数。条数太少或上次整顿后没有变动时不会调用模型。"
+        "定期通读已有记忆，把同主题的碎片合并精简（保留多源证据链）、归档过时事项、清理重复或误记条目。"
           + (c.when === "manual" || c.when === "off" ? "（当前自动整理未开启，仅在点「现在整顿」时运行）" : ""),
       ),
       consolidateModel,

@@ -20,7 +20,8 @@ function trigger(kind: SyncKind, action: "INSERT" | "UPDATE" | "DELETE") {
   // Ignore search touches. UPDATE also seeds pre-existing rows without changing their contents.
   const changed = kind === "about" ? "OLD.data IS NOT NEW.data" : watched[kind].map((c) => `OLD.${c} IS NOT NEW.${c}`).join(" OR ");
   return `CREATE TRIGGER IF NOT EXISTS sync_${kind}_${action} AFTER ${action} ON ${tables[kind]}
-    WHEN ${device} IS NOT NULL ${action === "UPDATE" ? `AND ((${changed}) OR NOT EXISTS(SELECT 1 FROM sync_map WHERE ${match}))` : ""}
+    WHEN ${device} IS NOT NULL ${kind === "item" ? `AND ${row}.scope_type = 'user' AND ${row}.bot_id IS NULL` : ""}
+      ${action === "UPDATE" ? `AND ((${changed}) OR NOT EXISTS(SELECT 1 FROM sync_map WHERE ${match}))` : ""}
     BEGIN
       INSERT INTO sync_map(user_id,kind,local_key,gid) VALUES(${user},'${kind}',CAST(${key} AS TEXT),${global})
         ON CONFLICT(user_id,kind,local_key) DO NOTHING;

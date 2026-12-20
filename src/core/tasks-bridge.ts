@@ -35,8 +35,12 @@ import {
   listChannelContext,
   channelContextVisible,
   readChannelNotebook,
+  searchChannelMemories,
+  updateChannelMemory,
   updateChannelNotebook,
 } from "./bot-channels.js";
+import { localDate, normalizeKind } from "./memory.js";
+import { parseDay } from "./memory-dates.js";
 import {
   executeChannelAssign,
   currentChannelRunOf,
@@ -480,25 +484,83 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
     if (tool === "channel_memories") {
       const list = listChannelMemories(chId);
       if (!list.length) return { text: `群组「#${ch.name}」目前没有保存专属记忆。` };
-      return { text: list.map((m) => `- [${m.id}] ${m.text}`).join("\n") };
+      return {
+        text: list
+          .map((m) => {
+            const tags = [m.tier === "core" ? "核心" : "活跃", m.kind === "constraint" ? "禁区" : m.kind === "preference" ? "偏好" : ""].filter(Boolean).join("·");
+            return `- [${m.id}]（${tags}）${m.text}`;
+          })
+          .join("\n"),
+      };
     }
 
     if (tool === "channel_remember") {
       const content = typeof args.text === "string" ? args.text.trim() : "";
       if (!content) return fail("请提供要记住的内容（text）。");
       try {
-        const saved = addChannelMemory(chId, content, "agent", conv.botId);
+        const validUntil = parseDay(args.valid_until);
+        const kind = args.kind !== undefined ? normalizeKind(args.kind) : undefined;
+        const saved = addChannelMemory(chId, content, "agent", conv.botId, {
+          ...(args.core === true ? { tier: "core" as const } : {}),
+          ...(kind ? { kind } : {}),
+          ...(validUntil ? { validUntil } : {}),
+          conv: convKey,
+          evidence: [{ convKey, at: Date.now() }],
+        });
         return { text: `已保存群组专属记忆 [${saved.id}]：${saved.text}` };
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }
     }
 
+    if (tool === "channel_update_memory") {
+      const memId = typeof args.memory_id === "string" ? args.memory_id.trim() : "";
+      const content = typeof args.text === "string" ? args.text.trim() : "";
+      if (!memId || !content) return fail("请提供 memory_id 和更新后的 text。");
+      try {
+        const validUntil = parseDay(args.valid_until);
+        const kind = args.kind !== undefined ? normalizeKind(args.kind) : undefined;
+        const updated = updateChannelMemory(
+          chId,
+          memId,
+          {
+            text: content,
+            ...(typeof args.core === "boolean" ? { tier: args.core ? "core" : "active" } : {}),
+            ...(kind ? { kind } : {}),
+            ...(validUntil ? { validUntil } : {}),
+            evidence: [{ convKey, at: Date.now() }],
+          },
+          "agent",
+        );
+        return { text: `已更新群组记忆 [${updated.id}]：${updated.text}` };
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    if (tool === "channel_search_memory") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      if (!query) return fail("请提供搜索关键词（query）。");
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(30, Math.floor(args.limit))) : 10;
+      const hits = searchChannelMemories(chId, query, { limit });
+      if (!hits.length) return { text: `群组「#${ch.name}」的记忆里没有找到与「${query}」相关的内容。` };
+      const tierName = { core: "核心", active: "活跃", archive: "归档" } as const;
+      return {
+        text: hits
+          .map((h) =>
+            h.item
+              ? `- [${h.item.id}]（${tierName[h.item.tier]}）${localDate(h.item.observedAt ?? h.item.createdAt)}：${h.item.text}`
+              : `- [${h.itemId}] 的旧内容（${localDate(h.changedAt ?? 0)} 改写前）：${h.oldText}`,
+          )
+          .join("\n"),
+      };
+    }
+
     if (tool === "channel_forget_memory") {
       const memId = typeof args.memory_id === "string" ? args.memory_id.trim() : "";
       if (!memId) return fail("请提供要删除的群组记忆 ID（memory_id）。");
-      const removed = deleteChannelMemory(chId, memId);
-      return removed ? { text: `已删除群组记忆 ${memId}。` } : fail("找不到指定的群组记忆。");
+      const removed = deleteChannelMemory(chId, memId, "agent");
+      return removed ? { text: `已删除群组记忆 ${memId}（已移入回收站）。` } : fail("找不到指定的群组记忆。");
     }
 
     if (tool === "channel_read_notebook") {

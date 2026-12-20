@@ -16,6 +16,7 @@ import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { dataDir, readJson } from "../home.js";
 
+import { ftsIndexText } from "./fts.js";
 import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
 import { memoSyncSchema } from "./memo-sync-schema.js";
@@ -171,6 +172,34 @@ CREATE TABLE IF NOT EXISTS memory_items (
   PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS memory_items_live ON memory_items (user_id, deleted_at, tier);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61');
+
+CREATE TABLE IF NOT EXISTS memory_profiles (
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 0,
+  source_item_ids TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT 'auto',
+  last_synthesized_at INTEGER,
+  PRIMARY KEY (scope_type, scope_id)
+);
+CREATE INDEX IF NOT EXISTS memory_profiles_owner ON memory_profiles (owner_id, scope_type);
+
+CREATE TABLE IF NOT EXISTS memory_profile_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  note TEXT,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_profile_revisions_scope ON memory_profile_revisions (scope_type, scope_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS memory_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -246,7 +275,6 @@ export function database(): DatabaseSync {
   }
   opened.exec("CREATE INDEX IF NOT EXISTS history_source_order ON history(user_id,conv_key,coalesce(source_order,id))");
   opened.exec(linksSchema);
-  opened.exec(syncSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
   const taskColumns = opened.prepare("PRAGMA table_info(bot_channel_tasks)").all();
@@ -328,16 +356,27 @@ export function database(): DatabaseSync {
     opened.exec(LEGACY_BOT_DROP_SQL);
     opened.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES (?, ?)").run(LEGACY_BOT_CLEANUP_MIGRATION, Date.now());
   }
-  // 记忆条目支持按 Bot 作用域隔离（NULL = 用户全局记忆；非空 = 归属指定 Bot）
+  // 记忆条目支持统一作用域（user / bot / channel）、语义类型、多源证据链与综合时间
   const memoryItemColumns = opened.prepare("PRAGMA table_info(memory_items)").all() as { name: string }[];
-  if (!memoryItemColumns.some((c) => c.name === "bot_id")) {
+  for (const [col, def] of [
+    ["bot_id", "TEXT"],
+    ["scope_type", "TEXT NOT NULL DEFAULT 'user'"],
+    ["scope_id", "TEXT NOT NULL DEFAULT ''"],
+    ["kind", "TEXT NOT NULL DEFAULT 'fact'"],
+    ["evidence_json", "TEXT"],
+    ["synthesized_at", "INTEGER"],
+  ] as const) {
+    if (memoryItemColumns.some((c) => c.name === col)) continue;
     try {
-      opened.exec("ALTER TABLE memory_items ADD COLUMN bot_id TEXT");
+      opened.exec(`ALTER TABLE memory_items ADD COLUMN ${col} ${def}`);
     } catch (err) {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
   }
   opened.exec("CREATE INDEX IF NOT EXISTS memory_items_bot ON memory_items (user_id, bot_id, deleted_at, tier)");
+  opened.exec("CREATE INDEX IF NOT EXISTS memory_items_scope ON memory_items (scope_type, scope_id, deleted_at, tier)");
+  installMemoryUnifiedScope(opened);
+  installMemorySync(opened);
   const syncAccountColumns = opened.prepare("PRAGMA table_info(sync_account)").all() as { name: string }[];
   if (!syncAccountColumns.some((c) => c.name === "link_id")) {
     try {
@@ -360,6 +399,110 @@ export function database(): DatabaseSync {
   db = opened;
   importLegacy(opened);
   return opened;
+}
+
+/** 一次性幂等迁移：补齐 scope_type/scope_id/evidence_json，将 bot_channel_memories 迁入统一表，并构建 memory_items_fts。 */
+function installMemoryUnifiedScope(d: DatabaseSync): void {
+  const name = "memory-unified-scope-v1";
+  const migrated = d.prepare("SELECT 1 FROM migrations WHERE name = ?");
+  if (migrated.get(name)) return;
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    if (!migrated.get(name)) {
+      d.exec("UPDATE memory_items SET scope_type = 'user', scope_id = user_id WHERE bot_id IS NULL AND (scope_id = '' OR scope_type IS NULL)");
+      d.exec("UPDATE memory_items SET scope_type = 'bot', scope_id = bot_id WHERE bot_id IS NOT NULL AND (scope_id = '' OR scope_type != 'bot')");
+      // 回填已有 source_conv 为单条 evidence_json
+      const withConv = d
+        .prepare("SELECT user_id, id, source_conv, created_at FROM memory_items WHERE source_conv IS NOT NULL AND evidence_json IS NULL")
+        .all() as { user_id: string; id: string; source_conv: string; created_at: number }[];
+      const setEv = d.prepare("UPDATE memory_items SET evidence_json = ? WHERE user_id = ? AND id = ?");
+      for (const r of withConv) {
+        setEv.run(JSON.stringify([{ convKey: r.source_conv, at: r.created_at || Date.now() }]), r.user_id, r.id);
+      }
+      // 迁移 bot_channel_memories 至 memory_items（保留原 cmem_ id，幂等不覆盖）
+      const chRows = d
+        .prepare(
+          `SELECT m.id, m.channel_id, m.text, m.origin, m.author_id, m.created_at, m.updated_at, c.owner
+           FROM bot_channel_memories m JOIN bot_channels c ON c.id = m.channel_id`,
+        )
+        .all() as {
+          id: string;
+          channel_id: string;
+          text: string;
+          origin: string;
+          author_id: string;
+          created_at: number;
+          updated_at: number;
+          owner: string;
+        }[];
+      const insertCh = d.prepare(
+        `INSERT OR IGNORE INTO memory_items
+          (user_id, id, text, source, tier, locked, created_at, updated_at, last_used_at, observed_at, valid_until, source_conv, bot_id, deleted_at, scope_type, scope_id, kind, evidence_json, synthesized_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'channel', ?, 'fact', NULL, NULL)`,
+      );
+      for (const r of chRows) {
+        insertCh.run(
+          r.owner,
+          r.id,
+          r.text,
+          r.origin === "agent" ? "agent" : "user",
+          r.origin === "manual" ? 1 : 0,
+          r.created_at,
+          r.updated_at,
+          r.channel_id,
+        );
+      }
+      // 构建 memory_items_fts 全文索引
+      d.exec("INSERT INTO memory_items_fts(memory_items_fts) VALUES('delete-all')");
+      const liveRows = d
+        .prepare("SELECT rowid, text FROM memory_items WHERE deleted_at IS NULL")
+        .all() as { rowid: number; text: string }[];
+      const insertFts = d.prepare("INSERT INTO memory_items_fts(rowid, text) VALUES (?, ?)");
+      for (const r of liveRows) {
+        const indexed = ftsIndexText(r.text);
+        if (indexed.trim()) insertFts.run(r.rowid, indexed);
+      }
+      d.prepare("INSERT INTO migrations (name, at) VALUES (?, ?)").run(name, Date.now());
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+/** 旧触发器也会登记 Bot 或群组条目。等 scope_type / bot_id 就绪后，原子替换触发器并清掉可追溯的队列和中继快照。 */
+function installMemorySync(d: DatabaseSync): void {
+  const legacyName = "memory-sync-global-items";
+  const name = "memory-sync-scope-v2";
+  const migrated = d.prepare("SELECT 1 FROM migrations WHERE name = ?");
+  if (migrated.get(legacyName) && migrated.get(name)) {
+    d.exec(syncSchema);
+    return;
+  }
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    if (!migrated.get(legacyName) || !migrated.get(name)) {
+      d.exec(`DROP TRIGGER IF EXISTS sync_item_INSERT;
+              DROP TRIGGER IF EXISTS sync_item_UPDATE;
+              DROP TRIGGER IF EXISTS sync_item_DELETE;`);
+      d.exec(syncSchema);
+      // sync_map 要最后删。local_key 已置空的全局删除标记仍须发给对端。
+      for (const table of ["sync_dirty", "sync_flight", "sync_doc", "sync_map"]) {
+        d.exec(`DELETE FROM ${table} WHERE (user_id, gid) IN (
+          SELECT m.user_id, m.gid FROM sync_map m JOIN memory_items i ON i.user_id=m.user_id AND i.id=m.local_key
+          WHERE m.kind='item' AND (i.scope_type != 'user' OR i.bot_id IS NOT NULL)
+        )`);
+      }
+      const now = Date.now();
+      d.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES (?, ?)").run(legacyName, now);
+      d.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES (?, ?)").run(name, now);
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 /** memory 表里哪些行还带着老格式的条目。坏掉的 JSON 不能让 json_type 抛错：一行坏数据不该让服务起不来 */

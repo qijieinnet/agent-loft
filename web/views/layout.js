@@ -76,7 +76,7 @@ function channelIdFromTarget(raw) {
   return m ? m[1] : null;
 }
 
-function showConversation(key) {
+export function showConversation(key) {
   if (!key) return;
   const chId = channelIdFromTarget(key);
   if (chId) {

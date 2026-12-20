@@ -218,6 +218,7 @@ export async function openSettings(requested, area = "settings") {
       }
     }
     if (currentRoute) shelf.set(currentRoute, panel.scrollTop);
+    document.dispatchEvent(new Event("aim:settings-change"));
     active = item;
     activeEngine = engine;
     currentRoute = next;
@@ -254,6 +255,7 @@ export async function openSettings(requested, area = "settings") {
   }
 
   function finish() {
+    document.dispatchEvent(new Event("aim:settings-change"));
     window.removeEventListener("beforeunload", beforeUnload);
     window.removeEventListener("popstate", onBack);
     mobile.removeEventListener("change", viewportChanged);

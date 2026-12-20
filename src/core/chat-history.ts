@@ -83,6 +83,8 @@ export type Meta = {
   lastConsolidateDay?: string;
   /** 上次成功整顿的时间戳，用于按周期触发以及判断之后有没有新变动 */
   lastConsolidateAt?: number;
+  /** 上次自动综合 L2 画像的本地日期（YYYY-MM-DD），一天最多检查一次 */
+  lastProfileSynthDay?: string;
 };
 
 /** 旧版录入上限。只用于识别、修复以前被截短的记录。 */

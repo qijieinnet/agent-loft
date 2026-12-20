@@ -57,7 +57,9 @@ export function activate(u: string, device = randomId(), linkId: string | null =
     sql("INSERT INTO sync_account(user_id,device,relay,link_id) VALUES(?,?,?,?)").run(u, device, relay, linkId);
     for (const kind of syncKinds) {
       const col = kind === "about" ? "data" : "id";
-      const ownOnly = kind === "message" ? " AND conv_key NOT LIKE 'sync/%'" : kind === "summary" ? " AND scope NOT LIKE 'sync/%'" : "";
+      const ownOnly = kind === "item" ? " AND scope_type = 'user' AND bot_id IS NULL"
+        : kind === "message" ? " AND conv_key NOT LIKE 'sync/%'"
+        : kind === "summary" ? " AND scope NOT LIKE 'sync/%'" : "";
       sql(`UPDATE ${tables[kind]} SET ${col}=${col} WHERE user_id=?${ownOnly}`).run(u);
     }
   });
@@ -74,7 +76,8 @@ function localize(value: unknown, device: string) {
 function snapshot(u: string, m: Mapping, device: string): Body | null {
   if (m.kind === "about") return { text: readMemory(u).about };
   if (!m.local_key) return null;
-  const body = sql(`SELECT ${columns[m.kind].join(",")} FROM ${tables[m.kind]} WHERE user_id=? AND id=?`).get(u, m.local_key) as
+  const scope = m.kind === "item" ? " AND scope_type = 'user' AND bot_id IS NULL" : "";
+  const body = sql(`SELECT ${columns[m.kind].join(",")} FROM ${tables[m.kind]} WHERE user_id=? AND id=?${scope}`).get(u, m.local_key) as
     | Body
     | undefined;
   if (!body) return null;
@@ -97,7 +100,11 @@ function saveDoc(u: string, d: Document) {
 export function staged(u: string, limit = 48, gid?: string): Change[] {
   const a = account(u)!;
   const rows = sql(`SELECT m.*,q.op,q.resolution FROM sync_dirty q JOIN sync_map m USING(user_id,gid)
-    WHERE q.user_id=? ${gid ? "AND q.gid=?" : ""} ORDER BY q.seq LIMIT ?`).iterate(u, ...(gid ? [gid] : []), limit) as Iterable<
+    WHERE q.user_id=? ${gid ? "AND q.gid=?" : ""}
+      AND (m.kind!='item' OR m.local_key IS NULL OR EXISTS (
+        SELECT 1 FROM memory_items i WHERE i.user_id=m.user_id AND i.id=m.local_key AND i.scope_type='user' AND i.bot_id IS NULL
+      ))
+    ORDER BY q.seq LIMIT ?`).iterate(u, ...(gid ? [gid] : []), limit) as Iterable<
     Mapping & { op: string; resolution: string | null }
   >;
   const out: Change[] = [];
@@ -212,11 +219,27 @@ function apply(u: string, d: Document) {
     const fields = columns[d.kind];
     const vals = fields.map((k) => b[k]!);
     if (key && sql(`SELECT 1 FROM ${tables[d.kind]} WHERE user_id=? AND id=?`).get(u, key)) {
-      sql(`UPDATE ${tables[d.kind]} SET ${fields.map((k) => k + "=?").join(",")} WHERE user_id=? AND id=?`).run(...vals, u, key);
+      if (d.kind === "item") {
+        sql(`UPDATE memory_items SET ${fields.map((k) => k + "=?").join(",")}, scope_type='user', scope_id=? WHERE user_id=? AND id=?`).run(...vals, u, u, key);
+      } else {
+        sql(`UPDATE ${tables[d.kind]} SET ${fields.map((k) => k + "=?").join(",")} WHERE user_id=? AND id=?`).run(...vals, u, key);
+      }
+    } else if (d.kind === "item") {
+      const insert = sql(`INSERT INTO memory_items(user_id,id,scope_type,scope_id,${fields.join(",")}) VALUES(?,?,'user',?,${fields.map(() => "?").join(",")})`);
+      insert.run(u, key, u, ...vals);
     } else {
       const insert = sql(`INSERT INTO ${tables[d.kind]}(user_id,id,${fields.join(",")}) VALUES(?,?,${fields.map(() => "?").join(",")})`);
       const saved = insert.run(u, key, ...vals);
       key ??= String(saved.lastInsertRowid);
+    }
+    if (d.kind === "item" && key) {
+      const row = sql("SELECT rowid FROM memory_items WHERE user_id=? AND id=?").get(u, key) as { rowid: number } | undefined;
+      if (row) {
+        sql("DELETE FROM memory_items_fts WHERE rowid=?").run(row.rowid);
+        if (!b.deleted_at && typeof b.text === "string" && b.text.trim()) {
+          sql("INSERT INTO memory_items_fts(rowid,text) VALUES(?,?)").run(row.rowid, ftsIndexText(b.text));
+        }
+      }
     }
     if (d.kind === "message" || d.kind === "summary") {
       const fts = d.kind === "message" ? "history_fts" : "memory_summaries_fts";
@@ -226,7 +249,11 @@ function apply(u: string, d: Document) {
       }
     }
   } else if (key) {
-    if (d.kind === "item") sql("DELETE FROM memory_log WHERE user_id=? AND item_id=?").run(u, key);
+    if (d.kind === "item") {
+      const row = sql("SELECT rowid FROM memory_items WHERE user_id=? AND id=?").get(u, key) as { rowid: number } | undefined;
+      if (row) sql("DELETE FROM memory_items_fts WHERE rowid=?").run(row.rowid);
+      sql("DELETE FROM memory_log WHERE user_id=? AND item_id=?").run(u, key);
+    }
     if (d.kind === "message" || d.kind === "summary") {
       const fts = d.kind === "message" ? "history_fts" : "memory_summaries_fts";
       sql(`DELETE FROM ${fts} WHERE rowid=?`).run(key);

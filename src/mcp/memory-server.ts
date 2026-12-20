@@ -8,11 +8,11 @@
 // 传输是一行一条 JSON（MCP stdio 的规定），stdout 只能写协议消息，日志一律走 stderr。
 import {
   addMemoryEntry,
+  getMemoryItem,
   isProtected,
-  listMemoryItems,
   localDate,
   MEMORY_LIMITS,
-  readMemory,
+  normalizeKind,
   removeMemoryItem,
   searchMemory,
   similarMemoryItems,
@@ -52,6 +52,7 @@ const TOOLS = [
         text: { type: "string", description: `要记住的内容，一句话，最多 ${MEMORY_LIMITS.item} 字` },
         explicit: { type: "boolean", description: "用户在当前对话里明确要求记的（「记住……」）。这样的条目受保护，自动整理不会改它" },
         core: { type: "boolean", description: "不怎么会变的事（身份、家人、长期偏好）。这样的条目一直放在系统提示里" },
+        kind: { type: "string", enum: ["fact", "preference", "constraint"], description: "语义类型：fact 事实（默认）、preference 偏好、constraint 禁区（用户明确要求以后不再主动提及或避免触发的事项）" },
         observed: { type: "string", description: `这件事发生或开始的时间，${DATE_HINT}。不知道就不填` },
         valid_until: { type: "string", description: `有明确期限的事到什么时候过时，${DATE_HINT}。到期自动归档` },
       },
@@ -83,6 +84,7 @@ const TOOLS = [
       properties: {
         id: { type: "string", description: "记忆的 id，形如 m_1a2b3c" },
         text: { type: "string", description: `新内容，一句话，最多 ${MEMORY_LIMITS.item} 字` },
+        kind: { type: "string", enum: ["fact", "preference", "constraint"], description: "可选：调整语义类型（fact / preference / constraint）" },
         valid_until: { type: "string", description: `有明确期限的话到什么时候过时，${DATE_HINT}` },
         user_requested: { type: "boolean", description: "用户在当前对话里明确要求改这条" },
       },
@@ -274,12 +276,9 @@ function searchMemories(args: Record<string, unknown>) {
 
 /** 受保护的条目不能被模型随手改：网页里的提示注入也可能让它「忘掉」什么。都能从回收站和改动记录找回 */
 function guard(id: string, args: Record<string, unknown>): string | undefined {
-  const all = [...readMemory(userId).items, ...listMemoryItems(userId, "archive")];
-  const item = all.find((i) => i.id === id);
-  if (sharedBot && botId && item && item.botId !== botId) {
-    return "共享 Bot 房间里只能修改本 Bot 的共享记忆，不能动个人记忆。";
-  }
-  if (item && isProtected(item) && args.user_requested !== true) {
+  const item = getMemoryItem(userId, id);
+  if (!item || item.deletedAt || item.botId !== botId) return "这条记忆不存在";
+  if (isProtected(item) && args.user_requested !== true) {
     return `这条是用户自己加的或者明确要求记的，受保护（${item.text}）。只有用户在当前对话里明确要求时才能改，那样要带 user_requested: true；否则告诉用户可以到设置 → 个人 → 记忆与历史里改。`;
   }
   return undefined;
@@ -291,13 +290,16 @@ function text(t: string, isError = false) {
 
 function callTool(name: string, args: Record<string, unknown>) {
   if (!userId) return text("记忆没有开启（没有指定用户）。", true);
+  if (sharedBot && !botId) return text("共享 Bot 未指定记忆作用域。", true);
   const conv = currentConv || undefined;
   try {
     if (name === "remember") {
       const observedAt = parseDay(args.observed);
       const validUntil = parseDay(args.valid_until);
+      const kind = args.kind !== undefined ? normalizeKind(args.kind) : undefined;
       const { item, created, evicted } = addMemoryEntry(userId, String(args.text ?? ""), args.explicit === true ? "asked" : "agent", {
         ...(args.core === true ? { tier: "core" as const } : {}),
+        ...(kind ? { kind } : {}),
         ...(observedAt ? { observedAt } : {}),
         ...(validUntil ? { validUntil } : {}),
         ...(conv ? { conv } : {}),
@@ -305,7 +307,7 @@ function callTool(name: string, args: Record<string, unknown>) {
       });
       console.error(`[记忆] ${via} 记下 ${item.id}`);
       if (!created) return text(`本来就记着（${item.id}）：${item.text}`);
-      const similar = similarMemoryItems(userId, item.text, item.id);
+      const similar = similarMemoryItems(userId, item.text, item.id, { botId, sharedBot });
       return text(
         [
           `已记住（${item.id}）：${item.text}`,
@@ -323,7 +325,13 @@ function callTool(name: string, args: Record<string, unknown>) {
       const denied = guard(id, args);
       if (denied) return text(denied, true);
       const validUntil = parseDay(args.valid_until);
-      const item = updateMemoryItem(userId, id, String(args.text ?? ""), { actor: "agent", ...(conv ? { conv } : {}), ...(validUntil ? { validUntil } : {}) });
+      const kind = args.kind !== undefined ? normalizeKind(args.kind) : undefined;
+      const item = updateMemoryItem(userId, id, String(args.text ?? ""), {
+        actor: "agent",
+        ...(conv ? { conv } : {}),
+        ...(kind ? { kind } : {}),
+        ...(validUntil ? { validUntil } : {}),
+      });
       return text(`已更新（${item.id}）：${item.text}`);
     }
     if (name === "forget") {

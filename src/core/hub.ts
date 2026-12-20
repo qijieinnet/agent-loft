@@ -78,7 +78,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock, getBot } from "./bots.js";
-import { channelPromptBlock, getBotChannel, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
+import { botChannelEvents, channelPromptBlock, getBotChannel, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -436,17 +436,11 @@ class Hub extends EventEmitter<{
     });
     mcpEvents.on("changed", (users) => this.personalChanged(new Set(users)));
     // Bot 人设或 Notebook 改动：让该 Bot 关联的空闲会话下次发消息时重新拉起以带上新提示词
-    const refreshBotConvs = (botId: string | undefined) => {
-      if (!botId) return;
-      for (const [key, live] of this.live) {
-        const conv = getConversation(key);
-        if (!conv || conv.botId !== botId) continue;
-        this.staleLive.add(live.id);
-        this.dropIfStale(key);
-      }
-    };
-    botEvents.on("changed", (_users, botId) => refreshBotConvs(botId));
-    botEvents.on("notebookChanged", (botId) => refreshBotConvs(botId));
+    botEvents.on("changed", (_users, botId) => {
+      if (botId) this.botMemoryChanged(botId);
+    });
+    botEvents.on("notebookChanged", (botId) => this.botMemoryChanged(botId));
+    botChannelEvents.on("contextChanged", (channelId) => this.refreshBotSessions("botChannelId", channelId));
     builtinAgentEvents.on("changed", (owner) => this.personalChanged(new Set([owner])));
     // workspaceRoot 改了：store 会把没显式 /cd 过的会话目录重置，正在跑的旧目录会话要作废
     onConfigChange((next, prev) => {
@@ -2175,6 +2169,19 @@ class Hub extends EventEmitter<{
   /** except：这几条对话不用换（改动就是它们自己做的，上下文里本来就有） */
   memoryChanged(userId: string, opts: { except?: Set<string> } = {}): void {
     this.personalChanged(new Set([userId]), false, opts.except);
+  }
+
+  /** 共享房间和成员私聊的主人可能不同，按 Bot 标识刷新。 */
+  botMemoryChanged(botId: string): void {
+    this.refreshBotSessions("botId", botId);
+  }
+
+  private refreshBotSessions(field: "botId" | "botChannelId", id: string): void {
+    for (const [key, live] of this.live) {
+      if (getConversation(key)?.[field] !== id) continue;
+      this.staleLive.add(live.id);
+      this.dropIfStale(key);
+    }
   }
 
   /**

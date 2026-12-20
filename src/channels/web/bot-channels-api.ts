@@ -9,9 +9,11 @@ import {
   archiveBotChannel,
   canAccessBotChannel,
   canManageBotChannel,
+  channelMemoryScope,
   channelUnreadCount,
   clearChannelHistory,
   clearChannelMemories,
+  countChannelMemories,
   createBotChannel,
   deleteBotChannel,
   deleteChannelMemory,
@@ -28,20 +30,35 @@ import {
   listChannelTasks,
   listChannelUsers,
   markChannelRead,
+  readChannelMemoryLog,
   readChannelNotebook,
   removeBotFromChannel,
   removeChannelUser,
   resetChannelContext,
   restoreBotChannel,
+  restoreChannelMemory,
   shareableUsersForChannel,
+  undoChannelMemoryChange,
   updateBotChannel,
   updateChannelBot,
+  updateChannelMemory,
   updateChannelNotebook,
+  botChannelEvents,
   type BotChannel,
   type BotChannelBot,
   type BotChannelMessage,
   type BotChannelUser,
 } from "../../core/bot-channels.js";
+import { listUnsynthesizedItems, normalizeKind, readMemory } from "../../core/memory.js";
+import { getMemoryItemEvidence } from "../../core/memory-evidence.js";
+import {
+  applyProfileCorrection,
+  clearMemoryProfile,
+  listMemoryProfileRevisions,
+  readMemoryProfile,
+  restoreMemoryProfileRevision,
+} from "../../core/memory-profile.js";
+import { pickDriver, synthesizeChannelProfileNow } from "../../core/memory-curator.js";
 import {
   cancelQueuedChannelMessage,
   channelBusyBotIds,
@@ -232,6 +249,10 @@ function buildChannelDetail(user: User, channelId: string) {
   const messages = listChannelMessages(channel.id, { limit: 80 });
   const notebook = readChannelNotebook(channel.id);
   const memories = listChannelMemories(channel.id);
+  const memoryCounts = countChannelMemories(channel.id);
+  const memScope = channelMemoryScope(channel.id);
+  const memoryProfile = memScope ? readMemoryProfile(memScope) : undefined;
+  const memoryUnsynthesizedCount = memScope ? listUnsynthesizedItems(memScope).length : 0;
   const tasks = listChannelTasks(channel.id, 40);
   const scheduledTasks = listChannelScheduledTasks(channel.id);
   const pending = channelPendingInteractions(channel.id, user.id);
@@ -267,6 +288,9 @@ function buildChannelDetail(user: User, channelId: string) {
     hasMore: messages.length > 0 && listChannelMessages(channel.id, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0,
     notebook,
     memories,
+    memoryCounts,
+    ...(memoryProfile ? { memoryProfile } : {}),
+    memoryUnsynthesizedCount,
     tasks,
     schedule: channelSchedule(channel.id),
     scheduledTasks,
@@ -641,13 +665,30 @@ export async function handleBotChannelsApi(
     return;
   }
 
-  // POST /api/channels/:id/memories | DELETE /api/channels/:id/memories/:memId | DELETE /api/channels/:id/memories
+  // GET/POST/DELETE /api/channels/:id/memories | PATCH/DELETE/POST /api/channels/:id/memories/:memId...
+  if (sub === "memories" && method === "GET") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const viewParam = url.searchParams.get("view");
+    const view = viewParam === "archive" || viewParam === "trash" || viewParam === "core" || viewParam === "active" ? viewParam : "live";
+    const sc = channelMemoryScope(channelId);
+    sendJson(res, 200, {
+      memories: listChannelMemories(channelId, view),
+      counts: countChannelMemories(channelId),
+      ...(sc ? { profile: readMemoryProfile(sc), revisions: listMemoryProfileRevisions(sc, 15), unsynthesizedCount: listUnsynthesizedItems(sc).length } : {}),
+    });
+    return;
+  }
   if (sub === "memories" && method === "POST") {
     if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req);
     try {
-      const memory = addChannelMemory(channelId, String(body.text ?? ""), "manual", user.id);
-      sendJson(res, 201, { memory, memories: listChannelMemories(channelId) });
+      const tier = body.tier === "core" || body.tier === "active" ? body.tier : undefined;
+      const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
+      const memory = addChannelMemory(channelId, String(body.text ?? ""), "manual", user.id, {
+        ...(tier ? { tier } : {}),
+        ...(kind ? { kind } : {}),
+      });
+      sendJson(res, 201, { memory, memories: listChannelMemories(channelId), counts: countChannelMemories(channelId) });
     } catch (err) {
       mapErr(err);
     }
@@ -657,15 +698,155 @@ export async function handleBotChannelsApi(
     const ch = getBotChannel(channelId);
     if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有群组创建者可以清空群组记忆");
     clearChannelMemories(channelId);
-    sendJson(res, 200, { ok: true, memories: [] });
+    sendJson(res, 200, { ok: true, memories: [], counts: countChannelMemories(channelId) });
+    return;
+  }
+  if (sub === "memories/log" && method === "GET") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const before = Number(url.searchParams.get("before"));
+    sendJson(res, 200, { log: readChannelMemoryLog(channelId, { limit: 30, ...(before > 0 ? { before } : {}) }) });
+    return;
+  }
+  const chLogUndo = /^memories\/log\/(\d+)\/undo$/.exec(sub);
+  if (chLogUndo && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    try {
+      const entry = undoChannelMemoryChange(channelId, Number(chLogUndo[1]));
+      sendJson(res, 200, { entry, memories: listChannelMemories(channelId), counts: countChannelMemories(channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  const memEvMatch = /^memories\/([^/]+)\/evidence$/.exec(sub);
+  if (memEvMatch && method === "GET") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const sc = channelMemoryScope(channelId);
+    const detail = sc ? getMemoryItemEvidence(sc, decodeURIComponent(memEvMatch[1]!)) : undefined;
+    if (!detail) throw new HttpError(404, "记忆不存在");
+    sendJson(res, 200, detail);
+    return;
+  }
+  const memRestoreMatch = /^memories\/([^/]+)\/restore$/.exec(sub);
+  if (memRestoreMatch && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    try {
+      const memory = restoreChannelMemory(channelId, decodeURIComponent(memRestoreMatch[1]!), "user");
+      sendJson(res, 200, { memory, memories: listChannelMemories(channelId), counts: countChannelMemories(channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
     return;
   }
   const memMatch = /^memories\/([^/]+)$/.exec(sub);
+  if (memMatch && method === "PATCH") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    try {
+      const tier = body.tier === "core" || body.tier === "active" || body.tier === "archive" ? body.tier : undefined;
+      if (body.tier !== undefined && !tier) throw new Error("tier 只能是 core、active 或 archive");
+      const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
+      const memory = updateChannelMemory(
+        channelId,
+        decodeURIComponent(memMatch[1]!),
+        {
+          ...(typeof body.text === "string" ? { text: body.text } : {}),
+          ...(tier ? { tier } : {}),
+          ...(kind ? { kind } : {}),
+        },
+        "user",
+      );
+      sendJson(res, 200, { memory, memories: listChannelMemories(channelId), counts: countChannelMemories(channelId) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
   if (memMatch && method === "DELETE") {
     if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
-    const ok = deleteChannelMemory(channelId, decodeURIComponent(memMatch[1]!));
+    const ok = deleteChannelMemory(channelId, decodeURIComponent(memMatch[1]!), "user");
     if (!ok) throw new HttpError(404, "记忆不存在");
-    sendJson(res, 200, { ok: true, memories: listChannelMemories(channelId) });
+    sendJson(res, 200, { ok: true, memories: listChannelMemories(channelId), counts: countChannelMemories(channelId) });
+    return;
+  }
+
+  // 群组 L2 综合记忆文档（MEMORY.md）接口
+  if (sub === "memory-profile" && method === "GET") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const sc = channelMemoryScope(channelId);
+    if (!sc) throw new HttpError(404, "群组不存在");
+    sendJson(res, 200, {
+      profile: readMemoryProfile(sc),
+      revisions: listMemoryProfileRevisions(sc, 15),
+      unsynthesizedCount: listUnsynthesizedItems(sc).length,
+    });
+    return;
+  }
+  if (sub === "memory-profile/synthesize" && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    try {
+      const outcome = await synthesizeChannelProfileNow(user.id, channelId);
+      const sc = channelMemoryScope(channelId)!;
+      sendJson(res, 200, { ...outcome, revisions: listMemoryProfileRevisions(sc, 15) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  if (sub === "memory-profile/correct" && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const ch = getBotChannel(channelId);
+    const sc = channelMemoryScope(channelId);
+    if (!ch || !sc) throw new HttpError(404, "群组不存在");
+    const body = await readJsonBody<{ mode?: unknown; selectedText?: unknown; correction?: unknown; citedItemIds?: unknown; recompile?: unknown }>(req);
+    const mode = body.mode === "forbid" ? "forbid" : "correct";
+    const memCfg = readMemory(user.id).curate;
+    const driver = body.recompile === false ? undefined : pickDriver(user.id, memCfg);
+    const model = memCfg.consolidateModel || memCfg.model || undefined;
+    try {
+      const result = await applyProfileCorrection(sc, {
+        mode,
+        selectedText: String(body.selectedText ?? ""),
+        ...(typeof body.correction === "string" ? { correction: body.correction } : {}),
+        ...(Array.isArray(body.citedItemIds) ? { citedItemIds: body.citedItemIds.map(String) } : {}),
+        ...(driver ? { driver } : {}),
+        ...(model ? { model } : {}),
+        channelName: ch.name,
+        channelInstructions: ch.instructions,
+      });
+      botChannelEvents.emit("contextChanged", channelId);
+      sendJson(res, 200, {
+        ...result,
+        revisions: listMemoryProfileRevisions(sc, 15),
+        memories: listChannelMemories(channelId),
+        counts: countChannelMemories(channelId),
+      });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  const chProfRestore = /^memory-profile\/revisions\/(\d+)\/restore$/.exec(sub);
+  if (chProfRestore && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const sc = channelMemoryScope(channelId);
+    if (!sc) throw new HttpError(404, "群组不存在");
+    try {
+      const profile = restoreMemoryProfileRevision(sc, Number(chProfRestore[1]), "user");
+      botChannelEvents.emit("contextChanged", channelId);
+      sendJson(res, 200, { profile, revisions: listMemoryProfileRevisions(sc, 15) });
+    } catch (err) {
+      mapErr(err);
+    }
+    return;
+  }
+  if (sub === "memory-profile" && method === "DELETE") {
+    const ch = getBotChannel(channelId);
+    if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有群组创建者可以清空综合记忆文档");
+    const sc = channelMemoryScope(channelId)!;
+    clearMemoryProfile(sc);
+    botChannelEvents.emit("contextChanged", channelId);
+    sendJson(res, 200, { ok: true, profile: readMemoryProfile(sc), revisions: [] });
     return;
   }
 

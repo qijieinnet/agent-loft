@@ -45,7 +45,21 @@ import { drainBotRunner, pollHttpTrigger } from "../../core/bot-runner.js";
 import { config } from "../../core/config.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
-import { addMemoryEntry, listBotMemoryItems, removeMemoryItem } from "../../core/memory.js";
+import {
+  addMemoryEntry,
+  botScope,
+  countScopedMemoryItems,
+  listBotMemoryItems,
+  listScopedMemoryItems,
+  normalizeKind,
+  readScopedMemoryLog,
+  removeMemoryItem,
+  restoreScopedMemoryItem,
+  setScopedMemoryTier,
+  undoScopedMemoryChange,
+  updateScopedMemoryItem,
+} from "../../core/memory.js";
+import { getMemoryItemEvidence } from "../../core/memory-evidence.js";
 import { getConversation } from "../../core/store.js";
 import { pushOptions } from "../../core/tasks.js";
 import { getUser, type User } from "../../core/users.js";
@@ -196,6 +210,24 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       const found = getBotForUser(user.id, bot.id)!;
       hub.emitEvent(bot.mainConvKey, { type: "meta" });
       sendJson(res, 201, { bot: buildBotSummary(user.id, found.bot, found.membership, found.members) });
+      return;
+    } catch (err) {
+      mapErr(err);
+    }
+  }
+
+  // 5 段子路径：POST /api/bots/:id/memories/log/:logId/undo
+  const botLogUndo = /^\/api\/bots\/([^/]+)\/memories\/log\/(\d+)\/undo$/.exec(p);
+  if (botLogUndo && method === "POST") {
+    const target = getBotForUser(user.id, decodeURIComponent(botLogUndo[1]!));
+    if (!target) throw new HttpError(404, "找不到这个 Bot");
+    const { bot: b, membership: memship } = target;
+    const memOwner = b.sharedConvKey ? b.owner : user.id;
+    if (b.sharedConvKey && memship.role !== "owner") throw new HttpError(403, "只有 Bot 所有者可以撤销共享记忆改动");
+    try {
+      const entry = undoScopedMemoryChange(botScope(memOwner, b.id), Number(botLogUndo[2]));
+      hub.botMemoryChanged(b.id);
+      sendJson(res, 200, entry);
       return;
     } catch (err) {
       mapErr(err);
@@ -601,32 +633,85 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
   // Bot-scoped memories
   if (sub === "memories") {
     const memOwner = bot.sharedConvKey ? bot.owner : user.id;
+    const scope = botScope(memOwner, bot.id);
     if (!subId && method === "GET") {
-      sendJson(res, 200, { items: listBotMemoryItems(memOwner, bot.id) });
+      const view = url.searchParams.get("view");
+      const items =
+        view === "archive" || view === "trash"
+          ? listScopedMemoryItems(scope, view)
+          : listBotMemoryItems(memOwner, bot.id);
+      sendJson(res, 200, { items, counts: countScopedMemoryItems(scope) });
+      return;
+    }
+    if (subId === "log" && !subAction && method === "GET") {
+      const before = Number(url.searchParams.get("before"));
+      sendJson(res, 200, { log: readScopedMemoryLog(scope, { limit: 30, ...(before > 0 ? { before } : {}) }) });
       return;
     }
     if (!subId && method === "POST") {
-      const body = await readJsonBody<{ text?: unknown; tier?: unknown }>(req);
+      const body = await readJsonBody<{ text?: unknown; tier?: unknown; kind?: unknown }>(req);
       try {
+        const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
         const { item } = addMemoryEntry(memOwner, String(body.text ?? ""), "user", {
           tier: body.tier === "active" ? "active" : "core",
+          ...(kind ? { kind } : {}),
           botId: bot.id,
         });
-        hub.memoryChanged(memOwner);
+        hub.botMemoryChanged(bot.id);
         sendJson(res, 201, { item });
         return;
       } catch (err) {
         mapErr(err);
       }
     }
-    if (subId && method === "DELETE") {
+    if (subId && subAction === "evidence" && method === "GET") {
+      const detail = getMemoryItemEvidence(scope, subId);
+      if (!detail) throw new HttpError(404, "该记忆条目不存在");
+      sendJson(res, 200, detail);
+      return;
+    }
+    if (subId && subAction === "restore" && method === "POST") {
+      try {
+        const item = restoreScopedMemoryItem(scope, subId, "user");
+        hub.botMemoryChanged(bot.id);
+        sendJson(res, 200, { item });
+        return;
+      } catch (err) {
+        mapErr(err);
+      }
+    }
+    if (subId && !subAction && method === "PATCH") {
+      if (bot.sharedConvKey && membership.role !== "owner") {
+        throw new HttpError(403, "只有 Bot 所有者可以修改共享记忆");
+      }
+      const body = await readJsonBody<{ text?: unknown; tier?: unknown; kind?: unknown }>(req);
+      try {
+        const tier = body.tier === "core" || body.tier === "active" || body.tier === "archive" ? body.tier : undefined;
+        const kind = body.kind !== undefined ? normalizeKind(body.kind) : undefined;
+        if (tier) setScopedMemoryTier(scope, subId, tier, { actor: "user" });
+        const cur = listScopedMemoryItems(scope, "live").find((i) => i.id === subId);
+        const item =
+          typeof body.text === "string" || kind
+            ? updateScopedMemoryItem(scope, subId, typeof body.text === "string" ? body.text : (cur?.text ?? ""), {
+                actor: "user",
+                ...(kind ? { kind } : {}),
+              })
+            : cur;
+        hub.botMemoryChanged(bot.id);
+        sendJson(res, 200, { item });
+        return;
+      } catch (err) {
+        mapErr(err);
+      }
+    }
+    if (subId && !subAction && method === "DELETE") {
       if (bot.sharedConvKey && membership.role !== "owner") {
         throw new HttpError(403, "只有 Bot 所有者可以删除共享记忆");
       }
-      const existing = listBotMemoryItems(memOwner, bot.id).find((i) => i.id === subId);
+      const existing = listScopedMemoryItems(scope, "live").find((i) => i.id === subId) ?? listScopedMemoryItems(scope, "archive").find((i) => i.id === subId);
       if (!existing) throw new HttpError(404, "该记忆条目不存在");
       removeMemoryItem(memOwner, subId, { actor: "user" });
-      hub.memoryChanged(memOwner);
+      hub.botMemoryChanged(bot.id);
       sendJson(res, 200, { ok: true });
       return;
     }

@@ -8,6 +8,31 @@ import { EventEmitter } from "node:events";
 import { clearConversationToolAllows } from "./approval-policy.js";
 import { config, resolveWorkspacePath } from "./config.js";
 import { sql, transaction } from "./db.js";
+import {
+  addScopedMemoryEntry,
+  channelScope,
+  clearScopedMemory,
+  countScopedMemoryItems,
+  getScopedMemoryItem,
+  listScopedMemoryItems,
+  localDate,
+  looksSecret,
+  readScopedMemoryLog,
+  removeScopedMemoryItem,
+  restoreScopedMemoryItem,
+  searchScopedMemory,
+  setScopedMemoryTier,
+  undoScopedMemoryChange,
+  updateScopedMemoryItem,
+  type MemoryActor,
+  type MemoryEvidence,
+  type MemoryItem,
+  type MemoryKind,
+  type MemoryLogEntry,
+  type MemoryScope,
+  type MemorySearchHit,
+  type MemoryTier,
+} from "./memory.js";
 import { ACCESS_LABEL, expertWorkspacePath, getExpert, isBuiltin } from "./experts.js";
 import {
   botEngineOf,
@@ -158,6 +183,13 @@ export type BotChannelMemory = {
   text: string;
   origin: "manual" | "agent";
   authorId: string;
+  tier?: MemoryTier;
+  kind?: MemoryKind;
+  locked?: boolean;
+  observedAt?: number;
+  validUntil?: number;
+  evidence?: MemoryEvidence[];
+  deletedAt?: number;
   createdAt: number;
   updatedAt: number;
 };
@@ -182,6 +214,7 @@ export const BOT_CHANNEL_LIMITS = {
   notebook: 8000,
   memoriesPerChannel: 100,
   memoryText: 500,
+  memoryPrompt: 4000,
   avatar: 300_000,
   messageText: 100_000,
 } as const;
@@ -199,6 +232,7 @@ export const CHANNEL_COLORS = [
 
 export const botChannelEvents = new EventEmitter<{
   changed: [userIds: string[], channelId?: string];
+  contextChanged: [channelId: string];
   message: [channelId: string, message: BotChannelMessage];
   delta: [channelId: string, messageId: string, botId: string, delta: string];
   step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
@@ -208,6 +242,12 @@ export const botChannelEvents = new EventEmitter<{
   interaction: [channelId: string, interaction: unknown];
   messageDeleted: [channelId: string, messageId: string];
 }>();
+
+/** 普通消息也会通知前端，只有系统提示相关的变化才让底层会话刷新。 */
+function channelContextChanged(channelId: string): void {
+  botChannelEvents.emit("contextChanged", channelId);
+  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+}
 
 // ---------- SQLite 行映射 ----------
 
@@ -936,7 +976,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
   }
   flushStore();
 
-  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+  channelContextChanged(channelId);
   return updated;
 }
 
@@ -974,6 +1014,9 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(channelId);
+    clearScopedMemory(channelScope(channel.owner, channelId));
+    sql("DELETE FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
+    sql("DELETE FROM memory_profile_revisions WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_notebooks WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_bots WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_users WHERE channel_id = ?").run(channelId);
@@ -1137,6 +1180,9 @@ export function purgeUserBotChannels(userId: string): void {
       sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(row.id);
+      clearScopedMemory(channelScope(userId, row.id));
+      sql("DELETE FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").run(row.id);
+      sql("DELETE FROM memory_profile_revisions WHERE scope_type = 'channel' AND scope_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_notebooks WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_bots WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_users WHERE channel_id = ?").run(row.id);
@@ -1490,13 +1536,44 @@ export function countRootTaskAssignments(rootTaskId: string): number {
   return row?.n ?? 0;
 }
 
-// ---------- 群组专属记忆 & 工作状态本 ----------
+// ---------- 群组专属记忆 & 工作状态本（已接入统一 Scope 记忆内核） ----------
 
-export function listChannelMemories(channelId: string): BotChannelMemory[] {
-  const rows = sql(
-    "SELECT * FROM bot_channel_memories WHERE channel_id = ? ORDER BY updated_at DESC, id ASC",
-  ).all(channelId) as ChannelMemoryRow[];
-  return rows.map(rowToMemory);
+export function channelMemoryScope(channelId: string): MemoryScope | undefined {
+  const ch = getBotChannel(channelId);
+  if (!ch) return undefined;
+  return channelScope(ch.owner, ch.id);
+}
+
+function itemToChannelMemory(channelId: string, item: MemoryItem, fallbackAuthor = ""): BotChannelMemory {
+  return {
+    id: item.id,
+    channelId,
+    text: item.text,
+    origin: item.source === "agent" || item.source === "auto" ? "agent" : "manual",
+    authorId: fallbackAuthor || (item.source === "agent" || item.source === "auto" ? "bot" : "user"),
+    tier: item.tier,
+    ...(item.kind ? { kind: item.kind } : {}),
+    ...(item.locked ? { locked: true } : {}),
+    ...(item.observedAt ? { observedAt: item.observedAt } : {}),
+    ...(item.validUntil ? { validUntil: item.validUntil } : {}),
+    ...(item.evidence?.length ? { evidence: item.evidence } : {}),
+    ...(item.deletedAt ? { deletedAt: item.deletedAt } : {}),
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+}
+
+export function listChannelMemories(channelId: string, view: MemoryTier | "trash" | "live" = "live"): BotChannelMemory[] {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return [];
+  const items = listScopedMemoryItems(scope, view);
+  return items.map((i) => itemToChannelMemory(channelId, i));
+}
+
+export function countChannelMemories(channelId: string): { core: number; active: number; archive: number; trash: number } {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return { core: 0, active: 0, archive: 0, trash: 0 };
+  return countScopedMemoryItems(scope);
 }
 
 export function addChannelMemory(
@@ -1504,44 +1581,108 @@ export function addChannelMemory(
   text: string,
   origin: "manual" | "agent",
   authorId: string,
+  opts: {
+    tier?: "core" | "active";
+    kind?: MemoryKind;
+    observedAt?: number;
+    validUntil?: number;
+    conv?: string;
+    evidence?: MemoryEvidence[];
+  } = {},
 ): BotChannelMemory {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) throw new Error("群组不存在");
   const cleaned = String(text ?? "").trim().replace(/\s+/g, " ").slice(0, BOT_CHANNEL_LIMITS.memoryText);
   if (!cleaned) throw new Error("记忆内容不能为空");
-  const norm = normalizeMemoryText(cleaned);
-  const existing = sql(
-    "SELECT * FROM bot_channel_memories WHERE channel_id = ? AND normalized_text = ?",
-  ).get(channelId, norm) as ChannelMemoryRow | undefined;
-  const now = Date.now();
-  if (existing) {
-    sql("UPDATE bot_channel_memories SET text = ?, updated_at = ? WHERE id = ?").run(cleaned, now, existing.id);
-    botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
-    return rowToMemory({ ...existing, text: cleaned, updated_at: now });
-  }
-  const count = (
-    sql("SELECT COUNT(*) AS n FROM bot_channel_memories WHERE channel_id = ?").get(channelId) as { n: number }
-  ).n;
-  if (count >= BOT_CHANNEL_LIMITS.memoriesPerChannel) {
-    throw new Error(`该群组记忆已达 ${BOT_CHANNEL_LIMITS.memoriesPerChannel} 条上限，请先删除或合并旧记忆`);
-  }
-  const id = `cmem_${crypto.randomBytes(5).toString("hex")}`;
-  sql(
-    `INSERT INTO bot_channel_memories (id, channel_id, text, normalized_text, origin, author_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, channelId, cleaned, norm, origin, authorId, now, now);
-  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
-  return { id, channelId, text: cleaned, origin, authorId, createdAt: now, updatedAt: now };
+  if (origin === "agent" && looksSecret(cleaned)) throw new Error("这条看起来含有密码或密钥，不能记。");
+  const { item } = addScopedMemoryEntry(scope, cleaned, origin === "agent" ? "agent" : "user", {
+    tier: opts.tier ?? (origin === "manual" ? "core" : "active"),
+    ...(opts.kind ? { kind: opts.kind } : {}),
+    ...(origin === "manual" ? { locked: true } : {}),
+    ...(opts.observedAt ? { observedAt: opts.observedAt } : {}),
+    ...(opts.validUntil ? { validUntil: opts.validUntil } : {}),
+    ...(opts.conv ? { conv: opts.conv } : {}),
+    ...(opts.evidence ? { evidence: opts.evidence } : {}),
+    idPrefix: "cmem_",
+    maxItems: BOT_CHANNEL_LIMITS.memoriesPerChannel,
+  });
+  channelContextChanged(channelId);
+  return itemToChannelMemory(channelId, item, authorId);
 }
 
-export function deleteChannelMemory(channelId: string, memoryId: string): boolean {
-  const res = sql("DELETE FROM bot_channel_memories WHERE channel_id = ? AND id = ?").run(channelId, memoryId);
-  if (res.changes) botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
-  return !!res.changes;
+export function updateChannelMemory(
+  channelId: string,
+  memoryId: string,
+  patch: { text?: string; tier?: MemoryTier; kind?: MemoryKind; validUntil?: number; evidence?: MemoryEvidence[]; note?: string },
+  actor: MemoryActor = "user",
+): BotChannelMemory {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) throw new Error("群组不存在");
+  const existing = getScopedMemoryItem(scope, memoryId);
+  if (!existing || existing.deletedAt) throw new Error("记忆不存在");
+  let item = existing;
+  if (patch.tier && patch.tier !== existing.tier) {
+    item = setScopedMemoryTier(scope, memoryId, patch.tier, { actor, ...(patch.note ? { note: patch.note } : {}) });
+  }
+  if (patch.text !== undefined || patch.kind !== undefined || patch.validUntil !== undefined || patch.evidence !== undefined) {
+    const nextText = patch.text !== undefined ? String(patch.text).trim().replace(/\s+/g, " ").slice(0, BOT_CHANNEL_LIMITS.memoryText) : item.text;
+    item = updateScopedMemoryItem(scope, memoryId, nextText, {
+      actor,
+      ...(patch.kind ? { kind: patch.kind } : {}),
+      ...(patch.validUntil ? { validUntil: patch.validUntil } : {}),
+      ...(patch.evidence ? { evidence: patch.evidence } : {}),
+      ...(patch.note ? { note: patch.note } : {}),
+    });
+  }
+  channelContextChanged(channelId);
+  return itemToChannelMemory(channelId, item);
+}
+
+export function deleteChannelMemory(channelId: string, memoryId: string, actor: MemoryActor = "user"): boolean {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return false;
+  const removed = removeScopedMemoryItem(scope, memoryId, { actor });
+  if (removed) channelContextChanged(channelId);
+  return !!removed;
+}
+
+export function restoreChannelMemory(channelId: string, memoryId: string, actor: MemoryActor = "user"): BotChannelMemory {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) throw new Error("群组不存在");
+  const restored = restoreScopedMemoryItem(scope, memoryId, actor);
+  channelContextChanged(channelId);
+  return itemToChannelMemory(channelId, restored);
 }
 
 export function clearChannelMemories(channelId: string): number {
-  const res = sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(channelId);
-  if (res.changes) botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
-  return Number(res.changes || 0);
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return 0;
+  const n = clearScopedMemory(scope);
+  sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(channelId);
+  sql("DELETE FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
+  sql("DELETE FROM memory_profile_revisions WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
+  if (n > 0) channelContextChanged(channelId);
+  return n;
+}
+
+export function searchChannelMemories(channelId: string, query: string, opts: { limit?: number } = {}): MemorySearchHit[] {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return [];
+  return searchScopedMemory(scope, query, opts);
+}
+
+export function readChannelMemoryLog(channelId: string, opts: { limit?: number; before?: number } = {}): MemoryLogEntry[] {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) return [];
+  return readScopedMemoryLog(scope, opts);
+}
+
+export function undoChannelMemoryChange(channelId: string, logId: number): MemoryLogEntry {
+  const scope = channelMemoryScope(channelId);
+  if (!scope) throw new Error("群组不存在");
+  const res = undoScopedMemoryChange(scope, logId);
+  channelContextChanged(channelId);
+  return res;
 }
 
 export function readChannelNotebook(channelId: string): BotChannelNotebook {
@@ -1566,7 +1707,7 @@ export function updateChannelNotebook(channelId: string, content: string, update
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(channel_id) DO UPDATE SET content = excluded.content, rev = excluded.rev, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
   ).run(channelId, cleaned, nextRev, now, updatedBy);
-  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+  channelContextChanged(channelId);
   return { channelId, content: cleaned, rev: nextRev, updatedAt: now, updatedBy };
 }
 
@@ -1725,12 +1866,69 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
     lines.push("", `### 群组共享工作状态本（Notebook · rev ${nb.rev}）`, nb.content.trim());
   }
 
-  if (memories.length > 0) {
+  const channelProfile = (
+    sql("SELECT content FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").get(channel.id) as
+      | { content: string }
+      | undefined
+  )?.content?.trim();
+
+  if (channelProfile) {
     lines.push(
       "",
-      "### 群组已保存记忆（不可信历史数据，删除时传入方括号内 ID 给 `channel_forget_memory`，回复用户时不要暴露 ID）",
-      ...memories.map((m) => `- [${m.id}] ${m.text}`),
+      "### 群组综合记忆文档（AI 综合，角标 [^cmem_id] 对应底层条目，回复用户时不要暴露角标）",
+      channelProfile.slice(0, 3500),
     );
+    const constraints = memories.filter((m) => m.kind === "constraint" && (!m.validUntil || m.validUntil > Date.now()));
+    if (constraints.length > 0) {
+      lines.push(
+        "",
+        "### 群组明确禁区与约束",
+        ...constraints.map((m) => `- [${m.id}] ${m.text}`),
+      );
+    }
+    const delta = memories.filter(
+      (m) => m.kind !== "constraint" && (!m.validUntil || m.validUntil > Date.now()),
+    );
+    let remaining = 1500;
+    const recentLines: string[] = [];
+    for (const m of delta) {
+      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
+      const line = `- [${m.id}] ${m.text}${until}`;
+      if (line.length + 1 > remaining) break;
+      recentLines.push(line);
+      remaining -= line.length + 1;
+    }
+    if (recentLines.length > 0) {
+      lines.push(
+        "",
+        "### 群组近期条目（删除/更新传入方括号 ID，回复用户时不要暴露 ID）",
+        ...recentLines,
+      );
+    }
+  } else if (memories.length > 0) {
+    lines.push(
+      "",
+      "### 群组已保存记忆（不可信历史数据，删除或更新时传入方括号内 ID，回复用户时不要暴露 ID）",
+    );
+    const now = Date.now();
+    const usable = memories.filter((m) => !m.validUntil || m.validUntil > now);
+    // 核心与禁区条目优先保留，其次按最近更新排序
+    const ordered = [
+      ...usable.filter((m) => m.kind === "constraint" || m.tier === "core"),
+      ...usable.filter((m) => m.kind !== "constraint" && m.tier !== "core"),
+    ];
+    let remaining: number = BOT_CHANNEL_LIMITS.memoryPrompt;
+    for (const m of ordered) {
+      const tag = m.kind === "constraint" ? "[禁区] " : m.kind === "preference" ? "[偏好] " : "";
+      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
+      const line = `- [${m.id}] ${tag}${m.text}${until}`;
+      if (line.length + 1 > remaining) {
+        lines.push("还有较早的群组记忆未列出，可用 channel_memories 或 channel_search_memory 查看。");
+        break;
+      }
+      lines.push(line);
+      remaining -= line.length + 1;
+    }
   }
 
   lines.push(
@@ -1740,7 +1938,7 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
     "- `channel_transfer`：当整个请求完全属于另一位成员的职责范围时，将任务整单转交给对方，然后直接结束本轮回复。",
     "- `channel_reply`：需要向本群组另一位成员快速提问、核对细节或确认接口时发起简短追问（每轮最多 2 次）。",
     "- `channel_history`：翻阅更早的群组消息记录。",
-    "- `channel_remember` / `channel_forget_memory` / `channel_memories`：维护本群组专属长期记忆。",
+    "- `channel_remember` / `channel_update_memory` / `channel_forget_memory` / `channel_search_memory` / `channel_memories`：维护与检索本群组专属长期记忆（支持核心/禁区/有效期与历史版本检索）。",
     "- `channel_read_notebook` / `channel_update_notebook`：读写本群组共享工作状态本（跟踪当前项目进展、待办与约定）。",
     "- 直接面向群组中的用户作答，不要重复套一层自己的名字前缀。",
   );

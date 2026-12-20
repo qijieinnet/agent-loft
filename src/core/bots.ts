@@ -15,6 +15,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
 import { sql, transaction } from "./db.js";
+import { purgeBotMemory } from "./memory.js";
 import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin, validateToolSelection, type Engine, type ExpertTools } from "./experts.js";
 import {
   agentBinding,
@@ -833,6 +834,10 @@ export function deleteBot(actorId: string, botId: string): boolean {
   const affected = botMemberUserIds(botId);
   const now = Date.now();
   transaction(() => {
+    purgeBotMemory(bot.owner, botId);
+    // 成员私聊（包括已退出的成员）也可能在各自账号下写过这个 Bot 的专属记忆。
+    const others = sql("SELECT DISTINCT user_id FROM memory_items WHERE bot_id = ? AND user_id != ?").all(botId, bot.owner);
+    for (const row of others) purgeBotMemory(String(row.user_id), botId);
     sql("DELETE FROM bot_deferred_notices WHERE bot_id = ?").run(botId);
     sql("DELETE FROM bot_requests WHERE bot_id = ?").run(botId);
     sql("DELETE FROM bot_activities WHERE bot_id = ?").run(botId);
