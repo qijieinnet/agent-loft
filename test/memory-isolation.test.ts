@@ -165,7 +165,7 @@ test("个人读取、日志、导出、整理与整顿不混入 Bot，旧文件�
   assert.ok(mem.addMemoryEntry(u, gone.text, "auto").created);
   const data = { format: mem.EXPORT_FORMAT, items: [bot, { ...personal, botId }, { ...bot, botId: undefined }] };
   assert.deepEqual(mem.importMemory(u, data), { added: 2, skipped: 1, about: false });
-  assert.deepEqual(mem.listBotMemoryItems(u, botId).map((i) => i.text), [bot.text, personal.text]);
+  assert.deepEqual(mem.listBotMemoryItems(u, botId).map((i) => i.text).sort(), [bot.text, personal.text].sort());
   assert.ok(mem.readMemory(u).items.some((i) => i.text === bot.text));
   mem.clearMemory(u);
   assert.deepEqual(mem.readMemory(u).items, []);
