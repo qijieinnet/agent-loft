@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -200,4 +201,53 @@ test("远程桌面：权限跟着远程控制走，总开关关了谁都不能�
     assert.equal(st.available, false);
     assert.match(st.reason!, /:987/);
   }
+});
+
+test("macOS 隔离 PTY：多次 spawn/kill 后主进程零 /dev/ptmx、revoked 与 kqueue 泄漏", { skip: process.platform !== "darwin" || !terms.terminalAvailability().available }, async () => {
+  const { pty: ptyMod } = pty.loadNodePty();
+  assert.ok(ptyMod);
+
+  const countLeaks = () => {
+    const out = execFileSync("lsof", ["-p", String(process.pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    let ptmx = 0;
+    let revoked = 0;
+    let kqueue = 0;
+    for (const line of out.split("\n")) {
+      if (line.endsWith(" /dev/ptmx")) ptmx++;
+      if (line.endsWith(" (revoked)")) revoked++;
+      if (line.includes(" KQUEUE ")) kqueue++;
+    }
+    return { ptmx, revoked, kqueue };
+  };
+
+  const before = countLeaks();
+
+  // 1) 连续 8 次正常退出的 PTY，验证输出完整与退出码准确
+  for (let i = 0; i < 8; i++) {
+    const out: string[] = [];
+    const code = await new Promise<number>((resolve) => {
+      const proc = ptyMod.spawn("/bin/sh", ["-c", `echo pty-run-${i}`], { cols: 80, rows: 24, cwd: home });
+      proc.onData((chunk) => out.push(chunk));
+      proc.onExit(({ exitCode }) => resolve(exitCode));
+    });
+    assert.equal(code, 0);
+    assert.match(out.join(""), new RegExp(`pty-run-${i}`));
+  }
+
+  // 2) 连续 4 次主动 kill 的长驻 PTY（模拟 quota 探测读完后主动 kill），验证 resize/kill 都能干净回收
+  for (let i = 0; i < 4; i++) {
+    await new Promise<void>((resolve) => {
+      const proc = ptyMod.spawn("/bin/sh", ["-c", "sleep 30"], { cols: 100, rows: 30, cwd: home });
+      proc.onExit(() => resolve());
+      proc.resize(132, 42);
+      setTimeout(() => proc.kill(), 40);
+    });
+  }
+
+  // 给内核极短时间回收已退出的子进程 FD
+  await new Promise((r) => setTimeout(r, 100));
+  const after = countLeaks();
+  assert.equal(after.ptmx, before.ptmx, `主进程 /dev/ptmx 泄漏：before=${before.ptmx}, after=${after.ptmx}`);
+  assert.equal(after.revoked, before.revoked, `主进程 revoked FD 泄漏：before=${before.revoked}, after=${after.revoked}`);
+  assert.equal(after.kqueue, before.kqueue, `主进程 kqueue 泄漏：before=${before.kqueue}, after=${after.kqueue}`);
 });
