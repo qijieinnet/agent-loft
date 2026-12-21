@@ -1,6 +1,6 @@
 import { fill, h, icon } from "../lib/dom.js";
 import { api } from "../lib/api.js";
-import { shownHere } from "../lib/shell.js";
+import { activeStageServer, fetchRemoteMetrics, getFederationState, HOME, isAllMode, isStageOnly, shownHere, stageServerInfo } from "../lib/shell.js";
 import { relTime } from "../lib/time.js";
 import { isAdmin, S, ui } from "../state.js";
 
@@ -32,6 +32,22 @@ const metricsState = {
   sidebarTimer: 0,
   onOpenDetail: null,
 };
+/** 融合模式下按远端服务器缓存的设备资源：serverId -> { data, at, loading, authBlocked } */
+const remoteMetrics = new Map();
+
+function currentMetricsTarget() {
+  if (isAllMode()) {
+    const serverId = activeStageServer();
+    return { serverId, server: stageServerInfo(), remote: serverId !== HOME };
+  }
+  return { serverId: HOME, server: null, remote: false };
+}
+
+function remoteMetricsEntry(serverId) {
+  let entry = remoteMetrics.get(serverId);
+  if (!entry) remoteMetrics.set(serverId, (entry = { data: null, at: 0, loading: false, authBlocked: false }));
+  return entry;
+}
 
 function legacyPrefKey() {
   return `loft.sysmetrics.sidebar.${S.user?.id ?? ""}`;
@@ -42,7 +58,8 @@ function itemsPrefKey() {
 }
 
 function isPageActive() {
-  return document.visibilityState === "visible" && shownHere();
+  if (isStageOnly()) return false;
+  return document.visibilityState === "visible" && (shownHere() || isAllMode());
 }
 
 export function sidebarMetricPrefs() {
@@ -165,6 +182,31 @@ function revokeMetricsAccess() {
   renderSidebarMetrics();
 }
 
+async function fetchSidebarMetrics(target = currentMetricsTarget()) {
+  if (target.remote) {
+    const entry = remoteMetricsEntry(target.serverId);
+    if (entry.authBlocked) return null;
+    if (entry.loading) return entry.data;
+    entry.loading = true;
+    try {
+      const res = await fetchRemoteMetrics(target.serverId);
+      if (res.status === 401 || res.status === 403) {
+        entry.authBlocked = true;
+        entry.data = null;
+        entry.at = 0;
+      } else if (res.ok && res.data) {
+        entry.data = res.data;
+        entry.at = Date.now();
+      }
+      if (currentMetricsTarget().serverId === target.serverId) renderSidebarMetrics();
+      return entry.data;
+    } finally {
+      entry.loading = false;
+    }
+  }
+  return fetchMetrics();
+}
+
 async function fetchMetrics() {
   if (!isAdmin() || metricsState.authBlocked) {
     revokeMetricsAccess();
@@ -246,8 +288,13 @@ function buildSidebarCells(data, prefs) {
 
 export function renderSidebarMetrics() {
   if (!ui.sysMetrics) return;
-  const enabled = isSidebarMetricsEnabled();
-  const data = metricsState.data;
+  const target = currentMetricsTarget();
+  const prefs = sidebarMetricPrefs();
+  const anyPrefOn = METRIC_ITEMS.some((m) => prefs[m.id]);
+  const entry = target.remote ? remoteMetrics.get(target.serverId) : metricsState;
+  const enabled = target.remote ? (anyPrefOn && !entry?.authBlocked) : isSidebarMetricsEnabled();
+  const data = entry?.data;
+  const updatedAt = entry?.at ?? 0;
   if (!enabled || !data) {
     ui.sysMetrics.hidden = true;
     fill(ui.sysMetrics);
@@ -255,7 +302,6 @@ export function renderSidebarMetrics() {
     return;
   }
 
-  const prefs = sidebarMetricPrefs();
   const { cells, ariaLabel } = buildSidebarCells(data, prefs);
   if (cells.length === 0) {
     ui.sysMetrics.hidden = true;
@@ -322,6 +368,9 @@ export function renderSidebarMetrics() {
     );
   }
 
+  const serverName = target.server?.name;
+  const tipTitle = serverName ? (data.hostname && data.hostname !== serverName ? `${serverName} (${data.hostname})` : serverName) : (data.hostname || "当前设备");
+  const footPrefix = serverName ? `${serverName} · ` : "";
   const tip = h(
     "div",
     { class: "quota-tip", id: "sys-metrics-detail", role: "tooltip" },
@@ -332,12 +381,12 @@ export function renderSidebarMetrics() {
         "div",
         { class: "qt-head" },
         h("span", { class: "agent-icon" }, icon("gauge")),
-        h("b", {}, data.hostname || "当前设备"),
+        h("b", {}, tipTitle),
         h("span", { class: "qt-plan" }, `${platformLabel(data.platform)} · ${data.cpu?.cores ?? 0} 核`),
       ),
       tipRows,
     ),
-    h("div", { class: "qt-foot" }, `${relTime(metricsState.at)}更新 · 点击查看详情`),
+    h("div", { class: "qt-foot" }, `${footPrefix}${relTime(updatedAt)}更新 · 点击查看详情`),
   );
 
   fill(
@@ -346,11 +395,11 @@ export function renderSidebarMetrics() {
       "button",
       {
         class: "quota-btn",
-        "aria-label": ariaLabel,
+        "aria-label": `${footPrefix}${ariaLabel}`,
         "aria-describedby": "sys-metrics-detail",
         onclick: (e) => {
           e.currentTarget?.blur?.();
-          metricsState.onOpenDetail?.();
+          metricsState.onOpenDetail?.(target.serverId);
         },
       },
       rows,
@@ -361,7 +410,11 @@ export function renderSidebarMetrics() {
 }
 
 function canPollSidebar() {
-  return isSidebarMetricsEnabled() && !metricsState.authBlocked && !!ui.sysMetrics?.isConnected;
+  if (!ui.sysMetrics?.isConnected) return false;
+  const target = currentMetricsTarget();
+  const anyPrefOn = METRIC_ITEMS.some((m) => sidebarMetricPrefs()[m.id]);
+  if (target.remote) return anyPrefOn && !remoteMetricsEntry(target.serverId).authBlocked;
+  return isSidebarMetricsEnabled() && !metricsState.authBlocked;
 }
 
 function scheduleSidebarPoll() {
@@ -371,7 +424,7 @@ function scheduleSidebarPoll() {
   metricsState.sidebarTimer = setTimeout(() => {
     metricsState.sidebarTimer = 0;
     if (!canPollSidebar() || !isPageActive()) return;
-    void fetchMetrics()
+    void fetchSidebarMetrics()
       .catch(() => {})
       .finally(() => {
         if (canPollSidebar() && isPageActive()) scheduleSidebarPoll();
@@ -385,6 +438,7 @@ export function stopSidebarMetrics(clearCache = false) {
   if (clearCache) {
     metricsState.data = null;
     metricsState.at = 0;
+    remoteMetrics.clear();
   }
 }
 
@@ -392,18 +446,12 @@ export function startSidebarMetrics(onOpenDetail) {
   if (typeof onOpenDetail === "function") metricsState.onOpenDetail = onOpenDetail;
   stopSidebarMetrics();
   metricsState.authBlocked = false;
-  if (!isAdmin()) {
-    metricsState.data = null;
-    metricsState.at = 0;
-    renderSidebarMetrics();
-    return;
-  }
   if (!canPollSidebar()) {
     renderSidebarMetrics();
     return;
   }
   if (!isPageActive()) return;
-  void fetchMetrics()
+  void fetchSidebarMetrics()
     .catch(() => {})
     .finally(() => {
       if (canPollSidebar() && isPageActive()) scheduleSidebarPoll();
@@ -411,13 +459,16 @@ export function startSidebarMetrics(onOpenDetail) {
 }
 
 function handleActiveChange() {
+  renderSidebarMetrics();
   if (!isPageActive()) {
     stopSidebarMetrics();
     return;
   }
   if (!canPollSidebar()) return;
-  if (Date.now() - metricsState.at >= SIDEBAR_POLL_MS) {
-    void fetchMetrics()
+  const target = currentMetricsTarget();
+  const at = target.remote ? remoteMetricsEntry(target.serverId).at : metricsState.at;
+  if (Date.now() - at >= SIDEBAR_POLL_MS) {
+    void fetchSidebarMetrics(target)
       .catch(() => {})
       .finally(() => {
         if (canPollSidebar() && isPageActive()) scheduleSidebarPoll();
@@ -429,6 +480,14 @@ function handleActiveChange() {
 
 document.addEventListener("visibilitychange", handleActiveChange);
 document.addEventListener("aim:shell-active", handleActiveChange);
+document.addEventListener("aim:federation", () => {
+  const target = currentMetricsTarget();
+  if (!target.remote) return;
+  const entry = remoteMetricsEntry(target.serverId);
+  if (!entry.at && !entry.loading && !entry.authBlocked && getFederationState(target.serverId).status === "ready") {
+    handleActiveChange();
+  }
+});
 
 // ---------- 设置 → 服务维护页「设备资源」卡片 ----------
 

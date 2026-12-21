@@ -53,6 +53,14 @@ if (window.parent !== window) {
         });
         return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
       }
+      if (m.action === "quota") {
+        const r = await readJson("/api/quota");
+        return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
+      }
+      if (m.action === "metrics") {
+        const r = await readJson("/api/system/metrics");
+        return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
+      }
       return reply({ ok: false, status: 400, error: "unsupported action" });
     } catch (err) {
       return reply({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) });

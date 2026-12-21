@@ -418,9 +418,13 @@ export async function boot() {
   WS.connect();
   if (desktopQuota) desktop.onQuota(applyDesktopQuota);
   else void loadQuota();
-  startSidebarMetrics(() => {
+  startSidebarMetrics((serverId) => {
     closeSide();
-    void openSettings("service");
+    if (isAllMode() && serverId && serverId !== HOME) {
+      switchStage(serverId, { kind: "settings", tab: "service" });
+    } else {
+      void openSettings("service");
+    }
   });
   homeReady = true;
   // 嵌入页在请求登录和配置时就可能收到目标会话。先消费通知，避免等待默认会话的历史。

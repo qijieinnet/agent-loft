@@ -10,6 +10,7 @@ import {
   getFederationState,
   HOME,
   loadRemoteDirPage,
+  loadRemoteImPage,
   openForAuth,
   refreshFederation,
   SH,
@@ -39,10 +40,13 @@ const fedState = (() => {
       recentFolded: !!saved.recentFolded,
       onlyActive: !!saved.onlyActive,
       openDirs: new Set(Array.isArray(saved.openDirs) ? saved.openDirs : []),
+      openIm: new Set(Array.isArray(saved.openIm) ? saved.openIm : []),
       recentShow: RECENT_LIMIT,
       dirShow: new Map(),
       dirLoading: new Set(),
       dirLoaded: new Set(),
+      imLoading: new Set(),
+      imLoaded: new Set(),
     };
   } catch {
     return {
@@ -50,10 +54,13 @@ const fedState = (() => {
       recentFolded: false,
       onlyActive: false,
       openDirs: new Set(),
+      openIm: new Set(),
       recentShow: RECENT_LIMIT,
       dirShow: new Map(),
       dirLoading: new Set(),
       dirLoaded: new Set(),
+      imLoading: new Set(),
+      imLoaded: new Set(),
     };
   }
 })();
@@ -67,6 +74,7 @@ function saveFedState() {
         recentFolded: fedState.recentFolded,
         onlyActive: fedState.onlyActive,
         openDirs: [...fedState.openDirs],
+        openIm: [...fedState.openIm],
       }),
     );
   } catch {
@@ -135,6 +143,7 @@ export function renderFederatedSidebar({
   openLocalChannel,
   newLocalDraft,
   loadLocalDir,
+  loadLocalIm,
   rerender,
 }) {
   const entries = collectFederatedEntries(localSummary);
@@ -259,7 +268,7 @@ export function renderFederatedSidebar({
                 onclick: () => primaryKey && openConvOn(server, primaryKey),
               },
               renderBotAvatar(bot, "side"),
-              h("span", { class: "title" }, bot.name),
+              h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
               serverTag(server),
               statusIndicator({ asking, busy, unread }),
             ),
@@ -300,13 +309,17 @@ export function renderFederatedSidebar({
                 onclick: () => openChannelOn(server, ch.id),
               },
               renderChannelBadge(ch, "side"),
-              h("span", { class: "title" }, ch.name),
+              h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
               serverTag(server),
-              statusIndicator({
-                asking: (ch.pendingCount ?? 0) > 0,
-                busy: !!ch.busy,
-                unread: !!ch.unread,
-              }),
+              ch.pendingCount > 0
+                ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
+                : ch.busy
+                  ? h("span", { class: "ch-side-meta" }, h("span", { class: "conv-spin", title: "成员运行中" }))
+                  : ch.unreadCount > 0 && !active
+                    ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
+                    : ch.unread && !active
+                      ? statusIndicator({ asking: false, busy: false, unread: true })
+                      : null,
             ),
           );
         }
@@ -444,7 +457,7 @@ export function renderFederatedSidebar({
     nodes.push(
       h(
         "div",
-        { class: "proj-row" },
+        { class: "proj-row", "data-dir": dir },
         h(
           "button",
           {
@@ -564,46 +577,153 @@ export function renderFederatedSidebar({
     }
   }
 
-  // 5. 跨服 IM 会话（飞书 / 微信，若存在）
-  const imRows = [];
+  // 5. 跨服 IM 分组（复用单服同款可折叠飞书机器人 / 微信分组，默认折叠，无额外大标题）
+  const imGroups = [];
   for (const { server, summary } of entries) {
     if (!summary?.ok) continue;
     const askKeys = new Set(summary.pending.map((i) => i.convKey));
     const reads = summary.resultReads ?? {};
-    for (const c of summary.conversations) {
-      if (c.hidden || (c.channel !== "feishu" && c.channel !== "weixin")) continue;
-      imRows.push({
+    const feishuConvs = summary.conversations
+      .filter((c) => !c.hidden && c.channel === "feishu")
+      .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+    const seenFeishu = new Set();
+    for (const bot of summary.feishuBots ?? []) {
+      const convs = feishuConvs.filter((c) => c.channelId === bot.id);
+      if (bot.enabled === false && convs.length === 0) continue;
+      seenFeishu.add(bot.id);
+      imGroups.push({
+        id: `feishu:${server.id}:${bot.id}`,
+        channel: "feishu",
+        channelId: bot.id,
+        name: bot.name || "飞书",
         server,
         summary,
-        conv: c,
-        asking: askKeys.has(c.key),
-        busy: !!c.busy,
-        unread: (c.resultAt ?? 0) > (reads[c.key] ?? 0),
+        convs,
+        askKeys,
+        reads,
+        at: convs[0]?.activeAt ?? 0,
+      });
+    }
+    const orphanFeishu = new Map();
+    for (const c of feishuConvs) {
+      if (seenFeishu.has(c.channelId)) continue;
+      if (!orphanFeishu.has(c.channelId)) orphanFeishu.set(c.channelId, []);
+      orphanFeishu.get(c.channelId).push(c);
+    }
+    for (const [botId, convs] of orphanFeishu) {
+      imGroups.push({
+        id: `feishu:${server.id}:${botId}`,
+        channel: "feishu",
+        channelId: botId,
+        name: "飞书",
+        server,
+        summary,
+        convs,
+        askKeys,
+        reads,
+        at: convs[0]?.activeAt ?? 0,
+      });
+    }
+    const weixinByUser = new Map();
+    for (const c of summary.conversations.filter((c) => !c.hidden && c.channel === "weixin")) {
+      if (!weixinByUser.has(c.channelId)) weixinByUser.set(c.channelId, []);
+      weixinByUser.get(c.channelId).push(c);
+    }
+    for (const [user, convs] of weixinByUser) {
+      convs.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+      imGroups.push({
+        id: `weixin:${server.id}:${user}`,
+        channel: "weixin",
+        channelId: user,
+        name: "微信",
+        server,
+        summary,
+        convs,
+        askKeys,
+        reads,
+        at: convs[0]?.activeAt ?? 0,
       });
     }
   }
-  imRows.sort((a, b) => (b.conv.activeAt ?? 0) - (a.conv.activeAt ?? 0));
-  if (imRows.length) {
+  imGroups.sort((a, b) => b.at - a.at);
+
+  for (const g of imGroups) {
+    const expanded = fedState.openIm.has(g.id);
+    const label = g.channel === "feishu" ? "飞书" : "微信";
+    const anyAsk = g.convs.some((c) => g.askKeys.has(c.key));
+    const anyBusy = g.convs.some((c) => c.busy);
+    const anyUnread = g.convs.some((c) => (c.resultAt ?? 0) > (g.reads[c.key] ?? 0));
     nodes.push(
-      h("div", { class: "proj-row" }, h("div", { class: "conv-item proj" }, h("span", { class: "title" }, "IM 渠道"))),
+      h(
+        "div",
+        { class: "proj-row bot-row" },
+        h(
+          "button",
+          {
+            class: "conv-item proj",
+            title: `${label} · ${g.name} · ${g.server.name}`,
+            "aria-expanded": String(expanded),
+            onclick: () => {
+              if (fedState.openIm.has(g.id)) {
+                fedState.openIm.delete(g.id);
+              } else {
+                fedState.openIm.add(g.id);
+                if (g.server.id === HOME) {
+                  void loadLocalIm?.(g.channel, g.channelId, DIR_LIMIT);
+                } else if (!fedState.imLoaded.has(g.id) && !fedState.imLoading.has(g.id)) {
+                  fedState.imLoading.add(g.id);
+                  const params = g.channel === "feishu"
+                    ? { scope: "bot", bot: g.channelId, limit: String(DIR_LIMIT) }
+                    : { scope: "weixin", user: g.channelId, limit: String(DIR_LIMIT) };
+                  void loadRemoteImPage(g.server.id, params).finally(() => {
+                    fedState.imLoading.delete(g.id);
+                    fedState.imLoaded.add(g.id);
+                    rerender();
+                  });
+                }
+              }
+              saveFedState();
+              rerender();
+            },
+          },
+          h("span", { class: "title" }, g.name),
+          serverTag(g.server),
+          caretEl(!expanded),
+          expanded ? null : statusIndicator({ asking: anyAsk, busy: anyBusy, unread: anyUnread }),
+        ),
+        h(
+          "span",
+          { class: "bot-channel", title: label },
+          h("span", { class: `brand-icon channel-mark ${g.channel}-mark`, html: ICON[g.channel], "aria-hidden": "true" }),
+        ),
+      ),
     );
-    for (const r of imRows.slice(0, 10)) {
-      const active = isTargetActive(r.server, r.summary, "conv", r.conv.key);
+    if (!expanded) continue;
+    const loading = fedState.imLoading.has(g.id);
+    for (const c of g.convs.slice(0, DIR_LIMIT)) {
+      const active = isTargetActive(g.server, g.summary, "conv", c.key);
       nodes.push(
         h(
           "button",
           {
-            class: `conv-item sub${active ? " active" : ""}`,
-            "data-key": r.server.id === HOME ? r.conv.key : null,
-            title: `${convTitleOf(r.conv)} · ${r.server.name}`,
-            onclick: () => openConvOn(r.server, r.conv.key),
+            class: `conv-item sub proj-child${active ? " active" : ""}`,
+            "data-key": g.server.id === HOME ? c.key : null,
+            title: `${convTitleOf(c)}\n${label} · ${g.server.name}`,
+            onclick: () => openConvOn(g.server, c.key),
           },
-          h("span", { class: `brand-icon lead channel-mark ${r.conv.channel}-mark`, html: ICON[r.conv.channel] }),
-          h("span", { class: "title" }, convTitleOf(r.conv)),
-          serverTag(r.server),
-          statusIndicator(r),
+          h("span", { class: "title" }, convTitleOf(c)),
+          statusIndicator({
+            asking: g.askKeys.has(c.key),
+            busy: !!c.busy,
+            unread: (c.resultAt ?? 0) > (g.reads[c.key] ?? 0),
+          }),
         ),
       );
+    }
+    if (loading) {
+      nodes.push(h("div", { class: "sub-more proj-child" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
+    } else if (!g.convs.length) {
+      nodes.push(h("div", { class: "conv-empty sub proj-child" }, "还没有会话"));
     }
   }
 

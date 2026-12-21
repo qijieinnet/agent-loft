@@ -635,6 +635,7 @@ export function buildLocalSummary() {
     bots: S.bots ?? [],
     pending: [...S.pending.values()].filter((i) => !i.settled),
     resultReads,
+    quotaEnabled: S.quotaEnabled,
     remote: S.remote ?? null,
     activeTarget,
   };
@@ -687,6 +688,12 @@ export function renderSidebar() {
       loadLocalDir: (dir, limit) => {
         const st = dirState(dir);
         if (st.next !== null && !st.loading) return fetchPage(st, { scope: "dir", dir, limit: String(limit) });
+      },
+      loadLocalIm: (channel, id, limit) => {
+        const st = channel === "feishu" ? botState(id) : weixinState(id);
+        if (st.next === null || st.loading) return;
+        const params = channel === "feishu" ? { scope: "bot", bot: id, limit: String(limit) } : { scope: "weixin", user: id, limit: String(limit) };
+        return fetchPage(st, params);
       },
       rerender: () => renderSidebar(),
     });

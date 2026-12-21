@@ -62,6 +62,7 @@ export function normalizeServerSummary(raw, prev = null) {
     feishuBots,
     pending,
     resultReads,
+    quotaEnabled: raw.quotaEnabled !== undefined ? raw.quotaEnabled !== false : prev?.quotaEnabled ?? true,
     remote: raw.remote ?? prev?.remote ?? null,
     activeTarget: raw.activeTarget ?? prev?.activeTarget ?? null,
   };
@@ -383,9 +384,32 @@ export function createFederation({
     return res.data;
   }
 
+  async function loadImPage(serverId, params) {
+    const res = await request(serverId, "page", params);
+    if (!res.ok || !Array.isArray(res.data?.conversations)) return null;
+    const st = stateOf(serverId);
+    if (st.summary) {
+      const map = new Map(st.summary.conversations.map((c) => [c.key, c]));
+      for (const c of res.data.conversations) {
+        if (!c.hidden) map.set(c.key, c);
+      }
+      st.summary.conversations = [...map.values()];
+      onChange?.();
+    }
+    return res.data;
+  }
+
   async function searchRemote(serverId, q, expert) {
     const res = await request(serverId, "search", { q, ...(expert ? { expert } : {}) });
     return res.ok && Array.isArray(res.data?.results) ? res.data.results : [];
+  }
+
+  async function fetchQuota(serverId) {
+    return request(serverId, "quota");
+  }
+
+  async function fetchMetrics(serverId) {
+    return request(serverId, "metrics");
   }
 
   async function settleInteraction(serverId, id, body) {
@@ -462,7 +486,10 @@ export function createFederation({
     refreshServer,
     refreshAll,
     loadDirPage,
+    loadImPage,
     searchRemote,
+    fetchQuota,
+    fetchMetrics,
     settleInteraction,
     onMessage,
     setActive,

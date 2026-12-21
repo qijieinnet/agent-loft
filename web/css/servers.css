@@ -433,17 +433,28 @@ html.shell-stage-only .main {
   margin-left: auto;
 }
 
-.conv-item .srv-tag ~ :is(.dot, .conv-spin) {
+.conv-item .srv-tag ~ :is(.dot, .conv-spin, .task-mark, .feishu-mark, .ch-side-meta) {
   margin-left: 0;
 }
 
+/* 文件夹与 IM 分组行：设备名紧跟标题后面，不与右侧 + 按钮或渠道图标重叠 */
 .proj-row .conv-item.proj .srv-tag {
+  margin-left: 2px;
+}
+
+.proj-row .conv-item.proj .srv-tag ~ :is(.dot, .conv-spin) {
   margin-left: auto;
 }
 
 html.shell-all .proj-row:has(.proj-new):hover .conv-item.proj,
 html.shell-all .proj-row:has(.proj-new):focus-within .conv-item.proj {
-  padding-right: 34px;
+  padding-right: 36px;
+}
+
+@media (pointer: coarse) {
+  html.shell-all .proj-row:has(.proj-new) .conv-item.proj {
+    padding-right: 36px;
+  }
 }
 
 html.shell-all .recent-row:has(.fed-filter-chip) .conv-item.proj {

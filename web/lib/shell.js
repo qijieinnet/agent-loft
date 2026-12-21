@@ -67,6 +67,13 @@ export function activeStageServer() {
   return SH.current === ALL ? SH.stage : SH.current;
 }
 
+/** 当前右侧主舞台对应的服务器元数据（含 id/name/icon） */
+export function stageServerInfo() {
+  if (SH.role !== "host") return null;
+  const id = activeStageServer();
+  return SH.servers.find((s) => s.id === id) ?? null;
+}
+
 /** 这个页面现在是不是用户眼前那一个：外壳切到了别的服务器、或者被嵌着但没在显示，就不算 */
 export function shownHere() {
   if (SH.role === "host") return activeStageServer() === HOME;
@@ -236,8 +243,20 @@ export function loadRemoteDirPage(serverId, dir, limit) {
   return federation.loadDirPage(serverId, dir, limit);
 }
 
+export function loadRemoteImPage(serverId, params) {
+  return federation.loadImPage(serverId, params);
+}
+
 export function searchRemoteServer(serverId, q, expert) {
   return federation.searchRemote(serverId, q, expert);
+}
+
+export function fetchRemoteQuota(serverId) {
+  return federation.fetchQuota(serverId);
+}
+
+export function fetchRemoteMetrics(serverId) {
+  return federation.fetchMetrics(serverId);
 }
 
 export function settleRemoteInteraction(serverId, id, body) {
@@ -888,6 +907,10 @@ async function handleGuestFedReq(m) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(m.body ?? {}),
       };
+    } else if (m.action === "quota") {
+      url = "/api/quota";
+    } else if (m.action === "metrics") {
+      url = "/api/system/metrics";
     } else {
       return reply({ ok: false, status: 400, error: "unsupported action" });
     }

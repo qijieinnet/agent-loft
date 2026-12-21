@@ -2,6 +2,7 @@ import { agentIcon, fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { desktop, desktopQuota, S, ui } from "../state.js";
+import { activeStageServer, fetchRemoteQuota, getFederationState, HOME, isAllMode, isStageOnly, stageServerInfo } from "../lib/shell.js";
 import { syncSideBottom } from "./system-metrics.js";
 
 // ---------- 侧栏底部的账号额度 ----------
@@ -18,10 +19,56 @@ import { syncSideBottom } from "./system-metrics.js";
 // 查好推过来；点一下额度区域是请桌面端去刷新。
 
 export const quotaState = { data: null, at: 0, loading: false, timer: 0, idle: 0 };
+/** 融合模式下按远端服务器缓存的额度：serverId -> { data, at, loading } */
+const remoteQuotas = new Map();
 const QUOTA_SERVER_CACHE = 60_000;
 const quotaInterval = () => (S.quotaEnabled ? (S.quotaRefreshMin ?? 10) * 60_000 : 0);
 
-export async function loadQuota() {
+function currentQuotaTarget() {
+  if (isAllMode()) {
+    const serverId = activeStageServer();
+    return { serverId, server: stageServerInfo(), remote: serverId !== HOME };
+  }
+  return { serverId: HOME, server: null, remote: false };
+}
+
+function remoteQuotaEntry(serverId) {
+  let entry = remoteQuotas.get(serverId);
+  if (!entry) remoteQuotas.set(serverId, (entry = { data: null, at: 0, loading: false }));
+  return entry;
+}
+
+export async function loadQuota(targetId = currentQuotaTarget().serverId) {
+  // Guest 处于融合模式隐藏侧栏时，由外壳按需拉取，避免重复轮询。
+  if (isStageOnly()) return;
+  if (targetId !== HOME && isAllMode()) {
+    const summary = getFederationState(targetId).summary;
+    const entry = remoteQuotaEntry(targetId);
+    if (summary && summary.quotaEnabled === false) {
+      entry.data = null;
+      if (currentQuotaTarget().serverId === targetId) renderQuota();
+      return;
+    }
+    if (entry.loading) return;
+    entry.loading = true;
+    if (currentQuotaTarget().serverId === targetId) ui.quota?.classList.add("loading");
+    try {
+      const res = await fetchRemoteQuota(targetId);
+      if (res.ok && Array.isArray(res.data?.quotas)) {
+        entry.data = res.data.quotas;
+        entry.at = Date.now();
+      }
+    } catch {
+      // 保留旧数据
+    } finally {
+      entry.loading = false;
+      if (currentQuotaTarget().serverId === targetId) {
+        ui.quota?.classList.remove("loading");
+        renderQuota();
+      }
+    }
+    return;
+  }
   if (!S.quotaEnabled) {
     quotaState.data = null;
     renderQuota();
@@ -34,7 +81,7 @@ export async function loadQuota() {
   }
   if (quotaState.loading) return;
   quotaState.loading = true;
-  ui.quota?.classList.add("loading");
+  if (!currentQuotaTarget().remote) ui.quota?.classList.add("loading");
   try {
     const data = await api("/api/quota");
     quotaState.data = data.quotas;
@@ -44,7 +91,7 @@ export async function loadQuota() {
     // 保留旧数据
   } finally {
     quotaState.loading = false;
-    ui.quota?.classList.remove("loading");
+    if (!currentQuotaTarget().remote) ui.quota?.classList.remove("loading");
     renderQuota();
     scheduleIdleQuota();
   }
@@ -81,7 +128,31 @@ export function scheduleQuota() {
 
 document.addEventListener("visibilitychange", () => {
   if (desktopQuota || document.visibilityState !== "visible" || !ui.quota || !quotaInterval()) return;
-  if (Date.now() - quotaState.at >= quotaInterval()) void loadQuota();
+  const target = currentQuotaTarget();
+  const at = target.remote ? remoteQuotaEntry(target.serverId).at : quotaState.at;
+  if (Date.now() - at >= quotaInterval()) void loadQuota(target.serverId);
+});
+
+function syncStageQuota() {
+  if (!ui.quota) return;
+  const target = currentQuotaTarget();
+  renderQuota();
+  if (target.remote) {
+    const entry = remoteQuotaEntry(target.serverId);
+    if (!entry.loading && (!entry.at || Date.now() - entry.at >= QUOTA_SERVER_CACHE)) {
+      void loadQuota(target.serverId);
+    }
+  }
+}
+
+document.addEventListener("aim:shell-active", syncStageQuota);
+document.addEventListener("aim:federation", () => {
+  const target = currentQuotaTarget();
+  if (!target.remote) return;
+  const entry = remoteQuotaEntry(target.serverId);
+  if (!entry.at && !entry.loading && getFederationState(target.serverId).status === "ready") {
+    void loadQuota(target.serverId);
+  }
 });
 
 /** 重置时间：今天只写时分，明天带「明天」，再往后带日期。 */
@@ -102,7 +173,14 @@ function quotaLevel(p) {
   return p >= 90 ? "danger" : p >= 75 ? "warn" : "";
 }
 
-function availableQuotas() {
+function availableQuotas(target = currentQuotaTarget()) {
+  if (target.remote) {
+    const summary = getFederationState(target.serverId).summary;
+    if (summary && summary.quotaEnabled === false) return [];
+    const agents = summary?.agents ?? [];
+    const data = remoteQuotas.get(target.serverId)?.data ?? [];
+    return data.filter((q) => q.agent !== "agy" || agents.some((a) => a.id === "agy" && a.enabled && a.allowed !== false));
+  }
   if (!S.quotaEnabled) return [];
   return (quotaState.data ?? []).filter(q => q.agent !== "agy" || S.agents.some(a => a.id === "agy" && a.enabled && a.allowed));
 }
@@ -161,16 +239,17 @@ function updatePicker(box, list, prefs) {
 
 export function compactQuotaSettings() {
   const box = h("div", { id: "quota-compact-settings" });
-  updatePicker(box, availableQuotas(), compactPrefs());
+  updatePicker(box, availableQuotas({ serverId: HOME, server: null, remote: false }), compactPrefs());
   return h("div", { class: "section" }, h("h4", {}, "侧边栏快捷显示"),
     h("p", { class: "muted" }, "选择常驻显示的额度。悬停或用键盘聚焦时可查看全部明细。"), box);
 }
 
 export function renderQuota() {
-  const list = availableQuotas();
+  const target = currentQuotaTarget();
+  const list = availableQuotas(target);
   const prefs = compactPrefs();
   const picker = document.getElementById("quota-compact-settings");
-  if (picker) updatePicker(picker, list, prefs);
+  if (picker) updatePicker(picker, availableQuotas({ serverId: HOME, server: null, remote: false }), prefs);
   if (!ui.quota) return;
   ui.quota.hidden = list.length === 0;
   if (list.length === 0) {
@@ -178,6 +257,7 @@ export function renderQuota() {
     syncSideBottom();
     return;
   }
+  const updatedAt = target.remote ? (remoteQuotas.get(target.serverId)?.at ?? 0) : quotaState.at;
   const rows = [];
   for (const q of list) {
     const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
@@ -190,6 +270,7 @@ export function renderQuota() {
           h("span", { class: "q-pct" }, `${Math.round(w.percent)}%`)))));
     });
   }
+  const serverPrefix = target.server ? `${target.server.name} · ` : "";
   const tip = h(
     "div",
     { class: "quota-tip", id: "quota-detail", role: "tooltip" },
@@ -211,8 +292,8 @@ export function renderQuota() {
         q.reached ? h("div", { class: "qt-extra danger" }, "已达上限，等窗口重置后才能继续") : null,
       ),
     ),
-    h("div", { class: "qt-foot" }, `${relTime(quotaState.at)}更新 · 点击刷新`),
+    h("div", { class: "qt-foot" }, `${serverPrefix}${relTime(updatedAt)}更新 · 点击刷新`),
   );
-  fill(ui.quota, h("button", { class: "quota-btn", "aria-label": "订阅额度，点击刷新", "aria-describedby": "quota-detail", onclick: () => void loadQuota() }, rows.length ? rows : "额度"), tip);
+  fill(ui.quota, h("button", { class: "quota-btn", "aria-label": `${serverPrefix}订阅额度，点击刷新`, "aria-describedby": "quota-detail", onclick: () => void loadQuota(target.serverId) }, rows.length ? rows : "额度"), tip);
   syncSideBottom();
 }
