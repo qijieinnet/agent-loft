@@ -2052,3 +2052,27 @@ test("Bot 上下文滚存提示与临时放行条挂载在输入框外上方并�
   assert.deepEqual(rollovers, [{ convKey: "web:roll" }]);
   assert.equal(await page.locator(".bot-rollover-banner").count(), 0);
 });
+
+test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可双击重命名", async (t) => {
+  const bot = { id: "b_dbl", name: "莫斯", agent: "codex", isShared: true, isOwner: true, members: [{ userId: "u1" }], defaultConvKey: "web:bot_shared", mainConvKey: "web:bot_dm", sharedConvKey: "web:bot_shared" };
+  const convs = [
+    { key: "web:bot_shared", botId: bot.id, botRole: "shared", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 300 },
+    { key: "web:bot_dm", botId: bot.id, botRole: "main", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 200 },
+    { key: "web:normal", title: "普通会话", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 100 },
+  ];
+  const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations: convs } });
+  page.setDefaultTimeout(6000);
+
+  const botRow = page.locator('.conv-list .bot-conv-item[data-personal-bot="b_dbl"]');
+  await botRow.waitFor();
+  await botRow.dblclick();
+  assert.equal(await page.locator(".modal h3", { hasText: "重命名会话" }).count(), 0, "双击 Bot 主行不应弹出重命名会话");
+
+  const subRow = page.locator('.conv-list .bot-sub-row[data-key="web:bot_dm"]');
+  await subRow.dblclick();
+  assert.equal(await page.locator(".modal h3", { hasText: "重命名会话" }).count(), 0, "双击 Bot 子行不应弹出重命名会话");
+
+  const normalRow = page.locator('.conv-list .conv-item[data-key="web:normal"]').first();
+  await normalRow.dblclick();
+  await page.locator(".modal h3", { hasText: "重命名会话" }).waitFor();
+});

@@ -415,13 +415,19 @@ function renderLayout() {
   ui.settings = null;
   ui.convList = h("div", { class: "conv-list" });
   // 双击重命名。第一下单击会打开会话、侧栏整体重绘，元素已经换了，浏览器自己的 dblclick
-  // 不一定触发；所以按 data-key 自己判断「同一条、两次按下间隔很短」
+  // 不一定触发；所以按 data-key 自己判断「同一条、两次按下间隔很短」。
+  // 侧栏 Bot 列表中的条目（主对话及共享/私聊子行）不允许双击打开「重命名会话」。
   let lastDown = { key: null, at: 0 };
   ui.convList.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    const key = e.target.closest?.("[data-key]")?.dataset.key;
+    const item = e.target.closest?.("[data-key]");
+    const key = item?.dataset.key;
+    if (!key || item.closest("[data-personal-bot], .bot-conv-item, .bot-sub-row, [data-bot-item]") || S.convs.get(key)?.botId) {
+      lastDown = { key: null, at: 0 };
+      return;
+    }
     const now = Date.now();
-    if (key && key === lastDown.key && now - lastDown.at < 400) {
+    if (key === lastDown.key && now - lastDown.at < 400) {
       lastDown = { key: null, at: 0 };
       e.preventDefault();
       renameConv(key);

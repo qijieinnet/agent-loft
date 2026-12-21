@@ -4,16 +4,35 @@ import { placeChildren } from "./chat-primitives.js";
 const labels = { assign: "委托", reply: "核对", transfer: "整单转交" };
 const states = { queued: "排队中", waiting: "等待协作", streaming: "处理中", completed: "已完成", error: "执行失败", cancelled: "已停止" };
 
-export function collaborationEntry(m) {
+export function collaborationEntry(m, { onSummaryClick, onToggle } = {}) {
   const { kind, subject, targetName } = m.collaboration;
   const status = h("span", { class: "ch-collab-state" });
-  const summary = h("summary", {},
+  let entry;
+  const summary = h("summary", {
+    onclick: () => {
+      if (entry) entry.pendingUserToggle = true;
+      onSummaryClick?.(root, summary);
+    },
+  },
     h("span", { class: "ch-collab-route" }, m.authorName, " → ", targetName),
     h("span", { class: "ch-collab-kind" }, labels[kind]),
     h("span", { class: "ch-collab-title" }, subject), status, icon("down"));
   const description = h("div", { class: "ch-collab-subject" }, subject);
-  const root = h("details", { class: "ch-collab", "data-msg-id": m.id, "data-kind": kind }, summary, description);
-  return { m, kind: "collaboration", root, summary, status, description };
+  const root = h("details", {
+    class: "ch-collab",
+    "data-msg-id": m.id,
+    "data-kind": kind,
+    ontoggle: () => {
+      const fromUser = !!entry?.pendingUserToggle;
+      if (entry) entry.pendingUserToggle = false;
+      if (fromUser) {
+        entry.userToggled = true;
+        onToggle?.(root.open, root, summary, entry);
+      }
+    },
+  }, summary, description);
+  entry = { m, kind: "collaboration", root, summary, status, description, userToggled: false, pendingUserToggle: false };
+  return entry;
 }
 
 // 仅使用服务端标记建立关系。普通 @多人、用户引用、缺少关联信息的旧消息仍按时间顺序显示。
@@ -78,7 +97,7 @@ export function syncChannelCollaboration(messages, views, container, patchAi) {
     const content = transfer ? (parent?.transferred === notice ? parent : null) : child;
     placeChildren(root, [notice.summary, notice.description, content?.root]);
     const autoOpen = !transfer && (failed || !parent || state === "streaming" || parent.m.status !== "completed");
-    if (notice.autoOpen !== autoOpen) {
+    if (!notice.userToggled && notice.autoOpen !== autoOpen) {
       root.open = autoOpen;
       notice.autoOpen = autoOpen;
     }

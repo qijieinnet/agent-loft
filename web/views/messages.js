@@ -31,6 +31,7 @@ import {
   syncStepsView,
   syncThinkingView,
 } from "./chat-primitives.js";
+import { bindScrollFollow, createDetailsScrollGuard } from "./scroll-follow.js";
 
 export { openLightbox };
 
@@ -423,15 +424,48 @@ function fitSpacer() {
   // 顶栏是叠在消息区上面的：让出它的高度，再留一点空
   const covered = Math.max(0, ui.topbar.getBoundingClientRect().bottom - ui.messages.getBoundingClientRect().top);
   const top = Math.max(0, pin.offsetTop - covered - 12);
-  const need = top + ui.messages.clientHeight - ui.msgInner.offsetHeight;
-  ui.spacer.style.height = `${Math.max(0, Math.ceil(need))}px`;
+  // 仅在跟随态动态调整留白；用户手动浏览并展开/折叠过程时不突然改写留白高度导致滚动条跳动
+  if (ui.follow) {
+    const need = top + ui.messages.clientHeight - ui.msgInner.offsetHeight;
+    ui.spacer.style.height = `${Math.max(0, Math.ceil(need))}px`;
+  }
   return top;
 }
+
+const msgDetailsGuard = createDetailsScrollGuard({
+  getScroller: () => ui.messages,
+  getSpacer: () => ui.spacer,
+  isFollowing: () => !!ui.follow,
+  setFollowing: (v) => {
+    ui.follow = v;
+    if (v) ui.smoothUntil = 0;
+  },
+  stopFollowing: userScrolled,
+  fitSpacer,
+  afterLayout,
+  updateToBottom: updateToBottomBtn,
+  isTailDetails: (details) => {
+    const msgEl = details?.closest?.(".msg-ai");
+    if (!msgEl) return false;
+    const last = S.items.findLast((it) => !it.queued);
+    if (last?.el === msgEl) return true;
+    const lastAi = S.items.findLast((it) => it.type === "ai");
+    return !!lastAi && lastAi.el === msgEl && !lastAi.done;
+  },
+});
 
 /** 回到跟随模式并贴到底：打开会话、点「回到底部」时用 */
 export function scrollToBottom() {
   ui.follow = true;
+  ui.smoothUntil = 0;
   afterLayout();
+  requestAnimationFrame(() => {
+    if (!ui.follow) return;
+    afterLayout();
+    requestAnimationFrame(() => {
+      if (ui.follow) afterLayout();
+    });
+  });
 }
 
 /** 把刚发出的这条消息顶到最上面 */
@@ -458,15 +492,20 @@ function updateToBottomBtn() {
 
 export function bindScrollWatch() {
   const m = ui.messages;
-  m.addEventListener("wheel", userScrolled, { passive: true });
-  m.addEventListener("touchmove", userScrolled, { passive: true });
-  // 点在滚动条上时事件目标就是滚动容器本身（点在内容上的是里面的元素）
-  m.addEventListener("pointerdown", (e) => e.target === m && userScrolled());
-  m.addEventListener("keydown", (e) => {
-    if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(e.key)) userScrolled();
+  bindScrollFollow(m, {
+    isFollowing: () => !!ui.follow,
+    setFollowing: (v) => {
+      ui.follow = v;
+      if (v) ui.smoothUntil = 0;
+    },
+    stopFollowing: userScrolled,
+    onScroll: updateToBottomBtn,
+    isProgrammatic: () => performance.now() <= (ui.smoothUntil ?? 0),
   });
   watchEarlierMessages(m, ui.msgInner, () => ui.follow || !!S.view);
-  m.addEventListener("scroll", updateToBottomBtn, { passive: true });
+  ui.msgInner.addEventListener("load", () => {
+    if (ui.follow) afterLayout();
+  }, true);
   // OpenUI @ToAssistant / 表单提交回传到当前对话
   ui.msgInner.addEventListener("aloft:openui-action", (e) => {
     if (S.view || !e.detail?.message) return;
@@ -799,7 +838,11 @@ function patchAi(item) {
     working,
     segment: item.segment,
     open: item.stepsOpen ?? false,
-    onToggle: (open) => (item.stepsOpen = open),
+    onSummaryClick: (details, summary) => msgDetailsGuard.beforeToggle(details, summary),
+    onToggle: (open, details, summary) => {
+      item.stepsOpen = open;
+      msgDetailsGuard.onToggle(open, details, summary, { live: !item.done });
+    },
   });
 
   // 定时任务这次没什么要说的：折叠成一行，展开能看到它顺手记的检查结果

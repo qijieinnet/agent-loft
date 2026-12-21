@@ -2335,3 +2335,83 @@ test("群组普通发送：晚到的重连快照不能覆盖刚顶到上方的�
   assert.equal(reads, 3);
   assert.equal(await page.locator('[data-msg-id="new"]').count(), 1);
 });
+
+test("展开过程与委托：过程列表内部和外层滚动条自动跟到底，历史过程展开/折叠不突跳", { timeout: 25000 }, async t => {
+  const page = await fixture(t, { width: 1080, height: 760 }, { drafts: true });
+  const channel = { id: "scrollfix", name: "滚动修复", bots: [{ botId: "b1", name: "莫斯" }, { botId: "b2", name: "马文" }], userCount: 1 };
+  const history = Array.from({ length: 12 }, (_, i) => ({
+    id: "h_" + i,
+    seq: i + 1,
+    authorKind: i % 2 === 0 ? "user" : "bot",
+    authorId: i % 2 === 0 ? "u1" : "b1",
+    authorName: i % 2 === 0 ? "qijie" : "莫斯",
+    text: `历史消息 ${i + 1}\n\n` + "填充文本。".repeat(25),
+    steps: i === 5 ? Array.from({ length: 8 }, (_, k) => ({ kind: "tool", text: `历史步骤 ${k + 1}` })) : [],
+    status: "completed",
+    createdAt: 1000 + i,
+    updatedAt: 1000 + i,
+  }));
+  const live = {
+    id: "live_1",
+    seq: 13,
+    authorKind: "bot",
+    authorId: "b1",
+    authorName: "莫斯",
+    text: "",
+    steps: Array.from({ length: 24 }, (_, k) => ({ kind: "tool", text: `正在执行步骤 ${k + 1}：分析日志与代码结构` })),
+    status: "streaming",
+    createdAt: 2000,
+    updatedAt: 2000,
+  };
+  await page.route("**/api/channels/scrollfix", route => route.fulfill({ json: { channel, messages: [...history, live], pending: [], schedule: [] } }));
+  await page.evaluate(async () => (await import("/views/channels.js")).openChannel("scrollfix"));
+  await page.waitForFunction(() => {
+    const el = document.querySelector(".ch-timeline");
+    return el && el.scrollHeight - el.scrollTop - el.clientHeight < 10;
+  });
+
+  // 1. 展开底部实时回复的过程：内层 .steps ol 自动滚到最后，后续新增步骤也持续滚到底
+  const liveSteps = page.locator('[data-msg-id="live_1"] details.steps');
+  await liveSteps.locator("summary").click();
+  await page.waitForFunction(() => {
+    const ol = document.querySelector('[data-msg-id="live_1"] details.steps ol');
+    return ol && ol.scrollHeight - ol.scrollTop - ol.clientHeight < 8;
+  });
+  await page.evaluate(async () => {
+    const { onChannelWsEvent } = await import("/views/channels.js");
+    for (let i = 25; i <= 30; i++) {
+      onChannelWsEvent({ channelId: "scrollfix", t: "ch-step", messageId: "live_1", kind: "tool", text: `新增步骤 ${i}` });
+    }
+  });
+  await page.waitForFunction(() => {
+    const ol = document.querySelector('[data-msg-id="live_1"] details.steps ol');
+    const scroller = document.querySelector(".ch-timeline");
+    return ol && ol.scrollHeight - ol.scrollTop - ol.clientHeight < 8
+      && scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 12;
+  });
+
+  // 2. 后台刷新同一群组（如 {t:"channels"} 触发）时，原地同步不销毁 DOM 也不折叠用户已展开的过程
+  await page.evaluate(() => { document.querySelector('[data-msg-id="live_1"]').dataset.inPlace = "1"; });
+  await page.evaluate(async () => (await import("/views/channels.js")).resubscribeActiveChannel());
+  await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => document.querySelector('[data-msg-id="live_1"]')?.dataset.inPlace), "1");
+  assert.equal(await liveSteps.evaluate(el => el.open), true);
+
+  // 3. 滚到历史消息展开/折叠过程：summary 视口位置保持稳定，不会突然甩回底部
+  const oldSummary = page.locator('[data-msg-id="h_5"] details.steps summary');
+  const beforeY = await page.evaluate(() => {
+    const scroller = document.querySelector(".ch-timeline");
+    const target = document.querySelector('[data-msg-id="h_5"] details.steps summary');
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -400 }));
+    scroller.scrollTop = Math.max(0, target.closest("[data-msg-id]").offsetTop - 120);
+    return target.getBoundingClientRect().top;
+  });
+  await oldSummary.click();
+  await page.waitForTimeout(50);
+  const afterOpenY = await oldSummary.evaluate(el => el.getBoundingClientRect().top);
+  assert.ok(Math.abs(afterOpenY - beforeY) < 8, `展开历史过程跳动过大：before=${beforeY}, after=${afterOpenY}`);
+  await oldSummary.click();
+  await page.waitForTimeout(50);
+  const afterCloseY = await oldSummary.evaluate(el => el.getBoundingClientRect().top);
+  assert.ok(Math.abs(afterCloseY - beforeY) < 8, `折叠历史过程跳动过大：before=${beforeY}, after=${afterCloseY}`);
+});

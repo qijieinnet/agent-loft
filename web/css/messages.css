@@ -5,6 +5,8 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-behavior: auto;
+  /* 滚动锚点由 JS 显式控制，避免浏览器原生 scroll anchoring 在展开/折叠过程或流式更新时引发突跳 */
+  overflow-anchor: none;
   /* 留白（.messages-spacer）按消息的 offsetTop 计算，要以滚动容器为准 */
   position: relative;
   outline: none;

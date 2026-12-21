@@ -26,6 +26,7 @@ import {
   syncStepsView,
   syncThinkingView,
 } from "./chat-primitives.js";
+import { bindScrollFollow, createDetailsScrollGuard } from "./scroll-follow.js";
 import { changeCwd } from "./conv-actions.js";
 import { linkReplyFiles } from "./file-preview.js";
 import { newDraft } from "./messages.js";
@@ -82,6 +83,7 @@ const C = {
   ro: null,
   nav: null,
   follow: true,
+  pendingScrollBottom: false,
   msgViews: new Map(), // messageId -> { m, kind, root, v, bubble, ... }
   dirtyMsgs: new Set(),
   flushScheduled: false,
@@ -501,6 +503,7 @@ function cleanupChannelDom() {
   C.pinMessageId = null;
   C.pinNext = false;
   C.smoothUntil = 0;
+  C.pendingScrollBottom = false;
   C.toBottomEl = null;
   C.composerHostEl = null;
   C.composerEl = null;
@@ -558,6 +561,10 @@ export async function openChannel(channelId) {
   if (ui.settings && !(await ui.settings.close())) return;
   if (S.view === "channel" && C.id === channelId) {
     closeSide();
+    C.follow = true;
+    C.pinMessageId = null;
+    C.smoothUntil = 0;
+    C.pendingScrollBottom = true;
     return refreshCurrentChannel(true);
   }
   if (S.current) WS.raw({ t: "unsub", key: S.current });
@@ -570,6 +577,7 @@ export async function openChannel(channelId) {
   C.id = channelId;
   C.drawerMemTab = null;
   C.follow = true;
+  C.pendingScrollBottom = true;
   C.pinMessageId = null;
   C.pinNext = false;
   C.smoothUntil = 0;
@@ -619,11 +627,37 @@ function fitChannelSpacer() {
   }
   const covered = Math.max(0, ui.topbar.getBoundingClientRect().bottom - C.timelineEl.getBoundingClientRect().top);
   const top = Math.max(0, pin.offsetTop - covered - 12);
-  const contentH = (C.timelineInnerEl?.offsetHeight ?? 0) + (C.ixWrapEl?.offsetHeight ?? 0);
-  const need = top + C.timelineEl.clientHeight - contentH;
-  C.spacerEl.style.height = `${Math.max(0, Math.ceil(need))}px`;
+  if (C.follow) {
+    const contentH = (C.timelineInnerEl?.offsetHeight ?? 0) + (C.ixWrapEl?.offsetHeight ?? 0);
+    const need = top + C.timelineEl.clientHeight - contentH;
+    C.spacerEl.style.height = `${Math.max(0, Math.ceil(need))}px`;
+  }
   return top;
 }
+
+const channelDetailsGuard = createDetailsScrollGuard({
+  getScroller: () => C.timelineEl,
+  getSpacer: () => C.spacerEl,
+  isFollowing: () => !!C.follow,
+  setFollowing: (v) => {
+    C.follow = v;
+    if (v) C.smoothUntil = 0;
+  },
+  stopFollowing: channelUserScrolled,
+  fitSpacer: fitChannelSpacer,
+  afterLayout: afterChannelLayout,
+  updateToBottom: updateChannelToBottomBtn,
+  isTailDetails: (details) => {
+    if (!C.timelineInnerEl || !details) return false;
+    const topMsg = details.closest(".ch-messages-inner > [data-msg-id]");
+    if (!topMsg) return false;
+    const topMsgs = [...C.timelineInnerEl.querySelectorAll(":scope > [data-msg-id]")];
+    const idx = topMsgs.indexOf(topMsg);
+    if (idx >= 0 && idx >= topMsgs.length - 2) return true;
+    const entry = C.msgViews.get(topMsg.dataset.msgId);
+    return !!entry && (entry.m?.status === "streaming" || entry.m?.status === "waiting");
+  },
+});
 
 function afterChannelLayout() {
   if (!C.timelineEl) return;
@@ -723,14 +757,20 @@ function mountChannelShell() {
       quote: (text, question) => quoteChannelMessage(message, text, question),
     };
   });
-  C.timelineEl.addEventListener("wheel", channelUserScrolled, { passive: true });
-  C.timelineEl.addEventListener("touchmove", channelUserScrolled, { passive: true });
-  C.timelineEl.addEventListener("pointerdown", (e) => e.target === C.timelineEl && channelUserScrolled());
-  C.timelineEl.addEventListener("keydown", (e) => {
-    if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(e.key)) channelUserScrolled();
+  bindScrollFollow(C.timelineEl, {
+    isFollowing: () => !!C.follow,
+    setFollowing: (v) => {
+      C.follow = v;
+      if (v) C.smoothUntil = 0;
+    },
+    stopFollowing: channelUserScrolled,
+    onScroll: updateChannelToBottomBtn,
+    isProgrammatic: () => performance.now() <= C.smoothUntil,
   });
   watchEarlierMessages(C.timelineEl, C.timelineInnerEl, () => C.follow);
-  C.timelineEl.addEventListener("scroll", updateChannelToBottomBtn, { passive: true });
+  C.timelineInnerEl.addEventListener("load", () => {
+    if (C.follow) afterChannelLayout();
+  }, true);
 
   mountChannelComposer();
   C.drawerHostEl = h("div", { style: "display:contents" });
@@ -763,6 +803,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
   const id = C.id;
   const my = ++C.token;
   const pinAtRequest = C.pinMessageId;
+  if (scrollBottom) C.pendingScrollBottom = true;
   C.loading = true;
   try {
     const data = await api(`/api/channels/${encodeURIComponent(id)}`);
@@ -772,10 +813,14 @@ async function refreshCurrentChannel(scrollBottom = false) {
     if (pinAtRequest !== C.pinMessageId && pinned && pinned.seq > data.channel.latestSeq) {
       return refreshCurrentChannel(false);
     }
+    const wantBottom = scrollBottom || C.pendingScrollBottom;
+    C.pendingScrollBottom = false;
     if (Number.isFinite(data.serverTime)) setServerTime(data.serverTime);
+    const prevChannelId = C.detail?.channel?.id;
+    const prevResetSeq = C.detail?.channel?.resetSeq;
     const editing = C.detail?.channel.isOwner === data.channel.isOwner
       && C.drawerHostEl?.querySelector(".sheet-form:is([data-dirty], :focus-within)");
-    const prevById = C.detail?.channel?.id === id ? new Map(C.messages.map((m) => [m.id, m])) : null;
+    const prevById = prevChannelId === id ? new Map(C.messages.map((m) => [m.id, m])) : null;
     C.detail = data;
     C.messages = (data.messages ?? []).map((incoming) => {
       const prev = prevById?.get(incoming.id);
@@ -798,15 +843,23 @@ async function refreshCurrentChannel(scrollBottom = false) {
         saveChannelDraft();
       }
     }
-    const anchor = !scrollBottom && !C.follow ? captureChannelScrollAnchor() : null;
+    if (wantBottom) {
+      C.follow = true;
+      C.smoothUntil = 0;
+    }
+    const anchor = !wantBottom && !C.follow ? captureChannelScrollAnchor() : null;
+    const canPatchInPlace = !scrollBottom && prevChannelId === id && prevResetSeq === data.channel.resetSeq && C.msgViews.size > 0 && C.messages.length > 0;
     renderChannelTopbarExtra();
-    renderTimeline();
+    if (canPatchInPlace) syncChannelMessagesInPlace();
+    else renderTimeline();
     renderChannelInteractions();
     renderChannelComposer();
+    autosizeChannelInput();
     if (!editing) renderChannelDrawer();
     scheduleSidebar();
 
-    if (scrollBottom) scrollTimelineToBottom(true);
+    if (wantBottom) scrollTimelineToBottom(true);
+    else if (C.follow) afterChannelLayout();
     else {
       if (anchor) restoreChannelScrollAnchor(anchor);
       updateChannelToBottomBtn();
@@ -860,8 +913,13 @@ function scrollTimelineToBottom(forceFollow = false) {
     C.follow = true;
     C.smoothUntil = 0;
   }
+  afterChannelLayout();
   requestAnimationFrame(() => {
+    if (!C.follow) return;
     afterChannelLayout();
+    requestAnimationFrame(() => {
+      if (C.follow) afterChannelLayout();
+    });
   });
 }
 
@@ -1147,7 +1205,11 @@ function patchChannelAi(entry) {
   syncStepsView(v, m.steps, {
     working,
     open: entry.stepsOpen ?? false,
-    onToggle: (open) => (entry.stepsOpen = open),
+    onSummaryClick: (details, summary) => channelDetailsGuard.beforeToggle(details, summary),
+    onToggle: (open, details, summary) => {
+      entry.stepsOpen = open;
+      channelDetailsGuard.onToggle(open, details, summary, { live: entry.m.status === "streaming" });
+    },
   });
 
   const enhance = m.convKey ? (box, opts) => linkReplyFiles(box, { ...opts, convKey: m.convKey }) : undefined;
@@ -1448,7 +1510,13 @@ function buildMessageEntry(m) {
     return entry;
   }
   if (m.authorKind === "system" && m.collaboration) {
-    const entry = collaborationEntry(m);
+    const entry = collaborationEntry(m, {
+      onSummaryClick: (details, summary) => channelDetailsGuard.beforeToggle(details, summary),
+      onToggle: (open, details, summary, notice) => {
+        const live = notice.state === "streaming" || notice.state === "waiting" || notice.state === "queued";
+        channelDetailsGuard.onToggle(open, details, summary, { live });
+      },
+    });
     C.msgViews.set(m.id, entry);
     return entry;
   }
@@ -1510,6 +1578,109 @@ function scheduleChannelPatch(msgId) {
   });
 }
 
+function createChannelHistoryButton() {
+  return earlierMessagesButton(C.timelineEl, {
+    stopFollowing: channelUserScrolled,
+    read: () => api(`/api/channels/${encodeURIComponent(C.id)}/messages?beforeSeq=${C.messages[0].seq}&limit=50`),
+    insert(page, btn) {
+      const older = page.messages.filter(m => !C.msgViews.has(m.id));
+      C.messages.unshift(...older);
+      const entries = older.map(buildMessageEntry);
+      const ids = new Set(older.map(m => m.id));
+      for (const entry of C.msgViews.values()) {
+        if (ids.has(entry.m.id) || !ids.has(entry.m.replyToId)) continue;
+        if (entry.kind === "ai") patchChannelAi(entry);
+        else if (entry.kind === "user") {
+          entry.root.querySelector(".ch-reply-quote")?.remove();
+          entry.root.prepend(renderReplyQuote(entry.m, true));
+        }
+      }
+      btn.after(...entries.map(e => e.root));
+      clampChannelUsers(entries);
+      syncChannelTimeline();
+      C.hasMore = !!page.hasMore;
+      return C.hasMore;
+    },
+  });
+}
+
+function channelMessageKind(m) {
+  if (m.status === "divider") return "divider";
+  if (m.authorKind === "system" && m.collaboration) return "collaboration";
+  if (m.authorKind === "system") return "system";
+  if (m.authorKind === "user") return "user";
+  return "ai";
+}
+
+function channelAiChanged(prev, next) {
+  return prev.status !== next.status
+    || prev.updatedAt !== next.updatedAt
+    || prev.text !== next.text
+    || (prev.steps?.length ?? 0) !== (next.steps?.length ?? 0)
+    || prev.footer !== next.footer
+    || prev.introLength !== next.introLength
+    || prev.topicId !== next.topicId
+    || (prev.attachments?.length ?? 0) !== (next.attachments?.length ?? 0);
+}
+
+/** 后台刷新同一群组时原地增量同步消息 DOM，保留过程/委托展开状态与已渲染视图，避免滚动条突跳。 */
+function syncChannelMessagesInPlace() {
+  if (!C.timelineInnerEl) return;
+  const keepIds = new Set(C.messages.map((m) => m.id));
+  for (const [id, entry] of [...C.msgViews.entries()]) {
+    if (!keepIds.has(id)) {
+      if (entry.root) {
+        unmountOpenUI(entry.root);
+        unmountDiagrams(entry.root);
+        entry.root.remove();
+      }
+      C.msgViews.delete(id);
+      C.dirtyMsgs.delete(id);
+    }
+  }
+  const newUsers = [];
+  for (const m of C.messages) {
+    const existing = C.msgViews.get(m.id);
+    const expectKind = channelMessageKind(m);
+    if (existing && existing.kind === expectKind && existing.root?.isConnected) {
+      const prev = existing.m;
+      existing.m = m;
+      if (expectKind === "ai") {
+        if (channelAiChanged(prev, m)) patchChannelAi(existing);
+      } else if (expectKind === "user") {
+        existing.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(m));
+        existing.root.querySelector(".user-actions")?.replaceWith(renderChannelUserActions(m));
+      }
+    } else {
+      if (existing?.root) {
+        unmountOpenUI(existing.root);
+        unmountDiagrams(existing.root);
+        existing.root.remove();
+      }
+      const next = buildMessageEntry(m);
+      if (next.kind === "user") newUsers.push(next);
+    }
+  }
+  let moreBtn = C.timelineInnerEl.querySelector(":scope > .history-more");
+  if (C.hasMore && C.messages.length) {
+    if (!moreBtn) moreBtn = createChannelHistoryButton();
+  } else if (moreBtn) {
+    moreBtn.remove();
+    moreBtn = null;
+  }
+  C.timelineInnerEl.querySelector(".ch-empty")?.remove();
+  syncChannelTimeline();
+  const topNodes = C.messages.map((m) => C.msgViews.get(m.id)).filter((e) => e && !e.nested).map((e) => e.root);
+  if (!topNodes.length) {
+    const welcome = renderWelcomeCard();
+    placeChildren(C.timelineInnerEl, [welcome]);
+  } else {
+    placeChildren(C.timelineInnerEl, [moreBtn, ...topNodes]);
+  }
+  if (newUsers.length) clampChannelUsers(newUsers);
+  afterChannelLayout();
+}
+
 function renderTimeline() {
   if (!C.timelineInnerEl) return;
   unmountOpenUI(C.timelineInnerEl);
@@ -1518,29 +1689,7 @@ function renderTimeline() {
   C.dirtyMsgs.clear();
   const nodes = [];
   if (C.hasMore && C.messages.length) {
-    nodes.push(earlierMessagesButton(C.timelineEl, {
-      stopFollowing: channelUserScrolled,
-      read: () => api(`/api/channels/${encodeURIComponent(C.id)}/messages?beforeSeq=${C.messages[0].seq}&limit=50`),
-      insert(page, btn) {
-        const older = page.messages.filter(m => !C.msgViews.has(m.id));
-        C.messages.unshift(...older);
-        const entries = older.map(buildMessageEntry);
-        const ids = new Set(older.map(m => m.id));
-        for (const entry of C.msgViews.values()) {
-          if (ids.has(entry.m.id) || !ids.has(entry.m.replyToId)) continue;
-          if (entry.kind === "ai") patchChannelAi(entry);
-          else if (entry.kind === "user") {
-            entry.root.querySelector(".ch-reply-quote")?.remove();
-            entry.root.prepend(renderReplyQuote(entry.m, true));
-          }
-        }
-        btn.after(...entries.map(e => e.root));
-        clampChannelUsers(entries);
-        syncChannelTimeline();
-        C.hasMore = !!page.hasMore;
-        return C.hasMore;
-      },
-    }));
+    nodes.push(createChannelHistoryButton());
   }
   if (!C.messages.length) {
     const welcome = renderWelcomeCard();
@@ -3034,6 +3183,7 @@ export function onChannelWsEvent(msg) {
       }
     }
     syncChannelBusy();
+    afterChannelLayout();
     if (hasOrphanStreaming()) scheduleReconcileStreaming(350);
     return;
   }
@@ -3135,7 +3285,10 @@ export function onChannelWsEvent(msg) {
       else list.unshift(msg.task);
       C.detail.tasks = list;
       const entry = C.msgViews.get(msg.task.requestMsgId);
-      if (entry) entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+      if (entry) {
+        entry.root.querySelector(".ch-delivery")?.replaceWith(renderChannelQueueNote(entry.m));
+        afterChannelLayout();
+      }
       if (["completed", "failed", "cancelled"].includes(msg.task.state)) {
         const stuck = C.messages.some((m) => m.taskId === msg.task.id && (m.status === "streaming" || m.status === "waiting"));
         if (stuck) scheduleReconcileStreaming(250);

@@ -108,7 +108,7 @@ function setText(el, text) {
  * - 进行中时摘要展示最新步骤首行并带 shimmer 扫光动画；
  * - 完成后展示「已完成 N 步」。
  */
-export function syncStepsView(v, steps, { working = false, segment = false, open = false, onToggle } = {}) {
+export function syncStepsView(v, steps, { working = false, segment = false, open = false, onSummaryClick, onToggle } = {}) {
   const list = steps ?? [];
   if (list.length === 0) {
     v.steps = null;
@@ -119,17 +119,37 @@ export function syncStepsView(v, steps, { working = false, segment = false, open
   if (!v.steps) {
     v.stepsText = h("span", { class: "steps-text" });
     v.stepsList = h("ol", {});
+    v.stepsFollow = true;
+    v.stepsList.addEventListener("scroll", () => {
+      const ol = v.stepsList;
+      if (!ol || ol.scrollHeight <= ol.clientHeight + 1) {
+        v.stepsFollow = true;
+        return;
+      }
+      v.stepsFollow = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 24;
+    }, { passive: true });
+    const summary = h("summary", {
+      onclick: () => onSummaryClick?.(v.steps, summary),
+    }, v.stepsText, h("span", { class: "chev" }, "›"));
     v.steps = h(
       "details",
       {
         class: "steps",
         open: !!open,
-        ontoggle: (e) => onToggle?.(e.currentTarget.open),
+        ontoggle: (e) => {
+          const el = e.currentTarget;
+          if (el.open && v.stepsWorking) {
+            v.stepsFollow = true;
+            if (v.stepsList) v.stepsList.scrollTop = v.stepsList.scrollHeight;
+          }
+          onToggle?.(el.open, el, summary);
+        },
       },
-      h("summary", {}, v.stepsText, h("span", { class: "chev" }, "›")),
+      summary,
       v.stepsList,
     );
   }
+  v.stepsWorking = working;
   const toText = (s) => (typeof s === "string" ? s : String(s?.text ?? ""));
   const lastText = toText(list[list.length - 1]).split("\n")[0];
   setText(
@@ -140,9 +160,13 @@ export function syncStepsView(v, steps, { working = false, segment = false, open
   );
   v.stepsText.classList.toggle("shimmer", working);
   const ol = v.stepsList;
-  if (ol.childElementCount > list.length) ol.replaceChildren();
+  const prevCount = ol.childElementCount;
+  if (prevCount > list.length) ol.replaceChildren();
   for (let i = ol.childElementCount; i < list.length; i++) {
     ol.append(h("li", {}, toText(list[i])));
+  }
+  if (ol.childElementCount > prevCount && v.steps.open && v.stepsFollow) {
+    ol.scrollTop = ol.scrollHeight;
   }
   return v.steps;
 }
