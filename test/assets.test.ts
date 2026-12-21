@@ -16,6 +16,7 @@ const { createUser } = await import("../src/core/users.js");
 const { createSession } = await import("../src/channels/web/auth.js");
 const { startWeb, stopWeb } = await import("../src/channels/web/server.js");
 const { assetToken, parseVersioned, stampIndex } = await import("../src/channels/web/assets.js");
+const { verifyUpgradeWeb } = await import("../src/core/upgrade-health.js");
 loadConfig();
 
 const webRoot = new URL("../web/", import.meta.url);
@@ -146,6 +147,7 @@ test("静态文件的缓存策略和接口耗时", { timeout: 20000 }, async (t)
     const br = await get(base, "/some/spa/path", { "Accept-Encoding": "br" });
     assert.equal(br.headers["content-encoding"], "br");
     assert.equal(zlib.brotliDecompressSync(br.body).toString(), html, "单页应用路径和压缩都是同一份");
+    await verifyUpgradeWeb("127.0.0.1", port);
   });
 
   await t.test("带最新指纹的资源长缓存，内容和老地址一样", async () => {

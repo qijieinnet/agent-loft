@@ -98,19 +98,28 @@ test("新版通过验证才生效，下一次升级启动失败会继续使用�
 
 test("重启检查读取首页引用的实际 JS、CSS 和 API，资源 404 会拒绝新版", async t => {
   let broken = false;
+  let bundled = false;
   const server = http.createServer((req, res) => {
-    const files: Record<string, [string, string]> = {
-      "/": ["text/html", '<link href="/v/abc/css/base.css"><script src="/v/abc/app.js"></script>'],
-      "/v/abc/app.js": ["text/javascript", "ready()"], "/v/abc/css/base.css": ["text/css", ".ready{}"],
-      "/api/me": ["application/json", '{"authed":false}'],
-    };
+    const files: Record<string, [string, string]> = bundled
+      ? {
+          "/": ["text/html", '<link href="/v/abc/css/bundle.css"><script src="/v/abc/dist/app.js"></script>'],
+          "/v/abc/dist/app.js": ["text/javascript", "ready()"], "/v/abc/css/bundle.css": ["text/css", ".ready{}"],
+          "/api/me": ["application/json", '{"authed":false}'],
+        }
+      : {
+          "/": ["text/html", '<link href="/v/abc/css/base.css"><script src="/v/abc/app.js"></script>'],
+          "/v/abc/app.js": ["text/javascript", "ready()"], "/v/abc/css/base.css": ["text/css", ".ready{}"],
+          "/api/me": ["application/json", '{"authed":false}'],
+        };
     const file = files[req.url!];
-    if (!file || (broken && req.url === "/v/abc/app.js")) return void res.writeHead(404).end();
+    if (!file || (broken && (req.url === "/v/abc/app.js" || req.url === "/v/abc/dist/app.js"))) return void res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": file[0] }).end(file[1]);
   });
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const port = (server.address() as AddressInfo).port;
+  await verifyUpgradeWeb("0.0.0.0", port);
+  bundled = true;
   await verifyUpgradeWeb("0.0.0.0", port);
   broken = true;
   await assert.rejects(verifyUpgradeWeb("0.0.0.0", port), /app\.js.*404/);
