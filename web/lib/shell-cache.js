@@ -73,9 +73,9 @@ export async function offlineReady() {
     const origins = policy?.match(/(?:^|;)\s*frame-src\s+([^;]+)/)?.[1].split(/\s+/);
     if (!origins || info.list.some(s => !origins.includes(s.url))) return false;
     const doc = new DOMParser().parseFromString(await page.text(), "text/html");
-    const base = doc.querySelector('script[type="module"][src]')?.getAttribute("src")?.match(/^(\/v\/[a-f0-9]{12}\/)app\.js$/)?.[1];
+    const base = doc.querySelector('script[type="module"][src]')?.getAttribute("src")?.match(/^(\/v\/[a-f0-9]{12}\/)(?:dist\/)?app\.js$/)?.[1];
     const files = doc.querySelector('meta[name="loft-shell"]')?.content.split(" ");
-    if (!base || !files?.includes("app.js")) return false;
+    if (!base || !files?.some(file => file === "app.js" || file === "dist/app.js")) return false;
     const saved = new Set((await cache.keys()).map(req => new URL(req.url).pathname));
     return files.every(file => saved.has(base + file));
   } catch {

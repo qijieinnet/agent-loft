@@ -33,6 +33,7 @@
     "bin",
     "src",
     "web",
+    "web/dist",
     "README.md",
     "LICENSE"
   ],
@@ -40,12 +41,13 @@
     "start": "node bin/cli.js start",
     "dev": "AGENT_LOFT_HOME=./.dev tsx watch --include 'src/**/*.ts' bin/cli.js start",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "npm run build:web && node --import tsx --test test/*.test.ts",
+    "build:web": "node scripts/build-web.mjs",
     "build:editor": "node scripts/build-editor.mjs",
     "build:openui": "node scripts/build-openui.mjs",
     "icons": "node scripts/build-icons.mjs",
     "postinstall": "node bin/postinstall.js",
-    "prepublishOnly": "npm run typecheck"
+    "prepublishOnly": "npm run build:web && npm run typecheck"
   },
   "dependencies": {
     "@codemirror/collab": "^6.1.1",

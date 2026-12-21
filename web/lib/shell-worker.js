@@ -1,16 +1,18 @@
 // 只有已登录且有其他机台的外层工作台才请求预缓存。只拦截顶层入口和明确带指纹的静态文件。
 // 不缓存 API、用户会话、授权页或被嵌页面。完整保留入口响应的 CSP 和其他安全头。
 const SHELL_CACHE = "loft-shell-v1";
-const STATIC = /^\/v\/[a-f0-9]{12}\/(?:[\w-]+\/)?[\w-]+\.(?:js|css)$/;
+const STATIC = /^\/v\/[a-f0-9]{12}\/(?:[\w-]+\/)?[\w.-]+\.(?:js|css)$/;
 let updating;
 
 async function shellPaths(page) {
   if (!page.ok || page.redirected || !page.headers.get("content-type")?.includes("text/html") ||
       !page.headers.get("content-security-policy")) return;
   const html = await page.clone().text();
-  const token = /src="\/v\/([a-f0-9]{12})\/app\.js"/.exec(html)?.[1];
+  const token = /src="\/v\/([a-f0-9]{12})\/(?:dist\/)?app\.js"/.exec(html)?.[1];
   const manifest = /<meta name="loft-shell" content="([^"]+)"/.exec(html)?.[1]?.split(" ");
-  if (!token || !manifest?.includes("app.js") || !manifest.includes("css/base.css")) return;
+  const hasApp = manifest?.some(f => f === "app.js" || f === "dist/app.js");
+  const hasCss = manifest?.some(f => f === "css/bundle.css" || f === "css/base.css");
+  if (!token || !hasApp || !hasCss) return;
   const paths = new Set(manifest.map(file => "/v/" + token + "/" + file));
   if ([...paths].some(path => !STATIC.test(path))) return;
   return paths;

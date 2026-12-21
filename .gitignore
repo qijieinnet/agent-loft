@@ -1,6 +1,7 @@
 node_modules/
 .dev/
 data/
+web/dist/
 *.log
 .env
 

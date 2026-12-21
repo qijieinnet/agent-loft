@@ -15,7 +15,7 @@ export async function api(path, opts = {}) {
   } catch {
     // 没有 body
   }
-  if (res.status === 401 && !path.startsWith("/api/me") && !path.startsWith("/api/login")) {
+  if (res.status === 401 && !opts.silentAuth && !path.startsWith("/api/me") && !path.startsWith("/api/login")) {
     showAuth();
     throw Object.assign(new Error("请先登录"), { status: 401 });
   }

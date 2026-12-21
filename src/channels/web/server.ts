@@ -42,7 +42,7 @@ import { currentUser, handleApi, takeUploads } from "./api.js";
 import { authEvents, ensureSetupToken, sessionUser } from "./auth.js";
 import { canSeeKey, sessionVisibleTo } from "./access.js";
 import { cookies } from "./http.js";
-import { webAssets, parseVersioned, stampIndex } from "./assets.js";
+import { buildCssBundle, webAssets, parseVersioned, stampIndex } from "./assets.js";
 import { compressedFile, compressibleExt, MIN_SIZE, pickEncoding } from "./compress.js";
 import { COOKIE } from "./api.js";
 import { HttpError, pageHeaders, sameOrigin, SECURITY_HEADERS, sendJson } from "./http.js";
@@ -177,14 +177,55 @@ function refreshAssets() {
   return job;
 }
 
+/** 合并后的单份工作台 CSS 缓存（按资产指纹失效，避免每次请求重读 28 个 CSS 文件） */
+let cssBundleCache: { token: string; body: Buffer } | null = null;
+
+async function getCssBundleBuffer(token: string): Promise<Buffer> {
+  if (cssBundleCache?.token === token) return cssBundleCache.body;
+  const indexHtml = await fs.promises.readFile(path.join(webRoot, "index.html"), "utf8");
+  const body = Buffer.from(await buildCssBundle(webRoot, indexHtml), "utf8");
+  cssBundleCache = { token, body };
+  return body;
+}
+
+function serveCssBundle(req: http.IncomingMessage, res: http.ServerResponse, immutable: boolean, token: string): void {
+  void (async () => {
+    const raw = await getCssBundleBuffer(token);
+    const encoding = raw.length >= MIN_SIZE ? pickEncoding(req.headers) : undefined;
+    const body = encoding ? await compressedFile(`css-bundle#${token}`, 0, raw.length, encoding, async () => raw) : raw;
+    if (res.headersSent || res.destroyed) return;
+    res.writeHead(200, {
+      ...pageHeaders(),
+      "Cache-Control": immutable ? "max-age=31536000, immutable" : "no-cache",
+      "Content-Type": MIME[".css"]!,
+      "Content-Length": body.length,
+      Vary: "Accept-Encoding",
+      ...(encoding ? { "Content-Encoding": encoding } : {}),
+    });
+    res.end(body);
+  })().catch(() => {
+    if (!res.headersSent && !res.destroyed) {
+      res.writeHead(500, SECURITY_HEADERS);
+      res.end();
+    }
+  });
+}
+
 /**
  * 页面本身：资源地址写成带指纹的。每次都重新给，不回 304（它的 CSP 跟着设置变，见 serveFile）。
  * 指纹算失败了就退回原样的页面：地址不带指纹，慢一点但能用。
  */
 function serveIndex(req: http.IncomingMessage, res: http.ServerResponse, file: string): void {
   void (async () => {
-    const [{ token, assets }, stat] = await Promise.all([refreshAssets(), fs.promises.stat(file)]);
-    const read = async () => Buffer.from(stampIndex(await fs.promises.readFile(file, "utf8"), token, assets));
+    const [{ token, assets, bundle }, stat] = await Promise.all([refreshAssets(), fs.promises.stat(file)]);
+    const read = async () =>
+      Buffer.from(
+        stampIndex(await fs.promises.readFile(file, "utf8"), token, assets, {
+          bundleCss: true,
+          bundleEntry: bundle?.entry,
+          preloads: bundle?.preloads,
+        }),
+      );
     const encoding = stat.size >= MIN_SIZE ? pickEncoding(req.headers) : undefined;
     const body = encoding ? await compressedFile(`${file}#${token}`, stat.mtimeMs, stat.size, encoding, read) : await read();
     if (res.headersSent || res.destroyed) return;
@@ -221,7 +262,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: U
       .catch(() => undefined)
       .then((assets) => {
         try {
-          servePath(req, res, versioned.pathname, assets?.token === versioned.token);
+          servePath(req, res, versioned.pathname, assets?.token === versioned.token, assets?.token ?? versioned.token);
         } catch (err) {
           console.error("[web] 静态文件出错:", err);
           if (!res.headersSent) res.writeHead(500);
@@ -234,10 +275,13 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: U
   if (url.pathname === "/" && url.searchParams.get("loft-relay") === "1") {
     return serveFile(req, res, path.join(webRoot, "relay.html"));
   }
-  servePath(req, res, url.pathname, false);
+  servePath(req, res, url.pathname, false, "unversioned");
 }
 
-function servePath(req: http.IncomingMessage, res: http.ServerResponse, pathname: string, immutable: boolean): void {
+function servePath(req: http.IncomingMessage, res: http.ServerResponse, pathname: string, immutable: boolean, token = "unversioned"): void {
+  if (pathname === "/css/bundle.css") {
+    return serveCssBundle(req, res, immutable, token);
+  }
   if (pathname.startsWith("/vendor/novnc/")) {
     const file = novncFile(pathname);
     if (file) return serveFile(req, res, file, immutable);

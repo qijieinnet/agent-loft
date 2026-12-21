@@ -117,7 +117,7 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     assert.match(page.headers.get("content-security-policy")!, /frame-src 'self' https:\/\/nas.example.com;/);
     assert.match(page.headers.get("content-security-policy")!, /frame-ancestors https:\/\/host.example.com;/);
     const html = await page.text();
-    assert.match(html, /<meta name="loft-shell" content="[^"]*lib\/shell-cache\.js/);
+    assert.match(html, /<meta name="loft-shell" content="[^"]*(?:lib\/shell-cache\.js|dist\/app\.js)/);
     const sync = await fetch(base + "/?loft-relay=1");
     assert.equal(sync.headers.get("content-security-policy"), page.headers.get("content-security-policy"));
     const relay = await sync.text();

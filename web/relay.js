@@ -20,8 +20,7 @@ if (window.parent !== window) {
         const recent = Math.max(5, Math.min(50, Number(m.recent) || 15));
         const open = Array.isArray(m.open) ? JSON.stringify(m.open.slice(0, 30)) : "[]";
         const q = new URLSearchParams({ recent: String(recent), open });
-        const me = await readJson("/api/me");
-        if (!me.ok || !me.data?.authed) return reply({ ok: false, status: me.status || 401, authRequired: true });
+        // 直接拉取 bootstrap，未登录时服务端直接返回 401，省去一次多余的 /api/me 跨网 RTT
         const boot = await readJson(`/api/bootstrap?${q}`);
         if (!boot.ok || !boot.data) return reply({ ok: false, status: boot.status, authRequired: boot.status === 401 });
         return reply({ ok: true, status: 200, data: boot.data });

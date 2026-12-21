@@ -50,6 +50,7 @@ import {
   shellBooted,
   switchServer,
   switchStage,
+  warmupFederation,
 } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { registerSelectionActions } from "./selection-actions.js";
@@ -338,18 +339,18 @@ function checkShellOwner(user) {
 async function getHome() {
   const controller = new AbortController();
   const timeout = SH.cached ? setTimeout(() => controller.abort(), 12000) : null;
-  const opts = { signal: controller.signal };
+  const opts = { signal: controller.signal, silentAuth: true };
   try {
-    const me = await api("/api/me", opts).catch(err => {
-      if (err.status === 401) return { authed: false };
+    // 直接请求 /api/bootstrap（服务端已校验登录态，未登录直接回 401），省去首屏多余的一次 /api/me 跨网 RTT
+    let data;
+    try {
+      data = await api(`/api/bootstrap${bootstrapQuery()}`, opts);
+    } catch (err) {
+      if (err.status === 401) return null;
       throw err;
-    });
-    if (typeof me?.authed !== "boolean") throw new Error("无法获取登录状态");
-    if (!me.authed) return null;
-    checkShellOwner(me.user);
-    const data = await api(`/api/bootstrap${bootstrapQuery()}`, opts);
+    }
     if (!data || !Array.isArray(data.pending)) throw new Error("无法获取工作台配置");
-    if (data.user?.id !== me.user?.id) checkShellOwner(data.user ?? me.user);
+    if (data.user) checkShellOwner(data.user);
     // 只初始化一次。后端也检查是否已设置，防止同时登录的设备覆盖彼此。
     if (data.taskTimeZone === null) {
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -359,7 +360,7 @@ async function getHome() {
         if (!data.taskTimeZone) toast("未能保存定时任务时区，暂用服务器时区。请在「账号与设备」中设置。", 6000);
       }
     }
-    return { me, data };
+    return { me: { authed: true, user: data.user }, data };
   } finally {
     clearTimeout(timeout);
   }
@@ -418,16 +419,33 @@ export async function boot() {
   renderLayout();
   reportDesktop();
   WS.connect();
-  if (desktopQuota) desktop.onQuota(applyDesktopQuota);
-  else void loadQuota();
-  startSidebarMetrics((serverId) => {
-    closeSide();
-    if (isAllMode() && serverId && serverId !== HOME) {
-      switchStage(serverId, { kind: "settings", tab: "service" });
-    } else {
-      void openSettings("service");
-    }
-  });
+
+  // 移动端首屏侧栏默认收起：先让当前对话历史抢占带宽并完成渲染，随后再错峰启动额度、资源监控、命令预加载与远端刷新；
+  // 若用户提前点开侧栏抽屉，则立刻触发。
+  let backgroundStarted = false;
+  const startBackground = () => {
+    if (backgroundStarted) return;
+    backgroundStarted = true;
+    if (desktopQuota) desktop.onQuota(applyDesktopQuota);
+    else void loadQuota();
+    startSidebarMetrics((serverId) => {
+      closeSide();
+      if (isAllMode() && serverId && serverId !== HOME) {
+        switchStage(serverId, { kind: "settings", tab: "service" });
+      } else {
+        void openSettings("service");
+      }
+    });
+    warmupFederation();
+    if (!deferHomeView) preloadCommands();
+  };
+  const isNarrowMobile = innerWidth <= 768;
+  if (!isNarrowMobile) startBackground();
+  else {
+    document.addEventListener("aim:open-side", startBackground, { once: true });
+    ui.side?.addEventListener("transitionstart", startBackground, { once: true });
+  }
+
   homeReady = true;
   // 嵌入页在请求登录和配置时就可能收到目标会话。先消费通知，避免等待默认会话的历史。
   const homeNotice = pendingNotice;
@@ -435,10 +453,10 @@ export async function boot() {
   if (homeNotice) openNotice(homeNotice);
   deferHomeView = SH.role === "host" && activeStageServer() !== HOME && !location.hash;
   if (!shellBooted() && !deferHomeView && !homeNotice?.hash) await openInitialView();
+  if (isNarrowMobile) setTimeout(startBackground, 120);
   requestAnimationFrame(() => {
     ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
   });
-  if (!deferHomeView) preloadCommands();
   // 方案 A+：接收桌面端从中心目录源同步并本地置换后的服务器列表（本机直连 127.0.0.1，其余 N-1 台作为远端注入）
   desktop?.onServers?.((payload) => {
     applyDesktopShellInfo(payload?.mode === "synced" ? payload.servers : null);

@@ -3,7 +3,7 @@ import { api } from "./api.js";
 import { closeMenu, showMenu } from "./overlay.js";
 import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
 import { createFederation } from "./shell-federation.js";
-import { LAST, clearDirectory, saveDirectory } from "./shell-cache.js";
+import { LAST, cachedOwner, clearDirectory, saveDirectory } from "./shell-cache.js";
 import { currentPushSub, releaseForeignPushSub } from "./push.js";
 import { setHostKeyboardControl } from "./keyboard.js";
 import { desktop, desktopFrameless, desktopMac, desktopWebServers, framed, isAdmin, S, ui } from "../state.js";
@@ -225,6 +225,7 @@ const federation = createFederation({
   getHomeId: () => HOME,
   getGuestFrame: (id) => frames.get(id),
   canFrame: (url) => canFrame(url),
+  getOwnerId: () => S.user?.id || cachedOwner(),
   onChange: () => emit("aim:federation"),
   onServerState: (id, patch) => {
     const s = SH.servers.find((x) => x.id === id);
@@ -241,7 +242,11 @@ export function getFederationState(serverId) {
 }
 
 export function refreshFederation(serverId) {
-  return serverId ? federation.refreshServer(serverId) : federation.refreshAll();
+  return serverId ? federation.refreshServer(serverId, { force: true }) : federation.refreshAll({ force: true });
+}
+
+export function warmupFederation() {
+  if (isAllMode()) void federation.refreshAll();
 }
 
 export function loadRemoteDirPage(serverId, dir, limit) {
@@ -683,7 +688,8 @@ export function applyShellInfo(rawInfo, want, cached = false) {
   }
   const selected = ensureFrame(activeStageServer());
   showCurrent();
-  federation.setActive(isAllMode());
+  // 移动端冷启动（侧栏默认收起）或仅加载缓存目录时先错峰，避免抢占主服与当前对话的首屏带宽
+  federation.setActive(isAllMode(), { defer: cached || innerWidth <= 768 });
   if (selected) padFrame(selected);
   emit("aim:shell-active");
   rerender();

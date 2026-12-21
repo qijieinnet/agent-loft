@@ -7,6 +7,55 @@ const NS = "agent-loft";
 const REQ_TIMEOUT_MS = 12000;
 const RELAY_READY_MS = 8000;
 const POLL_MS = 20000;
+const FRESH_MS = 5000;
+const FED_CACHE_KEY = "aim.fedCache.v1";
+const FED_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function compactSummaryForCache(summary) {
+  if (!summary?.ok) return null;
+  return {
+    user: summary.user ? { id: summary.user.id, name: summary.user.name, role: summary.user.role } : null,
+    workspaceRoot: summary.workspaceRoot ?? "",
+    conversations: (summary.conversations ?? []).slice(0, 40),
+    dirs: (summary.dirs ?? []).slice(0, 40),
+    personalBots: (summary.personalBots ?? []).slice(0, 30),
+    botChannels: (summary.botChannels ?? []).slice(0, 30),
+    feishuBots: (summary.feishuBots ?? []).slice(0, 20),
+    resultReads: summary.resultReads ?? {},
+    quotaEnabled: summary.quotaEnabled !== false,
+    remote: summary.remote ?? null,
+    pending: [],
+  };
+}
+
+function readFedCache(ownerId) {
+  if (!ownerId || typeof localStorage === "undefined") return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(FED_CACHE_KEY) || "null");
+    if (!raw || raw.owner !== ownerId || !raw.entries || typeof raw.entries !== "object") return null;
+    return raw.entries;
+  } catch {
+    return null;
+  }
+}
+
+function writeFedCache(ownerId, entries) {
+  if (!ownerId || typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(FED_CACHE_KEY, JSON.stringify({ owner: ownerId, at: Date.now(), entries }));
+  } catch {
+    // 忽略配额限制
+  }
+}
+
+function clearFedCache() {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(FED_CACHE_KEY);
+  } catch {
+    // 忽略
+  }
+}
 
 /** 规范化任意一台服务器的 bootstrap / Guest 摘要数据为统一结构 */
 export function normalizeServerSummary(raw, prev = null) {
@@ -199,26 +248,75 @@ export function createFederation({
   getHomeId,
   getGuestFrame,
   canFrame,
+  getOwnerId,
   onChange,
   onServerState,
 }) {
-  /** serverId -> { status: "idle"|"loading"|"ready"|"auth"|"down"|"legacy", summary, error? } */
+  /** serverId -> { status: "idle"|"loading"|"ready"|"auth"|"down"|"legacy", summary, error?, updatedAt, stale } */
   const store = new Map();
   /** serverId -> { url, iframe, ready, fedSupported, queue, timer } */
   const relays = new Map();
   /** reqId -> { resolve, timer, serverId } */
   const inflight = new Map();
+  /** serverId -> Promise<boolean>（在途 bootstrap 去重，避免启动时重复轰炸远端） */
+  const refreshInflight = new Map();
   let reqSeq = 0;
   let active = false;
   let pollTimer = 0;
+  let deferTimer = 0;
+  let hydratedFor = null;
 
   function stateOf(id) {
     let st = store.get(id);
     if (!st) {
-      st = { status: "idle", summary: null, error: null };
+      st = { status: "idle", summary: null, error: null, updatedAt: 0, stale: false };
       store.set(id, st);
     }
     return st;
+  }
+
+  function persistCache() {
+    const owner = getOwnerId?.();
+    if (!owner) return;
+    const entries = {};
+    for (const server of getServers()) {
+      if (server.id === getHomeId()) continue;
+      const st = store.get(server.id);
+      if (st?.summary?.ok) {
+        const compact = compactSummaryForCache(st.summary);
+        if (compact) entries[server.url] = { at: st.updatedAt || Date.now(), summary: compact };
+      }
+    }
+    writeFedCache(owner, entries);
+  }
+
+  function hydrateFromCache() {
+    const owner = getOwnerId?.();
+    if (!owner) return false;
+    if (hydratedFor && hydratedFor !== owner) {
+      store.clear();
+      clearFedCache();
+    }
+    hydratedFor = owner;
+    const cached = readFedCache(owner);
+    if (!cached) return false;
+    const now = Date.now();
+    let changed = false;
+    for (const server of getServers()) {
+      if (server.id === getHomeId() || !server.url) continue;
+      const st = stateOf(server.id);
+      if (st.summary) continue;
+      const hit = cached[server.url];
+      if (!hit?.summary || now - (hit.at ?? 0) > FED_CACHE_TTL_MS) continue;
+      st.status = "ready";
+      st.error = null;
+      st.stale = true;
+      st.updatedAt = 0;
+      st.summary = normalizeServerSummary(hit.summary);
+      changed = true;
+    }
+    if (changed) onChange?.();
+    return changed;
   }
 
   function countsOf(summary) {
@@ -233,9 +331,12 @@ export function createFederation({
     const st = stateOf(serverId);
     st.status = "ready";
     st.error = null;
+    st.stale = false;
+    st.updatedAt = Date.now();
     st.summary = normalizeServerSummary(raw, st.summary);
     const { pending, busy } = countsOf(st.summary);
     onServerState?.(serverId, { pending, busy, state: "ready" });
+    persistCache();
     onChange?.();
   }
 
@@ -324,33 +425,49 @@ export function createFederation({
     });
   }
 
-  async function refreshServer(serverId) {
+  async function refreshServer(serverId, { force = false } = {}) {
+    const existing = refreshInflight.get(serverId);
+    if (existing) return existing;
     const st = stateOf(serverId);
-    if (st.status === "idle") {
-      st.status = "loading";
-      onChange?.();
-    }
-    const res = await request(serverId, "bootstrap", { recent: 15 });
-    if (res.ok && res.data) {
-      updateSummary(serverId, res.data);
+    if (!force && st.status === "ready" && !st.stale && Date.now() - st.updatedAt < FRESH_MS) {
       return true;
     }
-    if (res.authRequired || res.status === 401) {
-      st.status = "auth";
-      st.error = "需要登录";
-      st.summary = null;
-    } else if (res.legacy) {
-      st.status = "legacy";
-      st.error = "版本较旧，点击打开完整页面";
-    } else if (st.status !== "ready") {
-      st.status = "down";
-      st.error = res.error || "连不上";
-    }
-    onChange?.();
-    return false;
+    const job = (async () => {
+      if (st.status === "idle") {
+        st.status = "loading";
+        onChange?.();
+      }
+      const res = await request(serverId, "bootstrap", { recent: 15 });
+      if (res.ok && res.data) {
+        updateSummary(serverId, res.data);
+        return true;
+      }
+      if (res.authRequired || res.status === 401) {
+        st.status = "auth";
+        st.error = "需要登录";
+        st.stale = false;
+        st.summary = null;
+      } else if (res.legacy) {
+        st.status = "legacy";
+        st.error = "版本较旧，点击打开完整页面";
+        st.stale = false;
+      } else if (st.status !== "ready" || st.stale) {
+        st.status = "down";
+        st.error = res.error || "连不上";
+      }
+      onChange?.();
+      return false;
+    })().finally(() => {
+      if (refreshInflight.get(serverId) === job) refreshInflight.delete(serverId);
+    });
+    refreshInflight.set(serverId, job);
+    return job;
   }
 
-  async function refreshAll() {
+  async function refreshAll({ force = false } = {}) {
+    clearTimeout(deferTimer);
+    deferTimer = 0;
+    hydrateFromCache();
     const homeId = getHomeId();
     const remotes = getServers().filter((s) => s.id !== homeId);
     // 清理已移除服务器的状态与 relay
@@ -363,8 +480,9 @@ export function createFederation({
     }
     await Promise.all(remotes.map((s) => {
       const guest = getGuestFrame(s.id);
-      if (guest?.ready && stateOf(s.id).summary) return Promise.resolve();
-      return refreshServer(s.id);
+      const st = stateOf(s.id);
+      if (!force && guest?.ready && st.summary && !st.stale) return Promise.resolve();
+      return refreshServer(s.id, { force });
     }));
   }
 
@@ -456,16 +574,30 @@ export function createFederation({
     return false;
   }
 
-  function setActive(on) {
+  function setActive(on, { defer = false } = {}) {
+    const wasActive = active;
     active = !!on;
-    clearInterval(pollTimer);
-    pollTimer = 0;
+    clearTimeout(deferTimer);
+    deferTimer = 0;
     if (active) {
-      void refreshAll();
-      pollTimer = setInterval(() => {
-        if (!document.hidden && active) void refreshAll();
-      }, POLL_MS);
+      hydrateFromCache();
+      if (!wasActive) {
+        clearInterval(pollTimer);
+        pollTimer = setInterval(() => {
+          if (!document.hidden && active) void refreshAll();
+        }, POLL_MS);
+      }
+      if (defer) {
+        deferTimer = setTimeout(() => {
+          deferTimer = 0;
+          if (active) void refreshAll();
+        }, 1200);
+      } else {
+        void refreshAll();
+      }
     } else {
+      clearInterval(pollTimer);
+      pollTimer = 0;
       for (const id of [...relays.keys()]) dropRelay(id);
     }
   }
@@ -477,7 +609,10 @@ export function createFederation({
 
   function reset() {
     setActive(false);
+    refreshInflight.clear();
     store.clear();
+    hydratedFor = null;
+    clearFedCache();
   }
 
   return {

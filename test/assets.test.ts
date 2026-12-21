@@ -114,16 +114,33 @@ test("静态文件的缓存策略和接口耗时", { timeout: 20000 }, async (t)
     assert.equal(botsApi.status, 401, "/api/bots");
   });
   const html = page.body.toString();
-  const token = /src="\/v\/([0-9a-f]{12})\/app\.js"/.exec(html)?.[1];
+  const token = /src="\/v\/([0-9a-f]{12})\/(?:dist\/)?app\.js"/.exec(html)?.[1];
   assert.ok(token, "入口带指纹");
   const source = fs.readFileSync(new URL("views/messages.js", webRoot));
 
-  await t.test("页面：地址都带指纹，每次都重新拿，不回 304", async () => {
+  await t.test("页面：地址都带指纹，合并 CSS bundle，每次都重新拿，不回 304", async () => {
     assert.equal(page.status, 200);
     assert.equal(page.headers["cache-control"], "no-cache");
     assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
     assert.ok(page.headers["content-security-policy"], "页面带 CSP");
     assert.ok(!/href="\/(css|vendor)\//.test(html), "没有漏掉的样式");
+    assert.ok(html.includes(`href="/v/${token}/css/bundle.css"`), "合并 28 个工作台样式为单份 bundle.css");
+    const cssBundle = await get(base, `/v/${token}/css/bundle.css`, { "Accept-Encoding": "br" });
+    assert.equal(cssBundle.status, 200);
+    assert.equal(cssBundle.headers["cache-control"], IMMUTABLE);
+    assert.equal(cssBundle.headers["content-encoding"], "br");
+    const cssText = zlib.brotliDecompressSync(cssBundle.body).toString("utf8");
+    assert.ok(cssText.includes(".composer-wrap") && cssText.includes(".server-frames"), "合并 CSS 包含全部工作台规则");
+    if (html.includes(`src="/v/${token}/dist/app.js"`)) {
+      const preloads = [...html.matchAll(new RegExp(`<link rel="modulepreload" href="/v/${token}/([^"]+)"`, "g"))].map((m) => m[1]!);
+      assert.ok(preloads.length >= 2, "打包入口自动注入关键 chunk 与 vendor 的 modulepreload");
+      const entryRes = await get(base, `/v/${token}/dist/app.js`, { "Accept-Encoding": "br" });
+      assert.equal(entryRes.status, 200);
+      assert.equal(entryRes.headers["cache-control"], IMMUTABLE);
+      const firstPreload = await get(base, `/v/${token}/${preloads[0]}`, { "Accept-Encoding": "br" });
+      assert.equal(firstPreload.status, 200);
+      assert.equal(firstPreload.headers["cache-control"], IMMUTABLE);
+    }
     const again = await get(base, "/", { "If-Modified-Since": new Date(Date.now() + 86400_000).toUTCString() });
     assert.equal(again.status, 200);
     const br = await get(base, "/some/spa/path", { "Accept-Encoding": "br" });
