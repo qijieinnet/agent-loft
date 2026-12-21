@@ -7,27 +7,48 @@ import {
   agentLabel,
   applyBootstrap,
   bootstrapQuery,
+  buildLocalSummary,
   closeSide,
   convTitle,
   marquee,
+  openSide,
   sidebarMoveMenu,
   sidebarGroups,
   renderSidebar,
   reportDesktop,
   resetSidebarGroupOrder,
+  scheduleSidebar,
   setSideWidth,
   startMarquee,
   startSideResize,
   stopMarquee,
 } from "./sidebar.js";
+import { collectFederatedApprovals } from "./sidebar-federated.js";
 import { applyDesktopQuota, loadQuota, renderQuota } from "./quota.js";
 import { renderSidebarMetrics, startSidebarMetrics, stopSidebarMetrics } from "./system-metrics.js";
-import { openConvContextMenu, runDesktopMenu, syncDesktopMenu } from "./topbar.js";
+import { openConvContextMenu, renderTopbar, runDesktopMenu, syncDesktopMenu } from "./topbar.js";
 import { selectRightPanel } from "./workspace-entry.js";
 import { syncDraftExpert } from "./experts.js";
 import { confirmDialog, showMenu } from "../lib/overlay.js";
-import { cachedOwner, readDirectory } from "../lib/shell-cache.js";
-import { SH, applyShellInfo, markHomeOffline, resetShell, handleAllowEmbed, HOME, mountSwitcher, routeToServer, shellBooted, switchServer } from "../lib/shell.js";
+import { cachedOwner, LAST, readDirectory } from "../lib/shell-cache.js";
+import {
+  ALL,
+  SH,
+  activeStageServer,
+  applyShellInfo,
+  getFederationState,
+  markHomeOffline,
+  resetShell,
+  handleAllowEmbed,
+  HOME,
+  isAllMode,
+  mountSwitcher,
+  routeToServer,
+  settleRemoteInteraction,
+  shellBooted,
+  switchServer,
+  switchStage,
+} from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { registerSelectionActions } from "./selection-actions.js";
 import { quoteInComposer, bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
@@ -152,11 +173,52 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// 多服务器（lib/shell.js）：外壳让打开某条对话（点了这台的通知）、点了「管理服务器…」、切到别的服务器
+// 多服务器（lib/shell.js）：外壳让打开某条对话/目标视图、点了「管理服务器…」、切到别的服务器、融合数据更新
 document.addEventListener("aim:shell-open", (e) => {
   showConversation(e.detail);
 });
-document.addEventListener("aim:open-settings", (e) => openSettings(e.detail));
+document.addEventListener("aim:shell-open-target", (e) => {
+  const target = e.detail;
+  if (!target || typeof target !== "object") return;
+  switch (target.kind) {
+    case "open":
+      if (target.key) showConversation(target.key);
+      return;
+    case "channel":
+      if (target.channelId) void navigate(() => openChannelView(target.channelId));
+      return;
+    case "new":
+      void navigate(() => {
+        newDraft(target.cwd ? { cwd: target.cwd } : { inheritLatest: true });
+        closeSide();
+      });
+      return;
+    case "tasks":
+      void navigate(openTasksView);
+      return;
+    case "library":
+      void navigate(openLibraryView);
+      return;
+    case "memos":
+      void navigate(() => openMemosView());
+      return;
+    case "remote":
+      void navigate(() => openRemoteView());
+      return;
+    case "settings":
+      void openSettings(target.tab);
+      return;
+  }
+});
+document.addEventListener("aim:open-settings", (e) => {
+  if (isAllMode() && activeStageServer() !== HOME) switchStage(HOME);
+  void openSettings(e.detail);
+});
+document.addEventListener("aim:open-side", () => openSide());
+document.addEventListener("aim:federation", () => {
+  scheduleSidebar();
+  ui.approvalTray?.sync();
+});
 document.addEventListener("aim:server-leave", () => closeSide());
 
 /**
@@ -200,7 +262,10 @@ let deferHomeView = false;
 
 // 只在第一次切回入口时加载它的默认对话。直接点击本机通知时由通知接管。
 document.addEventListener("aim:shell-active", () => {
-  if (!deferHomeView || SH.current !== HOME) return;
+  scheduleSidebar();
+  ui.approvalTray?.sync();
+  if (ui.topbar && S.view) renderTopbar();
+  if (!deferHomeView || activeStageServer() !== HOME) return;
   deferHomeView = false;
   if (!WS.stopped) void openInitialView().then(preloadCommands).catch(err => toast(err.message));
 });
@@ -212,7 +277,8 @@ function openNotice(url) {
     return;
   }
   if (url.hash) deferHomeView = false;
-  switchServer(HOME);
+  if (isAllMode()) switchStage(HOME);
+  else switchServer(HOME);
   if (homeReady && !WS.stopped) showConversation(decodeURIComponent(url.hash.slice(1)));
   else pendingNotice = url;
 }
@@ -247,7 +313,8 @@ function homeStatus(failed) {
 function applyLanding(info, cached) {
   const url = new URL(location.href);
   const srv = url.searchParams.get("srv");
-  const want = srv || history.state?.loftServer || (url.hash.length > 1 ? HOME : undefined);
+  const keepAll = srv && localStorage.getItem(LAST) === ALL;
+  const want = keepAll ? ALL : (srv || history.state?.loftServer || (url.hash.length > 1 ? HOME : undefined));
   applyShellInfo(info, want, cached);
   if (srv && (!cached || srv === HOME || info.list.some(s => s.id === srv))) {
     if (srv !== HOME) routeNotice(url);
@@ -360,7 +427,7 @@ export async function boot() {
   const homeNotice = pendingNotice;
   pendingNotice = null;
   if (homeNotice) openNotice(homeNotice);
-  deferHomeView = SH.role === "host" && SH.current !== HOME && !location.hash;
+  deferHomeView = SH.role === "host" && activeStageServer() !== HOME && !location.hash;
   if (!shellBooted() && !deferHomeView && !homeNotice?.hash) await openInitialView();
   requestAnimationFrame(() => {
     ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
@@ -464,6 +531,14 @@ function renderLayout() {
     const item = e.target.closest?.(".conv-item");
     if (item && !item.contains(e.relatedTarget)) stopMarquee();
   });
+  const routeStageAction = (kind, localAction) => {
+    if (isAllMode() && activeStageServer() !== HOME) {
+      closeSide();
+      switchStage(activeStageServer(), { kind });
+      return;
+    }
+    return navigate(localAction);
+  };
   ui.sidebar = h(
     "aside",
     { class: "sidebar" },
@@ -472,9 +547,35 @@ function renderLayout() {
     h(
       "div",
       { class: "side-top" },
-      h("button", { class: "btn new-chat", onclick: () => navigate(() => (newDraft({ inheritLatest: true }), closeSide())) }, icon("plus"), "新建"),
+      h("button", { class: "btn new-chat", onclick: () => routeStageAction("new", () => (newDraft({ inheritLatest: true }), closeSide())) }, icon("plus"), "新建"),
     ),
-    createSidebarNav({ search: () => navigate(openSearch), tasks: () => navigate(openTasksView), library: () => navigate(openLibraryView), memos: () => navigate(openMemosView), remote: () => navigate(openRemoteView), settings: openSettings }),
+    createSidebarNav({
+      search: () => navigate(openSearch),
+      tasks: () => routeStageAction("tasks", openTasksView),
+      library: () => routeStageAction("library", openLibraryView),
+      memos: () => routeStageAction("memos", openMemosView),
+      remote: () => {
+        if (isAllMode() && activeStageServer() === HOME && !remoteTabs().length) {
+          const target = SH.servers.find((s) => {
+            if (s.id === HOME) return false;
+            const rem = getFederationState(s.id).summary?.remote;
+            return !!(rem?.desktop?.allowed || rem?.terminal?.allowed);
+          });
+          if (target) {
+            closeSide();
+            switchStage(target.id, { kind: "remote" });
+            return;
+          }
+        }
+        return routeStageAction("remote", openRemoteView);
+      },
+      settings: () => {
+        if (isAllMode() && activeStageServer() !== HOME) {
+          closeSide();
+          switchStage(activeStageServer(), { kind: "settings" });
+        } else void openSettings();
+      },
+    }),
     ui.convList,
     // 底部放额度和管理员设备资源：都没有可显示内容时整块藏起来，连分隔线一起
     (ui.sideBottom = h(
@@ -510,6 +611,57 @@ function renderLayout() {
   renderComposer();
   renderSidebar();
   // 等首页选好会话再同步，避免把当前会话的授权也弹出来。
-  ui.approvalTray = createApprovalTray(approvalSource, showConversation);
+  ui.approvalTray = createApprovalTray(approvalSource, showConversation, {
+    federated: {
+      active: () => isAllMode(),
+      list: () => collectFederatedApprovals(buildLocalSummary()),
+      sourceOf: ({ server, ix, conv, channelById }) => {
+        if (server.id === HOME) {
+          // 只有右侧正在看本机舞台时，才隐藏本机当前正在看的原位卡片
+          if (activeStageServer() === HOME) return approvalSource(ix.convKey);
+          const chId = channelIdFromTarget(ix.convKey);
+          if (chId) {
+            const ch = S.botChannels.find((c) => c.id === chId);
+            const bot = ch?.bots?.find((b) => b.convKey === ix.convKey);
+            return [`#${ch?.name ?? chId}`, bot?.name].filter(Boolean).join(" · ");
+          }
+          const c = S.convs.get(ix.convKey);
+          return c ? convTitle(c) : ix.convKey;
+        }
+        const st = getFederationState(server.id);
+        const active = activeStageServer() === server.id ? st.summary?.activeTarget : null;
+        const chId = channelIdFromTarget(ix.convKey);
+        if (chId) {
+          if (active?.kind === "channel" && active.channelId === chId) return null;
+          const ch = channelById?.get(chId);
+          const bot = ch?.bots?.find((b) => b.convKey === ix.convKey);
+          return [`#${ch?.name ?? chId}`, bot?.name].filter(Boolean).join(" · ");
+        }
+        if (active?.kind === "conv" && active.key === ix.convKey) return null;
+        return conv ? convTitle(conv) : ix.convKey;
+      },
+      open: (server, key) => {
+        if (server.id === HOME) {
+          switchStage(HOME);
+          showConversation(key);
+        } else {
+          const chId = channelIdFromTarget(key);
+          switchStage(server.id, chId ? { kind: "channel", channelId: chId } : { kind: "open", key });
+        }
+      },
+      onOp: async (server, id, op, extra) => {
+        if (server.id === HOME) {
+          try {
+            await WS.request({ t: "ix", id, op, ...extra });
+          } catch (err) {
+            toast(err.message);
+          }
+          return;
+        }
+        const res = await settleRemoteInteraction(server.id, id, { op, ...extra });
+        if (!res.ok) toast(res.error || "远程处理失败");
+      },
+    },
+  });
   ui.layout.append(ui.approvalTray.el);
 }

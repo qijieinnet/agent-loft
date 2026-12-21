@@ -42,9 +42,10 @@ test("服务器列表：新加的生成 id，老的保留 id，自己和重复�
   assert.equal(second.list[1]!.name, "NAS 2");
   assert.equal(second.list[0]!.name, "Mac");
 
-  // 不认识的 id（手改、伪造）当新的
-  const forged = servers.cleanServers({ list: [{ id: "home", url: "https://x.example.com" }] }, empty);
+  // 不认识的 id（手改、伪造，包括保留字 home / all）当新的
+  const forged = servers.cleanServers({ list: [{ id: "home", url: "https://x.example.com" }, { id: "all", url: "https://y.example.com" }] }, empty);
   assert.notEqual(forged.list[0]!.id, "home");
+  assert.notEqual(forged.list[1]!.id, "all");
   // 没填名字用主机名的第一段
   assert.equal(servers.cleanServers({ list: [{ url: "https://box.example.com" }] }, empty).list[0]!.name, "box");
 
@@ -105,6 +106,7 @@ test("配置里的服务器 id 不能重复、冒充本机或超出通知允许�
         { id: "x1", name: "A", icon: "", url: "https://a.example.com" },
         { id: "x1", name: "B", icon: "", url: "https://b.example.com" },
         { id: "home", name: "C", icon: "", url: "https://c.example.com" },
+        { id: "all", name: "All", icon: "", url: "https://all.example.com" },
         { id: "bad/id", name: "D", icon: "", url: "https://d.example.com" },
       ],
     },

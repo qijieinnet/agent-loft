@@ -49,6 +49,10 @@ test("多服务器的真实 HTTP 接口、登录隔离和页面安全头", { tim
     assert.equal((await put(alice, { servers: { list: [] } })).status, 403);
     assert.equal((await put(admin, { servers: { list: [] } }, "https://untrusted.example")).status, 403);
     assert.equal((await put(admin, { servers: { list: [{ url: base }] } })).status, 400);
+    // 跨服 REST 审批接口：未登录 401，跨站 Origin 403，未知交互 ID 404
+    assert.equal((await call("/api/interactions/unknown-ix/op", "", { op: "decide", decision: "allow-once" })).status, 401);
+    assert.equal((await call("/api/interactions/unknown-ix/op", admin, { op: "decide", decision: "allow-once" }, "https://untrusted.example")).status, 403);
+    assert.equal((await call("/api/interactions/unknown-ix/op", admin, { op: "decide", decision: "allow-once" })).status, 404);
   });
 
   await t.test("统一服务路径承载实例通道与记忆同步，独立校验配对、权限和实例凭据", async () => {

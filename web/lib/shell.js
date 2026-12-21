@@ -2,6 +2,7 @@ import { $app, fill, h, icon } from "./dom.js";
 import { api } from "./api.js";
 import { closeMenu, showMenu } from "./overlay.js";
 import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
+import { createFederation } from "./shell-federation.js";
 import { LAST, clearDirectory, saveDirectory } from "./shell-cache.js";
 import { currentPushSub, releaseForeignPushSub } from "./push.js";
 import { desktop, framed, isAdmin, S, ui } from "../state.js";
@@ -22,6 +23,8 @@ import { desktop, framed, isAdmin, S, ui } from "../state.js";
 const NS = "agent-loft";
 /** 外壳自己在列表里的 id（和服务端 core/servers.ts 的 SELF_ID 一致） */
 export const HOME = "home";
+/** 跨服融合模式（和服务端 core/servers.ts 的 ALL_ID 一致） */
+export const ALL = "all";
 
 /** 页面加载完了还没报到：多半是被拒绝嵌入、卡在登录网关，或者连不上 */
 const READY_WAIT_MS = 4000;
@@ -35,19 +38,38 @@ export const SH = {
   servers: [],
   /** 仅有本地目录时不向 iframe 分发任何订阅。 */
   cached: false,
-  /** 外壳上正在显示哪台 */
+  /** 外壳上正在显示哪台（可以是具体服务器 id，也可以是 ALL 融合模式） */
   current: HOME,
-  /** 被嵌时：这台在外壳列表里的 id，外壳现在是不是正显示着这台，外壳的地址 */
+  /** 融合模式下右侧舞台当前显示的服务器 id（HOME 或某台远端服务器） */
+  stage: HOME,
+  /** 被嵌时：这台在外壳列表里的 id，外壳现在是不是正显示着这台，外壳的地址，是否处于仅舞台模式 */
   self: null,
   active: true,
+  stageOnly: false,
   hostOrigin: null,
   /** 要转给各台的推送订阅 { subscription, vapid }（外壳上开了通知才有） */
   push: null,
 };
 
+/** 当前是否处于多服务器「全部」融合模式（仅外壳侧） */
+export function isAllMode() {
+  return SH.role === "host" && SH.current === ALL && SH.servers.length >= 2;
+}
+
+/** 被嵌在融合模式的右侧舞台中（隐藏自己的侧栏与审批托盘） */
+export function isStageOnly() {
+  return SH.role === "guest" && SH.stageOnly;
+}
+
+/** 当前右侧主舞台归属哪台服务器（仅外壳侧有意义） */
+export function activeStageServer() {
+  if (SH.role !== "host") return HOME;
+  return SH.current === ALL ? SH.stage : SH.current;
+}
+
 /** 这个页面现在是不是用户眼前那一个：外壳切到了别的服务器、或者被嵌着但没在显示，就不算 */
 export function shownHere() {
-  if (SH.role === "host") return SH.current === HOME;
+  if (SH.role === "host") return activeStageServer() === HOME;
   if (SH.role === "guest") return SH.active;
   return true;
 }
@@ -76,18 +98,21 @@ function rerender() {
 const currentId = () => (SH.role === "guest" ? SH.self : SH.current);
 
 function renderSwitcher(el) {
-  const cur = SH.servers.find((s) => s.id === currentId());
+  const id = currentId();
+  const isAll = id === ALL;
+  const cur = isAll ? { id: ALL, name: "全部" } : SH.servers.find((s) => s.id === id);
   const menu = ui.menu?.anchor?.parentElement === el ? ui.menu : null;
   el.hidden = !!desktop || !SH.role || SH.servers.length < 2 || !cur;
   if (el.hidden) {
     if (menu) closeMenu();
     return fill(el);
   }
-  // 别的服务器上有等你处理的：在按钮旁标出来，不用点开才知道
-  const ask = SH.servers.filter((s) => s !== cur).reduce((n, s) => n + (s.pending || 0), 0);
+  // 别的服务器上有等你处理的：在按钮旁标出来，不用点开才知道（全部模式下侧栏已统一展示，不再重复红点）
+  const ask = isAll ? 0 : SH.servers.filter((s) => s !== cur).reduce((n, s) => n + (s.pending || 0), 0);
   const btn = h(
     "button",
-    { class: "server-switch", title: "切换服务器", "aria-haspopup": "menu" },
+    { class: `server-switch${isAll ? " is-all" : ""}`, title: "切换服务器", "aria-haspopup": "menu" },
+    isAll ? h("span", { class: "srv-all-icon" }, icon("grid")) : null,
     h("span", { class: "srv-name" }, cur.name),
     h("span", { class: "srv-chev" }, icon("down")),
   );
@@ -103,14 +128,26 @@ function renderSwitcher(el) {
 }
 
 function openSwitchMenu(btn) {
-  const items = SH.servers.map((s) => ({
-    class: "srv-item",
-    label: [
-      h("span", { class: "srv-item-name", "data-server": s.id }, s.name),
-      h("span", { hidden: true }),
-    ],
-    onclick: () => pickServer(s.id),
-  }));
+  const items = [
+    {
+      class: "srv-item srv-item-all",
+      label: [
+        h("span", { class: "srv-all-icon" }, icon("grid")),
+        h("span", { class: "srv-item-name", "data-server": ALL }, "全部"),
+        h("span", { hidden: true }),
+      ],
+      onclick: () => pickServer(ALL),
+    },
+    "sep",
+    ...SH.servers.map((s) => ({
+      class: "srv-item",
+      label: [
+        h("span", { class: "srv-item-name", "data-server": s.id }, s.name),
+        h("span", { hidden: true }),
+      ],
+      onclick: () => pickServer(s.id),
+    })),
+  ];
   // 服务器在外壳那台的设置里管：被嵌着的页面里不放入口（那是另一台的设置）
   if (SH.role === "host" && isAdmin()) items.push("sep", { class: "srv-manage", label: "管理服务器…", onclick: () => emit("aim:open-settings", "服务器") });
   showMenu(btn, items);
@@ -119,10 +156,26 @@ function openSwitchMenu(btn) {
 }
 
 function updateSwitchMenu(menu) {
+  const totalPending = SH.servers.reduce((n, s) => n + (s.pending || 0), 0);
+  const totalBusy = SH.servers.reduce((n, s) => n + (s.busy || 0), 0);
   for (const name of menu.querySelectorAll(".srv-item-name")) {
-    const s = SH.servers.find((server) => server.id === name.dataset.server);
-    if (!s) return closeMenu();
+    const id = name.dataset.server;
     const row = name.parentElement;
+    if (id === ALL) {
+      row.setAttribute("aria-current", String(currentId() === ALL));
+      name.classList.toggle("shimmer", totalBusy > 0);
+      if (totalBusy > 0) row.title = `共 ${totalBusy} 个对话正在运行`;
+      else row.removeAttribute("title");
+      const status = name.nextElementSibling;
+      status.hidden = !totalPending;
+      status.className = "srv-badge";
+      status.textContent = totalPending || "";
+      if (totalPending) status.title = `共 ${totalPending} 项等你处理`;
+      else status.removeAttribute("title");
+      continue;
+    }
+    const s = SH.servers.find((server) => server.id === id);
+    if (!s) return closeMenu();
     row.setAttribute("aria-current", String(s.id === currentId()));
     if (name.textContent !== s.name) name.textContent = s.name;
     name.classList.toggle("shimmer", !!s.busy);
@@ -154,6 +207,42 @@ let cleanupId = 0;
 let box = null;
 /** 这台自己的待处理、运行数（sidebar.js 报上来） */
 let local = { pending: 0, busy: 0 };
+
+const federation = createFederation({
+  getServers: () => SH.servers,
+  getHomeId: () => HOME,
+  getGuestFrame: (id) => frames.get(id),
+  canFrame: (url) => canFrame(url),
+  onChange: () => emit("aim:federation"),
+  onServerState: (id, patch) => {
+    const s = SH.servers.find((x) => x.id === id);
+    if (!s) return;
+    if (s.pending === patch.pending && s.busy === patch.busy && s.state === patch.state) return;
+    Object.assign(s, patch);
+    rerender();
+    broadcastServers();
+  },
+});
+
+export function getFederationState(serverId) {
+  return federation.getState(serverId);
+}
+
+export function refreshFederation(serverId) {
+  return serverId ? federation.refreshServer(serverId) : federation.refreshAll();
+}
+
+export function loadRemoteDirPage(serverId, dir, limit) {
+  return federation.loadDirPage(serverId, dir, limit);
+}
+
+export function searchRemoteServer(serverId, q, expert) {
+  return federation.searchRemote(serverId, q, expert);
+}
+
+export function settleRemoteInteraction(serverId, id, body) {
+  return federation.settleInteraction(serverId, id, body);
+}
 
 const post = (f, msg) => f.iframe.contentWindow?.postMessage({ ns: NS, ...msg }, f.s.url);
 
@@ -327,7 +416,8 @@ function safeInsets() {
 function padFrame(f) {
   const mine = safeInsets();
   const theirs = f.insets ?? { top: 0, right: 0, bottom: 0, left: 0 };
-  const gap = (k) => `${Math.max(0, mine[k] - (theirs[k] || 0))}px`;
+  const allDesktop = SH.current === ALL && innerWidth > 768;
+  const gap = (k) => `${k === "left" && allDesktop ? 0 : Math.max(0, mine[k] - (theirs[k] || 0))}px`;
   f.wrap.style.padding = `${gap("top")} ${gap("right")} ${gap("bottom")} ${gap("left")}`;
 }
 addEventListener("resize", () => {
@@ -337,47 +427,113 @@ addEventListener("resize", () => {
 // 未访问过的机台不加载工作台。切走后保留已经打开的页面、终端和输入框。
 function ensureFrame(id) {
   const s = SH.servers.find(server => server.id === id);
-  if (s && id !== HOME && !frames.has(id)) createFrame(s);
+  if (s && id !== HOME && id !== ALL && !frames.has(id)) createFrame(s);
   return frames.get(id);
 }
 
 function showCurrent() {
-  if (!box) return;
-  // 跟着当前历史记录保存：刷新沿用这台，新打开的对话链接仍可直接定位本机。
+  const allMode = SH.role === "host" && SH.current === ALL && SH.servers.length >= 2;
+  const stage = allMode ? SH.stage : SH.current;
+  const remoteStage = SH.role === "host" && stage !== HOME;
+  document.documentElement.classList.toggle("shell-all", allMode);
+  document.documentElement.classList.toggle("shell-all-remote", allMode && remoteStage);
+  if (!box) {
+    $app.inert = false;
+    if (ui.main) ui.main.inert = false;
+    return;
+  }
+  // 跟着当前历史记录保存：刷新沿用这台或融合模式，新打开的对话链接仍可直接定位本机。
   history.replaceState({ ...history.state, loftServer: SH.current }, "");
-  box.hidden = SH.current === HOME;
-  for (const [id, f] of frames) f.wrap.classList.toggle("on", id === SH.current);
-  // 别的服务器盖在上面时，底下这台的页面不能被 Tab 到、不能被读屏读到
-  $app.inert = SH.current !== HOME;
+  box.hidden = !remoteStage;
+  for (const [id, f] of frames) f.wrap.classList.toggle("on", id === stage);
+  // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏可交互，仅把底层本机主舞台设 inert
+  $app.inert = remoteStage && !allMode;
+  if (ui.main) ui.main.inert = remoteStage && allMode;
 }
 
-/** 外壳上切到哪台 */
+function notifyFramesActive() {
+  const stage = activeStageServer();
+  const stageOnly = isAllMode();
+  for (const f of frames.values()) {
+    if (f.ready) post(f, { t: "active", current: stage, stageOnly });
+  }
+}
+
+/** 外壳上切到哪台（或切到 ALL 融合模式） */
 export function switchServer(id) {
-  if (SH.role !== "host" || !SH.servers.some((s) => s.id === id)) return;
+  if (SH.role !== "host") return;
+  if (id !== ALL && !SH.servers.some((s) => s.id === id)) return;
   closeMenu();
-  ensureFrame(id);
+  const prev = SH.current;
+  if (id === ALL) {
+    if (prev !== ALL) {
+      // 切进全部模式时保留当前右侧正在看的服务器，避免画面跳走
+      SH.stage = SH.servers.some((s) => s.id === prev) ? prev : HOME;
+    }
+  } else {
+    SH.stage = id;
+    ensureFrame(id);
+  }
   // 冷启动时 applyShellInfo 已经选中通知对应的机台，仍要记住这次选择。
   localStorage.setItem(LAST, id);
-  if (id !== SH.current) {
+  if (id !== prev) {
     SH.current = id;
     showCurrent();
-    for (const f of frames.values()) if (f.ready) post(f, { t: "active", current: id });
+    federation.setActive(isAllMode());
+    notifyFramesActive();
     emit("aim:shell-active");
     rerender();
   }
-  const f = frames.get(id);
+  const f = frames.get(activeStageServer());
   if (f) {
     padFrame(f);
     f.iframe.focus();
   }
 }
 
+/** 融合模式下切换右侧舞台到指定服务器，并可选打开目标会话/群组/视图 */
+export function switchStage(serverId, target = null) {
+  if (SH.role !== "host" || !SH.servers.some((s) => s.id === serverId)) return;
+  if (!isAllMode()) {
+    switchServer(serverId);
+    if (target) {
+      if (serverId === HOME) emit("aim:shell-open-target", target);
+      else {
+        const f = frames.get(serverId);
+        if (f) sendWhenReady(f, { t: "open-target", target });
+      }
+    }
+    return;
+  }
+  const changed = SH.stage !== serverId;
+  SH.stage = serverId;
+  const f = serverId === HOME ? null : ensureFrame(serverId);
+  if (changed) {
+    showCurrent();
+    notifyFramesActive();
+    emit("aim:shell-active");
+    rerender();
+  }
+  if (serverId === HOME) {
+    if (target) emit("aim:shell-open-target", target);
+  } else if (f) {
+    padFrame(f);
+    if (target) sendWhenReady(f, { t: "open-target", target });
+    f.iframe.focus();
+  }
+}
+
 /**
  * 点了别的服务器的通知：切过去，让那台打开那条对话。srv 不认识（列表里删掉了）返回 false，
- * 留在这台
+ * 留在这台；若已在「全部」融合模式，则保持融合模式仅切换右侧舞台。
  */
 export function routeToServer(srv, key) {
   if (SH.role !== "host" || !srv || srv === HOME) return false;
+  if (!SH.servers.some((s) => s.id === srv)) return false;
+  if (isAllMode()) {
+    switchStage(srv, key ? { kind: "open", key } : null);
+    return true;
+  }
   switchServer(srv);
   const f = frames.get(srv);
   if (!f) return false;
@@ -423,13 +579,20 @@ export function applyShellInfo(info, want, cached = false) {
     setFrameState(f);
   }
   rerender();
+  const validPick = (id) => id === ALL || SH.servers.some((s) => s.id === id);
   if (first) {
     const last = localStorage.getItem(LAST);
     const pick = want ?? last ?? HOME;
-    SH.current = SH.servers.some((s) => s.id === pick) ? pick : HOME;
-  } else if (!SH.servers.some((s) => s.id === SH.current)) SH.current = HOME;
-  const selected = ensureFrame(SH.current);
+    SH.current = validPick(pick) ? pick : HOME;
+    SH.stage = SH.current === ALL ? HOME : SH.current;
+  } else {
+    if (!validPick(SH.current)) SH.current = HOME;
+    if (!SH.servers.some((s) => s.id === SH.stage)) SH.stage = HOME;
+    if (SH.current !== ALL) SH.stage = SH.current;
+  }
+  const selected = ensureFrame(activeStageServer());
   showCurrent();
+  federation.setActive(isAllMode());
   if (selected) padFrame(selected);
   emit("aim:shell-active");
   rerender();
@@ -440,11 +603,13 @@ export function applyShellInfo(info, want, cached = false) {
 function closeHost() {
   SH.cached = false;
   if (SH.role !== "host") return;
+  federation.reset();
   const cleanup = Promise.all([...frames.values()].map(dropFrame));
   SH.push = null;
   SH.role = null;
   SH.servers = [];
   SH.current = HOME;
+  SH.stage = HOME;
   showCurrent();
   const oldBox = box;
   box = null;
@@ -481,8 +646,9 @@ function onGuestMessage(f, m) {
       clearTimeout(f.timer);
       f.insets = m.insets;
       padFrame(f);
-      post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: SH.current, push: SH.push });
+      post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: activeStageServer(), stageOnly: isAllMode(), push: SH.push });
       for (const msg of f.queue.splice(0)) post(f, msg);
+      federation.onGuestReady(f.s.id);
       setFrameState(f);
       return;
     case "rendered":
@@ -503,10 +669,84 @@ function onGuestMessage(f, m) {
       broadcastServers();
       return;
     }
+    case "summary":
+      if (m.summary && typeof m.summary === "object") federation.updateSummary(f.s.id, m.summary);
+      return;
+    case "open-side":
+      if (isAllMode()) emit("aim:open-side");
+      return;
+    case "stage-new":
+      if (isAllMode() && typeof m.to === "string") switchStage(m.to, { kind: "new" });
+      return;
+    case "stage-view":
+      if (isAllMode() && typeof m.to === "string" && typeof m.view === "string") switchStage(m.to, { kind: m.view });
+      return;
     case "switch":
       if (typeof m.to === "string") switchServer(m.to);
       return;
   }
+}
+
+/** 融合模式下：被嵌页面（Guest）点击移动端汉堡按钮时，请外壳打开统一侧栏抽屉 */
+export function requestHostSidebar() {
+  if (SH.role === "guest" && SH.stageOnly) toHost({ t: "open-side" });
+}
+
+/** 融合模式下：在新对话 Hero 中一键切换目标服务器并进入该服的新对话 */
+export function switchNewChatServer(serverId) {
+  if (isAllMode()) {
+    switchStage(serverId, { kind: "new" });
+  } else if (SH.role === "guest" && SH.stageOnly) {
+    toHost({ t: "stage-new", to: serverId });
+  }
+}
+
+/** 融合模式下：在单服功能页（定时任务/资料库/备忘录/远程控制/设置）顶栏一键切换目标服务器 */
+export function switchStageView(serverId, viewKind) {
+  if (isAllMode()) {
+    switchStage(serverId, { kind: viewKind });
+  } else if (SH.role === "guest" && SH.stageOnly) {
+    toHost({ t: "stage-view", to: serverId, view: viewKind });
+  }
+}
+
+/** 融合模式下：单服功能页顶栏标题旁的紧凑服务器分段切换条 */
+export function renderStageServerTabs(viewKind) {
+  if (!(isAllMode() || isStageOnly()) || SH.servers.length < 2) return null;
+  const activeId = isStageOnly() ? SH.self : activeStageServer();
+  return h(
+    "div",
+    { class: "stage-srv-tabs", role: "tablist", "aria-label": "切换服务器视图" },
+    SH.servers.map((s) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `stage-srv-tab${s.id === activeId ? " on" : ""}`,
+          role: "tab",
+          "aria-selected": String(s.id === activeId),
+          title: `查看 ${s.name}`,
+          onclick: () => s.id !== activeId && switchStageView(s.id, viewKind),
+        },
+        s.name,
+      ),
+    ),
+  );
+}
+
+/** 融合模式下：被嵌页面把最新会话/Bot/群组/审批摘要推送给外壳，避免轮询延迟 */
+let summaryTimer = 0;
+let latestSummary = null;
+export function reportShellSummary(summary) {
+  if (SH.role !== "guest" || !SH.hostOrigin || !summary) return;
+  latestSummary = summary;
+  if (summaryTimer) return;
+  summaryTimer = setTimeout(() => {
+    summaryTimer = 0;
+    if (SH.role === "guest" && SH.hostOrigin && latestSummary) {
+      toHost({ t: "summary", summary: latestSummary });
+    }
+  }, 120);
 }
 
 /** 这台自己的待处理、运行数变了（侧栏重画时报）：外壳上更新自己那项，被嵌时报给外壳 */
@@ -573,8 +813,9 @@ function toHost(msg) {
   if (SH.hostOrigin) window.parent.postMessage({ ns: NS, ...msg }, SH.hostOrigin);
 }
 
-/** 登录完了、打开过的页面才处理的：外壳让打开的对话 */
+/** 登录完了、打开过的页面才处理的：外壳让打开的对话或目标视图 */
 let pendingOpen = null;
+let pendingTarget = null;
 let relayed = null;
 let relayWork = Promise.resolve();
 let relayStopped = false;
@@ -617,6 +858,49 @@ export function dropRelayPush(endpoint = SH.push?.subscription.endpoint, logging
   return relayWork;
 }
 
+async function handleGuestFedReq(m) {
+  const reply = (payload) => toHost({ t: "fed-res", reqId: m.reqId, ...payload });
+  try {
+    let url = "";
+    let init = { credentials: "same-origin" };
+    if (m.action === "bootstrap") {
+      const q = new URLSearchParams({ recent: String(Number(m.recent) || 15) });
+      url = `/api/bootstrap?${q}`;
+    } else if (m.action === "page") {
+      const q = new URLSearchParams({ scope: String(m.scope || "dir"), limit: String(Number(m.limit) || 10) });
+      if (m.dir) q.set("dir", String(m.dir));
+      if (m.bot) q.set("bot", String(m.bot));
+      if (m.user) q.set("user", String(m.user));
+      if (m.at != null && m.key) {
+        q.set("at", String(m.at));
+        q.set("key", String(m.key));
+      }
+      url = `/api/conversations/page?${q}`;
+    } else if (m.action === "search") {
+      const q = new URLSearchParams({ q: String(m.q || "") });
+      if (m.expert) q.set("expert", String(m.expert));
+      url = `/api/conversations/search?${q}`;
+    } else if (m.action === "ix-op" && typeof m.id === "string") {
+      url = `/api/interactions/${encodeURIComponent(m.id)}/op`;
+      init = {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(m.body ?? {}),
+      };
+    } else {
+      return reply({ ok: false, status: 400, error: "unsupported action" });
+    }
+    const r = await fetch(url, init);
+    const data = await r.json().catch(() => ({}));
+    if (r.status === 401) return reply({ ok: false, status: 401, authRequired: true, error: data.error || "未登录" });
+    if (!r.ok) return reply({ ok: false, status: r.status, error: data.error || r.statusText });
+    reply({ ok: true, status: r.status, data });
+  } catch (err) {
+    reply({ ok: false, status: 0, error: err?.message || "网络错误" });
+  }
+}
+
 function onHostMessage(origin, m) {
   switch (m.t) {
     case "hello":
@@ -626,9 +910,12 @@ function onHostMessage(origin, m) {
       SH.servers = Array.isArray(m.servers) ? m.servers : [];
       SH.current = m.current;
       SH.active = m.current === m.self;
+      SH.stageOnly = m.stageOnly === true;
       SH.push = m.push ?? null;
       document.documentElement.classList.add("in-shell");
+      document.documentElement.classList.toggle("shell-stage-only", SH.stageOnly);
       toHost({ t: "state", ...local });
+      if (latestSummary) toHost({ t: "summary", summary: latestSummary });
       emit("aim:shell-active");
       rerender();
       applyRelayPush();
@@ -641,12 +928,24 @@ function onHostMessage(origin, m) {
     case "active":
       SH.current = m.current;
       SH.active = m.current === SH.self;
+      if (typeof m.stageOnly === "boolean") {
+        SH.stageOnly = m.stageOnly;
+        document.documentElement.classList.toggle("shell-stage-only", SH.stageOnly);
+      }
       emit("aim:shell-active");
       return;
     case "open":
       if (typeof m.key !== "string") return;
       if (S.user) emit("aim:shell-open", m.key);
       else pendingOpen = m.key;
+      return;
+    case "open-target":
+      if (!m.target || typeof m.target !== "object") return;
+      if (S.user) emit("aim:shell-open-target", m.target);
+      else pendingTarget = m.target;
+      return;
+    case "fed-req":
+      if (typeof m.reqId === "string") void handleGuestFedReq(m);
       return;
     case "push":
       SH.push = m.push ?? null;
@@ -665,10 +964,18 @@ function onHostMessage(origin, m) {
 
 /** 页面启动完（登录了、主界面画好了）：被嵌时把攒着的事办了 */
 export function shellBooted() {
-  if (SH.role !== "guest") return;
+  if (SH.role !== "guest") return false;
   relayStopped = false;
   toHost({ t: "state", ...local });
+  if (latestSummary) toHost({ t: "summary", summary: latestSummary });
   applyRelayPush();
+  if (pendingTarget) {
+    const target = pendingTarget;
+    pendingTarget = null;
+    pendingOpen = null;
+    emit("aim:shell-open-target", target);
+    return true;
+  }
   if (!pendingOpen) return false;
   const key = pendingOpen;
   pendingOpen = null;
@@ -692,6 +999,7 @@ window.addEventListener("message", (e) => {
     }
   }
   if (SH.role !== "host") return;
+  if (federation.onMessage(e)) return;
   for (const f of frames.values()) {
     if (f.iframe.contentWindow !== e.source) continue;
     if (e.origin === f.s.url) onGuestMessage(f, m);
@@ -700,6 +1008,7 @@ window.addEventListener("message", (e) => {
   // 新标签页里那台授权完了（openForAuth）：重新加载它
   if (m.t === "embed-allowed") {
     for (const f of frames.values()) if (f.s.url === e.origin) reloadFrame(f);
+    for (const s of SH.servers) if (s.url === e.origin && isAllMode()) void federation.refreshServer(s.id);
   }
 });
 

@@ -2,6 +2,7 @@ import { fill, h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { closeMenu, modal, showPopover } from "../lib/overlay.js";
 import { remoteTabs, S, ui } from "../state.js";
+import { activeStageServer, getFederationState, HOME, isAllMode, SH } from "../lib/shell.js";
 
 const ITEMS = [
   { id: "search", label: "搜索", icon: "search" },
@@ -28,8 +29,23 @@ function configuredItems() {
   return [...items, ...ITEMS.filter((it) => !seen.has(it.id)).map((it) => ({ ...it, visible: true }))];
 }
 
-const available = (item) => item.id !== "remote" || remoteTabs().length > 0;
-const isActive = (item) => (ui.settings?.area ?? S.view) === item.id;
+const anyRemoteAllowed = () => {
+  if (remoteTabs().length > 0) return true;
+  if (!isAllMode()) return false;
+  return SH.servers.some((s) => {
+    if (s.id === HOME) return false;
+    const rem = getFederationState(s.id).summary?.remote;
+    return !!(rem?.desktop?.allowed || rem?.terminal?.allowed);
+  });
+};
+const available = (item) => item.id !== "remote" || anyRemoteAllowed();
+const isActive = (item) => {
+  if (isAllMode() && activeStageServer() !== HOME) {
+    const active = getFederationState(activeStageServer()).summary?.activeTarget;
+    return active?.kind === "view" && active.view === item.id;
+  }
+  return (ui.settings?.area ?? S.view) === item.id;
+};
 const remoteLive = () => S.remoteLive.desktop || S.remoteLive.terminals > 0;
 
 function navButton(item, inMenu = false) {
@@ -62,7 +78,7 @@ export function createSidebarNav(handlers) {
 export function syncSidebarNav() {
   if (!ui.sidebarNav) return;
   const items = configuredItems();
-  const signature = JSON.stringify([items, remoteTabs().length > 0]);
+  const signature = JSON.stringify([items, anyRemoteAllowed()]);
   if (signature !== navSignature) {
     if (ui.menu?.dataset.for === "sidebar-more") closeMenu();
     clearTimeout(hoverTimer);

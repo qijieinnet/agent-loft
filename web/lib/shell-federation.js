@@ -1,0 +1,472 @@
+// 多服务器「全部」融合模式的数据聚合与轻量通道（无后端代理，直连各台实例）：
+//   - 已加载完整工作台的服务器：直接经由 Guest iframe 的 postMessage 实时推送摘要并执行查询/审批；
+//   - 尚未打开工作台的服务器：复用轻量 /?loft-relay=1 通道按需拉取 /api/bootstrap 摘要、目录分页、搜索与审批；
+//   - 所有融合列表（Bot/群组、最近会话、平铺项目目录、待处理审批、跨服搜索结果）均由纯函数归并，便于单测。
+
+const NS = "agent-loft";
+const REQ_TIMEOUT_MS = 12000;
+const RELAY_READY_MS = 8000;
+const POLL_MS = 20000;
+
+/** 规范化任意一台服务器的 bootstrap / Guest 摘要数据为统一结构 */
+export function normalizeServerSummary(raw, prev = null) {
+  if (!raw || typeof raw !== "object") return prev;
+  const convMap = new Map();
+  if (prev?.conversations) {
+    for (const c of prev.conversations) convMap.set(c.key, c);
+  }
+  if (Array.isArray(raw.conversations)) {
+    // 整份快照覆盖，避免已删除/隐藏会话残留；但保留之前按目录分页拉过的额外会话
+    const fresh = new Map(raw.conversations.filter((c) => c && !c.hidden).map((c) => [c.key, c]));
+    if (prev?.dirConvs) {
+      for (const list of prev.dirConvs.values()) {
+        for (const c of list) {
+          if (!fresh.has(c.key) && !c.hidden) fresh.set(c.key, c);
+        }
+      }
+    }
+    convMap.clear();
+    for (const [k, v] of fresh) convMap.set(k, v);
+  }
+  const dirMap = new Map();
+  const rawDirs = raw.dirs ?? raw.sidebar?.dirs ?? [];
+  for (const d of rawDirs) {
+    if (d && typeof d.dir === "string") dirMap.set(d.dir, Number(d.at) || 0);
+  }
+  for (const c of convMap.values()) {
+    if (c.channel === "web" && !c.botId) {
+      const dir = c.worktree?.projectCwd ?? c.cwd ?? "";
+      if (dir) dirMap.set(dir, Math.max(dirMap.get(dir) ?? 0, c.activeAt ?? 0));
+    }
+  }
+  const pending = Array.isArray(raw.pending) ? raw.pending.filter((ix) => ix && !ix.settled) : [];
+  const personalBots = Array.isArray(raw.personalBots) ? raw.personalBots.filter((b) => !b.archivedAt) : [];
+  const botChannels = Array.isArray(raw.botChannels) ? raw.botChannels.filter((c) => !c.archivedAt) : [];
+  const feishuBots = Array.isArray(raw.bots) ? raw.bots : Array.isArray(raw.feishuBots) ? raw.feishuBots : [];
+  const resultReads = raw.resultReads && typeof raw.resultReads === "object" ? raw.resultReads : {};
+  const agents = Array.isArray(raw.agents) ? raw.agents : prev?.agents ?? [];
+  const experts = Array.isArray(raw.experts) ? raw.experts : prev?.experts ?? [];
+  const dirs = [...dirMap.entries()].map(([dir, at]) => ({ dir, at })).sort((a, b) => b.at - a.at);
+  return {
+    ok: true,
+    updatedAt: Date.now(),
+    user: raw.user ?? prev?.user ?? null,
+    workspaceRoot: raw.workspaceRoot ?? prev?.workspaceRoot ?? "",
+    agents,
+    experts,
+    conversations: [...convMap.values()],
+    dirs,
+    dirConvs: prev?.dirConvs ?? new Map(),
+    personalBots,
+    botChannels,
+    feishuBots,
+    pending,
+    resultReads,
+    remote: raw.remote ?? prev?.remote ?? null,
+    activeTarget: raw.activeTarget ?? prev?.activeTarget ?? null,
+  };
+}
+
+/** 融合多台服务器的「最近」Web 会话（排除 Bot 会话与隐藏会话），按最近活跃时间倒序 */
+export function mergeRecentConversations(serverEntries, { onlyActive = false } = {}) {
+  const out = [];
+  for (const { server, summary } of serverEntries) {
+    if (!summary?.ok) continue;
+    const askKeys = new Set(summary.pending.map((i) => i.convKey));
+    const reads = summary.resultReads ?? {};
+    for (const c of summary.conversations) {
+      if (!c || c.hidden || c.channel !== "web" || c.botId) continue;
+      const asking = askKeys.has(c.key);
+      const busy = !!c.busy;
+      const unread = (c.resultAt ?? 0) > (reads[c.key] ?? 0);
+      if (onlyActive && !asking && !busy && !unread) continue;
+      out.push({ server, conv: c, asking, busy, unread });
+    }
+  }
+  out.sort((a, b) => (b.conv.activeAt ?? 0) - (a.conv.activeAt ?? 0) || (a.conv.key < b.conv.key ? 1 : -1));
+  return out;
+}
+
+/** 融合多台服务器的项目目录（平铺），附带所属服务器与合并活跃时间 */
+export function mergeProjectDirs(serverEntries) {
+  const out = [];
+  for (const { server, summary } of serverEntries) {
+    if (!summary?.ok) continue;
+    const askKeys = new Set(summary.pending.map((i) => i.convKey));
+    const byDir = new Map();
+    for (const c of summary.conversations) {
+      if (!c || c.hidden || c.channel !== "web" || c.botId) continue;
+      const dir = c.worktree?.projectCwd ?? c.cwd ?? "";
+      if (!dir) continue;
+      if (!byDir.has(dir)) byDir.set(dir, []);
+      byDir.get(dir).push(c);
+    }
+    for (const { dir, at } of summary.dirs) {
+      const convs = (byDir.get(dir) ?? []).sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+      const latestAt = Math.max(at, convs[0]?.activeAt ?? 0);
+      const asking = convs.some((c) => askKeys.has(c.key));
+      const busy = convs.some((c) => c.busy);
+      out.push({
+        id: `${server.id}:${dir}`,
+        server,
+        dir,
+        at: latestAt,
+        convs,
+        asking,
+        busy,
+      });
+    }
+  }
+  out.sort((a, b) => b.at - a.at || a.dir.localeCompare(b.dir));
+  return out;
+}
+
+/** 融合多台服务器的 Bot 与群组 */
+export function mergeBotsAndChannels(serverEntries) {
+  const bots = [];
+  const channels = [];
+  for (const { server, summary } of serverEntries) {
+    if (!summary?.ok) continue;
+    const convByKey = new Map(summary.conversations.map((c) => [c.key, c]));
+    const askKeys = new Set(summary.pending.map((i) => i.convKey));
+    const reads = summary.resultReads ?? {};
+    for (const bot of summary.personalBots) {
+      const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey].filter(Boolean);
+      const activeConv = convByKey.get(bot.defaultConvKey);
+      const latestAt = Math.max(0, ...keys.map((k) => convByKey.get(k)?.activeAt ?? 0));
+      const asking = keys.some((k) => askKeys.has(k));
+      const busy = keys.some((k) => convByKey.get(k)?.busy);
+      const unread = !!(activeConv && (activeConv.resultAt ?? 0) > (reads[activeConv.key] ?? 0));
+      bots.push({ id: `bot:${server.id}:${bot.id}`, server, bot, keys, activeConv, latestAt, asking, busy, unread, convByKey, askKeys, reads });
+    }
+    for (const ch of summary.botChannels) {
+      const latestAt = Math.max(ch.lastMessage?.createdAt ?? 0, ch.updatedAt ?? 0, ch.createdAt ?? 0);
+      channels.push({ id: `ch:${server.id}:${ch.id}`, server, channel: ch, latestAt });
+    }
+  }
+  return { bots, channels };
+}
+
+/** 融合多台服务器的待授权审批项 */
+export function mergePendingApprovals(serverEntries) {
+  const out = [];
+  for (const { server, summary } of serverEntries) {
+    if (!summary?.ok) continue;
+    const convByKey = new Map(summary.conversations.map((c) => [c.key, c]));
+    const channelById = new Map(summary.botChannels.map((ch) => [ch.id, ch]));
+    for (const ix of summary.pending) {
+      if (!ix || ix.settled || ix.spec?.kind !== "approval") continue;
+      out.push({
+        uid: `${server.id}:${ix.id}`,
+        server,
+        ix,
+        conv: convByKey.get(ix.convKey) ?? null,
+        channelById,
+      });
+    }
+  }
+  out.sort((a, b) => (b.ix.createdAt ?? 0) - (a.ix.createdAt ?? 0));
+  return out;
+}
+
+/** 融合跨服搜索结果（按匹配来源和活跃时间排序） */
+export function mergeSearchResults(perServerResults) {
+  const out = [];
+  for (const { server, results } of perServerResults) {
+    for (const hit of results ?? []) {
+      if (!hit?.conv) continue;
+      out.push({ server, conv: hit.conv, snippet: hit.snippet ?? "" });
+    }
+  }
+  out.sort((a, b) => {
+    const aHas = a.snippet ? 1 : 0;
+    const bHas = b.snippet ? 1 : 0;
+    if (aHas !== bHas) return bHas - aHas;
+    return (b.conv.activeAt ?? 0) - (a.conv.activeAt ?? 0);
+  });
+  return out;
+}
+
+/**
+ * 创建跨服联邦协调器（在 Host 侧运行）：
+ * - 管理每个远端服务器的摘要缓存、状态（loading/ready/auth/down/stale）；
+ * - 优先复用已打开的完整 Guest iframe，未打开时使用超轻量 /?loft-relay=1 通道；
+ * - 汇总待处理与运行中数量，并通知外部重新渲染融合侧栏与跨服审批托盘。
+ */
+export function createFederation({
+  getServers,
+  getHomeId,
+  getGuestFrame,
+  canFrame,
+  onChange,
+  onServerState,
+}) {
+  /** serverId -> { status: "idle"|"loading"|"ready"|"auth"|"down"|"legacy", summary, error? } */
+  const store = new Map();
+  /** serverId -> { url, iframe, ready, fedSupported, queue, timer } */
+  const relays = new Map();
+  /** reqId -> { resolve, timer, serverId } */
+  const inflight = new Map();
+  let reqSeq = 0;
+  let active = false;
+  let pollTimer = 0;
+
+  function stateOf(id) {
+    let st = store.get(id);
+    if (!st) {
+      st = { status: "idle", summary: null, error: null };
+      store.set(id, st);
+    }
+    return st;
+  }
+
+  function countsOf(summary) {
+    if (!summary?.ok) return { pending: 0, busy: 0 };
+    const pending = summary.pending.length;
+    const convBusy = summary.conversations.filter((c) => c.busy).length;
+    const chBusy = summary.botChannels.filter((c) => c.busy).length;
+    return { pending, busy: Math.max(convBusy, chBusy) };
+  }
+
+  function updateSummary(serverId, raw) {
+    const st = stateOf(serverId);
+    st.status = "ready";
+    st.error = null;
+    st.summary = normalizeServerSummary(raw, st.summary);
+    const { pending, busy } = countsOf(st.summary);
+    onServerState?.(serverId, { pending, busy, state: "ready" });
+    onChange?.();
+  }
+
+  function dropRelay(serverId) {
+    const r = relays.get(serverId);
+    if (!r) return;
+    clearTimeout(r.timer);
+    r.iframe.remove();
+    relays.delete(serverId);
+    for (const [reqId, req] of inflight) {
+      if (req.serverId === serverId) {
+        clearTimeout(req.timer);
+        inflight.delete(reqId);
+        req.resolve({ ok: false, status: 0, error: "连接已关闭" });
+      }
+    }
+  }
+
+  function ensureRelay(server) {
+    const existing = relays.get(server.id);
+    if (existing && existing.url === server.url) return existing;
+    if (existing) dropRelay(server.id);
+    if (!canFrame(server.url)) {
+      const st = stateOf(server.id);
+      st.status = "down";
+      st.error = "需要刷新页面以加载新服务器";
+      return null;
+    }
+    const iframe = document.createElement("iframe");
+    iframe.hidden = true;
+    iframe.title = `联邦摘要 · ${server.name}`;
+    iframe.src = `${server.url}/?loft-relay=1`;
+    const r = { serverId: server.id, url: server.url, iframe, ready: false, fedSupported: false, queue: [], timer: 0 };
+    r.timer = setTimeout(() => {
+      if (r.ready) return;
+      const st = stateOf(server.id);
+      if (st.status !== "ready") {
+        st.status = "down";
+        st.error = "服务器无响应或尚未授权嵌入";
+        onChange?.();
+      }
+      for (const item of r.queue.splice(0)) item.fail({ ok: false, status: 0, error: "连接超时" });
+    }, RELAY_READY_MS);
+    relays.set(server.id, r);
+    document.body.append(iframe);
+    return r;
+  }
+
+  function sendViaTarget(targetWindow, targetOrigin, serverId, action, payload) {
+    return new Promise((resolve) => {
+      const reqId = `fed_${++reqSeq}`;
+      const timer = setTimeout(() => {
+        inflight.delete(reqId);
+        resolve({ ok: false, status: 0, error: "请求超时" });
+      }, REQ_TIMEOUT_MS);
+      inflight.set(reqId, { resolve, timer, serverId });
+      targetWindow.postMessage({ ns: NS, t: "fed-req", reqId, action, ...payload }, targetOrigin);
+    });
+  }
+
+  async function request(serverId, action, payload = {}) {
+    const server = getServers().find((s) => s.id === serverId);
+    if (!server || serverId === getHomeId()) return { ok: false, status: 400, error: "无效服务器" };
+
+    // 1. 优先复用已经打开的完整 Guest iframe（支持实时推送，零额外连接）
+    const guest = getGuestFrame(serverId);
+    if (guest?.ready && guest.iframe?.contentWindow) {
+      return sendViaTarget(guest.iframe.contentWindow, server.url, serverId, action, payload);
+    }
+
+    // 2. 未打开完整工作台时，走轻量 relay.js 通道
+    const r = ensureRelay(server);
+    if (!r) return { ok: false, status: 0, error: "需刷新页面后连接" };
+    if (r.ready) {
+      if (!r.fedSupported) return { ok: false, status: 501, legacy: true, error: "远端版本较旧" };
+      return sendViaTarget(r.iframe.contentWindow, r.url, serverId, action, payload);
+    }
+    return new Promise((resolve) => {
+      r.queue.push({
+        run: () => {
+          if (!r.fedSupported) return resolve({ ok: false, status: 501, legacy: true, error: "远端版本较旧" });
+          void sendViaTarget(r.iframe.contentWindow, r.url, serverId, action, payload).then(resolve);
+        },
+        fail: resolve,
+      });
+    });
+  }
+
+  async function refreshServer(serverId) {
+    const st = stateOf(serverId);
+    if (st.status === "idle") {
+      st.status = "loading";
+      onChange?.();
+    }
+    const res = await request(serverId, "bootstrap", { recent: 15 });
+    if (res.ok && res.data) {
+      updateSummary(serverId, res.data);
+      return true;
+    }
+    if (res.authRequired || res.status === 401) {
+      st.status = "auth";
+      st.error = "需要登录";
+      st.summary = null;
+    } else if (res.legacy) {
+      st.status = "legacy";
+      st.error = "版本较旧，点击打开完整页面";
+    } else if (st.status !== "ready") {
+      st.status = "down";
+      st.error = res.error || "连不上";
+    }
+    onChange?.();
+    return false;
+  }
+
+  async function refreshAll() {
+    const homeId = getHomeId();
+    const remotes = getServers().filter((s) => s.id !== homeId);
+    // 清理已移除服务器的状态与 relay
+    const validIds = new Set(getServers().map((s) => s.id));
+    for (const id of [...store.keys()]) {
+      if (!validIds.has(id)) {
+        store.delete(id);
+        dropRelay(id);
+      }
+    }
+    await Promise.all(remotes.map((s) => {
+      const guest = getGuestFrame(s.id);
+      if (guest?.ready && stateOf(s.id).summary) return Promise.resolve();
+      return refreshServer(s.id);
+    }));
+  }
+
+  async function loadDirPage(serverId, dir, limit = 10) {
+    const res = await request(serverId, "page", { scope: "dir", dir, limit: String(limit) });
+    if (!res.ok || !Array.isArray(res.data?.conversations)) return null;
+    const st = stateOf(serverId);
+    if (st.summary) {
+      st.summary.dirConvs.set(dir, res.data.conversations);
+      const map = new Map(st.summary.conversations.map((c) => [c.key, c]));
+      for (const c of res.data.conversations) {
+        if (!c.hidden) map.set(c.key, c);
+      }
+      st.summary.conversations = [...map.values()];
+      onChange?.();
+    }
+    return res.data;
+  }
+
+  async function searchRemote(serverId, q, expert) {
+    const res = await request(serverId, "search", { q, ...(expert ? { expert } : {}) });
+    return res.ok && Array.isArray(res.data?.results) ? res.data.results : [];
+  }
+
+  async function settleInteraction(serverId, id, body) {
+    const res = await request(serverId, "ix-op", { id, body });
+    if (res.ok) {
+      const st = stateOf(serverId);
+      if (st.summary) {
+        st.summary.pending = st.summary.pending.filter((ix) => ix.id !== id);
+        const { pending, busy } = countsOf(st.summary);
+        onServerState?.(serverId, { pending, busy, state: "ready" });
+        onChange?.();
+      }
+    }
+    return res;
+  }
+
+  function onMessage(event) {
+    const m = event.data;
+    if (!m || typeof m !== "object" || m.ns !== NS) return false;
+
+    if (m.t === "fed-res" && typeof m.reqId === "string") {
+      const req = inflight.get(m.reqId);
+      if (!req) return false;
+      const server = getServers().find((s) => s.id === req.serverId);
+      if (!server || event.origin !== server.url) return false;
+      clearTimeout(req.timer);
+      inflight.delete(m.reqId);
+      req.resolve(m);
+      return true;
+    }
+
+    // 匹配隐藏 relay iframe 的 ready 握手
+    for (const r of relays.values()) {
+      if (event.source !== r.iframe.contentWindow) continue;
+      if (event.origin !== r.url) return true;
+      if (m.t === "ready") {
+        clearTimeout(r.timer);
+        r.ready = true;
+        r.fedSupported = m.fed === true;
+        for (const item of r.queue.splice(0)) item.run();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function setActive(on) {
+    active = !!on;
+    clearInterval(pollTimer);
+    pollTimer = 0;
+    if (active) {
+      void refreshAll();
+      pollTimer = setInterval(() => {
+        if (!document.hidden && active) void refreshAll();
+      }, POLL_MS);
+    } else {
+      for (const id of [...relays.keys()]) dropRelay(id);
+    }
+  }
+
+  function onGuestReady(serverId) {
+    // 完整 Guest iframe 就绪后释放同服务器的轻量 relay，避免重复连接
+    dropRelay(serverId);
+  }
+
+  function reset() {
+    setActive(false);
+    store.clear();
+  }
+
+  return {
+    getState: (id) => stateOf(id),
+    updateSummary,
+    refreshServer,
+    refreshAll,
+    loadDirPage,
+    searchRemote,
+    settleInteraction,
+    onMessage,
+    setActive,
+    onGuestReady,
+    reset,
+  };
+}

@@ -10,6 +10,7 @@ import { cleanCustomCommands } from "../../core/command-catalog.js";
 import { quickAskApi } from "./quick-ask.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
+import type { Settlement } from "../../core/types.js";
 import { canHandleInteraction } from "../../core/bot-channel-orchestrator.js";
 import { approve, listApproved, listPending, revoke } from "../../core/pairing.js";
 import { agentBinding, conversationLabels, ensureConversation, expertIdOf, getConversation, listConversations, projectDirOf, touchConversation, updateConversation } from "../../core/store.js";
@@ -1217,6 +1218,50 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   if (p === "/api/conversations" && method === "GET") {
     sendJson(res, 200, hub.list(visible));
+    return;
+  }
+  const ixOpMatch = /^\/api\/interactions\/([^/]+)\/op$/.exec(p);
+  if (ixOpMatch && method === "POST") {
+    const id = decodeURIComponent(ixOpMatch[1]!);
+    const body = await readJsonBody<{ op?: string; decision?: string; q?: number; o?: number; v?: boolean; text?: string }>(req);
+    const target = interactions.get(id);
+    const conv = target ? getConversation(target.convKey) : undefined;
+    if (!target || !visible(conv) || !canHandleInteraction(user.id, target)) {
+      throw new HttpError(404, "请求已失效");
+    }
+    const by = "已在 Web 处理";
+    let ok = false;
+    let error: string | undefined;
+    switch (body.op) {
+      case "decide":
+        if (body.decision === "allow-always" && target.spec.kind === "approval" && target.spec.alwaysGlobal && !isAdmin(user)) {
+          throw new HttpError(403, "普通成员不能设全局始终允许，可先选「允许本次」或「本会话允许」");
+        }
+        ok = !!interactions.decide(id, String(body.decision) as Settlement, by, user.id);
+        break;
+      case "select":
+        ok = !!interactions.select(id, Number(body.q), Number(body.o), body.v !== false, by);
+        break;
+      case "submit": {
+        const r = interactions.submit(id, by);
+        ok = !!r && !("missing" in r);
+        if (r && "missing" in r) error = "还有问题没选";
+        break;
+      }
+      case "skip":
+        ok = !!interactions.skip(id, "已在 Web 跳过，agent 会按合理的默认继续");
+        break;
+      case "text":
+        ok = interactions.answerWithText(id, String(body.text ?? ""), by);
+        break;
+      default:
+        throw new HttpError(400, "不支持的操作");
+    }
+    if (!ok) {
+      const settled = interactions.get(id)?.settled;
+      throw new HttpError(409, error || (settled ? `已经处理过了（${settled.by}）` : "请求已失效"));
+    }
+    sendJson(res, 200, { ok: true });
     return;
   }
   if (p === "/api/conversations" && method === "POST") {

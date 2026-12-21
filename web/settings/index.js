@@ -1,6 +1,7 @@
 import { agentIcon, fill, h, icon } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { contentHash, isAdmin, S, ui } from "../state.js";
+import { renderStageServerTabs } from "../lib/shell.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
 import { closeSide, renderSidebar } from "../views/sidebar.js";
 import { syncDesktopMenu } from "../views/topbar.js";
@@ -60,8 +61,11 @@ export async function openSettings(requested, area = "settings") {
     onclick: () => showDirectory(!directoryOpen()) }, icon("menu"));
   const toggle = h("button", { class: "icon-btn settings-find", "aria-label": "搜索设置",
     onclick: () => showDirectory(true, true) }, icon("search"));
+  const serverTabsHost = h("span", { class: "settings-server-tabs" });
+  const syncServerTabs = () => fill(serverTabsHost, renderStageServerTabs("settings"));
+  syncServerTabs();
   const pane = h("main", { class: "settings-view", "aria-label": "设置" },
-    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), h("span", { class: "grow" }), menu, toggle),
+    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), serverTabsHost, h("span", { class: "grow" }), menu, toggle),
     h("div", { class: "settings" }, nav, panel));
   const directoryOpen = () => mobile.matches && pane.classList.contains("searching");
   function showDirectory(on, find = false) {
@@ -258,6 +262,8 @@ export async function openSettings(requested, area = "settings") {
     document.dispatchEvent(new Event("aim:settings-change"));
     window.removeEventListener("beforeunload", beforeUnload);
     window.removeEventListener("popstate", onBack);
+    document.removeEventListener("aim:shell-active", syncServerTabs);
+    document.removeEventListener("aim:servers", syncServerTabs);
     mobile.removeEventListener("change", viewportChanged);
     pane.remove();
     ui.settings = null;
@@ -305,6 +311,8 @@ export async function openSettings(requested, area = "settings") {
   }
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("popstate", onBack);
+  document.addEventListener("aim:shell-active", syncServerTabs);
+  document.addEventListener("aim:servers", syncServerTabs);
   panel.addEventListener("focusin", e => { if (e.target.matches("input,select,textarea")) lastField = e.target; });
   for (const type of ["input", "change"]) panel.addEventListener(type, e => {
     if (!e.target.closest("[data-nodirty]")) markDirty(e.target.closest("[data-form]"));

@@ -86,7 +86,8 @@ const SETTLE_LABEL = {
   gone: "已处理",
 };
 
-export function renderInteraction(item) {
+export function renderInteraction(item, { onOp } = {}) {
+  const runOp = onOp ?? ixOp;
   const ix = item.ix;
   const spec = ix.spec;
   const settled = ix.settled;
@@ -95,7 +96,7 @@ export function renderInteraction(item) {
     async function decide(decision) {
       const buttons = card.querySelectorAll(".ix-buttons button");
       for (const button of buttons) button.disabled = true;
-      await ixOp(ix.id, "decide", { decision });
+      await runOp(ix.id, "decide", { decision });
       for (const button of buttons) button.disabled = false;
     }
     const card = h(
@@ -156,7 +157,7 @@ export function renderInteraction(item) {
     { class: `ix-card ask${settled ? " settled" : ""}` },
     settled
       ? null
-      : h("button", { class: "icon-btn ix-close", title: "跳过，让 Claude 按它的判断继续", onclick: () => ixOp(ix.id, "skip") }, icon("x")),
+      : h("button", { class: "icon-btn ix-close", title: "跳过，让 Claude 按它的判断继续", onclick: () => runOp(ix.id, "skip") }, icon("x")),
     spec.questions.map((q, qi) => {
       const picked = ix.selections[qi] ?? [];
       const free = ix.freeText?.[qi];
@@ -178,7 +179,7 @@ export function renderInteraction(item) {
               {
                 class: `opt${on ? " on" : oi === lead ? " primary" : ""}`,
                 disabled: !!settled,
-                onclick: () => ixOp(ix.id, "select", { q: qi, o: oi, v: q.multiSelect ? !on : true }),
+                onclick: () => runOp(ix.id, "select", { q: qi, o: oi, v: q.multiSelect ? !on : true }),
               },
               h("span", { class: "opt-label" }, q.multiSelect && on ? "✓ " : "", opt.label, shortcut?.q === qi && shortcut.o === oi ? kbdHint() : null),
               opt.description ? h("small", {}, opt.description) : null,
@@ -193,7 +194,7 @@ export function renderInteraction(item) {
       : h(
           "div",
           { class: "ix-buttons" },
-          needsSubmit ? h("button", { class: "opt primary", onclick: () => ixOp(ix.id, "submit") }, h("span", { class: "opt-label" }, "提交", shortcut?.submit ? kbdHint() : null)) : null,
+          needsSubmit ? h("button", { class: "opt primary", onclick: () => runOp(ix.id, "submit") }, h("span", { class: "opt-label" }, "提交", shortcut?.submit ? kbdHint() : null)) : null,
           h("span", { class: "ix-meta" }, "都不合适？直接在下面输入框里回答"),
         ),
   );

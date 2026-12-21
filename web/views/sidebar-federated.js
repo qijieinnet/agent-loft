@@ -1,0 +1,612 @@
+// 多服务器「全部」融合侧栏（方案 C：联邦侧栏 + 隔离舞台）
+// - 顶部仅在存在未登录/离线/旧版服务器时展示紧凑状态胶囊（全部在线时零噪音）；
+// - Bot 与群组跨服统一展示，附紧凑来源服务器标签；
+// - 「最近」跨服按活跃时间合并，支持一键筛选「待处理/运行中/未读」；
+// - 项目目录按用户偏好跨服平铺，同行显示来源标签与 + 新建入口，展开时按需分页拉取。
+
+import { h, icon, ICON } from "../lib/dom.js";
+import {
+  activeStageServer,
+  getFederationState,
+  HOME,
+  loadRemoteDirPage,
+  openForAuth,
+  refreshFederation,
+  SH,
+  switchStage,
+} from "../lib/shell.js";
+import {
+  mergeBotsAndChannels,
+  mergePendingApprovals,
+  mergeProjectDirs,
+  mergeRecentConversations,
+  normalizeServerSummary,
+} from "../lib/shell-federation.js";
+import { baseName } from "./topbar.js";
+import { renderBotAvatar } from "./bots.js";
+import { renderChannelBadge } from "./channels.js";
+
+const FED_SIDE_KEY = "aim.fedSide";
+const RECENT_LIMIT = 10;
+const DIR_LIMIT = 8;
+const MORE_STEP = 12;
+
+const fedState = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FED_SIDE_KEY) || "{}");
+    return {
+      botsFolded: !!saved.botsFolded,
+      recentFolded: !!saved.recentFolded,
+      onlyActive: !!saved.onlyActive,
+      openDirs: new Set(Array.isArray(saved.openDirs) ? saved.openDirs : []),
+      recentShow: RECENT_LIMIT,
+      dirShow: new Map(),
+      dirLoading: new Set(),
+      dirLoaded: new Set(),
+    };
+  } catch {
+    return {
+      botsFolded: false,
+      recentFolded: false,
+      onlyActive: false,
+      openDirs: new Set(),
+      recentShow: RECENT_LIMIT,
+      dirShow: new Map(),
+      dirLoading: new Set(),
+      dirLoaded: new Set(),
+    };
+  }
+})();
+
+function saveFedState() {
+  try {
+    localStorage.setItem(
+      FED_SIDE_KEY,
+      JSON.stringify({
+        botsFolded: fedState.botsFolded,
+        recentFolded: fedState.recentFolded,
+        onlyActive: fedState.onlyActive,
+        openDirs: [...fedState.openDirs],
+      }),
+    );
+  } catch {
+    // 忽略存储配额错误
+  }
+}
+
+/** 构造所有服务器的规范化摘要数组（本机实时 + 远端联邦缓存） */
+export function collectFederatedEntries(localRaw) {
+  const out = [];
+  for (const server of SH.servers) {
+    if (server.id === HOME) {
+      out.push({ server, status: "ready", summary: normalizeServerSummary(localRaw) });
+    } else {
+      const st = getFederationState(server.id);
+      out.push({ server, status: st.status, error: st.error, summary: st.summary });
+    }
+  }
+  return out;
+}
+
+/** 汇总跨服所有待授权审批（供 approval-tray 使用） */
+export function collectFederatedApprovals(localRaw) {
+  return mergePendingApprovals(collectFederatedEntries(localRaw));
+}
+
+function serverTag(server) {
+  return h("span", { class: "srv-tag", title: server.name }, server.name);
+}
+
+function convTitleOf(c) {
+  if (!c) return "新对话";
+  if (c.title) return c.title;
+  if (c.channel === "feishu") return `飞书会话 ${c.key.split(":")[2]?.slice(-6) ?? ""}`;
+  if (c.channel === "weixin") return "微信";
+  return "新对话";
+}
+
+function statusIndicator({ asking, busy, unread }) {
+  if (asking) return h("span", { class: "dot ask", title: "等你处理" });
+  if (busy) return h("span", { class: "conv-spin", title: "进行中" });
+  if (unread) return h("span", { class: "dot unread", role: "img", "aria-label": "有未读回复", title: "有未读回复" });
+  return null;
+}
+
+function caretEl(folded) {
+  return h("span", { class: `caret${folded ? " folded" : ""}`, html: ICON.caret });
+}
+
+function isTargetActive(server, summary, targetKind, targetId) {
+  if (activeStageServer() !== server.id) return false;
+  const active = summary?.activeTarget;
+  if (!active) return false;
+  if (targetKind === "channel") return active.kind === "channel" && active.channelId === targetId;
+  return active.kind === "conv" && active.key === targetId;
+}
+
+/**
+ * 渲染「全部」融合模式下的完整侧栏列表节点。
+ * 返回 { nodes, totalPending } 交由 sidebar.js 的 paintList 绘制。
+ */
+export function renderFederatedSidebar({
+  localSummary,
+  closeSide,
+  openLocalConv,
+  openLocalChannel,
+  newLocalDraft,
+  loadLocalDir,
+  rerender,
+}) {
+  const entries = collectFederatedEntries(localSummary);
+  const nodes = [];
+
+  const openConvOn = (server, key) => {
+    closeSide();
+    if (server.id === HOME) {
+      switchStage(HOME);
+      void openLocalConv(key);
+    } else {
+      switchStage(server.id, { kind: "open", key });
+    }
+  };
+
+  const openChannelOn = (server, channelId) => {
+    closeSide();
+    if (server.id === HOME) {
+      switchStage(HOME);
+      void openLocalChannel(channelId);
+    } else {
+      switchStage(server.id, { kind: "channel", channelId });
+    }
+  };
+
+  const newChatInDir = (server, dir) => {
+    closeSide();
+    if (server.id === HOME) {
+      switchStage(HOME);
+      void newLocalDraft(dir);
+    } else {
+      switchStage(server.id, { kind: "new", cwd: dir });
+    }
+  };
+
+  // 1. 仅在有远端异常（未登录 / 离线 / 旧版本）时显示紧凑状态胶囊
+  const abnormal = entries.filter((e) => e.server.id !== HOME && e.status !== "ready" && e.status !== "idle");
+  if (abnormal.length) {
+    nodes.push(
+      h(
+        "div",
+        { class: "fed-status-bar", role: "status", "aria-label": "远端服务器状态" },
+        abnormal.map((e) => {
+          const isAuth = e.status === "auth";
+          const isLoading = e.status === "loading";
+          const isLegacy = e.status === "legacy";
+          const actionText = isAuth ? "登录" : isLegacy ? "打开" : isLoading ? "连接中" : "重试";
+          return h(
+            "button",
+            {
+              class: `fed-pill${isAuth ? " is-auth" : !isLoading ? " is-down" : ""}`,
+              title: `${e.server.name}：${e.error || actionText}`,
+              onclick: () => {
+                if (isAuth || isLegacy) {
+                  closeSide();
+                  switchStage(e.server.id);
+                } else if (e.status === "down") {
+                  if (e.error?.includes("授权")) openForAuth(e.server);
+                  else void refreshFederation(e.server.id);
+                }
+              },
+            },
+            h("span", { class: "fed-pill-dot", "aria-hidden": "true" }),
+            h("span", { class: "fed-pill-name" }, e.server.icon ? `${e.server.icon} ${e.server.name}` : e.server.name),
+            h("span", { class: "fed-pill-act" }, actionText),
+          );
+        }),
+      ),
+    );
+  }
+
+  // 2. 统一「Bot 与群组」分区
+  const { bots, channels } = mergeBotsAndChannels(entries);
+  if (bots.length || channels.length) {
+    const anyBotAsk = bots.some((b) => b.asking) || channels.some((c) => c.channel.pendingCount > 0);
+    const anyBotBusy = bots.some((b) => b.busy) || channels.some((c) => c.channel.busy);
+    const anyBotUnread = bots.some((b) => b.unread) || channels.some((c) => c.channel.unread);
+    const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
+
+    nodes.push(
+      h(
+        "div",
+        { class: "proj-row bot-group-row" },
+        h(
+          "button",
+          {
+            class: "conv-item proj",
+            "aria-expanded": String(!fedState.botsFolded),
+            onclick: () => {
+              fedState.botsFolded = !fedState.botsFolded;
+              saveFedState();
+              rerender();
+            },
+          },
+          h("span", { class: "title" }, "Bot"),
+          caretEl(fedState.botsFolded),
+          fedState.botsFolded ? statusIndicator({ asking: anyBotAsk, busy: anyBotBusy, unread: anyBotUnread }) : null,
+        ),
+      ),
+    );
+
+    if (!fedState.botsFolded) {
+      // 合并 Bot 与群组，按最近活跃时间排布
+      const combined = [
+        ...bots.map((item) => ({ kind: "bot", at: item.latestAt, item })),
+        ...channels.map((item) => ({ kind: "channel", at: item.latestAt, item })),
+      ].sort((a, b) => b.at - a.at);
+
+      for (const entry of combined) {
+        if (entry.kind === "bot") {
+          const { server, bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
+          const summary = summaryByServer.get(server.id);
+          const primaryKey = bot.defaultConvKey;
+          const active = isTargetActive(server, summary, "conv", primaryKey);
+          nodes.push(
+            h(
+              "button",
+              {
+                class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
+                "data-bot-item": bot.id,
+                title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
+                onclick: () => primaryKey && openConvOn(server, primaryKey),
+              },
+              renderBotAvatar(bot, "side"),
+              h("span", { class: "title" }, bot.name),
+              serverTag(server),
+              statusIndicator({ asking, busy, unread }),
+            ),
+          );
+          if (bot.isShared && bot.dmConvKey) {
+            const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
+            const dmConv = convByKey.get(bot.dmConvKey);
+            const dmStatus = statusIndicator({
+              asking: askKeys.has(bot.dmConvKey),
+              busy: !!dmConv?.busy,
+              unread: !!(dmConv && (dmConv.resultAt ?? 0) > (reads[bot.dmConvKey] ?? 0)),
+            });
+            nodes.push(
+              h(
+                "button",
+                {
+                  class: `conv-item sub bot-sub-row${dmActive ? " active" : ""}`,
+                  "data-bot-item": `${bot.id}:dm`,
+                  title: `${bot.name}（私聊） · ${server.name}`,
+                  onclick: () => openConvOn(server, bot.dmConvKey),
+                },
+                h("span", { class: "title" }, "私聊"),
+                dmStatus,
+              ),
+            );
+          }
+        } else {
+          const { server, channel: ch } = entry.item;
+          const summary = summaryByServer.get(server.id);
+          const active = isTargetActive(server, summary, "channel", ch.id);
+          nodes.push(
+            h(
+              "button",
+              {
+                class: `conv-item sub ch-side-item${active ? " active" : ""}`,
+                "data-channel-id": ch.id,
+                title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
+                onclick: () => openChannelOn(server, ch.id),
+              },
+              renderChannelBadge(ch, "side"),
+              h("span", { class: "title" }, ch.name),
+              serverTag(server),
+              statusIndicator({
+                asking: (ch.pendingCount ?? 0) > 0,
+                busy: !!ch.busy,
+                unread: !!ch.unread,
+              }),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  // 3. 统一「最近」跨服时间线（附紧凑活跃筛选芯片）
+  const allRecent = mergeRecentConversations(entries, { onlyActive: false });
+  const activeCount = allRecent.filter((r) => r.asking || r.busy || r.unread).length;
+  const shownRecent = fedState.onlyActive ? allRecent.filter((r) => r.asking || r.busy || r.unread) : allRecent;
+  const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
+
+  nodes.push(
+    h(
+      "div",
+      { class: "proj-row recent-row" },
+      h(
+        "button",
+        {
+          class: "conv-item proj",
+          "aria-expanded": String(!fedState.recentFolded),
+          onclick: () => {
+            fedState.recentFolded = !fedState.recentFolded;
+            saveFedState();
+            rerender();
+          },
+        },
+        h("span", { class: "title" }, "最近"),
+        caretEl(fedState.recentFolded),
+        fedState.recentFolded
+          ? statusIndicator({
+              asking: allRecent.some((r) => r.asking),
+              busy: allRecent.some((r) => r.busy),
+              unread: allRecent.some((r) => r.unread),
+            })
+          : null,
+      ),
+      activeCount > 0 || fedState.onlyActive
+        ? h(
+            "button",
+            {
+              class: `fed-filter-chip${fedState.onlyActive ? " on" : ""}`,
+              title: fedState.onlyActive ? "显示全部最近会话" : "仅看待处理、运行中或未读",
+              "aria-pressed": String(fedState.onlyActive),
+              onclick: (e) => {
+                e.stopPropagation();
+                fedState.onlyActive = !fedState.onlyActive;
+                if (fedState.onlyActive) fedState.recentFolded = false;
+                saveFedState();
+                rerender();
+              },
+            },
+            h("span", { class: "fed-filter-dot", "aria-hidden": "true" }),
+            String(activeCount),
+          )
+        : null,
+    ),
+  );
+
+  if (!fedState.recentFolded) {
+    const slice = shownRecent.slice(0, fedState.recentShow);
+    for (const item of slice) {
+      const { server, conv, asking, busy, unread } = item;
+      const active = isTargetActive(server, summaryByServer.get(server.id), "conv", conv.key);
+      nodes.push(
+        h(
+          "button",
+          {
+            class: `conv-item sub recent${active ? " active" : ""}`,
+            "data-key": server.id === HOME ? conv.key : null,
+            title: `${convTitleOf(conv)}\n${server.name} · ${conv.worktree?.projectCwd ?? conv.cwd ?? ""}`,
+            onclick: () => openConvOn(server, conv.key),
+          },
+          conv.forkOf ? h("span", { class: "brand-icon lead fork-mark", html: ICON.fork }) : null,
+          conv.worktree && !conv.forkOf ? h("span", { class: "brand-icon lead wt-mark", html: ICON.fork }) : null,
+          h("span", { class: "title" }, convTitleOf(conv)),
+          serverTag(server),
+          conv.taskId || conv.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
+          statusIndicator({ asking, busy, unread }),
+        ),
+      );
+    }
+    if (!slice.length) {
+      nodes.push(h("div", { class: "conv-empty sub" }, fedState.onlyActive ? "暂无待处理或运行中的会话" : "还没有会话"));
+    }
+    if (shownRecent.length > fedState.recentShow) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more recent-more" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                fedState.recentShow += MORE_STEP;
+                rerender();
+              },
+            },
+            "展开显示",
+          ),
+        ),
+      );
+    } else if (fedState.recentShow > RECENT_LIMIT && shownRecent.length > RECENT_LIMIT) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more recent-more" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                fedState.recentShow = RECENT_LIMIT;
+                rerender();
+              },
+            },
+            "收起",
+          ),
+        ),
+      );
+    }
+  }
+
+  // 4. 跨服平铺项目目录（不按服务器做一级折叠，每行用来源标签区分同名目录）
+  const dirs = mergeProjectDirs(entries);
+  for (const item of dirs) {
+    const { id, server, dir, convs, asking, busy } = item;
+    const expanded = fedState.openDirs.has(id);
+    const summary = summaryByServer.get(server.id);
+    const reads = summary?.resultReads ?? {};
+    const askKeys = new Set((summary?.pending ?? []).map((i) => i.convKey));
+
+    nodes.push(
+      h(
+        "div",
+        { class: "proj-row" },
+        h(
+          "button",
+          {
+            class: "conv-item proj",
+            title: `${server.name}\n${dir}`,
+            "aria-expanded": String(expanded),
+            onclick: () => {
+              if (fedState.openDirs.has(id)) {
+                fedState.openDirs.delete(id);
+              } else {
+                fedState.openDirs.add(id);
+                const limit = fedState.dirShow.get(id) ?? DIR_LIMIT;
+                if (server.id === HOME) {
+                  void loadLocalDir(dir, limit);
+                } else if (!fedState.dirLoaded.has(id) && !fedState.dirLoading.has(id)) {
+                  fedState.dirLoading.add(id);
+                  void loadRemoteDirPage(server.id, dir, limit).finally(() => {
+                    fedState.dirLoading.delete(id);
+                    fedState.dirLoaded.add(id);
+                    rerender();
+                  });
+                }
+              }
+              saveFedState();
+              rerender();
+            },
+          },
+          h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
+          h("span", { class: "title" }, baseName(dir) || dir),
+          serverTag(server),
+          expanded ? null : statusIndicator({ asking, busy, unread: false }),
+        ),
+        h(
+          "button",
+          {
+            class: "proj-new",
+            title: `在 ${server.name} · ${baseName(dir) || dir} 中开新对话`,
+            onclick: (e) => {
+              e.stopPropagation();
+              newChatInDir(server, dir);
+            },
+          },
+          icon("plus"),
+        ),
+      ),
+    );
+
+    if (!expanded) continue;
+    const show = fedState.dirShow.get(id) ?? DIR_LIMIT;
+    const loading = fedState.dirLoading.has(id);
+    for (const c of convs.slice(0, show)) {
+      const active = isTargetActive(server, summary, "conv", c.key);
+      nodes.push(
+        h(
+          "button",
+          {
+            class: `conv-item sub proj-child${active ? " active" : ""}`,
+            "data-key": server.id === HOME ? c.key : null,
+            title: `${convTitleOf(c)}\n${server.name} · ${dir}`,
+            onclick: () => openConvOn(server, c.key),
+          },
+          c.forkOf ? h("span", { class: "brand-icon lead fork-mark", html: ICON.fork }) : null,
+          c.worktree && !c.forkOf ? h("span", { class: "brand-icon lead wt-mark", html: ICON.fork }) : null,
+          h("span", { class: "title" }, convTitleOf(c)),
+          c.taskId || c.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
+          statusIndicator({
+            asking: askKeys.has(c.key),
+            busy: !!c.busy,
+            unread: (c.resultAt ?? 0) > (reads[c.key] ?? 0),
+          }),
+        ),
+      );
+    }
+    if (loading) {
+      nodes.push(h("div", { class: "sub-more proj-child" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
+    } else if (!convs.length) {
+      nodes.push(h("div", { class: "conv-empty sub proj-child" }, "还没有会话"));
+    } else if (convs.length > show) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more proj-child" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                const next = show + MORE_STEP;
+                fedState.dirShow.set(id, next);
+                if (server.id === HOME) void loadLocalDir(dir, next);
+                else void loadRemoteDirPage(server.id, dir, next);
+                rerender();
+              },
+            },
+            "展开显示",
+          ),
+        ),
+      );
+    } else if (show > DIR_LIMIT) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more proj-child" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                fedState.dirShow.set(id, DIR_LIMIT);
+                rerender();
+              },
+            },
+            "收起",
+          ),
+        ),
+      );
+    }
+  }
+
+  // 5. 跨服 IM 会话（飞书 / 微信，若存在）
+  const imRows = [];
+  for (const { server, summary } of entries) {
+    if (!summary?.ok) continue;
+    const askKeys = new Set(summary.pending.map((i) => i.convKey));
+    const reads = summary.resultReads ?? {};
+    for (const c of summary.conversations) {
+      if (c.hidden || (c.channel !== "feishu" && c.channel !== "weixin")) continue;
+      imRows.push({
+        server,
+        summary,
+        conv: c,
+        asking: askKeys.has(c.key),
+        busy: !!c.busy,
+        unread: (c.resultAt ?? 0) > (reads[c.key] ?? 0),
+      });
+    }
+  }
+  imRows.sort((a, b) => (b.conv.activeAt ?? 0) - (a.conv.activeAt ?? 0));
+  if (imRows.length) {
+    nodes.push(
+      h("div", { class: "proj-row" }, h("div", { class: "conv-item proj" }, h("span", { class: "title" }, "IM 渠道"))),
+    );
+    for (const r of imRows.slice(0, 10)) {
+      const active = isTargetActive(r.server, r.summary, "conv", r.conv.key);
+      nodes.push(
+        h(
+          "button",
+          {
+            class: `conv-item sub${active ? " active" : ""}`,
+            "data-key": r.server.id === HOME ? r.conv.key : null,
+            title: `${convTitleOf(r.conv)} · ${r.server.name}`,
+            onclick: () => openConvOn(r.server, r.conv.key),
+          },
+          h("span", { class: `brand-icon lead channel-mark ${r.conv.channel}-mark`, html: ICON[r.conv.channel] }),
+          h("span", { class: "title" }, convTitleOf(r.conv)),
+          serverTag(r.server),
+          statusIndicator(r),
+        ),
+      );
+    }
+  }
+
+  const totalPending = SH.servers.reduce((n, s) => n + (s.pending || 0), 0);
+  return { nodes, totalPending };
+}

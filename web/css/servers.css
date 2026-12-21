@@ -256,3 +256,353 @@
   min-height: 44px;
   overflow-wrap: anywhere;
 }
+
+/* ---------- 多服务器「全部」融合模式（联邦侧栏 + 隔离舞台） ---------- */
+
+.srv-all-icon {
+  display: inline-grid;
+  flex-shrink: 0;
+  color: var(--fg-soft);
+}
+
+.srv-all-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.server-switch.is-all .srv-all-icon {
+  color: var(--fg);
+}
+
+/* 桌面端：融合模式切到远端服务器时，iframe 只占右侧舞台区域，左侧继续显示外壳融合侧栏 */
+html.shell-all.shell-all-remote .server-frames {
+  left: var(--side-w);
+}
+
+html.shell-all .sidebar {
+  z-index: 39;
+}
+
+html.shell-all .approval-tray {
+  z-index: 39;
+}
+
+@media (min-width: 769px) {
+  html.shell-all.shell-all-remote .srv-pill {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  /* 手机端：iframe 铺满全屏，点顶栏汉堡按钮后外壳侧栏抽屉盖在 iframe 之上 */
+  html.shell-all.shell-all-remote .server-frames {
+    left: 0;
+  }
+
+  html.shell-all .layout.side-open .scrim,
+  html.shell-all .layout.side-dragging .scrim {
+    z-index: 42;
+  }
+
+  html.shell-all .layout.side-open .sidebar,
+  html.shell-all .layout.side-dragging .sidebar {
+    z-index: 45;
+  }
+}
+
+/* 被嵌在融合模式右侧舞台中的 Guest 页面：隐藏自己的侧栏、拖拽条、遮罩与悬浮审批托盘 */
+html.shell-stage-only .sidebar,
+html.shell-stage-only .side-resizer,
+html.shell-stage-only .scrim,
+html.shell-stage-only .approval-tray {
+  display: none !important;
+}
+
+html.shell-stage-only .main {
+  width: 100%;
+}
+
+/* 融合侧栏：极简淡灰纯文字来源标签（克制不抢标题焦点） */
+.srv-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  max-width: 72px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--fg-faint);
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 120ms ease, opacity 120ms ease;
+}
+
+.conv-item:hover .srv-tag,
+.conv-item.active .srv-tag {
+  color: var(--fg-soft);
+  opacity: 1;
+}
+
+.search-hit .srv-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--fg-soft);
+  opacity: 1;
+  max-width: 88px;
+}
+
+.search-hit.sel .srv-tag {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
+
+/* 单服视图（定时任务/资料库/备忘录/远程控制/设置）顶栏分段服务器切换条 */
+.stage-srv-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 10px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-hover);
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.stage-srv-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.stage-srv-tab {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-soft);
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.stage-srv-tab:hover {
+  color: var(--fg);
+}
+
+.stage-srv-tab.on {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  .stage-srv-tab.on {
+    background: var(--bg-input);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+
+.settings-server-tabs {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.settings-server-tabs:empty {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .stage-srv-tabs {
+    margin-left: 6px;
+  }
+
+  .stage-srv-tab {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+}
+
+.conv-item .srv-tag {
+  margin-left: auto;
+}
+
+.conv-item .srv-tag ~ :is(.dot, .conv-spin) {
+  margin-left: 0;
+}
+
+.proj-row .conv-item.proj .srv-tag {
+  margin-left: auto;
+}
+
+html.shell-all .proj-row:has(.proj-new):hover .conv-item.proj,
+html.shell-all .proj-row:has(.proj-new):focus-within .conv-item.proj {
+  padding-right: 34px;
+}
+
+html.shell-all .recent-row:has(.fed-filter-chip) .conv-item.proj {
+  padding-right: 48px;
+}
+
+/* 存在未登录 / 离线服务器时才显示的紧凑状态条 */
+.fed-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 8px;
+}
+
+.fed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg-soft);
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.fed-pill:hover {
+  border-color: var(--fg-faint);
+  color: var(--fg);
+}
+
+.fed-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--fg-faint);
+}
+
+.fed-pill.is-auth .fed-pill-dot {
+  background: var(--warn, #d97706);
+}
+
+.fed-pill.is-down .fed-pill-dot {
+  background: var(--danger);
+}
+
+.fed-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fed-pill-act {
+  color: var(--accent);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+/* 「最近」标题右侧的活跃筛选切换芯片 */
+.fed-filter-chip {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-side);
+  color: var(--fg-soft);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.fed-filter-chip:hover {
+  color: var(--fg);
+  border-color: var(--fg-faint);
+}
+
+.fed-filter-chip.on {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+}
+
+.fed-filter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.fed-filter-chip.on .fed-filter-dot {
+  background: currentColor;
+}
+
+/* 新对话 Hero 里的目标服务器胶囊选择器 */
+.hero-server-picker {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.hero-srv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg-soft);
+  font-size: 13px;
+  line-height: 1.2;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.hero-srv-chip:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.hero-srv-chip.on {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+  font-weight: 500;
+}
+
+/* 跨服搜索弹窗里的服务器筛选条 */
+.search-servers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px 2px;
+}
+
+.search-servers + .search-experts {
+  padding-top: 6px;
+}
+
+/* 跨服审批托盘来源标签 */
+.approval-srv-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--fg-soft);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  flex-shrink: 0;
+}

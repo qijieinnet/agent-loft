@@ -4,6 +4,7 @@ import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { desktop, desktopMenu, isAdmin, S, ui } from "../state.js";
+import { renderStageServerTabs } from "../lib/shell.js";
 import { agentLabel, convTitle, openSide } from "./sidebar.js";
 import { convExpert, expertChoices, expertIcon, findExpert } from "./experts.js";
 import { closeMenu, modal, placePopover, showMenu, showPopover, submenuButton } from "../lib/overlay.js";
@@ -39,6 +40,7 @@ export function renderTopbar() {
           : c
             ? h("span", { class: "conv-name", title: convTitle(c) }, convTitle(c))
             : null,
+      viewTitle ? renderStageServerTabs(S.view) : null,
     ),
     S.view === "memos" ? ui.memoTopActions : null,
     isChannel

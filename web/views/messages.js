@@ -6,6 +6,7 @@ import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { unmountDiagrams } from "../lib/diagrams.js";
 import { unmountOpenUI } from "../lib/openui.js";
 import { S, setContentHash, ui } from "../state.js";
+import { activeStageServer, isAllMode, isStageOnly, SH, switchNewChatServer } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
 import { baseName, currentCwd, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
@@ -197,16 +198,37 @@ export function renderEmpty() {
   };
   unmountOpenUI(ui.msgInner);
   unmountDiagrams(ui.msgInner);
+  const activeSrvId = isStageOnly() ? SH.self : activeStageServer();
+  const serverPicker = (isAllMode() || isStageOnly()) && SH.servers.length >= 2
+    ? h(
+        "div",
+        { class: "hero-server-picker", role: "radiogroup", "aria-label": "选择目标服务器" },
+        SH.servers.map((s) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: `hero-srv-chip${s.id === activeSrvId ? " on" : ""}`,
+              role: "radio",
+              "aria-checked": String(s.id === activeSrvId),
+              onclick: () => s.id !== activeSrvId && switchNewChatServer(s.id),
+            },
+            s.icon ? `${s.icon} ${s.name}` : s.name,
+          ),
+        ),
+      )
+    : null;
   fill(ui.msgInner,
     h(
       "div",
       { class: "empty hero" },
       expertIcon(expert ?? { id: S.draftAgent }, "hero-logo"),
       !enabled.length
-        ? [h("h2", {}, "有什么可以帮你？"), h("div", {}, "还没有启用任何 agent，先去设置里启用。")]
+        ? [h("h2", {}, "有什么可以帮你？"), serverPicker, h("div", {}, "还没有启用任何 agent，先去设置里启用。")]
         : custom
           ? [
               expert.welcome ? h("h2", {}, expert.welcome) : expert.access === "web" ? h("h2", {}, `我是${expert.name}，有什么可以帮你？`) : dirTitle,
+              serverPicker,
               expert.welcome && expert.access !== "web" ? h("div", { class: "hero-sub" }, "工作目录：", h("button", { class: "hero-dir", title: `${cwd}\n点击切换工作目录`, onclick: () => changeCwd() }, baseName(cwd) || "工作区")) : null,
               expert.quickPrompts?.length
                 ? h(
@@ -216,18 +238,24 @@ export function renderEmpty() {
                   )
                 : null,
             ]
-          : [dirTitle],
+          : [dirTitle, serverPicker],
     ),
   );
   renderContext();
 }
 
-// 设置里改了专家：新对话页上的专家、欢迎语跟着变
+// 设置里改了专家或切换多服务器模式：新对话页上的专家、欢迎语和目标服务器选择器跟着变
 document.addEventListener("aim:experts", () => {
   if (S.current || S.view) return;
   renderTopbar();
   renderEmpty();
 });
+for (const ev of ["aim:shell-active", "aim:servers"]) {
+  document.addEventListener(ev, () => {
+    if (!ui.msgInner || S.current || S.view) return;
+    renderEmpty();
+  });
+}
 
 export async function openConversation(key) {
   historyLoadedKey = null;

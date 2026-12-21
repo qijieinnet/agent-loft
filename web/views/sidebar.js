@@ -6,11 +6,12 @@ import { baseName } from "./topbar.js";
 import { newDraft, openConversation } from "./messages.js";
 import { convExpert, expertIcon, setDraftExpert } from "./experts.js";
 import { leaveRemote } from "./remote.js";
-import { HOME, reportShellState } from "../lib/shell.js";
+import { HOME, isAllMode, isStageOnly, reportShellState, reportShellSummary, requestHostSidebar } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
-import { openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
+import { currentChannelSummary, openChannel, openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
+import { renderFederatedSidebar } from "./sidebar-federated.js";
 import { discardConversationDraft } from "./composer.js";
 import { draftIndicator } from "./drafts.js";
 
@@ -97,6 +98,7 @@ export function startSideResize(e) {
 }
 
 export function openSide() {
+  if (isStageOnly()) return requestHostSidebar();
   ui.layout.classList.add("side-open");
   nudgeStatusBar();
 }
@@ -598,12 +600,53 @@ function moreButton(st, count, limit, load) {
   return null;
 }
 
+/** 构造本机规范化摘要（供外壳「全部」融合模式与被嵌 Guest 实时上报复用） */
+export function buildLocalSummary() {
+  const dirAt = new Map(pages.dirAt);
+  for (const c of S.convs.values()) {
+    if (!c.hidden && c.channel === "web" && !c.botId) {
+      const dir = projectDirOf(c);
+      if (dir) dirAt.set(dir, Math.max(dirAt.get(dir) ?? 0, c.activeAt ?? 0));
+    }
+  }
+  const dirs = [...dirAt.entries()].map(([dir, at]) => ({ dir, at }));
+  const resultReads = {};
+  for (const [k, v] of S.resultReads) resultReads[k] = v;
+  let activeTarget = null;
+  if (ui.settings) {
+    activeTarget = { kind: "view", view: "settings" };
+  } else if (S.view === "channel") {
+    const ch = currentChannelSummary();
+    if (ch?.id) activeTarget = { kind: "channel", channelId: ch.id };
+  } else if (S.view) {
+    activeTarget = { kind: "view", view: S.view };
+  } else if (S.current) {
+    activeTarget = { kind: "conv", key: S.current };
+  }
+  return {
+    user: S.user,
+    workspaceRoot: S.workspaceRoot,
+    agents: S.agents,
+    experts: S.experts,
+    conversations: [...S.convs.values()].filter((c) => !c.hidden),
+    dirs,
+    personalBots: S.personalBots ?? [],
+    botChannels: S.botChannels ?? [],
+    bots: S.bots ?? [],
+    pending: [...S.pending.values()].filter((i) => !i.settled),
+    resultReads,
+    remote: S.remote ?? null,
+    activeTarget,
+  };
+}
+
 /** 待处理的授权 / 提问和正在跑的会话，报给桌面端显示在菜单栏里 */
 export function reportDesktop() {
   const open = [...S.pending.values()].filter((i) => !i.settled);
   const busy = [...S.convs.values()].filter((c) => c.busy).length;
-  // 多服务器：左上角切换列表里这台的角标
+  // 多服务器：左上角切换列表里这台的角标 + Guest 实时同步摘要
   reportShellState(open.length, busy);
+  reportShellSummary(buildLocalSummary());
   if (!desktop) return;
   const pending = open.map((i) => ({ id: i.id, key: i.convKey, title: i.spec.title, conv: convTitle(S.convs.get(i.convKey)) }));
   desktop.setState({ pending, busy });
@@ -619,6 +662,37 @@ export function renderSidebar() {
   }
   sidebarStale = false;
   syncSidebarNav();
+  reportShellSummary(buildLocalSummary());
+  if (isAllMode()) {
+    const { nodes, totalPending } = renderFederatedSidebar({
+      localSummary: buildLocalSummary(),
+      closeSide,
+      openLocalConv: async (key) => {
+        if (ui.settings && !(await ui.settings.close())) return;
+        if (key !== S.current || S.view) void openConversation(key);
+        else if (S.view === "remote") leaveRemote();
+      },
+      openLocalChannel: async (channelId) => {
+        if (ui.settings && !(await ui.settings.close())) return;
+        void openChannel(channelId);
+      },
+      newLocalDraft: async (dir) => {
+        if (ui.settings && !(await ui.settings.close())) return;
+        const latest = [...S.convs.values()]
+          .filter((c) => !c.hidden && c.channel === "web" && projectDirOf(c) === dir)
+          .sort((a, b) => b.activeAt - a.activeAt)[0];
+        if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);
+        newDraft({ cwd: dir });
+      },
+      loadLocalDir: (dir, limit) => {
+        const st = dirState(dir);
+        if (st.next !== null && !st.loading) return fetchPage(st, { scope: "dir", dir, limit: String(limit) });
+      },
+      rerender: () => renderSidebar(),
+    });
+    paintList(nodes, totalPending);
+    return;
+  }
   const askKeys = new Set([...S.pending.values()].filter((i) => !i.settled).map((i) => i.convKey));
   const visible = [...S.convs.values()].filter((c) => !c.hidden).sort((a, b) => b.activeAt - a.activeAt);
   const cur = S.current ? S.convs.get(S.current) : null;

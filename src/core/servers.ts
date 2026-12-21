@@ -24,10 +24,12 @@ const MAX_ICON = 16;
 
 /** 外壳自己在列表里的 id（别的服务器的 id 是随机生成的，不会撞上） */
 export const SELF_ID = "home";
+/** 融合模式（「全部」）保留 id */
+export const ALL_ID = "all";
 
-/** 页面切换和通知链接共用的 id；home 只代表外壳自己。 */
+/** 页面切换和通知链接共用的 id；home / all 为保留标识。 */
 export function validServerId(id: unknown): id is string {
-  return typeof id === "string" && id !== SELF_ID && /^[\w-]{1,40}$/.test(id);
+  return typeof id === "string" && id !== SELF_ID && id !== ALL_ID && /^[\w-]{1,40}$/.test(id);
 }
 
 /**
@@ -56,7 +58,7 @@ const clip = (v: unknown, max: number) => [...String(v ?? "").trim()].slice(0, m
 function newId(taken: Set<string>): string {
   for (;;) {
     const id = crypto.randomBytes(4).toString("hex");
-    if (!taken.has(id) && id !== SELF_ID) return id;
+    if (!taken.has(id) && id !== SELF_ID && id !== ALL_ID) return id;
   }
 }
 
