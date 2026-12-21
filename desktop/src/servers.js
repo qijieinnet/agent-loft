@@ -516,25 +516,65 @@ export async function applyAuth(id) {
 }
 
 /** 把旧分区的 cookie 搬到新分区（证书换了也不用重新登录 agent-loft、重新过网关） */
-async function copyCookies(from, to) {
+async function copyCookies(from, to, { crossSiteHttps = false, hostFilter = null } = {}) {
+  const existing = crossSiteHttps ? await to.cookies.get({}) : null;
+  let copied = 0;
   for (const c of await from.cookies.get({})) {
-    const host = c.domain.replace(/^\./, "");
+    const host = c.domain.replace(/^\./, "").toLowerCase();
+    if (hostFilter && !hostFilter(host, c)) continue;
+    const isHttpsCookie = c.secure || (crossSiteHttps && host !== "127.0.0.1" && host !== "localhost");
+    const nextSameSite = crossSiteHttps && isHttpsCookie && c.sameSite !== "strict" ? "no_restriction" : c.sameSite;
+    const nextSecure = crossSiteHttps && isHttpsCookie ? true : c.secure;
+    if (existing?.some((e) => e.name === c.name && e.domain === c.domain && e.path === c.path && e.value === c.value && e.sameSite === nextSameSite && e.secure === nextSecure)) {
+      continue;
+    }
     try {
       await to.cookies.set({
-        url: `${c.secure ? "https" : "http"}://${host}${c.path}`,
+        url: `${nextSecure ? "https" : "http"}://${host}${c.path}`,
         name: c.name,
         value: c.value,
         ...(c.hostOnly ? {} : { domain: c.domain }),
         path: c.path,
-        secure: c.secure,
+        secure: nextSecure,
         httpOnly: c.httpOnly,
-        sameSite: c.sameSite,
+        sameSite: nextSameSite,
         ...(c.session ? {} : { expirationDate: c.expirationDate }),
       });
+      copied++;
     } catch {
       // 个别 cookie 搬不过去：大不了重新登录一次
     }
   }
+  return copied;
+}
+
+/**
+ * 跨分区 Cookie 自动继承：
+ * 主入口切到本机（或任意服务器）后，把桌面端其他已登录服务器分区的会话/网关 Cookie（如 aim_session、
+ * CF_Authorization）同步到主入口分区，并按 HTTPS 跨站 iframe 规范升级为 SameSite=None; Secure，
+ * 避免融合侧栏里的远端服务器全部要求重新过 Cloudflare Access 或重新登录。
+ */
+export async function inheritRemoteCookies(targetId) {
+  if (!targetId || !store.server(targetId)) return 0;
+  const targetSes = sessionFor(targetId);
+  let total = 0;
+  for (const s of store.servers()) {
+    if (s.id === targetId) continue;
+    let srvHost;
+    try {
+      srvHost = new URL(s.url).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (srvHost === "127.0.0.1" || srvHost === "localhost") continue;
+    const fromSes = sessionFor(s.id);
+    const copied = await copyCookies(fromSes, targetSes, {
+      crossSiteHttps: true,
+      hostFilter: (cookieHost) => srvHost === cookieHost || srvHost.endsWith(`.${cookieHost}`),
+    });
+    total += copied;
+  }
+  return total;
 }
 
 export async function trustCert(id) {
@@ -1080,6 +1120,7 @@ export async function syncDirectory(hubId, { primaryId = null, localId = null } 
     Object.assign(dirSync, { syncing: true, hubId, error: null, lastAttemptAt: Date.now() });
     changed();
     try {
+      if (primaryId) await inheritRemoteCookies(primaryId);
       const sessions = [sessionFor(hubId)];
       if (primaryId && primaryId !== hubId && store.server(primaryId)) {
         sessions.push(sessionFor(primaryId));

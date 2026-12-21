@@ -52,19 +52,21 @@ export function normalizeDirectoryPayload(raw, fallback = {}) {
   return { self, list };
 }
 
+const GENERIC_LOCAL_NAMES = new Set(["本机", "localhost", "local", "this", "home"]);
+
 /**
  * 确定中心目录中哪一条对应当前本机服务端：
- * 优先级：用户明确指定 > 进程自证探针 (self-probe) > instanceId 精确匹配 > URL 相同。
+ * 优先级：用户明确指定 > 进程自证探针 (self-probe) > instanceId 精确匹配 > URL 相同 > 非通用名称唯一同名匹配。
  * 注意：manualLocalMatchId === "__none__" 表示用户明确声明「本机不在目录里」，此时不再自动匹配。
  *
  * @param {{
- *   directory?: { list?: { id: string, url: string, instanceId?: string }[] } | null,
- *   localServer?: { url: string } | null,
+ *   directory?: { list?: { id: string, name?: string, url: string, instanceId?: string }[] } | null,
+ *   localServer?: { name?: string, url: string } | null,
  *   localInstanceId?: string | null,
  *   probedMatchId?: string | null,
  *   manualLocalMatchId?: string | null,
  * }} args
- * @returns {{ id: string | null, source: "manual" | "none-manual" | "probe" | "instance" | "url" | null }}
+ * @returns {{ id: string | null, source: "manual" | "none-manual" | "probe" | "instance" | "url" | "name" | null }}
  */
 export function resolveLocalMatch({ directory, localServer, localInstanceId, probedMatchId, manualLocalMatchId } = {}) {
   const list = Array.isArray(directory?.list) ? directory.list : [];
@@ -83,6 +85,11 @@ export function resolveLocalMatch({ directory, localServer, localInstanceId, pro
     const localOrigin = normalizeOrigin(localServer.url);
     const byUrl = localOrigin && list.find((s) => normalizeOrigin(s.url) === localOrigin);
     if (byUrl) return { id: byUrl.id, source: "url" };
+  }
+  const localName = String(localServer?.name ?? "").trim().toLowerCase();
+  if (localName && !GENERIC_LOCAL_NAMES.has(localName)) {
+    const matches = list.filter((s) => String(s.name ?? "").trim().toLowerCase() === localName);
+    if (matches.length === 1) return { id: matches[0].id, source: "name" };
   }
   return { id: null, source: null };
 }

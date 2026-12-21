@@ -11,7 +11,7 @@ import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { renderBotSidebarSection } from "./bots.js";
 import { currentChannelSummary, openChannel, openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
-import { renderFederatedSidebar } from "./sidebar-federated.js";
+import { isFederatedDragging, renderFederatedSidebar } from "./sidebar-federated.js";
 import { discardConversationDraft } from "./composer.js";
 import { draftIndicator } from "./drafts.js";
 
@@ -657,7 +657,7 @@ export function renderSidebar() {
   if (!ui.convList) return;
   // 会话切换、重连快照和实时授权都在这里汇合，拖动侧栏时也要及时撤掉已处理的卡片。
   ui.approvalTray?.sync();
-  if (sidebarDrag) {
+  if (sidebarDrag || isFederatedDragging()) {
     sidebarStale = true;
     return;
   }

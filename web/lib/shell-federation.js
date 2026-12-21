@@ -497,3 +497,43 @@ export function createFederation({
     reset,
   };
 }
+
+/**
+ * 按已保存顺序排列条目，未出现在 savedOrder 中的新条目保持原有相对顺序接在末尾。
+ * @template T
+ * @param {T[]} items
+ * @param {string[] | undefined | null} savedOrder
+ * @param {(item: T) => string} getId
+ * @returns {T[]}
+ */
+export function applySavedOrder(items, savedOrder, getId) {
+  if (!Array.isArray(savedOrder) || !savedOrder.length || items.length <= 1) return items;
+  const rank = new Map(savedOrder.map((id, idx) => [id, idx]));
+  return items
+    .map((item, idx) => ({ item, idx, r: rank.get(getId(item)) }))
+    .sort((a, b) => {
+      const ar = a.r ?? Number.MAX_SAFE_INTEGER;
+      const br = b.r ?? Number.MAX_SAFE_INTEGER;
+      return ar !== br ? ar - br : a.idx - b.idx;
+    })
+    .map((x) => x.item);
+}
+
+/**
+ * 拖动排序计算新顺序：将 fromId 移到 targetId 前/后（targetId 为 null 时置顶），保留当前未显示条目的顺序。
+ * @param {string[]} visible
+ * @param {string[]} saved
+ * @param {string} fromId
+ * @param {string | null} targetId
+ * @param {boolean} after
+ * @returns {string[] | null}
+ */
+export function reorderSavedIds(visible, saved, fromId, targetId, after = false) {
+  if (!fromId || fromId === targetId || !visible.includes(fromId)) return null;
+  const list = visible.filter((id) => id !== fromId);
+  const idx = targetId === null ? 0 : list.indexOf(targetId);
+  if (idx < 0) return null;
+  list.splice(idx + (after ? 1 : 0), 0, fromId);
+  const displayed = new Set(visible);
+  return [...list, ...(Array.isArray(saved) ? saved.filter((id) => !displayed.has(id)) : [])];
+}

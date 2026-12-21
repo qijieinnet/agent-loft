@@ -17,11 +17,13 @@ import {
   switchStage,
 } from "../lib/shell.js";
 import {
+  applySavedOrder,
   mergeBotsAndChannels,
   mergePendingApprovals,
   mergeProjectDirs,
   mergeRecentConversations,
   normalizeServerSummary,
+  reorderSavedIds,
 } from "../lib/shell-federation.js";
 import { baseName } from "./topbar.js";
 import { renderBotAvatar } from "./bots.js";
@@ -32,12 +34,26 @@ const RECENT_LIMIT = 10;
 const DIR_LIMIT = 8;
 const MORE_STEP = 12;
 
+/** 拖动排序进行中时暂停重绘，避免被拖 DOM 节点被替换 */
+let fedDrag = null;
+export function isFederatedDragging() {
+  return !!fedDrag;
+}
+
 const fedState = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(FED_SIDE_KEY) || "{}");
+    const botItemOrders = saved.botItemOrders && typeof saved.botItemOrders === "object" && !Array.isArray(saved.botItemOrders)
+      ? Object.fromEntries(
+          Object.entries(saved.botItemOrders).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.filter((x) => typeof x === "string")]),
+        )
+      : {};
     return {
       botsFolded: !!saved.botsFolded,
       foldedBotServers: new Set(Array.isArray(saved.foldedBotServers) ? saved.foldedBotServers : []),
+      botGroupOrder: Array.isArray(saved.botGroupOrder) ? saved.botGroupOrder.filter((x) => typeof x === "string") : [],
+      botItemOrders,
+      groupOrder: Array.isArray(saved.groupOrder) ? saved.groupOrder.filter((x) => typeof x === "string") : [],
       recentFolded: !!saved.recentFolded,
       onlyActive: !!saved.onlyActive,
       openDirs: new Set(Array.isArray(saved.openDirs) ? saved.openDirs : []),
@@ -53,6 +69,9 @@ const fedState = (() => {
     return {
       botsFolded: false,
       foldedBotServers: new Set(),
+      botGroupOrder: [],
+      botItemOrders: {},
+      groupOrder: [],
       recentFolded: false,
       onlyActive: false,
       openDirs: new Set(),
@@ -74,6 +93,9 @@ function saveFedState() {
       JSON.stringify({
         botsFolded: fedState.botsFolded,
         foldedBotServers: [...fedState.foldedBotServers],
+        botGroupOrder: fedState.botGroupOrder,
+        botItemOrders: fedState.botItemOrders,
+        groupOrder: fedState.groupOrder,
         recentFolded: fedState.recentFolded,
         onlyActive: fedState.onlyActive,
         openDirs: [...fedState.openDirs],
@@ -83,6 +105,54 @@ function saveFedState() {
   } catch {
     // 忽略存储配额错误
   }
+}
+
+function fedDragAttrs(scope, id, onMove, onDragEnd) {
+  const clearDrop = (root) => {
+    root?.querySelectorAll(".drop-before, .drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
+  };
+  const isAfter = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return e.clientY > r.top + r.height / 2;
+  };
+  return {
+    draggable: "true",
+    ondragstart: (e) => {
+      fedDrag = { scope, id };
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", id);
+      e.currentTarget.classList.add("dragging");
+    },
+    ondragend: (e) => {
+      e.currentTarget.classList.remove("dragging");
+      clearDrop(e.currentTarget.parentElement);
+      fedDrag = null;
+      onDragEnd?.();
+    },
+    ondragover: (e) => {
+      if (fedDrag?.scope !== scope) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      const after = isAfter(e);
+      if (!e.currentTarget.classList.contains(after ? "drop-after" : "drop-before")) {
+        clearDrop(e.currentTarget.parentElement);
+        if (fedDrag.id !== id) e.currentTarget.classList.add(after ? "drop-after" : "drop-before");
+      }
+    },
+    ondragleave: (e) => {
+      if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("drop-before", "drop-after");
+    },
+    ondrop: (e) => {
+      if (fedDrag?.scope !== scope) return;
+      e.preventDefault();
+      const from = fedDrag.id;
+      const after = isAfter(e);
+      fedDrag = null;
+      clearDrop(e.currentTarget.parentElement);
+      if (from !== id) onMove(from, id, after);
+      else onDragEnd?.();
+    },
+  };
 }
 
 /** 构造所有服务器的规范化摘要数组（本机实时 + 远端联邦缓存） */
@@ -182,7 +252,7 @@ export function renderFederatedSidebar({
     }
   };
 
-  // 1. 仅在有远端异常（未登录 / 离线 / 旧版本）时显示紧凑状态胶囊
+  // 1. 仅在有远端异常（未登录 / 离线 / 旧版本）时显示紧凑状态胶囊；离线态同时提供「登录/授权」与「重试」
   const abnormal = entries.filter((e) => e.server.id !== HOME && e.status !== "ready" && e.status !== "idle");
   if (abnormal.length) {
     nodes.push(
@@ -193,24 +263,48 @@ export function renderFederatedSidebar({
           const isAuth = e.status === "auth";
           const isLoading = e.status === "loading";
           const isLegacy = e.status === "legacy";
-          const actionText = isAuth ? "登录" : isLegacy ? "打开" : isLoading ? "连接中" : "重试";
+          const label = e.server.icon ? `${e.server.icon} ${e.server.name}` : e.server.name;
+          if (e.status === "down") {
+            return h(
+              "div",
+              { class: "fed-pill is-down", title: `${e.server.name}：${e.error || "连接异常，可点击授权登录或重试"}` },
+              h("span", { class: "fed-pill-dot", "aria-hidden": "true" }),
+              h("span", { class: "fed-pill-name" }, label),
+              h(
+                "button",
+                {
+                  class: "fed-pill-btn primary",
+                  title: `打开 ${e.server.name} 完成登录或授权`,
+                  onclick: () => openForAuth(e.server),
+                },
+                "授权",
+              ),
+              h(
+                "button",
+                {
+                  class: "fed-pill-btn",
+                  title: `重新连接 ${e.server.name}`,
+                  onclick: () => void refreshFederation(e.server.id),
+                },
+                "重试",
+              ),
+            );
+          }
+          const actionText = isAuth ? "登录" : isLegacy ? "打开" : "连接中";
           return h(
             "button",
             {
-              class: `fed-pill${isAuth ? " is-auth" : !isLoading ? " is-down" : ""}`,
+              class: `fed-pill${isAuth ? " is-auth" : ""}`,
               title: `${e.server.name}：${e.error || actionText}`,
               onclick: () => {
                 if (isAuth || isLegacy) {
                   closeSide();
                   switchStage(e.server.id);
-                } else if (e.status === "down") {
-                  if (e.error?.includes("授权")) openForAuth(e.server);
-                  else void refreshFederation(e.server.id);
                 }
               },
             },
             h("span", { class: "fed-pill-dot", "aria-hidden": "true" }),
-            h("span", { class: "fed-pill-name" }, e.server.icon ? `${e.server.icon} ${e.server.name}` : e.server.name),
+            h("span", { class: "fed-pill-name" }, label),
             h("span", { class: "fed-pill-act" }, actionText),
           );
         }),
@@ -218,13 +312,26 @@ export function renderFederatedSidebar({
     );
   }
 
-  // 2. 「Bot 与群组」按服务器分开显示（每台有 Bot/群组的服务器独立成可折叠分组，行内不再重复写设备名）
+  // 2. 「Bot 与群组」按服务器分开显示，支持拖动排序 Bot 分类及分类内的 Bot/群组
   const { bots, channels } = mergeBotsAndChannels(entries);
   const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
-  for (const { server } of entries) {
+  const botServerEntries = applySavedOrder(
+    entries.filter(({ server }) => bots.some((b) => b.server.id === server.id) || channels.some((c) => c.server.id === server.id)),
+    fedState.botGroupOrder,
+    (e) => e.server.id,
+  );
+  const visibleBotServerIds = botServerEntries.map((e) => e.server.id);
+  const moveBotServerGroup = (fromId, targetId, after) => {
+    const next = reorderSavedIds(visibleBotServerIds, fedState.botGroupOrder, fromId, targetId, after);
+    if (!next) return;
+    fedState.botGroupOrder = next;
+    saveFedState();
+    rerender();
+  };
+
+  for (const { server } of botServerEntries) {
     const srvBots = bots.filter((b) => b.server.id === server.id);
     const srvChannels = channels.filter((c) => c.server.id === server.id);
-    if (!srvBots.length && !srvChannels.length) continue;
 
     const folded = fedState.foldedBotServers.has(server.id);
     const anyBotAsk = srvBots.some((b) => b.asking) || srvChannels.some((c) => (c.channel.pendingCount ?? 0) > 0);
@@ -235,12 +342,16 @@ export function renderFederatedSidebar({
     nodes.push(
       h(
         "div",
-        { class: "proj-row bot-group-row" },
+        {
+          class: "proj-row bot-group-row",
+          "data-bot-group": server.id,
+          ...fedDragAttrs("bot-group", server.id, moveBotServerGroup, rerender),
+        },
         h(
           "button",
           {
             class: "conv-item proj",
-            title: `Bot 与群组 · ${server.name}`,
+            title: `Bot 与群组 · ${server.name}（可拖动排序）`,
             "aria-expanded": String(!folded),
             onclick: () => {
               if (fedState.foldedBotServers.has(server.id)) fedState.foldedBotServers.delete(server.id);
@@ -259,75 +370,98 @@ export function renderFederatedSidebar({
 
     if (folded) continue;
 
-    const combined = [
-      ...srvBots.map((item) => ({ kind: "bot", at: item.latestAt, item })),
-      ...srvChannels.map((item) => ({ kind: "channel", at: item.latestAt, item })),
+    const rawCombined = [
+      ...srvBots.map((item) => ({ id: `bot:${item.bot.id}`, kind: "bot", at: item.latestAt, item })),
+      ...srvChannels.map((item) => ({ id: `channel:${item.channel.id}`, kind: "channel", at: item.latestAt, item })),
     ].sort((a, b) => b.at - a.at);
+    const savedBotItems = fedState.botItemOrders[server.id] ?? [];
+    const combined = applySavedOrder(rawCombined, savedBotItems, (x) => x.id);
+    const visibleItemIds = combined.map((x) => x.id);
+    const moveBotItem = (fromId, targetId, after) => {
+      const next = reorderSavedIds(visibleItemIds, savedBotItems, fromId, targetId, after);
+      if (!next) return;
+      fedState.botItemOrders[server.id] = next;
+      saveFedState();
+      rerender();
+    };
 
     for (const entry of combined) {
       if (entry.kind === "bot") {
         const { bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
         const primaryKey = bot.defaultConvKey;
         const active = isTargetActive(server, summary, "conv", primaryKey);
+        const dmRow = bot.isShared && bot.dmConvKey
+          ? (() => {
+              const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
+              const dmConv = convByKey.get(bot.dmConvKey);
+              const dmStatus = statusIndicator({
+                asking: askKeys.has(bot.dmConvKey),
+                busy: !!dmConv?.busy,
+                unread: !!(dmConv && (dmConv.resultAt ?? 0) > (reads[bot.dmConvKey] ?? 0)),
+              });
+              return h(
+                "button",
+                {
+                  class: `conv-item sub bot-sub-row${dmActive ? " active" : ""}`,
+                  title: `${bot.name}（私聊） · ${server.name}`,
+                  onclick: () => openConvOn(server, bot.dmConvKey),
+                },
+                h("span", { class: "title" }, "私聊"),
+                dmStatus,
+              );
+            })()
+          : null;
         nodes.push(
           h(
-            "button",
+            "div",
             {
-              class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
-              "data-bot-item": bot.id,
-              title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
-              onclick: () => primaryKey && openConvOn(server, primaryKey),
+              "data-bot-item": entry.id,
+              ...fedDragAttrs(`bot-item:${server.id}`, entry.id, moveBotItem, rerender),
             },
-            renderBotAvatar(bot, "side"),
-            h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
-            statusIndicator({ asking, busy, unread }),
-          ),
-        );
-        if (bot.isShared && bot.dmConvKey) {
-          const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
-          const dmConv = convByKey.get(bot.dmConvKey);
-          const dmStatus = statusIndicator({
-            asking: askKeys.has(bot.dmConvKey),
-            busy: !!dmConv?.busy,
-            unread: !!(dmConv && (dmConv.resultAt ?? 0) > (reads[bot.dmConvKey] ?? 0)),
-          });
-          nodes.push(
             h(
               "button",
               {
-                class: `conv-item sub bot-sub-row${dmActive ? " active" : ""}`,
-                "data-bot-item": `${bot.id}:dm`,
-                title: `${bot.name}（私聊） · ${server.name}`,
-                onclick: () => openConvOn(server, bot.dmConvKey),
+                class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
+                title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
+                onclick: () => primaryKey && openConvOn(server, primaryKey),
               },
-              h("span", { class: "title" }, "私聊"),
-              dmStatus,
+              renderBotAvatar(bot, "side"),
+              h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
+              statusIndicator({ asking, busy, unread }),
             ),
-          );
-        }
+            dmRow,
+          ),
+        );
       } else {
         const { channel: ch } = entry.item;
         const active = isTargetActive(server, summary, "channel", ch.id);
         nodes.push(
           h(
-            "button",
+            "div",
             {
-              class: `conv-item sub ch-side-item${active ? " active" : ""}`,
-              "data-channel-id": ch.id,
-              title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
-              onclick: () => openChannelOn(server, ch.id),
+              "data-bot-item": entry.id,
+              ...fedDragAttrs(`bot-item:${server.id}`, entry.id, moveBotItem, rerender),
             },
-            renderChannelBadge(ch, "side"),
-            h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
-            ch.pendingCount > 0
-              ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
-              : ch.busy
-                ? h("span", { class: "ch-side-meta" }, h("span", { class: "conv-spin", title: "成员运行中" }))
-                : ch.unreadCount > 0 && !active
-                  ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
-                  : ch.unread && !active
-                    ? statusIndicator({ asking: false, busy: false, unread: true })
-                    : null,
+            h(
+              "button",
+              {
+                class: `conv-item sub ch-side-item${active ? " active" : ""}`,
+                "data-channel-id": ch.id,
+                title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
+                onclick: () => openChannelOn(server, ch.id),
+              },
+              renderChannelBadge(ch, "side"),
+              h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
+              ch.pendingCount > 0
+                ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
+                : ch.busy
+                  ? h("span", { class: "ch-side-meta" }, h("span", { class: "conv-spin", title: "成员运行中" }))
+                  : ch.unreadCount > 0 && !active
+                    ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
+                    : ch.unread && !active
+                      ? statusIndicator({ asking: false, busy: false, unread: true })
+                      : null,
+            ),
           ),
         );
       }
@@ -451,140 +585,9 @@ export function renderFederatedSidebar({
     }
   }
 
-  // 4. 跨服平铺项目目录（不按服务器做一级折叠，每行用来源标签区分同名目录）
-  const dirs = mergeProjectDirs(entries);
-  for (const item of dirs) {
-    const { id, server, dir, convs, asking, busy } = item;
-    const expanded = fedState.openDirs.has(id);
-    const summary = summaryByServer.get(server.id);
-    const reads = summary?.resultReads ?? {};
-    const askKeys = new Set((summary?.pending ?? []).map((i) => i.convKey));
-
-    nodes.push(
-      h(
-        "div",
-        { class: "proj-row", "data-dir": dir },
-        h(
-          "button",
-          {
-            class: "conv-item proj",
-            title: `${server.name}\n${dir}`,
-            "aria-expanded": String(expanded),
-            onclick: () => {
-              if (fedState.openDirs.has(id)) {
-                fedState.openDirs.delete(id);
-              } else {
-                fedState.openDirs.add(id);
-                const limit = fedState.dirShow.get(id) ?? DIR_LIMIT;
-                if (server.id === HOME) {
-                  void loadLocalDir(dir, limit);
-                } else if (!fedState.dirLoaded.has(id) && !fedState.dirLoading.has(id)) {
-                  fedState.dirLoading.add(id);
-                  void loadRemoteDirPage(server.id, dir, limit).finally(() => {
-                    fedState.dirLoading.delete(id);
-                    fedState.dirLoaded.add(id);
-                    rerender();
-                  });
-                }
-              }
-              saveFedState();
-              rerender();
-            },
-          },
-          h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
-          h("span", { class: "title" }, baseName(dir) || dir),
-          serverTag(server),
-          expanded ? null : statusIndicator({ asking, busy, unread: false }),
-        ),
-        h(
-          "button",
-          {
-            class: "proj-new",
-            title: `在 ${server.name} · ${baseName(dir) || dir} 中开新对话`,
-            onclick: (e) => {
-              e.stopPropagation();
-              newChatInDir(server, dir);
-            },
-          },
-          icon("plus"),
-        ),
-      ),
-    );
-
-    if (!expanded) continue;
-    const show = fedState.dirShow.get(id) ?? DIR_LIMIT;
-    const loading = fedState.dirLoading.has(id);
-    for (const c of convs.slice(0, show)) {
-      const active = isTargetActive(server, summary, "conv", c.key);
-      nodes.push(
-        h(
-          "button",
-          {
-            class: `conv-item sub proj-child${active ? " active" : ""}`,
-            "data-key": server.id === HOME ? c.key : null,
-            title: `${convTitleOf(c)}\n${server.name} · ${dir}`,
-            onclick: () => openConvOn(server, c.key),
-          },
-          c.forkOf ? h("span", { class: "brand-icon lead fork-mark", html: ICON.fork }) : null,
-          c.worktree && !c.forkOf ? h("span", { class: "brand-icon lead wt-mark", html: ICON.fork }) : null,
-          h("span", { class: "title" }, convTitleOf(c)),
-          c.taskId || c.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
-          statusIndicator({
-            asking: askKeys.has(c.key),
-            busy: !!c.busy,
-            unread: (c.resultAt ?? 0) > (reads[c.key] ?? 0),
-          }),
-        ),
-      );
-    }
-    if (loading) {
-      nodes.push(h("div", { class: "sub-more proj-child" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
-    } else if (!convs.length) {
-      nodes.push(h("div", { class: "conv-empty sub proj-child" }, "还没有会话"));
-    } else if (convs.length > show) {
-      nodes.push(
-        h(
-          "div",
-          { class: "sub-more proj-child" },
-          h(
-            "button",
-            {
-              class: "conv-more",
-              onclick: () => {
-                const next = show + MORE_STEP;
-                fedState.dirShow.set(id, next);
-                if (server.id === HOME) void loadLocalDir(dir, next);
-                else void loadRemoteDirPage(server.id, dir, next);
-                rerender();
-              },
-            },
-            "展开显示",
-          ),
-        ),
-      );
-    } else if (show > DIR_LIMIT) {
-      nodes.push(
-        h(
-          "div",
-          { class: "sub-more proj-child" },
-          h(
-            "button",
-            {
-              class: "conv-more",
-              onclick: () => {
-                fedState.dirShow.set(id, DIR_LIMIT);
-                rerender();
-              },
-            },
-            "收起",
-          ),
-        ),
-      );
-    }
-  }
-
-  // 5. 跨服 IM 分组（复用单服同款可折叠飞书机器人 / 微信分组，默认折叠，无额外大标题）
-  const imGroups = [];
+  // 4 & 5. 跨服平铺项目目录 + 跨服 IM 分组：统一支持自由拖动排序（顺序持久化在 aim.fedSide）
+  const rawDirs = mergeProjectDirs(entries);
+  const rawImGroups = [];
   for (const { server, summary } of entries) {
     if (!summary?.ok) continue;
     const askKeys = new Set(summary.pending.map((i) => i.convKey));
@@ -597,7 +600,7 @@ export function renderFederatedSidebar({
       const convs = feishuConvs.filter((c) => c.channelId === bot.id);
       if (bot.enabled === false && convs.length === 0) continue;
       seenFeishu.add(bot.id);
-      imGroups.push({
+      rawImGroups.push({
         id: `feishu:${server.id}:${bot.id}`,
         channel: "feishu",
         channelId: bot.id,
@@ -617,7 +620,7 @@ export function renderFederatedSidebar({
       orphanFeishu.get(c.channelId).push(c);
     }
     for (const [botId, convs] of orphanFeishu) {
-      imGroups.push({
+      rawImGroups.push({
         id: `feishu:${server.id}:${botId}`,
         channel: "feishu",
         channelId: botId,
@@ -637,7 +640,7 @@ export function renderFederatedSidebar({
     }
     for (const [user, convs] of weixinByUser) {
       convs.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
-      imGroups.push({
+      rawImGroups.push({
         id: `weixin:${server.id}:${user}`,
         channel: "weixin",
         channelId: user,
@@ -651,9 +654,163 @@ export function renderFederatedSidebar({
       });
     }
   }
-  imGroups.sort((a, b) => b.at - a.at);
+  rawImGroups.sort((a, b) => b.at - a.at);
 
-  for (const g of imGroups) {
+  const mixedGroups = applySavedOrder(
+    [
+      ...rawDirs.map((item) => ({ kind: "dir", id: item.id, item })),
+      ...rawImGroups.map((item) => ({ kind: "im", id: item.id, item })),
+    ],
+    fedState.groupOrder,
+    (g) => g.id,
+  );
+  const visibleGroupIds = mixedGroups.map((g) => g.id);
+  const moveMixedGroup = (fromId, targetId, after) => {
+    const next = reorderSavedIds(visibleGroupIds, fedState.groupOrder, fromId, targetId, after);
+    if (!next) return;
+    fedState.groupOrder = next;
+    saveFedState();
+    rerender();
+  };
+
+  for (const group of mixedGroups) {
+    if (group.kind === "dir") {
+      const { id, server, dir, convs, asking, busy } = group.item;
+      const expanded = fedState.openDirs.has(id);
+      const summary = summaryByServer.get(server.id);
+      const reads = summary?.resultReads ?? {};
+      const askKeys = new Set((summary?.pending ?? []).map((i) => i.convKey));
+
+      nodes.push(
+        h(
+          "div",
+          {
+            class: "proj-row",
+            "data-dir": dir,
+            "data-group": id,
+            ...fedDragAttrs("fed-group", id, moveMixedGroup, rerender),
+          },
+          h(
+            "button",
+            {
+              class: "conv-item proj",
+              title: `${server.name}\n${dir}（可拖动排序）`,
+              "aria-expanded": String(expanded),
+              onclick: () => {
+                if (fedState.openDirs.has(id)) {
+                  fedState.openDirs.delete(id);
+                } else {
+                  fedState.openDirs.add(id);
+                  const limit = fedState.dirShow.get(id) ?? DIR_LIMIT;
+                  if (server.id === HOME) {
+                    void loadLocalDir(dir, limit);
+                  } else if (!fedState.dirLoaded.has(id) && !fedState.dirLoading.has(id)) {
+                    fedState.dirLoading.add(id);
+                    void loadRemoteDirPage(server.id, dir, limit).finally(() => {
+                      fedState.dirLoading.delete(id);
+                      fedState.dirLoaded.add(id);
+                      rerender();
+                    });
+                  }
+                }
+                saveFedState();
+                rerender();
+              },
+            },
+            h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
+            h("span", { class: "title" }, baseName(dir) || dir),
+            serverTag(server),
+            expanded ? null : statusIndicator({ asking, busy, unread: false }),
+          ),
+          h(
+            "button",
+            {
+              class: "proj-new",
+              title: `在 ${server.name} · ${baseName(dir) || dir} 中开新对话`,
+              onclick: (e) => {
+                e.stopPropagation();
+                newChatInDir(server, dir);
+              },
+            },
+            icon("plus"),
+          ),
+        ),
+      );
+
+      if (!expanded) continue;
+      const show = fedState.dirShow.get(id) ?? DIR_LIMIT;
+      const loading = fedState.dirLoading.has(id);
+      for (const c of convs.slice(0, show)) {
+        const active = isTargetActive(server, summary, "conv", c.key);
+        nodes.push(
+          h(
+            "button",
+            {
+              class: `conv-item sub proj-child${active ? " active" : ""}`,
+              "data-key": server.id === HOME ? c.key : null,
+              title: `${convTitleOf(c)}\n${server.name} · ${dir}`,
+              onclick: () => openConvOn(server, c.key),
+            },
+            c.forkOf ? h("span", { class: "brand-icon lead fork-mark", html: ICON.fork }) : null,
+            c.worktree && !c.forkOf ? h("span", { class: "brand-icon lead wt-mark", html: ICON.fork }) : null,
+            h("span", { class: "title" }, convTitleOf(c)),
+            c.taskId || c.tasks?.length ? h("span", { class: "brand-icon task-mark", title: "定时任务的对话", html: ICON.clock }) : null,
+            statusIndicator({
+              asking: askKeys.has(c.key),
+              busy: !!c.busy,
+              unread: (c.resultAt ?? 0) > (reads[c.key] ?? 0),
+            }),
+          ),
+        );
+      }
+      if (loading) {
+        nodes.push(h("div", { class: "sub-more proj-child" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
+      } else if (!convs.length) {
+        nodes.push(h("div", { class: "conv-empty sub proj-child" }, "还没有会话"));
+      } else if (convs.length > show) {
+        nodes.push(
+          h(
+            "div",
+            { class: "sub-more proj-child" },
+            h(
+              "button",
+              {
+                class: "conv-more",
+                onclick: () => {
+                  const next = show + MORE_STEP;
+                  fedState.dirShow.set(id, next);
+                  if (server.id === HOME) void loadLocalDir(dir, next);
+                  else void loadRemoteDirPage(server.id, dir, next);
+                  rerender();
+                },
+              },
+              "展开显示",
+            ),
+          ),
+        );
+      } else if (show > DIR_LIMIT) {
+        nodes.push(
+          h(
+            "div",
+            { class: "sub-more proj-child" },
+            h(
+              "button",
+              {
+                class: "conv-more",
+                onclick: () => {
+                  fedState.dirShow.set(id, DIR_LIMIT);
+                  rerender();
+                },
+              },
+              "收起",
+            ),
+          ),
+        );
+      }
+      continue;
+    }
+
+    const g = group.item;
     const expanded = fedState.openIm.has(g.id);
     const label = g.channel === "feishu" ? "飞书" : "微信";
     const anyAsk = g.convs.some((c) => g.askKeys.has(c.key));
@@ -662,12 +819,16 @@ export function renderFederatedSidebar({
     nodes.push(
       h(
         "div",
-        { class: "proj-row bot-row" },
+        {
+          class: "proj-row bot-row",
+          "data-group": g.id,
+          ...fedDragAttrs("fed-group", g.id, moveMixedGroup, rerender),
+        },
         h(
           "button",
           {
             class: "conv-item proj",
-            title: `${label} · ${g.name} · ${g.server.name}`,
+            title: `${label} · ${g.name} · ${g.server.name}（可拖动排序）`,
             "aria-expanded": String(expanded),
             onclick: () => {
               if (fedState.openIm.has(g.id)) {

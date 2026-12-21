@@ -4,7 +4,7 @@
 // 由 Web 侧在侧栏顶部避让并提供拖动区）；多服务器切换与「全部」融合模式完全由 Web 端承接。
 // 支持 ⌘N / Ctrl+N 新开独立全窗口（共享登录态、各自独立浏览不同会话）；桌面端专属设置与用量汇总
 // 通过系统菜单（⌘, / ⌘⇧U）或托盘菜单以独立原生窗口打开；菜单栏/托盘仍常驻提供各服额度、设备资源与待处理。
-import { app, BaseWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, powerMonitor, screen, systemPreferences, WebContentsView } from "electron";
+import { app, BaseWindow, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, powerMonitor, screen, systemPreferences, WebContentsView } from "electron";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,7 @@ import {
   createExtraView,
   directorySyncRuntime,
   dispose,
+  inheritRemoteCookies,
   pageOwner,
   pageWantsQuota,
   probe,
@@ -615,7 +616,7 @@ function openUtilityWindow(panel = "manage", showWhat = null) {
     return utilityWin;
   }
 
-  const win = new BaseWindow({
+  const win = new BrowserWindow({
     width: 900,
     height: 640,
     minWidth: 720,
@@ -634,46 +635,33 @@ function openUtilityWindow(panel = "manage", showWhat = null) {
           backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#f5f5f7",
           ...(process.platform === "linux" ? { icon: path.join(here, "../assets/icon.png") } : {}),
         }),
-  });
-  const shellView = new WebContentsView({
     webPreferences: {
       preload: path.join(here, "preload-shell.cjs"),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      transparent: true,
     },
   });
-  shellView.webContents.setZoomMode("isolated");
-  shellView.setBackgroundColor("#00000000");
-  win.contentView.addChildView(shellView);
-  const fit = () => {
-    if (win.isDestroyed() || shellView.webContents.isDestroyed()) return;
-    const { width, height } = win.getContentBounds();
-    shellView.setBounds({ x: 0, y: 0, width, height });
-  };
-  win.on("resize", fit);
+  win.webContents.setZoomMode("isolated");
   for (const ev of ["enter-full-screen", "leave-full-screen"]) win.on(ev, broadcast);
   win.on("focus", () => {
     if (utilityWin?.panel === "manage") void apple?.refresh();
   });
   win.on("closed", () => {
-    if (!shellView.webContents.isDestroyed()) shellView.webContents.close();
     utilityWin = null;
     rebuildMenu();
   });
 
+  const shellView = { webContents: win.webContents };
   utilityWin = { win, shellView, panel };
-  fit();
-  shellView.webContents.once("did-finish-load", () => {
+  win.webContents.once("did-finish-load", () => {
     if (win.isDestroyed()) return;
-    fit();
     broadcast();
-    if (showWhat) shellView.webContents.send("shell:show", showWhat);
+    if (showWhat) win.webContents.send("shell:show", showWhat);
     win.show();
     win.focus();
   });
-  void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "utility" } });
+  void win.loadFile(path.join(here, "shell/index.html"), { query: { mode: "utility" } });
   return utilityWin;
 }
 
@@ -689,6 +677,7 @@ function selectPrimary(id) {
   if (!id || !store.server(id)) return;
   store.setLastActive(id);
   clearUnread(id);
+  void inheritRemoteCookies(id);
   if (rt(id).status !== "online") void probe(id);
   viewFor(id);
   pushDirectoryToWindows();
@@ -1131,7 +1120,10 @@ const calls = {
     store.setPref("directoryHubId", next);
     if (next && localId && primaryServerId() !== localId) {
       store.setLastActive(localId);
+      void inheritRemoteCookies(localId);
       viewFor(localId);
+    } else if (next && localId) {
+      void inheritRemoteCookies(localId);
     }
     pushDirectoryToWindows();
     broadcast();
@@ -1374,7 +1366,7 @@ app.on("activate", (_event, hasVisibleWindows) => {
 });
 app.on("window-all-closed", () => {});
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   app.setName("Agent Loft");
   registerMacAppIcon();
   loadStore();
@@ -1423,9 +1415,12 @@ app.whenReady().then(() => {
     },
   });
 
-  // 仅为主入口预加载页面视图；其余服务器按需供托盘探测与 Web 融合 iframe 直连
+  // 仅为主入口预加载页面视图；先同步其他已登录服务器分区的 Cookie 再创建视图，避免远端 iframe 重过网关
   const pid = primaryServerId();
-  if (pid) viewFor(pid);
+  if (pid) {
+    await inheritRemoteCookies(pid).catch(() => {});
+    if (store.server(pid)) viewFor(pid);
+  }
   createWindow({ isPrimary: true });
   broadcast();
   refreshAll();

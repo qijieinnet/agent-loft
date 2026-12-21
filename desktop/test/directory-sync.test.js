@@ -50,6 +50,21 @@ test("resolveLocalMatch：优先级 手动指定 > 进程探针 > instanceId > U
     resolveLocalMatch({ directory, localServer: { url: "http://127.0.0.1:8800" } }),
     { id: "loc1", source: "url" },
   );
+  // 探针被 CF 网关挡住时，对非通用名称且唯一的同名本机项兜底匹配；通用名「本机」不误匹配
+  const namedDir = {
+    list: [
+      { id: "mb1", name: "Macbook", url: "https://mac.fewero.com" },
+      { id: "nas1", name: "NAS", url: "https://nas.fewero.com" },
+    ],
+  };
+  assert.deepEqual(
+    resolveLocalMatch({ directory: namedDir, localServer: { name: "MacBook", url: "http://127.0.0.1:8800" } }),
+    { id: "mb1", source: "name" },
+  );
+  assert.deepEqual(
+    resolveLocalMatch({ directory: { list: [{ id: "x1", name: "本机", url: "https://x.fewero.com" }] }, localServer: { name: "本机", url: "http://127.0.0.1:8800" } }),
+    { id: null, source: null },
+  );
 });
 
 test("transposeDirectory：本机做 home，中心服与其余 N-1 台转置为远端列表并剔除本机公网条目", () => {

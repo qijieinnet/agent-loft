@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error 前端模块没有类型声明
-import { mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary } from "../web/lib/shell-federation.js";
+import { applySavedOrder, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, reorderSavedIds } from "../web/lib/shell-federation.js";
 
 const home = { id: "home", name: "Mac mini", icon: "🖥️" };
 const nas = { id: "nas1", name: "NAS", icon: "🗄️" };
@@ -168,4 +168,18 @@ test("mergeBotsAndChannels、mergePendingApprovals 与 mergeSearchResults 正确
     },
   ]);
   assert.deepEqual(hits.map((h: any) => `${h.server.id}:${h.conv.key}`), ["nas1:n_body", "home:h_body", "home:h_title"]);
+});
+
+test("applySavedOrder 与 reorderSavedIds 支持「全部」侧栏自定义拖动排序并保留隐藏项", () => {
+  const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+  const sorted = applySavedOrder(items, ["c", "a"], (x: any) => x.id);
+  assert.deepEqual(sorted.map((x: any) => x.id), ["c", "a", "b", "d"]);
+
+  // 把 d 拖到 a 之前，并保留当前未显示的离线项 offline_x
+  const next = reorderSavedIds(["c", "a", "b", "d"], ["c", "a", "offline_x"], "d", "a", false);
+  assert.deepEqual(next, ["c", "d", "a", "b", "offline_x"]);
+
+  // 把 c 拖到 b 之后
+  const afterB = reorderSavedIds(["c", "d", "a", "b"], next, "c", "b", true);
+  assert.deepEqual(afterB, ["d", "a", "b", "c", "offline_x"]);
 });
