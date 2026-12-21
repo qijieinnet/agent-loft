@@ -1,7 +1,7 @@
 import { agentIcon, fill, h, icon } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { contentHash, isAdmin, S, ui } from "../state.js";
-import { renderStageServerTabs } from "../lib/shell.js";
+import { activeStageServer, HOME, renderStageServerTabs } from "../lib/shell.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
 import { closeSide, renderSidebar } from "../views/sidebar.js";
 import { syncDesktopMenu } from "../views/topbar.js";
@@ -31,8 +31,12 @@ export async function openSettings(requested, area = "settings") {
   const previousFocus = document.activeElement;
   const previousHash = contentHash();
   const previousScroll = ui.messages?.scrollTop;
+  const framed = window.parent !== window;
   const shelf = new Map();
   let active, page, pendingConfig, confirming, closing;
+  let pushedEntry = false;
+  let leftStageWhileOpen = false;
+  let closeTimer = 0;
   let currentRoute, activeEngine;
   let lastField;
   let lastUrl = location.href;
@@ -63,6 +67,10 @@ export async function openSettings(requested, area = "settings") {
     onclick: () => showDirectory(true, true) }, icon("search"));
   const serverTabsHost = h("span", { class: "settings-server-tabs" });
   const syncServerTabs = () => fill(serverTabsHost, renderStageServerTabs("settings"));
+  const onStageActive = () => {
+    syncServerTabs();
+    if (activeStageServer() !== HOME) leftStageWhileOpen = true;
+  };
   syncServerTabs();
   const pane = h("main", { class: "settings-view", "aria-label": "设置" },
     h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), serverTabsHost, h("span", { class: "grow" }), menu, toggle),
@@ -258,11 +266,24 @@ export async function openSettings(requested, area = "settings") {
     } finally { content.removeAttribute("aria-busy"); }
   }
 
+  function cleanHistoryState() {
+    const next = { ...history.state };
+    delete next.settingsEntry;
+    delete next.settingsReturnHash;
+    return next;
+  }
+
   function finish() {
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    }
+    const done = closing;
+    closing = null;
     document.dispatchEvent(new Event("aim:settings-change"));
     window.removeEventListener("beforeunload", beforeUnload);
     window.removeEventListener("popstate", onBack);
-    document.removeEventListener("aim:shell-active", syncServerTabs);
+    document.removeEventListener("aim:shell-active", onStageActive);
     document.removeEventListener("aim:servers", syncServerTabs);
     mobile.removeEventListener("change", viewportChanged);
     pane.remove();
@@ -272,11 +293,11 @@ export async function openSettings(requested, area = "settings") {
     WS.presence();
     if (previousHash === returnHash && ui.messages) ui.messages.scrollTop = previousScroll;
     if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
-    closing?.(true);
+    done?.(true);
     return true;
   }
   async function onBack() {
-    if (settingsRoute.test(location.hash)) return;
+    if (!closing && settingsRoute.test(location.hash)) return;
     if (!closing) {
       const overlay = [...document.querySelectorAll("body > .overlay:not(.leaving)")].at(-1);
       if (overlay || (directoryOpen() && active) || trail.length || isDirty() || page?.querySelector("[data-saving]")) {
@@ -289,13 +310,27 @@ export async function openSettings(requested, area = "settings") {
         return;
       }
     }
-    history.replaceState(history.state, "", returnHash || location.pathname + location.search);
+    history.replaceState(cleanHistoryState(), "", returnHash || location.pathname + location.search);
     finish();
   }
   async function close() {
     if (closing || !(await leaveOk()) || !pane.isConnected) return false;
     returnHash = contentHash();
-    return new Promise(resolve => { closing = resolve; history.back(); });
+    // 在被嵌 iframe 内、未 push 过历史条目、或打开设置期间曾切到其他服务器舞台（iframe 导航会进入共享历史栈）时，
+    // 直接 replaceState 并关闭，避免 history.back() 误弹远端 iframe 历史或永远等不到 popstate 导致锁死。
+    if (framed || !pushedEntry || leftStageWhileOpen || !history.state?.settingsEntry || history.length <= 1) {
+      history.replaceState(cleanHistoryState(), "", returnHash || location.pathname + location.search);
+      return finish();
+    }
+    return new Promise(resolve => {
+      closing = resolve;
+      closeTimer = setTimeout(() => {
+        if (!pane.isConnected || !closing) return;
+        history.replaceState(cleanHistoryState(), "", returnHash || location.pathname + location.search);
+        finish();
+      }, 150);
+      history.back();
+    });
   }
   function refreshHeader() {
     panel.querySelector(".settings-heading")?.replaceWith(pageHeader(active, activeEngine));
@@ -303,15 +338,17 @@ export async function openSettings(requested, area = "settings") {
   }
   ui.settings = { refreshHeader, area: "settings", close, selectTab: select, follow, goBack, source: () => trail.at(-1)?.route, isDirty };
   ui.layout.append(pane);
-  if (!history.state?.settingsEntry) {
-    const base = { ...history.state };
-    delete base.settingsReturnHash;
+  if (framed) {
+    history.replaceState({ ...history.state, settingsEntry: true, settingsReturnHash: previousHash }, "", settingsRoute.test(location.hash) ? location.hash : "#settings");
+  } else if (!history.state?.settingsEntry) {
+    const base = cleanHistoryState();
     history.replaceState(base, "", previousHash || location.pathname + location.search);
     history.pushState({ ...base, settingsEntry: true, settingsReturnHash: previousHash }, "", "#settings");
+    pushedEntry = true;
   }
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("popstate", onBack);
-  document.addEventListener("aim:shell-active", syncServerTabs);
+  document.addEventListener("aim:shell-active", onStageActive);
   document.addEventListener("aim:servers", syncServerTabs);
   panel.addEventListener("focusin", e => { if (e.target.matches("input,select,textarea")) lastField = e.target; });
   for (const type of ["input", "change"]) panel.addEventListener(type, e => {
