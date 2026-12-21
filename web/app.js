@@ -6,6 +6,47 @@
 import { $app, fill, h } from "./lib/dom.js";
 import { boot } from "./views/layout.js";
 
-boot().catch((err) => {
-  fill($app, h("div", { class: "auth" }, h("div", { class: "auth-card" }, h("p", {}, `加载失败：${err.message}`))));
-});
+const RETRY_DELAYS_MS = [400, 700, 1000, 1500, 2000, 2000, 2500, 2500];
+
+function isTransientBootError(err) {
+  if (!err || typeof err.status === "number") return false;
+  const msg = String(err.message ?? err);
+  return err.name === "TypeError" || err.name === "AbortError" || /failed to fetch|load failed|networkerror|fetch/i.test(msg);
+}
+
+async function startBoot(attempt = 0) {
+  try {
+    await boot();
+  } catch (err) {
+    if (attempt < RETRY_DELAYS_MS.length && isTransientBootError(err)) {
+      setTimeout(() => void startBoot(attempt + 1), RETRY_DELAYS_MS[attempt]);
+      return;
+    }
+    fill(
+      $app,
+      h(
+        "div",
+        { class: "auth" },
+        h(
+          "div",
+          { class: "auth-card" },
+          h("p", {}, `加载失败：${err?.message ?? err}`),
+          h(
+            "button",
+            {
+              class: "btn primary",
+              style: { marginTop: "12px" },
+              onclick: () => {
+                fill($app);
+                void startBoot(0);
+              },
+            },
+            "重新加载",
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+void startBoot(0);

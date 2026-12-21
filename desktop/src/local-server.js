@@ -157,6 +157,9 @@ export function restartLocal({ autostart = true } = {}) {
     if (!autostart) launchctl("disable", `gui/${uid}/${LABEL}`);
     if (b.error) throw new Error(`启动失败：${b.error.message}`);
     if (b.status !== 0) throw new Error(`启动失败：${(b.stderr || b.stdout).trim() || "服务没有装"}`);
+    // plist 已配 RunAtLoad + KeepAlive，bootstrap 成功后 launchd 已直接拉起进程；
+    // 不再紧接着执行 kickstart -k，避免把刚响应完 HTML 的新进程杀掉导致前端首屏 Failed to fetch。
+    return;
   }
   const r = MAC ? launchctl("kickstart", "-k", `gui/${uid}/${LABEL}`) : systemctl("restart", UNIT);
   if (r.error) throw new Error(`重启失败：${r.error.message}`);
