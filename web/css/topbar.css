@@ -368,15 +368,63 @@
 
 /* 桌面端（Agent Loft for macOS）里：顶栏和侧栏顶部按住能拖动窗口，里面的按钮照常能点 */
 .in-desktop .topbar,
-.in-desktop .side-top {
+.in-desktop .side-top,
+.in-desktop .side-switch,
+.in-desktop .settings-header {
   -webkit-app-region: drag;
 }
 .in-desktop .topbar :is(button, a, input, select, textarea, label, .conv-name),
 .in-desktop .side-top :is(button, a, input, select, textarea, label),
-.in-desktop #app[inert] :is(.topbar, .side-top, .memo-list-bar, .memo-bar),
+.in-desktop .side-switch :is(button, a, input, select, textarea, label),
+.in-desktop .settings-header :is(button, a, input, select, textarea, label),
+.in-desktop #app[inert] :is(.topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
 .in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
 .in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
   -webkit-app-region: no-drag;
+}
+
+/* 无顶栏全窗口 macOS 桌面端：为左上角红绿灯留出安全区，全屏时自动归零 */
+html.desktop-frameless.desktop-mac {
+  --mac-tl-h: 38px;
+  --mac-tl-w: 78px;
+}
+
+html.desktop-frameless.desktop-mac.desktop-fullscreen {
+  --mac-tl-h: 0px;
+  --mac-tl-w: 0px;
+}
+
+html.desktop-frameless.desktop-mac .sidebar {
+  padding-top: var(--mac-tl-h);
+  -webkit-app-region: drag;
+}
+
+html.desktop-frameless.desktop-mac .sidebar > :not(.side-switch):not(.side-top),
+html.desktop-frameless.desktop-mac .sidebar :is(button, a, input, select, textarea, label, .conv-list, .side-bottom, .side-resizer) {
+  -webkit-app-region: no-drag;
+}
+
+html.desktop-frameless.desktop-mac .auth {
+  padding-top: var(--mac-tl-h);
+}
+
+html.desktop-frameless.desktop-mac .auth-switch {
+  top: calc(var(--mac-tl-h) + 8px);
+}
+
+html.desktop-frameless.desktop-mac .srv-pill {
+  top: calc(var(--mac-tl-h) + 8px);
+}
+
+@media (max-width: 768px) {
+  /* 窄窗口下侧栏收起，顶栏与设置页贴着窗口左边缘：左上角按钮避让红绿灯 */
+  html.desktop-frameless.desktop-mac .topbar {
+    padding-left: calc(var(--mac-tl-w) + 6px);
+  }
+
+  html.desktop-frameless.desktop-mac .settings-header {
+    padding-left: calc(var(--mac-tl-w) + 8px);
+  }
 }
 
 /* ---- 右上角「更多」：会话操作菜单 ---- */

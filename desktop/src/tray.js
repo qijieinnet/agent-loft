@@ -100,8 +100,10 @@ function trayIcon() {
 function contextMenu() {
   return Menu.buildFromTemplate([
     { label: "打开 Agent Loft", click: () => actions.showMain() },
+    ...(actions.newWindow ? [{ label: "新建窗口", accelerator: MAC ? "Command+N" : "Ctrl+N", click: () => actions.newWindow() }] : []),
     // 开关：面板可能拿不到焦点（桌面的防抢焦点），失焦收起就不灵了，这里也得能收起
     ...(LINUX ? [{ label: popover?.isVisible() ? "收起额度面板" : "额度和待处理…", click: () => (popover?.isVisible() ? hidePopover() : showPopover({ peek: false })) }] : []),
+    ...(actions.openSettings ? [{ label: "桌面端设置…", accelerator: MAC ? "Command+," : "Ctrl+,", click: () => actions.openSettings() }] : []),
     { label: "立即刷新", click: () => actions.refresh() },
     { type: "separator" },
     // 快捷键只是显示用；Linux 的托盘菜单不支持，带上会报 GTK 警告

@@ -79,12 +79,26 @@ export function setContentHash(hash) {
  * 桌面端收不到 Web Push，系统通知、Dock 角标、菜单栏的待处理数都交给它。
  */
 export const desktop = window.agentLoftDesktop ?? null;
+/** 新版全窗口桌面端（v6+）：放开 Web 自身多服务器切换与「全部」融合模式 */
+export const desktopWebServers = !!desktop?.webServers;
+/** 无顶栏全窗口桌面端：Web 从 y=0 占满窗口，macOS 上自行避让红绿灯 */
+export const desktopFrameless = !!desktop?.frameless;
+export const desktopMac = desktop?.platform === "darwin";
 /** 被别的 agent-loft 嵌在 iframe 里（多服务器，见 lib/shell.js）。只有服务端允许了的地址嵌得进来 */
 export const framed = !desktop && window.parent !== window;
-/** 新版桌面端：额度由它统一查好推过来，页面自己不查（老版本桌面端没有 onQuota，照旧自己查） */
-export const desktopQuota = typeof desktop?.onQuota === "function";
+/** 旧版桌面端（无 Web 融合时）：额度由桌面端统一查好推过来；v6+ 全窗口桌面端由 Web 按当前舞台动态查 */
+export const desktopQuota = typeof desktop?.onQuota === "function" && !desktopWebServers;
 // 桌面端里：顶栏、侧栏顶部可以按住拖动窗口（样式见 css/topbar.css 的 .in-desktop）
-if (desktop) document.documentElement.classList.add("in-desktop");
+if (desktop) {
+  document.documentElement.classList.add("in-desktop");
+  if (desktopFrameless) document.documentElement.classList.add("desktop-frameless");
+  if (desktopMac) document.documentElement.classList.add("desktop-mac");
+  if (desktop.fullscreen) document.documentElement.classList.add("desktop-fullscreen");
+  desktop.onFullscreen?.((on) => {
+    document.documentElement.classList.toggle("desktop-fullscreen", !!on);
+    document.dispatchEvent(new CustomEvent("aim:desktop-fullscreen", { detail: !!on }));
+  });
+}
 /**
  * 桌面端 0.1.18 及以前的顶栏能打开每台服务器的设置（「更多」或设置按钮的菜单里）：页面「更多」里的设置就不放了。
  * 更老的和 0.1.19 起的桌面端没有这个入口（不给 onOpenSettings），照旧放。

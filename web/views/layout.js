@@ -35,6 +35,7 @@ import {
   ALL,
   SH,
   activeStageServer,
+  applyDesktopShellInfo,
   applyShellInfo,
   getFederationState,
   markHomeOffline,
@@ -44,6 +45,7 @@ import {
   isAllMode,
   mountSwitcher,
   routeToServer,
+  routeToServerByUrl,
   settleRemoteInteraction,
   shellBooted,
   switchServer,
@@ -316,7 +318,7 @@ function applyLanding(info, cached) {
   const keepAll = srv && localStorage.getItem(LAST) === ALL;
   const want = keepAll ? ALL : (srv || history.state?.loftServer || (url.hash.length > 1 ? HOME : undefined));
   applyShellInfo(info, want, cached);
-  if (srv && (!cached || srv === HOME || info.list.some(s => s.id === srv))) {
+  if (srv && (!cached || srv === HOME || SH.servers.some(s => s.id === srv))) {
     if (srv !== HOME) routeNotice(url);
     url.searchParams.delete("srv");
     history.replaceState(history.state, "", url.pathname + url.search + (srv === HOME ? url.hash : ""));
@@ -437,10 +439,19 @@ export async function boot() {
     ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
   });
   if (!deferHomeView) preloadCommands();
-  // 点了桌面端的系统通知 / 菜单栏里的待处理项：跳到对应会话
-  desktop?.onOpen((key) => {
-    // 不要求在 S.convs 里：侧栏分页，那条可能还没拉到；openConversation 会去服务端拿
-    showConversation(key);
+  // 方案 A+：接收桌面端从中心目录源同步并本地置换后的服务器列表（本机直连 127.0.0.1，其余 N-1 台作为远端注入）
+  desktop?.onServers?.((payload) => {
+    applyDesktopShellInfo(payload?.mode === "synced" ? payload.servers : null);
+  });
+  // 点了桌面端的系统通知 / 菜单栏里的待处理项：跳到对应服务器和会话
+  desktop?.onOpen((payload, extra) => {
+    const key = typeof payload === "object" && payload ? payload.key : payload;
+    const srv = typeof payload === "object" && payload ? payload.server : (typeof extra === "string" ? extra : extra?.server);
+    const url = typeof payload === "object" && payload ? payload.url : (typeof extra === "object" && extra ? extra.url : null);
+    if (srv && srv !== HOME && routeToServer(srv, key)) return;
+    if (url && routeToServerByUrl(url, key)) return;
+    if (isAllMode()) switchStage(HOME);
+    if (key) showConversation(key);
   });
   // 页面的「更多」菜单在桌面端顶栏的「更多」里：点了哪项
   if (desktopMenu) desktop.onMenu(runDesktopMenu);

@@ -53,6 +53,7 @@ const DEFAULT_PREFS = {
   trayMetricItems: [],
   metricsRefreshSec: 10,
   localWithDesktop: false,
+  directoryHubId: null,
 };
 
 let data = {
@@ -73,6 +74,9 @@ let data = {
   sleepHandled: {},
   /** 定时休眠为了睡下去临时关掉了合盖不休眠，醒来要开回去 */
   lidLifted: false,
+  /** 方案 A+：按中心目录源 hubId 持久化的离线目录缓存与本机匹配记录 */
+  /** @type {Record<string, { hubUrl: string, fetchedAt: number, self: { id: string, name: string, icon: string, instanceId?: string }, list: { id: string, name: string, icon: string, url: string }[], probedLocalMatchId?: string | null, manualLocalMatchId?: string | null }>} */
+  directoryCache: {},
 };
 
 const file = () => path.join(app.getPath("userData"), "config.json");
@@ -92,6 +96,8 @@ export function loadStore() {
     data = { ...data, ...raw, prefs: { ...DEFAULT_PREFS, ...raw.prefs } };
     data.prefs.trayMetricItems = metricItems(data.prefs.trayMetricItems);
     data.prefs.metricsRefreshSec = metricInterval(data.prefs.metricsRefreshSec);
+    if (typeof data.prefs.directoryHubId !== "string" || !data.prefs.directoryHubId) data.prefs.directoryHubId = null;
+    if (!data.directoryCache || typeof data.directoryCache !== "object" || Array.isArray(data.directoryCache)) data.directoryCache = {};
   } catch {
     // 第一次打开，或文件坏了：用默认
   }
@@ -266,6 +272,8 @@ export const store = {
     tokenCache.delete(id);
     data.servers = data.servers.filter((s) => s.id !== id);
     if (data.lastActive === id) data.lastActive = null;
+    if (data.prefs.directoryHubId === id) data.prefs.directoryHubId = null;
+    if (data.directoryCache?.[id]) delete data.directoryCache[id];
     data.prefs.trayMetricItems = data.prefs.trayMetricItems.filter((k) => !k.startsWith(`${id}:`));
     data.prefs.trayItems = data.prefs.trayItems.filter((k) => !k.startsWith(`${id}:`));
     save();
@@ -282,6 +290,13 @@ export const store = {
 
   setPref(key, value) {
     if (!(key in DEFAULT_PREFS)) throw new Error(`未知设置：${key}`);
+    if (key === "directoryHubId") {
+      const next = value ? String(value) : null;
+      if (next && !data.servers.some((s) => s.id === next)) throw new Error("目录同步源服务器不存在");
+      data.prefs.directoryHubId = next;
+      save();
+      return;
+    }
     if (typeof value !== typeof DEFAULT_PREFS[key] || Array.isArray(value) !== Array.isArray(DEFAULT_PREFS[key])) {
       throw new Error(`设置 ${key} 的值类型不对`);
     }
@@ -330,6 +345,26 @@ export const store = {
 
   setBounds(bounds) {
     data.bounds = bounds;
+    save();
+  },
+
+  directoryCache: (hubId) => (hubId ? data.directoryCache?.[hubId] ?? null : null),
+  allDirectoryCaches: () => data.directoryCache ?? {},
+  setDirectoryCache(hubId, patch) {
+    if (!hubId) return null;
+    const prev = data.directoryCache?.[hubId] ?? null;
+    const next = { ...(prev ?? {}), ...patch };
+    data.directoryCache = { ...(data.directoryCache ?? {}), [hubId]: next };
+    save();
+    return next;
+  },
+  setDirectoryLocalMatch(hubId, matchId) {
+    if (!hubId) return;
+    const prev = data.directoryCache?.[hubId] ?? { hubUrl: store.server(hubId)?.url ?? "", fetchedAt: 0, self: { id: "home", name: "", icon: "" }, list: [] };
+    data.directoryCache = {
+      ...(data.directoryCache ?? {}),
+      [hubId]: { ...prev, manualLocalMatchId: matchId ? String(matchId) : null },
+    };
     save();
   },
 };

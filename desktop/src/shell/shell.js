@@ -1,144 +1,160 @@
-// 顶栏（服务器标签；Windows / Linux 还有用量汇总、设置）+ 下面的面板（服务器管理、用量汇总、连不上、证书确认）。
-// 当前服务器正常时，面板被服务器自己的页面盖住，看不到。
+// 桌面端本地界面：
+//   - 独立设置窗口（mode=utility）：左侧原生双栏导航（服务器 / 菜单栏 / 启动与休眠 / 苹果应用 / 用量汇总 / 更新），右侧极简交互卡片；
+//   - 主窗口无顶栏兜底页（mode=fallback）：仅首次启动向导或主入口离线/证书确认时显示。
 
 let state = null;
 let quotaSelection;
 let metricSelection;
-const $servers = document.getElementById("servers");
+const $nav = document.getElementById("utility-nav");
 const $panel = document.getElementById("panel");
-const $usage = document.getElementById("usage");
-const $settings = document.getElementById("settings");
 
 const call = (method, ...args) => window.loft.call(method, ...args);
 
-// ---------- 顶栏 ----------
+/** 当前选中的设置分页 */
+let activeTab = "servers";
+let lastStatePanel = null;
 
-// 屏幕坐标和窗口位置由主进程处理，这里只上报实际可见布局（包括横向滚动）。
-let reportedTabs = "";
-function reportTabs() {
-  if (sortDragging || !state) return;
-  const rects = [...$servers.children].map(el => {
-    const { left, right } = el.getBoundingClientRect();
-    return { left, right };
-  });
-  const signature = JSON.stringify([window.devicePixelRatio, rects]);
-  if (reportedTabs === signature) return;
-  reportedTabs = signature;
-  window.loft.tabRects(rects);
-}
-function updateTabLayout() {
-  document.documentElement.style.setProperty("--shell-zoom", String(window.loft.zoomFactor()));
-  reportTabs();
-}
-updateTabLayout();
-window.addEventListener("resize", updateTabLayout);
-$servers.addEventListener("scroll", reportTabs);
-new ResizeObserver(reportTabs).observe($servers);
-const tabMarker = h("div", { class: "tab-marker", hidden: true });
-document.body.append(tabMarker);
-window.loft.onTabMarker(x => {
-  tabMarker.hidden = x == null;
-  if (x == null) return;
-  const bounds = $servers.getBoundingClientRect();
-  tabMarker.style.left = Math.max(bounds.left, Math.min(x, bounds.right)) + "px";
-});
+const NAV_ICON = {
+  servers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+  menubar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 8 8" stroke-width="2.6"/></svg>',
+  power: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
+  apple: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="3"/><path d="M8 2v4M16 2v4M3 10h18"/></svg>',
+  usage: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16"/><path d="M8 16v-5M12 16V6M16 16v-8"/></svg>',
+  about: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
+};
 
-function renderBar() {
+function navItems() {
+  const hasUpdate = !!state.system.update.available;
+  const serverUpdate = state.servers.some((s) => s.server?.updateAvailable && s.server.canUpgrade);
+  const appleOk = state.apple?.installed;
+  const awakeOn = !!state.awake?.keeping;
+  return [
+    { id: "servers", label: "服务器", dot: serverUpdate ? "warn" : "" },
+    { id: "menubar", label: IS_MAC ? "菜单栏" : "托盘监控", dot: "" },
+    { id: "power", label: "启动与休眠", dot: awakeOn ? "ok" : "" },
+    ...(state.apple ? [{ id: "apple", label: "苹果应用", dot: appleOk ? "ok" : "" }] : []),
+    "sep",
+    { id: "usage", label: "用量汇总", dot: "" },
+    { id: "about", label: "更新与关于", dot: hasUpdate ? "red" : "" },
+  ];
+}
+
+function selectTab(id) {
+  if (id === activeTab) return;
+  activeTab = id;
+  if (state) {
+    const nextPanel = id === "usage" ? "usage" : "manage";
+    if (state.panel !== nextPanel) {
+      state.panel = nextPanel;
+      lastStatePanel = nextPanel;
+      void call("switchUtilityPanel", nextPanel);
+    }
+  }
+  mode = null;
+  render();
+}
+
+function renderNav() {
+  const isUtility = state.mode === "utility";
   document.body.classList.toggle("fullscreen", !!state.fullscreen);
-  const tabs = new Set(state.tabIds);
-  $servers.replaceChildren(
-    ...state.servers.filter(s => tabs.has(s.id)).map((s) => {
-      const active = s.id === state.activeId && !state.managing;
-      const count = s.unread || s.pending.length;
-      const detail = [STATUS_TEXT[s.status] ?? s.status, s.busy ? `${s.busy} 个运行中` : "", s.pending.length ? `${s.pending.length} 个待处理` : ""]
-        .filter(Boolean)
-        .join(" · ");
+  document.body.classList.toggle("fallback-mode", !isUtility);
+  $nav.hidden = !isUtility;
+  if (!isUtility) return;
+
+  const list = h(
+    "div",
+    { class: "nav-list", role: "tablist", "aria-orientation": "vertical" },
+    navItems().map((it) => {
+      if (it === "sep") return h("div", { class: "nav-sep" });
+      const on = activeTab === it.id;
+      const ic = h("span", { class: "nav-icon", "aria-hidden": "true" });
+      ic.innerHTML = NAV_ICON[it.id];
       return h(
         "button",
         {
-          class: `tab ${s.status} ${active ? "active" : ""}`, "data-id": s.id,
-          title: [s.name, detail, state.servers.length > 1 ? "拖出标签栏可分窗，拖到其他窗口的标签栏可合并" : ""].filter(Boolean).join("\n"),
-          onclick: () => call("select", s.id),
-          oncontextmenu: e => {
-            e.preventDefault();
-            void call("tabMenu", s.id);
-          },
+          class: `nav-item${on ? " on" : ""}`,
+          "data-tab": it.id,
+          role: "tab",
+          "aria-selected": String(on),
+          onclick: () => selectTab(it.id),
         },
-        serverIcon(s, "avatar"),
-        h("span", { class: "name" }, s.name),
-        h("span", { class: `status` }),
-        count ? h("span", { class: `badge ${s.unread ? "" : "pending"}` }, count > 99 ? "99+" : count) : null,
+        ic,
+        h("span", { class: "nav-label" }, it.label),
+        it.dot ? h("span", { class: `nav-dot ${it.dot === "red" ? "" : it.dot}`.trim() }) : null,
       );
     }),
   );
-  // 选中的标签滚进可见范围（标签多、窗口窄时）
-  $servers.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  reportTabs();
-  $usage.classList.toggle("on", state.managing && state.panel === "usage");
-  $settings.classList.toggle("on", state.managing && state.panel === "manage");
-  // 有新版本：设置按钮上一个小红点
-  $settings.classList.toggle("has-update",!!state.system.update.available || state.servers.some((s) => s.server?.updateAvailable && s.server.canUpgrade));
+
+  $nav.replaceChildren(
+    h(
+      "div",
+      { class: "nav-brand" },
+      h("img", { src: "../../assets/icon.png", alt: "" }),
+      h("span", { class: "nav-brand-name" }, "Agent Loft"),
+      h("span", { class: "nav-brand-ver" }, `v${state.version}`),
+    ),
+    list,
+  );
 }
 
-// 按住标签左右拖：调整服务器顺序
-// 双击服务器标签刷新它的页面。标签每次状态推过来都会重画，原生 dblclick 不一定触发，自己按两次点击的间隔算
-let lastTab = { id: null, at: 0 };
-$servers.addEventListener("click", (e) => {
-  const id = e.target.closest?.(".tab")?.dataset.id;
-  if (!id) return;
-  const now = Date.now();
-  if (lastTab.id === id && now - lastTab.at < 400) {
-    lastTab = { id: null, at: 0 };
-    void call("refreshPage", id);
-    return;
-  }
-  lastTab = { id, at: now };
-});
-sortable($servers, {
-  axis: "x", item: ".tab",
-  onDrop: (id, to) => void call("moveTab", id, to),
-  onOutside: (phase, id, event) => window.loft.tabDrag(phase, id, event?.clientX, event?.clientY),
-  onEnd: flushRender,
-});
-
-// 用量汇总：已经开着再点一下回到当前服务器
-$usage.addEventListener("click", () => void call("toggleUsage"));
-
-// 桌面端设置：同上。每台服务器自己的设置在它页面的「更多」里
-$settings.addEventListener("click", () => void call("toggleManage"));
-
-// ---------- 下面的面板 ----------
+// ---------- 右侧内容区 ----------
 
 let mode = null;
+let manage = {};
 
 function renderPanel() {
+  if (state.mode === "utility") {
+    if (activeTab === "usage") {
+      if (mode !== "usage") usagePanel.build($panel);
+      mode = "usage";
+      return;
+    }
+    const wantMode = `tab:${activeTab}`;
+    if (mode !== wantMode) buildTab(activeTab);
+    mode = wantMode;
+    renderTab(activeTab);
+    return;
+  }
+
   if (!state.onboarded || wizardOverride) {
     if (!mode?.startsWith("wizard")) wiz.built = null;
     mode = "wizard";
     renderWizard();
     return;
   }
-  const active = state.servers.find((s) => s.id === state.activeId);
-  // 用量汇总：只在切进来时建一次、拉一次数据，之后状态推过来不重画
-  if (state.managing && state.panel === "usage") {
-    if (mode !== "usage") usagePanel.build($panel);
-    mode = "usage";
+
+  const active = state.servers.find((s) => s.id === state.primaryId);
+  if (!active) {
+    mode = "empty";
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner notice" },
+        h("h1", {}, "连接你的服务器"),
+        h("p", { class: "muted" }, "添加一台 Agent Loft 服务器作为桌面端主入口"),
+        h(
+          "div",
+          { class: "actions" },
+          h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "添加服务器"),
+          h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置"),
+        ),
+      ),
+    );
     return;
   }
-  if (state.managing || !active) {
-    if (mode !== "manage") buildManage();
-    mode = "manage";
-    renderManage();
-    return;
-  }
+
   mode = `server:${active.id}:${active.connecting ? "connecting" : active.loadFailed ? "failed" : "ok"}:${active.cert ? "cert" : ""}`;
   if (active.connecting) {
-    $panel.replaceChildren(h("div", { class: "panel-inner notice" },
-      serverIcon(active, "big-avatar"),
-      h("h1", {}, `正在连接「${active.name}」`),
-      h("p", { class: "muted" }, active.url),
-      h("p", { class: "hint" }, "正在等待服务端响应，连接失败时会在一分钟内自动重试。"),
-    ));
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner notice" },
+        serverIcon(active, "big-avatar"),
+        h("h1", {}, `正在连接「${active.name}」`),
+        h("p", { class: "muted" }, active.url),
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置")),
+      ),
+    );
     return;
   }
   if (!active.loadFailed) {
@@ -154,14 +170,13 @@ function offlineNotice(s) {
     { class: "panel-inner notice" },
     serverIcon(s, "big-avatar"),
     h("h1", {}, `连不上「${s.name}」`),
-    h("p", { class: "muted" }, s.url),
-    h("p", { class: "muted" }, s.loadFailed.message || s.error || ""),
-    h("p", { class: "hint" }, "确认 agent-loft 正在运行（agent-loft start 或 agent-loft service status），以及这台电脑能访问到它。"),
+    h("p", { class: "muted" }, `${s.url}${s.loadFailed.message ? ` · ${s.loadFailed.message}` : ""}`),
     h(
       "div",
       { class: "actions" },
       h("button", { class: "btn primary", onclick: () => call("reload", s.id) }, "重试"),
       h("button", { class: "btn", onclick: () => openServerDialog(s) }, "修改地址"),
+      h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置"),
     ),
   );
 }
@@ -172,8 +187,7 @@ function certNotice(s) {
     { class: "panel-inner notice" },
     serverIcon(s, "big-avatar"),
     h("h1", {}, "证书不受信任"),
-    h("p", { class: "muted" }, `${s.url} 的 HTTPS 证书无法验证（${s.cert.error}）。`),
-    h("p", { class: "hint" }, "如果这是你自己签发的证书，核对下面的指纹和服务器上的一致后再信任。之后只要证书不变就直接连接。"),
+    h("p", { class: "muted" }, `${s.url}（${s.cert.error}）`),
     h(
       "div",
       { class: "fingerprint mono" },
@@ -184,127 +198,529 @@ function certNotice(s) {
     h(
       "div",
       { class: "actions" },
-      h("button", { class: "btn primary", onclick: () => call("trustCert", s.id) }, "信任这个证书"),
+      h("button", { class: "btn primary", onclick: () => call("trustCert", s.id) }, "信任此证书"),
       h("button", { class: "btn", onclick: () => call("reload", s.id) }, "重试"),
+      h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置"),
     ),
   );
 }
 
-// ---------- 服务器管理 ----------
+// ---------- 各设置分页构建与渲染 ----------
 
-const manage = {};
-
-function buildManage() {
-  // 服务器列表：各项是它的直接子元素，按住一行上下拖调整顺序（按钮上按下不算）
-  manage.list = h("div", { class: "card server-list" });
-  sortable(manage.list, {
-    axis: "y",
-    item: ".server-item",
-    ignore: "button, a, input, select, textarea",
-    onDrop: (id, to) => void call("moveServer", id, to),
-    onEnd: flushRender,
-  });
-  manage.quota = h("div", { class: "card" });
-  manage.metrics = h("div", { class: "card" });
-  manage.sleep = h("div", { class: "card" });
-  manage.local = h("div", { class: "card" });
-  manage.apple = h("div", { class: "card" });
-  manage.update = h("div", { class: "card", id: "update-card" });
-  manage.intro = h("div");
-
-  $panel.replaceChildren(
-    h(
-      "div",
-      { class: "panel-inner" },
-      manage.intro,
-      manage.list,
-      h("p", { class: "hint", style: { marginTop: "8px" } }, "每台服务器各自登录、各自保存登录状态。切到别的服务器时页面仍在后台连着，回复完成、需要授权时会弹系统通知。"),
-      h("h2", {}, "本机服务端"),
-      manage.local,
-      h("h2", {}, "额度显示"),
-      manage.quota,
-      h("h2", {}, "设备资源"),
-      manage.metrics,
-      h("h2", {}, "休眠"),
-      manage.sleep,
-      state.apple ? [h("h2", {}, "苹果应用"), manage.apple] : null,
-      h("h2", {}, "更新"),
-      manage.update,
-      h("p", { class: "hint", style: { marginTop: "12px" } }, `Agent Loft 桌面端 ${state.version}`),
-    ),
-  );
-}
-
-function renderManage() {
-  const empty = state.servers.length === 0;
-  manage.intro.replaceChildren(
-    empty
-      ? h(
-          "div",
-          { style: { textAlign: "center", padding: "6vh 0 8px" } },
-          h("h1", {}, "连接你的 agent-loft"),
-          h("p", { class: "muted" }, "填上运行 agent-loft 的机器地址。可以添加多台，在顶栏切换。"),
-          h("button", { class: "btn primary", style: { marginTop: "10px" }, onclick: () => openServerDialog(null) }, "添加服务器"),
-        )
-      : h(
-          "div",
-          { class: "list-head" },
-          h("h2", {}, "服务器"),
-          h("button", { class: "btn", onclick: () => openServerDialog(null) }, "添加服务器"),
-        ),
-  );
-  manage.list.hidden = empty;
-  manage.list.replaceChildren(
-    ...state.servers.map((s) =>
+function buildTab(tab) {
+  manage = {};
+  if (tab === "servers") {
+    manage.head = h("div", { class: "page-head" });
+    manage.list = h("div", { class: "card server-list" });
+    sortable(manage.list, {
+      axis: "y",
+      item: ".server-item",
+      ignore: "button, a, input, select, textarea",
+      onDrop: (id, to) => void call("moveServer", id, to),
+      onEnd: flushRender,
+    });
+    manage.syncLabel = h("div", { class: "section-label" }, "跨服目录同步");
+    manage.sync = h("div", { class: "card" });
+    manage.local = h("div", { class: "card" });
+    $panel.replaceChildren(
       h(
         "div",
-        { class: "server-item", "data-id": s.id },
+        { class: "panel-inner" },
+        manage.head,
+        manage.list,
+        manage.syncLabel,
+        manage.sync,
+        h("div", { class: "section-label" }, "本机服务端"),
+        manage.local,
+      ),
+    );
+    return;
+  }
+
+  if (tab === "menubar") {
+    manage.quota = h("div", { class: "card" });
+    manage.metrics = h("div", { class: "card" });
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner" },
+        h("div", { class: "page-head" }, h("h1", {}, IS_MAC ? "菜单栏" : "托盘与监控")),
+        h("div", { class: "section-label" }, "账号额度"),
+        manage.quota,
+        h("div", { class: "section-label" }, "设备资源"),
+        manage.metrics,
+      ),
+    );
+    return;
+  }
+
+  if (tab === "power") {
+    manage.head = h("div", { class: "page-head" });
+    manage.startup = h("div", { class: "card" });
+    manage.sleep = h("div", { class: "card" });
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner" },
+        manage.head,
+        manage.startup,
+        h("div", { class: "section-label" }, "防休眠"),
+        manage.sleep,
+      ),
+    );
+    return;
+  }
+
+  if (tab === "apple") {
+    manage.apple = h("div");
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner" },
+        h("div", { class: "page-head" }, h("h1", {}, "苹果应用")),
+        manage.apple,
+      ),
+    );
+    return;
+  }
+
+  if (tab === "about") {
+    manage.update = h("div", { class: "card", id: "update-card" });
+    $panel.replaceChildren(
+      h(
+        "div",
+        { class: "panel-inner" },
+        h("div", { class: "page-head" }, h("h1", {}, "更新与关于")),
+        manage.update,
+      ),
+    );
+  }
+}
+
+/** 供 apple.js 等回调兼容触发重绘 */
+function renderManage() {
+  if (state?.mode === "utility" && activeTab !== "usage") renderTab(activeTab);
+}
+
+function renderTab(tab) {
+  if (tab === "servers") {
+    const empty = state.servers.length === 0;
+    manage.head.replaceChildren(
+      h("h1", {}, "服务器"),
+      h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "添加服务器"),
+    );
+    manage.list.hidden = false;
+    if (empty) {
+      manage.list.replaceChildren(
         h(
           "div",
           { class: "row" },
-          serverIcon(s, "mini-avatar"),
+          h("div", { class: "grow muted" }, "暂无服务器，点右上角添加"),
+        ),
+      );
+    } else {
+      manage.list.replaceChildren(
+        ...state.servers.map((s) =>
           h(
             "div",
-            { class: "grow" },
-            h("div", { class: "name" }, s.name),
+            { class: "server-item", "data-id": s.id },
             h(
               "div",
-              { class: "sub" },
-              h("span", { class: `dot ${s.status}`, style: { marginRight: "6px", verticalAlign: "0" } }),
-              [
-                STATUS_TEXT[s.status] ?? s.status,
-                s.url,
-                s.trusted ? "已信任自签证书" : "",
-                s.serviceTokenId ? "Service Token" : "",
-                s.authDomains.length ? `登录域名 ${s.authDomains.join("、")}` : "",
-              ]
-                .filter(Boolean)
-                .join(" · "),
+              { class: "row" },
+              serverIcon(s, "mini-avatar"),
+              h(
+                "div",
+                { class: "grow" },
+                h("div", { class: "name" }, s.name, s.id === state.primaryId ? h("span", { class: "primary-badge" }, "主入口") : null),
+                h(
+                  "div",
+                  { class: "sub" },
+                  h("span", { class: `dot ${s.status}`, style: { marginRight: "6px", verticalAlign: "0" } }),
+                  [
+                    STATUS_TEXT[s.status] ?? s.status,
+                    s.url,
+                    s.trusted ? "已信任证书" : "",
+                    s.serviceTokenId ? "CF Token" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                ),
+                serverVersionLine(s),
+              ),
+              h(
+                "div",
+                { class: "actions" },
+                s.id !== state.primaryId ? h("button", { class: "btn", onclick: () => call("setPrimary", s.id) }, "设为主入口") : null,
+                serverUpgradeButton(s),
+                h("button", { class: "btn", onclick: () => openServerDialog(s) }, "编辑"),
+              ),
             ),
-            serverVersionLine(s),
           ),
+        ),
+      );
+    }
+    renderDirectorySyncCard(manage.syncLabel, manage.sync);
+    renderLocalCard(manage.local);
+    return;
+  }
+
+  if (tab === "menubar") {
+    renderMenubarTab();
+    return;
+  }
+
+  if (tab === "power") {
+    renderPowerTab();
+    return;
+  }
+
+  if (tab === "apple") {
+    renderAppleCard(manage.apple);
+    return;
+  }
+
+  if (tab === "about") {
+    renderUpdateCard(manage.update);
+  }
+}
+
+function renderDirectorySyncCard(labelEl, card) {
+  const remotes = state.servers.filter((s) => s.id !== state.localId);
+  const show = !!state.localId && remotes.length > 0;
+  labelEl.hidden = !show;
+  card.hidden = !show;
+  if (!show) return;
+
+  const ds = state.directorySync ?? { hubId: null, active: false, status: "idle", syncing: false, rawList: [], transposed: null, match: { id: null, source: null } };
+  const hubId = ds.hubId ?? "";
+  const totalCount = ds.transposed ? ds.transposed.list.length + 1 : 0;
+
+  let badge = null;
+  if (hubId) {
+    if (ds.needsLocalPrimary) {
+      badge = h("span", { class: "status-pill warn" }, h("span", { class: "dot login" }), "需以本机为主入口");
+    } else if (ds.syncing) {
+      badge = h("span", { class: "status-pill" }, "同步中…");
+    } else if (ds.status === "synced") {
+      badge = h("span", { class: "status-pill ok" }, h("span", { class: "dot online" }), `已同步 · ${totalCount} 台`);
+    } else if (ds.status === "cached") {
+      badge = h("span", { class: "status-pill warn" }, h("span", { class: "dot login" }), `离线缓存 · ${totalCount} 台`);
+    } else if (ds.status === "login") {
+      badge = h("span", { class: "status-pill warn" }, h("span", { class: "dot login" }), "待登录中心服");
+    } else if (ds.status === "offline") {
+      badge = h("span", { class: "status-pill warn" }, h("span", { class: "dot offline" }), "中心服暂不可达");
+    }
+  }
+
+  const hubSelect = h(
+    "select",
+    {
+      class: "select",
+      "aria-label": "目录同步源",
+      onchange: (e) => void call("setDirectoryHub", e.target.value || null),
+    },
+    h("option", { value: "", selected: !hubId }, "关闭"),
+    ...remotes.map((s) => h("option", { value: s.id, selected: s.id === hubId }, `${s.icon ? `${s.icon} ` : ""}${s.name}`)),
+  );
+
+  const rows = [
+    h(
+      "div",
+      { class: "row" },
+      h(
+        "div",
+        { class: "grow" },
+        h("div", { class: "name sync-title" }, "目录同步源", badge),
+        ds.error && hubId ? h("div", { class: "sub" }, ds.error) : null,
+      ),
+      h(
+        "div",
+        { class: "actions" },
+        hubId && ds.needsLocalPrimary
+          ? h("button", { class: "btn primary", onclick: () => call("setPrimary", state.localId) }, "切回本机主入口")
+          : null,
+        hubSelect,
+        hubId
+          ? h("button", { class: "btn", disabled: ds.syncing, onclick: () => call("refreshDirectory") }, ds.syncing ? "同步中" : "同步")
+          : null,
+      ),
+    ),
+  ];
+
+  if (hubId && ds.transposed) {
+    const localNode = ds.transposed.self;
+    rows.push(
+      h(
+        "div",
+        { class: "row sync-topo-row" },
+        h(
+          "div",
+          { class: "sync-topo" },
           h(
-            "div",
-            { class: "actions" },
-            serverUpgradeButton(s),
-            h("button", { class: "btn", onclick: () => openServerDialog(s) }, "编辑"),
+            "span",
+            { class: "topo-chip local", title: "本机流量 100% 走 127.0.0.1 回环，断网亦可用" },
+            h("span", { class: "dot online" }),
+            `${localNode.icon ? `${localNode.icon} ` : ""}${localNode.name}`,
+            h("span", { class: "topo-meta" }, "127.0.0.1"),
+          ),
+          h("span", { class: "topo-arrow" }, "+"),
+          ...ds.transposed.list.map((item) =>
+            h(
+              "span",
+              { class: "topo-chip", title: item.url },
+              `${item.icon ? `${item.icon} ` : ""}${item.name}`,
+            ),
           ),
         ),
       ),
-    ),
-  );
-  renderPrefs();
-  renderLocalCard(manage.local);
-  renderAppleCard(manage.apple);
-  renderUpdateCard(manage.update);
+    );
+  }
+
+  if (hubId && ds.rawList?.length > 0) {
+    const curVal = ds.match?.source === "manual"
+      ? ds.match.id
+      : ds.match?.source === "none-manual"
+        ? "__none__"
+        : "";
+    const matchedItem = ds.match?.id ? ds.rawList.find((x) => x.id === ds.match.id) : null;
+    const autoLabel = matchedItem && !curVal ? `自动识别：${matchedItem.name}` : "自动识别";
+    const matchSelect = h(
+      "select",
+      {
+        class: "select",
+        "aria-label": "目录中对应本机的条目",
+        onchange: (e) => void call("setDirectoryLocalMatch", e.target.value || null),
+      },
+      h("option", { value: "", selected: !curVal }, autoLabel),
+      ...ds.rawList.map((item) => h("option", { value: item.id, selected: curVal === item.id }, `${item.icon ? `${item.icon} ` : ""}${item.name}`)),
+      h("option", { value: "__none__", selected: curVal === "__none__" }, "本机不在目录中"),
+    );
+    rows.push(
+      h(
+        "div",
+        { class: "row" },
+        h(
+          "div",
+          { class: "grow" },
+          h("div", { class: "name" }, "目录中的本机项"),
+          h("div", { class: "sub" }, matchedItem ? `已替换为 127.0.0.1 直连（绕过 ${matchedItem.url}）` : "若本机在目录中，选中后将自动替换为本机直连"),
+        ),
+        matchSelect,
+      ),
+    );
+  }
+
+  fill(card, ...rows);
 }
 
-/** 「本机有会话在跑时不休眠」：说清楚现在是什么情况 */
-function keepAwakeHint() {
-  if (!state.localId) return `只对${THIS_PC}上的服务端生效。服务器列表里还没有本机，加上之后才会起作用。`;
-  if (state.awake?.reason === "本机有会话在跑") return "本机正有会话在跑，正在阻止系统休眠（屏幕仍可以关）。";
-  return `只对${THIS_PC}上的服务端生效，远程服务器不受影响。会话跑完后恢复正常休眠，屏幕照常可以关。`;
+// ---------- 菜单栏 / 托盘监控 ----------
+
+function miniRingSvg(pct, color = "var(--accent)") {
+  const r = 6;
+  const c = 2 * Math.PI * r;
+  const dash = ((Math.max(4, Math.min(100, pct)) / 100) * c).toFixed(1);
+  const el = h("span", { class: "mb-ring" });
+  el.innerHTML = `<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="${r}" fill="none" stroke="var(--track)" stroke-width="2.2"/><circle cx="8" cy="8" r="${r}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${dash} ${c.toFixed(1)}" transform="rotate(-90 8 8)"/></svg>`;
+  return el;
 }
+
+function menubarPreviewStrip(p) {
+  if (!IS_MAC) return null;
+  const qCount = quotaSelection.expandItems(p.trayItems).length;
+  const mCount = p.trayMetricItems.length;
+  const total = qCount + mCount;
+  const samplePct = p.trayBarMode === "used" ? 32 : 68;
+  const strip = [];
+  if (total === 0) {
+    strip.push(h("span", { class: "mb-ring-empty" }, "默认应用图标"));
+  } else {
+    if (qCount > 0) strip.push(h("span", { class: "mb-ring" }, miniRingSvg(samplePct, "var(--accent)"), `额度 ×${qCount}`));
+    if (mCount > 0) strip.push(h("span", { class: "mb-ring" }, miniRingSvg(42, "var(--accent-2)"), `资源 ×${mCount}`));
+  }
+  return h(
+    "div",
+    { class: "menubar-preview", title: "按住 ⌘ 可拖动菜单栏图标顺序" },
+    h("span", { class: "menubar-preview-label" }, total ? "菜单栏实时预览（⌘ 可拖排）" : "未勾选时显示默认图标"),
+    h("div", { class: "menubar-strip" }, strip),
+  );
+}
+
+function trayPicker(items) {
+  const selected = quotaSelection.expandItems(items);
+  const lines = [["*", "全部（最高）"]];
+  for (const s of state.servers) {
+    if (state.servers.length > 1 || selected.some((key) => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
+  }
+  return h(
+    "div",
+    { class: "row" },
+    h(
+      "div",
+      { class: "grow" },
+      h("div", { class: "name" }, "显示项"),
+      h(
+        "div",
+        { class: "tray-pick" },
+        lines.map(([sid, label]) => {
+          const pool = sid === "*" ? state.servers : state.servers.filter((s) => s.id === sid);
+          return h(
+            "div",
+            { class: "tray-line" },
+            h("span", { class: "tray-label" }, label),
+            h(
+              "div",
+              { class: "pick quota-picks" },
+              quotaSelection.quotaChoices(pool).map((w) => {
+                const key = sid + ":" + w.key;
+                const checked = selected.includes(key);
+                return h(
+                  "label",
+                  {},
+                  h("input", {
+                    type: "checkbox",
+                    checked,
+                    onchange: (e) => {
+                      const next = new Set(quotaSelection.expandItems(state.prefs.trayItems));
+                      if (e.target.checked) next.add(key);
+                      else next.delete(key);
+                      state.prefs.trayItems = [...next];
+                      void call("setPref", "trayItems", state.prefs.trayItems);
+                    },
+                  }),
+                  w.label,
+                );
+              }),
+            ),
+          );
+        }),
+      ),
+    ),
+  );
+}
+
+function metricPicker(items) {
+  const selected = new Set(items);
+  const rows = state.servers.map((s) => {
+    const reason = s.status !== "online"
+      ? STATUS_TEXT[s.status]
+      : s.metricsUnsupported
+        ? "版本不支持"
+        : s.metricsForbidden || !s.isAdmin
+          ? "需管理员"
+          : "";
+    const choices = metricSelection.METRIC_CHOICES.map(({ id, label }) => {
+      const key = s.id + ":" + id;
+      const checked = selected.has(key);
+      return h(
+        "label",
+        { title: reason || `${s.name} · ${label}` },
+        h("input", {
+          type: "checkbox",
+          value: key,
+          checked,
+          disabled: !!reason && !checked,
+          "aria-label": s.name + " · " + label,
+          onchange: (e) => {
+            const next = new Set(state.prefs.trayMetricItems);
+            if (e.target.checked) next.add(key);
+            else next.delete(key);
+            state.prefs.trayMetricItems = [...next];
+            void call("setPref", "trayMetricItems", state.prefs.trayMetricItems);
+          },
+        }),
+        label,
+      );
+    });
+    return h(
+      "div",
+      { class: "tray-line" },
+      h("div", { class: "tray-label", title: s.name }, s.name, reason ? h("span", { class: "sub", style: { marginLeft: "6px" } }, reason) : null),
+      h("div", { class: "pick metric-picks" }, choices),
+    );
+  });
+  return h(
+    "div",
+    { class: "row" },
+    h(
+      "div",
+      { class: "grow" },
+      h("div", { class: "name" }, "监控指标"),
+      rows.length ? h("div", { class: "tray-pick" }, rows) : h("div", { class: "sub", style: { marginTop: "6px" } }, "添加服务器后可选"),
+    ),
+  );
+}
+
+function renderMenubarTab() {
+  const p = state.prefs;
+  const editing = document.activeElement;
+  if ([manage.quota, manage.metrics].some((card) => card?.contains(editing)) && editing?.type === "number") return;
+
+  const quotaInterval = h("input", {
+    class: "num",
+    type: "number",
+    min: 1,
+    max: 1440,
+    value: p.quotaRefreshMin,
+    onchange: (e) => {
+      const v = Number(e.target.value);
+      if (Number.isFinite(v) && v >= 1) void call("setPref", "quotaRefreshMin", v);
+    },
+  });
+
+  fill(
+    manage.quota,
+    menubarPreviewStrip(p),
+    IS_MAC ? trayPicker(p.trayItems) : null,
+    IS_MAC
+      ? h(
+          "div",
+          { class: "row" },
+          h("div", { class: "grow" }, "进度环方向"),
+          h(
+            "div",
+            { class: "pick" },
+            [
+              ["remaining", "剩余比例"],
+              ["used", "已用比例"],
+            ].map(([key, name]) =>
+              h("button", { class: p.trayBarMode === key ? "on" : "", "aria-pressed": String(p.trayBarMode === key), onclick: () => call("setPref", "trayBarMode", key) }, name),
+            ),
+          ),
+        )
+      : null,
+    h("div", { class: "row" }, h("div", { class: "grow" }, "刷新间隔"), h("span", { class: "num-wrap" }, quotaInterval, "分钟")),
+  );
+
+  fill(
+    manage.metrics,
+    IS_MAC ? metricPicker(p.trayMetricItems) : null,
+    h(
+      "div",
+      { class: "row" },
+      h("label", { class: "grow", for: "p-metricsRefreshSec" }, "采样间隔"),
+      h(
+        "span",
+        { class: "num-wrap" },
+        h("input", {
+          id: "p-metricsRefreshSec",
+          class: "num",
+          type: "number",
+          min: 3,
+          max: 300,
+          value: p.metricsRefreshSec,
+          onchange: ({ target }) => {
+            const v = target.valueAsNumber;
+            target.value = Number.isFinite(v) ? Math.max(3, Math.min(300, Math.round(v))) : p.metricsRefreshSec;
+            void call("setPref", "metricsRefreshSec", target.valueAsNumber);
+          },
+        }),
+        "秒",
+      ),
+    ),
+  );
+}
+
+// ---------- 启动与休眠 ----------
 
 const AWAKE_MODES = [
   ["system", "跟随系统"],
@@ -316,28 +732,13 @@ const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 const lengthText = (min) => (min < 60 ? `${min} 分钟` : `${min / 60} 小时`);
 
-function awakeModeHint(p) {
-  const a = state.awake;
-  if (p.awakeMode === "always") return "一直阻止系统闲置休眠，屏幕照常可以关。";
-  if (p.awakeMode === "scheduled") {
-    if (!p.sleepWindows.some((w) => w.enabled && w.days.length)) return "还没有可用的休眠时段，先加一个。";
-    if (a?.waiting) return `已到休眠时段，${a.waiting}。`;
-    if (a?.reason === "休眠时段外") return "现在在休眠时段外，正在阻止系统休眠。";
-    if (a?.lidGuard && !a.lidSudo) return "现在在休眠时段内，但合盖不休眠开着，先到下面授权自动休眠。";
-    return "现在在休眠时段内，系统可以正常休眠。";
-  }
-  if (a?.lidGuard) return "合盖不休眠开着，系统闲置也不会睡。想到点睡可以用「定时休眠」。";
-  return "按系统的节能设置休眠。";
-}
-
-/** 定时休眠的一个时段：开始时间、持续多久、哪几天、启用 / 删除 */
 function sleepWindowRow(w, list) {
   const save = (patch) => call("setPref", "sleepWindows", list.map((x) => (x.id === w.id ? { ...x, ...patch } : x)));
   const end = w.start + w.length;
   return h(
     "div",
     { class: `sleep-window ${w.enabled ? "" : "off"}` },
-    h("input", { type: "checkbox", class: "switch", checked: w.enabled, title: "启用这个时段", onchange: (e) => save({ enabled: e.target.checked }) }),
+    h("input", { type: "checkbox", class: "switch", checked: w.enabled, title: "启用此时段", onchange: (e) => save({ enabled: e.target.checked }) }),
     h("input", {
       type: "time",
       class: "time",
@@ -350,81 +751,110 @@ function sleepWindowRow(w, list) {
     h("span", { class: "sub" }, "起"),
     h(
       "select",
-      { class: "select", onchange: (e) => save({ length: Number(e.target.value) }) },
-      [...new Set([...WINDOW_LENGTHS, w.length])].sort((a, b) => a - b).map((m) => h("option", { value: m, selected: m === w.length }, lengthText(m))),
+      { class: "len", onchange: (e) => save({ length: Number(e.target.value) }) },
+      WINDOW_LENGTHS.map((m) => h("option", { value: m, selected: m === w.length }, lengthText(m))),
     ),
-    h("span", { class: "sub until" }, `到${end >= 24 * 60 ? "次日 " : ""}${hhmm(end % (24 * 60))}`),
-    h("button", { class: "btn del", title: "删除这个时段", onclick: () => call("setPref", "sleepWindows", list.filter((x) => x.id !== w.id)) }, "删除"),
+    h("span", { class: "sub end" }, `至 ${end >= 1440 ? "次日 " : ""}${hhmm(end % 1440)}`),
     h(
       "div",
-      { class: "pick days" },
+      { class: "days" },
       WEEKDAYS.map((name, d) => {
         const on = w.days.includes(d);
-        return h("button", { class: on ? "on" : "", "aria-pressed": String(on), onclick: () => save({ days: on ? w.days.filter((x) => x !== d) : [...w.days, d] }) }, name);
+        return h(
+          "button",
+          {
+            class: on ? "on" : "",
+            "aria-pressed": String(on),
+            onclick: () => save({ days: on ? w.days.filter((x) => x !== d) : [...w.days, d].sort((a, b) => a - b) }),
+          },
+          name,
+        );
       }),
     ),
+    list.length > 1
+      ? h("button", { class: "btn icon-btn", title: "删除时段", onclick: () => call("setPref", "sleepWindows", list.filter((x) => x.id !== w.id)) }, "×")
+      : null,
   );
 }
 
-/** 防休眠这一组设置 */
-function awakePrefs(p, toggle) {
-  const mode = h(
-    "div",
-    { class: "row" },
-    h("div", { class: "grow" }, "防休眠", h("div", { class: "sub" }, awakeModeHint(p))),
+function renderPowerTab() {
+  const p = state.prefs;
+  const a = state.awake;
+  const editing = document.activeElement;
+  if (manage.sleep?.contains(editing) && ["number", "time"].includes(editing?.type)) return;
+
+  const pill = a?.keeping
+    ? h("span", { class: "status-pill ok" }, h("span", { class: "dot online" }), a.reason || "防休眠中")
+    : a?.waiting
+      ? h("span", { class: "status-pill warn" }, h("span", { class: "dot login" }), a.waiting)
+      : h("span", { class: "status-pill" }, "跟随系统");
+
+  manage.head.replaceChildren(h("h1", {}, "启动与休眠"), pill);
+
+  const toggle = (key, label, hint) =>
     h(
       "div",
-      { class: "pick" },
-      AWAKE_MODES.map(([key, name]) => h("button", { class: p.awakeMode === key ? "on" : "", "aria-pressed": String(p.awakeMode === key), onclick: () => call("setPref", "awakeMode", key) }, name)),
-    ),
-  );
+      { class: "row switch-row" },
+      h("label", { for: `p-${key}` }, h("div", {}, label), hint ? h("div", { class: "sub" }, hint) : null),
+      h("input", { id: `p-${key}`, type: "checkbox", class: "switch", checked: p[key], onchange: (e) => call("setPref", key, e.target.checked) }),
+    );
+
+  fill(manage.startup, toggle("openAtLogin", "登录时自动启动", `静默驻留${TRAY_PLACE}`));
+
   const scheduled = IS_MAC && p.awakeMode === "scheduled";
-  const windows = scheduled
-    ? h(
+  const rows = [
+    toggle("keepAwake", "本机有会话运行时阻止休眠", state.localId ? "会话结束后恢复" : "需先连接本机服务端"),
+    h(
+      "div",
+      { class: "row" },
+      h("div", { class: "grow" }, "休眠策略"),
+      h(
+        "div",
+        { class: "pick" },
+        AWAKE_MODES.map(([key, name]) =>
+          h("button", { class: p.awakeMode === key ? "on" : "", "aria-pressed": String(p.awakeMode === key), onclick: () => call("setPref", "awakeMode", key) }, name),
+        ),
+      ),
+    ),
+  ];
+
+  if (scheduled) {
+    rows.push(
+      h(
         "div",
         { class: "row" },
         h(
           "div",
-          { class: "grow" },
-          "休眠时段",
-          h("div", { class: "sub wrap" }, "时段外一直不休眠；进了时段，本机没有会话在跑时让 Mac 睡下去，每个时段只睡一次。"),
-          h("div", { class: "sleep-windows" }, p.sleepWindows.map((w) => sleepWindowRow(w, p.sleepWindows))),
+          { class: "grow sleep-windows" },
+          p.sleepWindows.map((w) => sleepWindowRow(w, p.sleepWindows)),
           p.sleepWindows.length < 10
             ? h(
                 "button",
                 {
                   class: "btn add-window",
-                  onclick: () => call("setPref", "sleepWindows", [...p.sleepWindows, { id: Math.random().toString(36).slice(2, 10), enabled: true, start: 23 * 60, length: 480, days: [0, 1, 2, 3, 4, 5, 6] }]),
+                  onclick: () => call("setPref", "sleepWindows", [...p.sleepWindows, { id: `w${Date.now()}`, start: 60, length: 360, days: [0, 1, 2, 3, 4, 5, 6], enabled: true }]),
                 },
-                "添加时段",
+                "+ 添加时段",
               )
             : null,
         ),
-      )
-    : null;
-  const locked = scheduled ? toggle("sleepRequireLocked", "锁屏后才休眠", "到了休眠时段也要等屏幕锁上才睡，免得正在用电脑时突然睡过去。") : null;
-  const lid = IS_MAC
-    ? h(
+      ),
+      toggle("sleepRequireLocked", "仅锁屏后进入休眠"),
+    );
+  }
+
+  if (IS_MAC) {
+    rows.push(
+      h(
         "div",
         { class: "row switch-row" },
-        h(
-          "label",
-          { for: "p-lidGuard" },
-          h("div", {}, "合盖不休眠"),
-          h(
-            "div",
-            { class: "sub wrap" },
-            state.awake?.lidGuard === null
-              ? "读不到系统的状态。"
-              : "系统级设置（pmset disablesleep），开着时闲置、合盖都不会睡，退出 Agent Loft、重启也一直有效。第一次开关要输管理员密码，之后不用；定时休眠到点会临时关掉它去睡，醒来再打开。",
-          ),
-        ),
+        h("label", { for: "p-lidGuard" }, h("div", {}, "合盖不休眠"), h("div", { class: "sub" }, a?.lidGuard === null ? "无法读取系统状态" : "系统级 pmset 开关")),
         h("input", {
           id: "p-lidGuard",
           type: "checkbox",
           class: "switch",
-          checked: !!state.awake?.lidGuard,
-          disabled: state.awake?.lidGuard === null,
+          checked: !!a?.lidGuard,
+          disabled: a?.lidGuard === null,
           onchange: async (e) => {
             const want = e.target.checked;
             e.target.disabled = true;
@@ -433,19 +863,17 @@ function awakePrefs(p, toggle) {
             } catch (err) {
               alert(errText(err));
             }
-            // 取消授权时状态没变，界面跟着系统实际值回去
-            renderPrefs();
+            renderPowerTab();
           },
         }),
-      )
-    : null;
-  // 老版本打开的合盖不休眠没装免密规则：定时休眠关不掉它，就睡不下去
-  const lidAuth =
-    scheduled && state.awake?.lidGuard && !state.awake.lidSudo
-      ? h(
+      ),
+    );
+    if (scheduled && a?.lidGuard && !a.lidSudo) {
+      rows.push(
+        h(
           "div",
           { class: "row" },
-          h("div", { class: "grow" }, "授权自动休眠", h("div", { class: "sub wrap" }, "合盖不休眠开着时系统睡不了。授权一次（输管理员密码），到了休眠时段就能临时关掉它让 Mac 睡下去，以后开关也不用再输密码。")),
+          h("div", { class: "grow" }, "授权定时休眠免密接管"),
           h(
             "button",
             {
@@ -457,134 +885,16 @@ function awakePrefs(p, toggle) {
                 } catch (err) {
                   alert(errText(err));
                 }
-                renderPrefs();
+                renderPowerTab();
               },
             },
             "授权",
           ),
-        )
-      : null;
-  return [toggle("keepAwake", "本机有会话在跑时不休眠", keepAwakeHint()), mode, windows, locked, lid, lidAuth];
-}
-
-function trayPicker(items) {
-  const selected = quotaSelection.expandItems(items);
-  const lines = [["*", "所有服务器（取最高）"]];
-  for (const s of state.servers) {
-    if (state.servers.length > 1 || selected.some(key => key.startsWith(s.id + ":"))) lines.push([s.id, s.name]);
+        ),
+      );
+    }
   }
-  return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示额度",
-    h("div", { class: "sub" }, "每项独立显示，按住 ⌘ 可拖动位置。额度和设备资源都不选时显示应用图标。"),
-    h("div", { class: "tray-pick" }, lines.map(([sid, label]) => {
-      const pool = sid === "*" ? state.servers : state.servers.filter(s => s.id === sid);
-      return h("div", { class: "tray-line" }, h("span", { class: "tray-label" }, label),
-        h("div", { class: "pick quota-picks" }, quotaSelection.quotaChoices(pool).map(w => {
-          const key = sid + ":" + w.key;
-          const checked = selected.includes(key);
-          return h("label", {}, h("input", { type: "checkbox", checked,
-            onchange: e => {
-              const next = new Set(quotaSelection.expandItems(state.prefs.trayItems));
-              if (e.target.checked) next.add(key);
-              else next.delete(key);
-              state.prefs.trayItems = [...next];
-              void call("setPref", "trayItems", state.prefs.trayItems);
-            } }), w.label);
-        })));
-    }))));
-}
-
-function metricPicker(items) {
-  const selected = new Set(items);
-  const rows = state.servers.map(s => {
-    const reason = s.status !== "online" ? STATUS_TEXT[s.status]
-      : s.metricsUnsupported ? "服务端版本不支持"
-      : s.metricsForbidden || !s.isAdmin ? "需要管理员权限" : "";
-    const choices = metricSelection.METRIC_CHOICES.map(({ id, label }) => {
-      const key = s.id + ":" + id;
-      const checked = selected.has(key);
-      return h("label", {}, h("input", {
-        type: "checkbox", value: key, checked, disabled: !!reason && !checked,
-        "aria-label": s.name + " · " + label,
-        onchange: e => {
-          const next = new Set(state.prefs.trayMetricItems);
-          if (e.target.checked) next.add(key);
-          else next.delete(key);
-          state.prefs.trayMetricItems = [...next];
-          void call("setPref", "trayMetricItems", state.prefs.trayMetricItems);
-        },
-      }), label);
-    });
-    return h("div", { class: "tray-line" },
-      h("div", { class: "tray-label", title: s.name }, s.name, reason ? h("div", { class: "sub" }, reason) : null),
-      h("div", { class: "pick metric-picks" }, choices));
-  });
-  return h("div", { class: "row" }, h("div", { class: "grow" }, "菜单栏显示设备资源",
-    h("div", { class: "hint" }, "每项显示一个独立圆环，实心部分表示已用率。按住 ⌘ 可拖动位置，悬停可查看全部明细。"),
-    rows.length ? h("div", { class: "tray-pick" }, rows) : h("div", { class: "sub" }, "添加服务器后可选择指标。")));
-}
-
-/** 额度条的实心部分表示剩余还是已用 */
-function trayBarMode(mode) {
-  const MODES = [
-    ["remaining", "剩余额度"],
-    ["used", "已用额度"],
-  ];
-  return h(
-    "div",
-    { class: "row" },
-    h("div", { class: "grow" }, "额度条显示", h("div", { class: "sub" }, mode === "used" ? "实心部分是已经用掉的，用得越多越长。" : "实心部分是还能用的，用得越多越短，像电池电量。")),
-    h(
-      "div",
-      { class: "pick" },
-      MODES.map(([key, name]) => h("button", { class: mode === key ? "on" : "", "aria-pressed": String(mode === key), onclick: () => call("setPref", "trayBarMode", key) }, name)),
-    ),
-  );
-}
-
-function renderPrefs() {
-  const p = state.prefs;
-  const toggle = (key, label, hint) =>
-    h(
-      "div",
-      { class: "row switch-row" },
-      h("label", { for: `p-${key}` }, h("div", {}, label), hint ? h("div", { class: "sub" }, hint) : null),
-      h("input", { id: `p-${key}`, type: "checkbox", class: "switch", checked: p[key], onchange: (e) => call("setPref", key, e.target.checked) }),
-    );
-  const interval = h("input", {
-    class: "num",
-    type: "number",
-    min: 1,
-    max: 1440,
-    value: p.quotaRefreshMin,
-    onchange: (e) => {
-      const v = Number(e.target.value);
-      if (Number.isFinite(v) && v >= 1) void call("setPref", "quotaRefreshMin", v);
-    },
-  });
-  // 正在改数字、时间时别重画，不然光标会跳
-  const editing = document.activeElement;
-  if ([manage.quota, manage.metrics, manage.sleep].some(card => card.contains(editing)) && ["number", "time"].includes(editing.type)) return;
-  fill(
-    manage.quota,
-    IS_MAC ? trayPicker(p.trayItems) : null,
-    IS_MAC ? trayBarMode(p.trayBarMode) : null,
-    h("div", { class: "row" }, h("div", { class: "grow" }, "额度刷新间隔（分钟）", h("div", { class: "sub" }, PLATFORM === "linux" ? "跑完一轮时也会刷新。" : `跑完一轮、打开${TRAY_PLACE}面板时也会刷新。`)), interval),
-    toggle("openAtLogin", "登录时自动启动", `启动后只在${TRAY_PLACE}，不弹窗口。`),
-  );
-  fill(manage.metrics,
-    IS_MAC ? metricPicker(p.trayMetricItems) : null,
-    h("div", { class: "row" },
-      h("label", { class: "grow", for: "p-metricsRefreshSec" }, "设备资源刷新间隔（秒）",
-        h("div", { class: "hint" }, IS_MAC ? "3–300 秒。仅在菜单栏显示资源或打开面板时自动刷新。" : "3–300 秒。仅在托盘面板打开时自动刷新。")),
-      h("input", {
-        id: "p-metricsRefreshSec", class: "num", type: "number", min: 3, max: 300, value: p.metricsRefreshSec,
-        onchange: ({ target }) => {
-          const v = target.valueAsNumber;
-          target.value = Number.isFinite(v) ? Math.max(3, Math.min(300, Math.round(v))) : p.metricsRefreshSec;
-          void call("setPref", "metricsRefreshSec", target.valueAsNumber);
-        },
-      })));
-  fill(manage.sleep, awakePrefs(p, toggle));
+  fill(manage.sleep, ...rows);
 }
 
 // ---------- 状态 ----------
@@ -593,13 +903,25 @@ let renderQueued = false;
 
 function render() {
   if (!state) return;
-  // 正在拖着排序：先不重画（会把拖着的元素换掉），拖完再补
   if (sortDragging) {
     renderQueued = true;
     return;
   }
-  renderBar();
+  renderNav();
   renderPanel();
+}
+
+function applyIncomingState(s) {
+  if (!s) return;
+  if (s.panel !== lastStatePanel) {
+    lastStatePanel = s.panel;
+    if (s.mode === "utility") {
+      if (s.panel === "usage") activeTab = "usage";
+      else if (activeTab === "usage") activeTab = "servers";
+    }
+  }
+  state = s;
+  render();
 }
 
 function flushRender() {
@@ -608,18 +930,15 @@ function flushRender() {
   render();
 }
 
-Promise.all([import("../quota-selection.js"), import("../metric-selection.js")]).then(modules => {
+Promise.all([import("../quota-selection.js"), import("../metric-selection.js")]).then((modules) => {
   [quotaSelection, metricSelection] = modules;
-  window.loft.onState((s) => {
-    state = s;
-    render();
-  });
+  window.loft.onState((s) => applyIncomingState(s));
   window.loft.onShow((what) => {
-    if (what === "add") requestAnimationFrame(() => void openServerDialog(null));
-    if (what === "update") requestAnimationFrame(() => document.getElementById("update-card")?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    if (what === "add") {
+      selectTab("servers");
+      requestAnimationFrame(() => void openServerDialog(null));
+    }
+    if (what === "update") selectTab("about");
   });
-  window.loft.state().then((s) => {
-    state = s;
-    render();
-  });
+  window.loft.state().then((s) => applyIncomingState(s));
 });

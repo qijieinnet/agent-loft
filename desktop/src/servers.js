@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import { store } from "./store.js";
 import { canReadMetrics } from "./metric-selection.js";
 import { createPageLoader } from "./page-loader.js";
+import { rewriteEmbedHeaders } from "./cookie-rewrite.js";
+import { normalizeDirectoryPayload, resolveLocalMatch } from "./directory-sync.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PAGE_PRELOAD = path.join(here, "preload-page.cjs");
@@ -34,6 +36,7 @@ const CF_LOGIN_HOST = /(^|\.)cloudflareaccess\.com$/i;
  *   loadFailed?: { code: number, message: string },
  *   connecting?: boolean,
  *   cert?: { fingerprint: string, subject: string, issuer: string, error: string },
+ *   instanceId?: string,
  *   quotas?: any[], quotaAt?: number, quotaFullAt?: number, quotaError?: string,
  *   isAdmin?: boolean, metrics?: object, metricsAt?: number, metricsError?: string,
  *   metricsUnsupported?: boolean, metricsForbidden?: boolean,
@@ -155,19 +158,36 @@ function partitionOf(id) {
  */
 function installCertVerifier(id, ses) {
   ses.setCertificateVerifyProc((req, callback) => {
-    const server = store.server(id);
-    if (req.errorCode !== 0 && server && sameHost(server.url, req.hostname)) {
-      if (server.certFingerprint && server.certFingerprint === req.certificate.fingerprint) return callback(0);
-      rt(id).cert = {
-        fingerprint: req.certificate.fingerprint,
-        subject: req.certificate.subjectName,
-        issuer: req.certificate.issuerName,
-        error: req.verificationResult,
-      };
-      changed();
+    if (req.errorCode !== 0) {
+      // 主入口或已配置在列表里的任意远端服务器，只要已信任指纹即放行（兼容融合模式内嵌远端 iframe）
+      const matched = store.servers().find((s) => sameHost(s.url, req.hostname));
+      if (matched) {
+        if (matched.certFingerprint && matched.certFingerprint === req.certificate.fingerprint) return callback(0);
+        if (matched.id === id) {
+          rt(id).cert = {
+            fingerprint: req.certificate.fingerprint,
+            subject: req.certificate.subjectName,
+            issuer: req.certificate.issuerName,
+            error: req.verificationResult,
+          };
+          changed();
+        }
+      }
     }
     callback(-3);
   });
+}
+
+/** 所有已配置或已同步目录授权的服务器 origin（用于跨站嵌入放行与权限校验） */
+function allowedRemoteOrigins() {
+  const set = new Set();
+  for (const s of store.servers()) set.add(s.url);
+  const hubId = store.prefs().directoryHubId;
+  const cached = hubId ? store.directoryCache(hubId) : null;
+  for (const item of cached?.list ?? []) {
+    if (item?.url) set.add(item.url);
+  }
+  return set;
 }
 
 function sessionFor(id) {
@@ -182,42 +202,63 @@ function sessionFor(id) {
   });
   ses.setUserAgent(plainUserAgent(ses.getUserAgent()));
 
-  // Cloudflare Access 的 Service Token：只给本服务器的请求（页面、接口、WebSocket）带上，
-  // 登录页和外站一概不带
+  // Cloudflare Access 的 Service Token：匹配主入口或列表中任意已配 token 的远端服务器
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    const server = store.server(id);
-    const token = server && store.serviceToken(id);
-    if (token) {
-      try {
-        const url = new URL(details.url);
-        const own = new URL(server.url);
+    try {
+      const url = new URL(details.url);
+      for (const s of store.servers()) {
+        const token = store.serviceToken(s.id);
+        if (!token) continue;
+        const own = new URL(s.url);
         const wsProto = own.protocol === "https:" ? "wss:" : "ws:";
         if (url.host === own.host && (url.protocol === own.protocol || url.protocol === wsProto)) {
           details.requestHeaders["CF-Access-Client-Id"] = token.clientId;
           details.requestHeaders["CF-Access-Client-Secret"] = token.secret;
+          break;
         }
-      } catch {
-        // 地址解析不了：原样放过
       }
+    } catch {
+      // 地址解析不了：原样放过
     }
     callback({ requestHeaders: details.requestHeaders });
   });
 
+  // 融合模式与方案 A+ 响应头适配：
+  // - 主入口放行授权远端 frame-src（开启目录同步时同时允许动态新增的 HTTPS 远端）
+  // - 授权远端自动放行本机主入口嵌入（frame-ancestors / X-Frame-Options）+ 跨站 HTTPS Cookie 升级
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    const own = store.server(id)?.url;
+    const patched = rewriteEmbedHeaders(details.url, own, details.responseHeaders, {
+      allowedRemoteOrigins: allowedRemoteOrigins(),
+      allowDynamicRemoteFrames: !!store.prefs().directoryHubId,
+    });
+    callback(patched ? { responseHeaders: patched } : {});
+  });
+
   installCertVerifier(id, ses);
 
-  const fromServer = (origin) => {
-    const server = store.server(id);
+  const fromKnownServer = (origin) => {
     try {
-      return !!server && new URL(origin).origin === server.url;
+      const o = new URL(origin).origin;
+      return allowedRemoteOrigins().has(o);
     } catch {
       return false;
     }
   };
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-    callback(ALLOWED_PERMISSIONS.has(permission) && fromServer(details.requestingUrl));
+    callback(ALLOWED_PERMISSIONS.has(permission) && fromKnownServer(details.requestingUrl));
   });
-  ses.setPermissionCheckHandler((wc, permission, origin) => ALLOWED_PERMISSIONS.has(permission) && fromServer(origin));
+  ses.setPermissionCheckHandler((wc, permission, origin) => ALLOWED_PERMISSIONS.has(permission) && fromKnownServer(origin));
   return ses;
+}
+
+function isEmbedAuthPopup(url) {
+  try {
+    const u = new URL(url);
+    return (u.protocol === "https:" || u.protocol === "http:") && u.searchParams.has("allow-embed");
+  } catch {
+    return false;
+  }
 }
 
 function openExternal(url) {
@@ -274,8 +315,27 @@ export function viewFor(id) {
     }
   };
   wc.setWindowOpenHandler(({ url }) => {
+    if (isEmbedAuthPopup(url)) {
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: 920,
+          height: 700,
+          title: "授权服务器嵌入",
+          webPreferences: {
+            session: sessionFor(id),
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+          },
+        },
+      };
+    }
     openExternal(url);
     return { action: "deny" };
+  });
+  wc.on("did-create-window", (child) => {
+    child.once("closed", () => servers.emit("auth-popup-closed", id));
   });
   wc.on("will-navigate", (e, url) => {
     if (allowed(url)) return;
@@ -327,6 +387,88 @@ export function viewFor(id) {
   wc.once("destroyed", () => viewOwner.delete(wc.id));
 
   loader.start();
+  return view;
+}
+
+/** 为 ⌘N 新窗口创建独立的页面视图：共享同一服务器的登录 session，各自独立浏览不同会话，关窗即销毁。 */
+export function createExtraView(id) {
+  const server = store.server(id);
+  if (!server) throw new Error("服务器不存在");
+  const view = new WebContentsView({
+    webPreferences: {
+      session: sessionFor(id),
+      preload: PAGE_PRELOAD,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+  const wc = view.webContents;
+  viewOwner.set(wc.id, id);
+  const ownOrigin = (url) => {
+    try {
+      return new URL(url).origin === store.server(id)?.url;
+    } catch {
+      return false;
+    }
+  };
+  let inAuthFlow = false;
+  const allowed = (url) => {
+    if (ownOrigin(url)) return true;
+    try {
+      const u = new URL(url);
+      if (u.protocol !== "https:") return false;
+      return inAuthFlow || isAuthHost(id, u.hostname);
+    } catch {
+      return false;
+    }
+  };
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isEmbedAuthPopup(url)) {
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: 920,
+          height: 700,
+          title: "授权服务器嵌入",
+          webPreferences: {
+            session: sessionFor(id),
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+          },
+        },
+      };
+    }
+    openExternal(url);
+    return { action: "deny" };
+  });
+  wc.on("did-create-window", (child) => {
+    child.once("closed", () => servers.emit("auth-popup-closed", id));
+  });
+  wc.on("will-navigate", (e, url) => {
+    if (allowed(url)) return;
+    e.preventDefault();
+    openExternal(url);
+  });
+  wc.on("will-redirect", (e, url, _inPlace, isMainFrame) => {
+    if (!isMainFrame || allowed(url)) return;
+    e.preventDefault();
+    openExternal(url);
+  });
+  wc.on("did-navigate", (_e, url) => {
+    if (ownOrigin(url)) inAuthFlow = false;
+    else {
+      try {
+        if (isAuthHost(id, new URL(url).hostname)) inAuthFlow = true;
+      } catch {
+        // 忽略
+      }
+    }
+  });
+  wc.once("destroyed", () => viewOwner.delete(wc.id));
+  void wc.loadURL(`${server.url}/`);
   return view;
 }
 
@@ -421,14 +563,12 @@ export async function trustCert(id) {
  * agent-loft 的 /api/* 从不重定向，所以只要发生重定向，就是被前面的网关拦下了。
  * @returns {Promise<{ redirect?: string, status: number, headers: Record<string, string | string[]>, body?: string }>}
  */
-function apiRequest(id, apiPath, timeoutMs, { method = "GET", body } = {}) {
-  const server = store.server(id);
-  if (!server) return Promise.reject(new Error("服务器不存在"));
+function rawRequest(ses, fullUrl, timeoutMs, { method = "GET", body } = {}) {
   return new Promise((resolve, reject) => {
     const req = net.request({
-      url: `${server.url}${apiPath}`,
+      url: fullUrl,
       method,
-      session: sessionFor(id),
+      session: ses,
       useSessionCookies: true,
       redirect: "manual",
       cache: "no-store",
@@ -462,6 +602,12 @@ function apiRequest(id, apiPath, timeoutMs, { method = "GET", body } = {}) {
       req.end();
     }
   });
+}
+
+function apiRequest(id, apiPath, timeoutMs, options = {}) {
+  const server = store.server(id);
+  if (!server) return Promise.reject(new Error("服务器不存在"));
+  return rawRequest(sessionFor(id), `${server.url}${apiPath}`, timeoutMs, options);
 }
 
 /**
@@ -585,9 +731,10 @@ export async function probe(id) {
     if (gate) return gated(id, gate);
     const status = body?.authed ? "online" : body?.needsSetup ? "setup" : "login";
     const isAdmin = status === "online" && body?.user?.role === "admin";
+    const instanceId = typeof body?.instanceId === "string" && body.instanceId ? body.instanceId : undefined;
     const wasOnline = rt(id).status === "online";
     if (status !== "online" && (rt(id).quotaAt || quotaLoading.has(id))) clearQuota(id);
-    patch(id, { status, isAdmin, error: undefined, access: undefined });
+    patch(id, { status, isAdmin, ...(instanceId ? { instanceId } : {}), error: undefined, access: undefined });
     if (status === "online" && (!wasOnline || !rt(id).quotaAt)) void refreshQuota([id]);
     // 服务端版本：上线时、以及每 6 小时看一次有没有新版
     const info = rt(id).server;
@@ -841,4 +988,160 @@ export function clearUnread(id) {
 export function publicState(id) {
   const { view: _view, ...rest } = rt(id);
   return rest;
+}
+
+// ---------- 方案 A+：中心目录同步与本机进程自证 ----------
+
+/** @type {{ syncing: boolean, hubId: string | null, status: "idle" | "synced" | "cached" | "login" | "offline", error: string | null, lastAttemptAt: number }} */
+const dirSync = { syncing: false, hubId: null, status: "idle", error: null, lastAttemptAt: 0 };
+
+export function directorySyncRuntime() {
+  return { ...dirSync };
+}
+
+async function fetchDirectoryFromSession(ses, hubServer) {
+  const res = await rawRequest(ses, `${hubServer.url}/api/servers/directory`, 9000);
+  const gate = gateOf(hubServer.id, res);
+  if (gate) return { gate };
+  if (res.status === 401) return { unauthorized: true };
+  if (res.status >= 200 && res.status < 300) {
+    const body = JSON.parse(res.body ?? "{}");
+    const dir = normalizeDirectoryPayload(body, { hubName: hubServer.name, hubIcon: hubServer.icon });
+    if (dir) return { dir };
+  }
+  // 兼容尚未升级到 v0.2.236 的中心服：降级读取 /api/bootstrap?recent=1 的 servers 字段
+  if (res.status === 404) {
+    const boot = await rawRequest(ses, `${hubServer.url}/api/bootstrap?recent=1`, 12_000);
+    const bootGate = gateOf(hubServer.id, boot);
+    if (bootGate) return { gate: bootGate };
+    if (boot.status === 401) return { unauthorized: true };
+    if (boot.status >= 200 && boot.status < 300) {
+      const parsed = JSON.parse(boot.body ?? "{}");
+      const raw = parsed?.servers ?? { self: { id: "home", name: hubServer.name, icon: hubServer.icon ?? "" }, list: [] };
+      const dir = normalizeDirectoryPayload(raw, { hubName: hubServer.name, hubIcon: hubServer.icon });
+      if (dir) return { dir };
+    }
+    throw new Error(`HTTP ${boot.status}`);
+  }
+  throw new Error(`HTTP ${res.status}`);
+}
+
+/**
+ * 通过一次性随机 nonce 向本机服务端申请自证，并发探测目录里的远端地址：
+ * 哪个远端地址能命中同一个本机进程内存里的 nonce，即 100% 确定它就是本机。
+ */
+async function probeLocalMatch(localId, hubId, list, primaryId) {
+  if (!localId || !list?.length) return null;
+  const localServer = store.server(localId);
+  if (!localServer) return null;
+  let nonce;
+  try {
+    const res = await callApi(localId, "/api/server/self-probe", { method: "POST", timeoutMs: 5000 });
+    nonce = typeof res?.nonce === "string" ? res.nonce : null;
+  } catch {
+    return null;
+  }
+  if (!nonce) return null;
+  const ses = sessionFor(primaryId ?? localId);
+  const hits = await Promise.all(
+    list.map(async (entry) => {
+      try {
+        const res = await rawRequest(ses, `${entry.url}/api/server/self-probe?nonce=${encodeURIComponent(nonce)}`, 4000);
+        if (res.status >= 200 && res.status < 300) {
+          const body = JSON.parse(res.body ?? "{}");
+          if (body?.match === true) return entry.id;
+        }
+      } catch {
+        // 远端不可达或被登录网关拦下：忽略
+      }
+      return null;
+    }),
+  );
+  const matched = hits.find(Boolean) ?? null;
+  if (matched) store.setDirectoryCache(hubId, { probedLocalMatchId: matched });
+  return matched;
+}
+
+let syncJob = null;
+
+/**
+ * 从中心目录源拉取最新服务器目录并持久化缓存；双 session 自动回退（兼容主窗口内直接登录中心服 iframe）。
+ */
+export async function syncDirectory(hubId, { primaryId = null, localId = null } = {}) {
+  const hubServer = hubId ? store.server(hubId) : null;
+  if (!hubServer) {
+    Object.assign(dirSync, { syncing: false, hubId: null, status: "idle", error: null });
+    changed();
+    return null;
+  }
+  if (syncJob && dirSync.hubId === hubId) return syncJob;
+
+  const job = (async () => {
+    Object.assign(dirSync, { syncing: true, hubId, error: null, lastAttemptAt: Date.now() });
+    changed();
+    try {
+      const sessions = [sessionFor(hubId)];
+      if (primaryId && primaryId !== hubId && store.server(primaryId)) {
+        sessions.push(sessionFor(primaryId));
+      }
+      let result = null;
+      let lastErr = null;
+      for (const ses of sessions) {
+        try {
+          const r = await fetchDirectoryFromSession(ses, hubServer);
+          result = r;
+          if (r.dir) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (result?.dir) {
+        const prev = store.directoryCache(hubId);
+        const saved = store.setDirectoryCache(hubId, {
+          hubUrl: hubServer.url,
+          fetchedAt: Date.now(),
+          self: result.dir.self,
+          list: result.dir.list,
+          probedLocalMatchId: prev?.probedLocalMatchId ?? null,
+          manualLocalMatchId: prev?.manualLocalMatchId ?? null,
+        });
+        // 尚未识别本机对应条目时，自动尝试一次性进程自证探针
+        const match = resolveLocalMatch({
+          directory: saved,
+          localServer: localId ? store.server(localId) : null,
+          localInstanceId: localId ? rt(localId).instanceId : null,
+          probedMatchId: saved.probedLocalMatchId,
+          manualLocalMatchId: saved.manualLocalMatchId,
+        });
+        if (!match.id && match.source !== "none-manual" && localId && result.dir.list.length) {
+          await probeLocalMatch(localId, hubId, result.dir.list, primaryId);
+        }
+        Object.assign(dirSync, { syncing: false, status: "synced", error: null });
+        servers.emit("directory-change");
+        changed();
+        return store.directoryCache(hubId);
+      }
+      const hasCache = !!store.directoryCache(hubId)?.fetchedAt;
+      if (result?.unauthorized || result?.gate) {
+        Object.assign(dirSync, {
+          syncing: false,
+          status: hasCache ? "cached" : "login",
+          error: result.gate ? "中心服需完成网关验证" : "请先登录中心服以同步目录",
+        });
+      } else {
+        Object.assign(dirSync, {
+          syncing: false,
+          status: hasCache ? "cached" : "offline",
+          error: lastErr instanceof Error ? lastErr.message : "无法连接中心服",
+        });
+      }
+      changed();
+      return store.directoryCache(hubId);
+    } finally {
+      if (syncJob === job) syncJob = null;
+    }
+  })();
+
+  syncJob = job;
+  return job;
 }

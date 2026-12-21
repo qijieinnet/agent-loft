@@ -20,7 +20,8 @@ import { addScheduled, clearScheduled, removeScheduled } from "../../core/schedu
 import { resolveUploadFile, saveBuffer, sniff, uploadKeyOf } from "../../core/uploads.js";
 import { workspaceReplyPath } from "../../core/workspace-files.js";
 import { mentions, resolveReplyFile } from "../../core/reply-files.js";
-import { cleanServers, shellInfo } from "../../core/servers.js";
+import { cleanServers, SELF_ID, selfName, shellInfo } from "../../core/servers.js";
+import { ensureIdentity } from "../../core/instance-links.js";
 import {
   createUser,
   getUser,
@@ -760,6 +761,32 @@ export function allowedAgentsFor(key: string): string[] {
   return enabled;
 }
 
+// 一次性进程内自证探针：供桌面端验证某个远端 URL（如 CF Tunnel 域名）是否指向本机同一进程，不暴露持久化标识
+const selfProbeNonces = new Map<string, number>();
+const SELF_PROBE_TTL_MS = 30_000;
+function pruneSelfProbes(now = Date.now()) {
+  for (const [k, exp] of selfProbeNonces) if (exp <= now) selfProbeNonces.delete(k);
+}
+function issueSelfProbeNonce(): string {
+  const now = Date.now();
+  pruneSelfProbes(now);
+  while (selfProbeNonces.size >= 16) {
+    const oldest = selfProbeNonces.keys().next().value;
+    if (oldest) selfProbeNonces.delete(oldest);
+    else break;
+  }
+  const nonce = crypto.randomBytes(16).toString("hex");
+  selfProbeNonces.set(nonce, now + SELF_PROBE_TTL_MS);
+  return nonce;
+}
+function matchSelfProbeNonce(nonce: string): boolean {
+  if (!/^[a-f0-9]{32}$/.test(nonce)) return false;
+  const now = Date.now();
+  pruneSelfProbes(now);
+  const exp = selfProbeNonces.get(nonce);
+  return typeof exp === "number" && exp > now;
+}
+
 export async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const method = req.method ?? "GET";
   const p = url.pathname;
@@ -779,13 +806,18 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const user = currentUser(req);
 
   // ----- 无需登录 -----
+  if (p === "/api/server/self-probe" && method === "GET") {
+    const nonce = url.searchParams.get("nonce") ?? "";
+    sendJson(res, 200, { match: matchSelfProbeNonce(nonce) });
+    return;
+  }
   if (p === "/api/me" && method === "GET") {
     sendJson(res, 200, {
       authed: !!user,
       needsSetup: needsSetup(),
       // 不止一个人能登录：登录页要填用户名
       multiUser: listUsers().filter((u) => !u.disabled && !u.botOnly).length > 1,
-      ...(user ? { user: publicMe(user) } : {}),
+      ...(user ? { user: publicMe(user), instanceId: ensureIdentity(user.id) } : {}),
     });
     return;
   }
@@ -838,6 +870,21 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/channels" || p.startsWith("/api/channels/")) return handleBotChannelsApi(req, res, url, user);
   const admin = isAdmin(user);
   const visible = (c: Parameters<typeof canSeeConv>[1]) => canSeeConv(user, c);
+
+  // ----- 桌面端目录同步与本机自证 -----
+  if (p === "/api/servers/directory" && method === "GET") {
+    const cfg = config().servers;
+    const info = shellInfo(cfg, user);
+    sendJson(res, 200, {
+      self: { id: SELF_ID, name: selfName(cfg), icon: cfg.selfIcon, instanceId: ensureIdentity(user.id) },
+      list: info?.list ?? [],
+    });
+    return;
+  }
+  if (p === "/api/server/self-probe" && method === "POST") {
+    sendJson(res, 200, { nonce: issueSelfProbeNonce() });
+    return;
+  }
 
   // ----- 附件预览 / 下载：只给上传目录里的文件 -----
   if (p === "/api/file" && method === "GET") {

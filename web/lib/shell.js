@@ -5,7 +5,11 @@ import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
 import { createFederation } from "./shell-federation.js";
 import { LAST, clearDirectory, saveDirectory } from "./shell-cache.js";
 import { currentPushSub, releaseForeignPushSub } from "./push.js";
-import { desktop, framed, isAdmin, S, ui } from "../state.js";
+import { desktop, desktopFrameless, desktopMac, desktopWebServers, framed, isAdmin, S, ui } from "../state.js";
+
+/** 老版本桌面端（v5 及以前）自己带顶栏切换器，屏蔽 Web 切换器；v6+ 全窗口桌面端由 Web 接管多服务器融合 */
+const desktopBlocksWebServers = !!desktop && !desktopWebServers;
+const hostMacInset = () => desktopFrameless && desktopMac && !document.documentElement.classList.contains("desktop-fullscreen");
 
 // ---------- 多服务器：左上角切换到别的 agent-loft ----------
 //
@@ -109,7 +113,7 @@ function renderSwitcher(el) {
   const isAll = id === ALL;
   const cur = isAll ? { id: ALL, name: "全部" } : SH.servers.find((s) => s.id === id);
   const menu = ui.menu?.anchor?.parentElement === el ? ui.menu : null;
-  el.hidden = !!desktop || !SH.role || SH.servers.length < 2 || !cur;
+  el.hidden = desktopBlocksWebServers || !SH.role || SH.servers.length < 2 || !cur;
   if (el.hidden) {
     if (menu) closeMenu();
     return fill(el);
@@ -473,9 +477,16 @@ function showCurrent() {
 function notifyFramesActive() {
   const stage = activeStageServer();
   const stageOnly = isAllMode();
+  const macInset = hostMacInset();
   for (const f of frames.values()) {
-    if (f.ready) post(f, { t: "active", current: stage, stageOnly });
+    if (f.ready) post(f, { t: "active", current: stage, stageOnly, macInset });
   }
+}
+
+if (desktopFrameless && desktopMac) {
+  document.addEventListener("aim:desktop-fullscreen", () => {
+    if (SH.role === "host") notifyFramesActive();
+  });
 }
 
 /** 外壳上切到哪台（或切到 ALL 融合模式） */
@@ -560,15 +571,63 @@ export function routeToServer(srv, key) {
   return true;
 }
 
+/** 按服务器 URL 定位并打开目标会话（供桌面端托盘点击远端服务器时跳转到 Web 对应实例） */
+export function routeToServerByUrl(url, key) {
+  if (SH.role !== "host" || !url) return false;
+  let origin;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return false;
+  }
+  if (origin === location.origin) {
+    if (isAllMode()) switchStage(HOME, key ? { kind: "open", key } : null);
+    else switchServer(HOME);
+    return true;
+  }
+  const match = SH.servers.find((s) => s.id !== HOME && s.url === origin);
+  return match ? routeToServer(match.id, key) : false;
+}
+
+let baseShellInfo = null;
+let desktopOverride = null;
+
+/** 合并桌面端同步目录与本机服务端自配目录（同步目录优先，以 URL 与 ID 去重） */
+export function mergeShellInfo(base, override) {
+  if (!override?.list?.length) return base ?? null;
+  if (!base?.list?.length) return override;
+  const list = [...override.list];
+  const seenUrls = new Set(list.map((s) => s.url));
+  const seenIds = new Set([HOME, ALL, ...list.map((s) => s.id)]);
+  for (const s of base.list) {
+    if (!s?.url || seenUrls.has(s.url) || seenIds.has(s.id)) continue;
+    seenUrls.add(s.url);
+    seenIds.add(s.id);
+    list.push(s);
+  }
+  return { self: override.self, list };
+}
+
+/** 桌面端推送方案 A+ 同步目录（或传 null 关闭并回退本机自配列表） */
+export function applyDesktopShellInfo(override, want) {
+  desktopOverride = desktopWebServers && override?.list?.length ? override : null;
+  if (S.user) applyShellInfo(baseShellInfo, want, false);
+}
+
 /**
  * 服务端给的列表（bootstrap 的 servers）。启动时、设置里改了之后调；null 就是没有别的服务器了。
  * 首次调用时 want 是想先显示哪台（通知点进来的、上次看的）
  */
-export function applyShellInfo(info, want, cached = false) {
-  if (desktop || framed) return;
+export function applyShellInfo(rawInfo, want, cached = false) {
+  if (desktopBlocksWebServers || framed) return;
+  if (!cached) baseShellInfo = rawInfo ?? null;
+  const info = !cached && desktopOverride && desktopWebServers ? mergeShellInfo(rawInfo, desktopOverride) : rawInfo;
   SH.cached = cached;
   if (!cached && S.user) void saveDirectory(S.user.id, info);
   frameable ??= new Set((info?.list ?? []).map((s) => s.url));
+  if (desktopOverride && desktopWebServers) {
+    for (const s of desktopOverride.list) if (s?.url) frameable.add(s.url);
+  }
   if (SH.push) {
     for (const s of SH.servers) {
       if (s.id === HOME || info?.list.some(next => next.id === s.id && next.url === s.url)) continue;
@@ -643,6 +702,7 @@ export function resetShell() {
   relayRevision++;
   cancelRelays();
   SH.push = null;
+  baseShellInfo = null;
   closeHost();
   frameable = null;
   return clearDirectory();
@@ -655,6 +715,15 @@ export function markHomeOffline() {
   broadcastServers();
 }
 
+const remoteReadySentAt = new Map();
+function notifyDesktopRemoteReady(url) {
+  if (!desktopWebServers || !desktop?.remoteReady || !url) return;
+  const now = Date.now();
+  if (now - (remoteReadySentAt.get(url) ?? 0) < 15_000) return;
+  remoteReadySentAt.set(url, now);
+  desktop.remoteReady(url);
+}
+
 function onGuestMessage(f, m) {
   switch (m.t) {
     case "ready":
@@ -665,10 +734,11 @@ function onGuestMessage(f, m) {
       clearTimeout(f.timer);
       f.insets = m.insets;
       padFrame(f);
-      post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: activeStageServer(), stageOnly: isAllMode(), push: SH.push });
+      post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: activeStageServer(), stageOnly: isAllMode(), macInset: hostMacInset(), push: SH.push });
       for (const msg of f.queue.splice(0)) post(f, msg);
       federation.onGuestReady(f.s.id);
       setFrameState(f);
+      notifyDesktopRemoteReady(f.s.url);
       return;
     case "rendered":
       f.booting = false;
@@ -691,6 +761,18 @@ function onGuestMessage(f, m) {
     case "summary":
       if (m.summary && typeof m.summary === "object") federation.updateSummary(f.s.id, m.summary);
       return;
+    case "notify":
+      if (desktop?.notify && typeof m.title === "string") {
+        desktop.notify({
+          key: typeof m.key === "string" ? m.key : "",
+          server: f.s.id,
+          serverName: f.s.name,
+          title: m.title,
+          body: typeof m.body === "string" ? m.body : "",
+          tag: typeof m.tag === "string" ? m.tag : "",
+        });
+      }
+      return;
     case "open-side":
       if (isAllMode()) emit("aim:open-side");
       return;
@@ -704,6 +786,11 @@ function onGuestMessage(f, m) {
       if (typeof m.to === "string") switchServer(m.to);
       return;
   }
+}
+
+/** 融合模式下：被嵌页面把原生通知请求转发给外壳（由全窗口桌面端外壳统一弹系统通知） */
+export function forwardShellNotify(notice) {
+  if (SH.role === "guest" && SH.hostOrigin && notice) toHost({ t: "notify", ...notice });
 }
 
 /** 融合模式下：被嵌页面（Guest）点击移动端汉堡按钮时，请外壳打开统一侧栏抽屉 */
@@ -937,6 +1024,11 @@ function onHostMessage(origin, m) {
       SH.push = m.push ?? null;
       document.documentElement.classList.add("in-shell");
       document.documentElement.classList.toggle("shell-stage-only", SH.stageOnly);
+      if (typeof m.macInset === "boolean") {
+        document.documentElement.classList.toggle("in-desktop", m.macInset);
+        document.documentElement.classList.toggle("desktop-frameless", m.macInset);
+        document.documentElement.classList.toggle("desktop-mac", m.macInset);
+      }
       toHost({ t: "state", ...local });
       if (latestSummary) toHost({ t: "summary", summary: latestSummary });
       emit("aim:shell-active");
@@ -954,6 +1046,11 @@ function onHostMessage(origin, m) {
       if (typeof m.stageOnly === "boolean") {
         SH.stageOnly = m.stageOnly;
         document.documentElement.classList.toggle("shell-stage-only", SH.stageOnly);
+      }
+      if (typeof m.macInset === "boolean") {
+        document.documentElement.classList.toggle("in-desktop", m.macInset);
+        document.documentElement.classList.toggle("desktop-frameless", m.macInset);
+        document.documentElement.classList.toggle("desktop-mac", m.macInset);
       }
       emit("aim:shell-active");
       return;

@@ -37,6 +37,7 @@ const fedState = (() => {
     const saved = JSON.parse(localStorage.getItem(FED_SIDE_KEY) || "{}");
     return {
       botsFolded: !!saved.botsFolded,
+      foldedBotServers: new Set(Array.isArray(saved.foldedBotServers) ? saved.foldedBotServers : []),
       recentFolded: !!saved.recentFolded,
       onlyActive: !!saved.onlyActive,
       openDirs: new Set(Array.isArray(saved.openDirs) ? saved.openDirs : []),
@@ -51,6 +52,7 @@ const fedState = (() => {
   } catch {
     return {
       botsFolded: false,
+      foldedBotServers: new Set(),
       recentFolded: false,
       onlyActive: false,
       openDirs: new Set(),
@@ -71,6 +73,7 @@ function saveFedState() {
       FED_SIDE_KEY,
       JSON.stringify({
         botsFolded: fedState.botsFolded,
+        foldedBotServers: [...fedState.foldedBotServers],
         recentFolded: fedState.recentFolded,
         onlyActive: fedState.onlyActive,
         openDirs: [...fedState.openDirs],
@@ -215,13 +218,19 @@ export function renderFederatedSidebar({
     );
   }
 
-  // 2. 统一「Bot 与群组」分区
+  // 2. 「Bot 与群组」按服务器分开显示（每台有 Bot/群组的服务器独立成可折叠分组，行内不再重复写设备名）
   const { bots, channels } = mergeBotsAndChannels(entries);
-  if (bots.length || channels.length) {
-    const anyBotAsk = bots.some((b) => b.asking) || channels.some((c) => c.channel.pendingCount > 0);
-    const anyBotBusy = bots.some((b) => b.busy) || channels.some((c) => c.channel.busy);
-    const anyBotUnread = bots.some((b) => b.unread) || channels.some((c) => c.channel.unread);
-    const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
+  const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
+  for (const { server } of entries) {
+    const srvBots = bots.filter((b) => b.server.id === server.id);
+    const srvChannels = channels.filter((c) => c.server.id === server.id);
+    if (!srvBots.length && !srvChannels.length) continue;
+
+    const folded = fedState.foldedBotServers.has(server.id);
+    const anyBotAsk = srvBots.some((b) => b.asking) || srvChannels.some((c) => (c.channel.pendingCount ?? 0) > 0);
+    const anyBotBusy = srvBots.some((b) => b.busy) || srvChannels.some((c) => c.channel.busy);
+    const anyBotUnread = srvBots.some((b) => b.unread) || srvChannels.some((c) => c.channel.unread || (c.channel.unreadCount ?? 0) > 0);
+    const summary = summaryByServer.get(server.id);
 
     nodes.push(
       h(
@@ -231,98 +240,96 @@ export function renderFederatedSidebar({
           "button",
           {
             class: "conv-item proj",
-            "aria-expanded": String(!fedState.botsFolded),
+            title: `Bot 与群组 · ${server.name}`,
+            "aria-expanded": String(!folded),
             onclick: () => {
-              fedState.botsFolded = !fedState.botsFolded;
+              if (fedState.foldedBotServers.has(server.id)) fedState.foldedBotServers.delete(server.id);
+              else fedState.foldedBotServers.add(server.id);
               saveFedState();
               rerender();
             },
           },
           h("span", { class: "title" }, "Bot"),
-          caretEl(fedState.botsFolded),
-          fedState.botsFolded ? statusIndicator({ asking: anyBotAsk, busy: anyBotBusy, unread: anyBotUnread }) : null,
+          serverTag(server),
+          caretEl(folded),
+          folded ? statusIndicator({ asking: anyBotAsk, busy: anyBotBusy, unread: anyBotUnread }) : null,
         ),
       ),
     );
 
-    if (!fedState.botsFolded) {
-      // 合并 Bot 与群组，按最近活跃时间排布
-      const combined = [
-        ...bots.map((item) => ({ kind: "bot", at: item.latestAt, item })),
-        ...channels.map((item) => ({ kind: "channel", at: item.latestAt, item })),
-      ].sort((a, b) => b.at - a.at);
+    if (folded) continue;
 
-      for (const entry of combined) {
-        if (entry.kind === "bot") {
-          const { server, bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
-          const summary = summaryByServer.get(server.id);
-          const primaryKey = bot.defaultConvKey;
-          const active = isTargetActive(server, summary, "conv", primaryKey);
+    const combined = [
+      ...srvBots.map((item) => ({ kind: "bot", at: item.latestAt, item })),
+      ...srvChannels.map((item) => ({ kind: "channel", at: item.latestAt, item })),
+    ].sort((a, b) => b.at - a.at);
+
+    for (const entry of combined) {
+      if (entry.kind === "bot") {
+        const { bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
+        const primaryKey = bot.defaultConvKey;
+        const active = isTargetActive(server, summary, "conv", primaryKey);
+        nodes.push(
+          h(
+            "button",
+            {
+              class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
+              "data-bot-item": bot.id,
+              title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
+              onclick: () => primaryKey && openConvOn(server, primaryKey),
+            },
+            renderBotAvatar(bot, "side"),
+            h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
+            statusIndicator({ asking, busy, unread }),
+          ),
+        );
+        if (bot.isShared && bot.dmConvKey) {
+          const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
+          const dmConv = convByKey.get(bot.dmConvKey);
+          const dmStatus = statusIndicator({
+            asking: askKeys.has(bot.dmConvKey),
+            busy: !!dmConv?.busy,
+            unread: !!(dmConv && (dmConv.resultAt ?? 0) > (reads[bot.dmConvKey] ?? 0)),
+          });
           nodes.push(
             h(
               "button",
               {
-                class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
-                "data-bot-item": bot.id,
-                title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
-                onclick: () => primaryKey && openConvOn(server, primaryKey),
+                class: `conv-item sub bot-sub-row${dmActive ? " active" : ""}`,
+                "data-bot-item": `${bot.id}:dm`,
+                title: `${bot.name}（私聊） · ${server.name}`,
+                onclick: () => openConvOn(server, bot.dmConvKey),
               },
-              renderBotAvatar(bot, "side"),
-              h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
-              serverTag(server),
-              statusIndicator({ asking, busy, unread }),
-            ),
-          );
-          if (bot.isShared && bot.dmConvKey) {
-            const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
-            const dmConv = convByKey.get(bot.dmConvKey);
-            const dmStatus = statusIndicator({
-              asking: askKeys.has(bot.dmConvKey),
-              busy: !!dmConv?.busy,
-              unread: !!(dmConv && (dmConv.resultAt ?? 0) > (reads[bot.dmConvKey] ?? 0)),
-            });
-            nodes.push(
-              h(
-                "button",
-                {
-                  class: `conv-item sub bot-sub-row${dmActive ? " active" : ""}`,
-                  "data-bot-item": `${bot.id}:dm`,
-                  title: `${bot.name}（私聊） · ${server.name}`,
-                  onclick: () => openConvOn(server, bot.dmConvKey),
-                },
-                h("span", { class: "title" }, "私聊"),
-                dmStatus,
-              ),
-            );
-          }
-        } else {
-          const { server, channel: ch } = entry.item;
-          const summary = summaryByServer.get(server.id);
-          const active = isTargetActive(server, summary, "channel", ch.id);
-          nodes.push(
-            h(
-              "button",
-              {
-                class: `conv-item sub ch-side-item${active ? " active" : ""}`,
-                "data-channel-id": ch.id,
-                title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
-                onclick: () => openChannelOn(server, ch.id),
-              },
-              renderChannelBadge(ch, "side"),
-              h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
-              serverTag(server),
-              ch.pendingCount > 0
-                ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
-                : ch.busy
-                  ? h("span", { class: "ch-side-meta" }, h("span", { class: "conv-spin", title: "成员运行中" }))
-                  : ch.unreadCount > 0 && !active
-                    ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
-                    : ch.unread && !active
-                      ? statusIndicator({ asking: false, busy: false, unread: true })
-                      : null,
+              h("span", { class: "title" }, "私聊"),
+              dmStatus,
             ),
           );
         }
+      } else {
+        const { channel: ch } = entry.item;
+        const active = isTargetActive(server, summary, "channel", ch.id);
+        nodes.push(
+          h(
+            "button",
+            {
+              class: `conv-item sub ch-side-item${active ? " active" : ""}`,
+              "data-channel-id": ch.id,
+              title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
+              onclick: () => openChannelOn(server, ch.id),
+            },
+            renderChannelBadge(ch, "side"),
+            h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
+            ch.pendingCount > 0
+              ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
+              : ch.busy
+                ? h("span", { class: "ch-side-meta" }, h("span", { class: "conv-spin", title: "成员运行中" }))
+                : ch.unreadCount > 0 && !active
+                  ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
+                  : ch.unread && !active
+                    ? statusIndicator({ asking: false, busy: false, unread: true })
+                    : null,
+          ),
+        );
       }
     }
   }
@@ -331,7 +338,6 @@ export function renderFederatedSidebar({
   const allRecent = mergeRecentConversations(entries, { onlyActive: false });
   const activeCount = allRecent.filter((r) => r.asking || r.busy || r.unread).length;
   const shownRecent = fedState.onlyActive ? allRecent.filter((r) => r.asking || r.busy || r.unread) : allRecent;
-  const summaryByServer = new Map(entries.map((e) => [e.server.id, e.summary]));
 
   nodes.push(
     h(

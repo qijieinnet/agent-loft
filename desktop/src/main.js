@@ -1,10 +1,9 @@
 // Agent Loft 桌面端（macOS 为主，也打 Windows、Linux 包）。
 //
-// 每个窗口：顶上一条服务器标签栏（本地页面 shell/index.html，macOS 上红绿灯也在这条里），下面整块是
-// 当前服务器自己的 Web 界面。每台服务器的页面常驻后台，WebSocket 一直连着；服务器推来的提醒由页面经
-// preload 转给这里，弹系统通知（桌面端收不到 Web Push）。菜单栏（Windows / Linux 是托盘）另有图标，
-// 鼠标移上去 / 点一下弹出各服务器的额度和待处理（见 tray.js）。
-// Windows / Linux 用系统自己的标题栏，菜单栏默认收起（按 Alt 出来）。
+// 无顶栏全窗口模式：主窗口直接从 y=0 100% 铺满主入口 Web 界面（macOS 使用 hiddenInset 红绿灯，
+// 由 Web 侧在侧栏顶部避让并提供拖动区）；多服务器切换与「全部」融合模式完全由 Web 端承接。
+// 支持 ⌘N / Ctrl+N 新开独立全窗口（共享登录态、各自独立浏览不同会话）；桌面端专属设置与用量汇总
+// 通过系统菜单（⌘, / ⌘⇧U）或托盘菜单以独立原生窗口打开；菜单栏/托盘仍常驻提供各服额度、设备资源与待处理。
 import { app, BaseWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, Notification, powerMonitor, screen, systemPreferences, WebContentsView } from "electron";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -18,6 +17,8 @@ import {
   applyAuth,
   callApi,
   clearUnread,
+  createExtraView,
+  directorySyncRuntime,
   dispose,
   pageOwner,
   pageWantsQuota,
@@ -33,13 +34,13 @@ import {
   servers,
   setPageQuota,
   setPageState,
+  syncDirectory,
   trustCert,
   upgradeServer,
   viewFor,
 } from "./servers.js";
+import { resolveLocalMatch, transposeDirectory } from "./directory-sync.js";
 import { metricTargets } from "./metric-selection.js";
-import { detachedBounds, tabBarHeight, tabIndex, takeTab } from "./tab-layout.js";
-import { createTabDrag } from "./tab-drag.js";
 import {
   bringWindowToFront,
   createFocusCoordinator,
@@ -70,19 +71,20 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const isMac = process.platform === "darwin";
 /** 「这台 Mac」/「这台电脑」 */
 const THIS_PC = isMac ? "这台 Mac" : "这台电脑";
-/** 顶栏的高度，和 shell/shell.css 里的 --bar 一致 */
-const BAR = 40;
 
-// 按最近获得焦点的顺序排列。服务器页面始终由 servers.js 持有，每台只属于一个窗口。
-/** @typedef {{ win: BaseWindow, shellView: WebContentsView, tabs: Set<string>, activeId: string | null,
- * managing: boolean, panel: string, barHeight: number, tabRects: { left: number, right: number }[] }} TabWindow */
-/** @type {TabWindow[]} */
+// 按最近获得焦点的顺序排列。主窗口直接铺满主入口 Web 界面；⌘N 窗口共享登录 session、各自独立浏览。
+/** @typedef {{ win: BaseWindow, shellView: WebContentsView, isPrimary: boolean,
+ * extraView: WebContentsView | null, extraServerId: string | null,
+ * pageView: WebContentsView | null, viewBounds: Electron.Rectangle | null,
+ * showingPage: boolean }} AppWindow */
+/** @type {AppWindow[]} */
 const windows = [];
-const owner = id => windows.find(w => w.tabs.has(id));
-const windowFor = wc => windows.find(w => w.shellView.webContents === wc);
-const serverOrder = () => store.servers().map(s => s.id);
-const visibleTabs = group => group ? serverOrder().filter(id => group.tabs.has(id)) : [];
-const tabDrag = createTabDrag(windows, BAR, moveTab);
+/** 独立原生「桌面端设置 / 用量汇总」窗口（按需创建，关闭即销毁） */
+/** @type {{ win: BaseWindow, shellView: WebContentsView, panel: "manage" | "usage" } | null} */
+let utilityWin = null;
+
+const windowForShell = (wc) => windows.find((w) => w.shellView.webContents === wc);
+const windowForPage = (wc) => windows.find((w) => w.pageView?.webContents === wc || w.extraView?.webContents === wc);
 const focusCoord = createFocusCoordinator({
   getCurrent: () => windows[0] ?? null,
   getTargetWebContents: targetWebContents,
@@ -100,17 +102,123 @@ if (process.platform === "win32") app.setAppUserModelId("com.qijieinnet.agentlof
 
 // ---------- 状态 ----------
 
-function windowState(group) {
+/** 主窗口打开的主入口服务器：优先上次设定的主入口，其次本机，最后列表第一台 */
+function primaryServerId() {
+  const last = store.lastActive();
+  if (last && store.server(last)) return last;
+  const loc = localServerId();
+  if (loc) return loc;
+  return store.servers()[0]?.id ?? null;
+}
+
+function shellWindowState(wc) {
+  if (utilityWin && utilityWin.shellView.webContents === wc) {
+    return {
+      mode: "utility",
+      activeId: primaryServerId(),
+      primaryId: primaryServerId(),
+      managing: true,
+      panel: utilityWin.panel,
+      fullscreen: !utilityWin.win.isDestroyed() && utilityWin.win.isFullScreen(),
+    };
+  }
+  const group = wc ? windowForShell(wc) : windows[0];
   return {
-    activeId: group?.activeId ?? null,
-    managing: group?.managing ?? false,
-    panel: group?.panel ?? "manage",
-    tabIds: visibleTabs(group),
+    mode: "fallback",
+    activeId: primaryServerId(),
+    primaryId: primaryServerId(),
+    managing: false,
+    panel: "manage",
     fullscreen: !!group && !group.win.isDestroyed() && group.win.isFullScreen(),
   };
 }
 
-function snapshot(group = windows[0]) {
+/** 计算当前方案 A+ 跨服目录同步状态与转置后的本机融合目录 */
+function effectiveSyncedDirectory() {
+  const hubId = store.prefs().directoryHubId;
+  const hubServer = hubId ? store.server(hubId) : null;
+  const localId = localServerId();
+  const localServer = localId ? store.server(localId) : null;
+  const primaryId = primaryServerId();
+  const runtime = directorySyncRuntime();
+  if (!hubServer || !localServer || hubId === localId) {
+    return {
+      hubId: null,
+      active: false,
+      needsLocalPrimary: false,
+      status: "idle",
+      syncing: false,
+      error: null,
+      fetchedAt: 0,
+      match: { id: null, source: null },
+      rawList: [],
+      transposed: null,
+    };
+  }
+  const cache = store.directoryCache(hubId);
+  const match = resolveLocalMatch({
+    directory: cache,
+    localServer,
+    localInstanceId: rt(localId).instanceId,
+    probedMatchId: cache?.probedLocalMatchId ?? null,
+    manualLocalMatchId: cache?.manualLocalMatchId ?? null,
+  });
+  const active = primaryId === localId;
+  const transposed = transposeDirectory({
+    localServer,
+    hubServer,
+    directory: cache,
+    localMatchId: match.id,
+  });
+  const status = runtime.hubId === hubId && runtime.status !== "idle"
+    ? runtime.status
+    : cache?.fetchedAt
+      ? "cached"
+      : "idle";
+  return {
+    hubId,
+    hubName: hubServer.name,
+    active,
+    needsLocalPrimary: !active,
+    status,
+    syncing: runtime.hubId === hubId && runtime.syncing,
+    error: runtime.hubId === hubId ? runtime.error : null,
+    fetchedAt: cache?.fetchedAt ?? 0,
+    match,
+    rawList: cache?.list ?? [],
+    transposed,
+  };
+}
+
+function directoryPayloadForPage() {
+  const info = effectiveSyncedDirectory();
+  if (info.active && info.transposed) {
+    return { mode: "synced", servers: info.transposed };
+  }
+  return { mode: "none", servers: null };
+}
+
+function pushDirectoryToWindows() {
+  const pid = primaryServerId();
+  if (!pid) return;
+  const payload = directoryPayloadForPage();
+  const mainWc = rt(pid).view?.webContents;
+  if (mainWc && !mainWc.isDestroyed()) mainWc.send("page:servers", payload);
+  for (const group of windows) {
+    if (group.extraServerId !== pid) continue;
+    const wc = group.extraView?.webContents;
+    if (wc && !wc.isDestroyed()) wc.send("page:servers", payload);
+  }
+}
+
+function triggerDirectorySync() {
+  const hubId = store.prefs().directoryHubId;
+  const localId = localServerId();
+  if (!hubId || !localId || hubId === localId || !store.server(hubId)) return;
+  void syncDirectory(hubId, { primaryId: primaryServerId(), localId });
+}
+
+function snapshot(wc = null) {
   return {
     servers: store.servers().map((s) => ({
       id: s.id,
@@ -123,11 +231,12 @@ function snapshot(group = windows[0]) {
       serviceTokenId: s.serviceToken?.clientId ?? null,
       ...publicState(s.id),
     })),
-    ...windowState(group),
+    ...shellWindowState(wc),
     prefs: store.prefs(),
     version: app.getVersion(),
     onboarded: store.onboarded(),
     localId: localServerId(),
+    directorySync: effectiveSyncedDirectory(),
     system: systemState(),
     awake: awake?.state() ?? null,
     apple: apple?.state() ?? null,
@@ -159,18 +268,31 @@ function followLocalPort() {
   } catch {
     return; // 新地址已经在列表里了
   }
-  dispose(server.id);
-  viewFor(server.id);
+  disposePrimaryAndReload(server.id);
+}
+
+function disposePrimaryAndReload(id) {
+  dispose(id);
+  for (const group of windows) {
+    if (group.extraServerId === id && group.extraView) {
+      if (!group.extraView.webContents.isDestroyed()) group.extraView.webContents.close();
+      group.extraView = null;
+      group.extraServerId = null;
+    }
+  }
+  if (store.server(id)) {
+    viewFor(id);
+    void probe(id);
+  }
   broadcast();
-  void probe(server.id);
 }
 
 /** 本机服务端还不在列表里就加上，叫「本机」 */
-function ensureLocalServer(group) {
+function ensureLocalServer() {
   const existing = localServerId();
   if (existing) return existing;
   const server = store.addServer("本机", localUrl(), "💻");
-  (windows.includes(group) ? group : windows[0]).tabs.add(server.id);
+  if (!store.lastActive()) store.setLastActive(server.id);
   viewFor(server.id);
   broadcast();
   return server.id;
@@ -178,10 +300,6 @@ function ensureLocalServer(group) {
 
 // ---------- 防休眠（见 awake.js） ----------
 
-/**
- * 本机服务端有会话在跑、或在等授权 / 回答。只看本机那一项：远程服务器在别的机器上跑，这台睡不睡和它无关。
- * 会话状态来自本机页面经 preload 报上来的 busy / pending，页面连不上（不在线）时不算。
- */
 function localSessionActive() {
   const id = localServerId();
   const r = id ? rt(id) : null;
@@ -200,27 +318,31 @@ function updateTray(state) {
 
 function broadcast() {
   awake?.evaluate();
-  const state = snapshot();
+  const base = snapshot();
   for (const group of windows) {
     const wc = group.shellView.webContents;
-    if (!wc.isDestroyed()) wc.send("shell:state", { ...state, ...windowState(group) });
+    if (!wc.isDestroyed()) wc.send("shell:state", { ...base, ...shellWindowState(wc) });
     layout(group);
   }
-  for (const wc of [popoverWebContents(), detailPopoverWebContents()]) {
-    if (wc && !wc.isDestroyed()) wc.send("shell:state", state);
+  if (utilityWin && !utilityWin.shellView.webContents.isDestroyed()) {
+    const uwc = utilityWin.shellView.webContents;
+    uwc.send("shell:state", { ...base, ...shellWindowState(uwc) });
   }
-  const unread = state.servers.reduce((n, s) => n + s.unread, 0);
+  for (const wc of [popoverWebContents(), detailPopoverWebContents()]) {
+    if (wc && !wc.isDestroyed()) wc.send("shell:state", base);
+  }
+  const unread = base.servers.reduce((n, s) => n + s.unread, 0);
   if (isMac) app.dock?.setBadge(unread ? String(unread) : "");
-  // Linux 上部分桌面（Unity、KDE）的启动器认这个；其他平台没有角标，托盘提示里带上数字
   else if (process.platform === "linux") app.setBadgeCount(unread);
   setTrayUnread(unread);
-  updateTray(state);
-  scheduleMetrics(state.servers);
+  updateTray(base);
+  scheduleMetrics(base.servers);
   rebuildMenu();
 }
 
 servers.on("change", broadcast);
-// 高频采样不重排主窗口，也不重建设置页。
+servers.on("directory-change", pushDirectoryToWindows);
+servers.on("auth-popup-closed", () => triggerDirectorySync());
 servers.on("metrics", () => {
   const state = snapshot();
   updateTray(state);
@@ -232,8 +354,6 @@ servers.on("metrics", () => {
 system.on("change", broadcast);
 system.on("show-update", () => showManage("update"));
 
-// 原本在线的服务器要重新过网关验证（Cloudflare Access 会话过期）：后台页面收不到任何
-// 消息了，得提醒一声
 servers.on("access-expired", (id) => {
   const server = store.server(id);
   if (!server || !Notification.isSupported()) return;
@@ -248,17 +368,16 @@ servers.on("access-expired", (id) => {
   note.on("close", () => liveNotices.get(tag) === note && liveNotices.delete(tag));
   liveNotices.set(tag, note);
   note.show();
-  if (!lookingAt(id)) addUnread(id);
+  if (!lookingAtPrimary()) addUnread(id);
 });
 
-// ---------- 窗口 ----------
+// ---------- 主窗口（无顶栏全窗口 Web）与 ⌘N 多窗口 ----------
 
-function lookingAt(id) {
-  const group = owner(id);
-  return group?.activeId === id && !group.managing && group.win.isFocused();
+function lookingAtPrimary() {
+  const front = windows[0];
+  return !!front && !front.win.isDestroyed() && front.showingPage && front.win.isFocused();
 }
 
-// 程序主动打开窗口时，系统的 focus 事件可能晚于菜单刷新；focus 事件里延迟合并菜单重建，避免在 macOS 焦点切换中同步重刷 NSMenu。
 function makeCurrent(group, { deferMenu = false } = {}) {
   const index = windows.indexOf(group);
   if (index <= 0) return;
@@ -268,7 +387,14 @@ function makeCurrent(group, { deferMenu = false } = {}) {
   else rebuildMenu();
 }
 
-function createWindow(ids, activeId, bounds) {
+function sendFullscreen(group) {
+  if (!group || group.win.isDestroyed()) return;
+  const fs = group.win.isFullScreen();
+  const wc = group.pageView?.webContents;
+  if (wc && !wc.isDestroyed()) wc.send("page:fullscreen", fs);
+}
+
+function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   const saved = bounds ?? store.bounds();
   const win = new BaseWindow({
     width: saved?.width ?? 1280,
@@ -281,16 +407,14 @@ function createWindow(ids, activeId, bounds) {
     ...(isMac
       ? {
           titleBarStyle: "hiddenInset",
-          // 红绿灯竖直居中在顶栏里（按钮约 14px 高）
-          trafficLightPosition: { x: 14, y: (BAR - 14) / 2 },
+          // 红绿灯竖直居中在 Web 侧栏顶部 38px 安全区里（按钮约 14px 高）
+          trafficLightPosition: { x: 14, y: 12 },
           vibrancy: "sidebar",
           backgroundColor: "#00000000",
         }
       : {
-          // 系统标题栏；菜单栏收起，按 Alt 出来。底色和顶栏（shell.css 里的 --bg-2）一致，免得打开时闪白
           autoHideMenuBar: true,
-          backgroundColor: nativeTheme.shouldUseDarkColors ? "#2c2c2e" : "#f5f5f7",
-          // Windows 用 exe 自带的图标；Linux 窗口图标要自己给
+          backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#ffffff",
           ...(process.platform === "linux" ? { icon: path.join(here, "../assets/icon.png") } : {}),
         }),
   });
@@ -304,75 +428,104 @@ function createWindow(ids, activeId, bounds) {
       transparent: true,
     },
   });
+  /** @type {AppWindow} */
   const group = {
-    win, shellView, tabs: new Set(ids), activeId, barHeight: BAR, tabRects: [],
-    managing: !activeId || !store.onboarded(), panel: "manage",
-    shellBounds: null, pageView: null, pageBounds: null,
+    win,
+    shellView,
+    isPrimary,
+    extraView: null,
+    extraServerId: null,
+    pageView: null,
+    viewBounds: null,
+    showingPage: false,
   };
   windows.push(group);
-  // 本地页面共用 file: 源，缩放只应影响当前窗口，不应连带改变别的标签栏和托盘面板。
   shellView.webContents.setZoomMode("isolated");
   shellView.setBackgroundColor("#00000000");
-  win.contentView.addChildView(shellView);
-  shellView.webContents.once("did-finish-load", () => {
-    if (!win.isDestroyed() && (bounds || !openedAtLogin())) {
+  void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "fallback" } });
+
+  const showWhenReady = () => {
+    if (!win.isDestroyed() && (bounds || !isPrimary || !openedAtLogin())) {
       makeCurrent(group);
+      layout(group);
       win.show();
     }
-  });
-  void shellView.webContents.loadFile(path.join(here, "shell/index.html"));
+  };
+  shellView.webContents.once("did-finish-load", showWhenReady);
 
   win.on("resize", () => layout(group));
-  for (const ev of ["enter-full-screen", "leave-full-screen"]) win.on(ev, broadcast);
+  for (const ev of ["enter-full-screen", "leave-full-screen"]) {
+    win.on(ev, () => {
+      sendFullscreen(group);
+      broadcast();
+    });
+  }
   for (const ev of ["resized", "moved"]) win.on(ev, () => saveBounds(group));
   win.on("focus", () => {
     makeCurrent(group, { deferMenu: true });
-    if (group.managing && group.panel === "manage") void apple?.refresh();
-    if (group.activeId && !group.managing) {
-      clearUnread(group.activeId);
+    if (group.showingPage) {
+      const pid = primaryServerId();
+      if (pid) clearUnread(pid);
       focusCoord.schedulePageFocus(group);
     }
   });
-  win.on("blur", () => {
-    tabDrag.cancel(group);
-    focusCoord.cancel(group);
-  });
+  win.on("blur", () => focusCoord.cancel(group));
   for (const ev of ["minimize", "hide"]) {
     win.on(ev, () => {
-      tabDrag.cancel(group);
       focusCoord.cancel(group);
       if (demoteWindow(windows, group)) focusCoord.scheduleMenuSync();
     });
   }
-  shellView.webContents.on("did-start-loading", () => tabDrag.cancel(group));
-  shellView.webContents.on("render-process-gone", () => tabDrag.cancel(group));
   win.on("close", (e) => {
     if (quitting) return;
-    tabDrag.cancel(group);
     focusCoord.cancel(group);
-    // 最后一个窗口沿用关闭到托盘。关掉其他窗口时把其标签归还给最近使用的窗口。
+    // 最后一个主窗口关闭时隐藏到托盘，保持后台通知连接不断
     if (windows.length === 1) {
       e.preventDefault();
       win.hide();
     }
   });
   win.on("closed", () => {
-    tabDrag.cancel(group);
     focusCoord.cancel(group);
     const index = windows.indexOf(group);
     if (index >= 0) windows.splice(index, 1);
     if (!shellView.webContents.isDestroyed()) shellView.webContents.close();
-    if (!quitting && windows.length && group.tabs.size) {
-      for (const id of group.tabs) windows[0].tabs.add(id);
-      broadcast();
+    if (group.extraView && !group.extraView.webContents.isDestroyed()) {
+      group.extraView.webContents.close();
+      group.extraView = null;
     }
+    // 若主窗口被关且仍有其他窗口，将队首窗口提升为持久化主窗口
+    if (!quitting && group.isPrimary && windows.length && !windows.some((w) => w.isPrimary)) {
+      windows[0].isPrimary = true;
+      layout(windows[0]);
+    }
+    rebuildMenu();
   });
+  layout(group);
+  return group;
+}
+
+/** ⌘N / Ctrl+N 新开独立全窗口（共享登录态，独立浏览不同会话） */
+function openNewWindow() {
+  const pid = primaryServerId();
+  if (!store.onboarded() || !pid) return showMain();
+  const base = windows[0]?.win && !windows[0].win.isDestroyed() ? windows[0].win.getNormalBounds() : store.bounds();
+  let bounds;
+  if (base) {
+    const area = screen.getDisplayMatching(base).workArea;
+    const width = Math.min(base.width, area.width);
+    const height = Math.min(base.height, area.height);
+    const x = Math.min(Math.max(area.x, base.x + 28), area.x + Math.max(0, area.width - width));
+    const y = Math.min(Math.max(area.y, base.y + 28), area.y + Math.max(0, area.height - height));
+    bounds = { x, y, width, height };
+  }
+  const group = createWindow({ isPrimary: windows.length === 0, bounds });
+  broadcast();
   return group;
 }
 
 let boundsTimer = null;
 function saveBounds(group) {
-  // 只记单窗口位置，独立窗口的临时位置不影响下次启动。
   if (windows.length !== 1) return;
   clearTimeout(boundsTimer);
   boundsTimer = setTimeout(() => {
@@ -381,43 +534,50 @@ function saveBounds(group) {
   }, 500);
 }
 
-/** 顶栏下面挂当前服务器的页面；管理面板、连不上时只显示桌面端自己的内容 */
+/** 全窗口布局：正常在线时 Web 视图从 y=0 占满 100%，仅在引导或离线故障时显示本地兜底页 */
 function layout(group) {
-  const { win, shellView, activeId, managing } = group;
+  const { win, shellView } = group;
   if (win.isDestroyed() || shellView.webContents.isDestroyed()) return;
-  group.barHeight = tabBarHeight(BAR, shellView.webContents.getZoomFactor());
   const { width, height } = win.getContentBounds();
-  const title = windows.length > 1 && !managing ? store.server(activeId)?.name : null;
-  const caption = title ? title + " · Agent Loft" : "Agent Loft";
-  if (win.getTitle() !== caption) win.setTitle(caption);
-  const shellBounds = { x: 0, y: 0, width, height };
-  if (!sameBounds(group.shellBounds, shellBounds)) {
-    group.shellBounds = shellBounds;
-    shellView.setBounds(shellBounds);
-  }
-  const want = !managing && activeId && store.server(activeId) && !rt(activeId).loadFailed && !rt(activeId).connecting ? viewFor(activeId) : null;
-  for (const child of win.contentView.children) {
-    if (child !== shellView && child !== want) win.contentView.removeChildView(child);
-  }
-  if (want) {
-    const added = !win.contentView.children.includes(want);
-    if (added) win.contentView.addChildView(want);
-    const y = group.barHeight;
-    const pageBounds = { x: 0, y, width, height: Math.max(0, height - y) };
-    if (added || group.pageView !== want || !sameBounds(group.pageBounds, pageBounds)) {
-      group.pageView = want;
-      group.pageBounds = pageBounds;
-      want.setBounds(pageBounds);
+  const fullBounds = { x: 0, y: 0, width, height };
+  const pid = primaryServerId();
+  const server = pid ? store.server(pid) : null;
+  const r = pid ? rt(pid) : null;
+  const canShowPage = store.onboarded() && !!server && !r?.loadFailed && !r?.connecting;
+
+  let want = null;
+  if (canShowPage) {
+    if (group.isPrimary) {
+      want = viewFor(pid);
+    } else {
+      if (group.extraServerId !== pid || !group.extraView || group.extraView.webContents.isDestroyed()) {
+        if (group.extraView && !group.extraView.webContents.isDestroyed()) group.extraView.webContents.close();
+        group.extraView = createExtraView(pid);
+        group.extraServerId = pid;
+      }
+      want = group.extraView;
     }
-  } else {
-    group.pageView = null;
-    group.pageBounds = null;
+  }
+
+  const activeView = want ?? shellView;
+  for (const child of win.contentView.children) {
+    if (child !== activeView) win.contentView.removeChildView(child);
+  }
+  const added = !win.contentView.children.includes(activeView);
+  if (added) win.contentView.addChildView(activeView);
+
+  if (added || group.showingPage !== !!want || group.pageView !== want || !sameBounds(group.viewBounds, fullBounds)) {
+    group.viewBounds = fullBounds;
+    group.pageView = want;
+    group.showingPage = !!want;
+    activeView.setBounds(fullBounds);
+    if (want) sendFullscreen(group);
   }
 }
 
-function targetWebContents({ win, shellView, activeId, managing }) {
-  const page = activeId && !managing && rt(activeId).view;
-  const view = page && win.contentView.children.includes(page) ? page : shellView;
+function targetWebContents(group) {
+  if (!group) return null;
+  const view = group.showingPage && group.pageView ? group.pageView : group.shellView;
   return view?.webContents ?? null;
 }
 
@@ -433,106 +593,111 @@ function showWindow(group) {
 }
 
 function showMain() {
-  const target = windows.find(isUsableWindow) ?? windows[0];
+  const target = windows.find(isUsableWindow) ?? windows[0] ?? createWindow({ isPrimary: true });
   if (target) showWindow(target);
 }
 
-function select(id, group = windows[0]) {
-  if (id) group = owner(id);
-  if (!group) return;
-  group.activeId = id;
-  group.managing = !id;
-  if (id) {
-    store.setLastActive(id);
-    clearUnread(id);
-    if (rt(id).status !== "online") void probe(id);
+// ---------- 独立原生「桌面端设置 / 用量汇总」窗口 ----------
+
+function openUtilityWindow(panel = "manage", showWhat = null) {
+  hidePopover();
+  const title = panel === "usage" ? "用量汇总 · Agent Loft" : "设置 · Agent Loft";
+  if (utilityWin && !utilityWin.win.isDestroyed()) {
+    utilityWin.panel = panel;
+    utilityWin.win.setTitle(title);
+    broadcast();
+    if (showWhat) utilityWin.shellView.webContents.send("shell:show", showWhat);
+    bringWindowToFront(utilityWin.win, {
+      isMac,
+      appHidden: isMac ? () => app.isHidden() : undefined,
+      appShow: isMac ? () => app.show() : undefined,
+    });
+    return utilityWin;
   }
-  broadcast();
-  if (!group.win.isFocused()) {
-    showWindow(group);
-    focusCoord.schedulePageFocus(group);
-  } else {
-    focusCoord.schedulePageFocus(group, { immediate: true });
-  }
+
+  const win = new BaseWindow({
+    width: 900,
+    height: 640,
+    minWidth: 720,
+    minHeight: 500,
+    show: false,
+    title,
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 16, y: 16 },
+          vibrancy: "sidebar",
+          backgroundColor: "#00000000",
+        }
+      : {
+          autoHideMenuBar: true,
+          backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#f5f5f7",
+          ...(process.platform === "linux" ? { icon: path.join(here, "../assets/icon.png") } : {}),
+        }),
+  });
+  const shellView = new WebContentsView({
+    webPreferences: {
+      preload: path.join(here, "preload-shell.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      transparent: true,
+    },
+  });
+  shellView.webContents.setZoomMode("isolated");
+  shellView.setBackgroundColor("#00000000");
+  win.contentView.addChildView(shellView);
+  const fit = () => {
+    if (win.isDestroyed() || shellView.webContents.isDestroyed()) return;
+    const { width, height } = win.getContentBounds();
+    shellView.setBounds({ x: 0, y: 0, width, height });
+  };
+  win.on("resize", fit);
+  for (const ev of ["enter-full-screen", "leave-full-screen"]) win.on(ev, broadcast);
+  win.on("focus", () => {
+    if (utilityWin?.panel === "manage") void apple?.refresh();
+  });
+  win.on("closed", () => {
+    if (!shellView.webContents.isDestroyed()) shellView.webContents.close();
+    utilityWin = null;
+    rebuildMenu();
+  });
+
+  utilityWin = { win, shellView, panel };
+  fit();
+  shellView.webContents.once("did-finish-load", () => {
+    if (win.isDestroyed()) return;
+    fit();
+    broadcast();
+    if (showWhat) shellView.webContents.send("shell:show", showWhat);
+    win.show();
+    win.focus();
+  });
+  void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "utility" } });
+  return utilityWin;
 }
 
-function showManage(what = "manage", group = windows[0]) {
-  showWindow(group);
-  group.managing = true;
-  group.panel = "manage";
-  broadcast();
-  group.shellView.webContents.send("shell:show", what);
+function showManage(what = "manage") {
+  return openUtilityWindow("manage", what === "manage" ? null : what);
 }
 
-function showUsage(group = windows[0]) {
-  showWindow(group);
-  group.managing = true;
-  group.panel = "usage";
-  broadcast();
+function showUsage() {
+  return openUtilityWindow("usage");
 }
 
-/** 在当前窗口排序、拖到另一个窗口或拖出新窗口。只移动视图，保持页面和连接。 */
-function moveTab(source, id, target, slot, point) {
-  if (!windows.includes(source) || !source.tabs.has(id) || !store.server(id)) return;
-  if (target && !windows.includes(target)) return;
-  const order = serverOrder();
-  if (target) {
-    const to = tabIndex(order, target.tabs, id, slot);
-    if (to < 0) return;
-    store.moveServer(id, to);
-    if (target === source) return broadcast();
-  } else {
-    const size = source.win.getNormalBounds();
-    const area = screen.getDisplayNearestPoint(point).workArea;
-    if (source.tabs.size === 1) {
-      if (!source.win.isFullScreen() && !source.win.isMaximized()) {
-        const { x, y } = detachedBounds(point, size, area);
-        source.win.setPosition(x, y);
-      }
-      return;
-    }
-    // 在小屏幕上也给原窗口留出一条可拖回的标签栏。
-    const bounds = detachedBounds(point, size, area, source.win.getContentBounds());
-    target = createWindow([], id, bounds);
-  }
-  takeTab(source, order, id);
-  target.tabs.add(id);
-  // 先摘下旧窗口里的页面，再挂到新窗口，避免视图同时属于两个父级。
-  layout(source);
-  target.activeId = id;
-  target.managing = false;
-  if (!source.tabs.size) source.win.destroy();
+function selectPrimary(id) {
+  if (!id || !store.server(id)) return;
   store.setLastActive(id);
   clearUnread(id);
+  if (rt(id).status !== "online") void probe(id);
+  viewFor(id);
+  pushDirectoryToWindows();
+  triggerDirectorySync();
   broadcast();
-  if (target.win.isVisible() || target.win.isMinimized()) {
-    showWindow(target);
-    focusCoord.schedulePageFocus(target);
-  }
+  showMain();
 }
 
-function tabMenu(group, id) {
-  if (!group.tabs.has(id)) return;
-  const { x, y } = group.win.getContentBounds();
-  const items = [{
-    label: "移到新窗口", enabled: group.tabs.size > 1,
-    click: () => moveTab(group, id, null, 0, { x: x + 168, y: y + 76 }),
-  }];
-  for (const target of windows) {
-    if (target === group) continue;
-    const name = store.server(target.activeId)?.name ?? "Agent Loft";
-    items.push({
-      label: "移到窗口「" + name + "」",
-      click: () => moveTab(group, id, target, target.tabs.size),
-    });
-  }
-  Menu.buildFromTemplate(items).popup({ window: group.win });
-}
-
-/**
- * 所有服务器某段时间的用量（和网页设置 →「用量」同一个接口，含各服务器本机直接使用的桌面端 / CLI）。
- * 不在线的不去问，连同出错的一起带上原因，界面上注明哪几台没算进去
- */
+/** 所有服务器某段时间的用量 */
 async function usageOfAll(from, to) {
   const day = /^\d{4}-\d{2}-\d{2}$/;
   if (!day.test(String(from)) || !day.test(String(to))) throw new Error("日期格式不对");
@@ -544,7 +709,6 @@ async function usageOfAll(from, to) {
         const data = await callApi(s.id, `/api/usage?from=${from}&to=${to}`, { timeoutMs: 20_000 });
         return { id: s.id, rows: Array.isArray(data?.rows) ? data.rows : [], users: data?.users ?? {}, admin: !!data?.admin, localUsageIncluded: !!data?.localUsageIncluded };
       } catch (err) {
-        // 老版本服务端没有这个接口
         const error = err?.status === 404 ? "服务端版本太旧，没有用量统计" : err instanceof Error ? err.message : String(err);
         return { id: s.id, error };
       }
@@ -552,22 +716,33 @@ async function usageOfAll(from, to) {
   );
 }
 
-/** 跳到某台服务器的某条会话（点通知、点菜单栏里的待处理项） */
-function openTarget(id, key) {
-  if (!store.server(id)) return;
+/** 跳到某台服务器的某条会话（点系统通知、点菜单栏托盘里的服务器或待处理项） */
+function openTarget(id, key = "", extra = null) {
   hidePopover();
-  select(id);
-  if (key) viewFor(id).webContents.send("page:open", String(key));
+  const pid = primaryServerId();
+  const target = id ? store.server(id) : null;
+  if (!pid && target) {
+    store.setLastActive(target.id);
+    broadcast();
+  }
+  showMain();
+  const front = windows[0];
+  const curPrimary = primaryServerId();
+  if (!front || !curPrimary) return;
+  if (id) clearUnread(id);
+  const wc = front.pageView?.webContents ?? viewFor(curPrimary).webContents;
+  if (!wc || wc.isDestroyed()) return;
+  const openExtra = extra ?? (target && target.id !== curPrimary ? { url: target.url } : null);
+  if (key || openExtra) wc.send("page:open", String(key || ""), openExtra);
 }
 
-/** 本机服务端的操作菜单。操作出错时 system.js 记下错误、卡片上显示，这里不用再管 */
+/** 本机服务端的操作菜单 */
 function popupLocalMenu(win, pos) {
   if (!win || win.isDestroyed()) return;
   const L = systemState().local;
   if (!L?.service) return;
   const quiet = (p) => void p.catch(() => {});
   Menu.buildFromTemplate([
-    // 停了以后「重启」「停止」换成一个「运行」
     ...(L.running
       ? [
           { label: "重启", click: () => quiet(local.restart()) },
@@ -576,7 +751,7 @@ function popupLocalMenu(win, pos) {
       : [{ label: "运行", click: () => quiet(local.restart()) }]),
     { label: "日志", click: () => local.logs() },
     { label: "卸载", click: () => quiet(confirmUninstallLocal(win)) },
-  ]).popup({ window: win, x: Math.round(Number(pos?.x) || 0), y: Math.round(Number(pos?.y) || BAR) });
+  ]).popup({ window: win, x: Math.round(Number(pos?.x) || 0), y: Math.round(Number(pos?.y) || 40) });
 }
 
 async function confirmStopLocal(win) {
@@ -611,13 +786,24 @@ let menuSignature = "";
 function rebuildMenu() {
   focusCoord.cancelMenuSync();
   const current = windows[0];
-  const { win, activeId, managing, shellView } = current ?? {};
-  const list = store.servers();
-  const tabs = visibleTabs(current);
-  const signature = JSON.stringify([list.map((s) => [s.id, s.name]), win?.id, activeId, managing, tabs]);
+  const pid = primaryServerId();
+  const hasUtility = !!utilityWin && !utilityWin.win.isDestroyed();
+  const signature = JSON.stringify([pid, current?.win.id, current?.showingPage, hasUtility, utilityWin?.panel, windows.length]);
   if (signature === menuSignature) return;
   menuSignature = signature;
-  const activeWc = () => (activeId && !managing ? viewFor(activeId).webContents : shellView?.webContents);
+
+  const activeWc = () => {
+    if (utilityWin && !utilityWin.win.isDestroyed() && utilityWin.win.isFocused()) {
+      return utilityWin.shellView.webContents;
+    }
+    return targetWebContents(windows[0]);
+  };
+  const newWindowItem = {
+    id: "new-window",
+    label: "新建窗口",
+    accelerator: "CmdOrCtrl+N",
+    click: () => openNewWindow(),
+  };
   const settingsItem = {
     id: "desktop-settings",
     label: "设置…",
@@ -635,8 +821,21 @@ function rebuildMenu() {
     label: "显示",
     submenu: [
       { id: "usage-summary", label: "用量汇总", accelerator: "CmdOrCtrl+Shift+U", click: () => showUsage() },
+      { label: "立即刷新托盘数据", click: manualRefresh },
       { type: "separator" },
-      { label: "重新加载", accelerator: "CmdOrCtrl+R", click: () => (activeId && !managing ? refreshPage(activeId) : activeWc()?.reload()) },
+      {
+        label: "重新加载",
+        accelerator: "CmdOrCtrl+R",
+        click: () => {
+          const front = windows[0];
+          if (front?.win.isFocused() && front.showingPage && front.pageView) {
+            if (front.isPrimary && pid) refreshPage(pid);
+            else front.pageView.webContents.reloadIgnoringCache();
+          } else {
+            activeWc()?.reload();
+          }
+        },
+      },
       { label: "开发者工具", accelerator: isMac ? "Alt+Command+I" : "Ctrl+Shift+I", click: () => activeWc()?.toggleDevTools() },
       { type: "separator" },
       { role: "resetZoom", label: "实际大小" },
@@ -646,30 +845,14 @@ function rebuildMenu() {
       { role: "togglefullscreen", label: "全屏" },
     ],
   };
-  const shortcuts = new Map(tabs.slice(0, 9).map((id, i) => [id, `CmdOrCtrl+${i + 1}`]));
-  const serverMenu = {
-    label: "服务器",
-    submenu: [
-      // 仍可通过菜单定位所有服务器，数字快捷键按当前窗口可见的标签顺序分配。
-      ...list.map(s => ({
-        label: s.name,
-        type: "radio",
-        checked: s.id === activeId && !managing,
-        accelerator: shortcuts.get(s.id),
-        click: () => select(s.id),
-      })),
-      ...(list.length ? [{ type: "separator" }] : []),
-      { label: "添加服务器…", click: () => showManage("add") },
-      { label: "立即刷新", click: manualRefresh },
-    ],
-  };
+
   if (!isMac) {
-    // Windows / Linux：没有 App 菜单，设置、更新、退出放进「文件」；编辑菜单的默认文字是英文，自己写
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         {
           label: "文件",
           submenu: [
+            newWindowItem,
             settingsItem,
             checkUpdateItem,
             { type: "separator" },
@@ -689,14 +872,13 @@ function rebuildMenu() {
           ],
         },
         viewMenu,
-        serverMenu,
         {
           label: "帮助",
           submenu: [
             {
               label: "关于 Agent Loft",
               click: () =>
-                void dialog.showMessageBox(win, { type: "info", message: "Agent Loft", detail: `桌面端 ${app.getVersion()}\nhttps://github.com/qijieinnet/agent-loft`, buttons: ["好"] }),
+                void dialog.showMessageBox(windows[0]?.win, { type: "info", message: "Agent Loft", detail: `桌面端 ${app.getVersion()}\nhttps://github.com/qijieinnet/agent-loft`, buttons: ["好"] }),
             },
           ],
         },
@@ -704,6 +886,7 @@ function rebuildMenu() {
     );
     return;
   }
+
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       {
@@ -721,9 +904,15 @@ function rebuildMenu() {
           { label: "退出 Agent Loft", accelerator: "Command+Q", click: quit },
         ],
       },
+      {
+        label: "文件",
+        submenu: [
+          newWindowItem,
+          { role: "close", label: "关闭窗口" },
+        ],
+      },
       { role: "editMenu", label: "编辑" },
       viewMenu,
-      serverMenu,
       { role: "windowMenu", label: "窗口" },
     ]),
   );
@@ -732,27 +921,51 @@ function rebuildMenu() {
 // ---------- 页面发来的（经 preload-page.cjs） ----------
 
 const str = (v, max) => String(v ?? "").slice(0, max);
-/** 通知对象要留着引用，否则被回收后点击没反应；同一个 tag 只留最新一条 */
 const liveNotices = new Map();
+
+ipcMain.on("page:fullscreen-want", (e) => {
+  const group = windowForPage(e.sender);
+  if (group) sendFullscreen(group);
+});
+
+ipcMain.on("page:servers-want", (e) => {
+  const id = pageOwner(e);
+  if (!id || id !== primaryServerId()) return;
+  e.sender.send("page:servers", directoryPayloadForPage());
+  triggerDirectorySync();
+});
+
+ipcMain.on("page:remote-ready", (e, remoteUrl) => {
+  const id = pageOwner(e);
+  const hubId = store.prefs().directoryHubId;
+  const hub = hubId ? store.server(hubId) : null;
+  if (!id || id !== primaryServerId() || !hub) return;
+  try {
+    if (new URL(String(remoteUrl ?? "")).origin === hub.url) triggerDirectorySync();
+  } catch {
+    // 忽略非法地址
+  }
+});
 
 ipcMain.on("page:notify", (e, notice) => {
   const id = pageOwner(e);
   const server = id && store.server(id);
   if (!server) return;
   const key = str(notice?.key, 300);
-  const tag = `${id}:${str(notice?.tag, 200)}`;
-  if (!lookingAt(id)) addUnread(id);
+  const remoteSrv = str(notice?.server, 100);
+  const remoteName = str(notice?.serverName, 100);
+  const tag = `${id}:${remoteSrv || "self"}:${str(notice?.tag, 200)}`;
+  if (!lookingAtPrimary()) addUnread(id);
   if (!Notification.isSupported()) return;
   liveNotices.get(tag)?.close();
   const title = str(notice?.title, 120) || "Agent Loft";
-  const multi = store.servers().length > 1;
+  const label = remoteName || (store.servers().length > 1 ? server.name : "");
   const note = new Notification({
-    // 副标题只有 macOS 有；其他平台把服务器名接在标题后面
-    title: multi && !isMac ? `${title} · ${server.name}` : title,
-    subtitle: multi && isMac ? server.name : undefined,
+    title: label && !isMac ? `${title} · ${label}` : title,
+    subtitle: label && isMac ? label : undefined,
     body: str(notice?.body, 300),
   });
-  note.on("click", () => openTarget(id, key));
+  note.on("click", () => openTarget(id, key, remoteSrv ? { server: remoteSrv } : null));
   note.on("close", () => liveNotices.get(tag) === note && liveNotices.delete(tag));
   liveNotices.set(tag, note);
   note.show();
@@ -763,19 +976,16 @@ ipcMain.on("page:state", (e, state) => {
   if (id) setPageState(id, state);
 });
 
-// 老版本页面：自己查了额度报上来
 ipcMain.on("page:quota", (e, quotas) => {
   const id = pageOwner(e);
   if (id) setPageQuota(id, quotas);
 });
 
-// 新版页面：额度由这边统一查好推过去。页面加载完来要一次；点了侧栏的额度要求刷新
 ipcMain.on("page:quota-want", (e) => {
   const id = pageOwner(e);
   if (id) pageWantsQuota(id);
 });
 
-// 页面上改了服务端端口：把存着的地址换成新端口再重新打开。只认同一台主机、同一个协议，只换端口
 ipcMain.on("page:moved", (e, url) => {
   const id = pageOwner(e);
   const server = id && store.server(id);
@@ -795,10 +1005,7 @@ ipcMain.on("page:moved", (e, url) => {
     console.error("[服务器] 改端口后更新地址失败:", err);
     return;
   }
-  dispose(id);
-  viewFor(id);
-  broadcast();
-  void probe(id);
+  disposePrimaryAndReload(id);
 });
 
 ipcMain.on("page:quota-refresh", (e) => {
@@ -806,51 +1013,55 @@ ipcMain.on("page:quota-refresh", (e) => {
   if (id) void refreshQuota([id], { full: true });
 });
 
-/**
- * 要不要在向导里直接设密码：服务端还没设过，而且这边读得到设置码。
- * 读不到的（比如 Windows 上服务端跑在 WSL 里，配置目录不在这边）交给服务端自己的页面去设
- */
 const canSetupHere = (status) => status.needsSetup && !!readSetupToken();
 
-// ---------- 主窗口和菜单栏面板发来的（经 preload-shell.cjs） ----------
+// ---------- 设置窗、兜底页与菜单栏面板发来的（经 preload-shell.cjs） ----------
 
-/** 只接受桌面端自己的本地页面 */
 function fromShell(e) {
   const wc = e.sender;
-  return e.senderFrame === wc.mainFrame && e.senderFrame?.url.startsWith("file://") &&
-    (windowFor(wc) || wc === popoverWebContents() || wc === detailPopoverWebContents());
+  return (
+    e.senderFrame === wc.mainFrame &&
+    e.senderFrame?.url.startsWith("file://") &&
+    (!!windowForShell(wc) || utilityWin?.shellView.webContents === wc || wc === popoverWebContents() || wc === detailPopoverWebContents())
+  );
 }
 
-// 有窗口上下文的处理器使用普通方法，this 由 IPC 发送者确定。
+function ownerDialogWindow(wc) {
+  if (utilityWin && utilityWin.shellView.webContents === wc && !utilityWin.win.isDestroyed()) return utilityWin.win;
+  const w = windowForShell(wc);
+  if (w && !w.win.isDestroyed()) return w.win;
+  return windows[0]?.win ?? null;
+}
+
 const calls = {
-  select(id) { select(id ?? null, this); },
+  select(id) {
+    selectPrimary(id);
+  },
+  setPrimary(id) {
+    selectPrimary(id);
+  },
   manage() {
-    hidePopover();
-    showManage("manage", this);
-  },
-  toggleUsage() {
-    if (this.managing && this.panel === "usage" && this.activeId) select(this.activeId);
-    else showUsage(this);
-  },
-  toggleManage() {
-    if (this.managing && this.panel === "manage" && this.activeId) select(this.activeId);
-    else showManage("manage", this);
+    showManage("manage");
   },
   showUsage() {
-    hidePopover();
-    showUsage(this);
+    showUsage();
+  },
+  switchUtilityPanel(panel) {
+    if (panel === "usage") showUsage();
+    else showManage("manage");
   },
   showMain: () => {
     hidePopover();
     showMain();
   },
+  newWindow: () => {
+    hidePopover();
+    openNewWindow();
+  },
   open: (id, key) => openTarget(id, key),
-  moveTab(id, to) { moveTab(this, id, this, to); },
-  tabMenu(id) { tabMenu(this, id); },
 
   addServer(name, url, auth, icon) {
     const server = store.addServer(name, url, icon);
-    // 认证设置要在页面第一次加载前就位，不然第一下就被网关拦住
     if (auth) {
       try {
         store.updateAuth(server.id, auth);
@@ -859,24 +1070,28 @@ const calls = {
         throw err;
       }
     }
-    this.tabs.add(server.id);
+    if (store.servers().length === 1 || !store.lastActive()) {
+      store.setLastActive(server.id);
+    }
     viewFor(server.id);
-    select(server.id);
+    void probe(server.id);
+    broadcast();
     return server.id;
   },
   updateServer: (id, values, auth) => {
     const { urlChanged } = store.updateServer(id, { name: values?.name, url: values?.url, icon: values?.icon });
     const authChanged = auth ? store.updateAuth(id, auth) : false;
     if (urlChanged) {
-      dispose(id);
-      viewFor(id);
+      disposePrimaryAndReload(id);
     } else if (authChanged) {
       void applyAuth(id);
+      broadcast();
+    } else {
+      broadcast();
     }
-    broadcast();
   },
   async removeServer(id) {
-    const { win } = this;
+    const win = this;
     const server = store.server(id);
     if (!server) return false;
     const { response } = await dialog.showMessageBox(win, {
@@ -888,15 +1103,19 @@ const calls = {
       cancelId: 1,
     });
     if (response !== 0) return false;
-    const group = owner(id);
-    if (!group) return false;
-    takeTab(group, serverOrder(), id);
     dispose(id, { clearData: true });
+    for (const group of windows) {
+      if (group.extraServerId === id && group.extraView) {
+        if (!group.extraView.webContents.isDestroyed()) group.extraView.webContents.close();
+        group.extraView = null;
+        group.extraServerId = null;
+      }
+    }
     store.removeServer(id);
-    if (!group.tabs.size && windows.length > 1) group.win.destroy();
-    else if (!group.activeId) {
-      group.managing = true;
-      group.panel = "manage";
+    const nextPrimary = primaryServerId();
+    if (nextPrimary) {
+      store.setLastActive(nextPrimary);
+      viewFor(nextPrimary);
     }
     broadcast();
     return true;
@@ -905,6 +1124,31 @@ const calls = {
     store.moveServer(id, Number(to));
     broadcast();
   },
+  setDirectoryHub: (hubId) => {
+    const next = hubId ? String(hubId) : null;
+    const localId = localServerId();
+    if (next && next === localId) throw new Error("不能把本机设为目录同步源");
+    store.setPref("directoryHubId", next);
+    if (next && localId && primaryServerId() !== localId) {
+      store.setLastActive(localId);
+      viewFor(localId);
+    }
+    pushDirectoryToWindows();
+    broadcast();
+    if (next) triggerDirectorySync();
+  },
+  refreshDirectory: () => {
+    triggerDirectorySync();
+  },
+  setDirectoryLocalMatch: (matchId) => {
+    const hubId = store.prefs().directoryHubId;
+    if (!hubId) return;
+    const next = matchId ? String(matchId) : null;
+    store.setDirectoryLocalMatch(hubId, next);
+    pushDirectoryToWindows();
+    broadcast();
+    if (!next) triggerDirectorySync();
+  },
   reload: (id) => reload(id),
   refreshPage: (id) => refreshPage(id),
   trustCert: (id) => trustCert(id),
@@ -912,7 +1156,6 @@ const calls = {
   usage: (from, to) => usageOfAll(from, to),
 
   setPref: (key, value) => {
-    // 要同时改服务端的开机自启，失败时设置不变，错误显示在本机服务端卡片上
     if (key === "localWithDesktop") return void local.setWithDesktop(!!value);
     store.setPref(key, value);
     if (key === "openAtLogin") setOpenAtLogin(!!value);
@@ -920,17 +1163,14 @@ const calls = {
     if (key === "autoUpdate" || key === "updateCheckHours") scheduleUpdates();
     broadcast();
   },
-  /** 合盖不休眠：弹系统管理员密码框；取消了状态就不变 */
   setLidGuard: (on) => awake?.setLidGuard(!!on),
-  /** 合盖不休眠已经开着、但还没装免密规则：再授权一次补上，定时休眠才能自己临时关掉它去睡 */
   authorizeLid: () => awake?.setLidGuard(true, { force: true }),
   refreshLidGuard: () => awake?.refreshLid(),
 
   // ---- 苹果应用（见 apple.js） ----
   appleEnable: (signing) => apple?.enable(signing),
   async appleDisable() {
-    const { win } = this;
-    const { response } = await dialog.showMessageBox(win, {
+    const { response } = await dialog.showMessageBox(this, {
       type: "warning",
       message: "断开苹果应用？",
       detail: "会撤销系统给 Agent Loft Bridge 的授权，删掉 Bridge 和本机签名证书。智能体之后就读写不了这些数据了，日历、提醒事项、备忘录本身的内容不受影响。",
@@ -943,8 +1183,7 @@ const calls = {
     return true;
   },
   async appleResign(signing) {
-    const { win } = this;
-    const { response } = await dialog.showMessageBox(win, {
+    const { response } = await dialog.showMessageBox(this, {
       type: "warning",
       message: signing === "adhoc" ? "改成不用证书签名？" : "改成用本机证书签名？",
       detail: `换签名方式后系统会把 Bridge 当成新程序，日历、提醒事项、备忘录都要重新授权一次。${signing === "adhoc" ? "本机签名证书会删掉。" : ""}`,
@@ -964,8 +1203,7 @@ const calls = {
   appleMcpScope: (scope) => apple?.mcp.setScope(scope === "lan" ? "lan" : "local"),
   appleMcpPort: (port) => apple?.mcp.setPort(port),
   async appleMcpRegenerate() {
-    const { win } = this;
-    const { response } = await dialog.showMessageBox(win, {
+    const { response } = await dialog.showMessageBox(this, {
       type: "warning",
       message: "重新生成 MCP token？",
       detail: "旧的 token 马上失效，已经配好的智能体（agent-loft 的 MCP 设置、Claude Code 等）都要换成新的才能继续用。",
@@ -977,15 +1215,10 @@ const calls = {
     apple?.mcp.regenerate();
     return true;
   },
-  /**
-   * 复制接入信息到剪贴板。token 只在主进程里，不经过界面。
-   * what：token 只要 token；header 请求头那一行；claude 一条 claude mcp add 命令；json 通用的 mcpServers 配置
-   */
   appleMcpCopy: (what, url) => {
     const m = apple?.mcp.state();
     const token = apple?.mcp.token();
     if (!m || !token) throw new Error("MCP 服务还没准备好");
-    // 只能是我们自己给出的地址之一
     const target = [m.localUrl, ...m.lanUrls].includes(url) ? url : m.localUrl;
     const text = {
       token,
@@ -1001,45 +1234,41 @@ const calls = {
   // ---- 首次启动向导、本机服务端 ----
   finishOnboarding: (selectId) => {
     store.setOnboarded();
-    if (selectId && store.server(selectId)) select(selectId);
-    else broadcast();
+    if (selectId && store.server(selectId)) store.setLastActive(selectId);
+    broadcast();
+    showMain();
   },
   localRefresh: () => refreshLocal(),
-  /** 一键安装本机服务端：在终端里装（npm + launchd / systemd），装好后自动加进列表 */
   async localInstall() {
     await local.install();
     const status = await refreshLocal();
-    return { id: ensureLocalServer(this), needsSetup: canSetupHere(status) };
+    return { id: ensureLocalServer(), needsSetup: canSetupHere(status) };
   },
-  /** 本机已经有服务端在跑：直接加进列表 */
   async localConnect() {
     const status = await refreshLocal();
     if (!status.running) throw new Error("本机的服务端没有在运行");
-    return { id: ensureLocalServer(this), needsSetup: canSetupHere(status) };
+    return { id: ensureLocalServer(), needsSetup: canSetupHere(status) };
   },
-  /** 首次设置登录密码：设置码直接从 ~/.agent-loft 里读，用户不用去翻日志 */
   async localSetup(password) {
     const token = readSetupToken();
     if (!token) throw new Error("没找到设置码：服务端可能已经设置过密码了，直接在页面上登录就行");
-    const id = ensureLocalServer(this);
+    const id = ensureLocalServer();
     await callApi(id, "/api/setup", { method: "POST", body: { token, password: String(password ?? "") } });
     await refreshLocal();
     reload(id);
     return { id };
   },
-  /** 本机服务端卡片的「更多」：重启 / 停止 / 日志 / 卸载（停了的时候前两个换成运行） */
-  localMenu(pos) { popupLocalMenu(this.win, pos); },
+  localMenu(pos) {
+    popupLocalMenu(this, pos);
+  },
 
   // ---- Agent 环境（任意服务器） ----
   agentHealth: (id, refresh) => callApi(id, `/api/agents/health${refresh ? "?refresh=1" : ""}`),
-  /** 在服务器上装 Codex：服务端自己执行（Homebrew 或 npm），本机、远程都行 */
   installCodex: (id) => callApi(id, "/api/agents/codex/install", { method: "POST", timeoutMs: 11 * 60_000 }),
-  /** 登录要在浏览器里点，只能在本机：打开终端 */
   loginAgent: async (agent) => {
     const id = localServerId();
     let sdkClaude = null;
     if (agent === "claude" && id) {
-      // 系统里没装 Claude Code 时，用服务端 SDK 自带的那个 claude 登录（同一个程序）
       const health = await callApi(id, "/api/agents/health").catch(() => null);
       const cmd = health?.agents?.find((a) => a.id === "claude")?.fix?.commands?.[0];
       if (cmd) sdkClaude = cmd.replace(/^"(.*)"$/, "$1").replace(/\\(["\\$`])/g, "$1");
@@ -1066,23 +1295,10 @@ const calls = {
   quit: () => quit(),
 };
 
-ipcMain.handle("shell:state", (e) => (fromShell(e) ? snapshot(windowFor(e.sender)) : null));
+ipcMain.handle("shell:state", (e) => (fromShell(e) ? snapshot(e.sender) : null));
 ipcMain.handle("shell:call", async (e, method, ...args) => {
   if (!fromShell(e) || !Object.hasOwn(calls, method)) throw new Error("不支持的操作");
-  return calls[method].apply(windowFor(e.sender) ?? windows[0], args);
-});
-
-ipcMain.on("shell:tab-rects", (e, rects) => {
-  const group = windowFor(e.sender);
-  if (!group || !fromShell(e) || !Array.isArray(rects) || rects.length !== group.tabs.size) return;
-  if (!rects.every(r => Number.isFinite(r?.left) && Number.isFinite(r?.right))) return;
-  group.tabRects = rects;
-  if (group.barHeight !== tabBarHeight(BAR, e.sender.getZoomFactor())) layout(group);
-});
-
-ipcMain.on("shell:tab-drag", (e, phase, id, x, y) => {
-  const group = windowFor(e.sender);
-  if (group && fromShell(e)) tabDrag.handle(group, phase, id, x, y);
+  return calls[method].apply(ownerDialogWindow(e.sender), args);
 });
 
 // ---------- 定时刷新 ----------
@@ -1095,6 +1311,7 @@ function scheduleQuota() {
 
 function manualRefresh() {
   refreshAll({ quota: true, metrics: true });
+  triggerDirectorySync();
 }
 
 let popoverOpen = false;
@@ -1104,15 +1321,14 @@ let metricsTimer = null;
 let metricsInterval = 0;
 let pollingIds = new Set();
 
-// 状态广播频繁。只在间隔变化时重设计时器，新增目标或打开面板时补拉过期数据。
 function scheduleMetrics(list, opening = false) {
   const { trayMetricItems, metricsRefreshSec } = store.prefs();
   const items = isMac ? trayMetricItems : [];
   const active = !quitting && !suspended && !locked && (popoverOpen || items.length);
   const targets = active ? metricTargets(list, items, popoverOpen) : [];
-  const stale = targets.filter(s => (opening || !pollingIds.has(s.id)) && Date.now() - (s.metricsAt ?? 0) > 3000);
-  pollingIds = new Set(targets.map(s => s.id));
-  if (stale.length) void refreshMetrics(stale.map(s => s.id));
+  const stale = targets.filter((s) => (opening || !pollingIds.has(s.id)) && Date.now() - (s.metricsAt ?? 0) > 3000);
+  pollingIds = new Set(targets.map((s) => s.id));
+  if (stale.length) void refreshMetrics(stale.map((s) => s.id));
 
   const interval = pollingIds.size ? metricsRefreshSec * 1000 : 0;
   if (interval === metricsInterval) return;
@@ -1131,7 +1347,6 @@ function registerMacAppIcon() {
   const registration = JSON.stringify([bundle, app.getVersion()]);
   try {
     if (systemPreferences.getUserDefault(key, "string") === registration) return;
-    // 通知中心左侧的图标由 macOS 从应用包读取。升级后先刷新本应用的登记，再开始收通知。
     const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
     execFileSync(lsregister, ["-f", bundle], { stdio: "ignore", timeout: 2000 });
     systemPreferences.setUserDefault(key, "string", registration);
@@ -1150,7 +1365,6 @@ app.on("before-quit", () => {
   focusCoord.dispose();
   scheduleMetrics([]);
 });
-// 「只在桌面端运行时运行」：桌面端退出（包括关机、注销、更新后重启）时停掉本机服务端
 app.on("will-quit", () => local.stopWithDesktop());
 app.on("second-instance", showMain);
 app.on("activate", (_event, hasVisibleWindows) => {
@@ -1158,7 +1372,6 @@ app.on("activate", (_event, hasVisibleWindows) => {
   if (action === "show-main") showMain();
   else if (action === "unhide-app" && isMac) app.show();
 });
-// 窗口全关了也不退出：菜单栏 / 托盘图标还在
 app.on("window-all-closed", () => {});
 
 app.whenReady().then(() => {
@@ -1178,7 +1391,6 @@ app.whenReady().then(() => {
   });
   apple = isMac ? createApple({ onChange: () => broadcast() }) : null;
 
-  // 锁屏和休眠可能重叠，两个条件都解除后才继续轮询。
   for (const event of ["suspend", "resume", "lock-screen", "unlock-screen"]) {
     powerMonitor.on(event, () => {
       if (event === "suspend" || event === "resume") suspended = event === "suspend";
@@ -1189,6 +1401,8 @@ app.whenReady().then(() => {
 
   createTray({
     showMain,
+    newWindow: openNewWindow,
+    openSettings: () => showManage(),
     refresh: manualRefresh,
     quit,
     onPopoverHidden: () => {
@@ -1201,7 +1415,6 @@ app.whenReady().then(() => {
       const state = snapshot();
       popoverWebContents()?.send("shell:state", state);
       scheduleMetrics(state.servers, true);
-      // 面板打开时，过时超过一分钟的额度顺手刷一下（同一个账号只问一台）
       const stale = store.servers().filter((s) => {
         const r = rt(s.id);
         return r.status === "online" && Date.now() - (r.quotaAt ?? 0) > 60_000;
@@ -1210,18 +1423,18 @@ app.whenReady().then(() => {
     },
   });
 
-  // 所有服务器的页面一启动就在后台加载好：没点开过的服务器也能收到通知
-  for (const s of store.servers()) viewFor(s.id);
-  const last = store.lastActive();
-  const activeId = last && store.server(last) ? last : (store.servers()[0]?.id ?? null);
-  createWindow(serverOrder(), activeId);
+  // 仅为主入口预加载页面视图；其余服务器按需供托盘探测与 Web 融合 iframe 直连
+  const pid = primaryServerId();
+  if (pid) viewFor(pid);
+  createWindow({ isPrimary: true });
   broadcast();
   refreshAll();
+  triggerDirectorySync();
   scheduleQuota();
-  // 在线状态每分钟看一次（只打公开的 /api/me）
   setInterval(() => {
     followLocalPort();
     refreshAll();
+    triggerDirectorySync();
   }, 60_000);
   scheduleUpdates();
   if (app.isPackaged && store.prefs().autoUpdate && !smoke) setTimeout(() => void checkUpdates(), 15_000);

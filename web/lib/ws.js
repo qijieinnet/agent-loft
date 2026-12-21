@@ -8,7 +8,7 @@ import { renderTopbar } from "../views/topbar.js";
 import { applyEvent, openConversation, renderIdleNotice } from "../views/messages.js";
 import { upsertInteraction } from "../views/interaction.js";
 import { setBusy } from "../views/composer.js";
-import { applyShellInfo, SH, shownHere } from "./shell.js";
+import { applyShellInfo, forwardShellNotify, SH, shownHere } from "./shell.js";
 import { currentPushSub } from "./push.js";
 import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
@@ -364,10 +364,11 @@ function onWsMessage(msg) {
       document.dispatchEvent(new Event("aim:skills"));
       return;
     case "notice":
-      // 正看着这条会话或群组就不打扰；普通网页靠 Web Push，这里只给桌面端
-      if (!desktop) return;
+      // 正看着这条会话或群组就不打扰；普通网页靠 Web Push，桌面端（含桌面端嵌入的远端 Guest）走系统通知
+      if (!desktop && !framed) return;
       if (document.visibilityState === "visible" && document.hasFocus() && msg.key === activeViewingKey()) return;
-      desktop.notify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
+      if (desktop) desktop.notify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
+      else forwardShellNotify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
       return;
   }
 }

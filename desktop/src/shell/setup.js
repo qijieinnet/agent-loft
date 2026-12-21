@@ -347,8 +347,8 @@ function renderLocalCard(el) {
         h(
           "label",
           { for: "p-localWithDesktop" },
-          h("div", {}, "只在桌面端运行时运行"),
-          h("div", { class: "sub" }, withDesktop ? "不开机自启：打开桌面端时启动，退出桌面端时停止。退出后手机、飞书、其他电脑都连不上它。" : "关着时开机自动运行，退出桌面端也不影响，手机、飞书、其他电脑照常能连。"),
+          h("div", {}, "随桌面端启停"),
+          h("div", { class: "sub" }, withDesktop ? "关闭桌面端时同时停止服务" : "后台常驻，开机自动运行"),
         ),
         h("input", {
           id: "p-localWithDesktop",
@@ -441,28 +441,34 @@ function renderUpdateCard(el) {
     },
   });
   if (el.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
-  fill(el, 
+  fill(el,
     h(
       "div",
-      { class: "row" },
-      h("div", { class: "grow" }, h("div", { class: "name" }, `桌面端 ${state.version}`), h("div", { class: `sub wrap ${u.available ? "accent" : ""}` }, status)),
+      { class: "about-hero" },
+      h("img", { src: "../../assets/icon.png", alt: "" }),
+      h(
+        "div",
+        { class: "grow" },
+        h("div", { class: "about-hero-title" }, `Agent Loft ${state.version}`),
+        h("div", { class: `about-hero-sub ${u.available ? "accent" : ""}` }, status),
+      ),
       h(
         "div",
         { class: "actions" },
-        u.available ? h("button", { class: "btn primary", disabled: installing, onclick: () => call("applyUpdate") }, canInstall ? (installing ? "更新中…" : "更新并重启") : "下载新版本") : null,
+        u.available ? h("button", { class: "btn primary", disabled: installing, onclick: () => call("applyUpdate") }, canInstall ? (installing ? "更新中…" : "更新并重启") : "下载新版") : null,
         h("button", { class: "btn", disabled: u.checking || installing, onclick: () => call("checkUpdates") }, "检查更新"),
       ),
     ),
     installing ? h("div", { class: "row" }, h("div", { class: "bar grow" }, h("i", { style: { width: `${Math.round(u.installing * 100)}%` } }))) : null,
     u.available && !canInstall
-      ? h("div", { class: "row hint wrap" }, `${state.system.selfUpdateProblem ?? "这个版本没有自动更新包"}。${MANUAL_UPDATE_HINT}`)
+      ? h("div", { class: "row hint wrap" }, `${state.system.selfUpdateProblem ?? "需手动安装"} · ${MANUAL_UPDATE_HINT}`)
       : null,
     h(
       "div",
       { class: "row switch-row" },
-      h("label", { for: "p-autoUpdate" }, h("div", {}, "自动检查更新"), h("div", { class: "sub" }, "有新版本时弹通知提醒，同一个版本只提醒一次。服务端的新版本在上面的服务器列表里看。")),
+      h("label", { for: "p-autoUpdate" }, h("div", {}, "自动检查更新")),
       h("input", { id: "p-autoUpdate", type: "checkbox", class: "switch", checked: p.autoUpdate, onchange: (e) => call("setPref", "autoUpdate", e.target.checked) }),
     ),
-    p.autoUpdate ? h("div", { class: "row" }, h("div", { class: "grow" }, "检查间隔（小时）"), hours) : null,
+    p.autoUpdate ? h("div", { class: "row" }, h("div", { class: "grow" }, "检查间隔"), h("span", { class: "num-wrap" }, hours, "小时")) : null,
   );
 }
