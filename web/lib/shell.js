@@ -5,6 +5,7 @@ import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
 import { createFederation } from "./shell-federation.js";
 import { LAST, clearDirectory, saveDirectory } from "./shell-cache.js";
 import { currentPushSub, releaseForeignPushSub } from "./push.js";
+import { setHostKeyboardControl } from "./keyboard.js";
 import { desktop, desktopFrameless, desktopMac, desktopWebServers, framed, isAdmin, S, ui } from "../state.js";
 
 /** 老版本桌面端（v5 及以前）自己带顶栏切换器，屏蔽 Web 切换器；v6+ 全窗口桌面端由 Web 接管多服务器融合 */
@@ -440,11 +441,23 @@ function padFrame(f) {
   const mine = safeInsets();
   const theirs = f.insets ?? { top: 0, right: 0, bottom: 0, left: 0 };
   const allDesktop = SH.current === ALL && innerWidth > 768;
-  const gap = (k) => `${k === "left" && allDesktop ? 0 : Math.max(0, mine[k] - (theirs[k] || 0))}px`;
-  f.wrap.style.padding = `${gap("top")} ${gap("right")} ${gap("bottom")} ${gap("left")}`;
+  const gapPx = (k) => (k === "left" && allDesktop ? 0 : Math.max(0, mine[k] - (theirs[k] || 0)));
+  const bottomPx = gapPx("bottom");
+  f.wrap.style.paddingTop = `${gapPx("top")}px`;
+  f.wrap.style.paddingRight = `${gapPx("right")}px`;
+  f.wrap.style.paddingLeft = `${gapPx("left")}px`;
+  // 键盘弹起时由外壳 .server-frames 统一避让，底部安全区必须随 --kb-inset 归零，避免输入框下方多出 34px 空白
+  f.wrap.style.paddingBottom = bottomPx ? `max(0px, ${bottomPx}px - var(--kb-inset, 0px))` : "0px";
 }
 addEventListener("resize", () => {
   for (const f of frames.values()) padFrame(f);
+});
+document.addEventListener("aim:kb", (e) => {
+  if (SH.role !== "host") return;
+  const open = !!e.detail?.open;
+  for (const f of frames.values()) {
+    if (f.ready) post(f, { t: "kb", hostKb: true, open });
+  }
 });
 
 // 未访问过的机台不加载工作台。切走后保留已经打开的页面、终端和输入框。
@@ -734,7 +747,17 @@ function onGuestMessage(f, m) {
       clearTimeout(f.timer);
       f.insets = m.insets;
       padFrame(f);
-      post(f, { t: "hello", self: f.s.id, servers: publicServers(), current: activeStageServer(), stageOnly: isAllMode(), macInset: hostMacInset(), push: SH.push });
+      post(f, {
+        t: "hello",
+        self: f.s.id,
+        servers: publicServers(),
+        current: activeStageServer(),
+        stageOnly: isAllMode(),
+        macInset: hostMacInset(),
+        hostKb: true,
+        kbOpen: document.documentElement.classList.contains("kb-open"),
+        push: SH.push,
+      });
       for (const msg of f.queue.splice(0)) post(f, msg);
       federation.onGuestReady(f.s.id);
       setFrameState(f);
@@ -1029,6 +1052,7 @@ function onHostMessage(origin, m) {
         document.documentElement.classList.toggle("desktop-frameless", m.macInset);
         document.documentElement.classList.toggle("desktop-mac", m.macInset);
       }
+      if (m.hostKb === true) setHostKeyboardControl({ active: true, kbOpen: !!m.kbOpen });
       toHost({ t: "state", ...local });
       if (latestSummary) toHost({ t: "summary", summary: latestSummary });
       emit("aim:shell-active");
@@ -1053,6 +1077,9 @@ function onHostMessage(origin, m) {
         document.documentElement.classList.toggle("desktop-mac", m.macInset);
       }
       emit("aim:shell-active");
+      return;
+    case "kb":
+      if (m.hostKb === true) setHostKeyboardControl({ active: true, kbOpen: !!m.open });
       return;
     case "open":
       if (typeof m.key !== "string") return;

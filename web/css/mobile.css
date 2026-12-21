@@ -149,6 +149,10 @@
     padding: 0 10px calc(8px + max(0px, env(safe-area-inset-bottom) - var(--kb-inset, 0px)));
   }
 
+  html.kb-open .composer-wrap {
+    padding-bottom: 2px;
+  }
+
   .composer-hint {
     display: none;
   }

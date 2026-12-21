@@ -115,7 +115,7 @@
 /* 用 absolute 不用 fixed：iOS PWA 会拿贴着顶部的 fixed 元素给状态栏上色（见 mobile.css） */
 .server-frames {
   position: absolute;
-  inset: 0;
+  inset: 0 0 var(--kb-inset, 0px) 0;
   z-index: 38;
   visibility: hidden;
 }
@@ -369,8 +369,9 @@ html.shell-stage-only .main {
   padding: 2px;
   border-radius: 9px;
   background: var(--bg-hover);
-  flex-shrink: 0;
-  max-width: 100%;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: calc(100% - 10px);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -387,6 +388,7 @@ html.shell-stage-only .main {
   font-weight: 500;
   color: var(--fg-soft);
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
@@ -411,6 +413,12 @@ html.shell-stage-only .main {
   display: inline-flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
+}
+
+.settings-server-tabs .stage-srv-tabs {
+  margin-left: 0;
+  max-width: 100%;
 }
 
 .settings-server-tabs:empty {
@@ -420,12 +428,41 @@ html.shell-stage-only .main {
 @media (max-width: 768px) {
   .stage-srv-tabs {
     margin-left: 6px;
+    max-width: calc(100% - 6px);
   }
 
   .stage-srv-tab {
     height: 24px;
     padding: 0 7px;
     font-size: 11.5px;
+  }
+
+  /* 移动端设置页顶栏：服务器分段切换条独立排到第二行满宽展示，避免多服务器时左/右圆角被挤压裁剪 */
+  .settings-header:has(.settings-server-tabs:not(:empty)) {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-bottom: 10px;
+  }
+
+  .settings-header .settings-server-tabs {
+    order: 10;
+    flex: 1 0 100%;
+    padding: 0 4px;
+  }
+
+  .settings-header .settings-server-tabs .stage-srv-tabs {
+    width: 100%;
+    display: flex;
+    margin-left: 0;
+    max-width: 100%;
+  }
+
+  .settings-header .settings-server-tabs .stage-srv-tab {
+    flex: 1 0 auto;
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    text-align: center;
   }
 }
 

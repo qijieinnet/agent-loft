@@ -23,6 +23,8 @@
 .settings-header h1 {
   margin: 0;
   font-size: 18px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .settings-body > .settings-page {
