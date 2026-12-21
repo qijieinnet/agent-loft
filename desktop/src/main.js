@@ -40,6 +40,14 @@ import {
 import { metricTargets } from "./metric-selection.js";
 import { detachedBounds, tabBarHeight, tabIndex, takeTab } from "./tab-layout.js";
 import { createTabDrag } from "./tab-drag.js";
+import {
+  bringWindowToFront,
+  createFocusCoordinator,
+  demoteWindow,
+  isUsableWindow,
+  sameBounds,
+  shouldRestoreOnActivate,
+} from "./window-focus.js";
 import { loadStore, store } from "./store.js";
 import { applyUpdate, checkUpdates, local, loginAgent, refreshLocal, scheduleUpdates, system, systemState } from "./system.js";
 import { runSmoke, prepareSmoke, smoke } from "./smoke.js";
@@ -75,6 +83,11 @@ const windowFor = wc => windows.find(w => w.shellView.webContents === wc);
 const serverOrder = () => store.servers().map(s => s.id);
 const visibleTabs = group => group ? serverOrder().filter(id => group.tabs.has(id)) : [];
 const tabDrag = createTabDrag(windows, BAR, moveTab);
+const focusCoord = createFocusCoordinator({
+  getCurrent: () => windows[0] ?? null,
+  getTargetWebContents: targetWebContents,
+  onMenuSync: () => rebuildMenu(),
+});
 let quitting = false;
 
 // 开发时用另一个配置目录，不碰日常在用的那份
@@ -245,13 +258,14 @@ function lookingAt(id) {
   return group?.activeId === id && !group.managing && group.win.isFocused();
 }
 
-// 程序主动打开窗口时，系统的 focus 事件可能晚于菜单刷新。
-function makeCurrent(group) {
+// 程序主动打开窗口时，系统的 focus 事件可能晚于菜单刷新；focus 事件里延迟合并菜单重建，避免在 macOS 焦点切换中同步重刷 NSMenu。
+function makeCurrent(group, { deferMenu = false } = {}) {
   const index = windows.indexOf(group);
   if (index <= 0) return;
   windows.splice(index, 1);
   windows.unshift(group);
-  rebuildMenu();
+  if (deferMenu) focusCoord.scheduleMenuSync();
+  else rebuildMenu();
 }
 
 function createWindow(ids, activeId, bounds) {
@@ -293,6 +307,7 @@ function createWindow(ids, activeId, bounds) {
   const group = {
     win, shellView, tabs: new Set(ids), activeId, barHeight: BAR, tabRects: [],
     managing: !activeId || !store.onboarded(), panel: "manage",
+    shellBounds: null, pageView: null, pageBounds: null,
   };
   windows.push(group);
   // 本地页面共用 file: 源，缩放只应影响当前窗口，不应连带改变别的标签栏和托盘面板。
@@ -311,19 +326,30 @@ function createWindow(ids, activeId, bounds) {
   for (const ev of ["enter-full-screen", "leave-full-screen"]) win.on(ev, broadcast);
   for (const ev of ["resized", "moved"]) win.on(ev, () => saveBounds(group));
   win.on("focus", () => {
-    makeCurrent(group);
+    makeCurrent(group, { deferMenu: true });
     if (group.managing && group.panel === "manage") void apple?.refresh();
     if (group.activeId && !group.managing) {
       clearUnread(group.activeId);
-      focusPage(group);
+      focusCoord.schedulePageFocus(group);
     }
   });
-  win.on("blur", () => tabDrag.cancel(group));
+  win.on("blur", () => {
+    tabDrag.cancel(group);
+    focusCoord.cancel(group);
+  });
+  for (const ev of ["minimize", "hide"]) {
+    win.on(ev, () => {
+      tabDrag.cancel(group);
+      focusCoord.cancel(group);
+      if (demoteWindow(windows, group)) focusCoord.scheduleMenuSync();
+    });
+  }
   shellView.webContents.on("did-start-loading", () => tabDrag.cancel(group));
   shellView.webContents.on("render-process-gone", () => tabDrag.cancel(group));
   win.on("close", (e) => {
     if (quitting) return;
     tabDrag.cancel(group);
+    focusCoord.cancel(group);
     // 最后一个窗口沿用关闭到托盘。关掉其他窗口时把其标签归还给最近使用的窗口。
     if (windows.length === 1) {
       e.preventDefault();
@@ -332,7 +358,9 @@ function createWindow(ids, activeId, bounds) {
   });
   win.on("closed", () => {
     tabDrag.cancel(group);
-    windows.splice(windows.indexOf(group), 1);
+    focusCoord.cancel(group);
+    const index = windows.indexOf(group);
+    if (index >= 0) windows.splice(index, 1);
     if (!shellView.webContents.isDestroyed()) shellView.webContents.close();
     if (!quitting && windows.length && group.tabs.size) {
       for (const id of group.tabs) windows[0].tabs.add(id);
@@ -362,34 +390,51 @@ function layout(group) {
   const title = windows.length > 1 && !managing ? store.server(activeId)?.name : null;
   const caption = title ? title + " · Agent Loft" : "Agent Loft";
   if (win.getTitle() !== caption) win.setTitle(caption);
-  shellView.setBounds({ x: 0, y: 0, width, height });
+  const shellBounds = { x: 0, y: 0, width, height };
+  if (!sameBounds(group.shellBounds, shellBounds)) {
+    group.shellBounds = shellBounds;
+    shellView.setBounds(shellBounds);
+  }
   const want = !managing && activeId && store.server(activeId) && !rt(activeId).loadFailed && !rt(activeId).connecting ? viewFor(activeId) : null;
   for (const child of win.contentView.children) {
     if (child !== shellView && child !== want) win.contentView.removeChildView(child);
   }
   if (want) {
-    if (!win.contentView.children.includes(want)) win.contentView.addChildView(want);
+    const added = !win.contentView.children.includes(want);
+    if (added) win.contentView.addChildView(want);
     const y = group.barHeight;
-    want.setBounds({ x: 0, y, width, height: Math.max(0, height - y) });
+    const pageBounds = { x: 0, y, width, height: Math.max(0, height - y) };
+    if (added || group.pageView !== want || !sameBounds(group.pageBounds, pageBounds)) {
+      group.pageView = want;
+      group.pageBounds = pageBounds;
+      want.setBounds(pageBounds);
+    }
+  } else {
+    group.pageView = null;
+    group.pageBounds = null;
   }
 }
 
-function focusPage({ win, shellView, activeId, managing }) {
+function targetWebContents({ win, shellView, activeId, managing }) {
   const page = activeId && !managing && rt(activeId).view;
   const view = page && win.contentView.children.includes(page) ? page : shellView;
-  if (!view.webContents.isDestroyed()) view.webContents.focus();
+  return view?.webContents ?? null;
 }
 
 function showWindow(group) {
+  if (!group || group.win.isDestroyed()) return;
+  focusCoord.cancel();
   makeCurrent(group);
-  const { win } = group;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
+  bringWindowToFront(group.win, {
+    isMac,
+    appHidden: isMac ? () => app.isHidden() : undefined,
+    appShow: isMac ? () => app.show() : undefined,
+  });
 }
 
 function showMain() {
-  if (windows.length) showWindow(windows[0]);
+  const target = windows.find(isUsableWindow) ?? windows[0];
+  if (target) showWindow(target);
 }
 
 function select(id, group = windows[0]) {
@@ -403,8 +448,12 @@ function select(id, group = windows[0]) {
     if (rt(id).status !== "online") void probe(id);
   }
   broadcast();
-  if (!group.win.isFocused()) showWindow(group);
-  focusPage(group);
+  if (!group.win.isFocused()) {
+    showWindow(group);
+    focusCoord.schedulePageFocus(group);
+  } else {
+    focusCoord.schedulePageFocus(group, { immediate: true });
+  }
 }
 
 function showManage(what = "manage", group = windows[0]) {
@@ -458,7 +507,7 @@ function moveTab(source, id, target, slot, point) {
   broadcast();
   if (target.win.isVisible() || target.win.isMinimized()) {
     showWindow(target);
-    focusPage(target);
+    focusCoord.schedulePageFocus(target);
   }
 }
 
@@ -560,6 +609,7 @@ async function confirmUninstallLocal(win) {
 
 let menuSignature = "";
 function rebuildMenu() {
+  focusCoord.cancelMenuSync();
   const current = windows[0];
   const { win, activeId, managing, shellView } = current ?? {};
   const list = store.servers();
@@ -1097,12 +1147,17 @@ function quit() {
 
 app.on("before-quit", () => {
   quitting = true;
+  focusCoord.dispose();
   scheduleMetrics([]);
 });
 // 「只在桌面端运行时运行」：桌面端退出（包括关机、注销、更新后重启）时停掉本机服务端
 app.on("will-quit", () => local.stopWithDesktop());
 app.on("second-instance", showMain);
-app.on("activate", showMain);
+app.on("activate", (_event, hasVisibleWindows) => {
+  const action = shouldRestoreOnActivate(windows, hasVisibleWindows);
+  if (action === "show-main") showMain();
+  else if (action === "unhide-app" && isMac) app.show();
+});
 // 窗口全关了也不退出：菜单栏 / 托盘图标还在
 app.on("window-all-closed", () => {});
 
