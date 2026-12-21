@@ -249,7 +249,7 @@ export function renderChannelFoldedStatus() {
 }
 
 /** 侧栏群组行 hover 时尾部横向叠加展示的成员 Bot 头像组 */
-function renderChannelBotStack(bots) {
+export function renderChannelBotStack(bots) {
   if (!bots?.length) return null;
   const MAX = 4;
   const shown = bots.slice(0, MAX);

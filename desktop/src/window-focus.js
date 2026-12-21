@@ -56,6 +56,24 @@ export function sameBounds(a, b) {
 }
 
 /**
+ * 在目标屏幕工作区内计算弹窗位置：有锚点主窗口时相对主窗口居中，否则在屏幕工作区内居中，
+ * 并严格夹在 workArea 内，确保不会跑出屏幕外。
+ */
+export function centeredBoundsOnArea(workArea, { width, height }, anchorBounds = null) {
+  const w = Math.min(width, workArea.width);
+  const h = Math.min(height, workArea.height);
+  const cx = anchorBounds
+    ? anchorBounds.x + Math.round((anchorBounds.width - w) / 2)
+    : workArea.x + Math.round((workArea.width - w) / 2);
+  const cy = anchorBounds
+    ? anchorBounds.y + Math.round((anchorBounds.height - h) / 2)
+    : workArea.y + Math.round((workArea.height - h) / 2);
+  const x = Math.min(Math.max(workArea.x, cx), workArea.x + Math.max(0, workArea.width - w));
+  const y = Math.min(Math.max(workArea.y, cy), workArea.y + Math.max(0, workArea.height - h));
+  return { x, y, width: w, height: h };
+}
+
+/**
  * 合并并防重入地同步页面 WebContents 焦点与全局应用菜单：
  * - 全局仅保留一个待执行的页面聚焦定时器，切窗时立即取消旧窗口的待聚焦任务；
  * - 真正调用 webContents.focus() 前复核目标窗口仍是当前焦点窗口，且目标 WebContents 尚未聚焦，

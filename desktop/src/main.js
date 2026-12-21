@@ -44,6 +44,7 @@ import { resolveLocalMatch, transposeDirectory } from "./directory-sync.js";
 import { metricTargets } from "./metric-selection.js";
 import {
   bringWindowToFront,
+  centeredBoundsOnArea,
   createFocusCoordinator,
   demoteWindow,
   isUsableWindow,
@@ -600,12 +601,30 @@ function showMain() {
 
 // ---------- 独立原生「桌面端设置 / 用量汇总」窗口 ----------
 
+function utilityAnchorTarget() {
+  const anchorWin = windows.find((g) => !g.win.isDestroyed() && g.win.isFocused())?.win
+    ?? windows.find(isUsableWindow)?.win
+    ?? null;
+  const anchorBounds = anchorWin && !anchorWin.isDestroyed() ? anchorWin.getBounds() : null;
+  const display = anchorBounds
+    ? screen.getDisplayMatching(anchorBounds)
+    : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  return { display, anchorBounds };
+}
+
 function openUtilityWindow(panel = "manage", showWhat = null) {
   hidePopover();
   const title = panel === "usage" ? "用量汇总 · Agent Loft" : "设置 · Agent Loft";
+  const { display, anchorBounds } = utilityAnchorTarget();
   if (utilityWin && !utilityWin.win.isDestroyed()) {
     utilityWin.panel = panel;
     utilityWin.win.setTitle(title);
+    const curBounds = utilityWin.win.getBounds();
+    const curDisplay = screen.getDisplayMatching(curBounds);
+    if (curDisplay.id !== display.id) {
+      const next = centeredBoundsOnArea(display.workArea, { width: curBounds.width, height: curBounds.height }, anchorBounds);
+      utilityWin.win.setBounds(next);
+    }
     broadcast();
     if (showWhat) utilityWin.shellView.webContents.send("shell:show", showWhat);
     bringWindowToFront(utilityWin.win, {
@@ -616,9 +635,12 @@ function openUtilityWindow(panel = "manage", showWhat = null) {
     return utilityWin;
   }
 
+  const initial = centeredBoundsOnArea(display.workArea, { width: 900, height: 640 }, anchorBounds);
   const win = new BrowserWindow({
-    width: 900,
-    height: 640,
+    x: initial.x,
+    y: initial.y,
+    width: initial.width,
+    height: initial.height,
     minWidth: 720,
     minHeight: 500,
     show: false,

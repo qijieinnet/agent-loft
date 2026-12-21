@@ -27,7 +27,8 @@ import {
 } from "../lib/shell-federation.js";
 import { baseName } from "./topbar.js";
 import { renderBotAvatar } from "./bots.js";
-import { renderChannelBadge } from "./channels.js";
+import { renderChannelBadge, renderChannelBotStack } from "./channels.js";
+import { expertIcon } from "./experts.js";
 
 const FED_SIDE_KEY = "aim.fedSide";
 const RECENT_LIMIT = 10;
@@ -62,6 +63,7 @@ const fedState = (() => {
       dirShow: new Map(),
       dirLoading: new Set(),
       dirLoaded: new Set(),
+      imShow: new Map(),
       imLoading: new Set(),
       imLoaded: new Set(),
     };
@@ -80,6 +82,7 @@ const fedState = (() => {
       dirShow: new Map(),
       dirLoading: new Set(),
       dirLoaded: new Set(),
+      imShow: new Map(),
       imLoading: new Set(),
       imLoaded: new Set(),
     };
@@ -390,6 +393,11 @@ export function renderFederatedSidebar({
         const { bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
         const primaryKey = bot.defaultConvKey;
         const active = isTargetActive(server, summary, "conv", primaryKey);
+        const expertInfo = bot.expert ?? {
+          id: bot.expertId || bot.agent || "claude",
+          engine: bot.agent ?? "claude",
+          name: bot.agent || bot.expertId || "智能体",
+        };
         const dmRow = bot.isShared && bot.dmConvKey
           ? (() => {
               const dmActive = isTargetActive(server, summary, "conv", bot.dmConvKey);
@@ -427,6 +435,9 @@ export function renderFederatedSidebar({
               },
               renderBotAvatar(bot, "side"),
               h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
+              h("span", { class: "expert-mark", title: `智能体：${expertInfo.name || bot.agent || ""}` }, expertIcon(expertInfo, "expert-mark-icon")),
+              bot.openRequestCount > 0 ? h("span", { class: "bot-badge-count", title: `${bot.openRequestCount} 条待处理请求` }, String(bot.openRequestCount)) : null,
+              bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
               statusIndicator({ asking, busy, unread }),
             ),
             dmRow,
@@ -452,6 +463,7 @@ export function renderFederatedSidebar({
               },
               renderChannelBadge(ch, "side"),
               h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),
+              renderChannelBotStack(ch.bots),
               ch.pendingCount > 0
                 ? h("span", { class: "ch-side-meta" }, h("span", { class: "dot ask", title: `${ch.pendingCount} 项待处理授权` }))
                 : ch.busy
@@ -459,7 +471,7 @@ export function renderFederatedSidebar({
                   : ch.unreadCount > 0 && !active
                     ? h("span", { class: "ch-side-meta" }, h("span", { class: "ch-unread-pill" }, String(ch.unreadCount > 99 ? "99+" : ch.unreadCount)))
                     : ch.unread && !active
-                      ? statusIndicator({ asking: false, busy: false, unread: true })
+                      ? h("span", { class: "ch-side-meta" }, statusIndicator({ asking: false, busy: false, unread: true }))
                       : null,
             ),
           ),
@@ -595,36 +607,15 @@ export function renderFederatedSidebar({
     const feishuConvs = summary.conversations
       .filter((c) => !c.hidden && c.channel === "feishu")
       .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
-    const seenFeishu = new Set();
+    // 与单服 sidebar.js 保持一致：只展示当前已配置的飞书机器人（不再把已删除机器人的孤立历史会话复活成同名「飞书」幽灵分组）
     for (const bot of summary.feishuBots ?? []) {
       const convs = feishuConvs.filter((c) => c.channelId === bot.id);
       if (bot.enabled === false && convs.length === 0) continue;
-      seenFeishu.add(bot.id);
       rawImGroups.push({
         id: `feishu:${server.id}:${bot.id}`,
         channel: "feishu",
         channelId: bot.id,
         name: bot.name || "飞书",
-        server,
-        summary,
-        convs,
-        askKeys,
-        reads,
-        at: convs[0]?.activeAt ?? 0,
-      });
-    }
-    const orphanFeishu = new Map();
-    for (const c of feishuConvs) {
-      if (seenFeishu.has(c.channelId)) continue;
-      if (!orphanFeishu.has(c.channelId)) orphanFeishu.set(c.channelId, []);
-      orphanFeishu.get(c.channelId).push(c);
-    }
-    for (const [botId, convs] of orphanFeishu) {
-      rawImGroups.push({
-        id: `feishu:${server.id}:${botId}`,
-        channel: "feishu",
-        channelId: botId,
-        name: "飞书",
         server,
         summary,
         convs,
@@ -866,14 +857,15 @@ export function renderFederatedSidebar({
       ),
     );
     if (!expanded) continue;
+    const imShow = fedState.imShow.get(g.id) ?? DIR_LIMIT;
     const loading = fedState.imLoading.has(g.id);
-    for (const c of g.convs.slice(0, DIR_LIMIT)) {
+    for (const c of g.convs.slice(0, imShow)) {
       const active = isTargetActive(g.server, g.summary, "conv", c.key);
       nodes.push(
         h(
           "button",
           {
-            class: `conv-item sub proj-child${active ? " active" : ""}`,
+            class: `conv-item sub${active ? " active" : ""}`,
             "data-key": g.server.id === HOME ? c.key : null,
             title: `${convTitleOf(c)}\n${label} · ${g.server.name}`,
             onclick: () => openConvOn(g.server, c.key),
@@ -888,9 +880,53 @@ export function renderFederatedSidebar({
       );
     }
     if (loading) {
-      nodes.push(h("div", { class: "sub-more proj-child" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
+      nodes.push(h("div", { class: "sub-more" }, h("button", { class: "conv-more", disabled: true }, "加载中…")));
     } else if (!g.convs.length) {
-      nodes.push(h("div", { class: "conv-empty sub proj-child" }, "还没有会话"));
+      nodes.push(h("div", { class: "conv-empty sub" }, "还没有会话"));
+    } else if (g.convs.length > imShow) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                const next = imShow + MORE_STEP;
+                fedState.imShow.set(g.id, next);
+                if (g.server.id === HOME) void loadLocalIm?.(g.channel, g.channelId, next);
+                else {
+                  const params = g.channel === "feishu"
+                    ? { scope: "bot", bot: g.channelId, limit: String(next) }
+                    : { scope: "weixin", user: g.channelId, limit: String(next) };
+                  void loadRemoteImPage(g.server.id, params);
+                }
+                rerender();
+              },
+            },
+            "展开显示",
+          ),
+        ),
+      );
+    } else if (imShow > DIR_LIMIT) {
+      nodes.push(
+        h(
+          "div",
+          { class: "sub-more" },
+          h(
+            "button",
+            {
+              class: "conv-more",
+              onclick: () => {
+                fedState.imShow.set(g.id, DIR_LIMIT);
+                rerender();
+              },
+            },
+            "收起",
+          ),
+        ),
+      );
     }
   }
 

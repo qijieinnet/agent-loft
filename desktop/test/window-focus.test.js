@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   bringWindowToFront,
+  centeredBoundsOnArea,
   createFocusCoordinator,
   demoteWindow,
   sameBounds,
@@ -182,4 +183,27 @@ test("sameBounds：仅在位置或尺寸变化时返回 false", () => {
   assert.equal(sameBounds(a, { x: 0, y: 40, width: 1280, height: 780 }), true);
   assert.equal(sameBounds(a, { x: 0, y: 41, width: 1280, height: 780 }), false);
   assert.equal(sameBounds(null, a), false);
+});
+
+test("centeredBoundsOnArea：在主窗口所在副屏居中打开并夹紧在工作区内", () => {
+  // 副屏位于主屏右侧 [1920, 0, 2560x1415]
+  const secondScreen = { x: 1920, y: 25, width: 2560, height: 1415 };
+  const mainWinOnSecond = { x: 2200, y: 120, width: 1280, height: 820 };
+  assert.deepEqual(
+    centeredBoundsOnArea(secondScreen, { width: 900, height: 640 }, mainWinOnSecond),
+    { x: 2390, y: 210, width: 900, height: 640 },
+  );
+
+  // 无主窗口时在目标屏幕工作区居中
+  assert.deepEqual(
+    centeredBoundsOnArea(secondScreen, { width: 900, height: 640 }, null),
+    { x: 2750, y: 413, width: 900, height: 640 },
+  );
+
+  // 主窗口贴近副屏左边缘时，弹窗夹紧在副屏 workArea 内不跨屏溢出
+  const nearEdge = { x: 1920, y: 25, width: 600, height: 500 };
+  assert.deepEqual(
+    centeredBoundsOnArea(secondScreen, { width: 900, height: 640 }, nearEdge),
+    { x: 1920, y: 25, width: 900, height: 640 },
+  );
 });
