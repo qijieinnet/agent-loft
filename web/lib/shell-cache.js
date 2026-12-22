@@ -4,6 +4,7 @@ const OWNER = "aim.shell.owner";
 const STORE = "directory";
 const CACHE = "loft-shell-v1";
 export const LAST = "aim.server";
+export const LAST_STAGE = "aim.server.stage";
 
 function directory(info) {
   if (info?.self?.id !== "home" || !Array.isArray(info.list) || !info.list.length || info.list.length > 12) return null;
@@ -87,6 +88,7 @@ export function clearDirectory() {
   if (!cachedOwner()) return Promise.resolve();
   localStorage.removeItem(OWNER);
   localStorage.removeItem(LAST);
+  localStorage.removeItem(LAST_STAGE);
   void window.caches?.delete(CACHE).catch(() => {});
   return transact("readwrite", store => store.delete("active")).catch(() => {});
 }

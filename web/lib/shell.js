@@ -3,7 +3,7 @@ import { api } from "./api.js";
 import { closeMenu, showMenu } from "./overlay.js";
 import { cancelRelays, forgetRelay, syncRelay } from "./shell-relay.js";
 import { createFederation } from "./shell-federation.js";
-import { LAST, cachedOwner, clearDirectory, saveDirectory } from "./shell-cache.js";
+import { LAST, LAST_STAGE, cachedOwner, clearDirectory, saveDirectory } from "./shell-cache.js";
 import { currentPushSub, releaseForeignPushSub } from "./push.js";
 import { setHostKeyboardControl } from "./keyboard.js";
 import { desktop, desktopFrameless, desktopMac, desktopWebServers, framed, isAdmin, S, ui } from "../state.js";
@@ -488,6 +488,7 @@ function showCurrent() {
   const allMode = SH.role === "host" && SH.current === ALL && SH.servers.length >= 2;
   const stage = allMode ? SH.stage : SH.current;
   const remoteStage = SH.role === "host" && stage !== HOME;
+  S.shellRemote = remoteStage;
   document.documentElement.classList.toggle("shell-all", allMode);
   document.documentElement.classList.toggle("shell-all-remote", allMode && remoteStage);
   if (!box) {
@@ -495,8 +496,10 @@ function showCurrent() {
     if (ui.main) ui.main.inert = false;
     return;
   }
-  // 跟着当前历史记录保存：刷新沿用这台或融合模式，新打开的对话链接仍可直接定位本机。
-  history.replaceState({ ...history.state, loftServer: SH.current }, "");
+  // 切离本机时清掉旧会话地址，尚未消费的通知由 applyLanding 转交目标机台。
+  const clearHash = remoteStage && location.hash && !new URLSearchParams(location.search).has("srv");
+  history.replaceState({ ...history.state, loftServer: SH.current, loftStage: stage }, "",
+    clearHash ? location.pathname + location.search : location.href);
   box.hidden = !remoteStage;
   for (const [id, f] of frames) f.wrap.classList.toggle("on", id === stage);
   // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏可交互，仅把底层本机主舞台设 inert
@@ -519,10 +522,14 @@ if (desktopFrameless && desktopMac) {
   });
 }
 
+// 缓存目录可能过期。只重试未命中的启动目标，期间的主动切换优先。
+let pendingLanding = null;
+
 /** 外壳上切到哪台（或切到 ALL 融合模式） */
 export function switchServer(id) {
   if (SH.role !== "host") return;
   if (id !== ALL && !SH.servers.some((s) => s.id === id)) return;
+  pendingLanding = null;
   closeMenu();
   const prev = SH.current;
   if (id === ALL) {
@@ -536,6 +543,7 @@ export function switchServer(id) {
   }
   // 冷启动时 applyShellInfo 已经选中通知对应的机台，仍要记住这次选择。
   localStorage.setItem(LAST, id);
+  localStorage.setItem(LAST_STAGE, SH.stage);
   if (id !== prev) {
     SH.current = id;
     showCurrent();
@@ -566,7 +574,9 @@ export function switchStage(serverId, target = null) {
     return;
   }
   const changed = SH.stage !== serverId;
+  pendingLanding = null;
   SH.stage = serverId;
+  localStorage.setItem(LAST_STAGE, serverId);
   const f = serverId === HOME ? null : ensureFrame(serverId);
   if (changed) {
     showCurrent();
@@ -646,15 +656,18 @@ export function applyDesktopShellInfo(override, want) {
 
 /**
  * 服务端给的列表（bootstrap 的 servers）。启动时、设置里改了之后调；null 就是没有别的服务器了。
- * 首次调用时 want 是想先显示哪台（通知点进来的、上次看的）
+ * 首次调用时 want 选择单服或全部模式，wantStage 指定全部模式下要显示的机台。
  */
-export function applyShellInfo(rawInfo, want, cached = false) {
+export function applyShellInfo(rawInfo, want, cached = false, wantStage) {
   if (desktopBlocksWebServers || framed) return;
   if (!cached) baseShellInfo = rawInfo ?? null;
   const info = !cached && desktopOverride && desktopWebServers ? mergeShellInfo(rawInfo, desktopOverride) : rawInfo;
+  const wasCached = SH.cached;
   SH.cached = cached;
   if (!cached && S.user) void saveDirectory(S.user.id, info);
-  frameable ??= new Set((info?.list ?? []).map((s) => s.url));
+  // 缓存目录可能比入口页面旧，首次在线列表补齐可加载的机台。之后设置变更仍需刷新。
+  const fromCache = wasCached && !cached;
+  if (!frameable || fromCache) frameable = new Set((info?.list ?? []).map((s) => s.url));
   if (desktopOverride && desktopWebServers) {
     for (const s of desktopOverride.list) if (s?.url) frameable.add(s.url);
   }
@@ -687,16 +700,18 @@ export function applyShellInfo(rawInfo, want, cached = false) {
     setFrameState(f);
   }
   rerender();
-  const validPick = (id) => id === ALL || SH.servers.some((s) => s.id === id);
   if (first) {
-    const last = localStorage.getItem(LAST);
-    const pick = want ?? last ?? HOME;
-    SH.current = validPick(pick) ? pick : HOME;
-    SH.stage = SH.current === ALL ? HOME : SH.current;
-  } else {
-    if (!validPick(SH.current)) SH.current = HOME;
-    if (!SH.servers.some((s) => s.id === SH.stage)) SH.stage = HOME;
-    if (SH.current !== ALL) SH.stage = SH.current;
+    SH.current = want ?? localStorage.getItem(LAST) ?? HOME;
+    SH.stage = SH.current === ALL ? (wantStage ?? localStorage.getItem(LAST_STAGE) ?? HOME) : SH.current;
+  } else if (fromCache && pendingLanding) {
+    SH.current = pendingLanding.current;
+    SH.stage = pendingLanding.stage;
+  }
+  pendingLanding = null;
+  if (!SH.servers.some(s => s.id === SH.stage)) {
+    if (cached) pendingLanding = { current: SH.current, stage: SH.stage };
+    if (SH.current !== ALL) SH.current = HOME;
+    SH.stage = HOME;
   }
   const selected = ensureFrame(activeStageServer());
   showCurrent();
@@ -710,6 +725,7 @@ export function applyShellInfo(rawInfo, want, cached = false) {
 }
 
 function closeHost() {
+  pendingLanding = null;
   SH.cached = false;
   if (SH.role !== "host") return;
   federation.reset();

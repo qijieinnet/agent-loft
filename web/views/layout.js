@@ -322,10 +322,15 @@ function applyLanding(info, cached) {
   const url = new URL(location.href);
   const srv = url.searchParams.get("srv");
   const keepAll = srv && localStorage.getItem(LAST) === ALL;
-  const want = keepAll ? ALL : (srv || history.state?.loftServer || (url.hash.length > 1 ? HOME : undefined));
-  applyShellInfo(info, want, cached);
+  const hasHash = url.hash.length > 1;
+  const want = keepAll ? ALL : (srv || history.state?.loftServer || (hasHash ? HOME : undefined));
+  const wantStage = srv ? srv : (history.state?.loftServer === ALL
+    ? history.state.loftStage : (!history.state?.loftServer && hasHash ? HOME : undefined));
+  applyShellInfo(info, want, cached, wantStage);
   if (srv && (!cached || srv === HOME || SH.servers.some(s => s.id === srv))) {
     if (srv !== HOME) routeNotice(url);
+    // 即使初始化时已经直达本机，也要记住通知选中的舞台。
+    else if (isAllMode()) switchStage(HOME);
     url.searchParams.delete("srv");
     history.replaceState(history.state, "", url.pathname + url.search + (srv === HOME ? url.hash : ""));
   }

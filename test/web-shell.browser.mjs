@@ -36,6 +36,10 @@ async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = 
     window.WebSocket = class { readyState = 0; close() {} send() {} };
     window.mockSub = { endpoint, options: {}, toJSON() { return { endpoint: this.endpoint, keys: { p256dh: "test", auth: "test" } }; } };
     window.opened = [];
+    window.stages = [];
+    document.addEventListener("aim:shell-active", () => {
+      if (window.shell?.SH.role === "host") window.stages.push(window.shell.activeStageServer());
+    });
     document.addEventListener("aim:shell-open", (e) => window.opened.push(e.detail));
   }, { endpoint });
   await context.route("**/*", async (route) => {
@@ -53,15 +57,22 @@ async function fixture(t, { relayDelay = 0, unsubscribeDelay = 0, guestAuthed = 
       }
       let data = { ok: true };
       if (url.pathname === "/api/me") data = { authed: url.origin !== guest || guestAuthed, user: { id: "u1", role: "admin" } };
+      if (url.pathname === "/api/bootstrap" && url.origin === guest && !guestAuthed) return route.fulfill({ status: 401, json: {} });
       if (url.pathname === "/api/bootstrap") data = {
         user: { id: "u1", role: "admin" }, servers: info, agents: [], bots: [], pending: [], conversations: [conv],
         workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
       };
+      if (url.pathname === "/api/bootstrap" && url.searchParams.get("current") === "web:42") {
+        data.conversations.push({ ...conv, key: "web:42", channelId: "42", activeAt: 0 });
+      }
       if (url.pathname.endsWith("/history")) data = { info: { ...conv, key: decodeURIComponent(url.pathname.split("/")[3]) }, allowedAgents: [], messages: [], live: [], interactions: [], pending: [], seq: 0 };
       if (url.pathname === "/api/push/relay-key") data = { publicKey: "test", privateJwk: {} };
       return route.fulfill({ json: data });
     }
     if (url.origin === guest && url.pathname === "/" && guestDown) return route.fulfill({ status: 503, body: "Offline" });
+    if (url.pathname === "/" && url.searchParams.has("loft-relay")) {
+      return route.fulfill({ contentType: "text/html", body: await fs.readFile(new URL("web/relay.html", root)) });
+    }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: index.replace('<script type="module" src="/app.js"></script>', `<script type="module">
         import * as shell from '/lib/shell.js'; import { S } from '/state.js'; window.shell = shell; window.S = S;
         import { boot } from '/views/layout.js'; await boot();
@@ -112,7 +123,14 @@ test("嵌入页退出先等注册完成，再退订，不影响外壳的浏览�
 
 test("通过切换菜单往返，角标同步，隐藏页面不被视为正在查看", async (t) => {
   const { page, frame } = await fixture(t);
-  await frame.evaluate(() => window.shell.reportShellState(2, 1));
+  // 同步更新数据源，避免侧栏重绘时把刚上报的角标重置。
+  const report = (busy) => frame.evaluate(async busy => {
+    window.S.convs.get("web:1").busy = busy;
+    window.S.pending.clear();
+    if (busy) for (const id of ["a", "b"]) window.S.pending.set(id, { id, convKey: "web:1", spec: { kind: "approval" } });
+    (await import("/views/sidebar.js")).reportDesktop();
+  }, busy);
+  await report(true);
   await page.waitForFunction(() => window.shell.SH.servers[1].pending === 2);
   await page.locator(".side-switch .server-switch").click();
   const current = page.locator('.srv-item[aria-current="true"]');
@@ -123,7 +141,7 @@ test("通过切换菜单往返，角标同步，隐藏页面不被视为正在�
   assert.equal(await name.evaluate((el) => getComputedStyle(el).animationName), "shimmer");
   await page.emulateMedia({ reducedMotion: "reduce" });
   assert.equal(await name.evaluate((el) => getComputedStyle(el).animationName), "none");
-  await frame.evaluate(() => window.shell.reportShellState(0, 0));
+  await report(false);
   await page.waitForFunction(() => !document.querySelector(".menu .shimmer"), null, { polling: 50 });
   assert.equal(await guestRow.innerText(), "Guest");
   await guestRow.click();
@@ -234,7 +252,7 @@ test("跨设备通知从开屏到远端首屏沿用同一个 Logo 动画", async
   for (const [url, gate] of [
     [`${host}/api/bootstrap*`, hostBoot],
     [`${guest}/lib/shell.js`, guestModule],
-    [`${guest}/api/me`, guestBoot],
+    [`${guest}/api/bootstrap*`, guestBoot],
   ]) {
     await page.route(url, async (route) => { await gate.promise; await route.fallback(); });
   }
@@ -271,10 +289,16 @@ test("跨设备通知从开屏到远端首屏沿用同一个 Logo 动画", async
 
 test("刷新恢复所选服务器，新开的本机会话链接与通知链接仍优先定位", async (t) => {
   const { page, context } = await fixture(t);
+  await page.waitForFunction(() => location.hash === "#web%3A1");
   await page.evaluate((id) => window.shell.switchServer(id), serverId);
+  assert.equal(page.url(), host + "/");
+  assert.equal(await page.evaluate(() => localStorage.getItem("aim.server.stage")), serverId);
   await page.reload();
   await page.waitForFunction(() => window.booted);
   assert.equal(await page.evaluate(() => window.shell.SH.current), serverId);
+  const cold = await mobileLanding(context);
+  assert.equal(await cold.evaluate(() => window.shell.SH.current), serverId);
+  await cold.close();
   // 同一个浏览器另开一个本机链接，不继承其他标签页的历史记录状态。
   const direct = await context.newPage();
   await direct.goto(`${host}/#web%3A1`);
@@ -288,4 +312,100 @@ test("刷新恢复所选服务器，新开的本机会话链接与通知链接�
   await direct.goto(`${host}/?srv=home#web%3A1`);
   await direct.waitForFunction(() => window.booted);
   assert.equal(await direct.evaluate(() => window.shell.SH.current), "home");
+});
+
+async function mobileLanding(context, path = "/") {
+  const page = await context.newPage();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(host + path);
+  await page.waitForFunction(() => window.booted);
+  return page;
+}
+
+async function assertAllStage(page, expected) {
+  assert.deepEqual(await page.evaluate(() => ({
+    mode: window.shell.SH.current, stage: window.shell.activeStageServer(),
+    history: [history.state.loftServer, history.state.loftStage],
+    shown: [...new Set(window.stages)], remote: window.S.shellRemote,
+  })), { mode: "all", stage: expected, history: ["all", expected], shown: [expected], remote: expected !== "home" });
+}
+
+test("手机全部模式切离本机清除旧地址，刷新与无历史冷启动恢复远端，本机直链优先", async t => {
+  const { page, context, calls } = await fixture(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => location.hash === "#web%3A1");
+  await page.evaluate(async id => {
+    history.replaceState(history.state, "", "?keep=1" + location.hash);
+    window.shell.switchServer("all");
+    window.shell.switchStage(id);
+    (await import("/state.js")).setContentHash("#late");
+  }, serverId);
+  assert.equal(page.url(), host + "/?keep=1");
+  assert.deepEqual(await page.evaluate(() => [localStorage.getItem("aim.server"), localStorage.getItem("aim.server.stage")]), ["all", serverId]);
+  calls.length = 0;
+  await page.reload();
+  await page.waitForFunction(() => window.booted);
+  await assertAllStage(page, serverId);
+  await page.close();
+  const cold = await mobileLanding(context);
+  await assertAllStage(cold, serverId);
+  await cold.frameLocator(".server-frame.on iframe").locator(".layout").waitFor();
+  assert.equal(calls.some(c => c.origin === host && c.path.endsWith("/history")), false);
+  const direct = await mobileLanding(context, "/#web%3A42");
+  assert.deepEqual(await direct.evaluate(() => [window.shell.SH.current, window.S.current]), ["home", "web:42"]);
+  // 其他标签页改了上次选择，本页刷新仍优先沿用自己的舞台。
+  await direct.evaluate(() => window.shell.switchServer("all"));
+  await cold.reload();
+  await cold.waitForFunction(() => window.booted);
+  await assertAllStage(cold, serverId);
+});
+
+test("手机全部模式通知一步直达主服或远端，保留模式并更新舞台", async t => {
+  const { page, context } = await fixture(t);
+  await page.evaluate(id => {
+    window.shell.switchServer("all");
+    window.shell.switchStage(id);
+  }, serverId);
+  await page.close();
+  const home = await mobileLanding(context, "/?srv=home#web%3A42");
+  await assertAllStage(home, "home");
+  assert.equal(home.url(), host + "/#web%3A42");
+  assert.deepEqual(await home.evaluate(() => [window.S.current, localStorage.getItem("aim.server.stage")]), ["web:42", "home"]);
+  const remote = await mobileLanding(context, "/?srv=" + serverId + "#web%3A2");
+  await assertAllStage(remote, serverId);
+  assert.equal(remote.url(), host + "/");
+  assert.equal(await remote.evaluate(() => localStorage.getItem("aim.server.stage")), serverId);
+  const frame = await (await remote.waitForSelector(".server-frame.on iframe")).contentFrame();
+  await frame.waitForFunction(() => window.S?.current === "web:2");
+  assert.equal(await frame.evaluate(() => location.hash), "#web%3A2");
+});
+
+test("缓存目录缺失远端时用在线目录重试，缓存期间主动切换则不覆盖", async t => {
+  const { page, context } = await fixture(t);
+  for (const manual of [false, true]) {
+    await page.evaluate(async ({ info, id }) => {
+      const { saveDirectory } = await import("/lib/shell-cache.js");
+      const saved = new Promise(resolve => document.addEventListener("aim:shell-cache", () => resolve(), { once: true }));
+      saveDirectory("u1", { ...info, list: [{ id: "old", name: "Old", url: "https://old.example.test" }] });
+      await saved;
+      localStorage.setItem("aim.server", "all");
+      localStorage.setItem("aim.server.stage", id);
+    }, { info, id: serverId });
+    const cold = await context.newPage();
+    const gate = Promise.withResolvers();
+    await cold.route(host + "/api/bootstrap*", async route => { await gate.promise; await route.fallback(); });
+    await cold.goto(host, { waitUntil: "domcontentloaded" });
+    try {
+      await cold.waitForFunction(() => window.shell?.SH.cached);
+      assert.equal(await cold.evaluate(() => window.shell.activeStageServer()), "home");
+      if (manual) await cold.evaluate(() => window.shell.switchServer("home"));
+    } finally {
+      gate.resolve();
+    }
+    await cold.waitForFunction(() => window.booted);
+    assert.deepEqual(await cold.evaluate(() => [window.shell.SH.current, window.shell.activeStageServer()]),
+      manual ? ["home", "home"] : ["all", serverId]);
+    if (!manual) await cold.frameLocator(".server-frame.on iframe").locator(".layout").waitFor();
+    await cold.close();
+  }
 });

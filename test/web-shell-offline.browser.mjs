@@ -2,15 +2,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tsImport } from "tsx/esm/api";
 
 const { chromium } = await import(process.env.AGENT_LOFT_PLAYWRIGHT || "playwright-core");
-const { webAssets, stampIndex } = await tsImport("../src/channels/web/assets.ts", import.meta.url);
+const { webAssets, stampIndex, buildCssBundle } = await tsImport("../src/channels/web/assets.ts", import.meta.url);
 const root = new URL("../", import.meta.url);
-const { token, assets } = await webAssets("test", fileURLToPath(new URL("web/", root)), []);
+const webRoot = fileURLToPath(new URL("web/", root));
+// 用例需要直接导入同一份 shell.js。即使刚跑过 build:web，也使用源码模式的离线清单。
+async function sourceAssets() {
+  const dir = await mkdtemp(join(tmpdir(), "loft-shell-"));
+  try {
+    await cp(webRoot, dir, { recursive: true, filter: path => !["dist", "vendor-built"].includes(basename(path)) });
+    return await webAssets("test", dir, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+const { token, assets } = await sourceAssets();
 const index = await readFile(new URL("web/index.html", root), "utf8");
+const css = await buildCssBundle(webRoot, index);
 const vendor = {
   "vendor/marked.js": "node_modules/marked/lib/marked.esm.js",
   "vendor/purify.js": "node_modules/dompurify/dist/purify.es.mjs",
@@ -34,6 +48,7 @@ async function server(t, name) {
       if (path === "/api/me") data = { authed: !!state.user, user: state.user };
       if (path === "/api/bootstrap") {
         if (state.gate) await state.gate;
+        if (!state.user) return res.writeHead(401, { "Content-Type": "application/json" }).end("{}");
         data = { user: state.user, servers: state.servers, agents: [], bots: [], pending: [], conversations: [conv],
           workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] } };
       }
@@ -43,7 +58,7 @@ async function server(t, name) {
     }
     if (path === "/") {
       const embed = state.servers?.list.map(s => s.url).join(" ") || "'self'";
-      const page = !state.legacy && url.searchParams.has("loft-relay") ? await readFile(new URL("web/relay.html", root)) : stampIndex(index, state.version, assets);
+      const page = !state.legacy && url.searchParams.has("loft-relay") ? await readFile(new URL("web/relay.html", root)) : stampIndex(index, state.version, assets, { bundleCss: true });
       return res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-cache", "Vary": "Accept-Encoding",
         "Content-Security-Policy": `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src ${embed}; frame-ancestors ${state.parent ?? "'none'"}`,
       }).end(page);
@@ -51,7 +66,7 @@ async function server(t, name) {
     const file = path.replace(/^\/v\/[a-f0-9]{12}\//, "").replace(/^\//, "");
     if (!/^[\w./-]+$/.test(file) || file.includes("..") || file === state.broken) return res.writeHead(404).end();
     try {
-      const body = await readFile(new URL(vendor[file] ?? "web/" + file, root));
+      const body = file === "css/bundle.css" ? css : await readFile(new URL(vendor[file] ?? "web/" + file, root));
       const mime = file.endsWith(".css") ? "text/css" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
       res.writeHead(200, { "Content-Type": mime, "Cache-Control": path.startsWith("/v/") ? "max-age=31536000, immutable" : "no-cache" }).end(body);
     } catch {
@@ -316,21 +331,21 @@ test("退出账号时销毁尚未握手的订阅同步页", async t => {
   assert.equal(one.calls.includes("/api/push/relay"), false);
 });
 
-test("入口换账号后在新列表返回之前撤掉旧机台和缓存", async t => {
+test("入口 bootstrap 确认换账号后撤掉旧机台、舞台选择和缓存", async t => {
   const { page, host } = await fixture(t);
   host.user = { id: "u2", role: "member" };
   host.servers = null;
-  const gate = Promise.withResolvers();
-  host.gate = gate.promise;
-  const boot = page.waitForRequest(r => r.url().startsWith(host.origin + "/api/bootstrap"));
-  await page.goto(host.origin + "/?srv=One#web%3A22", { waitUntil: "domcontentloaded" });
-  await boot;
-  try {
-    assert.equal(await page.locator(".shell-status, .server-frame").count(), 0);
-    assert.equal(await cachedDirectory(page), null);
-  } finally {
-    gate.resolve();
-  }
+  await page.evaluate(async () => {
+    const url = new URL("lib/shell.js", document.querySelector("script[type=module]").src);
+    const shell = await import(url.href);
+    shell.switchServer("all");
+    shell.switchStage("One");
+  });
+  assert.equal(await page.evaluate(() => localStorage.getItem("aim.server.stage")), "One");
+  await page.reload();
   await page.locator(".layout").waitFor();
+  await page.locator(".server-frame").waitFor({ state: "detached" });
+  assert.deepEqual(await page.evaluate(() => ["aim.server", "aim.server.stage"].map(k => localStorage.getItem(k))), [null, null]);
+  assert.equal(await cachedDirectory(page), null);
   assert.equal(await page.locator(".server-switch").count(), 0);
 });

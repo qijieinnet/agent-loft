@@ -18,6 +18,8 @@ export const S = {
   draftPlan: false,
   draftFastModel: null,
   current: null,
+  /** 外壳正在展示远端舞台，后台本机会话不再改写顶层地址。 */
+  shellRemote: false,
   /** 新对话的引擎（claude / codex），跟着选的专家走 */
   draftAgent: localStorage.getItem("aim.agent") || null,
   /** 新对话选的专家：内置的就是 claude / codex，自定义的是专家 id。记住上次的选择 */
@@ -71,6 +73,7 @@ export function contentHash() {
 }
 
 export function setContentHash(hash) {
+  if (S.shellRemote) return;
   if (ui.settings) {
     history.replaceState({ ...history.state, settingsReturnHash: hash }, "", location.hash);
   } else {
