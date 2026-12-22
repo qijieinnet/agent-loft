@@ -126,6 +126,7 @@ select {
 }
 
 #app:empty + .boot,
+body:has(> #app > .shell-connecting) > .boot,
 body:has(> .server-frames:not([hidden]) > .on.loading) > .boot {
   display: grid;
 }

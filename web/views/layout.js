@@ -302,13 +302,18 @@ if (!framed && !desktop && navigator.serviceWorker) {
 
 function homeStatus(failed) {
   const home = SH.servers[0];
+  if (!failed) {
+    const pill = mountSwitcher("boot", h("div", { class: "srv-pill shell-boot-pill" }));
+    fill($app, h("div", { class: "shell-connecting", role: "status", "aria-label": `正在连接 ${home.name}…` }, pill));
+    return;
+  }
   const card = h("div", { class: "auth-card", role: "status" },
-    h("h1", {}, failed ? `暂时连不上 ${home.name}` : `正在连接 ${home.name}…`),
+    h("h1", {}, `暂时连不上 ${home.name}`),
     h("p", {}, "可从本地保存的列表打开其他服务器。"),
     ...SH.servers.slice(1).map(server => h("button", {
       class: "btn", onclick: () => switchServer(server.id),
     }, server.name)),
-    failed ? h("button", { class: "btn primary", onclick: () => retryHome?.() }, "重新连接") : null,
+    h("button", { class: "btn primary", onclick: () => retryHome?.() }, "重新连接"),
   );
   fill($app, h("div", { class: "auth shell-status" }, card));
 }

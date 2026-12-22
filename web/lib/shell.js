@@ -94,6 +94,11 @@ const emit = (name, detail) => document.dispatchEvent(new CustomEvent(name, { de
 const mounted = new Map();
 
 export function mountSwitcher(name, el) {
+  const bootEl = mounted.get("boot");
+  if (name !== "boot" && bootEl && !bootEl.isConnected) {
+    if (ui.menu?.anchor?.parentElement === bootEl) closeMenu();
+    mounted.delete("boot");
+  }
   el.classList.add("server-switcher");
   mounted.set(name, el);
   renderSwitcher(el);
@@ -101,7 +106,14 @@ export function mountSwitcher(name, el) {
 }
 
 function rerender() {
-  for (const el of mounted.values()) renderSwitcher(el);
+  for (const [name, el] of mounted) {
+    if (name === "boot" && !el.isConnected) {
+      if (ui.menu?.anchor?.parentElement === el) closeMenu();
+      mounted.delete(name);
+      continue;
+    }
+    renderSwitcher(el);
+  }
   // 切换器重绘会更新 hidden；已就绪的 iframe 不能再被加载期间的浮动按钮盖住。
   for (const f of frames.values()) f.pill.hidden = f.ready && !f.booting;
   emit("aim:servers");

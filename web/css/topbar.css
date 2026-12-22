@@ -412,10 +412,6 @@ html.desktop-frameless.desktop-mac .auth-switch {
   top: calc(var(--mac-tl-h) + 8px);
 }
 
-html.desktop-frameless.desktop-mac .srv-pill {
-  top: calc(var(--mac-tl-h) + 8px);
-}
-
 @media (max-width: 768px) {
   /* 窄窗口下侧栏收起，顶栏与设置页贴着窗口左边缘：左上角按钮避让红绿灯 */
   html.desktop-frameless.desktop-mac .topbar {

@@ -184,17 +184,34 @@
   flex-wrap: wrap;
 }
 
-/* iframe 里的页面还没报到（加载中、没响应）时浮在左上角的切换按钮：不然手机上就回不去了 */
+/* iframe 或入口页还没就绪时浮在右上角的切换按钮：不遮挡中间开屏动画，手机/桌面随时可切 */
 .srv-pill {
   position: absolute;
-  top: calc(env(safe-area-inset-top) + 8px);
-  left: 8px;
+  top: calc(env(safe-area-inset-top) + 10px);
+  right: calc(env(safe-area-inset-right) + 12px);
+  left: auto;
   z-index: 2;
-  max-width: min(260px, calc(100vw - 16px));
+  max-width: min(260px, calc(100vw - 24px));
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;
   box-shadow: var(--shadow);
+}
+
+/* 入口连接中：保持底层 .boot 居中动画无缝续播，仅在右上角浮出服务器切换入口 */
+.shell-connecting {
+  position: absolute;
+  inset: 0;
+  z-index: 38;
+  pointer-events: none;
+}
+
+.shell-connecting > .srv-pill {
+  pointer-events: auto;
+}
+
+body:has(> .server-frames:not([hidden])) .shell-connecting {
+  display: none;
 }
 
 /* ---------- 设置 → 服务器 ---------- */
