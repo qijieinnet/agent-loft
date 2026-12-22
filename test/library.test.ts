@@ -198,3 +198,37 @@ test("删除会话时仍在收录的 agent 文件不会重新出现在磁盘和�
   assert.equal(library.listLibrary(alice).files.some((f) => f.convKey === key), false);
   assert.equal(fs.existsSync(original), true, "工作区原文件不属于托管附件，保留");
 });
+
+test("群组上传目录和已发送附件在重启 tidyLibrary 及超过 24 小时后完整保留，未发送草稿过期才清理", async () => {
+  const { createBot } = await import("../src/core/bots.js");
+  const { createBotChannel, appendChannelMessage, deleteBotChannel } = await import("../src/core/bot-channels.js");
+  const bot = createBot(alice.id, { expertId: "claude", name: "群组成员" }, ["claude"]);
+  const ch = createBotChannel(alice.id, { name: "附件保留测试群", botIds: [bot.id] }, ["claude"]);
+  const chKey = `channel:${ch.id}`;
+
+  const sentImg = uploads.saveBuffer({ key: chKey, subdir: "cu_sent", name: "sent.png", data: PNG });
+  const unsentImg = uploads.saveBuffer({ key: chKey, subdir: "cu_unsent", name: "draft.png", data: PNG });
+  appendChannelMessage({
+    channelId: ch.id,
+    authorKind: "user",
+    authorId: alice.id,
+    authorName: alice.name,
+    text: "发一张图",
+    attachments: [{ kind: sentImg.kind, name: sentImg.name, path: sentImg.path, size: sentImg.size }],
+  });
+
+  // 1. 立即执行 tidyLibrary（模拟重启/升级）：群组目录与两个文件都在
+  library.tidyLibrary();
+  assert.equal(fs.existsSync(sentImg.path), true, "重启后群组已发送图片不应被删除");
+  assert.equal(fs.existsSync(unsentImg.path), true, "未满 24 小时的群组草稿暂保留");
+
+  // 2. 超过 24 小时后再 tidyLibrary：已发送图片保留，未发送孤儿草稿清理
+  library.tidyLibrary(Date.now() + 2 * 86400_000);
+  assert.equal(fs.existsSync(sentImg.path), true, "超过 24 小时后群组已发送图片依然保留");
+  assert.equal(fs.existsSync(unsentImg.path), false, "超过 24 小时的未发送孤儿草稿应清理");
+
+  // 3. 彻底删除群组后，tidyLibrary 正常回收该群组上传目录
+  deleteBotChannel(alice.id, ch.id);
+  library.tidyLibrary();
+  assert.equal(fs.existsSync(uploads.uploadsDirFor(chKey)), false, "群组彻底删除后应回收上传目录");
+});

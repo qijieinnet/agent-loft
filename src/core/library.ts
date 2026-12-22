@@ -376,9 +376,48 @@ export function backfillLibrary(): number {
   });
 }
 
+function hasUploadOwner(key: string): boolean {
+  if (getConversation(key)) return true;
+  if (key.startsWith("channel:")) {
+    const channelId = key.slice("channel:".length);
+    if (channelId && sql("SELECT 1 FROM bot_channels WHERE id = ?").get(channelId)) return true;
+  }
+  return false;
+}
+
+function addResolvedPath(set: Set<string>, filePath: string): void {
+  if (!filePath) return;
+  set.add(path.resolve(filePath));
+  try {
+    set.add(fs.realpathSync(filePath));
+  } catch {
+    // 文件不存在或不可访问时保留原始解析路径即可
+  }
+}
+
+function channelMessageAttachmentPaths(): Set<string> {
+  const paths = new Set<string>();
+  const rows = sql("SELECT attachments_json FROM bot_channel_messages WHERE attachments_json != '' AND attachments_json != '[]'").all() as {
+    attachments_json: string;
+  }[];
+  for (const row of rows) {
+    try {
+      const items = JSON.parse(row.attachments_json) as unknown;
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        const filePath = typeof item === "object" && item && "path" in item ? String((item as { path?: unknown }).path ?? "") : "";
+        if (filePath) addResolvedPath(paths, filePath);
+      }
+    } catch {
+      // 忽略损坏的附件 JSON
+    }
+  }
+  return paths;
+}
+
 /**
- * 启动时收拾：对话已经不在了的，上传目录和索引一起删；文件已经没了的索引删掉；
- * 上传了一直没发出去（不在索引里）、超过一天的文件删掉
+ * 启动时收拾：对话与群组已经不在了的，上传目录和索引一起删；文件已经没了的索引删掉；
+ * 上传了一直没发出去（不在索引和群组消息附件里）、超过一天的文件删掉
  */
 export function tidyLibrary(now = Date.now()): { removed: number } {
   let removed = 0;
@@ -395,20 +434,27 @@ export function tidyLibrary(now = Date.now()): { removed: number } {
     } catch {
       continue;
     }
-    if (getConversation(key)) continue;
+    if (hasUploadOwner(key)) continue;
     fs.rmSync(path.join(uploadsRoot, entry), { recursive: true, force: true });
     removed += Number(sql("DELETE FROM files WHERE conv_key = ?").run(key).changes);
   }
-  const indexed = new Set<string>();
+  const indexed = channelMessageAttachmentPaths();
   for (const row of sql("SELECT id, path FROM files").all() as { id: string; path: string }[]) {
-    if (fs.existsSync(row.path)) indexed.add(row.path);
+    if (fs.existsSync(row.path)) addResolvedPath(indexed, row.path);
     else {
       sql("DELETE FROM files WHERE id = ?").run(row.id);
       removed++;
     }
   }
   for (const file of walk(uploadsRoot)) {
-    if (indexed.has(file)) continue;
+    const resolved = path.resolve(file);
+    let real = resolved;
+    try {
+      real = fs.realpathSync(file);
+    } catch {
+      // 忽略
+    }
+    if (indexed.has(resolved) || indexed.has(real)) continue;
     try {
       if (now - fs.statSync(file).mtimeMs < UNSENT_TTL) continue;
       fs.rmSync(file, { force: true });
