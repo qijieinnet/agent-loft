@@ -5,7 +5,18 @@
 //   - Hub 事件桥接：把底层各 Bot Conversation 的流式输出、思考步骤、结果、报错与审批卡实时映射回统一群组时间线；
 //   - 群组内协作执行：channel_assign / channel_transfer / channel_reply / send_to_channel / 群组定时任务执行与上下文压缩。
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { endChannelTaskGrant, type ChannelApprovalScope } from "./approval-policy.js";
+import {
+  DEFAULT_WATCHDOG_CONFIG,
+  evaluateRunHealth,
+  normalizeStepSignature,
+  parseCheckinVerdict,
+  type CheckinVerdictRecord,
+  type WatchdogAlert,
+  type WatchdogConfig,
+} from "./channel-watchdog.js";
 import { linkedUser } from "./feishu-links.js";
 import { conflictKey, resourceKey } from "./channel-resources.js";
 import {
@@ -45,7 +56,7 @@ import {
 import { botUnavailableReason, getBot, type Bot } from "./bots.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { interactions, type Interaction } from "./interactions.js";
-import { getConversation } from "./store.js";
+import { deleteConversation, getConversation } from "./store.js";
 import { isSilentReply, stripSilentMark } from "./task-prompt.js";
 import type { AttachmentInfo, SavedAttachment, TurnChanges } from "./types.js";
 import { getUser } from "./users.js";
@@ -56,6 +67,18 @@ const MAX_PEER_REPLIES_PER_ROOT = 2;
 const DELTA_MAX_CHARS = 32_000;
 const DELTA_MAX_MESSAGES = 40;
 const COLLAB_TIMEOUT_MS = 30 * 60_000;
+const CHECKIN_TIMEOUT_MS = 90_000;
+const execFileAsync = promisify(execFile);
+
+let watchdogConfig: WatchdogConfig = DEFAULT_WATCHDOG_CONFIG;
+
+/** 测试用：覆盖群组委托哨兵阈值 */
+export function setWatchdogConfigForTest(cfg?: Partial<WatchdogConfig>): void {
+  watchdogConfig = cfg ? { ...DEFAULT_WATCHDOG_CONFIG, ...cfg } : DEFAULT_WATCHDOG_CONFIG;
+}
+
+/** 内部只读巡检临时会话集合：不进入群组时间线，结束后即清理 */
+const internalInspectKeys = new Set<string>();
 
 // ---------- 运行态追踪 ----------
 
@@ -78,6 +101,9 @@ type ActiveRun = {
   messageId: string;
   /** 发起 Bot 正等待汇总，子回复只记入群组时间线。 */
   delegated?: boolean;
+  /** 对应的协作委托通知消息 ID 与发起方 Bot ID（用于前端卡片展示与主 Bot 巡检） */
+  noticeMessageId?: string;
+  parentBotId?: string;
   taskId?: string;
   rootTaskId?: string;
   chain: string[];
@@ -99,6 +125,34 @@ type ActiveRun = {
   /** 本轮是否已收到过底层 busy/turn_start（防止旧轮次尾声的 state(busy=false) 误杀新轮次） */
   seenTurnActivity?: boolean;
   inputId?: string;
+  /** L1/L2 哨兵运行态遥测 */
+  startedAt: number;
+  lastActivityAt: number;
+  totalSteps: number;
+  recentToolSigs: string[];
+  watchdogAlert?: WatchdogAlert;
+  autoCheckinCount: number;
+  lastCheckinAt: number;
+  checkinInFlight?: boolean;
+  lastCheckinVerdict?: CheckinVerdictRecord;
+};
+
+export type DelegatedRunSnapshot = {
+  taskId: string;
+  noticeMessageId: string;
+  replyId: string;
+  botId: string;
+  parentBotId?: string;
+  actorId?: string;
+  startedAt: number;
+  lastActivityAt: number;
+  totalSteps: number;
+  stopping: boolean;
+  canSteer: boolean;
+  canInspect: boolean;
+  checkinInFlight: boolean;
+  alert?: WatchdogAlert;
+  lastCheckin?: CheckinVerdictRecord;
 };
 
 type Resume = ChannelContinuation & { waiters: RunWaiter[] };
@@ -231,6 +285,46 @@ export function channelSchedule(channelId: string) {
       canSteer: !!r.inputId && r.inputId === hub.currentInputId(r.convKey) && hub.canSteer(r.convKey) && !r.stopping }];
   });
   return [...running, ...waiting, ...queued];
+}
+
+function resolveSupervisorBot(channel: BotChannel, run: ActiveRun): Bot | undefined {
+  const enabled = hub.enabledAgents().map((d) => d.id);
+  const candidates = [run.parentBotId, channel.leadBotId].filter((id): id is string => Boolean(id && id !== run.botId));
+  for (const id of candidates) {
+    const bot = getBot(id);
+    if (bot && !bot.archivedAt && getChannelBot(channel.id, id) && !botUnavailableReason(bot, enabled)) {
+      return bot;
+    }
+  }
+  return undefined;
+}
+
+/** 正在运行的委托子任务快照（带步数、最近活跃时间、L1 预警与 L2 主 Bot 巡检结论） */
+export function channelDelegations(channelId: string): DelegatedRunSnapshot[] {
+  const channel = getBotChannel(channelId);
+  const out: DelegatedRunSnapshot[] = [];
+  for (const r of activeRuns.values()) {
+    if (r.channelId !== channelId || !r.taskId || !r.noticeMessageId) continue;
+    const supervisor = channel ? resolveSupervisorBot(channel, r) : undefined;
+    out.push({
+      taskId: r.taskId,
+      noticeMessageId: r.noticeMessageId,
+      replyId: r.messageId,
+      botId: r.botId,
+      ...(r.parentBotId ? { parentBotId: r.parentBotId } : {}),
+      ...(r.actorId ? { actorId: r.actorId } : {}),
+      startedAt: r.startedAt,
+      lastActivityAt: r.lastActivityAt,
+      totalSteps: r.totalSteps,
+      stopping: !!r.stopping,
+      canSteer: !!r.inputId && r.inputId === hub.currentInputId(r.convKey) && hub.canSteer(r.convKey) && !r.stopping,
+      canInspect: Boolean(supervisor) && !r.stopping && !r.cancelRequested,
+      checkinInFlight: !!r.checkinInFlight,
+      ...(r.watchdogAlert ? { alert: r.watchdogAlert } : {}),
+      ...(r.lastCheckinVerdict ? { lastCheckin: r.lastCheckinVerdict } : {}),
+    });
+  }
+  return out;
 }
 
 function createReleaseFn(ownerConvKey: string): () => void {
@@ -643,13 +737,15 @@ async function dispatchToChannelBot(params: {
     if (collaborationNotice) updateChannelMessage(collaborationNotice.id, { status: "completed" });
 
     // 同一会话由调度器串行派发。
+    const now = Date.now();
     const run: ActiveRun = {
       channelId: latestChannel.id,
       botId: latestBot.id,
       convKey: cb.convKey,
       messageId: placeholder.id,
       userMessageId: resume?.userMessageId ?? userMessageId, actorId, topicId, approvalOrigin,
-      delegated: originChannel === "bot-delegate",
+      delegated: originChannel === "bot-delegate" || Boolean(collaborationNotice && task?.parentTaskId),
+      ...(collaborationNotice ? { noticeMessageId: collaborationNotice.id, parentBotId: collaborationNotice.authorId } : {}),
       ...(task ? { taskId: task.id, rootTaskId: task.rootTaskId } : {}),
       chain,
       depth,
@@ -658,6 +754,12 @@ async function dispatchToChannelBot(params: {
       waiters,
       resourceKeys: heldKeys,
       releaseLocks,
+      startedAt: now,
+      lastActivityAt: now,
+      totalSteps: 0,
+      recentToolSigs: [],
+      autoCheckinCount: 0,
+      lastCheckinAt: 0,
     };
     activeRuns.set(cb.convKey, run);
 
@@ -1117,6 +1219,207 @@ export async function steerChannelTask(actorId: string, channelId: string, taskI
     channelId, taskId, authorKind: "user", authorId: actorId, authorName: user.name,
     text: text.trim(), topicId: run.topicId, replyToId: run.messageId, targetBotIds: [run.botId],
   });
+}
+
+async function readGitStatusSnippet(cwd?: string): Promise<string> {
+  if (!cwd) return "";
+  try {
+    const { stdout } = await execFileAsync("git", ["status", "--short"], { cwd, timeout: 2000, maxBuffer: 64 * 1024 });
+    const lines = stdout.trim().split("\n").filter(Boolean);
+    if (!lines.length) return "（工作区无未提交改动）";
+    return lines.slice(0, 20).join("\n") + (lines.length > 20 ? `\n… 共 ${lines.length} 项改动` : "");
+  } catch {
+    return "";
+  }
+}
+
+async function askSupervisorReadOnly(channel: BotChannel, supervisor: Bot, prompt: string): Promise<string> {
+  const topicId = `read_chk_${crypto.randomBytes(5).toString("hex")}`;
+  const inspectKey = ensureChannelBotConversation(channel, supervisor, topicId);
+  internalInspectKeys.add(inspectKey);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, text = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      hub.off("event", onEv);
+      internalInspectKeys.delete(inspectKey);
+      void hub.drop(inspectKey, "巡检结束").catch(() => {});
+      try { deleteConversation(inspectKey); } catch { /* 忽略 */ }
+      if (err) reject(err);
+      else resolve(text);
+    };
+    const onEv = (env: EventEnvelope) => {
+      if (env.key !== inspectKey) return;
+      if (env.ev.type === "result") finish(null, env.ev.text);
+      else if (env.ev.type === "error") finish(new Error(env.ev.message || "巡检失败"));
+    };
+    const timer = setTimeout(() => finish(new Error("主 Bot 巡检超时")), CHECKIN_TIMEOUT_MS);
+    timer.unref?.();
+    hub.on("event", onEv);
+    try {
+      hub.send(inspectKey, { text: prompt, attachments: [] }, {
+        channel: "bot-delegate",
+        channelId: `channel:${channel.id}`,
+        name: "委托巡检",
+      });
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+async function runLeadCheckin(
+  run: ActiveRun,
+  opts: { trigger: string; manual: boolean; now?: number },
+): Promise<CheckinVerdictRecord> {
+  const channel = getBotChannel(run.channelId);
+  if (!channel) throw new Error("群组不存在");
+  const supervisor = resolveSupervisorBot(channel, run);
+  if (!supervisor) throw new Error("当前没有可用的主 Bot 可执行巡检");
+  if (run.checkinInFlight) throw new Error("主 Bot 正在巡检该任务，请稍候");
+
+  const childBot = getBot(run.botId);
+  const task = run.taskId ? getChannelTask(run.taskId) : undefined;
+  const childConv = getConversation(run.convKey);
+  const now = opts.now ?? Date.now();
+  run.checkinInFlight = true;
+  if (!opts.manual) run.autoCheckinCount += 1;
+  run.lastCheckinAt = now;
+  publishSchedule(run.channelId);
+
+  try {
+    const elapsedMin = Math.max(1, Math.round((now - run.startedAt) / 60_000));
+    const idleMin = Math.round((now - run.lastActivityAt) / 60_000);
+    const recentSteps = run.steps.slice(-15).map((s, i) => `${i + 1}. [${s.kind}] ${s.text.slice(0, 220)}`).join("\n") || "（尚无步骤记录）";
+    const gitStatus = await readGitStatusSnippet(childConv?.cwd || channel.cwd);
+    const prompt = [
+      `你是群组「#${channel.name}」的负责成员「${supervisor.name}」，现在对正在运行中的子任务做一次**只读巡检**（严禁修改文件或执行写命令）。`,
+      `触发原因：${opts.trigger}`,
+      `被委托成员：${childBot?.name || run.botId}`,
+      `已运行约 ${elapsedMin} 分钟，累计 ${run.totalSteps} 步，距上次有新进展约 ${idleMin} 分钟。`,
+      task ? `原任务目标：${task.instruction.slice(0, 1200)}` : "",
+      task?.expectedResult ? `期望产出：${task.expectedResult.slice(0, 600)}` : "",
+      `子成员最近步骤（最多 15 条）：\n${recentSteps}`,
+      run.text.trim() ? `子成员当前输出片段：\n${run.text.trim().slice(-600)}` : "",
+      gitStatus ? `工作区当前 git status：\n${gitStatus}` : "",
+      "",
+      "请只根据以上信息判断子成员是否跑偏、陷入死循环或卡死，并**严格只输出一个 JSON 对象**（不要额外寒暄）：",
+      '{"verdict":"ok|steer|stop","reason":"一句话说明当前判断依据","guidance":"仅当 verdict 为 steer 时，写给子成员的一句具体纠偏指令"}',
+      "判断原则：",
+      "- ok：方向基本符合目标且仍在推进（正常编译/测试/大改动耗时较长不算跑偏）；",
+      "- steer：出现轻度跑偏、反复尝试同一无效排查或陷入细节死胡同，可通过一句纠偏拉回正轨；",
+      "- stop：明显死循环、改错了仓库/方向、或命令长期挂死无法自救，需要立刻叫停。",
+    ].filter(Boolean).join("\n\n");
+
+    const raw = await askSupervisorReadOnly(channel, supervisor, prompt);
+    const parsed = parseCheckinVerdict(raw);
+    const record: CheckinVerdictRecord = {
+      verdict: parsed.verdict,
+      summary: parsed.reason,
+      ...(parsed.guidance ? { guidance: parsed.guidance } : {}),
+      at: Date.now(),
+      byBotId: supervisor.id,
+      byBotName: supervisor.name,
+      manual: opts.manual,
+    };
+
+    // 巡检期间子任务可能已经自己结束，结束则不再二次操作
+    if (activeRuns.get(run.convKey) !== run || run.stopping || run.cancelRequested) {
+      return record;
+    }
+
+    run.lastCheckinVerdict = record;
+    const childName = childBot?.name || run.botId;
+
+    if (parsed.verdict === "steer" && parsed.guidance) {
+      const canSteerNow = !!run.inputId && run.inputId === hub.currentInputId(run.convKey) && hub.canSteer(run.convKey);
+      if (canSteerNow) {
+        try {
+          await hub.steer(
+            run.convKey,
+            `[来自主 Bot「${supervisor.name}」的巡检纠偏] ${parsed.guidance}`,
+            { channel: "bot-delegate", channelId: `channel:${channel.id}`, name: supervisor.name },
+            run.inputId,
+          );
+          appendChannelMessage({
+            channelId: channel.id,
+            ...(run.taskId ? { taskId: run.taskId } : {}),
+            authorKind: "system",
+            authorId: supervisor.id,
+            authorName: supervisor.name,
+            text: `🧭 **${supervisor.name}** 巡检纠偏 **@${childName}**：${parsed.reason}\n> 已注入纠偏指令：${parsed.guidance}`,
+            topicId: run.topicId,
+            replyToId: run.messageId,
+            targetBotIds: [run.botId],
+          });
+        } catch {
+          appendChannelMessage({
+            channelId: channel.id,
+            ...(run.taskId ? { taskId: run.taskId } : {}),
+            authorKind: "system",
+            authorId: supervisor.id,
+            authorName: supervisor.name,
+            text: `⚠️ **${supervisor.name}** 巡检建议纠偏 **@${childName}**（当前引擎暂不支持实时补充）：${parsed.reason}\n> 建议：${parsed.guidance}`,
+            topicId: run.topicId,
+            replyToId: run.messageId,
+            targetBotIds: [run.botId],
+          });
+        }
+      } else {
+        appendChannelMessage({
+          channelId: channel.id,
+          ...(run.taskId ? { taskId: run.taskId } : {}),
+          authorKind: "system",
+          authorId: supervisor.id,
+          authorName: supervisor.name,
+          text: `⚠️ **${supervisor.name}** 巡检发现 **@${childName}** 偏离方向：${parsed.reason}\n> 建议纠偏：${parsed.guidance}`,
+          topicId: run.topicId,
+          replyToId: run.messageId,
+          targetBotIds: [run.botId],
+        });
+      }
+      botChannelEvents.emit("alert", channel.id, {
+        title: `#${channel.name} · 巡检纠偏 ${childName}`,
+        body: parsed.reason,
+        tag: `ch-checkin:${run.taskId || run.messageId}:${Date.now()}`,
+        convKey: run.convKey,
+      });
+    } else if (parsed.verdict === "stop") {
+      appendChannelMessage({
+        channelId: channel.id,
+        ...(run.taskId ? { taskId: run.taskId } : {}),
+        authorKind: "system",
+        authorId: supervisor.id,
+        authorName: supervisor.name,
+        text: `🛑 **${supervisor.name}** 巡检叫停 **@${childName}**：${parsed.reason}`,
+        topicId: run.topicId,
+        replyToId: run.messageId,
+        targetBotIds: [run.botId],
+      });
+      botChannelEvents.emit("alert", channel.id, {
+        title: `#${channel.name} · 已叫停 ${childName}`,
+        body: parsed.reason,
+        tag: `ch-stop:${run.taskId || run.messageId}:${Date.now()}`,
+        convKey: run.convKey,
+      });
+      run.cancelRequested = true;
+      void interruptRun(run).catch((err) => console.error("[bot-channels] 巡检叫停子任务失败", err));
+    }
+
+    return record;
+  } finally {
+    run.checkinInFlight = false;
+    publishSchedule(run.channelId);
+  }
+}
+
+/** 用户手动触发主 Bot 对某个运行中的委托子任务执行一次只读巡检 */
+export async function inspectChannelTask(actorId: string, channelId: string, taskId: string): Promise<CheckinVerdictRecord> {
+  const run = ownRun(actorId, channelId, taskId);
+  if (run.cancelRequested) throw new Error("任务正在停止");
+  return runLeadCheckin(run, { trigger: "用户手动触发巡检", manual: true });
 }
 
 export async function jumpChannelMessage(
@@ -1702,6 +2005,7 @@ export async function fireChannelScheduledTask(params: {
 // ---------- Hub 与 Interactions 实时事件桥接 ----------
 
 function onHubEvent(env: EventEnvelope): void {
+  if (internalInspectKeys.has(env.key)) return;
   const conv = getConversation(env.key);
   if (!conv || conv.botRole !== "channel" || !conv.botChannelId) return;
   const channelId = conv.botChannelId;
@@ -1739,6 +2043,7 @@ function onHubEvent(env: EventEnvelope): void {
         status: "streaming",
         steps: [],
       });
+      const now = Date.now();
       run = {
         channelId,
         botId,
@@ -1752,10 +2057,17 @@ function onHubEvent(env: EventEnvelope): void {
         resourceKeys: [],
         releaseLocks: () => {},
         seenTurnActivity: true,
+        startedAt: now,
+        lastActivityAt: now,
+        totalSteps: 0,
+        recentToolSigs: [],
+        autoCheckinCount: 0,
+        lastCheckinAt: 0,
       };
       activeRuns.set(env.key, run);
     } else {
       run.seenTurnActivity = true;
+      run.lastActivityAt = Date.now();
     }
     run.inputId = ev.turnId;
     publishSchedule(channelId);
@@ -1779,7 +2091,16 @@ function onHubEvent(env: EventEnvelope): void {
   }
 
   if (ev.type === "step") {
+    const now = Date.now();
     run.seenTurnActivity = true;
+    run.lastActivityAt = now;
+    run.totalSteps += 1;
+    run.recentToolSigs.push(normalizeStepSignature(ev.kind, ev.text));
+    if (run.recentToolSigs.length > 12) run.recentToolSigs = run.recentToolSigs.slice(-12);
+    if (run.watchdogAlert?.kind === "stall") {
+      run.watchdogAlert = undefined;
+      publishSchedule(channelId);
+    }
     run.steps.push({ kind: ev.kind, text: ev.text });
     if (run.steps.length > 80) run.steps = run.steps.slice(-80);
     botChannelEvents.emit("step", channelId, run.messageId, botId, ev.kind, ev.text);
@@ -1789,6 +2110,11 @@ function onHubEvent(env: EventEnvelope): void {
   if (ev.type === "delta") {
     if (run.childIds?.length) return;
     run.seenTurnActivity = true;
+    run.lastActivityAt = Date.now();
+    if (run.watchdogAlert?.kind === "stall") {
+      run.watchdogAlert = undefined;
+      publishSchedule(channelId);
+    }
     run.text += ev.text;
     botChannelEvents.emit("delta", channelId, run.messageId, botId, ev.text);
     return;
@@ -1797,6 +2123,7 @@ function onHubEvent(env: EventEnvelope): void {
   if (ev.type === "text") {
     if (run.childIds?.length) return;
     run.seenTurnActivity = true;
+    run.lastActivityAt = Date.now();
     if (ev.text && ev.text.length >= run.text.length) run.text = ev.text;
     return;
   }
@@ -1894,15 +2221,89 @@ function retireSession(key: string, remove: () => void): void {
   if (!run.stopping) void interruptRun(run).catch(err => console.error("[bot-channels] 移除时停止失败", err));
 }
 
-// 只核对调度记录与 Hub 的实际状态。排队、等待授权、长时间运行均不按时长判失败。
+// 每 60 秒对账调度状态，同时执行 L1 零 Token 哨兵（卡死/打转/超长预警）与 L2 按需主 Bot 巡检。
 let reconciliation: NodeJS.Timeout | undefined;
-function reconcileChannelRuns() {
+function reconcileChannelRuns(now = Date.now()) {
   for (const run of activeRuns.values()) {
-    if (run.taskId && !run.stopping && !hub.isBusyForDisplay(run.convKey)) {
+    if (!run.taskId || run.stopping || run.cancelRequested) continue;
+    if (!hub.isBusyForDisplay(run.convKey)) {
       finalizeRun(run.convKey, { ok: false, text: run.text, error: "引擎已空闲但没有返回任务结果" });
+      continue;
+    }
+    const isDelegated = Boolean(run.noticeMessageId);
+    const hasPendingInteraction = interactions.listPending(run.convKey).length > 0;
+    const health = evaluateRunHealth({
+      now,
+      startedAt: run.startedAt,
+      lastActivityAt: run.lastActivityAt,
+      totalSteps: run.totalSteps,
+      recentSigs: run.recentToolSigs,
+      hasPendingInteraction,
+      isDelegated,
+      autoCheckinCount: run.autoCheckinCount,
+      lastCheckinAt: run.lastCheckinAt,
+      checkinInFlight: !!run.checkinInFlight,
+      existingAlert: run.watchdogAlert,
+      cfg: watchdogConfig,
+    });
+
+    if (health.shouldHardStop) {
+      const channel = getBotChannel(run.channelId);
+      const botName = getBot(run.botId)?.name || run.botId;
+      appendChannelMessage({
+        channelId: run.channelId,
+        taskId: run.taskId,
+        authorKind: "system",
+        authorId: run.botId,
+        authorName: botName,
+        text: `⏱️ **${botName}** 长时间无任何进展，系统已自动中断该任务（可重试或补充说明）。`,
+        topicId: run.topicId,
+        replyToId: run.messageId,
+        targetBotIds: [run.botId],
+      });
+      if (channel) {
+        botChannelEvents.emit("alert", channel.id, {
+          title: `#${channel.name} · ${botName} 已超时中断`,
+          body: "任务长时间无任何步骤输出，已自动停止",
+          tag: `ch-hardstop:${run.taskId}:${now}`,
+          convKey: run.convKey,
+        });
+      }
+      run.cancelRequested = true;
+      void interruptRun(run).catch((err) => console.error("[bot-channels] 静默超时中断失败", err));
+      continue;
+    }
+
+    const prevAlert = run.watchdogAlert;
+    const alertChanged = prevAlert?.kind !== health.alert?.kind || prevAlert?.message !== health.alert?.message;
+    run.watchdogAlert = health.alert;
+    if (health.alert && !health.alert.notifiedAt) {
+      health.alert.notifiedAt = now;
+      const channel = getBotChannel(run.channelId);
+      const botName = getBot(run.botId)?.name || run.botId;
+      if (channel) {
+        botChannelEvents.emit("alert", channel.id, {
+          title: `#${channel.name} · ${botName} 进度预警`,
+          body: health.alert.message,
+          tag: `ch-warn:${run.taskId}:${health.alert.kind}`,
+          convKey: run.convKey,
+        });
+      }
+    }
+    if (alertChanged) publishSchedule(run.channelId);
+
+    if (health.shouldAutoCheckin && health.triggerReason) {
+      void runLeadCheckin(run, { trigger: health.triggerReason, manual: false, now }).catch((err) => {
+        console.warn("[bot-channels] 自动主 Bot 巡检失败：", err instanceof Error ? err.message : err);
+      });
     }
   }
   if (pendingQueue.some(q => q.resume || q.dependsOn?.length)) pumpQueue();
+}
+
+/** 测试用：立即执行一次哨兵对账 */
+export function runChannelWatchdogOnceForTest(now = Date.now()): void {
+  reconcileChannelRuns(now);
 }
 
 let started = false;

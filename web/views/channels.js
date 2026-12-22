@@ -1,4 +1,4 @@
-import { collaborationBlock, collaborationEntry, syncChannelCollaboration } from "./channel-collaboration.js";
+import { collaborationBlock, collaborationEntry, syncChannelCollaboration, syncDelegationMonitors } from "./channel-collaboration.js";
 import { closeSelectionActions, registerSelectionActions } from "./selection-actions.js";
 import { appendQuestion, renderQuoteBar } from "./quote-bar.js";
 import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js";
@@ -13,7 +13,7 @@ import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js"
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { unmountDiagrams } from "../lib/diagrams.js";
 import { unmountOpenUI } from "../lib/openui.js";
-import { closeMenu, confirmDialog, placePopover, showMenu, showPopover } from "../lib/overlay.js";
+import { closeMenu, confirmDialog, modal, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 import { relTime, setServerTime } from "../lib/time.js";
 import { WS } from "../lib/ws.js";
 import { desktop, S, setContentHash, ui } from "../state.js";
@@ -1155,6 +1155,7 @@ function renderReplyQuote({ replyToId, quoteText }, isUser = false) {
 function syncChannelTimeline() {
   if (!C.timelineInnerEl) return;
   syncChannelCollaboration(C.messages, C.msgViews, C.timelineInnerEl, patchChannelAi);
+  refreshDelegationMonitors();
   let latestId = null;
   for (let i = C.messages.length - 1; i >= 0; i--) {
     const m = C.messages[i];
@@ -1339,6 +1340,93 @@ async function stopOneTask(task) {
       method: "POST", body: {},
     });
   } catch (err) { toast(err.message); }
+}
+
+async function inspectDelegationTask(d, btn) {
+  const channelId = C.id;
+  if (!channelId || !d?.taskId) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "巡检中…";
+  }
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(channelId)}/tasks/${encodeURIComponent(d.taskId)}/inspect`, {
+      method: "POST",
+      body: {},
+    });
+    const v = res?.result;
+    if (v?.summary) {
+      const prefix = v.verdict === "ok" ? "巡检正常" : v.verdict === "steer" ? "已发出纠偏" : "已叫停任务";
+      toast(`${v.byBotName}${prefix}：${v.summary}`, 5000);
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn?.isConnected) {
+      btn.disabled = false;
+      btn.textContent = "让主 Bot 检查";
+    }
+  }
+}
+
+function steerDelegationTask(d) {
+  const channelId = C.id;
+  if (!channelId || !d?.taskId) return;
+  const botName = findBotInChannel(d.botId)?.name ?? "子 Bot";
+  const ta = h("textarea", {
+    class: "input",
+    rows: 3,
+    placeholder: `输入发给 ${botName} 的纠偏或补充指令（不打断当前上下文）…`,
+  });
+  let close;
+  const sendBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "btn primary",
+      onclick: async () => {
+        const text = ta.value.trim();
+        if (!text) return toast("请输入补充指令");
+        sendBtn.disabled = true;
+        try {
+          await api(`/api/channels/${encodeURIComponent(channelId)}/tasks/${encodeURIComponent(d.taskId)}/steer`, {
+            method: "POST",
+            body: { text },
+          });
+          toast(`已向 ${botName} 注入纠偏指令`);
+          close?.();
+        } catch (err) {
+          sendBtn.disabled = false;
+          toast(err.message);
+        }
+      },
+    },
+    "发送纠偏",
+  );
+  ta.onkeydown = (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      sendBtn.click();
+    }
+  };
+  close = modal({
+    title: `向 ${botName} 补充纠偏`,
+    body: h("div", { class: "stack" }, ta),
+    foot: [h("button", { type: "button", class: "btn ghost", onclick: () => close?.() }, "取消"), sendBtn],
+  });
+  setTimeout(() => ta.focus(), 30);
+}
+
+function refreshDelegationMonitors() {
+  syncDelegationMonitors(C.msgViews, C.detail?.delegations ?? [], {
+    currentUserId: S.user?.id,
+    onInspect: inspectDelegationTask,
+    onSteer: steerDelegationTask,
+    onStop: async (d, btn) => {
+      if (btn) btn.disabled = true;
+      await stopOneTask(d);
+    },
+  });
 }
 
 async function steerQueuedChannelMsg(m, queuedTask, runningTask, btn) {
@@ -3175,6 +3263,7 @@ export function onChannelWsEvent(msg) {
   if (msg.t === "ch-schedule" && C.detail) {
     const affected = new Set([...(C.detail.schedule ?? []), ...msg.schedule].map(t => t.messageId));
     C.detail.schedule = msg.schedule;
+    if (Array.isArray(msg.delegations)) C.detail.delegations = msg.delegations;
     for (const id of affected) {
       const entry = C.msgViews.get(id);
       if (entry?.kind === "user") {
@@ -3182,6 +3271,7 @@ export function onChannelWsEvent(msg) {
         entry.root.querySelector(".user-actions")?.replaceWith(renderChannelUserActions(entry.m));
       }
     }
+    refreshDelegationMonitors();
     syncChannelBusy();
     afterChannelLayout();
     if (hasOrphanStreaming()) scheduleReconcileStreaming(350);
@@ -3252,6 +3342,15 @@ export function onChannelWsEvent(msg) {
     if (!m || !entry) return;
     m.text = (m.text || "") + (msg.delta || "");
     entry.m = m;
+    const deleg = C.detail?.delegations?.find((d) => d.replyId === msg.messageId);
+    if (deleg) {
+      const hadStall = deleg.alert?.kind === "stall";
+      deleg.lastActivityAt = Date.now();
+      if (hadStall) {
+        delete deleg.alert;
+        refreshDelegationMonitors();
+      }
+    }
     scheduleChannelPatch(msg.messageId);
     return;
   }
@@ -3262,6 +3361,13 @@ export function onChannelWsEvent(msg) {
     if (!m || !entry) return;
     m.steps = [...(m.steps ?? []), { kind: msg.kind, text: msg.text }];
     entry.m = m;
+    const deleg = C.detail?.delegations?.find((d) => d.replyId === msg.messageId);
+    if (deleg) {
+      deleg.totalSteps = (deleg.totalSteps || 0) + 1;
+      deleg.lastActivityAt = Date.now();
+      if (deleg.alert?.kind === "stall") delete deleg.alert;
+      refreshDelegationMonitors();
+    }
     scheduleChannelPatch(msg.messageId);
     return;
   }

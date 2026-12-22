@@ -28,7 +28,7 @@ import {
   type BotChannelMessage,
   type BotChannelTask,
 } from "../../core/bot-channels.js";
-import { canHandleInteraction, channelSchedule } from "../../core/bot-channel-orchestrator.js";
+import { canHandleInteraction, channelDelegations, channelSchedule } from "../../core/bot-channel-orchestrator.js";
 import { triggerEvents } from "../../core/bot-triggers.js";
 import { registerBotNotifiers } from "../../core/bot-notifier.js";
 import { skillEvents } from "../../core/skills.js";
@@ -987,11 +987,15 @@ export async function startWeb(): Promise<void> {
   const broadcastSchedule = (channelId: string) => {
     const allowed = new Set(channelUserIds(channelId));
     const schedule = channelSchedule(channelId);
+    const delegations = channelDelegations(channelId);
     for (const client of clients) {
       if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
-        send(client, { t: "ch-schedule", channelId, schedule });
+        send(client, { t: "ch-schedule", channelId, schedule, delegations });
       }
     }
+  };
+  const onChannelAlert = (_channelId: string, payload: { title: string; body: string; tag: string; convKey: string }) => {
+    deliverNotice(payload.convKey, { title: payload.title, body: payload.body, tag: payload.tag });
   };
   const broadcastChannelTask = (channelId: string, task: BotChannelTask) => {
     const allowed = new Set(channelUserIds(channelId));
@@ -1023,6 +1027,7 @@ export async function startWeb(): Promise<void> {
   botChannelEvents.on("delta", broadcastChannelDelta);
   botChannelEvents.on("step", broadcastChannelStep);
   botChannelEvents.on("schedule", broadcastSchedule);
+  botChannelEvents.on("alert", onChannelAlert);
   botChannelEvents.on("task", broadcastChannelTask);
   botChannelEvents.on("interaction", broadcastChannelInteraction);
   botChannelEvents.on("messageDeleted", broadcastChannelMsgDeleted);
@@ -1059,6 +1064,7 @@ export async function startWeb(): Promise<void> {
     botChannelEvents.off("delta", broadcastChannelDelta);
     botChannelEvents.off("step", broadcastChannelStep);
     botChannelEvents.off("schedule", broadcastSchedule);
+    botChannelEvents.off("alert", onChannelAlert);
     botChannelEvents.off("task", broadcastChannelTask);
     botChannelEvents.off("interaction", broadcastChannelInteraction);
     botChannelEvents.off("messageDeleted", broadcastChannelMsgDeleted);

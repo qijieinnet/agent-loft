@@ -237,6 +237,7 @@ export const botChannelEvents = new EventEmitter<{
   delta: [channelId: string, messageId: string, botId: string, delta: string];
   step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
   schedule: [channelId: string];
+  alert: [channelId: string, payload: { title: string; body: string; tag: string; convKey: string }];
   retire: [key: string, remove: () => void];
   task: [channelId: string, task: BotChannelTask];
   interaction: [channelId: string, interaction: unknown];

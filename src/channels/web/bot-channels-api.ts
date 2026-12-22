@@ -62,7 +62,9 @@ import { pickDriver, synthesizeChannelProfileNow } from "../../core/memory-curat
 import {
   cancelQueuedChannelMessage,
   channelBusyBotIds,
+  channelDelegations,
   channelSchedule,
+  inspectChannelTask,
   stopChannelTask,
   steerChannelTask,
   channelPendingInteractions,
@@ -293,6 +295,7 @@ function buildChannelDetail(user: User, channelId: string) {
     memoryUnsynthesizedCount,
     tasks,
     schedule: channelSchedule(channel.id),
+    delegations: channelDelegations(channel.id),
     scheduledTasks,
     pending,
     members,
@@ -466,10 +469,10 @@ export async function handleBotChannelsApi(
     return;
   }
 
-  const taskControl = /^tasks\/([^/]+)\/(steer|stop)$/.exec(sub);
+  const taskControl = /^tasks\/([^/]+)\/(steer|stop|inspect)$/.exec(sub);
   if (taskControl && method === "POST") {
     const taskId = decodeURIComponent(taskControl[1]!);
-    const body = await readJsonBody<Record<string, unknown>>(req);
+    const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
     try {
       if (taskControl[2] === "steer") {
         if (typeof body.text !== "string" || !body.text.trim() || (Array.isArray(body.uploads) && body.uploads.length)) {
@@ -477,6 +480,9 @@ export async function handleBotChannelsApi(
         }
         const message = await steerChannelTask(user.id, channelId, taskId, body.text);
         sendJson(res, 200, { message });
+      } else if (taskControl[2] === "inspect") {
+        const result = await inspectChannelTask(user.id, channelId, taskId);
+        sendJson(res, 200, { ok: true, result });
       } else {
         await stopChannelTask(user.id, channelId, taskId);
         sendJson(res, 200, { ok: true });

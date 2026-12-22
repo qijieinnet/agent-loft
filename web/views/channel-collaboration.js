@@ -31,8 +31,125 @@ export function collaborationEntry(m, { onSummaryClick, onToggle } = {}) {
       }
     },
   }, summary, description);
-  entry = { m, kind: "collaboration", root, summary, status, description, userToggled: false, pendingUserToggle: false };
+  entry = { m, kind: "collaboration", root, summary, status, description, monitor: null, userToggled: false, pendingUserToggle: false };
   return entry;
+}
+
+function fmtRelativeIdle(ts) {
+  if (!ts) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 45) return "刚刚活跃";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前活跃`;
+  return `${Math.floor(min / 60)} 小时前活跃`;
+}
+
+function renderDelegationMonitor(d, { canControl, onInspect, onSteer, onStop }) {
+  const verdictIcon = d.lastCheckin?.verdict === "ok" ? "✓" : d.lastCheckin?.verdict === "steer" ? "↪" : "🛑";
+  const verdictTone = d.lastCheckin?.verdict === "ok" ? "ok" : d.lastCheckin?.verdict === "steer" ? "warn" : "danger";
+  const metaText = [
+    d.totalSteps > 0 ? `已执行 ${d.totalSteps} 步` : "刚启动",
+    fmtRelativeIdle(d.lastActivityAt),
+  ].filter(Boolean).join(" · ");
+
+  const actions = canControl && !d.stopping
+    ? h(
+        "div",
+        { class: "ch-collab-actions" },
+        d.canInspect
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "btn small",
+                disabled: d.checkinInFlight,
+                onclick: (e) => {
+                  e.stopPropagation();
+                  void onInspect?.(d, e.currentTarget);
+                },
+              },
+              d.checkinInFlight ? "巡检中…" : "让主 Bot 检查",
+            )
+          : null,
+        d.canSteer
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "btn small",
+                onclick: (e) => {
+                  e.stopPropagation();
+                  void onSteer?.(d);
+                },
+              },
+              "补充纠偏",
+            )
+          : null,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn small danger",
+            onclick: (e) => {
+              e.stopPropagation();
+              void onStop?.(d, e.currentTarget);
+            },
+          },
+          "停止",
+        ),
+      )
+    : d.stopping
+      ? h("span", { class: "ch-collab-meta" }, "正在停止…")
+      : null;
+
+  return h(
+    "div",
+    { class: `ch-collab-monitor${d.alert ? ` has-alert is-${d.alert.kind}` : ""}` },
+    h(
+      "div",
+      { class: "ch-collab-monitor-top" },
+      h("span", { class: "ch-collab-meta" }, metaText),
+      actions,
+    ),
+    d.alert ? h("div", { class: `ch-collab-alert is-${d.alert.kind}`, role: "status" }, `⚠ ${d.alert.message}`) : null,
+    d.lastCheckin
+      ? h(
+          "div",
+          { class: `ch-collab-checkin is-${verdictTone}` },
+          `${verdictIcon} ${d.lastCheckin.byBotName}巡检：${d.lastCheckin.summary}`,
+        )
+      : null,
+  );
+}
+
+/** 同步所有进行中委托卡片的实时遥测、L1 预警、L2 巡检结论与一键介入操作条 */
+export function syncDelegationMonitors(views, delegations = [], opts = {}) {
+  const byNotice = new Map();
+  const byTask = new Map();
+  for (const d of delegations ?? []) {
+    if (d.noticeMessageId) byNotice.set(d.noticeMessageId, d);
+    if (d.taskId) byTask.set(d.taskId, d);
+  }
+  for (const entry of views.values()) {
+    if (entry.kind !== "collaboration") continue;
+    const d = byNotice.get(entry.m.id) ?? (entry.m.taskId ? byTask.get(entry.m.taskId) : null) ?? null;
+    if (!d) {
+      if (entry.monitor) {
+        entry.monitor.remove();
+        entry.monitor = null;
+      }
+      entry.root.classList.remove("has-watchdog-alert");
+      continue;
+    }
+    const canControl = !d.actorId || d.actorId === opts.currentUserId;
+    const nextEl = renderDelegationMonitor(d, { ...opts, canControl });
+    if (entry.monitor) entry.monitor.replaceWith(nextEl);
+    else entry.description.after(nextEl);
+    entry.monitor = nextEl;
+    entry.root.classList.toggle("has-watchdog-alert", !!d.alert);
+    // 命中卡死/打转预警时自动展开，让用户直接看到预警与操作按钮
+    if (d.alert && !entry.userToggled) entry.root.open = true;
+  }
 }
 
 // 仅使用服务端标记建立关系。普通 @多人、用户引用、缺少关联信息的旧消息仍按时间顺序显示。
@@ -95,7 +212,7 @@ export function syncChannelCollaboration(messages, views, container, patchAi) {
     }
     if (!transfer && child) nested.add(child);
     const content = transfer ? (parent?.transferred === notice ? parent : null) : child;
-    placeChildren(root, [notice.summary, notice.description, content?.root]);
+    placeChildren(root, [notice.summary, notice.description, notice.monitor, content?.root]);
     const autoOpen = !transfer && (failed || !parent || state === "streaming" || parent.m.status !== "completed");
     if (!notice.userToggled && notice.autoOpen !== autoOpen) {
       root.open = autoOpen;
