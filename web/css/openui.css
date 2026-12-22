@@ -503,6 +503,10 @@
   min-width: 0;
 }
 
+.oui-tab-panel[hidden] {
+  display: none;
+}
+
 .oui-accordion {
   display: flex;
   flex-direction: column;
@@ -811,6 +815,24 @@
 .oui-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.oui-btn.is-locked:disabled {
+  opacity: 0.42;
+}
+
+.oui-btn.is-selected,
+.oui-btn.is-selected:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--ok) 14%, var(--bg));
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  font-weight: 600;
+}
+
+.oui-btn-check {
+  font-size: 13px;
+  line-height: 1;
 }
 
 .oui-btn.is-sent {

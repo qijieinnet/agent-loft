@@ -247,7 +247,7 @@
     inset: auto 0 var(--kb-inset, 0px);
     width: auto;
     min-width: 0;
-    height: min(79dvh, calc(100dvh - var(--kb-inset, 0px) - env(safe-area-inset-top) - 16px));
+    height: min(92dvh, calc(100dvh - var(--kb-inset, 0px) - env(safe-area-inset-top) - 10px));
     border: 0;
     border-radius: 30px 30px 0 0;
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);

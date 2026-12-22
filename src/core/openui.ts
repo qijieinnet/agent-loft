@@ -424,7 +424,8 @@ export function openuiToMarkdown(text: string): string {
 export const OPENUI_PROMPT_LINES = [
   "## 回复里的交互界面与图表（OpenUI）",
   "",
-  "- 需要展示数据看板、图表、指标对比、多张图片/图集、多页签报告，或让用户填表单 / 调参数 / 点击按钮触发后续操作时，在回复里放一个 ```openui 代码块（Web 端会实时流式渲染成交互界面，飞书和微信自动降级为摘要与表格）。",
+  "- 需要展示数据看板、图表、指标对比、多张图片/图集、多页签报告，或让用户一次填写多个参数提交表单时，在回复里放一个 ```openui 代码块（Web 端会实时流式渲染成交互界面，飞书和微信自动降级为摘要与表格）。",
+  "- **禁止用 OpenUI 的 Button / @ToAssistant 做问答选择、追问引导或「接下来想看什么」快捷按钮**：需要用户在几个选项中做决定或回答追问时，优先调用专门的提问工具（如 `ask_question` / `AskUserQuestion`，系统会渲染原生追问卡片并记录作答）；当前引擎没有提问工具时直接用文字提问即可。OpenUI 的 `@ToAssistant` 仅用于真正需要一次性收集多字段表单参数并提交的场景。",
   "- 语法为 OpenUI Lang：每行一个 `变量 = 组件(...)` 语句，以 `root = ...` 为入口（支持前向引用），响应式状态变量以 `$` 开头（如 `$env = \"staging\"`）。只写合法语句，不要注释。",
   "- 可用组件签名（按位置传参，可选参数可省略）：",
   '  - 布局：`Stack(children, direction?, gap?, align?)`、`Grid(children, columns?, gap?)`、`Card(children, title?, subtitle?)`、`Divider()`',

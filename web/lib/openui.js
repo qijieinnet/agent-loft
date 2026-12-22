@@ -31,6 +31,69 @@ const INLINE_SANITIZE = {
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const GALLERY_COLLAPSE_LIMIT = 12;
+const SUBMITTED_STORAGE_KEY = "aim.openui.submitted.v1";
+const SUBMITTED_STORAGE_LIMIT = 200;
+
+function hashOpenUISource(source) {
+  const s = String(source ?? "");
+  let h1 = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h1 ^= s.charCodeAt(i);
+    h1 = Math.imul(h1, 16777619);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0");
+}
+
+function submittedKeyOf(convKey, source) {
+  return `${convKey || "global"}:${hashOpenUISource(source)}`;
+}
+
+function loadSubmittedStore() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SUBMITTED_STORAGE_KEY) || "{}");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function readSubmittedAction(convKey, source) {
+  if (!source) return null;
+  const store = loadSubmittedStore();
+  const hit = store[submittedKeyOf(convKey, source)] ?? (convKey ? store[submittedKeyOf(null, source)] : null);
+  return hit && typeof hit === "object" && typeof hit.actionId === "string" ? hit : null;
+}
+
+function saveSubmittedAction(convKey, source, record) {
+  if (!source || !record?.actionId) return;
+  try {
+    const store = loadSubmittedStore();
+    const key = submittedKeyOf(convKey, source);
+    delete store[key];
+    store[key] = { actionId: record.actionId, label: record.label || "", at: Date.now() };
+    const keys = Object.keys(store);
+    if (keys.length > SUBMITTED_STORAGE_LIMIT) {
+      for (const oldKey of keys.slice(0, keys.length - SUBMITTED_STORAGE_LIMIT)) delete store[oldKey];
+    }
+    localStorage.setItem(SUBMITTED_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // 忽略隐私模式或配额错误
+  }
+}
+
+/** 从紧随当前 AI 回复后的第一条用户消息读取文本，用于在跨设备/刷新历史时还原用户点选的按钮 */
+function findFollowingUserText(host) {
+  const msgEl = host?.closest?.(".msg-ai, .ch-msg-ai");
+  if (!msgEl) return "";
+  for (let next = msgEl.nextElementSibling; next; next = next.nextElementSibling) {
+    if (next.matches(".msg-ai, .ch-msg-ai")) return "";
+    if (next.matches(".msg-user-group, .msg-user, .ch-msg-user")) {
+      const body = next.querySelector(".msg-user-text, .ch-user-text, .md") ?? next;
+      return (body.textContent ?? "").trim();
+    }
+  }
+  return "";
+}
 
 let corePromise = null;
 function loadOpenUICore() {
@@ -110,6 +173,10 @@ export function mountOpenUI(pre, code, final) {
     formFields: new Map(),
     activeFormValues: null,
     activeButton: null,
+    activeActionId: null,
+    activeActionLabel: null,
+    submittedAction: null,
+    submitting: false,
     pendingButtons: new WeakSet(),
     lastErrors: [],
   };
@@ -141,6 +208,9 @@ export function setOpenUIConvKey(host, convKey) {
   const next = convKey || null;
   if (ctrl.convKey === next) return;
   ctrl.convKey = next;
+  if (!ctrl.submittedAction && ctrl.final && ctrl.source) {
+    ctrl.submittedAction = readSubmittedAction(ctrl.convKey, ctrl.source);
+  }
   if (ctrl.activePreview) {
     host._closePreview?.();
     ctrl.activePreview = null;
@@ -247,14 +317,33 @@ function renderController(ctrl, firstMount = false) {
   const selStart = active && "selectionStart" in active ? active.selectionStart : null;
   const selEnd = active && "selectionEnd" in active ? active.selectionEnd : null;
 
+  if (!ctrl.submittedAction && ctrl.final && ctrl.source) {
+    ctrl.submittedAction = readSubmittedAction(ctrl.convKey, ctrl.source);
+  }
+
   ctrl.formFields.clear();
   const usedChartKeys = new Set();
   const usedMediaSpecs = new Map();
+  const actionCandidates = [];
   ctrl.usedMediaSpecs = usedMediaSpecs;
+  ctrl.actionCandidates = actionCandidates;
   ctrl.hasRoot = !!tree.root;
 
   if (tree.root) {
-    const rendered = renderNode(ctrl, view, tree.root, "root", null, usedChartKeys, null);
+    let rendered = renderNode(ctrl, view, tree.root, "root", null, usedChartKeys, null);
+    // 跨设备或清理过 localStorage 时：根据紧随其后的用户消息自动匹配本卡片里点过的 @ToAssistant 按钮
+    if (!ctrl.submittedAction && ctrl.final && actionCandidates.length) {
+      const nextUser = findFollowingUserText(ctrl.host);
+      if (nextUser) {
+        const matched = actionCandidates.find((c) => c.prompt && (nextUser === c.prompt || nextUser.startsWith(`${c.prompt}\n`)));
+        if (matched) {
+          ctrl.submittedAction = { actionId: matched.actionId, label: matched.label };
+          saveSubmittedAction(ctrl.convKey, ctrl.source, ctrl.submittedAction);
+          ctrl.formFields.clear();
+          rendered = renderNode(ctrl, view, tree.root, "root", null, usedChartKeys, null);
+        }
+      }
+    }
     if (rendered) ctrl.canvas.replaceChildren(rendered);
     else ctrl.canvas.replaceChildren();
   } else if (isStreaming) {
@@ -263,6 +352,7 @@ function renderController(ctrl, firstMount = false) {
     ctrl.canvas.replaceChildren();
   }
   ctrl.usedMediaSpecs = null;
+  ctrl.actionCandidates = null;
   ctrl.renderedOnce = true;
 
   // 清理本轮不再出现的 ECharts 实例与媒体缓存
@@ -335,11 +425,16 @@ async function handleRuntimeAction(ctrl, event) {
   if (event.type === "continue_conversation") {
     const formValues = ctrl.activeFormValues;
     ctrl.activeFormValues = null;
-    const message = formatOpenUIActionMessage(event, formValues);
     const btn = ctrl.activeButton;
+    const actionId = ctrl.activeActionId;
+    const actionLabel = ctrl.activeActionLabel || event.humanFriendlyMessage || "";
     ctrl.activeButton = null;
+    ctrl.activeActionId = null;
+    ctrl.activeActionLabel = null;
+    if (ctrl.submitting || ctrl.submittedAction) return;
     if (btn && ctrl.pendingButtons.has(btn)) return;
 
+    const message = formatOpenUIActionMessage(event, formValues);
     const detail = { message, event, promise: null };
     const customEvent = new CustomEvent("aloft:openui-action", { bubbles: true, cancelable: true, detail });
     const unhandled = ctrl.host.dispatchEvent(customEvent);
@@ -354,32 +449,26 @@ async function handleRuntimeAction(ctrl, event) {
       return;
     }
 
+    ctrl.submitting = true;
     if (btn) {
       ctrl.pendingButtons.add(btn);
       btn.disabled = true;
       btn.classList.add("is-busy");
     }
+    scheduleRender(ctrl);
     try {
       await detail.promise;
-      if (btn?.isConnected) {
-        const old = btn.textContent;
-        btn.classList.remove("is-busy");
-        btn.classList.add("is-sent");
-        btn.textContent = "已发送";
-        setTimeout(() => {
-          if (!btn.isConnected) return;
-          btn.classList.remove("is-sent");
-          btn.textContent = old;
-        }, 1400);
-      }
+      ctrl.submittedAction = { actionId: actionId || `action:${actionLabel}`, label: actionLabel, message };
+      saveSubmittedAction(ctrl.convKey, ctrl.source, ctrl.submittedAction);
     } catch (err) {
       if (err?.message) toast(err.message);
     } finally {
+      ctrl.submitting = false;
       if (btn) {
         ctrl.pendingButtons.delete(btn);
         btn.classList.remove("is-busy");
-        btn.disabled = false;
       }
+      scheduleRender(ctrl);
     }
   }
 }
@@ -997,29 +1086,43 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
 
     case "Form": {
       const formName = String(p.name || `form_${path}`);
-      const nextFormCtx = { name: formName, action: p.action, submitLabel: p.submitLabel };
-      const submitForm = async (submitBtn) => {
-        if (view.isStreaming) return;
+      const formActionId = `form:${formName}:${nodeKey}`;
+      const formSubmitLabel = String(p.submitLabel || "提交表单");
+      const formLocked = Boolean(ctrl.submittedAction || ctrl.submitting);
+      const nextFormCtx = { name: formName, action: p.action, submitLabel: p.submitLabel, locked: formLocked };
+      const submitForm = async (submitBtn, actionId = formActionId, label = formSubmitLabel) => {
+        if (view.isStreaming || ctrl.submitting || ctrl.submittedAction) return;
         const { valid, values } = validateFormScope(ctrl, nextFormCtx);
         if (!valid) return;
         ctrl.activeFormValues = values;
         ctrl.activeButton = submitBtn ?? null;
-        await view.triggerAction(String(p.submitLabel || "提交表单"), formName, p.action);
+        ctrl.activeActionId = actionId;
+        ctrl.activeActionLabel = label;
+        await view.triggerAction(label, formName, p.action);
       };
       nextFormCtx.submit = submitForm;
 
       const children = renderChildren(ctrl, view, p.children, `${path}.f`, nextFormCtx, usedChartKeys, tabCtx);
       let submitBtn = null;
       if (p.submitLabel) {
+        const isSelected = ctrl.submittedAction?.actionId === formActionId;
+        const formStep = Array.isArray(p.action?.steps) ? p.action.steps.find((s) => s.type === "continue_conversation") : null;
+        ctrl.actionCandidates?.push({
+          actionId: formActionId,
+          label: formSubmitLabel,
+          prompt: String(formStep?.message ?? formSubmitLabel).trim(),
+        });
         submitBtn = h(
           "button",
           {
             type: "submit",
-            class: "oui-btn",
+            class: `oui-btn${isSelected ? " is-selected" : ctrl.submittedAction ? " is-locked" : ""}`,
             "data-variant": "primary",
-            disabled: view.isStreaming,
+            "aria-pressed": isSelected ? "true" : null,
+            disabled: view.isStreaming || formLocked,
           },
-          String(p.submitLabel),
+          isSelected ? h("span", { class: "oui-btn-check", "aria-hidden": "true" }, "✓") : null,
+          formSubmitLabel,
         );
       }
       return h(
@@ -1049,7 +1152,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       input.name = name;
       input.placeholder = String(p.placeholder ?? "");
       input.required = !!p.required;
-      input.disabled = view.isStreaming;
+      input.disabled = view.isStreaming || !!formCtx?.locked;
       const strVal = sf.value;
       if (!input._composing && (document.activeElement !== input || input.value !== strVal)) {
         if (input.value !== strVal) input.value = strVal;
@@ -1083,7 +1186,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       ta.rows = Math.min(Math.max(Math.round(Number(p.rows) || 3), 2), 12);
       ta.placeholder = String(p.placeholder ?? "");
       ta.required = !!p.required;
-      ta.disabled = view.isStreaming;
+      ta.disabled = view.isStreaming || !!formCtx?.locked;
       const strVal = sf.value;
       if (!ta._composing && (document.activeElement !== ta || ta.value !== strVal)) {
         if (ta.value !== strVal) ta.value = strVal;
@@ -1121,7 +1224,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       const ctrlKey = `select:${formCtx?.name ?? ""}:${name}:${nodeKey}`;
       const sel = getControl(ctrl, ctrlKey, () => h("select", { class: "oui-select" }));
       sel.name = name;
-      sel.disabled = view.isStreaming;
+      sel.disabled = view.isStreaming || !!formCtx?.locked;
       const curVal = sf.value;
       sel.replaceChildren(...opts.map((o) => h("option", { value: o.value, selected: o.value === curVal }, o.label)));
       sel.value = curVal;
@@ -1151,7 +1254,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
           role: "switch",
           class: `oui-switch${checked ? " on" : ""}`,
           "aria-checked": String(checked),
-          disabled: view.isStreaming,
+          disabled: view.isStreaming || !!formCtx?.locked,
           onclick: () => sf.setValue(!checked),
         },
         h("span", { class: "oui-switch-thumb" }),
@@ -1178,7 +1281,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
         type: "checkbox",
         class: "oui-checkbox",
         checked,
-        disabled: view.isStreaming,
+        disabled: view.isStreaming || !!formCtx?.locked,
         onchange: () => sf.setValue(box.checked),
       });
       return h(
@@ -1223,7 +1326,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
                 role: "radio",
                 class: `oui-radio-pill${on ? " on" : ""}`,
                 "aria-checked": String(on),
-                disabled: view.isStreaming,
+                disabled: view.isStreaming || !!formCtx?.locked,
                 onclick: () => {
                   clearFieldError(ctrl, formCtx, name);
                   sf.setValue(o.value);
@@ -1255,7 +1358,7 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       range.min = String(min);
       range.max = String(max);
       range.step = String(step);
-      range.disabled = view.isStreaming;
+      range.disabled = view.isStreaming || !!formCtx?.locked;
       range.value = String(numVal);
       const readout = h("span", { class: "oui-slider-val" }, String(numVal));
       range.oninput = () => {
@@ -1275,24 +1378,39 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
       const variant = ["primary", "secondary", "ghost", "danger"].includes(p.variant) ? p.variant : "secondary";
       const size = p.size === "sm" ? "sm" : "md";
       const label = String(p.label ?? "确定");
+      const actionId = `btn:${nodeKey}`;
+      const toAssistantStep = Array.isArray(p.action?.steps)
+        ? p.action.steps.find((s) => s.type === "continue_conversation")
+        : null;
+      const isSubmitBtn = Boolean(formCtx && !p.action);
+      const isSendAction = Boolean(isSubmitBtn || toAssistantStep);
+      if (isSendAction) {
+        const promptText = String(toAssistantStep?.message ?? label).trim();
+        ctrl.actionCandidates?.push({ actionId, label, prompt: promptText });
+      }
+      const isSelected = isSendAction && ctrl.submittedAction?.actionId === actionId;
+      const isLocked = Boolean(
+        (isSendAction && (ctrl.submittedAction || ctrl.submitting)) ||
+        (formCtx?.locked && !isSendAction),
+      );
       const btn = h(
         "button",
         {
           type: "button",
-          class: "oui-node oui-btn",
+          class: `oui-node oui-btn${isSelected ? " is-selected" : isLocked && ctrl.submittedAction ? " is-locked" : ""}`,
           "data-variant": variant,
           "data-size": size,
-          disabled: Boolean(p.disabled) || view.isStreaming,
+          "aria-pressed": isSelected ? "true" : null,
+          disabled: Boolean(p.disabled) || view.isStreaming || isLocked,
           onclick: async () => {
-            if (view.isStreaming || p.disabled) return;
+            if (view.isStreaming || p.disabled || isLocked) return;
             // 在 Form 内未显式写 action 时，直接触发表单校验与提交；
             // 若显式写了包含 ToAssistant 的 action，也先做表单校验并附上表单值（与显式 context 合并）。
-            if (formCtx && !p.action) {
-              await formCtx.submit(btn);
+            if (isSubmitBtn) {
+              await formCtx.submit(btn, actionId, label);
               return;
             }
-            const hasToAssistant = Array.isArray(p.action?.steps) && p.action.steps.some((s) => s.type === "continue_conversation");
-            if (formCtx && hasToAssistant) {
+            if (formCtx && toAssistantStep) {
               const { valid, values } = validateFormScope(ctrl, formCtx);
               if (!valid) return;
               ctrl.activeFormValues = values;
@@ -1300,9 +1418,12 @@ function renderNode(ctrl, view, node, path, formCtx, usedChartKeys, tabCtx) {
               ctrl.activeFormValues = null;
             }
             ctrl.activeButton = btn;
+            ctrl.activeActionId = actionId;
+            ctrl.activeActionLabel = label;
             await view.triggerAction(label, formCtx?.name, p.action);
           },
         },
+        isSelected ? h("span", { class: "oui-btn-check", "aria-hidden": "true" }, "✓") : null,
         label,
       );
       return btn;
