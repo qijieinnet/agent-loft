@@ -34,6 +34,10 @@ export const S = {
   draftWorktreeBase: "",
   items: [],
   turnAi: null,
+  /** 当前活跃轮次的输入编号（跨授权/提问卡分段保留，供停止、打断并发送校验） */
+  turnId: null,
+  /** 当前活跃轮次允许补充时的目标编号（跨卡片分段保留） */
+  steerId: null,
   seq: new Map(),
   uploads: [],
   busy: false,

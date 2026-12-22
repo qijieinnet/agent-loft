@@ -1573,11 +1573,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       cacheReplyText(key, messages, paged && messages.length > limit ? { seq, messages: new WeakRef(messages) } : undefined);
       const lastTodoEvent = paged && messages.findLast(m => m.role === "user" || m.todos !== undefined);
       setServerTiming(res, { read: readMs, total: performance.now() - startedAt });
+      const currentTurnId = hub.currentInputId(key);
+      const currentSteerId = currentTurnId && hub.canSteer(key) ? currentTurnId : undefined;
       sendJson(res, 200, {
         info: hub.info(key),
         ...page,
         ...(paged ? { todos: (lastTodoEvent && lastTodoEvent.todos) || null } : {}),
         live,
+        ...(currentTurnId ? { turnId: currentTurnId } : {}),
+        ...(currentSteerId ? { steerId: currentSteerId } : {}),
         // 进行中这一轮弹过的卡（已经处理了的也要）：重放到 ix 事件时放回原位
         interactions: live.flatMap((e) => (e.ev.type === "ix" ? [interactions.get(e.ev.id)].filter((i) => !!i && canHandleInteraction(user.id, i)) : [])),
         seq,

@@ -150,6 +150,8 @@ test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本
     hub.send(key, { text: "私聊", attachments: [] }, { channel: "web", channelId: "web" });
     const token = hub.currentInputId(key);
     assert.ok(token);
+    const hist = (await (await req("GET", `/api/conversations/${encodeURIComponent(key)}/history?limit=40`)).json()) as { turnId?: string };
+    assert.equal(hist.turnId, token);
     for (const action of ["stop", "jump"]) {
       assert.equal((await req("POST", endpoint, { action })).status, 409);
       assert.equal((await req("POST", endpoint, { action, expectedTurnId: "旧轮次" })).status, 409);

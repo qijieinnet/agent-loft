@@ -155,8 +155,7 @@ export function newDraft({ inheritLatest = false, cwd = null } = {}) {
   if (S.current) WS.raw({ t: "unsub", key: S.current });
   S.current = null;
   S.items = [];
-  S.turnAi = null;
-  turnStartAt = null;
+  clearTurnState();
   S.pinNext = false;
   ui.pinEl = null;
   ui.follow = true;
@@ -266,8 +265,7 @@ export async function openConversation(key) {
   S.current = key;
   if (S.convs.has(key)) preloadCommands();
   S.items = [];
-  S.turnAi = null;
-  turnStartAt = null;
+  clearTurnState();
   S.pinNext = false;
   ui.pinEl = null;
   ui.follow = true;
@@ -311,8 +309,7 @@ export async function openConversation(key) {
   // 下面整页重画、live 会再重放一遍，这里得一起清掉，不然 S.turnAi 还指着被清掉的那个占位，
   // 回复全写进一个不在页面上的元素里
   S.items = [];
-  S.turnAi = null;
-  turnStartAt = null;
+  clearTurnState();
   ui.pinEl = null;
   fill(ui.msgInner);
   // 历史按页批量渲染，实时事件仍按原顺序重放。
@@ -358,7 +355,13 @@ export async function openConversation(key) {
     replayCards = new Map();
     S.seq.set(key, Math.max(S.seq.get(key) ?? 0, data.seq));
     for (const ix of data.pending) upsertInteraction(ix);
-    if (data.info.busy) currentAi(data.serverTime);
+    if (data.info.busy) {
+      if (data.turnId) S.turnId = data.turnId;
+      if (data.steerId) S.steerId = data.steerId;
+      const ai = currentAi(data.serverTime);
+      if (S.turnId && !ai.turnId) ai.turnId = S.turnId;
+      if (S.steerId && !ai.steerId) ai.steerId = S.steerId;
+    }
   } finally {
     bulk = false;
   }
@@ -911,10 +914,28 @@ function renderAiActions(item, body) {
  */
 let turnStartAt = null;
 
+function clearTurnState() {
+  S.turnAi = null;
+  S.turnId = null;
+  S.steerId = null;
+  turnStartAt = null;
+}
+
+document.addEventListener("aim:leave-view", clearTurnState);
+
 function currentAi(ts) {
   if (!S.turnAi || S.turnAi.done) {
     turnStartAt ??= ts ?? serverNow();
-    S.turnAi = addItem({ type: "ai", steps: [], committed: "", partial: "", done: false, startAt: turnStartAt });
+    S.turnAi = addItem({
+      type: "ai",
+      steps: [],
+      committed: "",
+      partial: "",
+      done: false,
+      startAt: turnStartAt,
+      ...(S.turnId ? { turnId: S.turnId } : {}),
+      ...(S.steerId ? { steerId: S.steerId } : {}),
+    });
   }
   return S.turnAi;
 }
@@ -958,7 +979,11 @@ export function applyEvent(env) {
         if (queued) it.pinOnStart = true;
         else pinToTop(it.el);
       }
-      if (!queued && !ev.supplement) currentAi(env.ts).turnId = ev.id;
+      if (!queued && !ev.supplement) {
+        S.turnId = ev.id ?? null;
+        S.steerId = null;
+        currentAi(env.ts).turnId = ev.id;
+      }
       return;
     }
     case "ix": {
@@ -999,6 +1024,8 @@ export function applyEvent(env) {
       if (ev.state === "started" && (!S.turnAi || S.turnAi.done)) {
         setTodos(null);
         turnStartAt = env.ts;
+        S.turnId = ev.id ?? null;
+        S.steerId = null;
         currentAi(env.ts).turnId = ev.id;
       }
       return;
@@ -1012,9 +1039,11 @@ export function applyEvent(env) {
     case "turn_start": {
       // 包括没有新用户消息、由后台任务触发的轮次。
       setTodos(null);
+      S.turnId = ev.turnId ?? S.turnId;
+      S.steerId = ev.steerId ?? null;
       const ai = currentAi(env.ts);
-      ai.turnId = ev.turnId ?? ai.turnId;
-      ai.steerId = ev.steerId;
+      ai.turnId = S.turnId ?? ai.turnId;
+      ai.steerId = S.steerId ?? undefined;
       refreshQueuedNotes();
       updateSendBtn();
       if (ai.status) {
@@ -1058,8 +1087,7 @@ export function applyEvent(env) {
         S.displayedResult = { key: env.key, at: ev.at };
         if (!bulk) WS.presence();
       }
-      S.turnAi = null;
-      turnStartAt = null;
+      clearTurnState();
       // 这一轮可能改了文件：工作区面板和分支标记刷新一下
       document.dispatchEvent(new Event("aim:turn-done"));
       return;
@@ -1078,9 +1106,8 @@ export function applyEvent(env) {
         S.turnAi.done = true;
         S.turnAi.error = ev.message;
         updateItem(S.turnAi);
-        S.turnAi = null;
       } else addItem({ type: "error", text: ev.message });
-      turnStartAt = null;
+      clearTurnState();
       return;
     }
     case "notice":
@@ -1089,8 +1116,7 @@ export function applyEvent(env) {
         ai.interrupted = ev.text;
         ai.done = true;
         updateItem(ai);
-        S.turnAi = null;
-        turnStartAt = null;
+        clearTurnState();
         return;
       }
       addItem({ type: "notice", text: ev.text });
@@ -1101,9 +1127,8 @@ export function applyEvent(env) {
       if (!ev.busy && S.turnAi && !S.turnAi.done) {
         S.turnAi.done = true;
         updateItem(S.turnAi);
-        S.turnAi = null;
       }
-      if (!ev.busy) turnStartAt = null;
+      if (!ev.busy) clearTurnState();
       return;
     case "meta":
       return;

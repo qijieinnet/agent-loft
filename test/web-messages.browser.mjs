@@ -472,6 +472,28 @@ test("私聊补充只发送给选中轮次，独立问答不走当前发送队�
   await page.locator(".quick-ask").getByText("独立答复").waitFor();
   assert.deepEqual(cancelled, ["q1", "q2"]);
   assert.equal(await page.evaluate(() => window.sentModes.length), 1);
+
+  // 中途弹授权卡分段后仍保留整轮 turnId / steerId，卡片挂起时和卡片后的步骤中点击停止都带正确的 expectedTurnId
+  const stopBodies = [];
+  await page.route("**/api/conversations/*/action", route => {
+    const body = route.request().postDataJSON();
+    stopBodies.push(body);
+    return route.fulfill({ json: { text: "已请求中断。", info: { key: "web:1", channel: "web", channelId: "1", agent: "claude", title: "Test", cwd: "/tmp", activeAt: 1, busy: true } } });
+  });
+  await page.evaluate(async () => {
+    const { insertCard } = await import("/views/interaction.js");
+    const { doAction } = await import("/views/conv-actions.js");
+    window.emit({ type: "turn_start", turnId: "turn-card-1", steerId: "turn-card-1" });
+    insertCard({ id: "ix-bash-1", convKey: "web:1", spec: { kind: "approval", title: "需要授权：bash", body: "ls" } });
+    // 授权卡等待中（S.turnAi 已分段置空），停止仍应带上整轮 turnId
+    await doAction("stop", undefined, {}, { quiet: true });
+    // 授权通过后继续产生新步骤，新建的 S.turnAi 仍继承 turnId 与 steerId
+    window.emit({ type: "step", kind: "tool", text: "bash: osascript" });
+    await doAction("stop", undefined, {}, { quiet: true });
+  });
+  assert.deepEqual(stopBodies.map(b => b.expectedTurnId), ["turn-card-1", "turn-card-1"]);
+  assert.equal(await page.evaluate(() => window.S.turnAi?.turnId), "turn-card-1");
+  assert.equal(await page.evaluate(() => window.S.turnAi?.steerId), "turn-card-1");
 });
 
 test("群组调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
