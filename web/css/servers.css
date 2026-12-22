@@ -308,6 +308,11 @@ html.shell-all .approval-tray {
   html.shell-all.shell-all-remote .srv-pill {
     display: none;
   }
+
+  /* 桌面端融合模式加载远端舞台时，开屏 loading 居中在右侧舞台区域而非整窗中心 */
+  html.shell-all.shell-all-remote body:has(> #app > .layout) > .boot {
+    left: var(--side-w);
+  }
 }
 
 @media (max-width: 768px) {

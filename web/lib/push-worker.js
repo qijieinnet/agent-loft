@@ -38,6 +38,7 @@ self.addEventListener("push", event => {
     await self.registration.showNotification(matched && data.title || "Agent Loft", {
       body: matched ? data.body || "" : "打开应用查看通知",
       tag: matched ? data.tag : "subscription-updated",
+      renotify: Boolean(matched && data.tag),
       icon: "/apple-touch-icon.png",
       badge: "/apple-touch-icon.png",
       data: { url: matched ? url.href : "/" },

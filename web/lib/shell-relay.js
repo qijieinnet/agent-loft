@@ -22,6 +22,8 @@ async function fingerprint(server, endpoint, owner) {
   return btoa(String.fromCharCode(...new Uint8Array(bytes)));
 }
 
+const RELAY_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function syncRelay(server, push, owner, remove = false) {
   const { signal } = session;
   const previous = jobs.get(server.url) ?? Promise.resolve();
@@ -33,15 +35,14 @@ export function syncRelay(server, push, owner, remove = false) {
     if (remove) forgetRelay(server);
     else {
       const cached = localStorage.getItem(key(server));
-      if (cached === mark) return;
-      // 旧版只报告登录后的状态，不回传订阅结果。一天内不重复加载它的完整工作台。
-      const [legacy, until] = (cached ?? "").split(":");
-      if (legacy === mark && Number(until) > Date.now()) return;
+      // 同步记录保留 24h 有效期：防止远端重装/清过 push.json 或 APNs 410 后永久失联，到期自动静默补注册。
+      const [savedMark, until] = (cached ?? "").split(":");
+      if (savedMark === mark && Number(until) > Date.now()) return;
     }
     const ok = await contact(server, signal, remove ? { t: "push-off", endpoint } : {
       t: "hello", self: server.id, servers: [server], current: "home", push,
     });
-    if (ok && !remove && !signal.aborted) localStorage.setItem(key(server), ok === "legacy" ? mark + ":" + (Date.now() + 86400000) : mark);
+    if (ok && !remove && !signal.aborted) localStorage.setItem(key(server), `${mark}:${Date.now() + RELAY_TTL_MS}`);
   }).catch(() => {}).finally(() => {
     if (jobs.get(server.url) === work) jobs.delete(server.url);
   });

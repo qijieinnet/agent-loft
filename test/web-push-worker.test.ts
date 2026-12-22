@@ -6,7 +6,7 @@ import vm from "node:vm";
 const script = readFileSync(new URL("../web/lib/push-worker.js", import.meta.url), "utf8");
 const botOrigin = "https://loft.test:8810";
 const systemOrigin = "https://loft.test";
-type Notice = { title:string; data:{url:string}; close:()=>void };
+type Notice = { title:string; renotify?:boolean; data:{url:string}; close:()=>void };
 
 function worker(origin: string, clients = {}) {
   const notices = new Map<string,Notice>();
@@ -16,8 +16,8 @@ function worker(origin: string, clients = {}) {
     clients, location:{origin}, addEventListener:(kind:string,fn:(e:Record<string,unknown>)=>void) => listeners.set(kind,fn),
     registration:{
       scope:origin+"/", getNotifications: async () => [...notices.values()],
-      showNotification: async (title:string,body:{tag:string;data:{url:string}}) => {
-        notices.set(body.tag,{title,data:body.data,close:()=>{notices.delete(body.tag);}});
+      showNotification: async (title:string,body:{tag:string;renotify?:boolean;data:{url:string}}) => {
+        notices.set(body.tag,{title,renotify:body.renotify,data:body.data,close:()=>{notices.delete(body.tag);}});
       },
     },
     navigator:{setAppBadge:async (count:number)=>{badge=count;},clearAppBadge:async()=>{badge=0;}},
@@ -41,6 +41,7 @@ test("工作台保留通知和角标，旧 Bot 推送不展示正文或跳转地
   await workbench.push("workbench notice", "/#chat");
   assert.equal(workbench.badge(), 1);
   assert.equal(workbench.notices.get("workbench notice")?.data.url, systemOrigin + "/#chat");
+  assert.equal(workbench.notices.get("workbench notice")?.renotify, true);
   await workbench.push("private Bot preview", "/?thread=A&message=5", "bot");
   assert.equal([...workbench.notices.values()].some(n => n.title === "private Bot preview"), false);
   assert.equal(workbench.notices.get("subscription-updated")?.data.url, "/");

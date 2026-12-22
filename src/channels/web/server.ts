@@ -467,23 +467,24 @@ function broadcastSkills(): void {
 // ---------- 系统通知（Web Push） ----------
 
 /**
- * 桌面端或旧页面正在前台看着这条会话：人就在眼前，不用推。
- * 能上报订阅的新页面按设备过滤，避免手机在前台时连带屏蔽其它设备。
- * 页面每 25 秒发一次 ping；40 秒没收到它的任何消息就不算（手机切走后网络断了，连接还没被心跳清掉，
- * 最后报的还是「在看」）
+ * 仅在当前推送设备正处于前台且正在查看同一会话/群组时跳过推送；
+ * 电脑桌面端或其它设备的查看状态不再静音手机，查看其它会话时也照常提醒。
+ * 页面每 25 秒发一次 ping；40 秒没收到它的任何消息就不算前台（手机锁屏/切后台断连兜底）。
  */
 const SEEN_MS = 40_000;
-function watching(key: string): boolean {
-  const now = Date.now();
-  for (const client of clients) if (!client.pushEndpoint && client.visible && client.viewing === key && now - client.seen < SEEN_MS) return true;
-  return false;
-}
-
-/** 只暂停前台设备自己的推送，不影响同账号的其它设备或其它用户。 */
-function foregroundDevice(endpoint: string, owner: string | undefined): boolean {
+function foregroundDevice(endpoint: string, owner: string | undefined, targetKey: string): boolean {
   const now = Date.now();
   for (const client of clients) {
-    if (client.foreground && client.pushEndpoint === endpoint && client.user.id === owner && now - client.seen < SEEN_MS && checkClient(client)) return true;
+    if (
+      client.foreground &&
+      client.pushEndpoint === endpoint &&
+      client.user.id === owner &&
+      client.viewing === targetKey &&
+      now - client.seen < SEEN_MS &&
+      checkClient(client)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -559,18 +560,18 @@ type Notice = { title: string; body: string; tag: string };
  * 一条要提醒的动静，走两条路：
  *   - 广播给所有连着的页面（t: "notice"）：桌面端据此弹系统通知，要不要弹由它自己判断
  *     （它知道自己是不是正看着这条会话）。普通网页忽略。
- *   - Web Push：只在没有页面正看着这条会话时推，并跳过应用正在前台的设备。
+ *   - Web Push：各推送设备互不干扰（电脑端打开聊天也不屏蔽手机），仅跳过正处于前台且正在看同一会话的该设备。
  */
 function deliverNotice(key: string, notice: Notice, ix?: Interaction): void {
   const target = resolveNoticeTarget(key);
   for (const client of clients) if (canSeeKey(client.user, key) && (!ix || canHandleInteraction(client.user.id, ix))) send(client, { t: "notice", key: target.key, ...notice });
-  if (!hasSubscriptions() || watching(target.key)) return;
+  if (!hasSubscriptions()) return;
   // 只推给这条会话的主人（没记主人的订阅算迁移出来的那个管理员的）
   const legacy = legacyOwnerId();
   void pushToAll({ ...notice, url: target.url }, (owner) => {
     const u = getUser(owner ?? legacy);
     return !!u && !u.disabled && canSeeKey(u, key) && (!ix || canHandleInteraction(u.id, ix));
-  }, (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy));
+  }, (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy, target.key));
 }
 
 function onWeixinUndelivered({ key, body }: { key: string; body: string }): void {
@@ -593,7 +594,7 @@ function pushEvent(env: EventEnvelope): void {
         ? { title: `⏰ ${ev.task.title}`, body: plainPreview(ev.text) || "（没有文字回复）" }
         : { title: `${name} · 回复完成`, body: plainPreview(ev.text) || "（没有文字回复）" }
       : { title: `${name} · 出错了`, body: plainPreview(ev.message) };
-  deliverNotice(env.key, { ...payload, tag: `reply:${env.key}` });
+  deliverNotice(env.key, { ...payload, tag: `reply:${env.key}:${Date.now()}` });
 }
 
 function pushInteraction(i: Interaction): void {
@@ -1039,12 +1040,12 @@ export async function startWeb(): Promise<void> {
           delivered = true;
         }
       }
-      if (hasSubscriptions() && !watching(target.key)) {
+      if (hasSubscriptions()) {
         const legacy = legacyOwnerId();
         const pushed = await pushToAll(
           { title: payload.title, body: payload.body, tag: payload.tag, url: target.url },
           (owner) => (owner ?? legacy) === userId,
-          (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy),
+          (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy, target.key),
         );
         if (pushed) delivered = true;
       }

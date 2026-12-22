@@ -119,9 +119,10 @@ export const WS = {
    * 告诉服务端「我正看着这条会话」：看着的时候不推送。要页面在前台、有焦点，而且最近还有人在动它 ——
    * 窗口开着人走开了（电脑上停在这条会话、人在用手机），照样推
    */
-  presence() {
+  presence(forceBackground = false) {
     // 多服务器：外壳切到了别的服务器、或者这台被嵌着但没在显示，也算没在看
-    const visible = document.visibilityState === "visible" && document.hasFocus() && Date.now() - lastInput < IDLE_MS && shownHere();
+    const here = !forceBackground && document.visibilityState === "visible" && shownHere();
+    const visible = here && document.hasFocus() && Date.now() - lastInput < IDLE_MS;
     const result = S.displayedResult;
     if (visible && !S.view && !ui.settings && !ui.layout?.classList.contains("side-open") &&
         result && result.key === S.current && result.at > (S.resultReads.get(result.key) ?? 0)) {
@@ -132,9 +133,9 @@ export const WS = {
     }
     // 在定时任务、远程控制页上：没在看哪条对话；在群组页上报 channel/<id>
     this.raw({
-      t: "presence", visible, key: activeViewingKey(),
-      // 前台免打扰按设备判断，不受正在看哪条会话、是否空闲的影响。
-      foreground: document.visibilityState === "visible",
+      t: "presence", visible, key: here ? activeViewingKey() : "",
+      // 前台免打扰只对当前正在显示的页面生效，避免融合模式下隐藏的远端 iframe 误报前台。
+      foreground: here,
       pushEndpoint: framed ? (SH.push?.subscription.endpoint ?? null) : this.pushEndpoint,
     });
   },
@@ -203,6 +204,9 @@ window.addEventListener("pageshow", () => {
   clearAppNotifications();
   void WS.refreshPushPresence();
 });
+// iOS PWA 切后台/锁屏时常先触发 pagehide 或 freeze，不等 visibilitychange 就冻结 JS；立即报离台避免 40 秒内漏推
+window.addEventListener("pagehide", () => WS.presence(true));
+document.addEventListener("freeze", () => WS.presence(true));
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") markActive();

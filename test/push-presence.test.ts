@@ -15,7 +15,7 @@ const { createBot } = await import("../src/core/bots.js");
 const { createBotChannel, getChannelBot } = await import("../src/core/bot-channels.js");
 const { createSession } = await import("../src/channels/web/auth.js");
 const { startWeb, stopWeb, shouldNotifyWeb } = await import("../src/channels/web/server.js");
-const { addSubscription } = await import("../src/channels/web/push.js");
+const { addSubscription, pushToAll, setPushRetryDelaysForTest } = await import("../src/channels/web/push.js");
 const { hub } = await import("../src/core/hub.js");
 const { interactions } = await import("../src/core/interactions.js");
 const { weixinEvents } = await import("../src/channels/weixin/events.js");
@@ -102,7 +102,7 @@ test("回复已读同步到同账号的设备，旧回执不能清除更新的�
   assert.equal((await response.json() as { resultReads: Record<string, number> }).resultReads[key], 102);
 });
 
-test("前台推送按设备暂停，切到后台恢复；跨账号、过期和断开的状态不拦截", { timeout: 15000 }, async (t) => {
+test("前台推送按设备且按当前会话精准免打扰，电脑端打开不屏蔽手机，后台/过期/断开自动恢复", { timeout: 15000 }, async (t) => {
   const { connect } = await serverFixture(t);
   const alice = createUser({ name: "alice", password: "password-1" });
   const bob = createUser({ name: "bob", password: "password-2" });
@@ -122,8 +122,9 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
   const key = "web:push-presence";
   hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
   const ws = await connect(alice.id);
+  const desktopWs = await connect(alice.id);
   const other = await connect(bob.id);
-  async function presence(socket: WebSocket, foreground: boolean, pushEndpoint = phone, viewing = "") {
+  async function presence(socket: WebSocket, foreground: boolean, pushEndpoint: string | null = phone, viewing = "") {
     socket.send(JSON.stringify({ t: "presence", visible: !!viewing, key: viewing, foreground, pushEndpoint }));
     // 等服务端处理完 presence，避免依赖定时等待。
     await ping(socket);
@@ -134,25 +135,51 @@ test("前台推送按设备暂停，切到后台恢复；跨账号、过期和�
     await new Promise<void>((resolve) => setImmediate(resolve));
     return [...sent].sort();
   }
-  await presence(ws, true);
-  assert.deepEqual(await notify(), [tablet], "前台手机不推，另一台设备照常推；未选会话或空闲也免打扰");
+  // 电脑桌面端（无 pushEndpoint）正看着这条会话，不应屏蔽手机与平板推送
+  await presence(desktopWs, true, null, key);
+  assert.deepEqual(await notify(), [phone, tablet], "电脑桌面端看着会话时，手机与平板仍正常收到推送");
+  // 手机在前台但看着其他会话（或未打开该会话）时，仍应提醒
+  await presence(ws, true, phone, "web:another-chat");
+  assert.deepEqual(await notify(), [phone, tablet], "手机在看别的对话时仍应收到本会话提醒");
+  // 只有手机前台且正看着同一会话时，才跳过该手机，不影响平板
   await presence(ws, true, phone, key);
-  assert.deepEqual(await notify(), [tablet], "手机正看着这条会话时也不影响其它设备");
-  await presence(ws, false);
+  assert.deepEqual(await notify(), [tablet], "手机正看着这条会话时仅跳过本机，不影响其它设备");
+  await presence(ws, false, phone, key);
   assert.deepEqual(await notify(), [phone, tablet], "切到后台即恢复");
-  await presence(other, true);
+  await presence(other, true, phone, key);
   assert.deepEqual(await notify(), [phone, tablet], "其他账号不能冒用订阅来拦截通知");
-  await presence(ws, true);
+  await presence(ws, true, phone, key);
   const now = Date.now();
   const clock = t.mock.method(Date, "now", () => now + 41_000);
   assert.deepEqual(await notify(), [phone, tablet], "40 秒未更新的前台状态失效");
   clock.mock.restore();
-  await presence(ws, true);
+  await presence(ws, true, phone, key);
   ws.close();
   await once(ws, "close");
   // 客户端 close 可能先于服务端清理连接，等服务端再处理一轮消息。
   await ping(other);
   assert.deepEqual(await notify(), [phone, tablet], "断开后不再免打扰");
+});
+
+test("APNs 推送遇到瞬时网络错误或 5xx 时自动重试并成功投递", { timeout: 10000 }, async (t) => {
+  setPushRetryDelaysForTest([0, 0]);
+  t.after(() => setPushRetryDelaysForTest());
+  const owner = createUser({ name: "retry-owner", password: "password-1" });
+  const endpoint = "https://web.push.apple.com/retry-phone";
+  const ua = crypto.createECDH("prime256v1");
+  ua.generateKeys();
+  addSubscription({ endpoint, keys: { p256dh: ua.getPublicKey().toString("base64url"), auth: crypto.randomBytes(16).toString("base64url") } }, "iPhone", owner.id);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (String(url) !== endpoint) return new Response(null, { status: 404 });
+    calls += 1;
+    if (calls === 1) throw new TypeError("fetch failed");
+    if (calls === 2) return new Response("busy", { status: 503 });
+    return new Response(null, { status: 201 });
+  });
+  const sent = await pushToAll({ title: "测试", body: "重试恢复", tag: "retry:1", url: "/" }, (u) => u === owner.id);
+  assert.equal(sent, 1);
+  assert.equal(calls, 3);
 });
 
 async function noticeFixture(t: TestContext, name: string) {

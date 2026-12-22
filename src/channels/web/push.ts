@@ -373,41 +373,78 @@ function sentSubscription(sub: PushSubscriptionRecord) {
     row.userId === sub.userId && row.sessionId === sub.sessionId && row.createdAt === sub.createdAt);
 }
 
+const SEND_RETRY_DELAYS_MS = [1500, 4000];
+let retryDelaysMs: readonly number[] = SEND_RETRY_DELAYS_MS;
+
+/** 测试用：覆盖推送瞬时错误重试退避时间，避免单测长时间等待 */
+export function setPushRetryDelaysForTest(delays?: readonly number[]): void {
+  retryDelaysMs = delays ?? SEND_RETRY_DELAYS_MS;
+}
+
+function errorReason(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (!cause) return err.message;
+  const detail = cause instanceof Error ? `${(cause as NodeJS.ErrnoException).code ?? ""} ${cause.message}`.trim() : String(cause);
+  return detail ? `${err.message} (${detail})` : err.message;
+}
+
 async function sendOne(sub: PushSubscriptionRecord, payload: PushPayload): Promise<boolean> {
   const body = encryptPayload(Buffer.from(JSON.stringify(payloadFor(sub, payload))), sub.keys.p256dh, sub.keys.auth);
-  const res = await fetch(sub.endpoint, {
-    method: "POST",
-    redirect: "error",
-    headers: {
-      Authorization: vapidHeader(sub.endpoint, sub.relay?.vapid),
-      "Content-Encoding": "aes128gcm",
-      "Content-Type": "application/octet-stream",
-      TTL: String(24 * 3600),
-      Urgency: "high",
-    },
-    body,
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (res.status === 404 || res.status === 410) {
-    // 订阅失效了（用户关了通知、删了 PWA）：清掉，别一直推
-    transaction(() => {
-      if (sentSubscription(sub)) removeSubscription(sub.endpoint, owner => owner === sub.userId, sub.purpose ?? "workbench");
-    });
-    console.warn(`[push] 订阅已失效，已移除：${sub.label}`);
-    return false;
-  }
-  if (!res.ok) {
-    console.error(`[push] 推送失败（${sub.label}）：${res.status} ${await res.text().catch(() => "")}`);
-    return false;
-  }
-  transaction(() => {
-    const current = sentSubscription(sub);
-    if (current) {
-      current.lastOkAt = Date.now();
-      persist();
+  const maxAttempts = retryDelaysMs.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(sub.endpoint, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          Authorization: vapidHeader(sub.endpoint, sub.relay?.vapid),
+          "Content-Encoding": "aes128gcm",
+          "Content-Type": "application/octet-stream",
+          TTL: String(24 * 3600),
+          Urgency: "high",
+        },
+        body,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const delay = retryDelaysMs[attempt];
+      if (delay !== undefined) {
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        continue;
+      }
+      console.error(`[push] 推送出错（${sub.label}，已重试 ${attempt} 次）：${errorReason(err)}`);
+      return false;
     }
-  });
-  return true;
+    if (res.status === 404 || res.status === 410) {
+      // 订阅失效了（用户关了通知、删了 PWA）：清掉，别一直推
+      transaction(() => {
+        if (sentSubscription(sub)) removeSubscription(sub.endpoint, owner => owner === sub.userId, sub.purpose ?? "workbench");
+      });
+      console.warn(`[push] 订阅已失效，已移除：${sub.label}`);
+      return false;
+    }
+    if ((res.status === 429 || res.status >= 500) && retryDelaysMs[attempt] !== undefined) {
+      await res.arrayBuffer().catch(() => {});
+      const delay = retryDelaysMs[attempt]!;
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      continue;
+    }
+    if (!res.ok) {
+      console.error(`[push] 推送失败（${sub.label}）：${res.status} ${await res.text().catch(() => "")}`);
+      return false;
+    }
+    transaction(() => {
+      const current = sentSubscription(sub);
+      if (current) {
+        current.lastOkAt = Date.now();
+        persist();
+      }
+    });
+    return true;
+  }
+  return false;
 }
 
 /** 某个用户的订阅全部删掉（删用户时） */
