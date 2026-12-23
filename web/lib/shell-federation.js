@@ -181,12 +181,12 @@ export function mergeBotsAndChannels(serverEntries) {
     const askKeys = new Set(summary.pending.map((i) => i.convKey));
     const reads = summary.resultReads ?? {};
     for (const bot of summary.personalBots) {
-      const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey].filter(Boolean);
+      const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey, ...(bot.threads ?? []).map((t) => t.key)].filter(Boolean);
       const activeConv = convByKey.get(bot.defaultConvKey);
       const latestAt = Math.max(0, ...keys.map((k) => convByKey.get(k)?.activeAt ?? 0));
       const asking = keys.some((k) => askKeys.has(k));
       const busy = keys.some((k) => convByKey.get(k)?.busy);
-      const unread = !!(activeConv && (activeConv.resultAt ?? 0) > (reads[activeConv.key] ?? 0));
+      const unread = keys.some((k) => (convByKey.get(k)?.resultAt ?? 0) > (reads[k] ?? 0));
       bots.push({ id: `bot:${server.id}:${bot.id}`, server, bot, keys, activeConv, latestAt, asking, busy, unread, convByKey, askKeys, reads });
     }
     for (const ch of summary.botChannels) {

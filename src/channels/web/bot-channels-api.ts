@@ -10,7 +10,12 @@ import {
   canAccessBotChannel,
   canManageBotChannel,
   channelMemoryScope,
-  channelUnreadCount,
+  createChannelTopic,
+  listChannelTopics,
+  updateChannelTopic,
+  deleteChannelTopic,
+  markChannelTopicRead,
+  supportsReadOnlyTopic,
   clearChannelHistory,
   clearChannelMemories,
   countChannelMemories,
@@ -64,6 +69,7 @@ import {
   channelBusyBotIds,
   channelDelegations,
   channelSchedule,
+  channelTopicStates,
   inspectChannelTask,
   stopChannelTask,
   steerChannelTask,
@@ -177,7 +183,14 @@ export function buildChannelSummary(
   const enabled = hub.enabledAgents().map((d) => d.id);
   const busyBots = channelBusyBotIds(channel.id);
   const pending = channelPendingInteractions(channel.id, userId);
-  const unread = channelUnreadCount(userId, channel.id);
+  const allTopics = listChannelTopics(channel.id, { includeArchived: true });
+  const states = channelTopicStates(channel.id, userId);
+  const mainState = states.get(null)!;
+  const topics = allTopics.filter(t => !t.archivedAt).map(t => ({
+    ...t, busy: false, unreadCount: 0, pendingCount: 0, ...states.get(t.id),
+    canDelete: channel.owner === userId || t.createdBy === userId,
+  }));
+  const unread = topics.reduce((n, t) => n + t.unreadCount, mainState.unreadCount);
   const latestMsgs = listChannelMessages(channel.id, { limit: 1 });
   const lastMsg = latestMsgs[0];
   const botItems = bots.map((cb) => buildChannelBotItem(channel, cb, enabled));
@@ -209,6 +222,10 @@ export function buildChannelSummary(
     busy: busyBots.length > 0,
     busyBotIds: busyBots,
     pendingCount: pending.length,
+    mainState,
+    topics,
+    archivedTopicCount: allTopics.length - topics.length,
+    canReadOnlyTopic: bots.some(cb => supportsReadOnlyTopic(cb, enabled)),
     unreadCount: unread,
     latestSeq: latestChannelSeq(channel.id),
     resetSeq: channel.resetSeq,
@@ -242,13 +259,13 @@ function withLiveContent(message: BotChannelMessage): BotChannelMessage {
   return run?.messageId === message.id ? { ...message, text: run.text, steps: run.steps } : message;
 }
 
-function buildChannelDetail(user: User, channelId: string) {
+function buildChannelDetail(user: User, channelId: string, topicId?: string | null) {
   const found = getBotChannelForUser(user.id, channelId);
   if (!found) throw new HttpError(404, "群组不存在或无权访问");
   const { channel, membership, bots, users } = found;
   const enabled = hub.enabledAgents().map((d) => d.id);
   const summary = buildChannelSummary(user.id, channel, membership, bots, users);
-  const messages = listChannelMessages(channel.id, { limit: 80 });
+  const messages = listChannelMessages(channel.id, { topicId, limit: 80 });
   const notebook = readChannelNotebook(channel.id);
   const memories = listChannelMemories(channel.id);
   const memoryCounts = countChannelMemories(channel.id);
@@ -287,7 +304,7 @@ function buildChannelDetail(user: User, channelId: string) {
     summaryText: channel.summaryText,
     summaryThroughSeq: channel.summaryThroughSeq,
     messages: messages.map(withLiveContent),
-    hasMore: messages.length > 0 && listChannelMessages(channel.id, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0,
+    hasMore: messages.length > 0 && listChannelMessages(channel.id, { topicId, beforeSeq: messages[0]!.seq, limit: 1 }).length > 0,
     notebook,
     memories,
     memoryCounts,
@@ -361,9 +378,40 @@ export async function handleBotChannelsApi(
   const channelId = decodeURIComponent(m[1]!);
   const sub = m[2] ?? "";
 
+  const rawTopic = url.searchParams.get("topicId");
+  const topicId = rawTopic === null ? undefined : rawTopic === "main" || !rawTopic ? null : rawTopic;
+  const topicRoute = /^topics(?:\/([^/]+))?$/.exec(sub);
+  if (topicRoute) {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const id = topicRoute[1] && decodeURIComponent(topicRoute[1]);
+    try {
+      if (!id && method === "GET") {
+        const archived = url.searchParams.get("archived") === "1";
+        const owner = getBotChannel(channelId)?.owner;
+        const topics = listChannelTopics(channelId, { includeArchived: archived })
+          .filter(t => !!t.archivedAt === archived)
+          .map(t => ({ ...t, canDelete: owner === user.id || t.createdBy === user.id }));
+        sendJson(res, 200, { topics });
+      } else if (id && method === "DELETE") {
+        deleteChannelTopic(user.id, channelId, id);
+        sendJson(res, 200, { ok: true });
+      } else if ((!id && method === "POST") || (id && method === "PATCH")) {
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        const { title, mode, archived } = body;
+        if (title !== undefined && typeof title !== "string") throw new HttpError(400, "无效的话题标题");
+        if (archived !== undefined && typeof archived !== "boolean") throw new HttpError(400, "无效的归档状态");
+        if (mode !== undefined && mode !== "read" && mode !== "ask" && mode !== "topic") throw new HttpError(400, "未知的话题模式");
+        const topic = id ? updateChannelTopic(user.id, channelId, id, { title, archived })
+          : createChannelTopic(user.id, channelId, { title, mode }, hub.enabledAgents().map(d => d.id));
+        sendJson(res, 200, { topic });
+      } else throw new HttpError(404, "未找到接口");
+    } catch (err) { mapErr(err); }
+    return;
+  }
+
   // GET /api/channels/:id
   if (!sub && method === "GET") {
-    sendJson(res, 200, buildChannelDetail(user, channelId));
+    sendJson(res, 200, buildChannelDetail(user, channelId, topicId));
     return;
   }
 
@@ -432,11 +480,12 @@ export async function handleBotChannelsApi(
     const afterSeq = url.searchParams.get("afterSeq") ? Number(url.searchParams.get("afterSeq")) : undefined;
     const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 60;
     const messages = listChannelMessages(channelId, {
+      topicId,
       ...(beforeSeq && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
       ...(afterSeq && Number.isFinite(afterSeq) ? { afterSeq } : {}),
       ...(Number.isFinite(limit) ? { limit } : {}),
     });
-    const hasMore = messages.length > 0 && listChannelMessages(channelId, { beforeSeq: messages[0]!.seq, limit: 1 }).length > 0;
+    const hasMore = messages.length > 0 && listChannelMessages(channelId, { topicId, beforeSeq: messages[0]!.seq, limit: 1 }).length > 0;
     sendJson(res, 200, { messages: messages.map(withLiveContent), hasMore });
     return;
   }
@@ -448,6 +497,7 @@ export async function handleBotChannelsApi(
       if (body.mode !== undefined && !["read", "ask", "queue", "topic"].includes(String(body.mode))) {
         throw new HttpError(400, "未知的消息处理方式");
       }
+      if (body.topicId !== undefined && typeof body.topicId !== "string") throw new HttpError(400, "无效的话题");
       const attachments = resolveChannelUploads(channelId, body.uploads);
       const targetBotIds = Array.isArray(body.targetBotIds) ? body.targetBotIds.map(String).filter(Boolean) : undefined;
       const replyToId = typeof body.replyToId === "string" && body.replyToId.trim() ? body.replyToId.trim() : undefined;
@@ -455,6 +505,7 @@ export async function handleBotChannelsApi(
         channelId,
         userId: user.id,
         text: String(body.text ?? ""),
+        topicId: body.topicId,
         mode: body.mode === "topic" || body.mode === "read" || body.mode === "ask" ? body.mode : "queue",
         attachments,
         ...(targetBotIds?.length ? { targetBotIds } : {}),
@@ -584,8 +635,13 @@ export async function handleBotChannelsApi(
     if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
     const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({} as Record<string, unknown>));
     const seq = typeof body.seq === "number" && Number.isFinite(body.seq) ? body.seq : undefined;
-    const readSeq = markChannelRead(user.id, channelId, seq);
-    sendJson(res, 200, { readSeq });
+    if (body.topicId != null && typeof body.topicId !== "string") throw new HttpError(400, "无效的话题");
+    try {
+      const readSeq = body.topicId && body.topicId !== "main"
+        ? markChannelTopicRead(user.id, channelId, body.topicId, seq)
+        : markChannelRead(user.id, channelId, seq);
+      sendJson(res, 200, { readSeq });
+    } catch (err) { mapErr(err); }
     return;
   }
 

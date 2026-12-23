@@ -1,0 +1,99 @@
+/* 标签是顶栏的第二行，保留原有渐隐和独立 PWA 的 sticky 布局。 */
+.topbar:has(> .session-tabs) {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.main:has(> .topbar > .session-tabs) {
+  --session-height: 36px;
+  --session-offset: calc(75px + var(--session-height) + env(safe-area-inset-top));
+}
+.main:has(> .topbar > .session-tabs) .messages-inner { padding-top: var(--session-offset); }
+.main:has(> .topbar > .session-tabs) .messages { scroll-padding-top: var(--session-offset); }
+.session-tabs, .session-tabs :is(.session-pinned, .session-track, .session-tab, .session-actions, button),
+.session-history-row, .session-rename {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.session-tabs {
+  order: 2;
+  flex: 0 0 100%;
+  height: var(--session-height);
+  color: var(--fg-soft);
+  font-size: 13px;
+  gap: 4px;
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+.session-tabs button {
+  height: 28px;
+  padding: 0 8px;
+  gap: 6px;
+  border-radius: 8px;
+  justify-content: center;
+  touch-action: manipulation;
+}
+.session-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.session-tabs .session-track {
+  overflow-x: auto;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  gap: 3px;
+}
+.session-track::-webkit-scrollbar { display: none; }
+.session-tabs .session-pinned, .session-tabs .session-actions { flex: none; }
+.session-pinned:not(:empty):has(+ .session-track:not(:empty)) {
+  border-right: 1px solid var(--border);
+  padding-right: 4px;
+}
+.session-tab { flex: none; max-width: 190px; border-radius: 8px; }
+.session-tab.selected { background: var(--bg-hover); color: var(--fg); font-weight: 550; }
+.session-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-tabs .session-close {
+  opacity: 0;
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  padding: 0;
+  margin-right: 3px;
+  flex: none;
+  font-size: 16px;
+  font-weight: 400;
+}
+.session-tab:is(:hover, :focus-within, .selected) .session-close { opacity: 1; }
+.session-tabs svg, .session-history-row svg { width: 15px; height: 15px; }
+.session-tabs .session-add svg { width: 17px; height: 17px; }
+.session-tabs .session-options, .session-tabs .session-history { padding: 0 5px; gap: 3px; }
+.session-tabs :is(.session-options, .session-history) svg { width: 12px; height: 12px; }
+.session-tabs .session-history { margin-left: 4px; }
+.session-tabs:has(.session-history) .session-actions { flex: 1 0 auto; }
+.session-actions .session-options + .session-history, .session-actions .session-add + .session-history { margin-left: auto; }
+.session-branch { display: inline-flex; color: var(--link); }
+:is(.session-tabs, .session-history-row) .dot.unread { background: #4389f5; }
+:is(.session-tabs, .session-history-row) .conv-spin { width: 11px; height: 11px; }
+.session-history-pop { width: min(300px, calc(100vw - 16px)); }
+.session-history-row > button:first-child, .session-rename input { flex: 1; min-width: 0; }
+.session-history-row > button + button { color: var(--fg-faint); }
+.session-history-row > button + button:hover { color: var(--danger); }
+.session-rename input { margin: 0; padding: 6px 8px; font-size: 14px; }
+@media (hover: hover) {
+  .session-tab:not(.selected):hover, .session-actions button:hover { background: var(--bg-soft); color: var(--fg); }
+  .session-tab .session-close:hover { background: color-mix(in srgb, var(--fg) 9%, transparent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .session-track { scroll-behavior: smooth; }
+  .session-close { transition: opacity .12s; }
+}
+@media (max-width: 768px) {
+  .main:has(> .topbar > .session-tabs) { --session-height: 42px; }
+  .session-tabs { gap: 2px; }
+  .session-tabs button { height: 38px; padding: 0 6px; gap: 4px; }
+  .session-tabs .session-tab { max-width: 155px; }
+  .session-tabs .session-close { height: 34px; width: 28px; margin: 0; opacity: 1; }
+  .session-tabs .session-options { min-width: 28px; }
+  .session-tabs .session-add { min-width: 34px; }
+  .session-history-row button { min-height: 42px; }
+}
+@media (display-mode: standalone) and (max-width: 768px) {
+  .main:has(> .topbar > .session-tabs) { --session-offset: 16px; }
+}

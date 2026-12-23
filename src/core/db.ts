@@ -295,6 +295,8 @@ export function database(): DatabaseSync {
     }
   }
   opened.exec("CREATE INDEX IF NOT EXISTS bot_channel_messages_topic ON bot_channel_messages(channel_id, topic_id, status, seq)");
+  // 话题分页与未读统计不限定 status，需要按话题直接定位 seq。
+  opened.exec("CREATE INDEX IF NOT EXISTS bot_channel_messages_topic_seq ON bot_channel_messages(channel_id, topic_id, seq)");
   opened.exec(memoSyncSchema);
   const memoDocColumns = opened.prepare("PRAGMA table_info(memo_documents)").all() as { name: string }[];
   for (const [col, def] of [

@@ -103,7 +103,7 @@ export function leaveRemote() {
   if (before?.view === "tasks") return openTasksView();
   if (before?.view === "memos") return openMemosView(before.hash.slice(1));
   if (before?.view === "library") return openLibraryView();
-  if (before?.view === "channel") return openChannelView(decodeURIComponent(before.hash.slice("#channel/".length)));
+  if (before?.view === "channel") return openChannelView(...before.hash.slice("#channel/".length).split("/").map(decodeURIComponent));
   setContentHash(S.current ? `#${encodeURIComponent(S.current)}` : "#new");
   switchComposerDraft(S.current ? conversationDraftKey(S.current) : NEW_DRAFT);
   // 对话区藏着的时候滚动位置没了：放回原处

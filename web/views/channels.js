@@ -7,6 +7,7 @@ import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js
 //   - 多 Bot 统一消息时间线（流式输出、思考过程折叠、附件上传预览、回复引用、审批/提问卡内嵌）；
 //   - 输入框 @Bot 智能补全与目标 Bot 快捷切换；
 //   - 右侧群组管理抽屉（设置/专属指令/共享目录/飞书绑定、Bot 成员与负责人、状态本与隔离记忆、定时任务与协作记录、多人共享成员）。
+import { createSessionTabs } from "./session-tabs.js";
 import { api } from "../lib/api.js";
 import { channelDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
@@ -46,6 +47,7 @@ let showArchived = false;
 
 const C = {
   id: null,
+  topicId: null,
   detail: null,
   messages: [],
   pending: [],
@@ -174,18 +176,25 @@ function findBotInChannel(botId) {
 
 const sendingChannels = new Set();
 
+export function currentChannelTopicId() { return C.topicId; }
+const currentDraftKey = () => channelDraftKey(C.id, C.topicId);
+const topicQuery = () => "topicId=" + encodeURIComponent(C.topicId ?? "main");
+const itemTopic = (item) => item.topicId ?? item.convKey?.split(":topic:")[1] ?? null;
+const inCurrentTopic = (item) => itemTopic(item) === C.topicId;
+const currentTopicState = (ch) => C.topicId ? ch?.topics?.find(t => t.id === C.topicId) : ch?.mainState;
+
 export function saveChannelDraft() {
   if (!C.id || !C.textareaEl) return;
-  drafts.save(channelDraftKey(C.id), {
+  drafts.save(currentDraftKey(), {
     ...inputDraftState(C.textareaEl),
     replyTo: C.replyTo,
     selectedBots: [...C.selectedBots],
   });
 }
 
-function discardChannelDraft(id) {
-  drafts.clear(channelDraftKey(id));
-  if (C.id === id && C.textareaEl) {
+function discardChannelDraft(id, topicId = null) {
+  drafts.clear(channelDraftKey(id, topicId));
+  if (C.id === id && C.topicId === topicId && C.textareaEl) {
     cancelVoice();
     closeMentionMenu();
     restoreDraftInput(C.textareaEl, {});
@@ -198,8 +207,14 @@ function discardChannelDraft(id) {
   drafts.flush();
 }
 
+function discardAllChannelDrafts(id) {
+  if (C.id === id) discardChannelDraft(id, C.topicId);
+  drafts.clearChannel(id);
+  drafts.flush();
+}
+
 function refreshChannelUploads(key) {
-  if (!C.id || channelDraftKey(C.id) !== key) return;
+  if (!C.id || currentDraftKey() !== key) return;
   C.uploads = drafts.getUploads(key);
   syncChannelChips();
 }
@@ -215,8 +230,18 @@ export function currentChannelSummary() {
 
 // ---------- 侧栏刷新与分区渲染 ----------
 
+let topicRefreshTimer;
+function scheduleTopicRefresh() {
+  // 后台消息只刷新摘要，保留前台的草稿、滚动位置和展开的消息。
+  if (topicRefreshTimer) return;
+  topicRefreshTimer = setTimeout(() => {
+    topicRefreshTimer = null;
+    void reloadBotChannels(undefined, true);
+  }, 100);
+}
+
 let reloadTimer = 0;
-export async function reloadBotChannels(changedChannelId) {
+export async function reloadBotChannels(changedChannelId, summaryOnly = false) {
   try {
     const data = await api(`/api/channels${showArchived ? "?archived=1" : ""}`);
     const previous = new Map((S.botChannels ?? []).map((channel) => [channel.id, channel]));
@@ -224,14 +249,13 @@ export async function reloadBotChannels(changedChannelId) {
     for (const ch of S.botChannels) {
       const old = previous.get(ch.id);
       const reset = old?.resetSeq != null && ch.resetSeq != null && old.resetSeq !== ch.resetSeq;
-      if ((ch.archivedAt || reset) && drafts.hasDraft(channelDraftKey(ch.id))) discardChannelDraft(ch.id);
+      if (ch.archivedAt) discardAllChannelDrafts(ch.id);
+      else if (reset && drafts.hasDraft(channelDraftKey(ch.id))) discardChannelDraft(ch.id);
       previous.delete(ch.id);
     }
-    if (previous.has(changedChannelId) && drafts.hasDraft(channelDraftKey(changedChannelId))) {
-      discardChannelDraft(changedChannelId);
-    }
+    if (previous.has(changedChannelId)) discardAllChannelDrafts(changedChannelId);
     scheduleSidebar();
-    if (S.view === "channel" && C.id && (!changedChannelId || changedChannelId === C.id)) {
+    if (!summaryOnly && S.view === "channel" && C.id && (!changedChannelId || changedChannelId === C.id)) {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(() => void refreshCurrentChannel(false), 250);
     }
@@ -283,7 +307,9 @@ export function renderChannelSidebarItems() {
     ]
       .filter(Boolean)
       .join("\n");
-    const draft = draftIndicator(channelDraftKey(ch.id), active, tip);
+    const draftKey = [null, ...(ch.topics ?? []).map(t => t.id)].map(id => channelDraftKey(ch.id, id))
+      .find(key => (!active || key !== currentDraftKey()) && drafts.hasDraft(key));
+    const draft = draftIndicator(draftKey, false, tip);
 
     rows.set(
       `channel:${ch.id}`,
@@ -363,7 +389,7 @@ export function renderChannelSidebarItems() {
                         if (!ok) return;
                         try {
                           await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
-                          discardChannelDraft(ch.id);
+                          discardAllChannelDrafts(ch.id);
                           if (C.id === ch.id) leaveChannelView();
                           await reloadBotChannels();
                           toast("已删除群组");
@@ -426,14 +452,15 @@ export function scheduleReconcileStreaming(delayMs = 300) {
 async function reconcileStaleStreaming() {
   if (reconciling || S.view !== "channel" || !C.id) return;
   const id = C.id;
+  const key = currentDraftKey();
   const streaming = C.messages.filter((m) => m.status === "streaming" || m.status === "waiting");
   if (!streaming.length) return;
   const minSeq = Math.min(...streaming.map((m) => m.seq ?? 0).filter((s) => s > 0));
   if (!Number.isFinite(minSeq)) return;
   reconciling = true;
   try {
-    const data = await api(`/api/channels/${encodeURIComponent(id)}/messages?afterSeq=${Math.max(0, minSeq - 1)}&limit=40`);
-    if (S.view !== "channel" || C.id !== id || !Array.isArray(data?.messages)) return;
+    const data = await api(`/api/channels/${encodeURIComponent(id)}/messages?${topicQuery()}&afterSeq=${Math.max(0, minSeq - 1)}&limit=40`);
+    if (S.view !== "channel" || currentDraftKey() !== key || !Array.isArray(data?.messages)) return;
     let changed = false;
     for (const incoming of data.messages) {
       const idx = C.messages.findIndex((x) => x.id === incoming.id);
@@ -533,6 +560,7 @@ document.addEventListener("aim:leave-view", () => {
   if (C.el || C.id) {
     cleanupChannelDom();
     C.id = null;
+    C.topicId = null;
     C.detail = null;
     C.messages = [];
     C.pending = [];
@@ -557,9 +585,9 @@ document.addEventListener("click", (e) => {
   }
 });
 
-export async function openChannel(channelId) {
+export async function openChannel(channelId, topicId = null) {
   if (ui.settings && !(await ui.settings.close())) return;
-  if (S.view === "channel" && C.id === channelId) {
+  if (S.view === "channel" && C.id === channelId && C.topicId === topicId) {
     closeSide();
     C.follow = true;
     C.pinMessageId = null;
@@ -575,6 +603,7 @@ export async function openChannel(channelId) {
   S.items = [];
   S.turnAi = null;
   C.id = channelId;
+  C.topicId = topicId;
   C.drawerMemTab = null;
   C.follow = true;
   C.pendingScrollBottom = true;
@@ -584,7 +613,7 @@ export async function openChannel(channelId) {
   C.msgViews.clear();
   C.dirtyMsgs.clear();
 
-  setContentHash(`#channel/${encodeURIComponent(channelId)}`);
+  setContentHash(`#channel/${encodeURIComponent(channelId)}` + (topicId ? "/" + encodeURIComponent(topicId) : ""));
   WS.presence();
   closeSide();
 
@@ -806,8 +835,11 @@ async function refreshCurrentChannel(scrollBottom = false) {
   if (scrollBottom) C.pendingScrollBottom = true;
   C.loading = true;
   try {
-    const data = await api(`/api/channels/${encodeURIComponent(id)}`);
+    const data = await api(`/api/channels/${encodeURIComponent(id)}?${topicQuery()}`);
     if (my !== C.token || S.view !== "channel") return;
+    if (C.topicId && !currentTopicState(data.channel) && !data.pending?.some(inCurrentTopic)) {
+      return openChannel(id);
+    }
     // 刷新途中刚收到本人新消息，旧快照不能覆盖它。仅在新定位晚于快照时重新读取。
     const pinned = C.msgViews.get(C.pinMessageId)?.m;
     if (pinAtRequest !== C.pinMessageId && pinned && pinned.seq > data.channel.latestSeq) {
@@ -822,7 +854,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
       && C.drawerHostEl?.querySelector(".sheet-form:is([data-dirty], :focus-within)");
     const prevById = prevChannelId === id ? new Map(C.messages.map((m) => [m.id, m])) : null;
     C.detail = data;
-    C.messages = (data.messages ?? []).map((incoming) => {
+    C.messages = (data.messages ?? []).filter(inCurrentTopic).map((incoming) => {
       const prev = prevById?.get(incoming.id);
       return prev && !isNewerMessage(incoming, prev) ? prev : incoming;
     });
@@ -834,7 +866,7 @@ async function refreshCurrentChannel(scrollBottom = false) {
     else (S.botChannels ??= []).unshift(data.channel);
 
     if (data.channel.archivedAt) {
-      discardChannelDraft(id);
+      discardChannelDraft(id, C.topicId);
     } else {
       const members = new Set((data.channel.bots ?? []).map((bot) => bot.botId));
       const selected = [...C.selectedBots].filter((botId) => members.has(botId));
@@ -864,20 +896,8 @@ async function refreshCurrentChannel(scrollBottom = false) {
       if (anchor) restoreChannelScrollAnchor(anchor);
       updateChannelToBottomBtn();
     }
-    // 标记已读
-    if (data.channel.latestSeq > 0) {
-      void api(`/api/channels/${encodeURIComponent(id)}/read`, {
-        method: "POST",
-        body: { seq: data.channel.latestSeq },
-      })
-        .then(() => {
-          if (C.id === id && C.detail?.channel) C.detail.channel.unreadCount = 0;
-          const item = (S.botChannels ?? []).find((c) => c.id === id);
-          if (item) item.unreadCount = 0;
-          scheduleSidebar();
-        })
-        .catch(() => {});
-    }
+    const last = C.messages.at(-1);
+    if (last) markCurrentRead(last.seq);
   } catch (err) {
     if (my === C.token && C.timelineInnerEl) {
       fill(C.timelineInnerEl, h("div", { class: "empty" }, `加载群组失败：${err.message}`));
@@ -885,6 +905,24 @@ async function refreshCurrentChannel(scrollBottom = false) {
   } finally {
     if (my === C.token) C.loading = false;
   }
+}
+
+function markCurrentRead(seq) {
+  const { id, topicId } = C;
+  const sideCh = (S.botChannels ?? []).find((x) => x.id === id);
+  let changed = false;
+  for (const ch of new Set([C.detail?.channel, sideCh])) {
+    const state = currentTopicState(ch);
+    if (state?.unreadCount) {
+      ch.unreadCount = Math.max(0, ch.unreadCount - state.unreadCount);
+      state.unreadCount = 0;
+      changed = true;
+    }
+  }
+  if (changed) scheduleSidebar();
+  void api(`/api/channels/${encodeURIComponent(id)}/read`, {
+    method: "POST", body: { seq, topicId: topicId ?? "main" },
+  }).catch(() => {});
 }
 
 function captureChannelScrollAnchor() {
@@ -1032,6 +1070,87 @@ function channelAvatarButton(ch, reset) {
   return btn;
 }
 
+let topicBar;
+export function channelSessionTabs() {
+  if (!C.id || S.view !== "channel") return null;
+  const ch = S.botChannels?.find(x => x.id === C.id) ?? C.detail?.channel;
+  if (!ch) return null;
+  topicBar ??= createSessionTabs();
+  const path = `/api/channels/${encodeURIComponent(ch.id)}/topics`;
+  const topics = ch.topics ?? [];
+  const select = async id => {
+    if (C.id !== ch.id) return;
+    await openChannel(ch.id, id);
+    if (C.id === ch.id && C.topicId === id) C.textareaEl?.focus({ preventScroll: true });
+  };
+  const change = async (method, id, body) => {
+    const previous = C.topicId;
+    try {
+      const result = await api(path + (id ? "/" + encodeURIComponent(id) : ""), { method, body });
+      const removed = method === "DELETE" || body?.archived;
+      if (method === "DELETE") discardChannelDraft(ch.id, id);
+      if (C.id !== ch.id || C.topicId !== previous) return;
+      if (removed && previous === id) {
+        const i = topics.findIndex(t => t.id === id);
+        await select(topics[i + 1]?.id ?? topics[i - 1]?.id ?? null);
+      } else if (method === "POST" || body?.archived === false) {
+        await select(result.topic.id);
+      } else await refreshCurrentChannel();
+    } catch (err) { toast(err.message); }
+  };
+  const create = mode => change("POST", null, { mode });
+  const remove = async topic => {
+    if (!await confirmDialog({ title: "删除话题？", message: `「${topic.title}」中的任务会停止，聊天记录将永久删除。`, confirmText: "删除", danger: true })) return;
+    await change("DELETE", topic.id);
+  };
+  const history = async anchor => {
+    if (ui.menu?.anchor === anchor) return closeMenu();
+    const pop = showPopover(anchor, { place: "below" });
+    pop.classList.add("session-history-pop");
+    fill(pop, h("div", { class: "pop-head" }, "正在加载…"));
+    placePopover(pop, anchor);
+    try {
+      const data = await api(path + "?archived=1");
+      if (!pop.isConnected) return;
+      fill(pop, h("div", { class: "pop-head" }, data.topics.length ? "已归档" : "暂无历史话题"),
+        data.topics.sort((a, b) => b.archivedAt - a.archivedAt).map(t => h("div", { class: "session-history-row" },
+          h("button", { title: `恢复 ${t.title}`, onclick: () => {
+            closeMenu();
+            void change("PATCH", t.id, { archived: false });
+          } }, h("span", { class: "session-label" }, t.title)),
+          t.canDelete && h("button", { title: "删除话题", "aria-label": `删除 ${t.title}`, onclick: () => {
+            closeMenu();
+            void remove(t);
+          } }, icon("trash")),
+        )));
+      placePopover(pop, anchor);
+    } catch (err) { if (pop.isConnected) { closeMenu(); toast(err.message); } }
+  };
+  const status = t => ({ busy: !!t?.busy, pending: !!t?.pendingCount, unread: !!t?.unreadCount });
+  const tabs = [{ id: null, title: "主频道", fixed: true, ...status(ch.mainState) },
+    ...topics.map(t => ({
+      id: t.id, title: t.title, canDelete: t.canDelete, ...status(t),
+      icon: { read: "eye", ask: "help" }[t.mode], hint: { read: "只读话题", ask: "独立问答" }[t.mode],
+    }))];
+  if (C.topicId && !tabs.some(t => t.id === C.topicId) && C.pending.some(inCurrentTopic)) {
+    tabs.push({ id: C.topicId, title: "已归档话题", fixed: true, pending: true });
+  }
+  topicBar.update({
+    tabs, activeId: C.topicId, noun: "话题", label: "群组话题", onSelect: select,
+    onCreate: () => create("topic"),
+    onCreateMenu: ch.canReadOnlyTopic ? anchor => showMenu(anchor, [
+      { label: "新建并行话题", icon: "plus", onclick: () => create("topic") },
+      { label: "新建只读话题", icon: "eye", onclick: () => create("read") },
+      { label: "新建独立问答", icon: "help", onclick: () => create("ask") },
+    ]) : null,
+    onRename: (id, title) => change("PATCH", id, { title }),
+    onClose: id => change("PATCH", id, { archived: true }),
+    onDelete: id => remove(topics.find(t => t.id === id)),
+    onHistory: ch.archivedTopicCount ? history : null,
+  });
+  return topicBar.el;
+}
+
 export function renderChannelTopbar() {
   const ch = currentChannelSummary();
   if (!ch) return h("span", { class: "conv-name" }, "群组");
@@ -1043,11 +1162,7 @@ async function channelSessionAction(ch, action) {
     const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/${action}`, { method: "POST" });
     if (action === "reset") discardChannelDraft(ch.id);
     if (C.id !== ch.id) return;
-    C.detail = data;
-    C.messages = data.messages ?? [];
-    C.hasMore = !!data.hasMore;
-    renderTimeline();
-    scrollTimelineToBottom();
+    await openChannel(ch.id);
     toast(action === "reset" ? "已开启新对话" : `已压缩 ${data.compactedCount ?? 0} 条消息`);
   } catch (err) {
     toast(err.message);
@@ -1104,7 +1219,7 @@ export function toggleChannelDrawer(open, tab) {
 }
 
 function quoteChannelMessage(message, quoteText, question) {
-  if (!C.textareaEl || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return false;
+  if (!C.textareaEl || sendingChannels.has(currentDraftKey()) || C.detail?.channel.archivedAt) return false;
   const { id, authorName, text } = message;
   C.replyTo = { id, authorName, text, quoteText };
   saveChannelDraft();
@@ -1187,7 +1302,6 @@ function patchChannelAi(entry) {
       { class: "ch-ai-head" },
       avatar,
       h("span", { class: "ch-ai-author" }, m.authorName),
-      m.topicId ? h("span", { class: "ch-topic-tag" }, topicLabel(m.topicId)) : null,
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
   }
@@ -1293,7 +1407,7 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
     message: "只撤销这个 Bot 的排队项。文字将放回输入框，其他 Bot 继续处理。",
     confirmText: "撤销并编辑",
   });
-  if (!sure || C.id !== channelId) return;
+  if (!sure || C.id !== channelId || !inCurrentTopic(m)) return;
   if (btn) btn.disabled = true;
   try {
     const res = await api(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(m.id)}/cancel-queued?taskId=${encodeURIComponent(taskId)}`, {
@@ -1301,7 +1415,7 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
       body: {},
     });
     const text = res?.draft?.text ?? m.text ?? "";
-    if (C.id !== channelId) return;
+    if (C.id !== channelId || !inCurrentTopic(m)) return;
     if (C.textareaEl && text) {
       if (m.replyToId) {
         const ref = C.msgViews.get(m.replyToId)?.m;
@@ -1321,11 +1435,6 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
     if (btn) btn.disabled = false;
     toast(err.message);
   }
-}
-
-function topicLabel(id) {
-  if (!id) return "";
-  return (id.startsWith("read_") ? "只读话题" : id.startsWith("ask_") ? "独立问答" : "独立话题") + " · " + id.slice(-5);
 }
 
 function taskLabel(task) {
@@ -1447,7 +1556,7 @@ async function steerQueuedChannelMsg(m, queuedTask, runningTask, btn) {
       });
       toast("已补充到当前回复");
     } catch (err) {
-      if (C.id === channelId && C.textareaEl) {
+      if (C.id === channelId && inCurrentTopic(m) && C.textareaEl) {
         C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
         autosizeChannelInput();
         saveChannelDraft();
@@ -1473,12 +1582,15 @@ async function requeueChannelMsgWithMode(m, queuedTask, mode, btn) {
     const text = (res?.draft?.text ?? m.text ?? "").trim();
     if (!text) return;
     try {
-      await api(`/api/channels/${encodeURIComponent(channelId)}/messages`, {
+      const sent = await api(`/api/channels/${encodeURIComponent(channelId)}/messages`, {
         method: "POST",
         body: { text, mode, targetBotIds: [queuedTask.botId] },
       });
+      if (C.id === channelId && inCurrentTopic(m) && sent.userMessage.topicId) {
+        await openChannel(channelId, sent.userMessage.topicId);
+      }
     } catch (err) {
-      if (C.id === channelId && C.textareaEl) {
+      if (C.id === channelId && inCurrentTopic(m) && C.textareaEl) {
         C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
         autosizeChannelInput();
         saveChannelDraft();
@@ -1522,7 +1634,6 @@ function renderChannelUserActions(m) {
 
 function renderChannelQueueNote(m) {
   const controls = [];
-  if (m.topicId) controls.push(h("span", { class: "ch-topic-tag" }, topicLabel(m.topicId)));
   if (m.taskId) controls.push(h("span", { class: "ch-delivery-meta" }, "已补充"));
   const schedule = C.detail?.schedule ?? [];
   const active = schedule.filter((t) => t.messageId === m.id);
@@ -1538,10 +1649,10 @@ function renderChannelQueueNote(m) {
       continue;
     }
     const runningPeer = mine && plain
-      ? schedule.find((t) => t.botId === task.botId && t.state === "running" && !t.stopping && t.canSteer && t.actorId === S.user?.id)
+      ? schedule.find((t) => inCurrentTopic(t) && t.botId === task.botId && t.state === "running" && !t.stopping && t.canSteer && t.actorId === S.user?.id)
       : null;
-    const canReadOnly = mine && plain && !m.topicId && task.reason === "等待共享目录";
-    const canAsk = mine && plain && !m.topicId;
+    const canAsk = mine && plain && !m.topicId && ["claude", "codex"].includes(findBotInChannel(task.botId)?.agent);
+    const canReadOnly = canAsk && task.reason?.startsWith("等待共享目录");
     const actions = mine
       ? h(
           "span",
@@ -1669,7 +1780,7 @@ function scheduleChannelPatch(msgId) {
 function createChannelHistoryButton() {
   return earlierMessagesButton(C.timelineEl, {
     stopFollowing: channelUserScrolled,
-    read: () => api(`/api/channels/${encodeURIComponent(C.id)}/messages?beforeSeq=${C.messages[0].seq}&limit=50`),
+    read: () => api(`/api/channels/${encodeURIComponent(C.id)}/messages?${topicQuery()}&beforeSeq=${C.messages[0].seq}&limit=50`),
     insert(page, btn) {
       const older = page.messages.filter(m => !C.msgViews.has(m.id));
       C.messages.unshift(...older);
@@ -1792,13 +1903,15 @@ function renderTimeline() {
 
 function renderChannelInteractions() {
   if (!C.ixWrapEl) return;
-  const open = (C.pending ?? []).filter((ix) => !ix.settled);
-  const sideCh = (S.botChannels ?? []).find((x) => x.id === C.id);
-  if (C.detail?.channel) C.detail.channel.pendingCount = open.length;
-  if (sideCh && sideCh.pendingCount !== open.length) {
-    sideCh.pendingCount = open.length;
-    scheduleSidebar();
+  const pending = (C.pending ?? []).filter(ix => !ix.settled);
+  const open = pending.filter(inCurrentTopic);
+  for (const ch of new Set([C.detail?.channel, S.botChannels?.find(x => x.id === C.id)])) {
+    if (!ch) continue;
+    ch.pendingCount = pending.length;
+    if (ch.mainState) ch.mainState.pendingCount = pending.filter(ix => !itemTopic(ix)).length;
+    for (const t of ch.topics ?? []) t.pendingCount = pending.filter(ix => itemTopic(ix) === t.id).length;
   }
+  scheduleSidebar();
   if (!open.length) {
     fill(C.ixWrapEl);
     afterChannelLayout();
@@ -1835,17 +1948,18 @@ function hasChannelDraft() {
 
 function syncChannelSendBtn() {
   const ch = C.detail?.channel;
-  const archived = !!ch?.archivedAt;
-  const isBusy = !!ch?.busy;
+  const archivedTopic = !!(ch && C.topicId && !currentTopicState(ch));
+  const archived = !!ch?.archivedAt || archivedTopic;
+  const isBusy = !!(currentTopicState(ch)?.busy ?? ch?.busy);
   const draft = hasChannelDraft();
-  const sending = sendingChannels.has(C.id);
+  const sending = sendingChannels.has(currentDraftKey());
   if (C.textareaEl) {
     C.textareaEl.disabled = archived;
     C.textareaEl.readOnly = sending;
     C.textareaEl.classList.toggle("sending", sending);
     const bots = ch?.bots ?? [];
     C.textareaEl.placeholder = archived
-      ? "群组已归档，请先恢复后再发送消息"
+      ? (archivedTopic ? "话题已归档，可从历史恢复" : "群组已归档，请先恢复后再发送消息")
       : bots.length > 1
         ? "输入 @ 点名成员，随心输入"
         : "随心输入";
@@ -1871,7 +1985,7 @@ function syncChannelReplyBar() {
   syncChannelTargetBar();
   if (!C.replyBarEl) return;
   renderQuoteBar(C.replyBarEl, C.replyTo, () => {
-    if (sendingChannels.has(C.id)) return;
+    if (sendingChannels.has(currentDraftKey())) return;
     C.replyTo = null;
     saveChannelDraft();
     syncChannelReplyBar();
@@ -1885,8 +1999,8 @@ function syncChannelChips() {
     C.chipsEl,
     ...renderUploadChipNodes(C.uploads, {
       onRemove: (u) => {
-        if (sendingChannels.has(C.id)) return;
-        const key = channelDraftKey(C.id);
+        if (sendingChannels.has(currentDraftKey())) return;
+        const key = currentDraftKey();
         replaceDraftUpload(key, u);
         refreshChannelUploads(key);
       },
@@ -1906,7 +2020,7 @@ function syncChannelTargetBar() {
     bots.map(bot => h("button", { type: "button", class: "ch-recipient",
       "aria-pressed": String(C.selectedBots.has(bot.botId)), disabled: !!bot.unavailableReason,
       onclick: () => {
-        if (sendingChannels.has(C.id)) return;
+        if (sendingChannels.has(currentDraftKey())) return;
         if (C.selectedBots.has(bot.botId)) C.selectedBots.delete(bot.botId);
         else C.selectedBots.add(bot.botId);
         syncChannelTargetBar();
@@ -2004,7 +2118,7 @@ function mountChannelComposer() {
     },
   });
   C.textareaEl = ta;
-  const draft = drafts.get(channelDraftKey(C.id));
+  const draft = drafts.get(currentDraftKey());
   restoreDraftInput(ta, draft);
   C.replyTo = draft.replyTo ?? null;
   C.selectedBots = new Set(draft.selectedBots ?? []);
@@ -2042,7 +2156,7 @@ function mountChannelComposer() {
     class: "send-btn",
     title: "发送",
     onclick: () => {
-      const isBusy = !!C.detail?.channel?.busy;
+      const isBusy = !!(currentTopicState(C.detail?.channel)?.busy ?? C.detail?.channel?.busy);
       if (isBusy && !hasChannelDraft()) void stopCurrentChannelRuns();
       else void sendCurrentChannelMessage();
     },
@@ -2075,7 +2189,7 @@ function mountChannelComposer() {
 }
 
 function stoppableChannelTasks() {
-  const schedule = C.detail?.schedule ?? [];
+  const schedule = (C.detail?.schedule ?? []).filter(inCurrentTopic);
   const mine = schedule.filter((t) => t.state !== "queued" && !t.stopping && t.actorId === S.user?.id);
   const hasOther = schedule.some((t) => !t.stopping && (t.actorId !== S.user?.id || t.state === "queued"));
   return { mine, hasOther };
@@ -2114,9 +2228,9 @@ function stopCurrentChannelRuns() {
 }
 
 async function uploadChannelFiles(files) {
-  if (!C.id || !files.length || sendingChannels.has(C.id) || C.detail?.channel.archivedAt) return;
+  if (!C.id || !files.length || sendingChannels.has(currentDraftKey()) || C.detail?.channel.archivedAt) return;
   const chId = C.id;
-  await uploadDraftFiles(channelDraftKey(chId), files, (file, name) =>
+  await uploadDraftFiles(currentDraftKey(), files, (file, name) =>
     api(`/api/channels/${encodeURIComponent(chId)}/upload?name=${encodeURIComponent(name)}`, {
       method: "POST",
       headers: { "Content-Type": file.type || "application/octet-stream" },
@@ -2194,9 +2308,10 @@ function closeMentionMenu() {
 }
 
 async function sendCurrentChannelMessage() {
-  const id = C.id;
+  const { id, topicId } = C;
+  const key = currentDraftKey();
   const channel = C.detail?.channel;
-  if (!id || !channel || !C.textareaEl || sendingChannels.has(id) || channel.archivedAt) return;
+  if (!id || !channel || !C.textareaEl || sendingChannels.has(key) || channel.archivedAt) return;
   cancelVoice();
   const text = C.textareaEl.value.trim();
   if (!text && !C.uploads.length) return;
@@ -2209,7 +2324,7 @@ async function sendCurrentChannelMessage() {
   const replyToId = C.replyTo?.id;
 
   closeMentionMenu();
-  sendingChannels.add(id);
+  sendingChannels.add(key);
   C.pinNext = true;
   syncChannelSendBtn();
 
@@ -2217,57 +2332,60 @@ async function sendCurrentChannelMessage() {
     await api(`/api/channels/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       body: {
+        topicId: topicId ?? undefined,
         text,
         uploads: uploadIds,
         ...(targetBotIds.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId, quoteText: C.replyTo.quoteText } : {}),
       },
     });
-    discardChannelDraft(id);
-    if (C.id === id) {
+    discardChannelDraft(id, topicId);
+    if (currentDraftKey() === key) {
       if (!C.pinMessageId && !C.pinNext) scrollTimelineToBottom(true);
       else afterChannelLayout();
     }
   } catch (err) {
-    if (C.id === id) C.pinNext = false;
+    if (currentDraftKey() === key) C.pinNext = false;
     toast(err.message);
   } finally {
-    sendingChannels.delete(id);
-    if (C.id === id) syncChannelSendBtn();
+    sendingChannels.delete(key);
+    if (currentDraftKey() === key) syncChannelSendBtn();
   }
 }
 
 /** 供群组内 OpenUI 交互按钮 / 表单回传使用：直接发送至当前群组，不改动草稿 */
 async function sendChannelActionMessage(text, replyToId, targetBotIds) {
-  const id = C.id;
+  const { id, topicId } = C;
+  const key = currentDraftKey();
   const channel = C.detail?.channel;
   const body = String(text ?? "").trim();
   if (!id || !channel || !body) return;
   if (channel.archivedAt) throw new Error("群组已归档，请先恢复后再操作");
-  if (sendingChannels.has(id)) throw new Error("上一条消息正在发送中，请稍候");
-  sendingChannels.add(id);
+  if (sendingChannels.has(key)) throw new Error("上一条消息正在发送中，请稍候");
+  sendingChannels.add(key);
   C.pinNext = true;
   syncChannelSendBtn();
   try {
     await api(`/api/channels/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       body: {
+        topicId: topicId ?? undefined,
         text: body,
         uploads: [],
         ...(targetBotIds?.length ? { targetBotIds } : {}),
         ...(replyToId ? { replyToId } : {}),
       },
     });
-    if (C.id === id) {
+    if (currentDraftKey() === key) {
       if (!C.pinMessageId && !C.pinNext) scrollTimelineToBottom(true);
       else afterChannelLayout();
     }
   } catch (err) {
-    if (C.id === id) C.pinNext = false;
+    if (currentDraftKey() === key) C.pinNext = false;
     throw err;
   } finally {
-    sendingChannels.delete(id);
-    if (C.id === id) syncChannelSendBtn();
+    sendingChannels.delete(key);
+    if (currentDraftKey() === key) syncChannelSendBtn();
   }
 }
 
@@ -2303,7 +2421,7 @@ function channelForm(ch, fields, values) {
   return sheetForm(fields, ch.isOwner ? async () => {
     const data = await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "PATCH", body: values() });
     if (C.id === ch.id) {
-      C.detail = data;
+      C.detail.channel = data.channel;
       renderChannelTopbarExtra();
       renderTimeline();
     }
@@ -2440,7 +2558,7 @@ async function deleteChannel(ch) {
   if (!ok) return;
   try {
     await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
-    discardChannelDraft(ch.id);
+    discardAllChannelDrafts(ch.id);
     if (C.id === ch.id) leaveChannelView();
     await reloadBotChannels();
     toast("已删除群组");
@@ -2463,12 +2581,10 @@ function channelHistory() {
       });
       if (!ok) return;
       try {
-        const data = await api(`/api/channels/${encodeURIComponent(ch.id)}/clear-history`, { method: "POST" });
-        discardChannelDraft(ch.id);
+        await api(`/api/channels/${encodeURIComponent(ch.id)}/clear-history`, { method: "POST" });
+        discardAllChannelDrafts(ch.id);
         if (C.id !== ch.id) return;
-        C.detail = data;
-        C.messages = data.messages ?? [];
-        renderTimeline();
+        await openChannel(ch.id);
         toast("已清空历史");
       } catch (err) {
         toast(err.message);
@@ -3230,7 +3346,12 @@ function syncChannelBusy() {
   ];
   const sideCh = (S.botChannels ?? []).find((x) => x.id === C.id);
   for (const t of schedule) if (!busyBotIds.includes(t.botId)) busyBotIds.push(t.botId);
-  const prevSideBusy = !!sideCh?.busy;
+  const running = new Set(schedule.map(itemTopic));
+  if (anyStreaming || anyQueued) running.add(C.topicId);
+  for (const ch of new Set([C.detail?.channel, sideCh])) {
+    if (ch?.mainState) ch.mainState.busy = running.has(null);
+    for (const t of ch?.topics ?? []) t.busy = running.has(t.id);
+  }
 
   if (C.detail?.channel) {
     C.detail.channel.busy = isBusy;
@@ -3249,7 +3370,7 @@ function syncChannelBusy() {
     for (const b of sideCh.bots ?? []) {
       b.busy = busyBotIds.includes(b.botId);
     }
-    if (prevSideBusy !== isBusy) scheduleSidebar();
+    scheduleSidebar();
   }
 }
 
@@ -3280,6 +3401,11 @@ export function onChannelWsEvent(msg) {
 
   if (msg.t === "ch-msg") {
     const incoming = msg.message;
+    if (!inCurrentTopic(incoming)) {
+      scheduleTopicRefresh();
+      return;
+    }
+    if (C.topicId && incoming.authorKind === "user" && currentTopicState(C.detail?.channel)?.titleAuto) scheduleTopicRefresh();
     if (incoming.status === "divider") C.pinMessageId = null;
     const idx = C.messages.findIndex((x) => x.id === incoming.id);
     if (idx >= 0 && !isNewerMessage(incoming, C.messages[idx])) return;
@@ -3329,10 +3455,7 @@ export function onChannelWsEvent(msg) {
     }
     if (pinIncoming) pinChannelToTop(incoming.id);
     else afterChannelLayout();
-    void api(`/api/channels/${encodeURIComponent(C.id)}/read`, {
-      method: "POST",
-      body: { seq: incoming.seq },
-    }).catch(() => {});
+    markCurrentRead(incoming.seq);
     return;
   }
 
@@ -3373,6 +3496,7 @@ export function onChannelWsEvent(msg) {
   }
 
   if (msg.t === "ch-msg-del") {
+    if (!C.msgViews.has(msg.messageId)) return scheduleTopicRefresh();
     C.messages = C.messages.filter((x) => x.id !== msg.messageId);
     const entry = C.msgViews.get(msg.messageId);
     entry?.root?.remove();
@@ -3410,6 +3534,9 @@ export function onChannelWsEvent(msg) {
     if (i >= 0) C.pending[i] = ix;
     else C.pending.push(ix);
     renderChannelInteractions();
+    if (ix.settled && C.topicId && !currentTopicState(C.detail?.channel) && !C.pending.some(x => inCurrentTopic(x) && !x.settled)) {
+      void openChannel(C.id);
+    }
   }
 }
 

@@ -32,6 +32,7 @@ import {
   touchConversation,
   updateAgentBinding,
   updateConversation,
+  BOT_THREAD_DEFAULT_TITLE,
   type AgentBinding,
   type Conversation,
   type WorktreeInfo,
@@ -198,6 +199,10 @@ export type CommandReply =
   | { type: "commands"; agent: string; commands: CommandEntry[] }
   | { type: "none" };
 
+function needsInitialTitle(conv: Conversation): boolean {
+  return conv.titleAuto !== false && (!conv.title || (conv.botRole === "thread" && conv.title === BOT_THREAD_DEFAULT_TITLE));
+}
+
 export type ConversationInfo = {
   key: string;
   title?: string;
@@ -253,7 +258,8 @@ export type ConversationInfo = {
   tasks?: { id: string; title: string }[];
   /** 归属的 Bot 实体 id 与角色 */
   botId?: string;
-  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation" | "channel";
+  botRole?: Conversation["botRole"];
+  botThreadArchivedAt?: number;
   botChannelId?: string;
 };
 
@@ -436,8 +442,9 @@ class Hub extends EventEmitter<{
     });
     mcpEvents.on("changed", (users) => this.personalChanged(new Set(users)));
     // Bot 人设或 Notebook 改动：让该 Bot 关联的空闲会话下次发消息时重新拉起以带上新提示词
-    botEvents.on("changed", (_users, botId) => {
-      if (botId) this.botMemoryChanged(botId);
+    botEvents.on("changed", (_users, botId, source) => {
+      // 开关窗口、改标签名都不改变提示词，不能导致同一 Bot 的其他会话重启。
+      if (botId && source !== "thread") this.botMemoryChanged(botId);
     });
     botEvents.on("notebookChanged", (botId) => this.botMemoryChanged(botId));
     botChannelEvents.on("contextChanged", (channelId) => this.refreshBotSessions("botChannelId", channelId));
@@ -800,6 +807,7 @@ class Hub extends EventEmitter<{
       ...(conv.taskId ? { taskId: conv.taskId } : {}),
       ...(conv.botId ? { botId: conv.botId } : {}),
       ...(conv.botRole ? { botRole: conv.botRole } : {}),
+      ...(conv.botThreadArchivedAt ? { botThreadArchivedAt: conv.botThreadArchivedAt } : {}),
       ...(() => {
         const owner = memoryOwnerOf(conv);
         const tasks = owner ? listTasks(owner).filter((task) => task.target.key === key) : [];
@@ -1441,7 +1449,7 @@ class Hub extends EventEmitter<{
     // 闲置过期要按这次说话之前的活跃时间判断，所以先记下、后 touch
     const lastActive = conv.activeAt;
     touchConversation(key);
-    if (!conv.title && conv.titleAuto !== false && ["web", "feishu", "weixin"].includes(conv.channel) && shown.text.trim()) {
+    if (needsInitialTitle(conv) && ["web", "feishu", "weixin"].includes(conv.channel) && shown.text.trim()) {
       // 先用首条消息占位，第一轮结束后换成 agent 自己生成的短标题（syncTitle）
       updateConversation(key, { title: shown.text.trim().replace(/\s+/g, " ").slice(0, 40), titleAuto: true });
       this.emitEvent(key, { type: "meta" });
@@ -2373,7 +2381,7 @@ class Hub extends EventEmitter<{
     const id = crypto.randomUUID();
     touchConversation(key);
     const shown = stripContext(text);
-    if (!conv.title && conv.titleAuto !== false && shown.trim()) {
+    if (needsInitialTitle(conv) && shown.trim()) {
       updateConversation(key, { title: shown.replace(VOICE_MARK, "").trim().replace(/\s+/g, " ").slice(0, 40), titleAuto: true });
       this.emitEvent(key, { type: "meta" });
     }

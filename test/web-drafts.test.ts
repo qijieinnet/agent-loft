@@ -203,3 +203,27 @@ test("无正文的引用随新对话迁移，替换选段、群组局部引用�
   restored.flush();
   assert.equal(createDraftStore(options).hasDraft(conv), false);
 });
+
+test("群组各话题草稿相互隔离，clearChannel 仅清理本群主频道与所有话题草稿", () => {
+  const storage = fakeStorage();
+  const drafts = createDraftStore({ userId: "u1", storage });
+  const mainKey = channelDraftKey("ch_a");
+  const topic1 = channelDraftKey("ch_a", "topic_1");
+  const topic2 = channelDraftKey("ch_a", "ask_2");
+  const other = channelDraftKey("ch_b", "topic_1");
+  drafts.save(mainKey, { text: "主频道稿" });
+  drafts.save(topic1, { text: "话题1稿" });
+  drafts.save(topic2, { text: "问答2稿" });
+  drafts.save(other, { text: "别的群草稿" });
+  drafts.flush();
+  assert.equal(drafts.get(mainKey).text, "主频道稿");
+  assert.equal(drafts.get(topic1).text, "话题1稿");
+  assert.equal(drafts.get(topic2).text, "问答2稿");
+
+  drafts.clearChannel("ch_a");
+  drafts.flush();
+  assert.equal(drafts.hasDraft(mainKey), false);
+  assert.equal(drafts.hasDraft(topic1), false);
+  assert.equal(drafts.hasDraft(topic2), false);
+  assert.equal(drafts.get(other).text, "别的群草稿");
+});

@@ -944,7 +944,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const personalBots = listBotSummariesForUser(user.id);
     const botChannels = listChannelSummariesForUser(user.id);
     for (const pb of personalBots) {
-      for (const k of [pb.mainConvKey, pb.sharedConvKey, pb.dmConvKey]) {
+      for (const k of [pb.mainConvKey, pb.sharedConvKey, pb.dmConvKey, ...pb.threads.map((t) => t.key)]) {
         if (k && byKey.has(k)) keep.set(k, byKey.get(k)!);
       }
     }

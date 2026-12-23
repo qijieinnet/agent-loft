@@ -9,8 +9,8 @@ import { leaveRemote } from "./remote.js";
 import { HOME, isAllMode, isStageOnly, reportShellState, reportShellSummary, requestHostSidebar } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
-import { renderBotSidebarSection } from "./bots.js";
-import { currentChannelSummary, openChannel, openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
+import { botSessionTabs, renderBotSidebarSection } from "./bots.js";
+import { channelSessionTabs, currentChannelTopicId, currentChannelSummary, openChannel, openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
 import { isFederatedDragging, renderFederatedSidebar } from "./sidebar-federated.js";
 import { discardConversationDraft } from "./composer.js";
 import { draftIndicator } from "./drafts.js";
@@ -617,7 +617,7 @@ export function buildLocalSummary() {
     activeTarget = { kind: "view", view: "settings" };
   } else if (S.view === "channel") {
     const ch = currentChannelSummary();
-    if (ch?.id) activeTarget = { kind: "channel", channelId: ch.id };
+    if (ch?.id) activeTarget = { kind: "channel", channelId: ch.id, topicId: currentChannelTopicId() };
   } else if (S.view) {
     activeTarget = { kind: "view", view: S.view };
   } else if (S.current) {
@@ -657,6 +657,10 @@ export function renderSidebar() {
   if (!ui.convList) return;
   // 会话切换、重连快照和实时授权都在这里汇合，拖动侧栏时也要及时撤掉已处理的卡片。
   ui.approvalTray?.sync();
+  if (ui.topbar?.querySelector(".session-tabs")) {
+    if (S.view === "channel") channelSessionTabs();
+    else botSessionTabs();
+  }
   if (sidebarDrag || isFederatedDragging()) {
     sidebarStale = true;
     return;
@@ -680,7 +684,7 @@ export function renderSidebar() {
       newLocalDraft: async (dir) => {
         if (ui.settings && !(await ui.settings.close())) return;
         const latest = [...S.convs.values()]
-          .filter((c) => !c.hidden && c.channel === "web" && projectDirOf(c) === dir)
+          .filter((c) => !c.hidden && c.channel === "web" && !c.botId && projectDirOf(c) === dir)
           .sort((a, b) => b.activeAt - a.activeAt)[0];
         if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);
         newDraft({ cwd: dir });
@@ -703,10 +707,11 @@ export function renderSidebar() {
   const askKeys = new Set([...S.pending.values()].filter((i) => !i.settled).map((i) => i.convKey));
   const visible = [...S.convs.values()].filter((c) => !c.hidden).sort((a, b) => b.activeAt - a.activeAt);
   const cur = S.current ? S.convs.get(S.current) : null;
-  const status = (keys, conversation) => {
+  const status = (keys, conversation, aggregateUnread = false) => {
     if (keys.some((k) => askKeys.has(k))) return h("span", { class: "dot ask", title: "等你处理" });
     if (keys.some((k) => S.convs.get(k)?.busy)) return h("span", { class: "conv-spin", title: "进行中" });
-    if (conversation && conversation.resultAt > (S.resultReads.get(conversation.key) ?? 0)) {
+    const unread = (k) => S.convs.get(k)?.resultAt > (S.resultReads.get(k) ?? 0);
+    if (aggregateUnread ? keys.some(unread) : conversation && unread(conversation.key)) {
       return h("span", { class: "dot unread", role: "img", "aria-label": "有未读回复", title: "有未读回复" });
     }
     return null;
@@ -917,7 +922,7 @@ export function renderSidebar() {
                     const data = await api(`/api/conversations/page?${q}`);
                     for (const c of data.conversations) S.convs.set(c.key, c);
                     latest = [...S.convs.values()]
-                      .filter((c) => !c.hidden && c.channel === "web" && projectDirOf(c) === dir)
+                      .filter((c) => !c.hidden && c.channel === "web" && !c.botId && projectDirOf(c) === dir)
                       .sort((a, b) => b.activeAt - a.activeAt)[0];
                   }
                   if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);

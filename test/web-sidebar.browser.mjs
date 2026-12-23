@@ -303,7 +303,7 @@ for (const mobile of [false, true]) {
 
     const detail = { channel, messages: [], pending: [], members: [] };
     let resets = 0;
-    await page.route("**/api/channels/c1", route => route.fulfill({ json: detail }));
+    await page.route(/\/api\/channels\/c1(?:\?.*)?$/, route => route.fulfill({ json: detail }));
     await page.route("**/api/channels/c1/reset", route => {
       resets++;
       return route.fulfill({ json: detail });
@@ -464,7 +464,7 @@ for (const mobile of [false, true]) {
     const { page } = await fixture(t, { mobile, bootstrap: { remote } });
     await page.route("**/vendor/novnc/core/rfb.js", route => route.fulfill({ contentType: "text/javascript", body: "export default class RFB {}" }));
     const channel = { id: "c1", name: "讨论", bots: [] };
-    await page.route("**/api/channels/c1", route => route.fulfill({ json: { channel, messages: [], pending: [] } }));
+    await page.route(/\/api\/channels\/c1(?:\?.*)?$/, route => route.fulfill({ json: { channel, messages: [], pending: [] } }));
     await page.evaluate(async () => (await import("/views/channels.js")).openChannel("c1"));
     await page.evaluate(async () => (await import("/views/remote.js")).openRemote("desktop"));
     await page.getByRole("button", { name: "连接桌面", exact: true }).last().waitFor();
@@ -1713,7 +1713,7 @@ for (const mobile of [false, true]) {
       return route.fulfill({ json: { bot, requests: [], members: [], tasks: [], routines: [], memories: [] } });
     });
     await page.route("**/api/channels", (route) => route.fulfill({ json: { channels: [channel] } }));
-    await page.route("**/api/channels/c1", (route) => {
+    await page.route(/\/api\/channels\/c1(?:\?.*)?$/, (route) => {
       if (route.request().method() === "PATCH") {
         if (rejectPatch) return route.fulfill({ status: 409, json: { error: "保存失败，请重试" } });
         patch = route.request().postDataJSON();
@@ -1867,7 +1867,7 @@ for (const mobile of [false, true]) {
       posts.push(route.request().postDataJSON());
       return route.fulfill({ json: { channel } });
     });
-    await page.route("**/api/channels/created", (route) => route.fulfill({ json: { channel, messages: [], pending: [] } }));
+    await page.route(/\/api\/channels\/created(?:\?.*)?$/, (route) => route.fulfill({ json: { channel, messages: [], pending: [] } }));
     await page.route("**/api/agents/defaults", route => route.fulfill({ json: {
       skills: [{ id: "s_bot", name: "笔记整理" }], mcp: [{ id: "m_bot", name: "查询资料" }],
     } }));
@@ -1958,7 +1958,7 @@ test("Bot 与群组设置多行表单：超长内容打开即按文字高度展�
   const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations: [conv], botChannels: [channel] } });
   page.setDefaultTimeout(6000);
 
-  await page.route("**/api/channels/c_grow", (route) => route.fulfill({
+  await page.route(/\/api\/channels\/c_grow(?:\?.*)?$/, (route) => route.fulfill({
     json: { channel, messages: [], pending: [], members: [], feishuBots: [], shareableUsers: [] },
   }));
   await page.route("**/api/bots/b_grow", (route) => route.fulfill({
@@ -2076,3 +2076,213 @@ test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可
   await normalRow.dblclick();
   await page.locator(".modal h3", { hasText: "重命名会话" }).waitFor();
 });
+
+for (const mobile of [false, true]) {
+  test(`Bot 并行窗口切换、重命名、归档恢复和删除 · ${mobile ? "窄屏" : "桌面"}`, async (t) => {
+    const main = { key: "web:1", botId: "b1", botRole: "main", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1, title: "瓦力" };
+    const threads = Array.from({ length: 5 }, (_, i) => ({
+      ...main, key: "web:bot-th-" + i, botRole: "thread", title: "后台窗口 " + i, busy: i === 0, resultAt: i === 1 ? 100 : 0,
+    }));
+    const conversations = [main, ...threads];
+    const summary = () => ({
+      id: main.botId, name: main.title, agent: main.agent, members: [], defaultConvKey: main.key, mainConvKey: main.key, cwd: main.cwd,
+      threads: conversations.filter((c) => c.botRole === "thread" && !c.botThreadArchivedAt),
+      archivedThreadCount: conversations.filter((c) => c.botThreadArchivedAt).length,
+    });
+    const { page } = await fixture(t, { mobile, colorScheme: mobile ? "dark" : "light", bootstrap: { personalBots: [summary()], conversations } });
+    page.setDefaultTimeout(5000);
+    if (mobile) await page.evaluate(async () => (await import("/views/sidebar.js")).closeSide());
+    await page.route("**/api/bots/b1/threads**", async (route) => {
+      const req = route.request();
+      const key = decodeURIComponent(new URL(req.url()).pathname.split("/").pop());
+      let info = conversations.find((c) => c.key === key);
+      if (req.method() === "GET") return route.fulfill({ json: { threads: conversations.filter((c) => c.botThreadArchivedAt) } });
+      if (req.method() === "POST") {
+        info = { ...main, key: "web:bot-th-new", botRole: "thread", title: "新窗口" };
+        conversations.push(info);
+      } else if (req.method() === "DELETE") {
+        conversations.splice(conversations.indexOf(info), 1);
+        return route.fulfill({ json: { ok: true, bot: summary() } });
+      } else {
+        const { title, archived } = req.postDataJSON();
+        if (title) info.title = title;
+        if (archived !== undefined) info.botThreadArchivedAt = archived ? Date.now() : undefined;
+      }
+      return route.fulfill({ json: { key: info.key, info, bot: summary() } });
+    });
+    const bar = page.locator(".session-tabs");
+    await bar.waitFor();
+    assert.equal(await bar.locator(".session-pinned .session-close").count(), 0);
+    assert.equal(await bar.locator(".conv-spin").count(), 1);
+    assert.equal(await bar.locator(".unread").count(), 1);
+    assert.equal(await page.locator(".conv-list [data-key^='web:bot-th-']").count(), 0);
+    const add = bar.locator(".session-add");
+    if (mobile) await add.tap();
+    else await add.click();
+    const selected = bar.locator(".selected .session-select");
+    await selected.getByText("新窗口").waitFor();
+    assert.ok(await page.evaluate(() => document.activeElement === ui.input));
+    assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
+    assert.ok(await bar.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await selected.dblclick();
+    const input = page.locator(".session-rename input");
+    await input.fill("日志分析");
+    await input.press("Enter");
+    await selected.getByText("日志分析").waitFor();
+    await bar.locator(".selected .session-close").click();
+    await selected.getByText("后台窗口 4").waitFor();
+    await bar.locator(".session-history").click();
+    await page.locator(".session-history-row").getByText("日志分析").click();
+    await selected.getByText("日志分析").waitFor();
+    await selected.click({ button: "right" });
+    await page.getByRole("button", { name: "删除窗口", exact: true }).click();
+    await page.locator(".confirm-dialog .danger-fill").click();
+    await selected.getByText("后台窗口 4").waitFor();
+    assert.equal(await bar.locator(".session-history").count(), 0);
+    await bar.getByText("主会话").click();
+    await selected.getByText("主会话").waitFor();
+  });
+}
+
+test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步", async (t) => {
+  const main = { key: "web:1", botId: "b1", botRole: "main", channel: "web", agent: "codex", cwd: "/project", activeAt: 1 };
+  const shared = { ...main, key: "web:shared", botRole: "shared" };
+  const bot = { id: main.botId, name: "瓦力", cwd: main.cwd, agent: main.agent, members: [], isOwner: true, isShared: true,
+    defaultConvKey: main.key, mainConvKey: main.key, sharedConvKey: shared.key, threads: [] };
+  const conversations = [main, shared];
+  const { page } = await fixture(t, { bootstrap: { personalBots: [bot], conversations } });
+  page.setDefaultTimeout(5000);
+  await page.route("**/api/dirs/git?*", route => route.fulfill({ json: { eligible: true } }));
+  const thread = { ...main, key: "web:bot-th-wt", botRole: "thread", title: "新窗口", worktree: { branch: "aloft/wt-test" } };
+  await page.route("**/api/bots/b1/threads", route => {
+    assert.deepEqual(route.request().postDataJSON(), { worktree: true });
+    conversations.push(thread);
+    return route.fulfill({ json: { key: thread.key, info: thread, bot: { ...bot, threads: [thread] } } });
+  });
+  await page.evaluate(async () => {
+    S.user.files = true;
+    (await import("/views/topbar.js")).renderTopbar();
+  });
+  const bar = page.locator(".session-tabs");
+  assert.equal(await bar.locator(".session-pinned .session-select").count(), 2);
+  await bar.getByText("共享", { exact: true }).click();
+  await page.waitForFunction(() => S.current === "web:shared");
+  await bar.getByText("私聊", { exact: true }).click();
+  await page.waitForFunction(() => S.current === "web:1");
+  await bar.locator(".session-options").click();
+  await page.getByText("新建隔离分支窗口（Worktree）", { exact: true }).click();
+  await bar.locator(".selected .session-branch[title='aloft/wt-test']").waitFor();
+  await bar.getByText("共享", { exact: true }).click();
+  await page.evaluate((convKey) => {
+    S.pending.set("p1", { id: "p1", convKey, spec: { kind: "approval", title: "执行" } });
+    window.renderSidebar();
+  }, thread.key);
+  await bar.locator(".session-track .dot.ask").waitFor();
+  await page.locator(".bot-conv-item .dot.ask").waitFor();
+});
+
+for (const mobile of [false, true]) {
+  test(`群组并行话题 · ${mobile ? "触屏" : "桌面"} · 草稿、历史、定位与审批`, async t => {
+    const channel = {
+      id: "ch_123", name: "开发协作", icon: "#", isOwner: true, canReadOnlyTopic: true,
+      bots: [{ botId: "b1", name: "研发", agent: "claude", convKey: "ch:ch_123:b1" }],
+      topics: [], archivedTopicCount: 0, mainState: {}, botCount: 1, userCount: 1,
+    };
+    const { page } = await fixture(t, { mobile, bootstrap: { botChannels: [channel] } });
+    page.setDefaultTimeout(6000);
+    const topics = [];
+    const pending = [];
+    const reads = [];
+    const posts = [];
+    await page.route("**/api/channels**", route => {
+      const request = route.request();
+      const { pathname, searchParams } = new URL(request.url());
+      const body = request.postDataJSON() ?? {};
+      if (pathname.endsWith("/read")) reads.push(body);
+      if (pathname.endsWith("/messages")) posts.push(body);
+      if (pathname.endsWith("/topics") && request.method() === "GET") {
+        return route.fulfill({ json: { topics: topics.filter(t => t.archivedAt) } });
+      }
+      let topic;
+      if (pathname.endsWith("/topics")) {
+        topic = { id: body.mode + "_abc", mode: body.mode, title: "新话题", canDelete: true };
+        topics.push(topic);
+      } else if (pathname.includes("/topics/")) {
+        topic = topics.find(t => pathname.endsWith(t.id));
+        if (body.title) topic.title = body.title;
+        if (body.archived !== undefined) topic.archivedAt = body.archived ? Date.now() : undefined;
+      }
+      channel.topics = topics.filter(t => !t.archivedAt);
+      channel.archivedTopicCount = topics.length - channel.topics.length;
+      const target = searchParams.get("topicId");
+      const topicId = target === "main" ? undefined : target;
+      const messages = [{ id: "m" + target, seq: 1, authorKind: "user", authorName: "测试", authorId: "u1", attachments: [],
+        text: "消息 " + target, status: "completed", createdAt: Date.now(), topicId }];
+      return route.fulfill({ json: { channel, channels: [channel], messages, pending, topic } });
+    });
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("ch_123"));
+    const bar = page.locator(".topbar .session-tabs");
+    const main = bar.getByText("主频道", { exact: true });
+    const input = page.locator(".ch-composer-wrap textarea");
+    const timeline = page.locator(".ch-timeline");
+    await timeline.getByText("消息 main", { exact: true }).waitFor();
+    assert.ok((await timeline.locator(".ch-msg-user").boundingBox()).y >= await bar.evaluate(e => e.getBoundingClientRect().bottom));
+    await input.fill("主频道草稿");
+    await bar.locator(".session-add").click();
+    await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "");
+    await page.waitForFunction(() => document.activeElement.matches(".ch-composer-wrap textarea"));
+    await input.fill("并行草稿");
+    await main.click();
+    await timeline.getByText("消息 main", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "主频道草稿");
+    await bar.locator(".session-track .session-select").click();
+    await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "并行草稿");
+    await bar.locator(".selected .session-select").press("F2");
+    await page.getByLabel("话题标题").fill("验证发布");
+    await page.getByLabel("话题标题").press("Enter");
+    await bar.getByText("验证发布", { exact: true }).waitFor();
+    await bar.locator(".session-close").click();
+    await bar.locator(".session-history").click();
+    await page.getByTitle("恢复 验证发布").click();
+    await page.waitForURL("**/#channel/ch_123/topic_abc");
+    await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "并行草稿");
+    await page.reload();
+    await page.waitForFunction(() => window.booted);
+    await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+    await input.fill("发往话题");
+    await page.locator(".ch-composer-wrap .send-btn").click();
+    await page.waitForFunction(() => !document.querySelector(".ch-composer-wrap textarea").value);
+    assert.equal(posts[0].topicId, "topic_abc");
+    await main.click();
+    await timeline.getByText("消息 main", { exact: true }).waitFor();
+    topics[0].unreadCount = 1;
+    await page.evaluate(async () => {
+      const { onChannelWsEvent } = await import("/views/channels.js");
+      onChannelWsEvent({ t: "ch-msg", channelId: "ch_123", message: { id: "bg", topicId: "topic_abc",
+        seq: 2, authorKind: "bot", text: "后台回执", status: "completed" } });
+    });
+    await bar.locator(".session-track .dot.unread").waitFor();
+    assert.equal(await timeline.getByText("后台回执", { exact: true }).count(), 0);
+    assert.equal(await input.inputValue(), "主频道草稿");
+    const ix = { id: "ix1", convKey: "ch:ch_123:b1:topic:topic_abc", spec: { kind: "approval", title: "测试授权", detail: "ls" } };
+    pending.push(ix);
+    await page.evaluate(async ix => {
+      S.pending.set(ix.id, ix);
+      (await import("/views/channels.js")).onChannelWsEvent({ t: "ch-ix", interaction: ix, channelId: "ch_123" });
+      window.renderSidebar();
+    }, ix);
+    await bar.locator(".session-track .dot.ask").waitFor();
+    assert.equal(await timeline.locator(".ch-ix-owner").count(), 0);
+    await page.locator(".approval-source").filter({ hasText: "验证发布" }).click();
+    await page.waitForURL("**/#channel/ch_123/topic_abc");
+    await timeline.locator(".ch-ix-owner").waitFor();
+    await page.locator(".approval-source").waitFor({ state: "hidden" });
+    assert.ok(reads.some(r => r.topicId === "main") && reads.some(r => r.topicId === "topic_abc"));
+    await bar.locator(".session-options").click();
+    await page.getByText("新建独立问答", { exact: true }).click();
+    await timeline.getByText("消息 ask_abc", { exact: true }).waitFor();
+  });
+}

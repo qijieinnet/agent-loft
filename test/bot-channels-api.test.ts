@@ -348,6 +348,41 @@ test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal(steers.length, 1);
   await new Promise((r) => setTimeout(r, 80));
 
+  await t.test("群组话题 REST、消息过滤、未读汇总与通知定位", async () => {
+    const path = `/api/channels/${channel.id}`;
+    const get = async (suffix: string) => (await req("GET", path + suffix, undefined, memberCookie)).json() as Promise<{
+      channel: { canReadOnlyTopic: boolean; archivedTopicCount: number; topics: { title: string; unreadCount: number }[] };
+      messages: { topicId?: string; convKey?: string }[];
+      topics: { id: string; canDelete: boolean }[];
+    }>;
+    const created = await req("POST", path + "/topics", { mode: "ask" });
+    assert.equal(created.status, 200);
+    const { topic: { id } } = await created.json() as { topic: { id: string } };
+    const route = path + "/topics/" + id;
+    assert.equal((await req("POST", path + "/messages", { topicId: id, text: "测试问答", targetBotIds: [b1.id] })).status, 200);
+    const view = await get("?topicId=" + id);
+    assert.equal(view.channel.canReadOnlyTopic, true);
+    assert.equal(view.channel.topics[0]?.title, "测试问答");
+    assert.ok(view.channel.topics[0]!.unreadCount > 0);
+    assert.ok(view.messages.length && view.messages.every(m => m.topicId === id));
+    assert.equal(resolveNoticeTarget(view.messages.find(m => m.convKey)!.convKey!).url, `/#channel/${channel.id}/${id}`);
+    assert.ok((await get("/messages?topicId=main")).messages.every(m => !m.topicId));
+    assert.ok((await get("?topicId=")).messages.every(m => !m.topicId));
+    assert.ok((await get("/messages")).messages.some(m => m.topicId === id));
+    assert.equal((await req("POST", path + "/read", { topicId: id }, memberCookie)).status, 200);
+    assert.equal((await get("")).channel.topics[0]?.unreadCount, 0);
+    assert.equal((await req("DELETE", route, undefined, memberCookie)).status, 400);
+    assert.equal((await req("PATCH", route, { archived: true }, memberCookie)).status, 200);
+    assert.equal((await get("")).channel.archivedTopicCount, 1);
+    const archived = await get("/topics?archived=1");
+    assert.equal(archived.topics[0]?.id, id);
+    assert.equal(archived.topics[0]?.canDelete, false);
+    assert.equal((await req("PATCH", route, { archived: false, title: "恢复" })).status, 200);
+    assert.equal((await get("")).channel.topics[0]?.title, "恢复");
+    assert.equal((await req("DELETE", route)).status, 200);
+    assert.equal((await get("/topics")).topics.length, 0);
+  });
+
   // 8. 压缩上下文 & 开启新对话 & 删除群组
   assert.equal((await req("POST", `/api/channels/${channel.id}/compact`, {})).status, 200);
   assert.equal((await req("POST", `/api/channels/${channel.id}/reset`, {})).status, 200);

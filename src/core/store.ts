@@ -53,6 +53,8 @@ export type WorktreeInfo = {
   baseCommit: string;
 };
 
+export const BOT_THREAD_DEFAULT_TITLE = "新窗口";
+
 export type Conversation = {
   key: string;
   /** 渠道类型：feishu / web / telegram… */
@@ -76,8 +78,10 @@ export type Conversation = {
   assistant?: "active" | "removed" | "related";
   /** 归属的 Bot 实体 id（见 core/bots.ts） */
   botId?: string;
-  /** 在 Bot 里的角色：main 个人主对话 / shared 多人共享对话 / dm 共享 Bot 成员私聊 / analysis 后台事件派生分析 / delegation 跨 Bot 协助会话 / channel 群组成员独立上下文 */
-  botRole?: "main" | "shared" | "dm" | "analysis" | "delegation" | "channel";
+  /** 在 Bot 里的角色：main 个人主对话 / shared 多人共享对话 / dm 共享 Bot 成员私聊 / thread 个人并行窗口 / analysis 后台事件派生分析 / delegation 跨 Bot 协助会话 / channel 群组成员独立上下文 */
+  botRole?: "main" | "shared" | "dm" | "thread" | "analysis" | "delegation" | "channel";
+  /** 并行窗口关闭时间。归档仍保留会话与聊天索引，不能标为 hidden。 */
+  botThreadArchivedAt?: number;
   /** 归属的 Bot 群组 id（仅 botRole === "channel" 时存在，见 core/bot-channels.ts） */
   botChannelId?: string;
   perAgent: Record<string, AgentBinding>;

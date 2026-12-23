@@ -13,7 +13,7 @@ test("CLI update verifies the configured executable before and after installatio
     if (oldHome === undefined) delete process.env.AGENT_LOFT_HOME;
     else process.env.AGENT_LOFT_HOME = oldHome;
   });
-  const { config } = await import("../src/core/config.js");
+  const { config, saveConfig } = await import("../src/core/config.js");
   const { cliStatus, checkCliUpdate, beginCliUpdate, cliUpdating } = await import("../src/agents/cli-updates.js");
   const instance = path.join(root, "fixture");
   const link = path.join(root, "traecli");
@@ -32,7 +32,10 @@ test("CLI update verifies the configured executable before and after installatio
   `, { mode: 0o700 });
   fs.symlinkSync(instance, link);
   fs.writeFileSync(version, "1.9.0");
-  config().agents.trae.path = link;
+  // 首次加载创建配置文件也可能触发热更新，确保重读时仍指向测试程序。
+  const fixture = structuredClone(config());
+  fixture.agents.trae.path = link;
+  saveConfig(fixture);
   const check = () => checkCliUpdate("trae");
   const install = () => new Promise<void>(resolve => beginCliUpdate("trae", "2.0.0", resolve));
   assert.equal(cliStatus("trae").updateAvailable, false);

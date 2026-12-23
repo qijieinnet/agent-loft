@@ -10,7 +10,7 @@ process.env.AGENT_LOFT_HOME = home;
 const { config, loadConfig, saveConfig } = await import("../src/core/config.js");
 const { database, closeDatabaseForTest } = await import("../src/core/db.js");
 const { createUser, getUser } = await import("../src/core/users.js");
-const { getConversation, isExpired, updateAgentBinding } = await import("../src/core/store.js");
+const { getConversation, isExpired, updateAgentBinding, updateConversation } = await import("../src/core/store.js");
 const { canSeeConv } = await import("../src/channels/web/access.js");
 const { addMemoryEntry, setMemoryOptions } = await import("../src/core/memory.js");
 const { sessionMemory } = await import("../src/core/personal.js");
@@ -25,6 +25,13 @@ const {
   archiveBotChannel,
   canAccessBotChannel,
   channelPromptBlock,
+  channelUnreadCount,
+  createChannelTopic,
+  deleteChannelTopic,
+  listChannelTopics,
+  markChannelRead,
+  markChannelTopicRead,
+  updateChannelTopic,
   clearChannelHistory,
   createBotChannel,
   deleteBotChannel,
@@ -52,6 +59,8 @@ const {
   cancelQueuedChannelMessage,
   channelBusyBotIds,
   channelSchedule,
+  channelTopicStates,
+  channelPendingInteractions,
   stopChannelTask,
   steerChannelTask,
   compactChannelContext,
@@ -166,6 +175,8 @@ test("Bot 群组数据库表正确初始化", () => {
     "bot_channels",
     "bot_channel_bots",
     "bot_channel_users",
+    "bot_channel_topics",
+    "bot_channel_topic_reads",
     "bot_channel_messages",
     "bot_channel_tasks",
     "bot_channel_memories",
@@ -177,6 +188,7 @@ test("Bot 群组数据库表正确初始化", () => {
 
 test("旧群组表兼容引用和协作字段，已有消息仍可读，重复启动安全", () => {
   database().exec(`DROP INDEX IF EXISTS bot_channel_messages_topic;
+    DROP INDEX IF EXISTS bot_channel_messages_topic_seq;
     ALTER TABLE bot_channel_messages DROP COLUMN quote_text;
     ALTER TABLE bot_channel_messages DROP COLUMN collaboration_json;
     ALTER TABLE bot_channel_messages DROP COLUMN intro_length;
@@ -1411,7 +1423,11 @@ test("取得锁后、引擎启动前切换目录时，持旧锁的任务不会�
     updateBotChannel(alice.id, channelId, { cwd: sharedDir });
     await sendChannelMessage({ channelId, userId: bob.id, text: "新目录写入", mode: "topic" });
     await waitForTurns(1);
+    // 两个目录的轮次快照并行准备，新目录先就绪时，旧任务可能尚未完成派发前校验。
+    const deadline = Date.now() + 2000;
+    while (getChannelTask(a.taskIds[0]!)?.state === "running" && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
     assert.equal(getChannelTask(a.taskIds[0]!)?.state, "failed");
+    assert.equal(heldTurns.length, 1);
     assert.match(heldTurns[0]!.input, /新目录写入/);
   });
 });
@@ -1486,4 +1502,122 @@ test("修改 Bot 引擎同步已有群组会话并保留群组工作目录", () 
   assert.equal(conv.agent, "codex");
   assert.equal(conv.expert, undefined);
   assert.equal(conv.cwd, projDir);
+});
+
+test("话题权限、历史补登记、独立已读游标、分页、归档及清空", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    const outside = "non-member";
+    assert.throws(() => createChannelTopic(outside, channelId), /无权/);
+    const post = (text: string, topicId?: string) => appendChannelMessage({
+      channelId, authorKind: "user", authorId: alice.id, authorName: "甲", text, topicId,
+    });
+    const old = post("旧版  只读", "read_123abc");
+    database().prepare("UPDATE bot_channel_users SET read_seq = ? WHERE channel_id = ? AND user_id = ?")
+      .run(old.seq, channelId, bob.id);
+    const legacy = listChannelTopics(channelId)[0]!;
+    assert.equal(legacy.mode, "read");
+    assert.equal(legacy.title, "旧版 只读");
+    assert.equal(listChannelTopics(channelId).length, 1);
+    const t = createChannelTopic(bob.id, channelId, { title: "指定标题" });
+    assert.match(t.id, /^topic_[a-f0-9]+$/);
+    const main = post("主频道");
+    const a = post("一", t.id);
+    const b = post("二", t.id);
+    post("三", old.topicId);
+    assert.equal(channelUnreadCount(bob.id, channelId), 4);
+    assert.equal(channelUnreadCount(alice.id, channelId), 0);
+    assert.equal(listChannelMessages(channelId).length, 5);
+    assert.deepEqual(listChannelMessages(channelId, { topicId: null }), [main]);
+    assert.deepEqual(listChannelMessages(channelId, { topicId: t.id, afterSeq: a.seq }), [b]);
+    assert.deepEqual(listChannelMessages(channelId, { topicId: t.id, beforeSeq: b.seq }), [a]);
+    markChannelRead(bob.id, channelId);
+    assert.equal(channelUnreadCount(bob.id, channelId), 3);
+    markChannelTopicRead(bob.id, channelId, t.id, a.seq);
+    assert.equal(markChannelTopicRead(bob.id, channelId, t.id, 0), a.seq);
+    assert.equal(channelUnreadCount(bob.id, channelId), 2);
+    assert.throws(() => markChannelTopicRead(outside, channelId, t.id), /无权/);
+    assert.throws(() => updateChannelTopic(outside, channelId, t.id, { archived: true }), /无权/);
+    assert.throws(() => deleteChannelTopic(bob.id, channelId, legacy.id), /创建者/);
+    assert.equal(updateChannelTopic(alice.id, channelId, t.id, { archived: true }).title, "指定标题");
+    assert.equal(channelUnreadCount(bob.id, channelId), 1);
+    assert.equal(listChannelTopics(channelId).length, 1);
+    assert.equal(listChannelTopics(channelId, { includeArchived: true }).length, 2);
+    await assert.rejects(sendChannelMessage({ userId: bob.id, channelId, topicId: t.id, text: "不可写" }), /已归档/);
+    updateChannelTopic(bob.id, channelId, t.id, { title: "已改名", archived: false });
+    assert.equal(channelUnreadCount(bob.id, channelId), 2);
+    assert.ok(deleteChannelTopic(bob.id, channelId, t.id));
+    assert.equal(listChannelMessages(channelId, { topicId: t.id }).length, 0);
+    assert.equal(listChannelTopics(channelId).length, 1);
+    clearChannelHistory(alice.id, channelId);
+    assert.equal(listChannelTopics(channelId, { includeArchived: true }).length, 0);
+    assert.equal(database().prepare("SELECT * FROM bot_channel_topic_reads WHERE channel_id = ?").get(channelId), undefined);
+  });
+});
+
+test("直发话题自动标题，主频道重置不影响追问，删除只停止目标话题和排队项", async () => {
+  const { interactions } = await import("../src/core/interactions.js");
+  await withHeldChannel(undefined, async channelId => {
+    const { id: topicId } = createChannelTopic(bob.id, channelId);
+    const send = (text: string) => sendChannelMessage({ channelId, userId: bob.id, topicId, text });
+    const main = await sendChannelMessage({ channelId, userId: alice.id, text: "main-only" });
+    await waitForTurns(1);
+    const first = await send("首条    消息" + "🙂".repeat(48));
+    await waitForTurns(2);
+    const title = listChannelTopics(channelId)[0]!;
+    assert.equal(title.title, "首条 消息" + "🙂".repeat(35));
+    assert.equal(title.titleAuto, false);
+    const key = getChannelBot(channelId, feBot.id)!.convKey + ":topic:" + topicId;
+    const request = interactions.create(key, { kind: "approval", title: "运行", detail: "ls" }, 10000, 42);
+    assert.equal(channelPendingInteractions(channelId, bob.id)[0]?.topicId, topicId);
+    assert.equal(channelTopicStates(channelId, bob.id).get(topicId)?.pendingCount, 1);
+    assert.equal(channelTopicStates(channelId, alice.id).get(topicId)?.pendingCount, 0);
+    assert.ok(channelTopicStates(channelId, bob.id).get(null)?.busy);
+    resetChannelContext(alice.id, channelId);
+    const follow = await sendChannelMessage({ channelId, userId: bob.id, text: "追问", replyToId: first.userMessage.id });
+    assert.equal(follow.userMessage.topicId, topicId);
+    assert.equal(listChannelTopics(channelId)[0]?.title, title.title);
+    assert.equal(channelSchedule(channelId).filter(t => t.topicId === topicId).length, 2);
+    await assert.rejects(sendChannelMessage({ channelId, userId: bob.id, text: "未知", topicId: "topic_ff" }), /不存在/);
+    deleteChannelTopic(alice.id, channelId, topicId);
+    assert.equal((await request).settlement, "cancelled");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(heldTurns[0]!.interrupted, false);
+    assert.equal(heldTurns[1]!.interrupted, true);
+    assert.deepEqual(channelSchedule(channelId).map(t => t.taskId), main.taskIds);
+    assert.equal(getConversation(key), undefined);
+    assert.equal(getChannelTask(first.taskIds[0]!), undefined);
+    assert.equal(getChannelTask(follow.taskIds[0]!), undefined);
+    assert.equal(listChannelTopics(channelId).length, 0);
+  });
+});
+
+test("只读和问答要求强制只读引擎，普通话题不受影响", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    for (const mode of ["read", "ask"] as const) {
+      assert.throws(() => createChannelTopic(alice.id, channelId, { mode }, ["pi"]), /Claude/);
+      const created = createChannelTopic(alice.id, channelId, { mode }, ["claude"]);
+      assert.ok(created.id.startsWith(mode + "_"));
+      // 已建话题也须按本次实际收件人验证，不能仅凭群内还有一个可用的 Claude 放行。
+      const key = getChannelBot(channelId, beBot.id)!.convKey;
+      updateConversation(key, { agent: "pi" });
+      try {
+        const request = { channelId, userId: alice.id, text: "混合引擎", targetBotIds: [feBot.id, beBot.id] };
+        await assert.rejects(sendChannelMessage({ ...request, topicId: created.id }), /Claude/);
+        await assert.rejects(sendChannelMessage({ ...request, mode }), /Claude/);
+        assert.equal(listChannelMessages(channelId, { topicId: created.id }).length, 0);
+      } finally {
+        updateConversation(key, { agent: "claude" });
+      }
+    }
+    assert.equal(createChannelTopic(alice.id, channelId, {}, ["pi"]).mode, "topic");
+    const old = await sendChannelMessage({ channelId, userId: bob.id, text: "队列问答", mode: "ask" });
+    await waitForTurns(1);
+    const registered = listChannelTopics(channelId).find(t => t.id === old.userMessage.topicId);
+    assert.equal(registered?.title, "队列问答");
+    const key = getChannelBot(channelId, feBot.id)!.convKey + ":topic:" + registered!.id;
+    clearChannelHistory(alice.id, channelId);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(getConversation(key), undefined);
+    assert.equal(heldTurns[0]!.interrupted, true);
+  });
 });

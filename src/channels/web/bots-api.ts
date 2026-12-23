@@ -2,15 +2,19 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   addBotMember,
+  botConvKeysForUser,
   botUnavailableReason,
   createBot,
+  createBotThread,
   defaultConvKeyForMember,
   deleteBot,
+  deleteBotThread,
   ensureMemberDmConv,
   getBotForUser,
   isAgyMonitoringRestricted,
   isBotSharingBlocked,
   listBotsForUser,
+  listBotThreads,
   readNotebook,
   removeBotMember,
   rolloverBotConversation,
@@ -18,6 +22,7 @@ import {
   tasksOfBotForUser,
   transferBotOwnership,
   updateBot,
+  updateBotThread,
   updateNotebook,
   type Bot,
   type BotMember,
@@ -60,9 +65,11 @@ import {
   updateScopedMemoryItem,
 } from "../../core/memory.js";
 import { getMemoryItemEvidence } from "../../core/memory-evidence.js";
-import { getConversation } from "../../core/store.js";
+import { GitError } from "../../core/git.js";
+import { probeWorktree } from "../../core/worktree.js";
+import { getConversation, listConversations, type Conversation } from "../../core/store.js";
 import { pushOptions } from "../../core/tasks.js";
-import { getUser, type User } from "../../core/users.js";
+import { canUseFiles, getUser, type User } from "../../core/users.js";
 import { getWeixinAccount } from "../../core/weixin-accounts.js";
 import { resolveWeixinBoundBot } from "../weixin/conversation.js";
 import { HttpError, readJsonBody, sendJson } from "./http.js";
@@ -72,7 +79,21 @@ function mapErr(err: unknown): never {
   throw new HttpError(400, err instanceof Error ? err.message : String(err));
 }
 
-export function buildBotSummary(userId: string, bot: Bot, membership: BotMember, members: BotMember[]) {
+function threadSummary(c: Conversation, userId: string) {
+  return {
+    key: c.key, title: c.title, createdAt: c.createdAt, activeAt: c.activeAt,
+    busy: hub.isBusyForDisplay(c.key),
+    pending: interactions.listPending(c.key).length,
+    unread: (c.resultAt ?? 0) > (c.resultReadAt?.[userId] ?? 0),
+    ...(c.worktree ? { worktree: { branch: c.worktree.branch, baseBranch: c.worktree.baseBranch } } : {}),
+    ...(c.botThreadArchivedAt ? { botThreadArchivedAt: c.botThreadArchivedAt } : {}),
+  };
+}
+
+export function buildBotSummary(
+  userId: string, bot: Bot, membership: BotMember, members: BotMember[],
+  allThreads = listBotThreads(bot.id, userId, { includeArchived: true }),
+) {
   const enabled = hub.enabledAgents().map((d) => d.id);
   const unavailable = botUnavailableReason(bot, enabled);
   const mainConv = getConversation(bot.mainConvKey);
@@ -80,20 +101,14 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
   const dmConv = membership.dmConvKey ? getConversation(membership.dmConvKey) : undefined;
   const primaryConv = mainConv ?? sharedConv ?? dmConv;
   const expert = primaryConv ? hub.expertBadge(primaryConv) : { id: bot.expertId, name: bot.name, icon: "🤖", color: "#5b7cfa" };
-  const tasks = tasksOfBotForUser(bot, membership, userId);
+  const threads = allThreads.filter((c) => !c.botThreadArchivedAt).map((c) => threadSummary(c, userId));
+  const convKeys = botConvKeysForUser(bot, membership, allThreads);
+  const tasks = tasksOfBotForUser(bot, membership, userId, convKeys);
   const triggers = listTriggers(bot.id);
   const nb = readNotebook(bot.id);
-  const convKeys = [
-    ...(membership.role === "owner" ? [bot.mainConvKey] : []),
-    ...(bot.sharedConvKey ? [bot.sharedConvKey] : []),
-    ...(membership.dmConvKey && membership.dmConvKey !== bot.mainConvKey ? [membership.dmConvKey] : []),
-  ];
-  const busy = convKeys.some((k) => hub.isBusy(k));
+  const busy = convKeys.some((k) => hub.isBusyForDisplay(k));
   const pending = convKeys.reduce((acc, k) => acc + interactions.listPending(k).length, 0);
-  const activeAt = Math.max(
-    bot.updatedAt,
-    ...convKeys.map((k) => getConversation(k)?.activeAt ?? 0),
-  );
+  const activeAt = convKeys.reduce((latest, k) => Math.max(latest, getConversation(k)?.activeAt ?? 0), bot.updatedAt);
   const isShared = members.length > 1 || !!bot.sharedConvKey;
 
   return {
@@ -122,6 +137,8 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
     busy,
     pending,
     activeAt,
+    threads,
+    archivedThreadCount: allThreads.length - threads.length,
     taskCount: tasks.length,
     triggerCount: triggers.length,
     openRequestCount: countOpenBotRequests(bot.id),
@@ -146,7 +163,18 @@ export function buildBotSummary(userId: string, bot: Bot, membership: BotMember,
 }
 
 export function listBotSummariesForUser(userId: string) {
-  return listBotsForUser(userId).map(({ bot, membership, members }) => buildBotSummary(userId, bot, membership, members));
+  // bootstrap 与 WS 刷新一次返回全部 Bot，只扫描一次会话表。
+  const byBot = new Map<string, Conversation[]>();
+  for (const conv of listConversations()) {
+    if (conv.botRole !== "thread" || !conv.botId || conv.owner !== userId || conv.hidden) continue;
+    const threads = byBot.get(conv.botId) ?? [];
+    threads.push(conv);
+    byBot.set(conv.botId, threads);
+  }
+  return listBotsForUser(userId).map(({ bot, membership, members }) => {
+    const threads = (byBot.get(bot.id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
+    return buildBotSummary(userId, bot, membership, members, threads);
+  });
 }
 
 /** 外部 Webhook 接收入口（免登录，独立 Bearer Token 鉴权）：POST /api/bot-hooks/:triggerId */
@@ -246,6 +274,61 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
   if (!found) throw new HttpError(404, "找不到这个 Bot");
   const { bot, membership, members } = found;
 
+  if (sub === "threads" && !subAction) {
+    try {
+      if (!subId && method === "GET") {
+        const archived = url.searchParams.get("archived") === "1";
+        const cwd = getConversation(bot.mainConvKey)?.cwd;
+        const worktreeProbe = cwd && canUseFiles(user) ? await probeWorktree(cwd) : { eligible: false };
+        const threads = listBotThreads(botId, user.id, { includeArchived: archived })
+          .filter((c) => !!c.botThreadArchivedAt === archived).map((c) => threadSummary(c, user.id));
+        sendJson(res, 200, { threads, worktreeProbe });
+        return;
+      }
+      if (subId) {
+        const conv = getConversation(subId);
+        if (!conv || conv.hidden || conv.botId !== botId || conv.botRole !== "thread" || conv.owner !== user.id) {
+          throw new HttpError(404, "找不到这个并行窗口");
+        }
+        if (method === "DELETE" && conv.worktree && !canUseFiles(user)) throw new HttpError(403, "没有清理隔离工作树的权限");
+      }
+      let thread: Conversation | undefined;
+      if ((!subId && method === "POST") || (subId && method === "PATCH")) {
+        const body = await readJsonBody<{ title?: string; cwd?: string; worktree?: boolean; baseBranch?: string; archived?: boolean }>(req);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+          [body.title, body.cwd, body.baseBranch].some((v) => v !== undefined && typeof v !== "string") ||
+          [body.worktree, body.archived].some((v) => v !== undefined && typeof v !== "boolean")) {
+          throw new HttpError(400, "窗口参数格式不正确");
+        }
+        if (subId) {
+          if (body.title === undefined && body.archived === undefined) throw new HttpError(400, "请指定标题或归档状态");
+          thread = updateBotThread(botId, user.id, subId, body);
+        } else {
+          if (body.worktree && !canUseFiles(user)) throw new HttpError(403, "没有使用隔离工作树的权限");
+          thread = await createBotThread(botId, user.id, body);
+        }
+        hub.emitEvent(thread.key, { type: "meta" });
+      } else if (subId && method === "DELETE") {
+        await deleteBotThread(botId, user.id, subId);
+      } else {
+        throw new HttpError(404, "窗口接口不存在");
+      }
+      const next = getBotForUser(user.id, botId);
+      if (!next) throw new HttpError(404, "找不到这个 Bot");
+      sendJson(res, method === "POST" ? 201 : 200, {
+        ...(thread ? { key: thread.key, info: hub.info(thread.key) } : { ok: true }),
+        bot: buildBotSummary(user.id, next.bot, next.membership, next.members),
+      });
+      return;
+    } catch (err) {
+      if (err instanceof GitError) {
+        sendJson(res, err.status, { error: err.message, ...err.extra });
+        return;
+      }
+      mapErr(err);
+    }
+  }
+
   // GET /api/bots/:id — 详情（含任务、触发器、事件收件箱、Bot 专属记忆、可共享成员、已绑定飞书专属机器人）
   if (!sub && method === "GET") {
     const summary = buildBotSummary(user.id, bot, membership, members);
@@ -295,6 +378,9 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         bot.mainConvKey,
         ...(bot.sharedConvKey ? [bot.sharedConvKey] : []),
         ...members.filter((m) => m.role === "member" && m.dmConvKey).map((m) => m.dmConvKey!),
+        ...listConversations()
+          .filter((c) => c.botId === bot.id && c.botRole === "thread" && !c.hidden && !c.botThreadArchivedAt)
+          .map((c) => c.key),
       ];
       const prevCwds = new Map(convKeys.map((k) => [k, getConversation(k)?.cwd]));
       updateBot(
@@ -324,6 +410,8 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
         const nextConv = getConversation(k);
         if (nextConv && nextConv.cwd !== prevCwds.get(k)) {
           await hub.cd(k, nextConv.cwd);
+        } else if (nextConv && (body.engine !== undefined || body.expertId !== undefined)) {
+          hub.emitEvent(k, { type: "meta" });
         }
       }
       const next = getBotForUser(user.id, bot.id)!;

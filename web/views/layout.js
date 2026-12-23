@@ -55,7 +55,7 @@ import {
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
 import { registerSelectionActions } from "./selection-actions.js";
 import { quoteInComposer, bindFileDrop, renderComposer, saveComposerDraft } from "./composer.js";
-import { currentChannelSummary, saveChannelDraft } from "./channels.js";
+import { currentChannelTopicId, currentChannelSummary, saveChannelDraft } from "./channels.js";
 import { createApprovalTray } from "./approval-tray.js";
 import { drafts, initDrafts } from "./drafts.js";
 import { openSearch } from "./conv-search.js";
@@ -93,18 +93,29 @@ async function navigate(action) {
 function channelIdFromTarget(raw) {
   if (!raw || typeof raw !== "string") return null;
   if (raw.startsWith("channel/")) {
-    const id = decodeURIComponent(raw.slice("channel/".length)).trim();
+    const id = decodeURIComponent(raw.split("/")[1]).trim();
     return id || null;
   }
   const m = /^ch:(ch_[^:]+):/.exec(raw);
   return m ? m[1] : null;
 }
 
+function topicIdFromTarget(raw) {
+  return (raw.startsWith("channel/") ? raw.split("/")[2] : raw.split(":topic:")[1]) || null;
+}
+
+function channelApprovalTitle(channel, channelId, key) {
+  const id = topicIdFromTarget(key);
+  const bot = channel?.bots?.find(b => b.convKey === key.split(":topic:")[0]);
+  const title = id && (channel?.topics?.find(t => t.id === id)?.title ?? "已归档话题");
+  return [`#${channel?.name ?? channelId}`, title, bot?.name].filter(Boolean).join(" · ");
+}
+
 export function showConversation(key) {
   if (!key) return;
   const chId = channelIdFromTarget(key);
   if (chId) {
-    void navigate(() => openChannelView(chId));
+    void navigate(() => openChannelView(chId, topicIdFromTarget(key)));
     return;
   }
   void navigate(() => {
@@ -112,18 +123,22 @@ export function showConversation(key) {
   });
 }
 
+function approvalTitle(conv, key, bots = S.personalBots) {
+  const bot = bots?.find((b) => b.threads?.some((t) => t.key === key) || (conv?.botRole === "thread" && conv.botId === b.id));
+  if (bot) return `${bot.name} · ${conv?.title ?? bot.threads?.find((t) => t.key === key)?.title ?? "并行窗口"}`;
+  return conv ? convTitle(conv) : key;
+}
+
 /** 返回授权来源，正在看的对话或群组用原位卡片。 */
 function approvalSource(key) {
   const channelId = channelIdFromTarget(key);
   if (channelId) {
-    if (!ui.settings && currentChannelSummary()?.id === channelId) return null;
+    if (!ui.settings && currentChannelSummary()?.id === channelId && currentChannelTopicId() === topicIdFromTarget(key)) return null;
     const channel = S.botChannels.find((ch) => ch.id === channelId);
-    const bot = channel?.bots?.find((b) => b.convKey === key);
-    return [`#${channel?.name ?? channelId}`, bot?.name].filter(Boolean).join(" · ");
+    return channelApprovalTitle(channel, channelId, key);
   }
   if (!ui.settings && !S.view && S.current === key) return null;
-  const conv = S.convs.get(key);
-  return conv ? convTitle(conv) : key;
+  return approvalTitle(S.convs.get(key), key);
 }
 
 /**
@@ -188,7 +203,7 @@ document.addEventListener("aim:shell-open-target", (e) => {
       if (target.key) showConversation(target.key);
       return;
     case "channel":
-      if (target.channelId) void navigate(() => openChannelView(target.channelId));
+      if (target.channelId) void navigate(() => openChannelView(target.channelId, target.topicId));
       return;
     case "new":
       void navigate(() => {
@@ -254,8 +269,8 @@ export function openMemosView(target) {
   return import("./memos.js").then(m => m.openMemos(target), err => toast(`备忘录加载失败：${err.message}`));
 }
 
-export function openChannelView(channelId) {
-  return import("./channels.js").then((m) => m.openChannel(channelId), (err) => toast(`群组加载失败：${err.message}`));
+export function openChannelView(channelId, topicId) {
+  return import("./channels.js").then((m) => m.openChannel(channelId, topicId), (err) => toast(`群组加载失败：${err.message}`));
 }
 
 // 服务端响应前也要能处理通知。未知机台的会话 ID 不能在本机打开。
@@ -503,7 +518,7 @@ async function openInitialView() {
   if (fromHash === "tasks") openTasksView();
   else if (fromHash === "memos" || fromHash.startsWith("memos/")) await openMemosView(fromHash);
   else if (fromHash === "library") openLibraryView();
-  else if (fromHashChannel) await openChannelView(fromHashChannel);
+  else if (fromHashChannel) await openChannelView(fromHashChannel, topicIdFromTarget(fromHash));
   else if (fromHash === "new") newDraft({ inheritLatest: true });
   else if (fromHash.startsWith("remote") && remoteTabs().length) {
     // 刷新前在远程控制里：底下先放上最近的对话，切回对话时就是它
@@ -665,23 +680,20 @@ function renderLayout() {
           const chId = channelIdFromTarget(ix.convKey);
           if (chId) {
             const ch = S.botChannels.find((c) => c.id === chId);
-            const bot = ch?.bots?.find((b) => b.convKey === ix.convKey);
-            return [`#${ch?.name ?? chId}`, bot?.name].filter(Boolean).join(" · ");
+            return channelApprovalTitle(ch, chId, ix.convKey);
           }
-          const c = S.convs.get(ix.convKey);
-          return c ? convTitle(c) : ix.convKey;
+          return approvalTitle(S.convs.get(ix.convKey), ix.convKey);
         }
         const st = getFederationState(server.id);
         const active = activeStageServer() === server.id ? st.summary?.activeTarget : null;
         const chId = channelIdFromTarget(ix.convKey);
         if (chId) {
-          if (active?.kind === "channel" && active.channelId === chId) return null;
+          if (active?.kind === "channel" && active.channelId === chId && (active.topicId ?? null) === topicIdFromTarget(ix.convKey)) return null;
           const ch = channelById?.get(chId);
-          const bot = ch?.bots?.find((b) => b.convKey === ix.convKey);
-          return [`#${ch?.name ?? chId}`, bot?.name].filter(Boolean).join(" · ");
+          return channelApprovalTitle(ch, chId, ix.convKey);
         }
         if (active?.kind === "conv" && active.key === ix.convKey) return null;
-        return conv ? convTitle(conv) : ix.convKey;
+        return approvalTitle(conv, ix.convKey, st.summary?.personalBots ?? []);
       },
       open: (server, key) => {
         if (server.id === HOME) {
@@ -689,7 +701,7 @@ function renderLayout() {
           showConversation(key);
         } else {
           const chId = channelIdFromTarget(key);
-          switchStage(server.id, chId ? { kind: "channel", channelId: chId } : { kind: "open", key });
+          switchStage(server.id, chId ? { kind: "channel", channelId: chId, topicId: topicIdFromTarget(key) } : { kind: "open", key });
         }
       },
       onOp: async (server, id, op, extra) => {

@@ -238,6 +238,7 @@ export const botChannelEvents = new EventEmitter<{
   step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
   schedule: [channelId: string];
   alert: [channelId: string, payload: { title: string; body: string; tag: string; convKey: string }];
+  retireTopic: [channelId: string, topicId: string];
   retire: [key: string, remove: () => void];
   task: [channelId: string, task: BotChannelTask];
   interaction: [channelId: string, interaction: unknown];
@@ -1012,6 +1013,7 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
   const users = channelUserIds(channelId);
   const bots = listChannelBots(channelId);
   transaction(() => {
+    clearTopicTables(channelId);
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(channelId);
@@ -1178,6 +1180,7 @@ export function purgeUserBotChannels(userId: string): void {
   for (const row of owned) {
     const bots = listChannelBots(row.id);
     transaction(() => {
+      clearTopicTables(row.id);
       sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(row.id);
       sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(row.id);
@@ -1191,6 +1194,7 @@ export function purgeUserBotChannels(userId: string): void {
     });
     for (const cb of bots) deleteMemberSessions(cb.convKey);
   }
+  sql("DELETE FROM bot_channel_topic_reads WHERE user_id = ?").run(userId);
   sql("DELETE FROM bot_channel_users WHERE user_id = ?").run(userId);
 }
 
@@ -1220,6 +1224,8 @@ export function addChannelUser(actorId: string, channelId: string, targetUserId:
   sql(
     "INSERT INTO bot_channel_users (channel_id, user_id, role, read_seq, joined_at) VALUES (?, ?, 'member', ?, ?)",
   ).run(channelId, targetUserId, curSeq, now);
+  sql(`INSERT OR IGNORE INTO bot_channel_topic_reads SELECT channel_id, id, ?, ?
+    FROM bot_channel_topics WHERE channel_id = ?`).run(targetUserId, curSeq, channelId);
   clearChannelToolAllows(channelId);
   sql("UPDATE bot_channels SET updated_at = ? WHERE id = ?").run(now, channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
@@ -1235,6 +1241,7 @@ export function removeChannelUser(actorId: string, channelId: string, targetUser
     throw new Error("无权移除该成员");
   }
   const usersBefore = channelUserIds(channelId);
+  sql("DELETE FROM bot_channel_topic_reads WHERE channel_id = ? AND user_id = ?").run(channelId, targetUserId);
   const res = sql("DELETE FROM bot_channel_users WHERE channel_id = ? AND user_id = ?").run(channelId, targetUserId);
   if (!res.changes) return false;
   clearChannelToolAllows(channelId);
@@ -1243,7 +1250,163 @@ export function removeChannelUser(actorId: string, channelId: string, targetUser
   return true;
 }
 
+export type ChannelTopicMode = "topic" | "read" | "ask";
+export type ChannelTopic = {
+  id: string;
+  channelId: string;
+  title: string;
+  titleAuto: boolean;
+  mode: ChannelTopicMode;
+  createdBy: string;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+function topicTitle(text: string, limit = 80) {
+  return Array.from(text.trim().replace(/\s+/g, " ")).slice(0, limit).join("");
+}
+
+// 首次发现旧版排队入口产生的话题时，冻结当时的群组已读游标。之后两类游标互不推进。
+function syncLegacyTopics(channelId: string) {
+  const missing = sql(`SELECT topic_id FROM bot_channel_messages WHERE channel_id = ? AND topic_id IS NOT NULL
+    EXCEPT SELECT id FROM bot_channel_topics WHERE channel_id = ?`).all(channelId, channelId) as { topic_id: string }[];
+  if (!missing.length) return;
+  transaction(() => {
+    for (const { topic_id: id } of missing) {
+      const m = sql(`SELECT text, author_id, created_at, updated_at FROM bot_channel_messages
+        WHERE channel_id = ? AND topic_id = ? ORDER BY author_kind = 'user' DESC, seq LIMIT 1`)
+        .get(channelId, id) as ChannelMessageRow | undefined;
+      if (!m) continue;
+      const mode = id.startsWith("read_") ? "read" : id.startsWith("ask_") ? "ask" : "topic";
+      sql(`INSERT OR IGNORE INTO bot_channel_topics
+        (id, channel_id, title, title_auto, mode, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, 0, ?, ?, ?, ?)`).run(id, channelId, topicTitle(m.text, 40) || "历史话题", mode,
+          m.author_id, m.created_at, m.updated_at);
+      sql(`INSERT OR IGNORE INTO bot_channel_topic_reads SELECT channel_id, ?, user_id, read_seq
+        FROM bot_channel_users WHERE channel_id = ?`).run(id, channelId);
+    }
+  });
+}
+
+const topicColumns = `id, channel_id AS channelId, title, title_auto AS titleAuto, mode,
+  created_by AS createdBy, archived_at AS archivedAt, created_at AS createdAt, updated_at AS updatedAt`;
+type TopicRow = Omit<ChannelTopic, "titleAuto" | "archivedAt"> & { titleAuto: number; archivedAt: number | null };
+
+function rowToTopic(t: TopicRow): ChannelTopic {
+  return { ...t, titleAuto: !!t.titleAuto, archivedAt: t.archivedAt ?? undefined };
+}
+
+export function listChannelTopics(channelId: string, opts: { includeArchived?: boolean } = {}): ChannelTopic[] {
+  syncLegacyTopics(channelId);
+  const rows = sql(`SELECT ${topicColumns} FROM bot_channel_topics
+    WHERE channel_id = ? AND (? OR archived_at IS NULL) ORDER BY created_at, rowid`)
+    .all(channelId, opts.includeArchived ? 1 : 0) as TopicRow[];
+  return rows.map(rowToTopic);
+}
+
+function topicMember(actorId: string, channelId: string) {
+  const channel = getBotChannel(channelId);
+  if (!channel || !canAccessBotChannel(getUser(actorId), channelId)) throw new Error("无权访问此群组");
+  return channel;
+}
+
+export function requireChannelTopic(actorId: string, channelId: string, topicId: string) {
+  topicMember(actorId, channelId);
+  const lookup = () => sql(`SELECT ${topicColumns} FROM bot_channel_topics WHERE channel_id = ? AND id = ?`)
+    .get(channelId, topicId) as TopicRow | undefined;
+  let row = lookup();
+  if (!row) {
+    syncLegacyTopics(channelId);
+    row = lookup();
+  }
+  if (!row) throw new Error("话题不存在或不属于当前群组");
+  return rowToTopic(row);
+}
+
+export function supportsReadOnlyTopic(cb: BotChannelBot, enabled?: readonly string[]) {
+  const bot = getBot(cb.botId);
+  const agent = getConversation(cb.convKey)?.agent;
+  return !!bot && !bot.archivedAt && !botUnavailableReason(bot, enabled) &&
+    (agent === "claude" || agent === "codex") && botEngineOf(bot) === agent;
+}
+
+export function createChannelTopic(actorId: string, channelId: string,
+  opts: { title?: string; mode?: ChannelTopicMode } = {}, enabled?: readonly string[]): ChannelTopic {
+  const channel = topicMember(actorId, channelId);
+  if (channel.archivedAt) throw new Error("请先恢复群组");
+  const mode = opts.mode ?? "topic";
+  if (!["topic", "read", "ask"].includes(mode)) throw new Error("未知的话题模式");
+  if (mode !== "topic" && !listChannelBots(channelId).some(cb => supportsReadOnlyTopic(cb, enabled))) {
+    throw new Error("只读话题和独立问答目前仅支持 Claude 和 Codex");
+  }
+  const title = topicTitle(opts.title ?? "");
+  const id = mode + "_" + crypto.randomBytes(8).toString("hex");
+  const now = Date.now();
+  sql(`INSERT INTO bot_channel_topics (id, channel_id, title, title_auto, mode, created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, channelId, title || "新话题", title ? 0 : 1, mode, actorId, now, now);
+  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+  return { id, channelId, title: title || "新话题", titleAuto: !title, mode, createdBy: actorId, createdAt: now, updatedAt: now };
+}
+
+export function updateChannelTopic(actorId: string, channelId: string, topicId: string,
+  patch: { title?: string; archived?: boolean }): ChannelTopic {
+  const topic = requireChannelTopic(actorId, channelId, topicId);
+  const title = patch.title === undefined ? topic.title : topicTitle(patch.title);
+  if (!title) throw new Error("话题标题不能为空");
+  const now = Date.now();
+  const archivedAt = patch.archived === undefined ? topic.archivedAt : patch.archived ? now : undefined;
+  const titleAuto = patch.title === undefined && topic.titleAuto;
+  sql(`UPDATE bot_channel_topics SET title = ?, title_auto = ?, archived_at = ?, updated_at = ?
+    WHERE channel_id = ? AND id = ?`).run(title, titleAuto ? 1 : 0, archivedAt ?? null, now, channelId, topicId);
+  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+  return { ...topic, title, titleAuto, archivedAt, updatedAt: now };
+}
+
+function clearTopicTables(channelId: string) {
+  sql("DELETE FROM bot_channel_topic_reads WHERE channel_id = ?").run(channelId);
+  sql("DELETE FROM bot_channel_topics WHERE channel_id = ?").run(channelId);
+}
+
+function retireTopic(channelId: string, topicId: string) {
+  if (!botChannelEvents.emit("retireTopic", channelId, topicId)) {
+    for (const cb of listChannelBots(channelId)) {
+      const key = topicConvKey(cb.convKey, topicId);
+      if (getConversation(key)) deleteConversation(key);
+    }
+  }
+}
+
+export function deleteChannelTopic(actorId: string, channelId: string, topicId: string) {
+  const topic = requireChannelTopic(actorId, channelId, topicId);
+  if (topic.createdBy !== actorId && !canManageBotChannel(getUser(actorId), getBotChannel(channelId)!)) {
+    throw new Error("只有群主或话题创建者可以删除话题");
+  }
+  retireTopic(channelId, topicId);
+  transaction(() => {
+    sql(`WITH messages AS (SELECT id, task_id FROM bot_channel_messages WHERE channel_id = ? AND topic_id = ?)
+      DELETE FROM bot_channel_tasks WHERE channel_id = ? AND
+      (request_msg_id IN (SELECT id FROM messages) OR id IN (SELECT task_id FROM messages))`).run(channelId, topicId, channelId);
+    sql("DELETE FROM bot_channel_messages WHERE channel_id = ? AND topic_id = ?").run(channelId, topicId);
+    sql("DELETE FROM bot_channel_topic_reads WHERE channel_id = ? AND topic_id = ?").run(channelId, topicId);
+    sql("DELETE FROM bot_channel_topics WHERE channel_id = ? AND id = ?").run(channelId, topicId);
+  });
+  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+  return true;
+}
+
+export function markChannelTopicRead(userId: string, channelId: string, topicId: string, seq?: number) {
+  requireChannelTopic(userId, channelId, topicId);
+  const latest = latestChannelSeq(channelId);
+  const target = Math.max(0, Math.min(latest, Math.floor(seq ?? latest)));
+  const row = sql(`INSERT INTO bot_channel_topic_reads VALUES (?, ?, ?, ?)
+    ON CONFLICT(channel_id, topic_id, user_id) DO UPDATE SET read_seq = MAX(read_seq, excluded.read_seq)
+    RETURNING read_seq`).get(channelId, topicId, userId, target) as { read_seq: number };
+  return row.read_seq;
+}
+
 export function markChannelRead(userId: string, channelId: string, seq?: number): number {
+  syncLegacyTopics(channelId);
   const targetSeq = seq ?? latestChannelSeq(channelId);
   sql(
     "UPDATE bot_channel_users SET read_seq = MAX(read_seq, ?) WHERE channel_id = ? AND user_id = ?",
@@ -1251,13 +1414,27 @@ export function markChannelRead(userId: string, channelId: string, seq?: number)
   return targetSeq;
 }
 
+export function channelMessageStats(userId: string, channelId: string) {
+  // 只查询每个游标之后的记录，历史越长也无需逐条读取正文。
+  return sql(`WITH cursors(topic, seen) AS (
+      SELECT NULL, read_seq FROM bot_channel_users WHERE channel_id = ? AND user_id = ?
+      UNION ALL
+      SELECT t.id, COALESCE(r.read_seq, 0) FROM bot_channel_topics t
+      LEFT JOIN bot_channel_topic_reads r ON r.channel_id = t.channel_id AND r.topic_id = t.id AND r.user_id = ?
+      WHERE t.channel_id = ? AND t.archived_at IS NULL
+    )
+    SELECT topic AS topicId,
+      (SELECT created_at FROM bot_channel_messages WHERE channel_id = ? AND topic_id IS topic ORDER BY seq DESC LIMIT 1) AS lastMessageAt,
+      (SELECT COUNT(*) FROM bot_channel_messages WHERE channel_id = ? AND topic_id IS topic AND seq > seen
+        AND status != 'divider' AND NOT (author_kind = 'user' AND author_id = ?)) AS unreadCount
+    FROM cursors`).all(channelId, userId, userId, channelId, channelId, channelId, userId) as
+      { topicId: string | null; lastMessageAt: number | null; unreadCount: number }[];
+}
+
 export function channelUnreadCount(userId: string, channelId: string): number {
-  const membership = getChannelUser(channelId, userId);
-  if (!membership) return 0;
-  const row = sql(
-    "SELECT COUNT(*) AS n FROM bot_channel_messages WHERE channel_id = ? AND seq > ? AND status != 'divider' AND NOT (author_kind = 'user' AND author_id = ?)",
-  ).get(channelId, membership.readSeq, userId) as { n: number } | undefined;
-  return row?.n ?? 0;
+  if (!getChannelUser(channelId, userId)) return 0;
+  syncLegacyTopics(channelId);
+  return channelMessageStats(userId, channelId).reduce((sum, row) => sum + row.unreadCount, 0);
 }
 
 // ---------- 消息时间线 ----------
@@ -1301,25 +1478,16 @@ export function listChannelContext(
 
 export function listChannelMessages(
   channelId: string,
-  opts: { beforeSeq?: number; afterSeq?: number; limit?: number } = {},
+  opts: { beforeSeq?: number; afterSeq?: number; limit?: number; topicId?: string | null } = {},
 ): BotChannelMessage[] {
   const limit = Math.max(1, Math.min(200, opts.limit ?? 80));
-  if (opts.afterSeq !== undefined) {
-    const rows = sql(
-      "SELECT * FROM bot_channel_messages WHERE channel_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-    ).all(channelId, opts.afterSeq, limit) as ChannelMessageRow[];
-    return rows.map(rowToMessage);
-  }
-  if (opts.beforeSeq !== undefined) {
-    const rows = sql(
-      "SELECT * FROM bot_channel_messages WHERE channel_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
-    ).all(channelId, opts.beforeSeq, limit) as ChannelMessageRow[];
-    return rows.reverse().map(rowToMessage);
-  }
-  const rows = sql(
-    "SELECT * FROM bot_channel_messages WHERE channel_id = ? ORDER BY seq DESC LIMIT ?",
-  ).all(channelId, limit) as ChannelMessageRow[];
-  return rows.reverse().map(rowToMessage);
+  const forward = opts.afterSeq !== undefined;
+  const filter = opts.topicId === undefined ? "" : " AND topic_id IS ?";
+  const rows = sql(`SELECT * FROM bot_channel_messages WHERE channel_id = ?${filter}
+    AND seq ${forward ? ">" : "<"} ? ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`)
+    .all(channelId, ...(opts.topicId === undefined ? [] : [opts.topicId]),
+      opts.afterSeq ?? opts.beforeSeq ?? Number.MAX_SAFE_INTEGER, limit) as ChannelMessageRow[];
+  return (forward ? rows : rows.reverse()).map(rowToMessage);
 }
 
 export type AppendChannelMessageInput = {
@@ -1376,6 +1544,11 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     now,
   );
   sql("UPDATE bot_channels SET updated_at = ? WHERE id = ?").run(now, input.channelId);
+  if (input.topicId && input.authorKind === "user") {
+    sql(`UPDATE bot_channel_topics SET title = CASE WHEN title_auto THEN ? ELSE title END,
+      title_auto = 0, updated_at = ? WHERE channel_id = ? AND id = ?`)
+      .run(topicTitle(text, 40) || input.attachments?.[0]?.name?.slice(0, 40) || "附件", now, input.channelId, input.topicId);
+  }
   const msg = getChannelMessage(id)!;
   botChannelEvents.emit("message", input.channelId, msg);
   return msg;
@@ -1714,8 +1887,8 @@ export function updateChannelNotebook(channelId: string, content: string, update
 
 // ---------- 上下文生命周期：新对话 / 压缩 / 清空历史 ----------
 
-function rolloverAllChannelBotSessions(channelId: string): void {
-  for (const key of listChannelBots(channelId).flatMap(cb => memberKeys(cb.convKey))) {
+function rolloverMainChannelSessions(channelId: string): void {
+  for (const { convKey: key } of listChannelBots(channelId)) {
     clearConversationToolAllows(key);
     const conv = getConversation(key);
     if (!conv) continue;
@@ -1755,7 +1928,7 @@ export function resetChannelContext(actorId: string, channelId: string): BotChan
     ).run(divider.seq, now, channelId);
     sql("UPDATE bot_channel_bots SET through_seq = ? WHERE channel_id = ?").run(divider.seq, channelId);
   });
-  rolloverAllChannelBotSessions(channelId);
+  rolloverMainChannelSessions(channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return divider;
 }
@@ -1774,7 +1947,7 @@ export function applyChannelCompaction(channelId: string, summaryText: string, t
       "UPDATE bot_channel_bots SET through_seq = MAX(through_seq, ?), summary_version = 0 WHERE channel_id = ?",
     ).run(throughSeq, channelId);
   });
-  rolloverAllChannelBotSessions(channelId);
+  rolloverMainChannelSessions(channelId);
   appendChannelMessage({
     channelId,
     authorKind: "system",
@@ -1794,7 +1967,9 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
   if (!channel) throw new Error("群组不存在");
   if (!canManageBotChannel(actor, channel)) throw new Error("只有群组创建者可以清空群组历史");
   const now = Date.now();
+  for (const topic of listChannelTopics(channelId, { includeArchived: true })) retireTopic(channelId, topic.id);
   transaction(() => {
+    clearTopicTables(channelId);
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(channelId);
     sql(
@@ -1803,7 +1978,7 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
     sql("UPDATE bot_channel_bots SET through_seq = 0, summary_version = 0 WHERE channel_id = ?").run(channelId);
     sql("UPDATE bot_channel_users SET read_seq = 0 WHERE channel_id = ?").run(channelId);
   });
-  rolloverAllChannelBotSessions(channelId);
+  rolloverMainChannelSessions(channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
 }
 

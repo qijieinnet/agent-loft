@@ -183,3 +183,20 @@ test("applySavedOrder 与 reorderSavedIds 支持「全部」侧栏自定义拖�
   const afterB = reorderSavedIds(["c", "d", "a", "b"], next, "c", "b", true);
   assert.deepEqual(afterB, ["d", "a", "b", "c", "offline_x"]);
 });
+
+test("并行窗口的审批、忙碌和未读归入 Bot，不进入跨服最近与项目", () => {
+  const summary = normalizeServerSummary({
+    conversations: [
+      { key: "main", botId: "b", channel: "web", cwd: "/project" },
+      { key: "t", botId: "b", botRole: "thread", channel: "web", cwd: "/project", activeAt: 12, busy: true, resultAt: 10 },
+    ],
+    personalBots: [{ id: "b", mainConvKey: "main", defaultConvKey: "main", threads: [{ key: "t" }] }],
+    pending: [{ id: "p", convKey: "t", spec: { kind: "approval", title: "执行" } }],
+  });
+  const entries = [{ server: home, summary }];
+  const { bots } = mergeBotsAndChannels(entries);
+  assert.ok(bots[0].busy && bots[0].asking && bots[0].unread);
+  assert.equal(bots[0].latestAt, 12);
+  assert.deepEqual(mergeRecentConversations(entries), []);
+  assert.deepEqual(mergeProjectDirs(entries), []);
+});

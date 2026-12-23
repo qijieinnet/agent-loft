@@ -58,6 +58,26 @@ CREATE TABLE IF NOT EXISTS bot_channel_users (
 );
 CREATE INDEX IF NOT EXISTS bot_channel_users_user ON bot_channel_users (user_id, channel_id);
 
+CREATE TABLE IF NOT EXISTS bot_channel_topics (
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  title_auto INTEGER NOT NULL DEFAULT 1,
+  mode TEXT NOT NULL DEFAULT 'topic',
+  created_by TEXT NOT NULL,
+  archived_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_channel_topics_list ON bot_channel_topics (channel_id, archived_at, created_at);
+CREATE TABLE IF NOT EXISTS bot_channel_topic_reads (
+  channel_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  read_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (channel_id, topic_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS bot_channel_messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,

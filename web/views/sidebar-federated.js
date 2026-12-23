@@ -392,7 +392,8 @@ export function renderFederatedSidebar({
       if (entry.kind === "bot") {
         const { bot, asking, busy, unread, convByKey, askKeys, reads } = entry.item;
         const primaryKey = bot.defaultConvKey;
-        const active = isTargetActive(server, summary, "conv", primaryKey);
+        const active = isTargetActive(server, summary, "conv", primaryKey) ||
+          bot.threads?.some((t) => isTargetActive(server, summary, "conv", t.key));
         const expertInfo = bot.expert ?? {
           id: bot.expertId || bot.agent || "claude",
           engine: bot.agent ?? "claude",

@@ -45,6 +45,11 @@ import {
   listChannelBots,
   listChannelContext,
   markChannelRead,
+  markChannelTopicRead,
+  channelMessageStats,
+  createChannelTopic,
+  requireChannelTopic,
+  supportsReadOnlyTopic,
   updateChannelMessage,
   updateChannelTask,
   type BotChannel,
@@ -138,6 +143,7 @@ type ActiveRun = {
 };
 
 export type DelegatedRunSnapshot = {
+  topicId?: string;
   taskId: string;
   noticeMessageId: string;
   replyId: string;
@@ -158,6 +164,7 @@ export type DelegatedRunSnapshot = {
 type Resume = ChannelContinuation & { waiters: RunWaiter[] };
 
 type QueuedDispatch = {
+  topicId?: string;
   resume?: Resume;
   dependsOn?: string[];
   actorId?: string;
@@ -269,18 +276,18 @@ export function channelSchedule(channelId: string) {
       return run?.channelId === channelId && run.actorId === q.actorId && !run.stopping;
     });
     const blockerIds = mayJump ? blockers.map(([key]) => activeRuns.get(key)!.messageId).sort() : [];
-    return [{ blockerIds, taskId: q.task.id, messageId: q.userMessageId, botId: q.botId, actorId: q.actorId,
+    return [{ topicId: q.topicId, blockerIds, taskId: q.task.id, messageId: q.userMessageId, botId: q.botId, actorId: q.actorId,
       state: "queued", reason: reason === "等待共享资源" ? "等待共享目录或资源" : reason ?? "即将开始", mayJump }];
   });
   const waiting = pendingQueue.flatMap(q => {
     const r = q.resume;
     if (q.channelId !== channelId || !q.task || !r?.userMessageId) return [];
-    return [{ taskId: q.task.id, messageId: r.userMessageId, botId: q.botId, actorId: q.actorId,
+    return [{ topicId: q.topicId, taskId: q.task.id, messageId: r.userMessageId, botId: q.botId, actorId: q.actorId,
       state: "waiting", stopping: false, replyId: r.messageId, canSteer: false }];
   });
   const running = [...activeRuns.values()].flatMap(r => {
     if (r.channelId !== channelId || !r.taskId || !r.userMessageId) return [];
-    return [{ taskId: r.taskId, messageId: r.userMessageId, botId: r.botId, actorId: r.actorId,
+    return [{ topicId: r.topicId, taskId: r.taskId, messageId: r.userMessageId, botId: r.botId, actorId: r.actorId,
       state: "running", stopping: !!r.stopping, replyId: r.messageId,
       canSteer: !!r.inputId && r.inputId === hub.currentInputId(r.convKey) && hub.canSteer(r.convKey) && !r.stopping }];
   });
@@ -308,6 +315,7 @@ export function channelDelegations(channelId: string): DelegatedRunSnapshot[] {
     const supervisor = channel ? resolveSupervisorBot(channel, r) : undefined;
     out.push({
       taskId: r.taskId,
+      topicId: r.topicId,
       noticeMessageId: r.noticeMessageId,
       replyId: r.messageId,
       botId: r.botId,
@@ -536,7 +544,7 @@ export function buildChannelTurnPrompt(params: {
   const recent = listChannelContext(channel.id, { topicId, beforeSeq: upToSeq + 1, limit: DELTA_MAX_MESSAGES });
   const cursor = topicId ? recent.findLast(m => m.topicId === topicId && m.authorKind === "bot"
     && m.authorId === cb.botId && m.status === "completed")?.seq : cb.throughSeq;
-  const sinceSeq = Math.max(cursor ?? 0, channel.resetSeq);
+  const sinceSeq = Math.max(cursor ?? 0, topicId ? 0 : channel.resetSeq);
   const deltaMsgs = recent.filter(
     (m) => m.seq > sinceSeq && m.seq <= upToSeq && m.id !== triggerMsg?.id && m.text.trim().length > 0,
   );
@@ -650,7 +658,7 @@ async function dispatchToChannelBot(params: {
         !getChannelBot(channel.id, botId) || !getConversation(cb.convKey)) return;
     if (actorId && !actorId.startsWith("fs:") && !canAccessBotChannel(getUser(actorId), channel.id)) return;
     if (actorId?.startsWith("fs:") && (!latest.feishuChatId || latest.feishuChatId !== channel.feishuChatId)) return;
-    if (!validOrigin(latest, actorId, approvalOrigin) || (sourceSeq && sourceSeq <= latest.resetSeq)) return;
+    if (!validOrigin(latest, actorId, approvalOrigin) || (!topicId && sourceSeq && sourceSeq <= latest.resetSeq)) return;
     return resourcesFor(latest);
   };
 
@@ -811,6 +819,7 @@ async function dispatchToChannelBot(params: {
   pendingQueue.push({
     resume, dependsOn: params.dependsOn,
     id: queueId,
+    topicId,
     actorId,
     channelId: channel.id,
     botId,
@@ -987,6 +996,7 @@ export async function sendChannelMessage(params: {
   authorNameOverride?: string;
   externalActorId?: string;
   feishuOrigin?: ApprovalOrigin["feishu"];
+  topicId?: string;
   mode?: "queue" | "topic" | "read" | "ask";
 }): Promise<{ userMessage: BotChannelMessage; dispatchedBotIds: string[]; taskIds: string[] }> {
   const { channelId, userId, attachments = [], targetBotIds, replyToId, authorNameOverride } = params;
@@ -1024,17 +1034,24 @@ export async function sendChannelMessage(params: {
   const authorName = authorNameOverride || user?.name || userId;
   const actorId = params.externalActorId ?? userId;
   const reference = replyToId ? getChannelMessage(replyToId) : undefined;
-  const topicId = params.mode && params.mode !== "queue"
-    ? params.mode + "_" + crypto.randomBytes(8).toString("hex")
-    : reference?.topicId;
-  if (reference?.topicId && reference.seq <= channel.resetSeq) throw new Error("话题已经重置，请另开话题");
-  if (topicId?.startsWith("read_") || topicId?.startsWith("ask_")) {
+  const newMode = params.mode && params.mode !== "queue" ? params.mode : undefined;
+  if (params.topicId !== undefined && newMode) throw new Error("不能同时新建和指定话题");
+  if (params.topicId !== undefined && reference && reference.topicId !== params.topicId) {
+    throw new Error("引用消息不在当前话题");
+  }
+  let topicId = newMode ? undefined : params.topicId ?? reference?.topicId;
+  const topic = topicId === undefined ? undefined : requireChannelTopic(userId, channelId, topicId);
+  if (topic?.archivedAt) throw new Error("话题已归档，请先恢复");
+  const enabled = hub.enabledAgents().map(d => d.id);
+  if (newMode === "read" || newMode === "ask" || topicId?.startsWith("read_") || topicId?.startsWith("ask_")) {
     for (const botId of resolved.botIds) {
       const cb = getChannelBot(channelId, botId);
-      const agent = cb && getConversation(cb.convKey)?.agent;
-      if (agent !== "claude" && agent !== "codex") throw new Error("只读话题和独立问答目前仅支持 Claude 和 Codex，请选择支持的 Bot");
+      if (!cb || !supportsReadOnlyTopic(cb, enabled)) {
+        throw new Error("只读话题和独立问答目前仅支持 Claude 和 Codex，请选择支持的 Bot");
+      }
     }
   }
+  if (newMode) topicId = createChannelTopic(userId, channelId, { mode: newMode }, enabled).id;
   // 先判断目标 Bot 是否都需要排队：若当前没有任意一个能立即启动，则标记用户消息为 queued（前端展示「排队中 · 打断并发送 · 撤销」）
   const canStartAnyNow = resolved.botIds.some((botId) => {
     const cb = getChannelBot(channelId, botId);
@@ -1057,7 +1074,8 @@ export async function sendChannelMessage(params: {
     targetBotIds: resolved.botIds,
     status: canStartAnyNow ? "completed" : "queued",
   });
-  markChannelRead(userId, channelId, userMessage.seq);
+  if (topicId) markChannelTopicRead(userId, channelId, topicId, userMessage.seq);
+  else markChannelRead(userId, channelId, userMessage.seq);
 
   const taskIds: string[] = [];
   const isLeadRouting = resolved.reason === "lead" && channelBots.length > 1;
@@ -1536,9 +1554,26 @@ export function canHandleInteraction(userId: string, ix: Interaction): boolean {
     canAccessBotChannel(getUser(userId), grant.run.channelId);
 }
 
-export function channelPendingInteractions(channelId: string, userId: string): Interaction[] {
+export function channelPendingInteractions(channelId: string, userId: string) {
   return interactions.listPending().filter(ix => interactionOwners.get(ix.id)?.run.channelId === channelId &&
-    canHandleInteraction(userId, ix));
+    canHandleInteraction(userId, ix)).map(ix => ({ ...ix, topicId: interactionOwners.get(ix.id)?.run.topicId }));
+}
+
+export function channelTopicStates(channelId: string, userId: string) {
+  const states = new Map<string | null, {
+    busy: boolean; pendingCount: number; unreadCount: number; lastMessageAt?: number | null;
+  }>();
+  const state = (id: string | null) => {
+    if (!states.has(id)) states.set(id, { busy: false, pendingCount: 0, unreadCount: 0 });
+    return states.get(id)!;
+  };
+  state(null);
+  for (const { topicId, ...stats } of channelMessageStats(userId, channelId)) Object.assign(state(topicId), stats);
+  for (const item of [...activeRuns.values(), ...pendingQueue]) {
+    if (item.channelId === channelId) state(item.topicId ?? null).busy = true;
+  }
+  for (const ix of channelPendingInteractions(channelId, userId)) state(ix.topicId ?? null).pendingCount++;
+  return states;
 }
 
 /** 压缩群组上下文：提炼近期消息要点写入群组摘要并滚存所有成员 Bot 会话 */
@@ -2033,8 +2068,10 @@ function onHubEvent(env: EventEnvelope): void {
     let run = activeRuns.get(env.key);
     if (!run) {
       const bot = getBot(botId);
+      const topicId = env.key.split(":topic:")[1];
       const placeholder = appendChannelMessage({
         channelId,
+        topicId,
         authorKind: "bot",
         authorId: botId,
         authorName: bot?.name || botId,
@@ -2046,6 +2083,7 @@ function onHubEvent(env: EventEnvelope): void {
       const now = Date.now();
       run = {
         channelId,
+        topicId,
         botId,
         convKey: env.key,
         messageId: placeholder.id,
@@ -2199,6 +2237,15 @@ function onInteraction(ix: Interaction): void {
   publishSchedule(conv.botChannelId);
 }
 
+export function stopChannelTopicRuns(channelId: string, topicId: string) {
+  for (const cb of listChannelBots(channelId)) {
+    const key = topicConvKey(cb.convKey, topicId);
+    if (!getConversation(key) && !activeRuns.has(key) && !pendingQueue.some(q => q.convKey === key)) continue;
+    interactions.cancelAll(key, "话题已删除");
+    retireSession(key, () => deleteConversation(key));
+  }
+}
+
 function retireSession(key: string, remove: () => void): void {
   for (const item of pendingQueue.filter(q => q.convKey === key)) {
     if (!pendingQueue.includes(item)) continue;
@@ -2209,7 +2256,7 @@ function retireSession(key: string, remove: () => void): void {
   const cleanup = () => {
     lastCompletedMsgByConv.delete(key);
     void hub.drop(key, "群组或成员已移除");
-    if (!run || !getChannelBot(run.channelId, run.botId)) remove();
+    if (!run || run.topicId || !getChannelBot(run.channelId, run.botId)) remove();
   };
   if (!run) return cleanup();
   // 保留底层会话直到引擎终态回调完成。先清理会使迟到事件找不到会话并留下目录锁。
@@ -2334,6 +2381,7 @@ export function startBotChannelOrchestrator(): void {
   hub.on("channelFollowUp", channelFollowUp);
   botChannelEvents.on("changed", pumpQueue);
   botChannelEvents.on("retire", retireSession);
+  botChannelEvents.on("retireTopic", stopChannelTopicRuns);
   interactions.channelScope = channelApprovalScope;
   interactions.prependListener("created", bindInteraction);
   interactions.on("created", onInteraction);
@@ -2349,6 +2397,7 @@ export function stopBotChannelOrchestrator(): void {
   hub.off("channelFollowUp", channelFollowUp);
   botChannelEvents.off("changed", pumpQueue);
   botChannelEvents.off("retire", retireSession);
+  botChannelEvents.off("retireTopic", stopChannelTopicRuns);
   interactions.channelScope = undefined;
   interactions.off("created", bindInteraction);
   interactionOwners.clear();

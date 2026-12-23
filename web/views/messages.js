@@ -93,13 +93,14 @@ function visibleBotConvKeys() {
     if (pb.mainConvKey) keys.add(pb.mainConvKey);
     if (pb.sharedConvKey) keys.add(pb.sharedConvKey);
     if (pb.dmConvKey) keys.add(pb.dmConvKey);
+    for (const t of pb.threads ?? []) keys.add(t.key);
   }
   return keys;
 }
 
 /** 是否是用户侧栏可见的常规会话（含普通 Web/IM 会话和未归档 Bot 主聊/共享/私聊；排除协助、分析、群组底层及已归档 Bot） */
 export function isUserFacingConversation(c, botKeys = visibleBotConvKeys()) {
-  if (!c || c.hidden) return false;
+  if (!c || c.hidden || c.botThreadArchivedAt) return false;
   if (c.botId) {
     if (INTERNAL_BOT_ROLES.has(c.botRole)) return false;
     return botKeys.has(c.key);

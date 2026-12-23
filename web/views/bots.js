@@ -4,12 +4,14 @@ import { checkList, machineTools } from "../lib/tool-picker.js";
 import { changeWeixinBinding } from "../lib/weixin-binding.js";
 import { conversationDraftKey } from "../lib/drafts.js";
 import { fill, h, icon, ICON, toast } from "../lib/dom.js";
-import { closeMenu, confirmDialog, modal, showMenu } from "../lib/overlay.js";
+import { closeMenu, confirmDialog, modal, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 import { relTime } from "../lib/time.js";
 import { S, ui } from "../state.js";
 import { changeCwd } from "./conv-actions.js";
 import { draftIndicator } from "./drafts.js";
 import { expertIcon } from "./experts.js";
+import { discardConversationDraft } from "./composer.js";
+import { createSessionTabs, sessionStatus } from "./session-tabs.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
 import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
@@ -358,7 +360,138 @@ export function findPersonalBotByConv(key) {
   if (!key) return null;
   const c = S.convs.get(key);
   if (c?.botId) return findPersonalBot(c.botId);
-  return (S.personalBots ?? []).find((b) => b.mainConvKey === key || b.sharedConvKey === key || b.dmConvKey === key) ?? null;
+  return (S.personalBots ?? []).find((b) => botKeys(b).includes(key)) ?? null;
+}
+
+function botKeys(bot) {
+  return [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey, ...(bot.threads ?? []).map((t) => t.key)].filter(Boolean);
+}
+
+// 本地操作和其他设备的 WS 刷新走同一条路径，优先切到右邻，其次左邻。
+function applyBots(bots) {
+  const current = !S.view && S.convs.get(S.current);
+  const previous = current?.botRole === "thread" && findPersonalBot(current.botId);
+  S.personalBots = bots;
+  if (previous) {
+    const next = findPersonalBot(previous.id);
+    const index = previous.threads?.findIndex((t) => t.key === current.key) ?? -1;
+    if (index >= 0 && next && !next.threads?.some((t) => t.key === current.key)) {
+      const adjacent = next.threads?.[index] ?? next.threads?.[index - 1];
+      void openConversation(adjacent?.key ?? next.defaultConvKey);
+    }
+  }
+  scheduleSidebar();
+  document.dispatchEvent(new Event("aim:bots"));
+}
+
+const threadsPath = (bot) => `/api/bots/${encodeURIComponent(bot.id)}/threads`;
+let botsRequest = 0;
+let probe;
+let sessionBar;
+
+async function changeThread(bot, method, key, body) {
+  const path = threadsPath(bot) + (key ? "/" + encodeURIComponent(key) : "");
+  const origin = S.current;
+  try {
+    const data = await api(path, { method, body });
+    if (!findPersonalBot(bot.id)) return;
+    if (data.info) S.convs.set(data.key, data.info);
+    applyBots(S.personalBots.map((b) => b.id === bot.id ? data.bot : b));
+    if (method === "DELETE") {
+      S.convs.delete(key);
+      S.resultReads.delete(key);
+      discardConversationDraft(key);
+    }
+    if ((method === "POST" || body?.archived === false) && !S.view && S.current === origin) {
+      const opened = openConversation(data.key);
+      ui.input?.focus({ preventScroll: true });
+      await opened;
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function removeThread(bot, thread) {
+  const confirmed = await confirmDialog({
+    title: "删除窗口？", sub: thread.title,
+    message: thread.worktree ? "将删除对话、附件和隔离工作树。未合并的分支会保留。" : "将删除对话和附件，无法从历史恢复。",
+    confirmText: "删除", danger: true,
+  });
+  if (confirmed) await changeThread(bot, "DELETE", thread.key);
+}
+
+async function showThreadHistory(bot, anchor) {
+  if (ui.menu?.anchor === anchor) return closeMenu();
+  const pop = showPopover(anchor, { place: "below" });
+  pop.classList.add("session-history-pop");
+  fill(pop, h("div", { class: "pop-head" }, "正在加载…"));
+  placePopover(pop, anchor);
+  try {
+    const { threads } = await api(threadsPath(bot) + "?archived=1");
+    if (!pop.isConnected) return;
+    fill(pop, h("div", { class: "pop-head" }, threads.length ? "已归档" : "暂无历史窗口"),
+      threads.reverse().map((t) => h("div", { class: "session-history-row" },
+        h("button", { title: `恢复 ${t.title}`, onclick: () => {
+          closeMenu();
+          void changeThread(bot, "PATCH", t.key, { archived: false });
+        } }, sessionStatus(t), h("span", { class: "session-label" }, t.title), t.worktree && icon("fork")),
+        h("button", { title: "删除窗口", "aria-label": `删除 ${t.title}`, onclick: () => {
+          closeMenu();
+          void removeThread(bot, t);
+        } }, icon("trash")),
+      )));
+    placePopover(pop, anchor);
+  } catch (err) {
+    if (pop.isConnected) { closeMenu(); toast(err.message); }
+  }
+}
+
+/** 顶栏与侧栏共用实时会话/审批快照，后台窗口不必重新请求 Bot 详情。 */
+export function botSessionTabs() {
+  const c = !S.view && S.convs.get(S.current);
+  if (!c?.botId || ["analysis", "delegation", "channel"].includes(c.botRole)) return null;
+  const bot = findPersonalBot(c.botId);
+  if (!bot) return null;
+  sessionBar ??= createSessionTabs();
+  // 标签和状态直接来自 bootstrap。Git 探测异步进行，不阻塞普通窗口的创建。
+  if (S.user?.files && bot.cwd && (probe?.cwd !== bot.cwd || probe.expires < Date.now())) {
+    const entry = { cwd: bot.cwd, expires: Date.now() + 60000 };
+    probe = entry;
+    api(`/api/dirs/git?path=${encodeURIComponent(bot.cwd)}`).then((result) => {
+      entry.eligible = result.eligible;
+      if (entry === probe) botSessionTabs();
+    }).catch(() => {});
+  }
+  const pending = new Set([...S.pending.values()].filter((i) => !i.settled).map((i) => i.convKey));
+  const tab = (id, title, summary) => {
+    const info = S.convs.get(id);
+    return {
+      id, title: title ?? info?.title ?? summary?.title, fixed: !summary,
+      busy: info?.busy ?? summary?.busy, pending: pending.has(id) || (!info && !!summary?.pending),
+      unread: info ? (info.resultAt ?? 0) > (S.resultReads.get(id) ?? 0) : summary?.unread,
+      branch: (info ?? summary)?.worktree?.branch,
+    };
+  };
+  const fixed = bot.sharedConvKey
+    ? [tab(bot.sharedConvKey, "共享"), tab(bot.mainConvKey || bot.dmConvKey || "dm", "私聊")]
+    : [tab(bot.mainConvKey ?? bot.defaultConvKey, "主会话")];
+  const threads = (bot.threads ?? []).map((t) => tab(t.key, null, t));
+  const create = (worktree = false) => changeThread(bot, "POST", null, { worktree });
+  sessionBar.update({
+    tabs: [...fixed, ...threads], activeId: c.key,
+    onSelect: (key) => key === "dm" ? openSharedBotDm(bot) : openConversation(key),
+    onCreate: create,
+    onCreateMenu: S.user?.files && probe?.cwd === bot.cwd && probe?.eligible ? (anchor) => showMenu(anchor, [
+      { label: "新建并行窗口", onclick: () => create() },
+      { label: "新建隔离分支窗口（Worktree）", onclick: () => create(true) },
+    ]) : null,
+    onClose: (key) => changeThread(bot, "PATCH", key, { archived: true }),
+    onRename: (key, title) => changeThread(bot, "PATCH", key, { title }),
+    onDelete: (key) => removeThread(bot, S.convs.get(key) ?? bot.threads.find((t) => t.key === key)),
+    onHistory: bot.archivedThreadCount ? (anchor) => showThreadHistory(bot, anchor) : null,
+  });
+  return sessionBar.el;
 }
 
 export function isBotDrawerOpen() {
@@ -368,14 +501,14 @@ export function isBotDrawerOpen() {
 /** 从服务端刷新当前用户的个人与共享 Bot 列表 */
 export async function reloadPersonalBots() {
   try {
+    const request = ++botsRequest;
     const data = await api("/api/bots");
-    S.personalBots = data.bots ?? [];
-    scheduleSidebar();
+    if (request !== botsRequest) return;
+    applyBots(data.bots ?? []);
     if (D.open && D.botId) {
       if (findPersonalBot(D.botId)) void loadDetail(D.botId, true);
       else closeBotDrawer();
     }
-    document.dispatchEvent(new Event("aim:bots"));
   } catch {
     // 断线时忽略，重连后 bootstrap 会同步
   }
@@ -433,8 +566,8 @@ export async function rolloverBotConv(bot, convKey, { confirm = true } = {}) {
 
 export function renderBotSidebarSection({ status, groupAttrs, renderItems, channelItems, channelStatus, onCreateChannel }) {
   const list = S.personalBots ?? [];
-  const allKeys = list.flatMap((b) => [b.mainConvKey, b.sharedConvKey, b.dmConvKey].filter(Boolean));
-  const foldedDot = sectionFolded ? ((status && status(allKeys)) || channelStatus) : null;
+  const allKeys = list.flatMap(botKeys);
+  const foldedDot = sectionFolded ? ((status && status(allKeys, null, true)) || channelStatus) : null;
   const addBtn = h(
     "button",
     {
@@ -488,10 +621,10 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
   for (const bot of list) {
     const rows = [];
     items.set(`bot:${bot.id}`, rows);
-    const keys = [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey].filter(Boolean);
+    const keys = botKeys(bot);
     const isPrimaryActive = !S.view && !ui.settings && S.current === bot.defaultConvKey;
     const isAnyActive = !S.view && !ui.settings && keys.includes(S.current);
-    const active = bot.isShared ? isPrimaryActive : isAnyActive;
+    const active = bot.isShared ? isPrimaryActive || (isAnyActive && S.convs.get(S.current)?.botRole === "thread") : isAnyActive;
     const activeConv = S.convs.get(bot.defaultConvKey);
     const tip = [
       bot.name,
@@ -525,7 +658,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
         h("span", { class: "expert-mark", title: `智能体：${expertInfo.name || bot.agent || ""}` }, expertIcon(expertInfo, "expert-mark-icon")),
         bot.openRequestCount > 0 ? h("span", { class: "bot-badge-count", title: `${bot.openRequestCount} 条待处理请求` }, String(bot.openRequestCount)) : null,
         bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
-        status ? status(bot.isShared ? [bot.defaultConvKey] : keys, activeConv) : null,
+        status ? status(keys, activeConv, true) : null,
       ),
     );
 

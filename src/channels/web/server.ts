@@ -508,22 +508,12 @@ export function plainPreview(text: string, max = 40): string {
  */
 export function resolveNoticeTarget(key: string): { key: string; url: string; channelId?: string } {
   const conv = getConversation(key);
-  if (conv?.botRole === "channel" && conv.botChannelId) {
-    return {
-      key: `channel/${conv.botChannelId}`,
-      url: `/#channel/${encodeURIComponent(conv.botChannelId)}`,
-      channelId: conv.botChannelId,
-    };
-  }
-  if (key.startsWith("channel/")) {
-    const channelId = key.slice("channel/".length);
-    if (channelId) {
-      return {
-        key: `channel/${channelId}`,
-        url: `/#channel/${encodeURIComponent(channelId)}`,
-        channelId,
-      };
-    }
+  const [channelId, topicId] = conv?.botRole === "channel" && conv.botChannelId
+    ? [conv.botChannelId, key.split(":topic:")[1]]
+    : key.startsWith("channel/") ? key.split("/").slice(1) : [];
+  if (channelId) {
+    const path = topicId ? [channelId, topicId] : [channelId];
+    return { key: "channel/" + path.join("/"), url: "/#channel/" + path.map(encodeURIComponent).join("/"), channelId };
   }
   return { key, url: `/#${encodeURIComponent(key)}` };
 }

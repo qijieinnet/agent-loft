@@ -1,6 +1,6 @@
 export const NEW_DRAFT = "new";
 export const conversationDraftKey = (key) => `conv:${key}`;
-export const channelDraftKey = (id) => `channel:${id}`;
+export const channelDraftKey = (id, topicId) => topicId ? `channel:${id}:topic:${topicId}` : `channel:${id}`;
 
 const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 50;
@@ -189,6 +189,13 @@ export function createDraftStore({
     if (before) onPresenceChange(key);
   }
 
+  function clearChannel(id) {
+    const root = channelDraftKey(id);
+    for (const key of new Set([...records.keys(), ...uploads.keys()])) {
+      if (key === root || key.startsWith(root + ":topic:")) clear(key);
+    }
+  }
+
   function move(from, to) {
     if (from === to || !hasDraft(from)) return;
     const hadTarget = hasDraft(to);
@@ -227,5 +234,5 @@ export function createDraftStore({
     uploads.clear();
   }
 
-  return { get, save, clear, move, getUploads, setUploads, hasDraft, draftPreview, flush, releaseUploads };
+  return { get, save, clear, clearChannel, move, getUploads, setUploads, hasDraft, draftPreview, flush, releaseUploads };
 }

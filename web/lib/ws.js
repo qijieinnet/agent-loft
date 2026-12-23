@@ -14,13 +14,14 @@ import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
 import { reloadExperts } from "../views/experts.js";
 import { reloadPersonalBots } from "../views/bots.js";
-import { currentChannelSummary, hasActiveChannelInput, onChannelWsEvent, resubscribeActiveChannel, scheduleReconcileStreaming } from "../views/channels.js";
+import { currentChannelTopicId, currentChannelSummary, hasActiveChannelInput, onChannelWsEvent, resubscribeActiveChannel, scheduleReconcileStreaming } from "../views/channels.js";
 
 function activeViewingKey() {
   if (ui.settings) return "";
   if (S.view === "channel") {
     const chId = currentChannelSummary()?.id;
-    return chId ? `channel/${chId}` : "";
+    const topicId = currentChannelTopicId();
+    return chId ? `channel/${chId}` + (topicId ? "/" + topicId : "") : "";
   }
   return S.view ? "" : (S.current ?? "");
 }

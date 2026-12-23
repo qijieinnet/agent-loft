@@ -19,6 +19,8 @@ import { purgeBotMemory } from "./memory.js";
 import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin, validateToolSelection, type Engine, type ExpertTools } from "./experts.js";
 import {
   agentBinding,
+  BOT_THREAD_DEFAULT_TITLE,
+  deleteConversation,
   ensureConversation,
   flushStore,
   listConversations,
@@ -29,7 +31,8 @@ import {
 } from "./store.js";
 import { listBotTasks, PUSH_CHANNELS, type PushChannel, type Task } from "./tasks.js";
 import { formatDateTime, serverTimeZone } from "./task-schedule.js";
-import { getUser, isAdmin, listUsers, type User } from "./users.js";
+import { createWorktree, probeWorktree, removeWorktree } from "./worktree.js";
+import { canUseFiles, getUser, isAdmin, listUsers, type User } from "./users.js";
 import { canAccessChannelConv, purgeBotFromAllChannels } from "./bot-channels.js";
 
 export type QuietHours = {
@@ -151,7 +154,7 @@ export const DEFAULT_AUTOMATION: BotAutomationConfig = {
 };
 
 export const botEvents = new EventEmitter<{
-  changed: [userIds: string[], botId?: string];
+  changed: [userIds: string[], botId?: string, source?: "thread"];
   notebookChanged: [botId: string, userIds: string[]];
 }>();
 
@@ -459,6 +462,7 @@ export function findBotByConvKey(convKey: string): Bot | undefined {
 /** 严格校验用户对 Bot 关联会话的访问权限（不走 adminVisible 回退） */
 export function canAccessBotConv(user: User, conv: Conversation): boolean {
   if (!conv.botId) return false;
+  if (conv.botRole === "thread") return conv.owner === user.id;
   if (accountBoundEngine(conv.agent)) return conv.owner === user.id;
   const bot = getBot(conv.botId);
   if (!bot) return conv.owner === user.id;
@@ -476,16 +480,110 @@ export function canAccessBotConv(user: User, conv: Conversation): boolean {
   return conv.owner === user.id;
 }
 
-export function botConvKeysForUser(bot: Bot, membership: BotMember): string[] {
+export function listBotThreads(botId: string, userId: string, opts: { includeArchived?: boolean } = {}): Conversation[] {
+  if (!isBotMember(botId, userId)) return [];
+  return listConversations()
+    .filter((c) => c.botId === botId && c.botRole === "thread" && c.owner === userId && !c.hidden &&
+      (opts.includeArchived || c.botThreadArchivedAt === undefined))
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function ownThread(botId: string, userId: string, key: string): Conversation {
+  const conv = getConversation(key);
+  if (!getBotForUser(userId, botId) || !conv || conv.hidden || conv.botId !== botId || conv.botRole !== "thread" || conv.owner !== userId) {
+    throw new Error("找不到这个并行窗口");
+  }
+  return conv;
+}
+
+export async function createBotThread(
+  botId: string, userId: string,
+  opts: { title?: string; cwd?: string; worktree?: boolean; baseBranch?: string } = {},
+): Promise<Conversation> {
+  const found = getBotForUser(userId, botId);
+  const main = found && getConversation(found.bot.mainConvKey);
+  if (!main) throw new Error("找不到这个 Bot 或主会话");
+  const title = opts.title?.trim().slice(0, 80);
+  const cwd = opts.cwd?.trim() ? resolveWorkspacePath(opts.cwd.trim()) : main.cwd;
+  if (!cwd) throw new Error("工作目录无效或不在工作区范围内");
+  let worktree: Conversation["worktree"];
+  if (opts.worktree) {
+    if (!canUseFiles(getUser(userId))) throw new Error("没有使用隔离工作树的权限");
+    const probe = await probeWorktree(cwd);
+    if (!probe.eligible) throw new Error(probe.reason ?? "当前目录无法创建隔离工作树");
+    worktree = (await createWorktree(cwd, { baseBranch: opts.baseBranch })).worktree;
+    // Git 命令运行期间成员可能被移除，不能留下无主工作树。
+    if (!getBotForUser(userId, botId) || !canUseFiles(getUser(userId))) {
+      await removeWorktree(worktree, { deleteBranch: true });
+      throw new Error("已失去 Bot 或隔离工作树访问权限");
+    }
+  }
+  const key = `web:bot-th-${crypto.randomBytes(6).toString("hex")}`;
+  const conv = ensureConversation({
+    key, channel: "web", channelId: "web", owner: userId, botId, botRole: "thread",
+    agent: main.agent, expert: main.expert, cwd: worktree?.root ?? cwd, worktree,
+    title: title || BOT_THREAD_DEFAULT_TITLE,
+  });
+  updateConversation(key, { titleAuto: !title });
+  flushStore();
+  botEvents.emit("changed", [userId], botId, "thread");
+  return conv;
+}
+
+export function updateBotThread(
+  botId: string, userId: string, convKey: string, patch: { title?: string; archived?: boolean },
+): Conversation {
+  const conv = ownThread(botId, userId, convKey);
+  const changes: Partial<Conversation> = {};
+  if (patch.title !== undefined) {
+    const title = patch.title.trim().slice(0, 80);
+    if (!title) throw new Error("窗口标题不能为空");
+    changes.title = title;
+    changes.titleAuto = false;
+  }
+  if (patch.archived !== undefined) {
+    changes.botThreadArchivedAt = patch.archived ? conv.botThreadArchivedAt ?? Date.now() : undefined;
+    if (!patch.archived) {
+      // 归档期间可能换过引擎，恢复时重新对齐，保留窗口目录与工作树。
+      const main = getConversation(getBot(botId)!.mainConvKey);
+      if (main) Object.assign(changes, { agent: main.agent, expert: main.expert });
+    }
+  }
+  updateConversation(convKey, changes);
+  flushStore();
+  botEvents.emit("changed", [userId], botId, "thread");
+  return conv;
+}
+
+export async function deleteBotThread(botId: string, userId: string, convKey: string): Promise<void> {
+  // 延迟加载，避免 Hub 初始化时循环依赖。
+  const [{ hub }, { purgeConversationData }, { deleteConversationFiles }, { clearScheduled }] = await Promise.all([
+    import("./hub.js"), import("./personal.js"), import("./library.js"), import("./scheduled.js"),
+  ]);
+  const conv = ownThread(botId, userId, convKey);
+  if (conv.worktree && !canUseFiles(getUser(userId))) throw new Error("没有清理隔离工作树的权限");
+  await hub.drop(convKey, "并行窗口已删除");
+  // 与普通会话的 remove 模式一致。拒绝丢弃未提交改动，保留未合并分支。
+  if (conv.worktree) await removeWorktree(conv.worktree, { force: false, deleteBranch: true });
+  purgeConversationData(conv);
+  deleteConversationFiles(convKey);
+  clearScheduled(convKey);
+  deleteConversation(convKey);
+  botEvents.emit("changed", [userId], botId, "thread");
+}
+
+export function botConvKeysForUser(bot: Bot, membership: BotMember, threads = listBotThreads(bot.id, membership.userId)): string[] {
   const keys = new Set<string>();
   if (membership.role === "owner") keys.add(bot.mainConvKey);
   if (bot.sharedConvKey) keys.add(bot.sharedConvKey);
   if (membership.dmConvKey) keys.add(membership.dmConvKey);
+  for (const thread of threads) {
+    if (thread.botId === bot.id && thread.owner === membership.userId && !thread.botThreadArchivedAt) keys.add(thread.key);
+  }
   return [...keys];
 }
 
-export function tasksOfBotForUser(bot: Bot, membership: BotMember, userId: string): Task[] {
-  const keys = botConvKeysForUser(bot, membership);
+export function tasksOfBotForUser(bot: Bot, membership: BotMember, userId: string, keys = botConvKeysForUser(bot, membership)): Task[] {
   const all = listBotTasks(bot.id, keys);
   // 共享 Bot 下：成员可以看到 owner 建在共享对话 / Bot 上的例行任务，以及自己建的任务
   return all.filter((t) => t.owner === userId || (!!bot.sharedConvKey && t.owner === bot.owner && (t.botId === bot.id || t.target.key === bot.sharedConvKey)));
@@ -801,7 +899,9 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     };
     if (nextEngine) {
       for (const conv of listConversations()) {
-        if (conv.botId === bot.id && conv.botRole === "channel") {
+        if (conv.botId !== bot.id) continue;
+        const activeThread = conv.botRole === "thread" && !conv.botThreadArchivedAt && !conv.hidden;
+        if (conv.botRole === "channel" || activeThread) {
           updateConversation(conv.key, { agent: nextEngine, expert: nextCustomExpert });
         }
       }
@@ -1143,7 +1243,9 @@ export function botPromptBlock(
           ? "- 这是后台事件触发的自动分析会话。只基于给定事实与安全只读手段排查，给出清晰结论和排查建议；未获用户明确授权前不要修改系统。"
           : conv.botRole === "delegation"
             ? delegationIntro
-            : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
+            : conv.botRole === "thread"
+              ? "- 这是仅当前用户可见的独立并行窗口。短期对话上下文独立，工作状态本与同一 Bot 的其他窗口共享。可用 `bot_read_notebook` 和 `bot_update_notebook` 维护状态本。"
+              : "- 这是你的长期固定对话。你可以用 `bot_read_notebook` 和 `bot_update_notebook` 维护自己的工作状态本（跟踪待办、上次巡检结论与未闭环事项）。",
     ...(conv.botRole === "delegation"
       ? [`- 当前服务端时间：${formatDateTime(grant?.approvedAt ?? Date.now())}（${serverTimeZone()}），涉及「今天 / 本月 / 近期 / 历史区间」等时间判断一律以此为准。`]
       : []),

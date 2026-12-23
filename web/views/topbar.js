@@ -15,8 +15,8 @@ import { capOfAccess, defaultPermissionFor, minPermission, permissionsUpTo, PERM
 import { canSeeChanges, syncWorkspace, toggleWorkspace, workspaceButtons, workspaceStats } from "./workspace-entry.js";
 import { syncCall } from "./voice-call.js";
 import { openConversationTerminal } from "./layout.js";
-import { botMenuItems, findPersonalBot, renderBotAvatar, rolloverBotConv, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
-import { renderChannelTopActions, renderChannelTopbar } from "./channels.js";
+import { botSessionTabs, botMenuItems, findPersonalBot, renderBotAvatar, rolloverBotConv, syncBotDrawer, syncBotRolloverHint } from "./bots.js";
+import { channelSessionTabs, renderChannelTopActions, renderChannelTopbar } from "./channels.js";
 
 // ---------- 顶栏 ----------
 
@@ -38,7 +38,7 @@ export function renderTopbar() {
         : viewTitle
           ? h("span", { class: "conv-name" }, viewTitle)
           : c
-            ? h("span", { class: "conv-name", title: convTitle(c) }, convTitle(c))
+            ? h("span", { class: "conv-name", title: convTitle(c) }, c.botRole === "thread" ? findPersonalBot(c.botId)?.name ?? convTitle(c) : convTitle(c))
             : null,
       viewTitle ? renderStageServerTabs(S.view) : null,
     ),
@@ -48,10 +48,11 @@ export function renderTopbar() {
       : showExpert || showMore
         ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
             showExpert ? expertAvatarButton(c) : null,
-            showExpert && !c.botId ? workspaceButtons() : null,
+            showExpert && (!c.botId || c.botRole === "thread") ? workspaceButtons() : null,
             showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
           )
         : null,
+    isChannel ? channelSessionTabs() : botSessionTabs(),
   );
   renderContext();
   syncDesktopMenu();
@@ -228,7 +229,7 @@ function topMenuItems() {
     const c = S.convs.get(S.current);
     const botActions = c?.botId ? botMenuItems(c, { inTopbar: true }) : [];
     if (botActions.length) items.push(...botActions, "sep");
-    if (!c?.botId && S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
+    if ((!c?.botId || c.botRole === "thread") && S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
     if (c?.cwd && !c.hidden && S.remote?.terminal?.allowed) {
       items.push({ id: "terminal", label: "打开终端", icon: "terminal", onclick: () => void openConversationTerminal(c.key, c.cwd) });
     }
