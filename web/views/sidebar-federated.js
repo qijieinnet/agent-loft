@@ -23,6 +23,8 @@ import {
   mergeProjectDirs,
   mergeRecentConversations,
   normalizeServerSummary,
+  pickBotEntryConvKey,
+  pickChannelEntryTopicId,
   reorderSavedIds,
 } from "../lib/shell-federation.js";
 import { baseName } from "./topbar.js";
@@ -249,13 +251,13 @@ export function renderFederatedSidebar({
     }
   };
 
-  const openChannelOn = (server, channelId) => {
+  const openChannelOn = (server, channelId, topicId = null) => {
     closeSide();
     if (server.id === HOME) {
       switchStage(HOME);
-      void openLocalChannel(channelId);
+      void openLocalChannel(channelId, topicId);
     } else {
-      switchStage(server.id, { kind: "channel", channelId });
+      switchStage(server.id, { kind: "channel", channelId, ...(topicId ? { topicId } : {}) });
     }
   };
 
@@ -434,6 +436,12 @@ export function renderFederatedSidebar({
               );
             })()
           : null;
+        const activeTarget = activeStageServer() === server.id ? summary?.activeTarget : null;
+        const entryKey = pickBotEntryConvKey(bot, {
+          convs: convByKey,
+          askKeys,
+          currentKey: activeTarget?.kind === "conv" ? activeTarget.key : null,
+        });
         nodes.push(
           h(
             "div",
@@ -446,7 +454,7 @@ export function renderFederatedSidebar({
               {
                 class: `conv-item sub bot-conv-item${active ? " active" : ""}`,
                 title: `${bot.name} · ${server.name}${bot.description ? `\n${bot.description}` : ""}`,
-                onclick: () => primaryKey && openConvOn(server, primaryKey),
+                onclick: () => entryKey && openConvOn(server, entryKey),
               },
               renderBotAvatar(bot, "side"),
               h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),
@@ -461,6 +469,11 @@ export function renderFederatedSidebar({
       } else {
         const { channel: ch } = entry.item;
         const active = isTargetActive(server, summary, "channel", ch.id);
+        const activeTarget = activeStageServer() === server.id ? summary?.activeTarget : null;
+        const entryTopicId = pickChannelEntryTopicId(ch, {
+          currentChannelId: activeTarget?.kind === "channel" ? activeTarget.channelId : null,
+          currentTopicId: activeTarget?.kind === "channel" ? (activeTarget.topicId ?? null) : null,
+        });
         nodes.push(
           h(
             "div",
@@ -474,7 +487,7 @@ export function renderFederatedSidebar({
                 class: `conv-item sub ch-side-item${active ? " active" : ""}`,
                 "data-channel-id": ch.id,
                 title: `#${ch.name} · ${server.name}${ch.title ? `\n${ch.title}` : ""}`,
-                onclick: () => openChannelOn(server, ch.id),
+                onclick: () => openChannelOn(server, ch.id, entryTopicId),
               },
               renderChannelBadge(ch, "side"),
               h("span", { class: "title" }, ch.name, ch.title ? h("span", { class: "bot-item-desc" }, ch.title) : null),

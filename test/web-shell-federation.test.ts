@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error 前端模块没有类型声明
-import { applySavedOrder, createFederation, latestLandingTargetOfSummary, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, pickLatestFederatedTarget, reorderSavedIds } from "../web/lib/shell-federation.js";
+import { applySavedOrder, createFederation, latestLandingTargetOfSummary, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, pickBotEntryConvKey, pickChannelEntryTopicId, pickLatestFederatedTarget, reorderSavedIds } from "../web/lib/shell-federation.js";
 
 const home = { id: "home", name: "Mac mini", icon: "🖥️" };
 const nas = { id: "nas1", name: "NAS", icon: "🗄️" };
@@ -390,4 +390,126 @@ test("createFederation.waitForFresh 在远端全部返回后立即结束，并�
   assert.equal(fed.getState("fast").stale, false);
   assert.equal(fed.getState("fast").summary.conversations[0].key, "f1");
   assert.notEqual(fed.getState("slow").status, "ready");
+});
+
+test("pickBotEntryConvKey 打开多窗口 Bot 时优先待处理/运行中/最后活跃窗口，已在该 Bot 内则保持当前窗口", () => {
+  const bot = {
+    id: "b1",
+    defaultConvKey: "bot:main",
+    threads: [
+      { key: "bot:t1", activeAt: 200, createdAt: 100, busy: false, pending: 0 },
+      { key: "bot:t2", activeAt: 400, createdAt: 300, busy: false, pending: 0 },
+    ],
+  };
+  const convs = new Map([
+    ["bot:main", { key: "bot:main", activeAt: 150, busy: false }],
+    ["bot:t1", { key: "bot:t1", activeAt: 200, busy: false }],
+    ["bot:t2", { key: "bot:t2", activeAt: 400, busy: false }],
+  ]);
+
+  // 全部空闲：打开最后活跃的任务窗口 t2
+  assert.equal(pickBotEntryConvKey(bot, { convs }), "bot:t2");
+
+  // t1 正在进行：优先打开 t1
+  convs.set("bot:t1", { key: "bot:t1", activeAt: 200, busy: true });
+  assert.equal(pickBotEntryConvKey(bot, { convs }), "bot:t1");
+
+  // 主会话有待审批：待处理优先于运行中
+  assert.equal(pickBotEntryConvKey(bot, { convs, askKeys: new Set(["bot:main"]) }), "bot:main");
+
+  // 当前已停留在 t2 时，点击侧栏不切走
+  assert.equal(pickBotEntryConvKey(bot, { convs, currentKey: "bot:t2" }), "bot:t2");
+
+  // 时间戳相同（如连续新建空窗口）：选最后一个并行窗口
+  const freshBot = {
+    id: "b2",
+    defaultConvKey: "bot:m",
+    threads: [
+      { key: "bot:a", activeAt: 500, createdAt: 500 },
+      { key: "bot:b", activeAt: 500, createdAt: 500 },
+    ],
+  };
+  assert.equal(pickBotEntryConvKey(freshBot, { convs: new Map([["bot:m", { key: "bot:m", activeAt: 500 }]]) }), "bot:b");
+});
+
+test("pickChannelEntryTopicId 打开多话题群组时优先待处理/运行中/最后活跃话题，兼容无话题与已停留保护", () => {
+  assert.equal(pickChannelEntryTopicId({ id: "ch_single", topics: [] }), null);
+
+  const ch = {
+    id: "ch_1",
+    createdAt: 100,
+    updatedAt: 900,
+    mainState: { busy: false, pendingCount: 0, lastMessageAt: 200 },
+    topics: [
+      { id: "topic_1", busy: false, pendingCount: 0, lastMessageAt: 350, createdAt: 250 },
+      { id: "topic_2", busy: false, pendingCount: 0, lastMessageAt: 600, createdAt: 500 },
+      { id: "topic_arch", archivedAt: 10, busy: true, pendingCount: 1, lastMessageAt: 9999 },
+    ],
+  };
+
+  // 全部空闲：打开最后活跃的 topic_2（忽略已归档的 topic_arch）
+  assert.equal(pickChannelEntryTopicId(ch), "topic_2");
+
+  // topic_1 正在运行：优先打开 topic_1
+  ch.topics[0]!.busy = true;
+  assert.equal(pickChannelEntryTopicId(ch), "topic_1");
+
+  // 主频道有待审批：优先回到主频道 (null)
+  ch.mainState.pendingCount = 1;
+  assert.equal(pickChannelEntryTopicId(ch), null);
+
+  // 当前已停留在 topic_2 时，保持 topic_2 不变
+  assert.equal(pickChannelEntryTopicId(ch, { currentChannelId: "ch_1", currentTopicId: "topic_2" }), "topic_2");
+});
+
+test("createFederation.refreshAll 对已打开但久未推送的 Guest 仍执行兜底校准，避免远端群组卡在 loading", async (t) => {
+  let clock = 1000;
+  let guestBootstrapCount = 0;
+  const guestWin = {
+    postMessage(msg: any) {
+      if (msg.t === "fed-req" && msg.action === "bootstrap") {
+        guestBootstrapCount++;
+        fed.onMessage({
+          source: guestWin,
+          origin: "https://nas.example.test",
+          data: {
+            ns: "agent-loft",
+            t: "fed-res",
+            reqId: msg.reqId,
+            ok: true,
+            status: 200,
+            data: { conversations: [], botChannels: [{ id: "ch_1", name: "开发群", busy: false }], pending: [] },
+          },
+        });
+      }
+    },
+  };
+  const servers = [
+    { id: "home", name: "Home" },
+    { id: "nas1", name: "NAS", url: "https://nas.example.test" },
+  ];
+  const fed = createFederation({
+    getServers: () => servers,
+    getHomeId: () => "home",
+    getGuestFrame: (id: string) => (id === "nas1" ? { ready: true, iframe: { contentWindow: guestWin } } : null),
+    canFrame: () => true,
+    getOwnerId: () => null,
+    onChange: () => {},
+    onServerState: () => {},
+    now: () => clock,
+  });
+  t.after(() => fed.reset());
+
+  // 刚收到 Guest 推送 busy=true，5 秒内轮询不重复拉取
+  fed.updateSummary("nas1", { conversations: [], botChannels: [{ id: "ch_1", name: "开发群", busy: true }], pending: [] });
+  assert.equal(fed.getState("nas1").summary.botChannels[0].busy, true);
+  clock += 5000;
+  await fed.refreshAll();
+  assert.equal(guestBootstrapCount, 0);
+
+  // 超过一轮轮询间隔（20s）未再收到推送，兜底通过 Guest 拉取并清除 busy=true
+  clock += 20000;
+  await fed.refreshAll();
+  assert.equal(guestBootstrapCount, 1);
+  assert.equal(fed.getState("nas1").summary.botChannels[0].busy, false);
 });

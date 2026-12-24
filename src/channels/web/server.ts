@@ -979,8 +979,12 @@ export async function startWeb(): Promise<void> {
     const schedule = channelSchedule(channelId);
     const delegations = channelDelegations(channelId);
     for (const client of clients) {
-      if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
+      if (!allowed.has(client.user.id)) continue;
+      if (client.channelSubs.has(channelId)) {
         send(client, { t: "ch-schedule", channelId, schedule, delegations });
+      } else if (schedule.length === 0) {
+        // 群组所有在途/排队任务清零时，也通知未停留在当前群组的客户端刷新侧栏状态，防止 loading 卡住
+        send(client, { t: "channels", channelId });
       }
     }
   };

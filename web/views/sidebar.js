@@ -6,7 +6,7 @@ import { baseName } from "./topbar.js";
 import { newDraft, openConversation } from "./messages.js";
 import { convExpert, expertIcon, setDraftExpert } from "./experts.js";
 import { leaveRemote } from "./remote.js";
-import { HOME, isAllMode, isStageOnly, reportShellState, reportShellSummary, requestHostSidebar } from "../lib/shell.js";
+import { HOME, isAllMode, isStageOnly, reportShellState, reportShellSummary, requestHostSidebar, shownHere } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { syncSidebarNav } from "./sidebar-nav.js";
 import { botSessionTabs, renderBotSidebarSection } from "./bots.js";
@@ -127,14 +127,34 @@ function nudgeStatusBar() {
 // ---------- 侧边栏 ----------
 
 let sidebarScheduled = false;
+let sidebarRaf = 0;
+let sidebarTimer = 0;
+function flushSidebar() {
+  sidebarScheduled = false;
+  if (sidebarRaf) {
+    cancelAnimationFrame(sidebarRaf);
+    sidebarRaf = 0;
+  }
+  if (sidebarTimer) {
+    clearTimeout(sidebarTimer);
+    sidebarTimer = 0;
+  }
+  renderSidebar();
+  reportDesktop();
+}
 export function scheduleSidebar() {
   if (sidebarScheduled) return;
   sidebarScheduled = true;
-  requestAnimationFrame(() => {
-    sidebarScheduled = false;
-    renderSidebar();
-    reportDesktop();
-  });
+  // 被嵌在隐藏 iframe（display:none / visibility:hidden）或后台标签页时，rAF 会被浏览器挂起，
+  // 导致远端会话/群组结束后无法向外壳推送最新摘要；切后台或超时未触发 rAF 时由定时器兜底刷新并上报。
+  if (document.hidden || !shownHere()) {
+    sidebarTimer = setTimeout(flushSidebar, 50);
+  } else {
+    sidebarRaf = requestAnimationFrame(flushSidebar);
+    sidebarTimer = setTimeout(() => {
+      if (sidebarScheduled) flushSidebar();
+    }, 250);
+  }
 }
 
 /**
@@ -703,7 +723,9 @@ export function buildLocalSummary() {
 /** 待处理的授权 / 提问和正在跑的会话，报给桌面端显示在菜单栏里 */
 export function reportDesktop() {
   const open = [...S.pending.values()].filter((i) => !i.settled);
-  const busy = [...S.convs.values()].filter((c) => c.busy).length;
+  const convBusy = [...S.convs.values()].filter((c) => c.busy).length;
+  const chBusy = (S.botChannels ?? []).filter((c) => c.busy).length;
+  const busy = Math.max(convBusy, chBusy);
   // 多服务器：左上角切换列表里这台的角标 + Guest 实时同步摘要
   reportShellState(open.length, busy);
   reportShellSummary(buildLocalSummary());
@@ -736,9 +758,9 @@ export function renderSidebar() {
         if (key !== S.current || S.view) void openConversation(key);
         else if (S.view === "remote") leaveRemote();
       },
-      openLocalChannel: async (channelId) => {
+      openLocalChannel: async (channelId, topicId = null) => {
         if (ui.settings && !(await ui.settings.close())) return;
-        void openChannel(channelId);
+        void openChannel(channelId, topicId);
       },
       newLocalDraft: async (dir) => {
         if (ui.settings && !(await ui.settings.close())) return;

@@ -7,6 +7,7 @@ import { earlierMessagesButton, watchEarlierMessages } from "./history-paging.js
 //   - 多 Bot 统一消息时间线（流式输出、思考过程折叠、附件上传预览、回复引用、审批/提问卡内嵌）；
 //   - 输入框 @Bot 智能补全与目标 Bot 快捷切换；
 //   - 右侧群组管理抽屉（设置/专属指令/共享目录/飞书绑定、Bot 成员与负责人、状态本与隔离记忆、定时任务与协作记录、多人共享成员）。
+import { pickChannelEntryTopicId } from "../lib/shell-federation.js";
 import { createSessionTabs } from "./session-tabs.js";
 import { api } from "../lib/api.js";
 import { channelDraftKey } from "../lib/drafts.js";
@@ -319,14 +320,31 @@ export function renderChannelSidebarItems() {
           class: `conv-item sub ch-side-item${active ? " active" : ""}`,
           "data-channel-id": ch.id,
           title: draft.title,
-          onclick: () => void openChannel(ch.id),
+          onclick: () => {
+            const liveCh = (S.botChannels ?? []).find((x) => x.id === ch.id) ?? ch;
+            const topicId = pickChannelEntryTopicId(liveCh, {
+              currentChannelId: S.view === "channel" && !ui.settings ? C.id : null,
+              currentTopicId: C.topicId,
+            });
+            void openChannel(ch.id, topicId);
+          },
           oncontextmenu: (e) => {
             e.preventDefault();
             e.stopPropagation();
             const moves = sidebarMoveMenu(`channel:${ch.id}`, true);
             showMenu({ x: e.clientX, y: e.clientY }, [
               ...moves, ...(moves.length ? ["sep"] : []),
-              { label: "打开群组", onclick: () => void openChannel(ch.id) },
+              {
+                label: "打开群组",
+                onclick: () => {
+                  const liveCh = (S.botChannels ?? []).find((x) => x.id === ch.id) ?? ch;
+                  const topicId = pickChannelEntryTopicId(liveCh, {
+                    currentChannelId: S.view === "channel" && !ui.settings ? C.id : null,
+                    currentTopicId: C.topicId,
+                  });
+                  void openChannel(ch.id, topicId);
+                },
+              },
               {
                 label: "群组设置",
                 onclick: async () => {

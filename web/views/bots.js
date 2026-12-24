@@ -11,6 +11,7 @@ import { changeCwd } from "./conv-actions.js";
 import { draftIndicator } from "./drafts.js";
 import { expertIcon } from "./experts.js";
 import { discardConversationDraft } from "./composer.js";
+import { pickBotEntryConvKey } from "../lib/shell-federation.js";
 import { createSessionTabs, sessionStatus } from "./session-tabs.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
@@ -660,7 +661,16 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
           "data-key": bot.defaultConvKey,
           "data-personal-bot": bot.id,
           title: draft.title,
-          onclick: () => void openBotConv(bot.defaultConvKey),
+          onclick: () => {
+            const liveBot = (S.personalBots ?? []).find((b) => b.id === bot.id) ?? bot;
+            const askKeys = new Set([...S.pending.values()].filter((i) => !i.settled).map((i) => i.convKey));
+            const targetKey = pickBotEntryConvKey(liveBot, {
+              convs: S.convs,
+              askKeys,
+              currentKey: !S.view && !ui.settings ? S.current : null,
+            });
+            if (targetKey) void openBotConv(targetKey);
+          },
         },
         renderBotAvatar(bot),
         h("span", { class: "title" }, bot.name, bot.description ? h("span", { class: "bot-item-desc" }, bot.description) : null),

@@ -298,6 +298,87 @@ export function pickLatestFederatedTarget(serverEntries, { preferServerId = null
   return best;
 }
 
+/**
+ * 打开 Bot 时在「主会话 + 活跃并行窗口」中选出最合适的入口会话：
+ * - 若当前已经停留在目标 Bot 的某个窗口中，保持当前窗口不变（避免移动端误触关闭抽屉时切走）；
+ * - 否则按优先级：待处理/审批（pending） > 正在进行（busy） > 最近活跃（activeAt） > 最后创建的并行窗口。
+ */
+export function pickBotEntryConvKey(bot, { convs, askKeys, currentKey = null } = {}) {
+  const primary = bot?.defaultConvKey ?? bot?.mainConvKey ?? null;
+  if (!primary) return null;
+  const threads = (bot?.threads ?? []).filter((t) => t?.key);
+  if (!threads.length) return primary;
+  const candidateKeys = [primary, ...threads.map((t) => t.key)];
+  if (currentKey && candidateKeys.includes(currentKey)) return currentKey;
+
+  const score = (key, thread, idx) => {
+    const info = convs?.get?.(key);
+    const pending = !!(askKeys?.has?.(key) || (thread && (thread.pending ?? 0) > 0));
+    const busy = !!(info ? info.busy : thread?.busy);
+    const activeAt = Math.max(Number(info?.activeAt) || 0, Number(thread?.activeAt) || 0, Number(thread?.createdAt) || 0);
+    return { key, pending, busy, activeAt, idx };
+  };
+
+  let best = score(primary, null, 0);
+  for (let i = 0; i < threads.length; i++) {
+    const cand = score(threads[i].key, threads[i], i + 1);
+    if (cand.pending !== best.pending) {
+      if (cand.pending) best = cand;
+    } else if (cand.busy !== best.busy) {
+      if (cand.busy) best = cand;
+    } else if (cand.activeAt !== best.activeAt) {
+      if (cand.activeAt > best.activeAt) best = cand;
+    } else if (cand.idx > best.idx) {
+      best = cand;
+    }
+  }
+  return best.key;
+}
+
+/**
+ * 打开群组时在「主频道 + 活跃并行话题」中选出最合适的入口 topicId（null 表示主频道）：
+ * - 若当前已经停留在目标群组的主频道或某个活跃话题中，保持当前话题不变；
+ * - 否则按优先级：待处理/审批（pendingCount） > 正在进行（busy） > 最近活跃（lastMessageAt/updatedAt/createdAt） > 最后创建的话题。
+ */
+export function pickChannelEntryTopicId(ch, { currentChannelId = null, currentTopicId = null } = {}) {
+  if (!ch) return null;
+  const topics = Array.isArray(ch.topics) ? ch.topics.filter((t) => t && !t.archivedAt && t.id) : [];
+  if (!topics.length) return null;
+  if (currentChannelId === ch.id && (currentTopicId === null || topics.some((t) => t.id === currentTopicId))) {
+    return currentTopicId;
+  }
+
+  const mainMsgAt = Math.max(ch.mainState?.lastMessageAt ?? 0, ch.lastMessage?.createdAt ?? 0);
+  let best = {
+    topicId: null,
+    pending: (ch.mainState?.pendingCount ?? 0) > 0,
+    busy: ch.mainState ? !!ch.mainState.busy : !!ch.busy,
+    activeAt: mainMsgAt || Number(ch.createdAt) || Number(ch.updatedAt) || 0,
+    idx: 0,
+  };
+
+  for (let i = 0; i < topics.length; i++) {
+    const t = topics[i];
+    const cand = {
+      topicId: t.id,
+      pending: (t.pendingCount ?? 0) > 0,
+      busy: !!t.busy,
+      activeAt: Math.max(Number(t.lastMessageAt) || 0, Number(t.updatedAt) || 0, Number(t.createdAt) || 0),
+      idx: i + 1,
+    };
+    if (cand.pending !== best.pending) {
+      if (cand.pending) best = cand;
+    } else if (cand.busy !== best.busy) {
+      if (cand.busy) best = cand;
+    } else if (cand.activeAt !== best.activeAt) {
+      if (cand.activeAt > best.activeAt) best = cand;
+    } else if (cand.idx > best.idx) {
+      best = cand;
+    }
+  }
+  return best.topicId;
+}
+
 /** 融合跨服搜索结果（按匹配来源和活跃时间排序） */
 export function mergeSearchResults(perServerResults) {
   const out = [];
@@ -330,6 +411,7 @@ export function createFederation({
   getOwnerId,
   onChange,
   onServerState,
+  now = () => Date.now(),
 }) {
   /** serverId -> { status: "idle"|"loading"|"ready"|"auth"|"down"|"legacy", summary, error?, updatedAt, stale } */
   const store = new Map();
@@ -411,7 +493,7 @@ export function createFederation({
     st.status = "ready";
     st.error = null;
     st.stale = false;
-    st.updatedAt = Date.now();
+    st.updatedAt = now();
     st.summary = normalizeServerSummary(raw, st.summary);
     const { pending, busy } = countsOf(st.summary);
     onServerState?.(serverId, { pending, busy, state: "ready" });
@@ -512,7 +594,7 @@ export function createFederation({
     const existing = refreshInflight.get(serverId);
     if (existing) return existing;
     const st = stateOf(serverId);
-    if (!force && st.status === "ready" && !st.stale && Date.now() - st.updatedAt < FRESH_MS) {
+    if (!force && st.status === "ready" && !st.stale && now() - st.updatedAt < FRESH_MS) {
       return true;
     }
     const job = (async () => {
@@ -567,8 +649,10 @@ export function createFederation({
     await Promise.all(remotes.map((s) => {
       const guest = getGuestFrame(s.id);
       const st = stateOf(s.id);
-      if (!force && guest?.ready && st.summary && !st.stale) return Promise.resolve();
-      return refreshServer(s.id, { force });
+      // Guest 在后台 iframe 中可能被浏览器节流或运行旧版前端：超过一轮轮询间隔未收到主动推送时，仍通过 Guest 拉取兜底校准
+      const guestFresh = !!guest?.ready && st.summary && !st.stale && now() - st.updatedAt < POLL_MS - 1000;
+      if (!force && guestFresh) return Promise.resolve();
+      return refreshServer(s.id, { force: force || (!!guest?.ready && !st.stale) });
     }));
   }
 
