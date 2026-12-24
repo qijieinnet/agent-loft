@@ -262,19 +262,56 @@ export const sideState = { open: [], botOpen: [], weixinOpen: [], more: [], fold
  * 顺序存在服务端、跟着账号走（换设备也一样）；新出现的分组接在最后，
  * 接上之后名次也就定了
  */
-function orderSidebarGroups(dirs) {
+function orderSidebarGroups(ids, { defaults = ["bots", "recent", "projects"], anchorDirs = [] } = {}) {
   const rank = new Map(sideState.order.map((d, i) => [d, i]));
-  const ranked = dirs.filter((d) => rank.has(d)).sort((a, b) => rank.get(a) - rank.get(b));
-  const fresh = dirs.filter((d) => !rank.has(d));
-  // 首次出现时沿用 Bot、「最近」在顶部的默认布局。
-  const top = ["bots", "recent"].filter((id) => fresh.includes(id));
+  const ranked = ids.filter((d) => rank.has(d)).sort((a, b) => rank.get(a) - rank.get(b));
+  const fresh = ids.filter((d) => !rank.has(d));
+  const top = defaults.filter((id) => fresh.includes(id));
   const tail = fresh.filter((id) => !top.includes(id));
-  if (fresh.length && orderSynced) {
-    sideState.order = [...top, ...sideState.order, ...tail];
-    saveSideState();
-    void putDirOrder({ append: fresh });
+  // 若已有旧顺序但首次出现 "projects"：插入到首个历史目录位置或 "recent" 之后，保留用户原有 Bot/最近/IM 相对顺序
+  let merged = [...ranked];
+  if (top.length) {
+    const firstDirRank = anchorDirs.reduce((min, d) => (rank.has(d) ? Math.min(min, rank.get(d)) : min), Infinity);
+    for (const id of [...top].reverse()) {
+      if (id === "projects" && merged.length) {
+        let insertAt = -1;
+        if (firstDirRank < Infinity) {
+          insertAt = merged.findIndex((x) => (rank.get(x) ?? Infinity) > firstDirRank);
+          if (insertAt < 0) insertAt = merged.length;
+        } else {
+          const recentIdx = merged.indexOf("recent");
+          const botsIdx = merged.indexOf("bots");
+          insertAt = recentIdx >= 0 ? recentIdx + 1 : botsIdx >= 0 ? botsIdx + 1 : 0;
+        }
+        merged.splice(insertAt, 0, id);
+      } else {
+        merged.unshift(id);
+      }
+    }
   }
-  return [...top, ...ranked, ...tail];
+  merged = [...merged, ...tail];
+  if (fresh.length && orderSynced) {
+    // 保留 sideState.order 里其他层级的既有条目，仅把新增 ID 合入正确位置
+    const nextOrder = [...sideState.order];
+    for (const id of fresh) {
+      if (nextOrder.includes(id)) continue;
+      if (id === "projects") {
+        const idxInMerged = merged.indexOf("projects");
+        const prevTop = idxInMerged > 0 ? merged[idxInMerged - 1] : null;
+        const prevPos = prevTop ? nextOrder.indexOf(prevTop) : -1;
+        if (prevPos >= 0) nextOrder.splice(prevPos + 1, 0, id);
+        else nextOrder.unshift(id);
+      } else if (top.includes(id)) {
+        nextOrder.unshift(id);
+      } else {
+        nextOrder.push(id);
+      }
+    }
+    sideState.order = nextOrder;
+    saveSideState();
+    void putDirOrder({ order: nextOrder });
+  }
+  return merged;
 }
 
 /** 拿到服务端存的顺序之前不往上写，免得这台设备本地的旧顺序盖掉别处排好的 */
@@ -301,10 +338,14 @@ async function putDirOrder(body) {
 /** 飞书的排序键与绝对目录路径分开，改机器人名称不会影响位置。 */
 export const botGroupId = (id) => `feishu:${id}`;
 
-/** 当前侧栏里显示的混合顺序（拖拽 / 右键菜单用） */
+/** 当前侧栏里显示的顶层分组顺序（拖拽 / 右键菜单用） */
 export let sidebarGroups = [];
-/** 同一批分组按最近活跃的顺序（「按最近活跃重排」用） */
+/** 当前「项目」分组内显示的目录顺序（拖拽 / 右键菜单用） */
+export let projectDirs = [];
+/** 顶层分组按最近活跃的顺序（「按最近活跃重排」用） */
 let groupsByActivity = [];
+/** 项目目录按最近活跃的顺序（「按最近活跃重排」用） */
+let projectDirsByActivity = [];
 
 /** 移到另一个分组前 / 后；target 为 null 时置顶。隐藏的分组仍保留在已存顺序中。 */
 function movedOrder(visible, saved, id, target, after) {
@@ -322,9 +363,21 @@ export function moveSidebarGroup(dir, target, after = false) {
   if (order) setSidebarGroupOrder(order);
 }
 
+export function moveProjectDir(dir, target, after = false) {
+  const order = movedOrder(projectDirs, sideState.order, dir, target, after);
+  if (order) setSidebarGroupOrder(order);
+}
+
 /** 按最近活跃重排一次，之后照样固定 */
-export function resetSidebarGroupOrder() {
-  setSidebarGroupOrder([...groupsByActivity, ...sideState.order.filter((d) => !groupsByActivity.includes(d))]);
+export function resetSidebarGroupOrder(scope = "all") {
+  if (scope === "projects") {
+    const set = new Set(projectDirsByActivity);
+    setSidebarGroupOrder([...sideState.order.filter((d) => !set.has(d)), ...projectDirsByActivity]);
+    return;
+  }
+  const combined = [...groupsByActivity, ...projectDirsByActivity];
+  const set = new Set(combined);
+  setSidebarGroupOrder([...combined, ...sideState.order.filter((d) => !set.has(d))]);
 }
 
 function setSidebarGroupOrder(order) {
@@ -340,6 +393,10 @@ let sidebarStale = false;
 
 function groupDragAttrs(id) {
   return sidebarDragAttrs(id, "data-group", moveSidebarGroup);
+}
+
+function projectDragAttrs(dir) {
+  return sidebarDragAttrs(dir, "data-proj-dir", moveProjectDir);
 }
 
 function sidebarDragAttrs(id, attribute, move) {
@@ -416,9 +473,11 @@ function moveBotItem(from, target, after) {
   renderSidebar();
 }
 
-export function sidebarMoveMenu(id, isBotItem = false) {
-  const list = isBotItem ? visibleBotItems : sidebarGroups;
-  const move = isBotItem ? moveBotItem : moveSidebarGroup;
+export function sidebarMoveMenu(id, mode = false) {
+  const isBotItem = mode === true || mode === "bot";
+  const isProjectDir = mode === "project";
+  const list = isBotItem ? visibleBotItems : isProjectDir ? projectDirs : sidebarGroups;
+  const move = isBotItem ? moveBotItem : isProjectDir ? moveProjectDir : moveSidebarGroup;
   const index = list.indexOf(id);
   if (index < 0) return [];
   return [
@@ -883,76 +942,101 @@ export function renderSidebar() {
   const dirAt = new Map(pages.dirAt);
   for (const [dir, convs] of byDir) dirAt.set(dir, Math.max(dirAt.get(dir) ?? 0, convs[0].activeAt));
   const dirsByActivity = [...dirAt.keys()].sort((a, b) => dirAt.get(b) - dirAt.get(a));
+  projectDirsByActivity = dirsByActivity;
+  projectDirs = dirsByActivity.length ? orderSidebarGroups(dirsByActivity, { defaults: [] }) : [];
   const groupRows = new Map(botRows.map((group) => [group.id, group.rows]));
   groupRows.set("recent", recentRows);
-  const groupAt = new Map([...dirAt, ...botRows.map((group) => [group.id, group.at])]);
-  groupsByActivity = ["bots", "recent", ...[...groupAt.keys()].sort((a, b) => groupAt.get(b) - groupAt.get(a))];
-  sidebarGroups = orderSidebarGroups(["bots", "recent", ...dirsByActivity, ...botRows.sort((a, b) => b.at - a.at).map((group) => group.id)]);
-  if (dirAt.size) {
-    for (const dir of dirsByActivity) {
-      const convs = byDir.get(dir) ?? [];
-      const expanded = sideState.open.includes(dir);
-      const rows = [];
-      groupRows.set(dir, rows);
-      rows.push(
+  const imSortedIds = [...botRows].sort((a, b) => b.at - a.at).map((group) => group.id);
+  groupsByActivity = ["bots", "recent", ...(dirsByActivity.length ? ["projects"] : []), ...imSortedIds];
+  sidebarGroups = orderSidebarGroups(groupsByActivity, { anchorDirs: dirsByActivity });
+  if (projectDirs.length) {
+    const projectsExpanded = !sideState.folded.includes("projects");
+    const projectSectionRows = [
+      h(
+        "div",
+        { class: "proj-row projects-row", ...groupDragAttrs("projects") },
         h(
-          "div",
-          { class: "proj-row", "data-dir": dir, ...groupDragAttrs(dir) },
-          h(
-            "button",
-            { class: "conv-item proj", title: `${dir}\n拖动可调整顺序，右键更多操作`, "aria-expanded": String(expanded), onclick: () => toggleSide("open", dir) },
-            h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
-            h("span", { class: "title" }, baseName(dir)),
-            expanded ? null : status(convs.map((c) => c.key)),
-          ),
-          h(
-            "button",
-            {
-              class: "proj-new",
-              title: `在 ${baseName(dir)} 中开新对话`,
-              onclick: async (e) => {
-                const button = e.currentTarget;
-                if (ui.settings && !(await ui.settings.close())) return;
-                button.disabled = true;
-                try {
-                  let latest = convs[0];
-                  // 收起的项目可能只加载了旧会话，先补齐最近一棵树，再按会话活跃时间选。
-                  if (!pages.full && (!latest || latest.activeAt < (pages.dirAt.get(dir) ?? 0))) {
-                    const q = new URLSearchParams({ scope: "dir", dir, limit: "1" });
-                    const data = await api(`/api/conversations/page?${q}`);
-                    for (const c of data.conversations) S.convs.set(c.key, c);
-                    latest = [...S.convs.values()]
-                      .filter((c) => !c.hidden && c.channel === "web" && !c.botId && projectDirOf(c) === dir)
-                      .sort((a, b) => b.activeAt - a.activeAt)[0];
-                  }
-                  if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);
-                  newDraft({ cwd: dir });
-                  closeSide();
-                } catch (err) {
-                  toast(`新对话创建失败：${err.message}`);
-                } finally {
-                  button.disabled = false;
-                }
-              },
-            },
-            icon("plus"),
-          ),
+          "button",
+          {
+            class: "conv-item proj",
+            title: "项目\n拖动可调整顺序，右键更多操作",
+            "aria-expanded": String(projectsExpanded),
+            onclick: () => toggleSide("folded", "projects"),
+          },
+          h("span", { class: "title" }, "项目"),
+          caret(!projectsExpanded),
+          projectsExpanded ? null : status(webConvs.map((c) => c.key)),
         ),
-      );
-      if (!expanded) continue;
-      // 刚展开、还没拉过这个目录：去拉第一页（本地可能已经有几条正在跑的，先显示着）
-      const st = dirState(dir);
-      const load = (limit) => fetchPage(st, { scope: "dir", dir, limit: String(limit) });
-      if (st.next === undefined && !st.loading && !st.failed) void load(st.show);
-      // 「展开显示」按主对话算条数，分叉跟着主对话一起出现
-      const forest = loadedPrefix(st, forkForest(convs));
-      for (const node of forest.slice(0, st.show)) {
-        rows.push(renderForkNode(node, (c, orphan, fold) => convRow(c, " sub", agentLabel(c.agent), orphan, fold)));
+      ),
+    ];
+    if (projectsExpanded) {
+      for (const dir of projectDirs) {
+        const convs = byDir.get(dir) ?? [];
+        const expanded = sideState.open.includes(dir);
+        const rows = [];
+        rows.push(
+          h(
+            "div",
+            { class: "proj-row", "data-dir": dir, ...projectDragAttrs(dir) },
+            h(
+              "button",
+              { class: "conv-item proj", title: `${dir}\n拖动可调整顺序，右键更多操作`, "aria-expanded": String(expanded), onclick: () => toggleSide("open", dir) },
+              h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
+              h("span", { class: "title" }, baseName(dir)),
+              expanded ? null : status(convs.map((c) => c.key)),
+            ),
+            h(
+              "button",
+              {
+                class: "proj-new",
+                title: `在 ${baseName(dir)} 中开新对话`,
+                onclick: async (e) => {
+                  const button = e.currentTarget;
+                  if (ui.settings && !(await ui.settings.close())) return;
+                  button.disabled = true;
+                  try {
+                    let latest = convs[0];
+                    // 收起的项目可能只加载了旧会话，先补齐最近一棵树，再按会话活跃时间选。
+                    if (!pages.full && (!latest || latest.activeAt < (pages.dirAt.get(dir) ?? 0))) {
+                      const q = new URLSearchParams({ scope: "dir", dir, limit: "1" });
+                      const data = await api(`/api/conversations/page?${q}`);
+                      for (const c of data.conversations) S.convs.set(c.key, c);
+                      latest = [...S.convs.values()]
+                        .filter((c) => !c.hidden && c.channel === "web" && !c.botId && projectDirOf(c) === dir)
+                        .sort((a, b) => b.activeAt - a.activeAt)[0];
+                    }
+                    if (latest) setDraftExpert(latest.expert?.id ?? latest.agent);
+                    newDraft({ cwd: dir });
+                    closeSide();
+                  } catch (err) {
+                    toast(`新对话创建失败：${err.message}`);
+                  } finally {
+                    button.disabled = false;
+                  }
+                },
+              },
+              icon("plus"),
+            ),
+          ),
+        );
+        if (expanded) {
+          // 刚展开、还没拉过这个目录：去拉第一页（本地可能已经有几条正在跑的，先显示着）
+          const st = dirState(dir);
+          const load = (limit) => fetchPage(st, { scope: "dir", dir, limit: String(limit) });
+          if (st.next === undefined && !st.loading && !st.failed) void load(st.show);
+          // 「展开显示」按主对话算条数，分叉跟着主对话一起出现
+          const forest = loadedPrefix(st, forkForest(convs));
+          for (const node of forest.slice(0, st.show)) {
+            rows.push(renderForkNode(node, (c, orphan, fold) => convRow(c, " sub", agentLabel(c.agent), orphan, fold)));
+          }
+          const btn = moreButton(st, forest.length, PROJECT_LIMIT, load);
+          if (btn) rows.push(h("div", { class: "sub-more" }, btn));
+          for (const child of rows.slice(1)) child.classList.add("proj-child");
+        }
+        projectSectionRows.push(...rows);
       }
-      const btn = moreButton(st, forest.length, PROJECT_LIMIT, load);
-      if (btn) rows.push(h("div", { class: "sub-more" }, btn));
-      for (const child of rows.slice(1)) child.classList.add("proj-child");
     }
+    groupRows.set("projects", projectSectionRows);
   }
   groupRows.set("bots", renderBotSidebarSection({
     groupAttrs: groupDragAttrs("bots"),

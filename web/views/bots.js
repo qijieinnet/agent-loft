@@ -482,16 +482,26 @@ export function botSessionTabs() {
     tabs: [...fixed, ...threads], activeId: c.key,
     onSelect: (key) => key === "dm" ? openSharedBotDm(bot) : openConversation(key),
     onCreate: create,
-    onCreateMenu: S.user?.files && probe?.cwd === bot.cwd && probe?.eligible ? (anchor) => showMenu(anchor, [
-      { label: "新建并行窗口", onclick: () => create() },
-      { label: "新建隔离分支窗口（Worktree）", onclick: () => create(true) },
-    ]) : null,
+    createOptions: S.user?.files && probe?.cwd === bot.cwd && probe?.eligible ? [
+      { label: "新建并行窗口", shortLabel: "并行窗口", icon: "plus", onclick: () => create() },
+      { label: "新建隔离分支窗口（Worktree）", shortLabel: "隔离分支", icon: "fork", onclick: () => create(true) },
+    ] : null,
     onClose: (key) => changeThread(bot, "PATCH", key, { archived: true }),
     onRename: (key, title) => changeThread(bot, "PATCH", key, { title }),
     onDelete: (key) => removeThread(bot, S.convs.get(key) ?? bot.threads.find((t) => t.key === key)),
+    hasHistory: !!bot.archivedThreadCount,
     onHistory: bot.archivedThreadCount ? (anchor) => showThreadHistory(bot, anchor) : null,
+    loadHistory: bot.archivedThreadCount ? async () => {
+      const { threads: archived } = await api(threadsPath(bot) + "?archived=1");
+      return archived.reverse().map((t) => ({
+        id: t.key, title: t.title, busy: t.busy, pending: t.pending, unread: t.unread,
+        branch: t.worktree?.branch,
+        onRestore: () => void changeThread(bot, "PATCH", t.key, { archived: false }),
+        onDelete: () => void removeThread(bot, t),
+      }));
+    } : null,
   });
-  return sessionBar.el;
+  return sessionBar;
 }
 
 export function isBotDrawerOpen() {
@@ -728,6 +738,14 @@ export function botMenuItems(conv, { inTopbar = true } = {}) {
     });
   }
   if (conv.botRole !== "analysis" && conv.botRole !== "delegation") {
+    if (S.user?.files && probe?.cwd === bot.cwd && probe?.eligible) {
+      items.push({
+        id: "bot-new-worktree",
+        label: "新建隔离分支窗口",
+        icon: "fork",
+        onclick: () => void changeThread(bot, "POST", null, { worktree: true }),
+      });
+    }
     items.push({
       id: "bot-rollover",
       label: "开启新话题",

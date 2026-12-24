@@ -49,11 +49,19 @@ const fedState = (() => {
           Object.entries(saved.botItemOrders).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.filter((x) => typeof x === "string")]),
         )
       : {};
+    const projectDirOrders = saved.projectDirOrders && typeof saved.projectDirOrders === "object" && !Array.isArray(saved.projectDirOrders)
+      ? Object.fromEntries(
+          Object.entries(saved.projectDirOrders).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.filter((x) => typeof x === "string")]),
+        )
+      : {};
     return {
       botsFolded: !!saved.botsFolded,
       foldedBotServers: new Set(Array.isArray(saved.foldedBotServers) ? saved.foldedBotServers : []),
       botGroupOrder: Array.isArray(saved.botGroupOrder) ? saved.botGroupOrder.filter((x) => typeof x === "string") : [],
       botItemOrders,
+      foldedProjectServers: new Set(Array.isArray(saved.foldedProjectServers) ? saved.foldedProjectServers : []),
+      projectGroupOrder: Array.isArray(saved.projectGroupOrder) ? saved.projectGroupOrder.filter((x) => typeof x === "string") : [],
+      projectDirOrders,
       groupOrder: Array.isArray(saved.groupOrder) ? saved.groupOrder.filter((x) => typeof x === "string") : [],
       recentFolded: !!saved.recentFolded,
       onlyActive: !!saved.onlyActive,
@@ -73,6 +81,9 @@ const fedState = (() => {
       foldedBotServers: new Set(),
       botGroupOrder: [],
       botItemOrders: {},
+      foldedProjectServers: new Set(),
+      projectGroupOrder: [],
+      projectDirOrders: {},
       groupOrder: [],
       recentFolded: false,
       onlyActive: false,
@@ -98,6 +109,9 @@ function saveFedState() {
         foldedBotServers: [...fedState.foldedBotServers],
         botGroupOrder: fedState.botGroupOrder,
         botItemOrders: fedState.botItemOrders,
+        foldedProjectServers: [...fedState.foldedProjectServers],
+        projectGroupOrder: fedState.projectGroupOrder,
+        projectDirOrders: fedState.projectDirOrders,
         groupOrder: fedState.groupOrder,
         recentFolded: fedState.recentFolded,
         onlyActive: fedState.onlyActive,
@@ -598,80 +612,77 @@ export function renderFederatedSidebar({
     }
   }
 
-  // 4 & 5. 跨服平铺项目目录 + 跨服 IM 分组：统一支持自由拖动排序（顺序持久化在 aim.fedSide）
+  // 4. 「项目」按服务器分类折叠展示（与 Bot 分类保持一致），项目行左侧不缩进，支持拖动排序服务器分类与分类内项目
   const rawDirs = mergeProjectDirs(entries);
-  const rawImGroups = [];
-  for (const { server, summary } of entries) {
-    if (!summary?.ok) continue;
-    const askKeys = new Set(summary.pending.map((i) => i.convKey));
-    const reads = summary.resultReads ?? {};
-    const feishuConvs = summary.conversations
-      .filter((c) => !c.hidden && c.channel === "feishu")
-      .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
-    // 与单服 sidebar.js 保持一致：只展示当前已配置的飞书机器人（不再把已删除机器人的孤立历史会话复活成同名「飞书」幽灵分组）
-    for (const bot of summary.feishuBots ?? []) {
-      const convs = feishuConvs.filter((c) => c.channelId === bot.id);
-      if (bot.enabled === false && convs.length === 0) continue;
-      rawImGroups.push({
-        id: `feishu:${server.id}:${bot.id}`,
-        channel: "feishu",
-        channelId: bot.id,
-        name: bot.name || "飞书",
-        server,
-        summary,
-        convs,
-        askKeys,
-        reads,
-        at: convs[0]?.activeAt ?? 0,
-      });
-    }
-    const weixinByUser = new Map();
-    for (const c of summary.conversations.filter((c) => !c.hidden && c.channel === "weixin")) {
-      if (!weixinByUser.has(c.channelId)) weixinByUser.set(c.channelId, []);
-      weixinByUser.get(c.channelId).push(c);
-    }
-    for (const [user, convs] of weixinByUser) {
-      convs.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
-      rawImGroups.push({
-        id: `weixin:${server.id}:${user}`,
-        channel: "weixin",
-        channelId: user,
-        name: "微信",
-        server,
-        summary,
-        convs,
-        askKeys,
-        reads,
-        at: convs[0]?.activeAt ?? 0,
-      });
-    }
-  }
-  rawImGroups.sort((a, b) => b.at - a.at);
-
-  const mixedGroups = applySavedOrder(
-    [
-      ...rawDirs.map((item) => ({ kind: "dir", id: item.id, item })),
-      ...rawImGroups.map((item) => ({ kind: "im", id: item.id, item })),
-    ],
-    fedState.groupOrder,
-    (g) => g.id,
+  const projectServerEntries = applySavedOrder(
+    entries.filter(({ server }) => rawDirs.some((d) => d.server.id === server.id)),
+    fedState.projectGroupOrder,
+    (e) => e.server.id,
   );
-  const visibleGroupIds = mixedGroups.map((g) => g.id);
-  const moveMixedGroup = (fromId, targetId, after) => {
-    const next = reorderSavedIds(visibleGroupIds, fedState.groupOrder, fromId, targetId, after);
+  const visibleProjectServerIds = projectServerEntries.map((e) => e.server.id);
+  const moveProjectServerGroup = (fromId, targetId, after) => {
+    const next = reorderSavedIds(visibleProjectServerIds, fedState.projectGroupOrder, fromId, targetId, after);
     if (!next) return;
-    fedState.groupOrder = next;
+    fedState.projectGroupOrder = next;
     saveFedState();
     rerender();
   };
 
-  for (const group of mixedGroups) {
-    if (group.kind === "dir") {
-      const { id, server, dir, convs, asking, busy } = group.item;
+  for (const { server } of projectServerEntries) {
+    const srvDirsRaw = rawDirs.filter((d) => d.server.id === server.id);
+    const savedSrvDirs = fedState.projectDirOrders[server.id] ?? fedState.groupOrder;
+    const srvDirs = applySavedOrder(srvDirsRaw, savedSrvDirs, (d) => d.id);
+    const visibleDirIds = srvDirs.map((d) => d.id);
+    const moveServerDir = (fromId, targetId, after) => {
+      const next = reorderSavedIds(visibleDirIds, fedState.projectDirOrders[server.id] ?? savedSrvDirs, fromId, targetId, after);
+      if (!next) return;
+      fedState.projectDirOrders[server.id] = next;
+      saveFedState();
+      rerender();
+    };
+
+    const folded = fedState.foldedProjectServers.has(server.id);
+    const summary = summaryByServer.get(server.id);
+    const reads = summary?.resultReads ?? {};
+    const askKeys = new Set((summary?.pending ?? []).map((i) => i.convKey));
+    const anyProjAsk = srvDirs.some((d) => d.asking);
+    const anyProjBusy = srvDirs.some((d) => d.busy);
+    const anyProjUnread = srvDirs.some((d) => d.convs.some((c) => (c.resultAt ?? 0) > (reads[c.key] ?? 0)));
+
+    nodes.push(
+      h(
+        "div",
+        {
+          class: "proj-row proj-group-row",
+          "data-proj-group": server.id,
+          ...fedDragAttrs("proj-group", server.id, moveProjectServerGroup, rerender),
+        },
+        h(
+          "button",
+          {
+            class: "conv-item proj",
+            title: `项目 · ${server.name}（可拖动排序）`,
+            "aria-expanded": String(!folded),
+            onclick: () => {
+              if (fedState.foldedProjectServers.has(server.id)) fedState.foldedProjectServers.delete(server.id);
+              else fedState.foldedProjectServers.add(server.id);
+              saveFedState();
+              rerender();
+            },
+          },
+          h("span", { class: "title" }, "项目"),
+          serverTag(server),
+          caretEl(folded),
+          folded ? statusIndicator({ asking: anyProjAsk, busy: anyProjBusy, unread: anyProjUnread }) : null,
+        ),
+      ),
+    );
+
+    if (folded) continue;
+
+    for (const item of srvDirs) {
+      const { id, dir, convs, asking, busy } = item;
       const expanded = fedState.openDirs.has(id);
-      const summary = summaryByServer.get(server.id);
-      const reads = summary?.resultReads ?? {};
-      const askKeys = new Set((summary?.pending ?? []).map((i) => i.convKey));
 
       nodes.push(
         h(
@@ -680,7 +691,7 @@ export function renderFederatedSidebar({
             class: "proj-row",
             "data-dir": dir,
             "data-group": id,
-            ...fedDragAttrs("fed-group", id, moveMixedGroup, rerender),
+            ...fedDragAttrs(`proj-dir:${server.id}`, id, moveServerDir, rerender),
           },
           h(
             "button",
@@ -711,7 +722,6 @@ export function renderFederatedSidebar({
             },
             h("span", { class: "brand-icon proj-folder", "aria-hidden": "true", html: expanded ? ICON.folderOpen : ICON.folder }),
             h("span", { class: "title" }, baseName(dir) || dir),
-            serverTag(server),
             expanded ? null : statusIndicator({ asking, busy, unread: false }),
           ),
           h(
@@ -799,10 +809,69 @@ export function renderFederatedSidebar({
           ),
         );
       }
-      continue;
     }
+  }
 
-    const g = group.item;
+  // 5. 跨服 IM 分组：支持自由拖动排序（顺序持久化在 aim.fedSide）
+  const rawImGroups = [];
+  for (const { server, summary } of entries) {
+    if (!summary?.ok) continue;
+    const askKeys = new Set(summary.pending.map((i) => i.convKey));
+    const reads = summary.resultReads ?? {};
+    const feishuConvs = summary.conversations
+      .filter((c) => !c.hidden && c.channel === "feishu")
+      .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+    // 与单服 sidebar.js 保持一致：只展示当前已配置的飞书机器人（不再把已删除机器人的孤立历史会话复活成同名「飞书」幽灵分组）
+    for (const bot of summary.feishuBots ?? []) {
+      const convs = feishuConvs.filter((c) => c.channelId === bot.id);
+      if (bot.enabled === false && convs.length === 0) continue;
+      rawImGroups.push({
+        id: `feishu:${server.id}:${bot.id}`,
+        channel: "feishu",
+        channelId: bot.id,
+        name: bot.name || "飞书",
+        server,
+        summary,
+        convs,
+        askKeys,
+        reads,
+        at: convs[0]?.activeAt ?? 0,
+      });
+    }
+    const weixinByUser = new Map();
+    for (const c of summary.conversations.filter((c) => !c.hidden && c.channel === "weixin")) {
+      if (!weixinByUser.has(c.channelId)) weixinByUser.set(c.channelId, []);
+      weixinByUser.get(c.channelId).push(c);
+    }
+    for (const [user, convs] of weixinByUser) {
+      convs.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+      rawImGroups.push({
+        id: `weixin:${server.id}:${user}`,
+        channel: "weixin",
+        channelId: user,
+        name: "微信",
+        server,
+        summary,
+        convs,
+        askKeys,
+        reads,
+        at: convs[0]?.activeAt ?? 0,
+      });
+    }
+  }
+  rawImGroups.sort((a, b) => b.at - a.at);
+
+  const imGroups = applySavedOrder(rawImGroups, fedState.groupOrder, (g) => g.id);
+  const visibleImIds = imGroups.map((g) => g.id);
+  const moveImGroup = (fromId, targetId, after) => {
+    const next = reorderSavedIds(visibleImIds, fedState.groupOrder, fromId, targetId, after);
+    if (!next) return;
+    fedState.groupOrder = next;
+    saveFedState();
+    rerender();
+  };
+
+  for (const g of imGroups) {
     const expanded = fedState.openIm.has(g.id);
     const label = g.channel === "feishu" ? "飞书" : "微信";
     const anyAsk = g.convs.some((c) => g.askKeys.has(c.key));
@@ -814,7 +883,7 @@ export function renderFederatedSidebar({
         {
           class: "proj-row bot-row",
           "data-group": g.id,
-          ...fedDragAttrs("fed-group", g.id, moveMixedGroup, rerender),
+          ...fedDragAttrs("fed-im", g.id, moveImGroup, rerender),
         },
         h(
           "button",

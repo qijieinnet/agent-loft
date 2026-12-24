@@ -12,6 +12,7 @@ import {
   convTitle,
   marquee,
   openSide,
+  projectDirs,
   sidebarMoveMenu,
   sidebarGroups,
   renderSidebar,
@@ -24,6 +25,7 @@ import {
   stopMarquee,
 } from "./sidebar.js";
 import { collectFederatedApprovals } from "./sidebar-federated.js";
+import { normalizeServerSummary, pickLatestFederatedTarget } from "../lib/shell-federation.js";
 import { applyDesktopQuota, loadQuota, renderQuota } from "./quota.js";
 import { renderSidebarMetrics, startSidebarMetrics, stopSidebarMetrics } from "./system-metrics.js";
 import { openConvContextMenu, renderTopbar, runDesktopMenu, syncDesktopMenu } from "./topbar.js";
@@ -48,8 +50,10 @@ import {
   routeToServerByUrl,
   settleRemoteInteraction,
   shellBooted,
+  shellNavSeq,
   switchServer,
   switchStage,
+  waitForFederationLanding,
   warmupFederation,
 } from "../lib/shell.js";
 import { bindScrollWatch, latestConversation, latestLandingTarget, newDraft, openConversation, scrollToBottom } from "./messages.js";
@@ -333,7 +337,7 @@ function homeStatus(failed) {
   fill($app, h("div", { class: "auth shell-status" }, card));
 }
 
-function applyLanding(info, cached) {
+function applyLanding(info, cached, coldLanding = false) {
   const url = new URL(location.href);
   const srv = url.searchParams.get("srv");
   const keepAll = srv && localStorage.getItem(LAST) === ALL;
@@ -341,7 +345,7 @@ function applyLanding(info, cached) {
   const want = keepAll ? ALL : (srv || history.state?.loftServer || (hasHash ? HOME : undefined));
   const wantStage = srv ? srv : (history.state?.loftServer === ALL
     ? history.state.loftStage : (!history.state?.loftServer && hasHash ? HOME : undefined));
-  applyShellInfo(info, want, cached, wantStage);
+  applyShellInfo(info, want, cached, wantStage, { immediateFederation: coldLanding });
   if (srv && (!cached || srv === HOME || SH.servers.some(s => s.id === srv))) {
     if (srv !== HOME) routeNotice(url);
     // 即使初始化时已经直达本机，也要记住通知选中的舞台。
@@ -351,6 +355,22 @@ function applyLanding(info, cached) {
   }
   const queuedServer = pendingNotice?.searchParams.get("srv");
   if (queuedServer && queuedServer !== HOME && (routeNotice(pendingNotice) || !cached)) pendingNotice = null;
+}
+
+/** 构造用于跨服冷启动定位的实时摘要列表（仅采信本次已实时响应的服务器，排除过期缓存与离线/未登录服） */
+function collectLiveLandingEntries(localRaw) {
+  const out = [];
+  for (const server of SH.servers) {
+    if (server.id === HOME) {
+      out.push({ server, summary: normalizeServerSummary(localRaw), fresh: true });
+    } else {
+      const st = getFederationState(server.id);
+      if (st.status === "ready" && !st.stale && st.summary?.ok) {
+        out.push({ server, summary: st.summary, fresh: true });
+      }
+    }
+  }
+  return out;
 }
 
 function checkShellOwner(user) {
@@ -395,11 +415,17 @@ export async function boot() {
   stopSidebarMetrics(true);
   WS.stopped = true;
   retryHome = null;
+  // 必须在首次 applyLanding 写入 history.state 之前判定，区分真正的无目标冷启动（如 iPhone 桌面图标）与同标签页刷新
+  const coldLanding = !framed
+    && location.hash.length <= 1
+    && !new URLSearchParams(location.search).has("srv")
+    && !history.state?.loftServer;
   if (!desktop && !framed && !SH.cached && cachedOwner()) {
     // IndexedDB 被其他标签页阻塞时，仍能回到正常在线启动。
     const cached = await Promise.race([readDirectory(), new Promise(resolve => setTimeout(resolve, 500, null))]);
-    if (cached) applyLanding(cached, true);
+    if (cached) applyLanding(cached, true, coldLanding);
   }
+  const navSeqAtBoot = shellNavSeq();
   if (SH.cached) homeStatus(false);
   let result;
   try {
@@ -435,12 +461,31 @@ export async function boot() {
   S.quotaRefreshMin = data.quotaRefreshMin ?? 10;
   S.quotaEnabled = data.quotaEnabled !== false;
   S.remote = data.remote ?? null;
-  applyLanding(data.servers, false);
+  applyLanding(data.servers, false, coldLanding);
   applyBootstrap(data);
   S.pending = new Map(data.pending.map((i) => [i.id, i]));
   S.experts = data.experts ?? [];
   S.expertOrder = data.expertOrder ?? [];
   syncDraftExpert();
+
+  // 「全部」融合模式无明确目标冷启动：在开屏动画期间短等远端轻量摘要（最多 1.2s），按跨服最新活跃时间直达目标会话
+  let coldTarget = null;
+  if (coldLanding && isAllMode() && !pendingNotice && shellNavSeq() === navSeqAtBoot) {
+    const preferServerId = activeStageServer();
+    await waitForFederationLanding(1200);
+    if (isAllMode() && !pendingNotice && shellNavSeq() === navSeqAtBoot) {
+      const winner = pickLatestFederatedTarget(collectLiveLandingEntries(buildLocalSummary()), { preferServerId });
+      if (winner) {
+        if (winner.server.id !== HOME) {
+          switchStage(winner.server.id, winner.target);
+        } else {
+          if (activeStageServer() !== HOME) switchStage(HOME);
+          coldTarget = winner.target;
+        }
+      }
+    }
+  }
+
   renderLayout();
   reportDesktop();
   WS.connect();
@@ -477,7 +522,7 @@ export async function boot() {
   pendingNotice = null;
   if (homeNotice) openNotice(homeNotice);
   deferHomeView = SH.role === "host" && activeStageServer() !== HOME && !location.hash;
-  if (!shellBooted() && !deferHomeView && !homeNotice?.hash) await openInitialView();
+  if (!shellBooted() && !deferHomeView && !homeNotice?.hash) await openInitialView(coldTarget);
   if (isNarrowMobile) setTimeout(startBackground, 120);
   requestAnimationFrame(() => {
     ui.convList?.querySelector(".conv-item.active")?.scrollIntoView({ block: "nearest" });
@@ -507,11 +552,15 @@ export async function boot() {
   void handleAllowEmbed(confirmDialog, toast);
 }
 
-async function openInitialView() {
+async function openInitialView(preferredTarget = null) {
   const restoreSettings = /^#(settings|assistants)(?:\/(.*))?$/.exec(location.hash);
   const fromHash = decodeURIComponent(contentHash().slice(1));
   // 地址里指定的会话或视图优先；首页优先打开正在运行的对话。
-  const landingTarget = latestLandingTarget();
+  const landingTarget = preferredTarget
+    ? (preferredTarget.kind === "channel"
+        ? { kind: "channel", id: preferredTarget.channelId, topicId: preferredTarget.topicId ?? null }
+        : { kind: "conv", key: preferredTarget.key })
+    : latestLandingTarget();
   const fallbackConv = latestConversation();
   const fromHashChannel = channelIdFromTarget(fromHash);
   if (restoreSettings) void openSettings(restoreSettings[2], restoreSettings[1]);
@@ -529,7 +578,7 @@ async function openInitialView() {
   else if (fromHash && S.convs.has(fromHash) && S.convs.get(fromHash)?.botRole !== "delegation" && S.convs.get(fromHash)?.botRole !== "channel") {
     await openConversation(fromHash);
   }
-  else if (landingTarget?.kind === "channel") await openChannelView(landingTarget.id);
+  else if (landingTarget?.kind === "channel") await openChannelView(landingTarget.id, landingTarget.topicId);
   else if (landingTarget?.kind === "conv") await openConversation(landingTarget.key);
   else newDraft();
   // 以前的技能页地址：技能现在在设置里
@@ -561,12 +610,23 @@ function renderLayout() {
     lastDown = { key, at: now };
   });
   ui.convList.addEventListener("contextmenu", (e) => {
-    // 项目和 IM 分组共用移动菜单；触屏也可以通过长按调整混合顺序。
-    const dir = e.target.closest?.("[data-dir]")?.dataset.dir;
+    // 顶层分组与项目目录支持右键调整顺序；触屏也可以通过长按触发。
+    const projDir = e.target.closest?.("[data-proj-dir]")?.dataset.projDir;
+    const dir = projDir ?? e.target.closest?.("[data-dir]")?.dataset.dir;
     const group = e.target.closest?.("[data-group]")?.dataset.group;
+    if (projDir) {
+      const moves = sidebarMoveMenu(projDir, "project");
+      const reset = projectDirs.length > 1 ? [{ label: "按最近活跃重排", onclick: () => resetSidebarGroupOrder("projects") }] : [];
+      const items = moves.length && reset.length ? [...moves, "sep", ...reset] : [...moves, ...reset];
+      if (projDir !== S.workspaceRoot) items.push(...(items.length ? ["sep"] : []), { label: "删除项目…", danger: true, onclick: () => deleteProject(projDir) });
+      if (!items.length) return;
+      e.preventDefault();
+      showMenu({ x: e.clientX, y: e.clientY }, items);
+      return;
+    }
     if (group) {
       const moves = sidebarMoveMenu(group);
-      const reset = sidebarGroups.length > 1 ? [{ label: "按最近活跃重排", onclick: resetSidebarGroupOrder }] : [];
+      const reset = sidebarGroups.length > 1 ? [{ label: "按最近活跃重排", onclick: () => resetSidebarGroupOrder("all") }] : [];
       const items = moves.length && reset.length ? [...moves, "sep", ...reset] : [...moves, ...reset];
       if (dir && dir !== S.workspaceRoot) items.push(...(items.length ? ["sep"] : []), { label: "删除项目…", danger: true, onclick: () => deleteProject(dir) });
       if (!items.length) return;

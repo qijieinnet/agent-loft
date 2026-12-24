@@ -162,7 +162,8 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
   return { page, getSaved: () => saved, getSaves: () => saves, failSave: (value = true) => { failSave = value; }, getBotLoads: () => botLoads, failBotLoad: (value = true) => { failBotLoad = value; }, getOrder: () => dirOrder, getDeletes: () => deletes, failDelete: (value = true) => { failDelete = value; } };
 }
 
-const groupOrder = (page) => page.locator(".conv-list .proj-row").evaluateAll((rows) => rows.map((row) => row.dataset.group));
+const groupOrder = (page) => page.locator(".conv-list .proj-row[data-group]").evaluateAll((rows) => rows.map((row) => row.dataset.group));
+const projDirOrder = (page) => page.locator(".conv-list .proj-row[data-proj-dir]").evaluateAll((rows) => rows.map((row) => row.dataset.projDir));
 
 test("首页优先定位最近活跃的运行中对话，指定会话链接优先", async (t) => {
   const idle = { key: "web:1", agent: "codex", channel: "web", cwd: "/workspace", activeAt: 100 };
@@ -433,7 +434,7 @@ for (const mobile of [false, true]) {
     assert.deepEqual(await keys(), expected.slice(0, 5));
     if (!mobile) {
       const savedDrag = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[1] === "recent" && res.ok());
-      await group.dragTo(page.locator('[data-dir="/workspace/project"]'), { targetPosition: { x: 20, y: 2 } });
+      await group.dragTo(page.locator('[data-group="projects"]'), { targetPosition: { x: 20, y: 2 } });
       await savedDrag;
       assert.equal((await groupOrder(page))[1], "recent");
       assert.deepEqual(await keys(), expected.slice(0, 5), "拖动时会话跟随分组");
@@ -858,10 +859,10 @@ test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷�
   const shared = page.locator('[data-personal-bot="one"]');
   const channel = page.locator('[data-channel-id="one"]');
   const itemOrder = () => page.locator("[data-bot-item]").evaluateAll((rows) => rows.map((r) => r.dataset.botItem));
-  assert.deepEqual(await groupOrder(page), ["bots", "recent", "/workspace"]);
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", "projects"]);
   assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
   await channel.dragTo(section);
-  assert.deepEqual(await groupOrder(page), ["bots", "recent", "/workspace"]);
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", "projects"]);
   assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
   await channel.dragTo(shared, { targetPosition: { x: 16, y: 2 } });
   await Promise.all([
@@ -876,11 +877,11 @@ test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷�
   assert.deepEqual(await itemOrder(), []);
   await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/ui/dir-order") && r.request().postDataJSON().order?.[1] === "bots"),
-    section.dragTo(page.locator('[data-dir="/workspace"]'), { targetPosition: { x: 16, y: 2 } }),
+    section.dragTo(page.locator('[data-group="projects"]'), { targetPosition: { x: 16, y: 2 } }),
   ]);
   await page.reload();
   await page.waitForFunction(() => window.booted);
-  assert.deepEqual(await groupOrder(page), ["recent", "bots", "/workspace"]);
+  assert.deepEqual(await groupOrder(page), ["recent", "bots", "projects"]);
   await section.locator(".conv-item").click();
   await shared.waitFor();
   assert.deepEqual(await itemOrder(), expected);
@@ -892,17 +893,24 @@ test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷�
   assert.deepEqual(await itemOrder(), ["bot:one", "bot:two", "channel:one"]);
 });
 
-test("飞书与项目混合拖拽：置于项目前和项目之间，整组会话跟随，刷新及新设备保留顺序", async (t) => {
+test("项目分组折叠、飞书分组与项目目录独立拖拽，整组会话跟随，刷新及新设备保留顺序", async (t) => {
   const initial = ["/workspace/project-a", "/workspace", "/workspace/project-b"];
   const { page, getOrder } = await fixture(t, { feishu: true, projects: true, order: initial });
+  const projects = page.locator('[data-group="projects"]');
   const bot = page.locator('[data-bot="bot"]');
   const projectA = page.locator('[data-dir="/workspace/project-a"]');
   const projectB = page.locator('[data-dir="/workspace/project-b"]');
-  assert.deepEqual(await groupOrder(page), ["bots", "recent", ...initial, "feishu:bot", "feishu:empty"], "恢复最近时保留旧的项目顺序");
+  assert.deepEqual(await groupOrder(page), ["bots", "recent", "projects", "feishu:bot", "feishu:empty"]);
+  assert.deepEqual(await projDirOrder(page), initial, "恢复项目分组时保留旧的项目顺序");
+  await projects.locator(".conv-item.proj").click();
+  assert.deepEqual(await projDirOrder(page), [], "折叠项目分组后隐藏下属项目行");
+  await projects.locator(".conv-item.proj").click();
+  assert.deepEqual(await projDirOrder(page), initial);
   await bot.locator(".conv-item.proj").click();
   await page.waitForFunction(() => document.querySelectorAll('.conv-list [data-key^="feishu:bot:"]').length === 5);
-  await bot.dragTo(projectB, { targetPosition: { x: 20, y: 2 } });
-  assert.deepEqual(await groupOrder(page), ["bots", "recent", initial[0], initial[1], "feishu:bot", initial[2], "feishu:empty"]);
+  await bot.dragTo(projects, { targetPosition: { x: 20, y: 2 } });
+  const expectedTop = ["bots", "recent", "feishu:bot", "projects", "feishu:empty"];
+  assert.deepEqual(await groupOrder(page), expectedTop);
   const children = await bot.evaluate((row) => {
     const keys = [];
     for (let el = row.nextElementSibling; el && !el.classList.contains("proj-row"); el = el.nextElementSibling) if (el.dataset.key) keys.push(el.dataset.key);
@@ -910,24 +918,24 @@ test("飞书与项目混合拖拽：置于项目前和项目之间，整组会�
   });
   assert.equal(children.length, 5, "展开后的飞书会话与分组一起移动");
   assert.ok(children.every((key) => key.startsWith("feishu:bot:")));
-  await bot.dragTo(projectA, { targetPosition: { x: 20, y: 2 } });
-  assert.equal((await groupOrder(page))[2], "feishu:bot");
-  const savedOrder = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.request().postDataJSON().order?.[3] === initial[2] && res.ok());
+  const savedOrder = page.waitForResponse((res) => res.url().endsWith("/api/ui/dir-order") && res.ok());
   await projectB.dragTo(projectA, { targetPosition: { x: 20, y: 2 } });
-  const expected = ["bots", "recent", "feishu:bot", initial[2], initial[0], initial[1], "feishu:empty"];
-  assert.deepEqual(await groupOrder(page), expected, "项目也能跨过飞书分组调整顺序");
+  const expectedDirs = [initial[2], initial[0], initial[1]];
+  assert.deepEqual(await projDirOrder(page), expectedDirs);
   await savedOrder;
-  assert.deepEqual(getOrder(), expected);
+  assert.ok(getOrder().includes("projects"));
   await page.evaluate(() => {
     S.bots[0].name = "机器人新名字";
     S.convs.get("feishu:bot:0").activeAt = Date.now();
     window.renderSidebar();
   });
-  assert.deepEqual(await groupOrder(page), expected, "改名和新消息不改变固定位置");
+  assert.deepEqual(await groupOrder(page), expectedTop, "改名和新消息不改变固定位置");
+  assert.deepEqual(await projDirOrder(page), expectedDirs);
   await page.evaluate(() => localStorage.removeItem("aim.side"));
   await page.reload();
   await page.waitForFunction(() => window.booted);
-  assert.deepEqual(await groupOrder(page), expected, "仅从账号配置恢复混合顺序");
+  assert.deepEqual(await groupOrder(page), expectedTop, "仅从账号配置恢复顶层顺序");
+  assert.deepEqual(await projDirOrder(page), expectedDirs, "仅从账号配置恢复项目顺序");
 });
 
 for (const mobile of [false, true]) {
@@ -2111,36 +2119,68 @@ for (const mobile of [false, true]) {
       return route.fulfill({ json: { key: info.key, info, bot: summary() } });
     });
     const bar = page.locator(".session-tabs");
-    await bar.waitFor();
-    assert.equal(await bar.locator(".session-pinned .session-close").count(), 0);
-    assert.equal(await bar.locator(".conv-spin").count(), 1);
-    assert.equal(await bar.locator(".unread").count(), 1);
-    assert.equal(await page.locator(".conv-list [data-key^='web:bot-th-']").count(), 0);
-    const add = bar.locator(".session-add");
-    if (mobile) await add.tap();
-    else await add.click();
-    const selected = bar.locator(".selected .session-select");
-    await selected.getByText("新窗口").waitFor();
-    assert.ok(await page.evaluate(() => document.activeElement === ui.input));
-    assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
-    assert.ok(await bar.evaluate(el => el.scrollWidth <= el.clientWidth));
-    await selected.dblclick();
-    const input = page.locator(".session-rename input");
-    await input.fill("日志分析");
-    await input.press("Enter");
-    await selected.getByText("日志分析").waitFor();
-    await bar.locator(".selected .session-close").click();
-    await selected.getByText("后台窗口 4").waitFor();
-    await bar.locator(".session-history").click();
-    await page.locator(".session-history-row").getByText("日志分析").click();
-    await selected.getByText("日志分析").waitFor();
-    await selected.click({ button: "right" });
-    await page.getByRole("button", { name: "删除窗口", exact: true }).click();
-    await page.locator(".confirm-dialog .danger-fill").click();
-    await selected.getByText("后台窗口 4").waitFor();
-    assert.equal(await bar.locator(".session-history").count(), 0);
-    await bar.getByText("主会话").click();
-    await selected.getByText("主会话").waitFor();
+    if (mobile) {
+      const trigger = page.locator(".session-mobile-trigger");
+      await trigger.waitFor();
+      await page.locator(".session-mobile-add").tap();
+      await trigger.getByText("新窗口").waitFor();
+      assert.ok(await page.evaluate(() => document.activeElement === ui.input));
+      assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
+      await trigger.tap();
+      const sheet = page.locator(".session-sheet");
+      await sheet.waitFor();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "重命名", exact: true }).click();
+      const input = page.locator(".session-rename-modal input");
+      await input.fill("日志分析");
+      await input.press("Enter");
+      await trigger.getByText("日志分析").waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "归档关闭", exact: true }).click();
+      await trigger.getByText("后台窗口 4").waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-history-toggle").tap();
+      await sheet.locator(".session-sheet-history-list").getByText("日志分析").click();
+      await trigger.getByText("日志分析").waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "删除窗口", exact: true }).click();
+      await page.locator(".confirm-dialog .danger-fill").click();
+      await trigger.getByText("后台窗口 4").waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-pick").getByText("主会话").click();
+      await trigger.getByText("主会话").waitFor();
+    } else {
+      await bar.waitFor();
+      assert.equal(await bar.locator(".session-pinned .session-close").count(), 0);
+      assert.equal(await bar.locator(".conv-spin").count(), 1);
+      assert.equal(await bar.locator(".unread").count(), 1);
+      assert.equal(await page.locator(".conv-list [data-key^='web:bot-th-']").count(), 0);
+      await bar.locator(".session-add").click();
+      const selected = bar.locator(".selected .session-select");
+      await selected.getByText("新窗口").waitFor();
+      assert.ok(await page.evaluate(() => document.activeElement === ui.input));
+      assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
+      assert.ok(await bar.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await selected.dblclick();
+      const input = page.locator(".session-rename input");
+      await input.fill("日志分析");
+      await input.press("Enter");
+      await selected.getByText("日志分析").waitFor();
+      await bar.locator(".selected .session-close").click();
+      await selected.getByText("后台窗口 4").waitFor();
+      await bar.locator(".session-history").click();
+      await page.locator(".session-history-row").getByText("日志分析").click();
+      await selected.getByText("日志分析").waitFor();
+      await selected.click({ button: "right" });
+      await page.getByRole("button", { name: "删除窗口", exact: true }).click();
+      await page.locator(".confirm-dialog .danger-fill").click();
+      await selected.getByText("后台窗口 4").waitFor();
+      assert.equal(await bar.locator(".session-history").count(), 0);
+      await bar.getByText("主会话").click();
+      await selected.getByText("主会话").waitFor();
+    }
   });
 }
 
@@ -2169,7 +2209,7 @@ test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步
   await page.waitForFunction(() => S.current === "web:shared");
   await bar.getByText("私聊", { exact: true }).click();
   await page.waitForFunction(() => S.current === "web:1");
-  await bar.locator(".session-options").click();
+  await bar.locator(".session-add").click({ button: "right" });
   await page.getByText("新建隔离分支窗口（Worktree）", { exact: true }).click();
   await bar.locator(".selected .session-branch[title='aloft/wt-test']").waitFor();
   await bar.getByText("共享", { exact: true }).click();
@@ -2221,13 +2261,82 @@ for (const mobile of [false, true]) {
       return route.fulfill({ json: { channel, channels: [channel], messages, pending, topic } });
     });
     await page.evaluate(async () => (await import("/views/channels.js")).openChannel("ch_123"));
-    const bar = page.locator(".topbar .session-tabs");
-    const main = bar.getByText("主频道", { exact: true });
     const input = page.locator(".ch-composer-wrap textarea");
     const timeline = page.locator(".ch-timeline");
     await timeline.getByText("消息 main", { exact: true }).waitFor();
-    assert.ok((await timeline.locator(".ch-msg-user").boundingBox()).y >= await bar.evaluate(e => e.getBoundingClientRect().bottom));
     await input.fill("主频道草稿");
+    if (mobile) {
+      const trigger = page.locator(".session-mobile-trigger");
+      const sheet = page.locator(".session-sheet");
+      await page.locator(".session-mobile-add").tap();
+      await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+      assert.equal(await input.inputValue(), "");
+      await page.waitForFunction(() => document.activeElement.matches(".ch-composer-wrap textarea"));
+      await input.fill("并行草稿");
+      await trigger.tap();
+      await sheet.locator(".session-sheet-pick").getByText("主频道", { exact: true }).click();
+      await timeline.getByText("消息 main", { exact: true }).waitFor();
+      assert.equal(await input.inputValue(), "主频道草稿");
+      await trigger.tap();
+      await sheet.locator(".session-sheet-pick").getByText("新话题", { exact: true }).click();
+      await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+      assert.equal(await input.inputValue(), "并行草稿");
+      await trigger.tap();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "重命名", exact: true }).click();
+      await page.getByLabel("话题标题").fill("验证发布");
+      await page.getByLabel("话题标题").press("Enter");
+      await trigger.getByText("验证发布", { exact: true }).waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "归档关闭", exact: true }).click();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-history-toggle").tap();
+      await sheet.locator(".session-sheet-history-list").getByText("验证发布", { exact: true }).click();
+      await page.waitForURL("**/#channel/ch_123/topic_abc");
+      await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+      assert.equal(await input.inputValue(), "并行草稿");
+      await page.reload();
+      await page.waitForFunction(() => window.booted);
+      await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
+      await input.fill("发往话题");
+      await page.locator(".ch-composer-wrap .send-btn").click();
+      await page.waitForFunction(() => !document.querySelector(".ch-composer-wrap textarea").value);
+      assert.equal(posts[0].topicId, "topic_abc");
+      await trigger.tap();
+      await sheet.locator(".session-sheet-pick").getByText("主频道", { exact: true }).click();
+      await timeline.getByText("消息 main", { exact: true }).waitFor();
+      topics[0].unreadCount = 1;
+      await page.evaluate(async () => {
+        const { onChannelWsEvent } = await import("/views/channels.js");
+        onChannelWsEvent({ t: "ch-msg", channelId: "ch_123", message: { id: "bg", topicId: "topic_abc",
+          seq: 2, authorKind: "bot", text: "后台回执", status: "completed" } });
+      });
+      await trigger.locator(".dot.unread").waitFor();
+      assert.equal(await timeline.getByText("后台回执", { exact: true }).count(), 0);
+      assert.equal(await input.inputValue(), "主频道草稿");
+      const ix = { id: "ix1", convKey: "ch:ch_123:b1:topic:topic_abc", spec: { kind: "approval", title: "测试授权", detail: "ls" } };
+      pending.push(ix);
+      await page.evaluate(async ix => {
+        S.pending.set(ix.id, ix);
+        (await import("/views/channels.js")).onChannelWsEvent({ t: "ch-ix", interaction: ix, channelId: "ch_123" });
+        window.renderSidebar();
+      }, ix);
+      await trigger.locator(".dot.ask").waitFor();
+      assert.equal(await timeline.locator(".ch-ix-owner").count(), 0);
+      await page.locator(".approval-source").filter({ hasText: "验证发布" }).click();
+      await page.waitForURL("**/#channel/ch_123/topic_abc");
+      await timeline.locator(".ch-ix-owner").waitFor();
+      await page.locator(".approval-source").waitFor({ state: "hidden" });
+      assert.ok(reads.some(r => r.topicId === "main") && reads.some(r => r.topicId === "topic_abc"));
+      await trigger.tap();
+      await sheet.getByText("独立问答", { exact: true }).click();
+      await timeline.getByText("消息 ask_abc", { exact: true }).waitFor();
+      return;
+    }
+    const bar = page.locator(".topbar .session-tabs");
+    const main = bar.getByText("主频道", { exact: true });
+    assert.ok((await timeline.locator(".ch-msg-user").boundingBox()).y >= await bar.evaluate(e => e.getBoundingClientRect().bottom));
     await bar.locator(".session-add").click();
     await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
     assert.equal(await input.inputValue(), "");
@@ -2281,7 +2390,7 @@ for (const mobile of [false, true]) {
     await timeline.locator(".ch-ix-owner").waitFor();
     await page.locator(".approval-source").waitFor({ state: "hidden" });
     assert.ok(reads.some(r => r.topicId === "main") && reads.some(r => r.topicId === "topic_abc"));
-    await bar.locator(".session-options").click();
+    await bar.locator(".session-add").click({ button: "right" });
     await page.getByText("新建独立问答", { exact: true }).click();
     await timeline.getByText("消息 ask_abc", { exact: true }).waitFor();
   });

@@ -526,6 +526,11 @@ html.shell-all .recent-row:has(.fed-filter-chip) .conv-item.proj {
   padding-right: 48px;
 }
 
+html.shell-all .bot-group-row:hover .conv-item.proj,
+html.shell-all .proj-group-row:hover .conv-item.proj {
+  padding-right: 10px;
+}
+
 /* 存在未登录 / 离线服务器时才显示的紧凑状态条 */
 .fed-status-bar {
   display: flex;

@@ -131,8 +131,17 @@ export function latestLandingTarget() {
   }
   for (const ch of S.botChannels ?? []) {
     if (ch.archivedAt) continue;
-    const at = Math.max(ch.lastMessage?.createdAt ?? 0, ch.updatedAt ?? 0, ch.createdAt ?? 0);
-    consider({ kind: "channel", id: ch.id, activeAt: at }, ch.busy);
+    const topics = Array.isArray(ch.topics) ? ch.topics.filter((t) => t && !t.archivedAt) : [];
+    const mainMsgAt = Math.max(ch.mainState?.lastMessageAt ?? 0, ch.lastMessage?.createdAt ?? 0);
+    const mainAt = topics.length
+      ? (mainMsgAt || ch.createdAt || ch.updatedAt || 0)
+      : Math.max(mainMsgAt, ch.updatedAt ?? 0, ch.createdAt ?? 0);
+    const mainBusy = ch.mainState ? !!ch.mainState.busy : !!ch.busy;
+    consider({ kind: "channel", id: ch.id, topicId: null, activeAt: mainAt }, mainBusy);
+    for (const t of topics) {
+      const tAt = Math.max(t.lastMessageAt ?? 0, t.updatedAt ?? 0, t.createdAt ?? 0);
+      consider({ kind: "channel", id: ch.id, topicId: t.id, activeAt: tAt }, !!t.busy);
+    }
   }
   return running ?? latest;
 }

@@ -219,6 +219,85 @@ export function mergePendingApprovals(serverEntries) {
   return out;
 }
 
+/** 后台/内部派生的 Bot 会话角色（侧栏不可见，绝不作为默认打开的最后会话） */
+const INTERNAL_BOT_ROLES = new Set(["delegation", "analysis", "channel"]);
+
+/** 从单台服务器的规范化摘要中选出默认落点：优先运行中（busy）的最新会话/群组，否则按最近活跃时间。 */
+export function latestLandingTargetOfSummary(summary) {
+  if (!summary?.ok) return null;
+  let latest = null;
+  let running = null;
+  const consider = (target, activeAt, busy) => {
+    const at = Number(activeAt) || 0;
+    const item = { target, activeAt: at, busy: !!busy };
+    if (!latest || item.activeAt > latest.activeAt) latest = item;
+    if (item.busy && (!running || item.activeAt > running.activeAt)) running = item;
+  };
+  const visibleBotKeys = new Set();
+  for (const pb of summary.personalBots ?? []) {
+    if (!pb || pb.archivedAt) continue;
+    if (pb.mainConvKey) visibleBotKeys.add(pb.mainConvKey);
+    if (pb.sharedConvKey) visibleBotKeys.add(pb.sharedConvKey);
+    if (pb.dmConvKey) visibleBotKeys.add(pb.dmConvKey);
+    for (const t of pb.threads ?? []) if (t?.key) visibleBotKeys.add(t.key);
+  }
+  for (const conv of summary.conversations ?? []) {
+    if (!conv || conv.hidden || conv.botThreadArchivedAt) continue;
+    if (conv.botId) {
+      if (INTERNAL_BOT_ROLES.has(conv.botRole)) continue;
+      if (!visibleBotKeys.has(conv.key)) continue;
+    }
+    consider({ kind: "open", key: conv.key }, conv.activeAt ?? 0, conv.busy);
+  }
+  for (const ch of summary.botChannels ?? []) {
+    if (!ch || ch.archivedAt) continue;
+    const topics = Array.isArray(ch.topics) ? ch.topics.filter((t) => t && !t.archivedAt) : [];
+    const mainMsgAt = Math.max(ch.mainState?.lastMessageAt ?? 0, ch.lastMessage?.createdAt ?? 0);
+    const mainAt = topics.length
+      ? (mainMsgAt || ch.createdAt || ch.updatedAt || 0)
+      : Math.max(mainMsgAt, ch.updatedAt ?? 0, ch.createdAt ?? 0);
+    const mainBusy = ch.mainState ? !!ch.mainState.busy : !!ch.busy;
+    consider({ kind: "channel", channelId: ch.id }, mainAt, mainBusy);
+    for (const t of topics) {
+      const tAt = Math.max(t.lastMessageAt ?? 0, t.updatedAt ?? 0, t.createdAt ?? 0);
+      consider({ kind: "channel", channelId: ch.id, topicId: t.id }, tAt, t.busy);
+    }
+  }
+  return running ?? latest;
+}
+
+/**
+ * 跨多台服务器按活跃时间选出冷启动默认落点：
+ * - 仅采信本次实时可达（fresh !== false 且 summary.ok）的服务器；
+ * - 优先跨服运行中（busy）的最新会话/群组，否则选 activeAt 最大的；
+ * - 同级别且时间戳打平时，优先保留 preferServerId（如上次舞台），保持确定性。
+ */
+export function pickLatestFederatedTarget(serverEntries, { preferServerId = null } = {}) {
+  let best = null;
+  for (const entry of serverEntries ?? []) {
+    if (!entry?.server || entry.fresh === false || !entry.summary?.ok) continue;
+    const cand = latestLandingTargetOfSummary(entry.summary);
+    if (!cand) continue;
+    const item = { server: entry.server, ...cand };
+    if (!best) {
+      best = item;
+      continue;
+    }
+    if (item.busy !== best.busy) {
+      if (item.busy) best = item;
+      continue;
+    }
+    if (item.activeAt !== best.activeAt) {
+      if (item.activeAt > best.activeAt) best = item;
+      continue;
+    }
+    if (preferServerId && item.server.id === preferServerId && best.server.id !== preferServerId) {
+      best = item;
+    }
+  }
+  return best;
+}
+
 /** 融合跨服搜索结果（按匹配来源和活跃时间排序） */
 export function mergeSearchResults(perServerResults) {
   const out = [];
@@ -340,17 +419,21 @@ export function createFederation({
     onChange?.();
   }
 
-  function dropRelay(serverId) {
+  function dropRelay(serverId, { retryViaGuest = false } = {}) {
     const r = relays.get(serverId);
     if (!r) return;
     clearTimeout(r.timer);
     r.iframe.remove();
     relays.delete(serverId);
+    const reason = retryViaGuest
+      ? { ok: false, status: 0, retryViaGuest: true, error: "已切换到完整页面" }
+      : { ok: false, status: 0, error: "连接已关闭" };
+    for (const item of r.queue.splice(0)) item.fail(reason);
     for (const [reqId, req] of inflight) {
       if (req.serverId === serverId) {
         clearTimeout(req.timer);
         inflight.delete(reqId);
-        req.resolve({ ok: false, status: 0, error: "连接已关闭" });
+        req.resolve(reason);
       }
     }
   }
@@ -437,7 +520,10 @@ export function createFederation({
         st.status = "loading";
         onChange?.();
       }
-      const res = await request(serverId, "bootstrap", { recent: 15 });
+      let res = await request(serverId, "bootstrap", { recent: 15 });
+      if (res.retryViaGuest && getGuestFrame(serverId)?.ready) {
+        res = await request(serverId, "bootstrap", { recent: 15 });
+      }
       if (res.ok && res.data) {
         updateSummary(serverId, res.data);
         return true;
@@ -602,9 +688,25 @@ export function createFederation({
     }
   }
 
+  async function waitForFresh(timeoutMs = 1200) {
+    if (!active) return;
+    const remotes = getServers().filter((s) => s.id !== getHomeId());
+    if (!remotes.length) return;
+    const job = refreshAll({ force: false });
+    if (timeoutMs <= 0) return;
+    let timer = 0;
+    await Promise.race([
+      job.catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
   function onGuestReady(serverId) {
-    // 完整 Guest iframe 就绪后释放同服务器的轻量 relay，避免重复连接
-    dropRelay(serverId);
+    // 完整 Guest iframe 就绪后释放同服务器的轻量 relay，避免重复连接；在途 bootstrap 自动改走 Guest 重试
+    dropRelay(serverId, { retryViaGuest: true });
   }
 
   function reset() {
@@ -620,6 +722,7 @@ export function createFederation({
     updateSummary,
     refreshServer,
     refreshAll,
+    waitForFresh,
     loadDirPage,
     loadImPage,
     searchRemote,

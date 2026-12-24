@@ -28,6 +28,8 @@ export function renderTopbar() {
   const showExpert = c && !viewTitle && !isChannel;
   // 老版本桌面端把菜单放在窗口顶栏；菜单没有内容时也不放。
   const showMore = !isChannel && !desktopMenu && topMenuItems().length > 0;
+  const sessionBar = isChannel ? channelSessionTabs() : botSessionTabs();
+  const channelActions = isChannel ? renderChannelTopActions(sessionBar?.mobileAdd) : null;
   fill(ui.topbar,
     h("button", { class: "icon-btn menu-btn", onclick: openSide, title: "会话列表" }, icon("menu")),
     h(
@@ -40,19 +42,21 @@ export function renderTopbar() {
           : c
             ? h("span", { class: "conv-name", title: convTitle(c) }, c.botRole === "thread" ? findPersonalBot(c.botId)?.name ?? convTitle(c) : convTitle(c))
             : null,
+      sessionBar?.mobileTrigger ?? null,
       viewTitle ? renderStageServerTabs(S.view) : null,
     ),
     S.view === "memos" ? ui.memoTopActions : null,
     isChannel
-      ? renderChannelTopActions()
+      ? channelActions
       : showExpert || showMore
         ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
+            sessionBar?.mobileAdd ?? null,
             showExpert ? expertAvatarButton(c) : null,
             showExpert && (!c.botId || c.botRole === "thread") ? workspaceButtons() : null,
             showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,
           )
         : null,
-    isChannel ? channelSessionTabs() : botSessionTabs(),
+    sessionBar?.el ?? null,
   );
   renderContext();
   syncDesktopMenu();

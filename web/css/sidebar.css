@@ -278,7 +278,9 @@ button.conv-group:hover {
   color: var(--fg);
 }
 
-.recent-row:hover .conv-item.proj {
+.recent-row:hover .conv-item.proj,
+.projects-row:hover .conv-item.proj,
+.proj-group-row:hover .conv-item.proj {
   padding-right: 10px;
 }
 

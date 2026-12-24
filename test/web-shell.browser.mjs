@@ -409,3 +409,40 @@ test("缓存目录缺失远端时用在线目录重试，缓存期间主动切�
     await cold.close();
   }
 });
+
+test("手机全部模式冷启动按跨服最新活跃时间自动定位到远端最新会话，跳过主服历史拉取", async t => {
+  const { page, context, calls } = await fixture(t);
+  await page.evaluate(() => {
+    window.shell.switchServer("all");
+    window.shell.switchStage("home");
+  });
+  await page.close();
+  calls.length = 0;
+
+  const cold = await context.newPage();
+  await cold.setViewportSize({ width: 390, height: 844 });
+  await cold.route(`${guest}/api/bootstrap*`, async route => {
+    await route.fulfill({
+      json: {
+        user: { id: "u1", role: "admin" },
+        servers: info,
+        agents: [],
+        bots: [],
+        pending: [],
+        conversations: [{ ...conv, key: "web:99", channelId: "99", title: "Remote Latest", activeAt: 9999 }],
+        workspaceRoot: "/tmp",
+        quotaEnabled: false,
+        sidebar: { recent: { next: null }, dirs: [] },
+      },
+    });
+  });
+  await cold.goto(host + "/");
+  await cold.waitForFunction(() => window.booted);
+  assert.equal(await cold.evaluate(() => window.shell.SH.current), "all");
+  assert.equal(await cold.evaluate(() => window.shell.activeStageServer()), serverId);
+  assert.equal(await cold.evaluate(() => localStorage.getItem("aim.server.stage")), serverId);
+  assert.equal(calls.some(c => c.origin === host && c.path.endsWith("/history")), false);
+  const frame = await (await cold.waitForSelector(".server-frame.on iframe")).contentFrame();
+  await frame.waitForFunction(() => window.S?.current === "web:99");
+  await cold.close();
+});

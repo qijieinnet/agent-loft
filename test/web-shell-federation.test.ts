@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error 前端模块没有类型声明
-import { applySavedOrder, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, reorderSavedIds } from "../web/lib/shell-federation.js";
+import { applySavedOrder, createFederation, latestLandingTargetOfSummary, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, pickLatestFederatedTarget, reorderSavedIds } from "../web/lib/shell-federation.js";
 
 const home = { id: "home", name: "Mac mini", icon: "🖥️" };
 const nas = { id: "nas1", name: "NAS", icon: "🗄️" };
@@ -199,4 +199,195 @@ test("并行窗口的审批、忙碌和未读归入 Bot，不进入跨服最近�
   assert.equal(bots[0].latestAt, 12);
   assert.deepEqual(mergeRecentConversations(entries), []);
   assert.deepEqual(mergeProjectDirs(entries), []);
+});
+
+test("latestLandingTargetOfSummary 兼容普通会话、Bot 并行窗口、群组话题，优先运行中并排除内部/归档会话", () => {
+  const summary = normalizeServerSummary({
+    conversations: [
+      { key: "web:1", channel: "web", activeAt: 100 },
+      { key: "bot:internal", botId: "b1", botRole: "delegation", channel: "web", activeAt: 999, busy: true },
+      { key: "bot:arch-thread", botId: "b1", botRole: "thread", botThreadArchivedAt: 50, channel: "web", activeAt: 950 },
+      { key: "bot:t1", botId: "b1", botRole: "thread", channel: "web", activeAt: 300 },
+    ],
+    personalBots: [
+      { id: "b1", name: "莫斯", mainConvKey: "bot:main", defaultConvKey: "bot:main", threads: [{ key: "bot:t1" }] },
+    ],
+    botChannels: [
+      {
+        id: "ch_1",
+        name: "开发群",
+        createdAt: 50,
+        updatedAt: 500,
+        mainState: { busy: false, lastMessageAt: 200 },
+        topics: [
+          { id: "topic_a", lastMessageAt: 450, busy: false },
+          { id: "topic_arch", lastMessageAt: 999, archivedAt: 10, busy: true },
+        ],
+      },
+    ],
+  });
+  const idlePick = latestLandingTargetOfSummary(summary);
+  assert.deepEqual(idlePick, {
+    target: { kind: "channel", channelId: "ch_1", topicId: "topic_a" },
+    activeAt: 450,
+    busy: false,
+  });
+
+  // 当某个 Bot 并行窗口正在运行时，优先命中该运行中窗口
+  const busySummary = normalizeServerSummary({
+    conversations: [
+      { key: "web:1", channel: "web", activeAt: 800 },
+      { key: "bot:t1", botId: "b1", botRole: "thread", channel: "web", activeAt: 300, busy: true },
+    ],
+    personalBots: [
+      { id: "b1", name: "莫斯", mainConvKey: "bot:main", defaultConvKey: "bot:main", threads: [{ key: "bot:t1" }] },
+    ],
+    botChannels: [],
+  });
+  assert.deepEqual(latestLandingTargetOfSummary(busySummary), {
+    target: { kind: "open", key: "bot:t1" },
+    activeAt: 300,
+    busy: true,
+  });
+});
+
+test("pickLatestFederatedTarget 跨服按活跃时间定位，忽略过期/离线缓存并支持 preferServerId 打平", () => {
+  const sHome = normalizeServerSummary({
+    conversations: [{ key: "h1", channel: "web", activeAt: 200 }],
+    pending: [],
+  });
+  const sNas = normalizeServerSummary({
+    conversations: [{ key: "n1", channel: "web", activeAt: 500 }],
+    pending: [],
+  });
+  const sStale = normalizeServerSummary({
+    conversations: [{ key: "stale1", channel: "web", activeAt: 9999, busy: true }],
+    pending: [],
+  });
+
+  // 远端更新时，即使 preferServerId 是 home，也命中远端最新会话
+  const pickedRemote = pickLatestFederatedTarget(
+    [
+      { server: home, summary: sHome, fresh: true },
+      { server: nas, summary: sNas, fresh: true },
+      { server: { id: "offline", name: "Offline" }, summary: sStale, fresh: false },
+    ],
+    { preferServerId: "home" },
+  );
+  assert.equal(pickedRemote?.server.id, "nas1");
+  assert.deepEqual(pickedRemote?.target, { kind: "open", key: "n1" });
+  assert.equal(pickedRemote?.activeAt, 500);
+
+  // 时间戳打平时，优先保留 preferServerId（上次舞台）
+  const sTie = normalizeServerSummary({
+    conversations: [{ key: "n_tie", channel: "web", activeAt: 200 }],
+    pending: [],
+  });
+  const pickedTie = pickLatestFederatedTarget(
+    [
+      { server: home, summary: sHome, fresh: true },
+      { server: nas, summary: sTie, fresh: true },
+    ],
+    { preferServerId: "nas1" },
+  );
+  assert.equal(pickedTie?.server.id, "nas1");
+  assert.deepEqual(pickedTie?.target, { kind: "open", key: "n_tie" });
+
+  // 主服为空会话时，自动落到远端有会话的服务器
+  const sEmpty = normalizeServerSummary({ conversations: [], botChannels: [], pending: [] });
+  const pickedFromEmptyHome = pickLatestFederatedTarget(
+    [
+      { server: home, summary: sEmpty, fresh: true },
+      { server: nas, summary: sNas, fresh: true },
+    ],
+    { preferServerId: "home" },
+  );
+  assert.equal(pickedFromEmptyHome?.server.id, "nas1");
+});
+
+test("createFederation.waitForFresh 在远端全部返回后立即结束，并在超慢远端时受 timeoutMs 上限保护", async (t) => {
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const relays: any[] = [];
+  const fakeDoc = {
+    hidden: false,
+    createElement: (tag: string) => {
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        hidden: false,
+        src: "",
+        removed: false,
+        remove() { this.removed = true; },
+        contentWindow: {
+          postMessage(msg: any) {
+            el.sent.push(msg);
+            if (el.onPost) el.onPost(msg);
+          },
+        },
+        sent: [] as any[],
+      };
+      return el;
+    },
+    body: {
+      append(el: any) {
+        relays.push(el);
+      },
+    },
+  };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDoc });
+  t.after(() => {
+    if (!prevDoc) Reflect.deleteProperty(globalThis, "document");
+    else Object.defineProperty(globalThis, "document", prevDoc);
+  });
+
+  const servers = [
+    { id: "home", name: "Home" },
+    { id: "fast", name: "Fast", url: "https://fast.example.test" },
+    { id: "slow", name: "Slow", url: "https://slow.example.test" },
+  ];
+  const fed = createFederation({
+    getServers: () => servers,
+    getHomeId: () => "home",
+    getGuestFrame: () => null,
+    canFrame: () => true,
+    getOwnerId: () => null,
+    onChange: () => {},
+    onServerState: () => {},
+  });
+  t.after(() => fed.reset());
+
+  fed.setActive(true, { defer: true });
+  // 触发 waitForFresh：fast 很快响应，slow 一直挂起
+  const waitPromise = fed.waitForFresh(120);
+  const fastEl = relays.find((r) => r.src.startsWith("https://fast.example.test"));
+  assert.ok(fastEl, "应立即创建 fast relay");
+  fastEl.onPost = (msg: any) => {
+    if (msg.t === "fed-req") {
+      fed.onMessage({
+        source: fastEl.contentWindow,
+        origin: "https://fast.example.test",
+        data: {
+          ns: "agent-loft",
+          t: "fed-res",
+          reqId: msg.reqId,
+          ok: true,
+          status: 200,
+          data: { conversations: [{ key: "f1", channel: "web", activeAt: 888 }], pending: [] },
+        },
+      });
+    }
+  };
+  fed.onMessage({
+    source: fastEl.contentWindow,
+    origin: "https://fast.example.test",
+    data: { ns: "agent-loft", t: "ready", relay: true, fed: true },
+  });
+
+  const t0 = Date.now();
+  await waitPromise;
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 600, `超时上限应生效，实际耗时 ${elapsed}ms`);
+  assert.equal(fed.getState("fast").status, "ready");
+  assert.equal(fed.getState("fast").stale, false);
+  assert.equal(fed.getState("fast").summary.conversations[0].key, "f1");
+  assert.notEqual(fed.getState("slow").status, "ready");
 });

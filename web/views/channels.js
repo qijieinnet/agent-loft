@@ -1138,17 +1138,26 @@ export function channelSessionTabs() {
   topicBar.update({
     tabs, activeId: C.topicId, noun: "话题", label: "群组话题", onSelect: select,
     onCreate: () => create("topic"),
-    onCreateMenu: ch.canReadOnlyTopic ? anchor => showMenu(anchor, [
-      { label: "新建并行话题", icon: "plus", onclick: () => create("topic") },
-      { label: "新建只读话题", icon: "eye", onclick: () => create("read") },
-      { label: "新建独立问答", icon: "help", onclick: () => create("ask") },
-    ]) : null,
+    createOptions: ch.canReadOnlyTopic ? [
+      { label: "新建并行话题", shortLabel: "并行话题", icon: "plus", onclick: () => create("topic") },
+      { label: "新建只读话题", shortLabel: "只读话题", icon: "eye", onclick: () => create("read") },
+      { label: "新建独立问答", shortLabel: "独立问答", icon: "help", onclick: () => create("ask") },
+    ] : null,
     onRename: (id, title) => change("PATCH", id, { title }),
     onClose: id => change("PATCH", id, { archived: true }),
     onDelete: id => remove(topics.find(t => t.id === id)),
+    hasHistory: !!ch.archivedTopicCount,
     onHistory: ch.archivedTopicCount ? history : null,
+    loadHistory: ch.archivedTopicCount ? async () => {
+      const data = await api(path + "?archived=1");
+      return data.topics.sort((a, b) => b.archivedAt - a.archivedAt).map((t) => ({
+        id: t.id, title: t.title, canDelete: t.canDelete,
+        onRestore: () => void change("PATCH", t.id, { archived: false }),
+        onDelete: t.canDelete ? () => void remove(t) : null,
+      }));
+    } : null,
   });
-  return topicBar.el;
+  return topicBar;
 }
 
 export function renderChannelTopbar() {
@@ -1169,13 +1178,14 @@ async function channelSessionAction(ch, action) {
   }
 }
 
-export function renderChannelTopActions() {
+export function renderChannelTopActions(mobileAdd = null) {
   const ch = currentChannelSummary();
   if (!ch) return null;
   const reset = () => channelSessionAction(ch, "reset");
   return h(
     "div",
     { class: "top-actions", role: "group", "aria-label": "群组操作" },
+    mobileAdd,
     channelAvatarButton(ch, reset),
     h(
       "button",
@@ -1186,6 +1196,11 @@ export function renderChannelTopActions() {
         "aria-label": "更多",
         onclick: (e) => {
           openTopMore(e.currentTarget, [
+            ...(ch.canReadOnlyTopic ? [
+              { label: "新建只读话题", icon: "eye", onclick: () => void api(`/api/channels/${encodeURIComponent(ch.id)}/topics`, { method: "POST", body: { mode: "read" } }).then(r => openChannel(ch.id, r.topic.id)).catch(err => toast(err.message)) },
+              { label: "新建独立问答", icon: "help", onclick: () => void api(`/api/channels/${encodeURIComponent(ch.id)}/topics`, { method: "POST", body: { mode: "ask" } }).then(r => openChannel(ch.id, r.topic.id)).catch(err => toast(err.message)) },
+              "sep",
+            ] : []),
             { label: "开启新对话", icon: "chat", onclick: reset },
             { label: "压缩上下文", icon: "outline", onclick: () => void channelSessionAction(ch, "compact") },
             "sep",

@@ -261,6 +261,11 @@ export function warmupFederation() {
   if (isAllMode()) void federation.refreshAll();
 }
 
+export function waitForFederationLanding(timeoutMs = 1200) {
+  if (!isAllMode()) return Promise.resolve();
+  return federation.waitForFresh(timeoutMs);
+}
+
 export function loadRemoteDirPage(serverId, dir, limit) {
   return federation.loadDirPage(serverId, dir, limit);
 }
@@ -524,11 +529,18 @@ if (desktopFrameless && desktopMac) {
 
 // 缓存目录可能过期。只重试未命中的启动目标，期间的主动切换优先。
 let pendingLanding = null;
+/** 记录每次服务器/舞台切换的序号，用于识别冷启动竞速期间用户是否已主动切换 */
+let navSeq = 0;
+
+export function shellNavSeq() {
+  return navSeq;
+}
 
 /** 外壳上切到哪台（或切到 ALL 融合模式） */
 export function switchServer(id) {
   if (SH.role !== "host") return;
   if (id !== ALL && !SH.servers.some((s) => s.id === id)) return;
+  navSeq++;
   pendingLanding = null;
   closeMenu();
   const prev = SH.current;
@@ -574,6 +586,7 @@ export function switchStage(serverId, target = null) {
     return;
   }
   const changed = SH.stage !== serverId;
+  navSeq++;
   pendingLanding = null;
   SH.stage = serverId;
   localStorage.setItem(LAST_STAGE, serverId);
@@ -658,7 +671,7 @@ export function applyDesktopShellInfo(override, want) {
  * 服务端给的列表（bootstrap 的 servers）。启动时、设置里改了之后调；null 就是没有别的服务器了。
  * 首次调用时 want 选择单服或全部模式，wantStage 指定全部模式下要显示的机台。
  */
-export function applyShellInfo(rawInfo, want, cached = false, wantStage) {
+export function applyShellInfo(rawInfo, want, cached = false, wantStage, opts = {}) {
   if (desktopBlocksWebServers || framed) return;
   if (!cached) baseShellInfo = rawInfo ?? null;
   const info = !cached && desktopOverride && desktopWebServers ? mergeShellInfo(rawInfo, desktopOverride) : rawInfo;
@@ -715,8 +728,8 @@ export function applyShellInfo(rawInfo, want, cached = false, wantStage) {
   }
   const selected = ensureFrame(activeStageServer());
   showCurrent();
-  // 移动端冷启动（侧栏默认收起）或仅加载缓存目录时先错峰，避免抢占主服与当前对话的首屏带宽
-  federation.setActive(isAllMode(), { defer: cached || innerWidth <= 768 });
+  // 移动端冷启动（侧栏默认收起）或仅加载缓存目录时默认错峰；但「全部」模式无目标冷启动需立即并发拉取远端摘要以按时间定位
+  federation.setActive(isAllMode(), { defer: !opts.immediateFederation && (cached || innerWidth <= 768) });
   if (selected) padFrame(selected);
   emit("aim:shell-active");
   rerender();
