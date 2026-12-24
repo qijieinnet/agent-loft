@@ -1,6 +1,6 @@
 {
   "name": "agent-loft",
-  "version": "0.2.253",
+  "version": "0.2.254",
   "type": "module",
   "description": "自托管的个人 AI 工作台。用 Codex、Claude Code 等智能体整理笔记、定时巡检、协作开发，在网页、手机、飞书和微信跟进任务。",
   "keywords": [
