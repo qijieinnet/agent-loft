@@ -1196,14 +1196,13 @@ async function channelSessionAction(ch, action) {
   }
 }
 
-export function renderChannelTopActions(mobileAdd = null) {
+export function renderChannelTopActions() {
   const ch = currentChannelSummary();
   if (!ch) return null;
   const reset = () => channelSessionAction(ch, "reset");
   return h(
     "div",
     { class: "top-actions", role: "group", "aria-label": "群组操作" },
-    mobileAdd,
     channelAvatarButton(ch, reset),
     h(
       "button",

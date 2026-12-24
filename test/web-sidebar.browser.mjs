@@ -2085,10 +2085,48 @@ test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可
   await page.locator(".modal h3", { hasText: "重命名会话" }).waitFor();
 });
 
+async function openSingleSessionSheet(page, mainTitle) {
+  assert.equal(await page.locator(".session-mobile-add").count(), 0);
+  const trigger = page.locator(".session-mobile-trigger");
+  await trigger.getByText(mainTitle, { exact: true }).waitFor();
+  const widths = await page.locator(".top-actions :is(.conv-expert-icon, .top-more)").evaluateAll(
+    buttons => buttons.map(button => button.offsetWidth));
+  assert.deepEqual(widths, [44, 44]);
+  // 点在主名称上方、44px 热区内，验证整行标题都能唤出面板。
+  const name = await page.locator(".top-title .conv-name").boundingBox();
+  await page.touchscreen.tap(name.x + name.width / 2, name.y + name.height / 2 - 20);
+  const sheet = page.locator(".session-sheet");
+  await sheet.waitFor();
+  assert.deepEqual(await sheet.locator(".session-sheet-title").allTextContents(), [mainTitle]);
+  assert.equal(await sheet.locator(".session-sheet-history-toggle").count(), 0);
+  return { trigger, sheet };
+}
+
+async function checkLongSessionTitle(page) {
+  const title = page.locator(".top-title");
+  const name = await title.locator(".conv-name").boundingBox();
+  const trigger = await title.locator(".session-mobile-trigger").boundingBox();
+  const caret = await title.locator(".session-mobile-caret").boundingBox();
+  const actions = await page.locator(".top-actions").boundingBox();
+  assert.ok(trigger.x >= name.x + name.width);
+  assert.ok(Math.abs(name.y + name.height / 2 - trigger.y - trigger.height / 2) < 1);
+  assert.ok(name.width <= (await title.boundingBox()).width * 0.55 + 1);
+  assert.ok(caret.width > 0 && caret.x + caret.width <= trigger.x + trigger.width + 1);
+  assert.ok(trigger.x + trigger.width <= actions.x && actions.x + actions.width <= page.viewportSize().width);
+  for (const selector of [".conv-name", ".session-mobile-name"]) {
+    assert.ok(await title.locator(selector).evaluate(el => {
+      const style = getComputedStyle(el);
+      return el.clientWidth > 0 && el.scrollWidth > el.clientWidth && style.textOverflow === "ellipsis"
+        && style.overflow === "hidden" && style.whiteSpace === "nowrap";
+    }), selector + " 应在单行内截断并显示省略号");
+  }
+}
+
 for (const mobile of [false, true]) {
   test(`Bot 并行窗口切换、重命名、归档恢复和删除 · ${mobile ? "窄屏" : "桌面"}`, async (t) => {
     const main = { key: "web:1", botId: "b1", botRole: "main", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 1, title: "瓦力" };
-    const threads = Array.from({ length: 5 }, (_, i) => ({
+    if (mobile) main.title = "瓦力的移动端发布验证助手";
+    const threads = Array.from({ length: mobile ? 0 : 5 }, (_, i) => ({
       ...main, key: "web:bot-th-" + i, botRole: "thread", title: "后台窗口 " + i, busy: i === 0, resultAt: i === 1 ? 100 : 0,
     }));
     const conversations = [main, ...threads];
@@ -2106,7 +2144,7 @@ for (const mobile of [false, true]) {
       let info = conversations.find((c) => c.key === key);
       if (req.method() === "GET") return route.fulfill({ json: { threads: conversations.filter((c) => c.botThreadArchivedAt) } });
       if (req.method() === "POST") {
-        info = { ...main, key: "web:bot-th-new", botRole: "thread", title: "新窗口" };
+        info = { ...main, key: "web:bot-th-new-" + conversations.length, botRole: "thread", title: "新窗口" };
         conversations.push(info);
       } else if (req.method() === "DELETE") {
         conversations.splice(conversations.indexOf(info), 1);
@@ -2120,34 +2158,37 @@ for (const mobile of [false, true]) {
     });
     const bar = page.locator(".session-tabs");
     if (mobile) {
-      const trigger = page.locator(".session-mobile-trigger");
-      await trigger.waitFor();
-      await page.locator(".session-mobile-add").tap();
+      const { trigger, sheet } = await openSingleSessionSheet(page, "主会话");
+      const create = sheet.locator(".session-sheet-chip", { hasText: "新建窗口" });
+      await create.tap();
       await trigger.getByText("新窗口").waitFor();
       assert.ok(await page.evaluate(() => document.activeElement === ui.input));
       assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
       await trigger.tap();
-      const sheet = page.locator(".session-sheet");
-      await sheet.waitFor();
+      await create.tap();
+      await page.waitForFunction(() => S.current === "web:bot-th-new-2");
+      await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "重命名", exact: true }).click();
       const input = page.locator(".session-rename-modal input");
-      await input.fill("日志分析");
+      const renamed = "日志分析与生产环境异常排查";
+      await input.fill(renamed);
       await input.press("Enter");
-      await trigger.getByText("日志分析").waitFor();
+      await trigger.getByText(renamed).waitFor();
+      await checkLongSessionTitle(page);
       await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "归档关闭", exact: true }).click();
-      await trigger.getByText("后台窗口 4").waitFor();
+      await trigger.getByText("新窗口").waitFor();
       await trigger.tap();
       await sheet.locator(".session-sheet-history-toggle").tap();
-      await sheet.locator(".session-sheet-history-list").getByText("日志分析").click();
-      await trigger.getByText("日志分析").waitFor();
+      await sheet.locator(".session-sheet-history-list").getByText(renamed).click();
+      await trigger.getByText(renamed).waitFor();
       await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "删除窗口", exact: true }).click();
       await page.locator(".confirm-dialog .danger-fill").click();
-      await trigger.getByText("后台窗口 4").waitFor();
+      await trigger.getByText("新窗口").waitFor();
       await trigger.tap();
       await sheet.locator(".session-sheet-pick").getByText("主会话").click();
       await trigger.getByText("主会话").waitFor();
@@ -2224,7 +2265,7 @@ test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步
 for (const mobile of [false, true]) {
   test(`群组并行话题 · ${mobile ? "触屏" : "桌面"} · 草稿、历史、定位与审批`, async t => {
     const channel = {
-      id: "ch_123", name: "开发协作", icon: "#", isOwner: true, canReadOnlyTopic: true,
+      id: "ch_123", name: mobile ? "开发协作与移动端发布验收群" : "开发协作", icon: "#", isOwner: true, canReadOnlyTopic: true,
       bots: [{ botId: "b1", name: "研发", agent: "claude", convKey: "ch:ch_123:b1" }],
       topics: [], archivedTopicCount: 0, mainState: {}, botCount: 1, userCount: 1,
     };
@@ -2266,9 +2307,8 @@ for (const mobile of [false, true]) {
     await timeline.getByText("消息 main", { exact: true }).waitFor();
     await input.fill("主频道草稿");
     if (mobile) {
-      const trigger = page.locator(".session-mobile-trigger");
-      const sheet = page.locator(".session-sheet");
-      await page.locator(".session-mobile-add").tap();
+      const { trigger, sheet } = await openSingleSessionSheet(page, "主频道");
+      await sheet.locator(".session-sheet-chip", { hasText: "并行话题" }).tap();
       await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
       assert.equal(await input.inputValue(), "");
       await page.waitForFunction(() => document.activeElement.matches(".ch-composer-wrap textarea"));
@@ -2284,15 +2324,17 @@ for (const mobile of [false, true]) {
       await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "重命名", exact: true }).click();
-      await page.getByLabel("话题标题").fill("验证发布");
+      const renamed = "验证发布与上线后的回归检查";
+      await page.getByLabel("话题标题").fill(renamed);
       await page.getByLabel("话题标题").press("Enter");
-      await trigger.getByText("验证发布", { exact: true }).waitFor();
+      await trigger.getByText(renamed, { exact: true }).waitFor();
+      await checkLongSessionTitle(page);
       await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "归档关闭", exact: true }).click();
       await trigger.tap();
       await sheet.locator(".session-sheet-history-toggle").tap();
-      await sheet.locator(".session-sheet-history-list").getByText("验证发布", { exact: true }).click();
+      await sheet.locator(".session-sheet-history-list").getByText(renamed, { exact: true }).click();
       await page.waitForURL("**/#channel/ch_123/topic_abc");
       await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
       assert.equal(await input.inputValue(), "并行草稿");
@@ -2324,7 +2366,7 @@ for (const mobile of [false, true]) {
       }, ix);
       await trigger.locator(".dot.ask").waitFor();
       assert.equal(await timeline.locator(".ch-ix-owner").count(), 0);
-      await page.locator(".approval-source").filter({ hasText: "验证发布" }).click();
+      await page.locator(".approval-source").filter({ hasText: renamed }).click();
       await page.waitForURL("**/#channel/ch_123/topic_abc");
       await timeline.locator(".ch-ix-owner").waitFor();
       await page.locator(".approval-source").waitFor({ state: "hidden" });

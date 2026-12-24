@@ -6,8 +6,7 @@
   min-width: 0;
 }
 
-.session-mobile-trigger,
-.session-mobile-add {
+.session-mobile-trigger {
   display: none;
 }
 
@@ -130,39 +129,48 @@
   .session-close { transition: opacity .12s; }
 }
 
-/* ---------- 移动端：零额外顶栏高度，融入原生单行胶囊 + 底部窗口列表 ---------- */
+/* ---------- 移动端：点击单行标题打开底部窗口列表 ---------- */
 @media (max-width: 768px) {
   .topbar > .session-tabs {
     display: none;
   }
   .top-title:has(> .session-mobile-trigger:not([hidden])) {
     position: relative;
-    flex-direction: column;
-    align-items: flex-start;
-    justify-content: center;
-    gap: 1px;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
   .top-title:has(> .session-mobile-trigger:not([hidden])) .conv-name {
-    font-size: 15px;
-    line-height: 1.2;
+    flex: 0 0 auto;
+    max-width: 55%;
+    min-width: 0;
+    padding: 0;
   }
   .session-mobile-trigger:not([hidden]) {
     position: static;
+    flex: 0 1 auto;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    max-width: 100%;
-    height: 18px;
+    gap: 4px;
+    height: 28px;
     padding: 0;
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.2;
     color: var(--fg-soft);
     touch-action: manipulation;
   }
+  .session-mobile-trigger:not([hidden])::before {
+    content: "·";
+    color: var(--fg-faint);
+    flex-shrink: 0;
+  }
+  /* 相对 .top-title 扩展热区，让名称和会话名都能点按。 */
   .session-mobile-trigger:not([hidden])::after {
     content: "";
     position: absolute;
-    inset: -4px 0;
+    inset: -8px 0;
   }
   .session-mobile-name {
     min-width: 0;
@@ -176,16 +184,6 @@
     flex-shrink: 0;
   }
   .session-mobile-caret svg { width: 11px; height: 11px; }
-  .top-actions .session-mobile-add {
-    display: inline-grid;
-    width: 40px;
-    height: 44px;
-    border-radius: 999px;
-    color: var(--fg);
-  }
-  .top-actions:has(> .session-mobile-add) :is(.conv-expert-icon, .top-more) {
-    width: 40px;
-  }
 }
 
 /* ---------- 移动端底部窗口切换面板（复用 .overlay / .modal 原生风格） ---------- */

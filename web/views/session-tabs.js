@@ -1,6 +1,6 @@
 // 通用会话窗口/话题管理组件：
 //   - PC 端（>= 769px）：单行精简融入顶栏，无多余文字备注，+ 与历史按钮沿用站内原生 icon-btn 风格；
-//   - 移动端（<= 768px）：保持原单行顶栏高度，标题下极轻副标唤出底部列表，右上原胶囊内嵌 + 一键新建。
+//   - 移动端（<= 768px）：点按单行标题，在底部列表切换或新建窗口。
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { closeMenu, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 
@@ -25,13 +25,6 @@ export function createSessionTabs() {
     "aria-haspopup": "dialog",
     onclick: () => openSheet(),
   });
-  const mobileAdd = h("button", {
-    class: "icon-btn session-mobile-add",
-    type: "button",
-    title: "新建并行窗口",
-    "aria-label": "新建并行窗口",
-    onclick: () => options?.onCreate?.(),
-  }, icon("plus"));
 
   let lastClick;
   let signature;
@@ -349,8 +342,6 @@ export function createSessionTabs() {
     options = { noun: "窗口", ...next, hasHistory: showHistory };
     const addTitle = "新建并行" + options.noun;
     el.setAttribute("aria-label", next.label ?? "会话窗口");
-    mobileAdd.title = addTitle;
-    mobileAdd.setAttribute("aria-label", addTitle);
 
     const openCreateMenu = createOptions?.length
       ? (anchor) => showMenu(anchor, createOptions)
@@ -382,11 +373,10 @@ export function createSessionTabs() {
       }, icon("clock")),
     );
 
-    // 移动端标题副标：有并行窗口或历史归档时轻巧显现，平时完全隐藏保持纯净单行
+    // 底部列表也是移动端新建入口，只有主会话时仍需显示。
     const current = tabs.find((t) => t.id === activeId) ?? tabs[0];
-    const showTrigger = tabs.length > 1 || showHistory;
-    mobileTrigger.hidden = !showTrigger;
-    if (showTrigger && current) {
+    mobileTrigger.hidden = !current;
+    if (current) {
       const others = tabs.filter((t) => t.id !== current.id);
       const otherState = others.some((t) => t.pending) ? "ask"
         : others.some((t) => t.busy) ? "busy"
@@ -409,5 +399,5 @@ export function createSessionTabs() {
     });
   }
 
-  return { el, mobileTrigger, mobileAdd, update };
+  return { el, mobileTrigger, update };
 }
