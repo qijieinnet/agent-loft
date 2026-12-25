@@ -489,6 +489,17 @@ function ensureFrame(id) {
   return frames.get(id);
 }
 
+function setHostStageInert(inert) {
+  if (ui.layout) {
+    for (const child of ui.layout.children) {
+      if (child === ui.sidebar || child.classList.contains("scrim")) continue;
+      child.inert = inert;
+    }
+  } else if (ui.main) {
+    ui.main.inert = inert;
+  }
+}
+
 function showCurrent() {
   const allMode = SH.role === "host" && SH.current === ALL && SH.servers.length >= 2;
   const stage = allMode ? SH.stage : SH.current;
@@ -498,7 +509,7 @@ function showCurrent() {
   document.documentElement.classList.toggle("shell-all-remote", allMode && remoteStage);
   if (!box) {
     $app.inert = false;
-    if (ui.main) ui.main.inert = false;
+    setHostStageInert(false);
     return;
   }
   // 切离本机时清掉旧会话地址，尚未消费的通知由 applyLanding 转交目标机台。
@@ -507,9 +518,9 @@ function showCurrent() {
     clearHash ? location.pathname + location.search : location.href);
   box.hidden = !remoteStage;
   for (const [id, f] of frames) f.wrap.classList.toggle("on", id === stage);
-  // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏可交互，仅把底层本机主舞台设 inert
+  // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏可交互，仅把底层本机主舞台（含设置页等非侧栏节点）设 inert
   $app.inert = remoteStage && !allMode;
-  if (ui.main) ui.main.inert = remoteStage && allMode;
+  setHostStageInert(remoteStage && allMode);
 }
 
 function notifyFramesActive() {

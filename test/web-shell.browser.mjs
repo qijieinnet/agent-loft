@@ -446,3 +446,55 @@ test("手机全部模式冷启动按跨服最新活跃时间自动定位到远�
   await frame.waitForFunction(() => window.S?.current === "web:99");
   await cold.close();
 });
+
+test("macOS 桌面端全部模式切远端舞台时，清除底层主舞台与设置页 drag 并同步 inert", async t => {
+  const { page } = await fixture(t);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.evaluate(async () => {
+    document.documentElement.classList.add("in-desktop", "desktop-frameless", "desktop-mac");
+    const { openSettings } = await import("/settings/index.js");
+    await openSettings();
+    window.shell.switchServer("all");
+    window.shell.switchStage("a1b2c3d4");
+  });
+  const desktopState = await page.evaluate(() => {
+    const region = el => (el ? getComputedStyle(el).webkitAppRegion || getComputedStyle(el).getPropertyValue("-webkit-app-region") : null);
+    return {
+      hasClass: document.documentElement.classList.contains("shell-all-remote"),
+      mainInert: document.querySelector(".main")?.inert,
+      settingsInert: document.querySelector(".settings-view")?.inert,
+      topbar: region(document.querySelector(".topbar")),
+      settingsHeader: region(document.querySelector(".settings-header")),
+      serverFrames: region(document.querySelector(".server-frames")),
+      sidebar: region(document.querySelector(".sidebar")),
+      switchBtn: region(document.querySelector(".side-switch .server-switch")),
+    };
+  });
+  assert.equal(desktopState.hasClass, true);
+  assert.equal(desktopState.mainInert, true);
+  assert.equal(desktopState.settingsInert, true);
+  assert.equal(desktopState.topbar, "no-drag");
+  assert.equal(desktopState.settingsHeader, "no-drag");
+  assert.equal(desktopState.serverFrames, "no-drag");
+  assert.equal(desktopState.sidebar, "drag");
+  assert.equal(desktopState.switchBtn, "no-drag");
+
+  // 窄屏下远端全屏 iframe 盖住侧栏：侧栏未展开时也必须为 no-drag
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrowSidebar = await page.evaluate(() => getComputedStyle(document.querySelector(".sidebar")).webkitAppRegion);
+  assert.equal(narrowSidebar, "no-drag");
+
+  // 切回本机舞台后恢复设置页与主舞台可交互，顶部切换条本身为 no-drag
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.evaluate(() => window.shell.switchStage("home"));
+  const homeState = await page.evaluate(() => ({
+    mainInert: document.querySelector(".main")?.inert,
+    settingsInert: document.querySelector(".settings-view")?.inert,
+    settingsHeader: getComputedStyle(document.querySelector(".settings-header")).webkitAppRegion,
+    stageTabs: getComputedStyle(document.querySelector(".settings-header .stage-srv-tabs")).webkitAppRegion,
+  }));
+  assert.equal(homeState.mainInert, false);
+  assert.equal(homeState.settingsInert, false);
+  assert.equal(homeState.settingsHeader, "drag");
+  assert.equal(homeState.stageTabs, "no-drag");
+});

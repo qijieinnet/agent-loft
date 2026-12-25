@@ -373,11 +373,13 @@
 .in-desktop .settings-header {
   -webkit-app-region: drag;
 }
-.in-desktop .topbar :is(button, a, input, select, textarea, label, .conv-name),
+.in-desktop .topbar :is(button, a, input, select, textarea, label, .conv-name, .stage-srv-tabs),
 .in-desktop .side-top :is(button, a, input, select, textarea, label),
 .in-desktop .side-switch :is(button, a, input, select, textarea, label),
-.in-desktop .settings-header :is(button, a, input, select, textarea, label),
-.in-desktop #app[inert] :is(.topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
+.in-desktop .settings-header :is(button, a, input, select, textarea, label, .settings-server-tabs, .stage-srv-tabs),
+html.in-desktop #app[inert] :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
+html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-list-bar, .memo-bar, .settings-header),
+.in-desktop :is(.server-frames, .server-frame),
 .in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
 .in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
   -webkit-app-region: no-drag;
@@ -420,6 +422,11 @@ html.desktop-frameless.desktop-mac .auth-switch {
 
   html.desktop-frameless.desktop-mac .settings-header {
     padding-left: calc(var(--mac-tl-w) + 8px);
+  }
+
+  /* 窄窗口「全部」融合模式显示远端全屏 iframe 时，收起的底层侧栏不能继续暴露 drag 穿透远端左上角 */
+  html.in-desktop.shell-all-remote #app .layout:not(.side-open):not(.side-dragging) :is(.sidebar, .side-switch, .side-top) {
+    -webkit-app-region: no-drag;
   }
 }
 

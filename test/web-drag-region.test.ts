@@ -1,0 +1,38 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const read = (rel: string) => fs.readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+
+test("macOS 桌面端顶栏拖拽区：远端舞台覆盖时禁止底层主舞台与设置页穿透 drag", () => {
+  const topbar = read("web/css/topbar.css");
+  const memos = read("web/css/memos.css");
+  const shell = read("web/lib/shell.js");
+
+  // 全部模式切到远端舞台时，清除底层主舞台、设置页和备忘录工具栏的 drag
+  assert.match(
+    topbar,
+    /html\.in-desktop\.shell-all-remote\s+#app\s+:is\([^)]*\.main[^)]*\.settings-view[^)]*\.topbar[^)]*\.memo-list-bar[^)]*\.memo-bar[^)]*\.settings-header[^)]*\)/,
+  );
+  // 单服远端模式（#app[inert]）同时清除 .sidebar 本身的 drag
+  assert.match(
+    topbar,
+    /html\.in-desktop\s+#app\[inert\]\s+:is\([^)]*\.sidebar[^)]*\.topbar[^)]*\.settings-header[^)]*\)/,
+  );
+  // 窄屏全部模式切远端且侧栏未展开时，清除底层 .sidebar / .side-switch / .side-top 的 drag
+  assert.match(
+    topbar,
+    /html\.in-desktop\.shell-all-remote\s+#app\s+\.layout:not\(\.side-open\):not\(\.side-dragging\)\s+:is\(\.sidebar,\s*\.side-switch,\s*\.side-top\)/,
+  );
+  // 远端容器兜底声明 no-drag，且顶栏与设置页的服务器切换条容器为 no-drag
+  assert.match(topbar, /\.in-desktop\s+:is\(\.server-frames,\s*\.server-frame\)/);
+  assert.match(topbar, /\.in-desktop\s+\.topbar\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
+  assert.match(topbar, /\.in-desktop\s+\.settings-header\s+:is\([^)]*\.settings-server-tabs[^)]*\.stage-srv-tabs[^)]*\)/);
+
+  // 备忘录工具栏的非 button 交互控件与服务器切换条同样为 no-drag
+  assert.match(memos, /\.in-desktop\s+:is\(\.memo-list-bar,\s*\.memo-bar\)\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
+
+  // shell.js 切换远端舞台时同步管理 .layout 下非侧栏舞台节点（含 .settings-view）的 inert
+  assert.match(shell, /function setHostStageInert\(/);
+  assert.match(shell, /child\.inert = inert/);
+});

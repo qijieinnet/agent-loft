@@ -163,7 +163,7 @@
   .topbar.memo-topbar { display: none; }
   .memo-page { padding-top: env(safe-area-inset-top); }
   .in-desktop :is(.memo-list-bar, .memo-bar) { -webkit-app-region: drag; }
-  .in-desktop :is(.memo-list-bar, .memo-bar) button { -webkit-app-region: no-drag; }
+  .in-desktop :is(.memo-list-bar, .memo-bar) :is(button, a, input, select, textarea, label, .stage-srv-tabs) { -webkit-app-region: no-drag; }
   .memo-page.has-file.tree-collapsed { grid-template-columns: minmax(0, 1fr); }
   .memo-page.has-file.tree-collapsed .memo-side { display: none; }
 }
