@@ -136,7 +136,6 @@ function renderSwitcher(el) {
   const btn = h(
     "button",
     { class: `server-switch${isAll ? " is-all" : ""}`, title: "切换服务器", "aria-haspopup": "menu" },
-    isAll ? h("span", { class: "srv-all-icon" }, icon("grid")) : null,
     h("span", { class: "srv-name" }, cur.name),
     h("span", { class: "srv-chev" }, icon("down")),
   );
@@ -156,7 +155,6 @@ function openSwitchMenu(btn) {
     {
       class: "srv-item srv-item-all",
       label: [
-        h("span", { class: "srv-all-icon" }, icon("grid")),
         h("span", { class: "srv-item-name", "data-server": ALL }, "全部"),
         h("span", { hidden: true }),
       ],

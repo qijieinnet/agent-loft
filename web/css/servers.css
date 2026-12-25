@@ -282,21 +282,6 @@ body:has(> .server-frames:not([hidden])) .shell-connecting {
 
 /* ---------- 多服务器「全部」融合模式（联邦侧栏 + 隔离舞台） ---------- */
 
-.srv-all-icon {
-  display: inline-grid;
-  flex-shrink: 0;
-  color: var(--fg-soft);
-}
-
-.srv-all-icon svg {
-  width: 15px;
-  height: 15px;
-}
-
-.server-switch.is-all .srv-all-icon {
-  color: var(--fg);
-}
-
 /* 桌面端：融合模式切到远端服务器时，iframe 只占右侧舞台区域，左侧继续显示外壳融合侧栏 */
 html.shell-all.shell-all-remote .server-frames {
   left: var(--side-w);
