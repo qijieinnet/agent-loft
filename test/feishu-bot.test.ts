@@ -264,7 +264,7 @@ const click = (value: any, chatId = "oc_chat", openId = "ou_owner") =>
     action: { value },
   });
 
-test("/web 接上 Web 会话：飞书说的话进那条会话，回复、Web 上的话、授权卡都发到飞书；/detach 回来", async () => {
+test("/web 接上 Web 会话：仅同步来源为飞书的轮次（回复与授权卡），Web 发起的轮次不打扰飞书；/detach 回来", async () => {
   const web = "web:t1";
   hub.ensure({ key: web, channel: "web", channelId: "web", defaultAgent: "claude", title: "网页上的活" });
   sent.length = 0;
@@ -294,19 +294,30 @@ test("/web 接上 Web 会话：飞书说的话进那条会话，回复、Web 上
   // 自己在飞书说的话不回显
   assert.ok(!sent.some((s) => cardText(s.body).includes("**飞书**：飞书里接着说")));
 
+  // Web 端发起的普通对话与授权不再同步到飞书，避免在 Web 操作时飞书一直弹提醒
   sent.length = 0;
   hub.send(web, { text: "网页上补一句", attachments: [] }, { channel: "web", channelId: "web", name: "Web" });
   await tick(200);
-  assert.ok(sent.some((s) => s.chatId === "oc_chat" && cardText(s.body).includes("💻 **Web**：网页上补一句")));
-  assert.ok(sent.some((s) => s.chatId === "oc_chat" && cardText(s.body).includes("claude 收到：网页上补一句")));
+  assert.equal(sent.filter((s) => s.chatId === "oc_chat").length, 0, "Web 端发起的轮次不应同步到飞书");
 
-  // Web 会话里的授权：飞书上能点
   sent.length = 0;
   outcomes.length = 0;
   hub.send(web, { text: "需要授权", attachments: [] }, { channel: "web", channelId: "web", name: "Web" });
   await tick(200);
+  assert.equal(sent.filter((s) => s.chatId === "oc_chat").length, 0, "Web 端发起的授权卡不应推到飞书");
+  const webPending = interactions.listPending(web)[0];
+  assert.ok(webPending, "Web 授权应正常挂起等待 Web 端处理");
+  interactions.decide(webPending!.id, "allow-once", "web");
+  await tick(200);
+  assert.equal(sent.filter((s) => s.chatId === "oc_chat").length, 0, "Web 端授权后的回复也不应推到飞书");
+
+  // 飞书端发起的轮次触发授权：授权卡正常发到飞书并可点击通过
+  sent.length = 0;
+  outcomes.length = 0;
+  await message("ou_owner", "需要授权");
+  await tick(200);
   const approval = sent.find((s) => s.chatId === "oc_chat" && cardText(s.body).includes("允许一次"));
-  assert.ok(approval, "授权卡没发到飞书");
+  assert.ok(approval, "飞书发起轮次的授权卡没发到飞书");
   const allowed = await click(buttonValue(approval!.body, "允许一次"));
   assert.equal(allowed.toast.type, "success");
   await tick(200);
@@ -585,7 +596,7 @@ test("旧版私人会话和已有任务可继续使用，解绑后停止续聊�
   await message("ou_owner", "/bind " + createLinkCode(owner.id).code, dm);
   await bot.attachTo(dmKey, key, "ou_owner");
   assert.equal(bot.attachedWeb(dmKey), key);
-  assert.equal(bot.deliversAssistantReply(key, "ou_owner"), true);
+  assert.equal(bot.deliversAssistantReply(key, "ou_owner"), false);
   assert.deepEqual(bot.chatsOf(key), [dm]);
   const runner = await import("../src/core/task-runner.js");
   const { createTask } = await import("../src/core/tasks.js");
@@ -593,12 +604,13 @@ test("旧版私人会话和已有任务可继续使用，解绑后停止续聊�
     target: { kind: "conv", key }, schedule: { kind: "daily", time: "10:00" }, notify: "always" }, "user");
   runner.startTaskRunner();
   try {
+    sent.length = 0;
     const done = new Promise<void>((resolve) => hub.once("task", () => resolve()));
     assert.equal(runner.runTaskNow(task), undefined);
     await done;
     await tick();
     assert.equal(task.runs[0]?.status, "notified");
-    assert.ok(sent.some((entry) => entry.chatId === dm && cardText(entry.body).includes("bot 例行检查")));
+    assert.equal(sent.some((entry) => entry.chatId === dm && cardText(entry.body).includes("bot 例行检查")), false, "未开启飞书推送的定时任务不经挂接镜像发到飞书");
   } finally {
     runner.stopTaskRunner();
   }
@@ -681,6 +693,12 @@ test("飞书 /bot 选 Bot 与 1:1 专属绑定（boundBotId）权限隔离", { t
     await tick();
     assert.equal(bot.attachedWeb(bot.keyOf(ownerDm)), personalBot.mainConvKey);
     assert.ok(sent.some((e) => cardText(e.body).includes("codex 收到：查本月账单")));
+
+    // 1b. 已绑定专属 Bot 后，在 Web 端往该 Bot 发送任务不再向飞书发消息提醒
+    sent.length = 0;
+    hub.send(personalBot.mainConvKey, { text: "在网页端发一个任务", attachments: [] }, { channel: "web", channelId: "web", name: "Web" });
+    await tick(200);
+    assert.equal(sent.filter((e) => e.chatId === ownerDm).length, 0, "Web 端发送给 Bot 的任务不应同步到绑定的飞书聊天");
 
     // 2. /bot 命令也能列出自己的 Bot
     sent.length = 0;

@@ -14,7 +14,7 @@ import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBot
 import { canAccessBotChannel, findChannelByFeishuChat } from "../../core/bot-channels.js";
 import { channelApprovalRecipient, registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
-import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope } from "../../core/hub.js";
+import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope, type Origin } from "../../core/hub.js";
 import { interactions, type Interaction } from "../../core/interactions.js";
 import { parseCommand } from "../../core/commands.js";
 import { Dedup } from "../../core/dedup.js";
@@ -80,6 +80,8 @@ export class FeishuBot {
   private typing = new Map<string, { messageId: string; reactionId: string }>();
   /** 交互 id → 发出去的飞书卡片（可能发在好几个聊天里） */
   private cards = new Map<string, { chatId: string; messageId: string }[]>();
+  /** 飞书提问卡作答触发的后续 card 轮次：会话键 → 发起作答的飞书聊天 */
+  private cardFollowUps = new Map<string, string>();
   /** (会话键, 聊天) → 最后一个在这个聊天里说话的人。卡片默认只让他点 */
   private operators = new Map<string, string>();
   /** 附件要先下载才能送，紧跟着的文字不能抢在前面 —— 每条会话一条串行链 */
@@ -226,11 +228,27 @@ export class FeishuBot {
     return watchersOf(key, this.prefix).filter((k) => this.canSee(k, conv));
   }
 
-  /** 绑定私聊已经通过续聊收到这次回复时，免去第二条任务/Bot 推送。 */
-  deliversAssistantReply(key: string, openId: string): boolean {
-    const conv = getConversation(key);
-    return !!(conv?.assistant || conv?.botId) && this.watchers(key).some((k) =>
-      getConversation(k)?.boundOpenId?.trim().toLowerCase() === openId.trim().toLowerCase());
+  /**
+   * 挂接的 Bot / Web 会话（!this.mine(key)）不再镜像 Web / 定时任务等非飞书轮次，
+   * 因此定时任务与 Bot 主动通知统一交由各自的推送策略投递，不再被此方法抑制。
+   */
+  deliversAssistantReply(_key: string, _openId: string): boolean {
+    return false;
+  }
+
+  /**
+   * 判定会话 key 当前轮次是否应同步画到飞书 chatId：
+   * - 飞书自身原生会话（this.mine(key)）：始终同步；
+   * - 挂接的 Bot / Web 会话（boundBotId、/bot、/web）：仅同步来源为本飞书聊天的轮次
+   *   （以及由本飞书聊天提问卡作答触发的 card 续轮），避免 Web 端操作时频繁往飞书弹提醒。
+   */
+  private shouldSyncTurn(key: string, chatId: string, origin?: Origin): boolean {
+    if (this.mine(key)) return true;
+    const o = origin ?? hub.currentTurnOrigin(key);
+    if (!o) return false;
+    if (o.channel === "feishu") return o.channelId === this.cfg.id && (!o.chatId || o.chatId === chatId);
+    if (o.channel === "card") return this.cardFollowUps.get(key) === chatId;
+    return false;
   }
 
   /** 向已绑定用户发送 Bot 主动通知卡片：若已有私聊会话，附带一键「接上此 Bot 追问」交互按钮 */
@@ -625,7 +643,8 @@ export class FeishuBot {
     const { key, ev } = env;
     switch (ev.type) {
       case "user": {
-        // 别处（Web、别的飞书聊天）说的话，同步一句过来，不然这边看着没头没尾
+        // 仅飞书原生会话把别处（Web、别的飞书聊天）说的话同步过来；挂接的 Bot / Web 会话仅同步来源为飞书的轮次
+        if (!this.mine(key)) return;
         const o = ev.origin;
         const here = o.channel === "feishu" && o.channelId === this.cfg.id && (!o.chatId || o.chatId === chatId);
         // 定时任务的提示词不同步过来：每次运行都发一条，飞书里就全是它了。结果出来时再带上任务名
@@ -638,12 +657,18 @@ export class FeishuBot {
       }
       // 定时任务这一轮不画过程卡：跑完之前不知道要不要提醒，卡片一发出去飞书就响了
       case "step":
+        if (!this.shouldSyncTurn(key, chatId)) return;
         if (!hub.currentTaskTurn(key)) this.stream(key, chatId).addStep(ev.text);
         return;
       case "text":
+        if (!this.shouldSyncTurn(key, chatId)) return;
         if (!hub.currentTaskTurn(key)) this.stream(key, chatId).addText(ev.text);
         return;
       case "result": {
+        const origin = ev.origin ?? hub.currentTurnOrigin(key);
+        const allow = this.shouldSyncTurn(key, chatId, origin);
+        if (origin?.channel === "card" && this.cardFollowUps.get(key) === chatId) this.cardFollowUps.delete(key);
+        if (!allow) return;
         const stream = this.stream(key, chatId);
         if (ev.silent) stream.finish("", ev.footer, true);
         else if (ev.task) stream.finish(`⏰ **${ev.task.title}**\n\n${ev.text}`, ev.footer);
@@ -652,6 +677,10 @@ export class FeishuBot {
         return;
       }
       case "error": {
+        const origin = ev.origin ?? hub.currentTurnOrigin(key);
+        const allow = this.shouldSyncTurn(key, chatId, origin);
+        if (origin?.channel === "card" && this.cardFollowUps.get(key) === chatId) this.cardFollowUps.delete(key);
+        if (!allow) return;
         const stream = this.stream(key, chatId);
         stream.finish("", "出错");
         void stream.drain().then(() => {
@@ -661,6 +690,7 @@ export class FeishuBot {
         return;
       }
       case "notice":
+        if (!this.shouldSyncTurn(key, chatId)) return;
         void this.client.sendCard(chatId, replyCard(ev.text));
         return;
       default:
@@ -690,7 +720,10 @@ export class FeishuBot {
       if (recipient && this.isAuthorized(recipient)) await this.showInteractionIn(i, recipient, true);
       return;
     }
-    for (const chatId of this.chatsOf(i.convKey)) await this.showInteractionIn(i, chatId);
+    for (const chatId of this.chatsOf(i.convKey)) {
+      if (!this.shouldSyncTurn(i.convKey, chatId)) continue;
+      await this.showInteractionIn(i, chatId);
+    }
   }
 
   private async showInteractionIn(i: Interaction, chatId: string, direct = false): Promise<void> {
@@ -1134,6 +1167,7 @@ export class FeishuBot {
         };
       }
       case "ask": {
+        if (request && chatId && !this.mine(request.convKey)) this.cardFollowUps.set(request.convKey, chatId);
         const state = interactions.select(envelope.r, envelope.q, envelope.o, envelope.v === 1, by);
         if (!state) return stale(interactions.get(envelope.r));
         if (state.submitted) {
@@ -1146,6 +1180,7 @@ export class FeishuBot {
         };
       }
       case "ask-submit": {
+        if (request && chatId && !this.mine(request.convKey)) this.cardFollowUps.set(request.convKey, chatId);
         const result = interactions.submit(envelope.r, by);
         if (!result) return stale(interactions.get(envelope.r));
         if ("missing" in result) return { toast: { type: "warning", content: "还有问题没选，选完再提交。" } };
@@ -1153,6 +1188,7 @@ export class FeishuBot {
         return { toast: { type: "success", content: "已回答" }, card: { type: "raw", data: settledCard(result) } };
       }
       case "ask-skip": {
+        if (request && chatId && !this.mine(request.convKey)) this.cardFollowUps.set(request.convKey, chatId);
         const result = interactions.skip(envelope.r, "已在飞书跳过，agent 会按合理的默认继续");
         if (!result) return stale(interactions.get(envelope.r));
         this.cards.delete(result.id);
