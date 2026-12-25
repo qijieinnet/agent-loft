@@ -10,7 +10,27 @@ const mem = await import("../src/core/memory.js");
 const chats = await import("../src/core/chat-history.js");
 const sums = await import("../src/core/memory-summaries.js");
 const sync = await import("../src/core/memory-sync-store.js");
-const { connectLink, enableRelay, reset, servePull, servePush, status, syncNow } = await import("../src/core/memory-sync.js");
+const {
+  bindLocalScope,
+  connectLink,
+  createAndBindScope,
+  enableRelay,
+  publishLocalScope,
+  reset,
+  resolveV2Conflict,
+  serveCatalog,
+  servePull,
+  servePullV2,
+  servePush,
+  servePushV2,
+  status,
+  syncNow,
+  unbindLocalScope,
+} = await import("../src/core/memory-sync.js");
+const profiles = await import("../src/core/memory-profile.js");
+const botsMod = await import("../src/core/bots.js");
+const channelsMod = await import("../src/core/bot-channels.js");
+const cfgMod = await import("../src/core/config.js");
 const links = await import("../src/core/instance-links.js");
 const users = await import("../src/core/users.js");
 
@@ -209,9 +229,17 @@ test("memory-sync uses instance-link channel with Cloudflare Access and rotates 
     const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
     assert.equal(peer.user_id, relay);
     if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
-    assert.equal(sub, "memory-sync/v1/push");
-    servePush(peer, body.changes);
-    return Response.json({ ok: true });
+    if (sub === "memory-sync/v1/push") {
+      servePush(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/catalog") return Response.json(serveCatalog(peer, body.slots));
+    if (sub === "memory-sync/v2/push") {
+      servePushV2(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/pull") return Response.json(servePullV2(peer, body.cursors));
+    return Response.json({ error: "not found" }, { status: 404 });
   });
 
   enableRelay(relay);
@@ -227,7 +255,16 @@ test("memory-sync uses instance-link channel with Cloudflare Access and rotates 
   const link = await links.createOutboundLink(owner, { url, code, access: first });
   connectLink(owner, link.id);
   await syncNow(owner);
-  assert.deepEqual(new Set(requests), new Set(["link/v1/pair", "memory-sync/v1/push", "memory-sync/v1/pull"]));
+  assert.deepEqual(
+    new Set(requests),
+    new Set([
+      "link/v1/pair",
+      "memory-sync/v1/push",
+      "memory-sync/v1/pull",
+      "memory-sync/v2/catalog",
+      "memory-sync/v2/pull",
+    ]),
+  );
   assert.ok(status(owner).accessConfigured);
   assert.ok(!JSON.stringify(status(owner)).includes(first.clientSecret));
   assert.equal(mem.readMemory(relay).items[0]?.text, "through Access");
@@ -240,7 +277,7 @@ test("memory-sync uses instance-link channel with Cloudflare Access and rotates 
   links.updateOutboundLink(owner, link.id, { access: null });
   await syncNow(owner);
   assert.equal(status(owner).accessConfigured, false);
-  assert.equal(requests.at(-1), "memory-sync/v1/pull");
+  assert.equal(requests.at(-1), "memory-sync/v2/pull");
 });
 
 test("reset clears memory-sync mode while preserving channels and local data, and switching channels works cleanly", async (t) => {
@@ -283,8 +320,17 @@ test("reset clears memory-sync mode while preserving channels and local data, an
     const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
     assert.equal(peer.user_id, relayUser);
     if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
-    servePush(peer, body.changes);
-    return Response.json({ ok: true });
+    if (sub === "memory-sync/v1/push") {
+      servePush(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/catalog") return Response.json(serveCatalog(peer, body.slots));
+    if (sub === "memory-sync/v2/push") {
+      servePushV2(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/pull") return Response.json(servePullV2(peer, body.cursors));
+    return Response.json({ error: "not found" }, { status: 404 });
   });
 
   mem.addMemoryItem(relayA, "from relay A", "user");
@@ -328,4 +374,188 @@ test("reset clears memory-sync mode while preserving channels and local data, an
   assert.equal(status(node).error, null);
   assert.equal(chats.searchHistory(relayB, "localchatonnode").length, 1);
   assert.equal(mem.readMemory(relayB).items.length, 2);
+});
+
+test("V2 sync: no auto name matching, manual 1:1 bind with union merge, L2 profiles, conflict resolution, and one-click create", async (t) => {
+  cfgMod.loadConfig();
+  cfgMod.saveConfig({
+    ...cfgMod.config(),
+    agents: {
+      ...cfgMod.config().agents,
+      claude: { ...cfgMod.config().agents.claude, enabled: true },
+    },
+  });
+
+  const relay = users.createUser({ name: "v2-relay", password: "password-1" }).id;
+  const client = users.createUser({ name: "v2-client", password: "password-2" }).id;
+  const url = "https://v2-relay.example.test";
+
+  t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
+    assert.ok(target.startsWith(url + "/api/services/"));
+    const sub = target.slice((url + "/api/services/").length);
+    const body = JSON.parse(String(init.body));
+    if (sub === "link/v1/pair") return Response.json(links.redeemLinkInvite(body.code, body.device, body.name));
+    const headers = new Headers(init.headers);
+    const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
+    assert.equal(peer.user_id, relay);
+    if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
+    if (sub === "memory-sync/v1/push") {
+      servePush(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/catalog") return Response.json(serveCatalog(peer, body.slots));
+    if (sub === "memory-sync/v2/push") {
+      servePushV2(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    if (sub === "memory-sync/v2/pull") return Response.json(servePullV2(peer, body.cursors));
+    throw new Error("unexpected path: " + sub);
+  });
+
+  // 1. Both devices independently create same-named Bot ("莫斯") and Channel ("Agent Loft") with distinct histories
+  const relayBot = botsMod.createBot(relay, { name: "莫斯", description: "架构师", soul: "冷静客观", engine: "claude" }, ["claude"]);
+  const clientBot = botsMod.createBot(client, { name: "莫斯", description: "本地副本", soul: "本地人设", engine: "claude" }, ["claude"]);
+  const relayCh = channelsMod.createBotChannel(relay, { name: "Agent Loft", title: "开发群", instructions: "主分支开发", icon: "#", color: "#5b7cfa" });
+  const clientCh = channelsMod.createBotChannel(client, { name: "Agent Loft", title: "本地群", instructions: "本地指令" });
+
+  // Also create an extra Bot & Channel on relay ONLY (to test one-click create & bind on client)
+  const relayOnlyBot = botsMod.createBot(relay, { name: "巡检官", description: "负责巡检", soul: "严谨巡检", engine: "claude" }, ["claude"]);
+  const relayOnlyCh = channelsMod.createBotChannel(relay, { name: "运维群", title: "生产运维", instructions: "先备份再变更", icon: "!", color: "#10b981" });
+
+  const rBotItem = mem.addScopedMemoryEntry(mem.botScope(relay, relayBot.id), "中转 Bot 架构原则", "user", { tier: "core", kind: "constraint" }).item;
+  mem.addScopedMemoryEntry(mem.botScope(client, clientBot.id), "客户端 Bot 本地习惯", "user", { tier: "active", kind: "preference" });
+  profiles.saveMemoryProfile(mem.botScope(relay, relayBot.id), `## 架构原则\n- 严守边界 [^${rBotItem.id}]`, { actor: "auto" });
+
+  const rChItem = mem.addScopedMemoryEntry(mem.channelScope(relay, relayCh.id), "群组约定：直推 main", "user", { tier: "core", kind: "fact" }).item;
+  mem.addScopedMemoryEntry(mem.channelScope(client, clientCh.id), "客户端群组笔记", "agent", { tier: "active", kind: "fact" });
+  profiles.saveMemoryProfile(mem.channelScope(relay, relayCh.id), `## 群组约定\n- 直推 main [^${rChItem.id}]`, { actor: "user" });
+
+  mem.addScopedMemoryEntry(mem.botScope(relay, relayOnlyBot.id), "每日检查磁盘", "user", { tier: "core", kind: "fact" });
+  profiles.saveMemoryProfile(mem.botScope(relay, relayOnlyBot.id), "## 巡检画像\n- 关注磁盘", { actor: "auto" });
+  mem.addScopedMemoryEntry(mem.channelScope(relay, relayOnlyCh.id), "变更窗口在凌晨", "user", { tier: "core", kind: "constraint" });
+  profiles.saveMemoryProfile(mem.channelScope(relay, relayOnlyCh.id), "## 运维规范\n- 凌晨变更", { actor: "user" });
+
+  // Personal L2 profile on relay
+  profiles.saveMemoryProfile(mem.userScope(relay), "## 个人画像\n- 偏爱 TypeScript", { actor: "user" });
+
+  // 2. Enable relay + publish all 4 relay scopes, connect client, sync
+  enableRelay(relay);
+  const { syncKey: botKey } = publishLocalScope(relay, "bot", relayBot.id);
+  const { syncKey: chKey } = publishLocalScope(relay, "channel", relayCh.id);
+  const { syncKey: onlyBotKey } = publishLocalScope(relay, "bot", relayOnlyBot.id);
+  const { syncKey: onlyChKey } = publishLocalScope(relay, "channel", relayOnlyCh.id);
+
+  const link = await links.createOutboundLink(client, { url, code: links.issueLinkInvite(relay).code });
+  connectLink(client, link.id);
+  await syncNow(client);
+
+  // Personal L2 profile syncs automatically
+  assert.equal(profiles.readMemoryProfile(mem.userScope(client)).content, "## 个人画像\n- 偏爱 TypeScript");
+
+  // NO automatic name matching! Same-name Bot/Channel must stay unbound on client and show nameMatches cue
+  const stBefore = status(client);
+  assert.equal(stBefore.v2Supported, true);
+  assert.equal(stBefore.scopes.remoteSlots.length, 4);
+  const remoteMoss = stBefore.scopes.remoteSlots.find((s) => s.syncKey === botKey)!;
+  assert.equal(remoteMoss.boundLocalId, null);
+  assert.deepEqual(remoteMoss.nameMatches, [{ id: clientBot.id, name: "莫斯" }]);
+  assert.equal(mem.listScopedMemoryItems(mem.botScope(client, clientBot.id)).length, 1);
+  assert.equal(profiles.readMemoryProfile(mem.botScope(client, clientBot.id)).content, "");
+
+  // Guard: cross-type bind must fail
+  assert.throws(() => bindLocalScope(client, "bot", clientBot.id, chKey), /不匹配/);
+
+  // 3. Manually bind same-name Bot & Channel -> union merge L1 + sync L2 + preserve citation IDs
+  bindLocalScope(client, "bot", clientBot.id, botKey);
+  bindLocalScope(client, "channel", clientCh.id, chKey);
+  await syncNow(client);
+
+  const clientBotItems = mem.listScopedMemoryItems(mem.botScope(client, clientBot.id));
+  const relayBotItems = mem.listScopedMemoryItems(mem.botScope(relay, relayBot.id));
+  assert.equal(clientBotItems.length, 2);
+  assert.equal(relayBotItems.length, 2);
+  const syncedConstraint = clientBotItems.find((i) => i.text === "中转 Bot 架构原则")!;
+  assert.equal(syncedConstraint.kind, "constraint");
+  assert.equal(syncedConstraint.tier, "core");
+  assert.equal(syncedConstraint.id, rBotItem.id); // citation ID preserved!
+  assert.equal(profiles.readMemoryProfile(mem.botScope(client, clientBot.id)).content, `## 架构原则\n- 严守边界 [^${rBotItem.id}]`);
+
+  assert.equal(mem.listScopedMemoryItems(mem.channelScope(client, clientCh.id)).length, 2);
+  assert.equal(mem.listScopedMemoryItems(mem.channelScope(relay, relayCh.id)).length, 2);
+  assert.equal(profiles.readMemoryProfile(mem.channelScope(client, clientCh.id)).content, `## 群组约定\n- 直推 main [^${rChItem.id}]`);
+
+  // 4. L2 Profile conflict (user manual edits on both devices) -> surface conflict -> resolve -> converge
+  profiles.saveMemoryProfile(mem.channelScope(relay, relayCh.id), "## 群组约定\n- 中转手改版", { actor: "user" });
+  profiles.saveMemoryProfile(mem.channelScope(client, clientCh.id), "## 群组约定\n- 客户端手改版", { actor: "user" });
+  await syncNow(client);
+
+  const conflicts = status(client).conflicts.filter((c) => c.kind === "profile");
+  assert.equal(conflicts.length, 1);
+  assert.deepEqual(conflicts[0]!.choices, ["## 群组约定\n- 中转手改版", "## 群组约定\n- 客户端手改版"]);
+  resolveV2Conflict(client, conflicts[0]!.gid, conflicts[0]!.choices, "## 群组约定\n- 最终合并版");
+  await syncNow(client);
+  assert.equal(status(client).conflicts.length, 0);
+  assert.equal(profiles.readMemoryProfile(mem.channelScope(relay, relayCh.id)).content, "## 群组约定\n- 最终合并版");
+  assert.equal(profiles.readMemoryProfile(mem.channelScope(client, clientCh.id)).content, "## 群组约定\n- 最终合并版");
+
+  // 5. One-click create & bind when remote Bot / Channel doesn't exist locally
+  const createdBot = createAndBindScope(client, onlyBotKey);
+  const createdCh = createAndBindScope(client, onlyChKey);
+  await syncNow(client);
+
+  const localNewBot = botsMod.getBot(createdBot.localScopeId)!;
+  assert.equal(localNewBot.name, "巡检官");
+  assert.equal(localNewBot.soul, "严谨巡检");
+  assert.equal(mem.listScopedMemoryItems(mem.botScope(client, localNewBot.id))[0]?.text, "每日检查磁盘");
+  assert.equal(profiles.readMemoryProfile(mem.botScope(client, localNewBot.id)).content, "## 巡检画像\n- 关注磁盘");
+
+  const localNewCh = channelsMod.getBotChannel(createdCh.localScopeId)!;
+  assert.equal(localNewCh.name, "运维群");
+  assert.equal(localNewCh.instructions, "先备份再变更");
+  assert.equal(localNewCh.icon, "!");
+  assert.equal(mem.listScopedMemoryItems(mem.channelScope(client, localNewCh.id))[0]?.kind, "constraint");
+  assert.equal(profiles.readMemoryProfile(mem.channelScope(client, localNewCh.id)).content, "## 运维规范\n- 凌晨变更");
+
+  // 6. Unbind preserves local memories; deleting bound local Bot/Channel does NOT wipe relay memories!
+  assert.equal(unbindLocalScope(client, "bot", clientBot.id), true);
+  assert.equal(mem.listScopedMemoryItems(mem.botScope(client, clientBot.id)).length, 2);
+
+  botsMod.deleteBot(client, createdBot.localScopeId);
+  channelsMod.deleteBotChannel(client, createdCh.localScopeId);
+  await syncNow(client);
+  // Relay's memories for relayOnlyBot & relayOnlyCh MUST remain intact!
+  assert.equal(mem.listScopedMemoryItems(mem.botScope(relay, relayOnlyBot.id)).length, 1);
+  assert.equal(profiles.readMemoryProfile(mem.botScope(relay, relayOnlyBot.id)).content, "## 巡检画像\n- 关注磁盘");
+  assert.equal(mem.listScopedMemoryItems(mem.channelScope(relay, relayOnlyCh.id)).length, 1);
+  assert.equal(profiles.readMemoryProfile(mem.channelScope(relay, relayOnlyCh.id)).content, "## 运维规范\n- 凌晨变更");
+});
+
+test("V2 client degrades gracefully when connected to a V1-only relay (404 on /v2/catalog)", async (t) => {
+  const relay = users.createUser({ name: "v1only-relay", password: "password-1" }).id;
+  const client = users.createUser({ name: "v1only-client", password: "password-2" }).id;
+  const url = "https://v1only.example.test";
+
+  t.mock.method(globalThis, "fetch", async (target: string, init: RequestInit) => {
+    const sub = target.slice((url + "/api/services/").length);
+    const body = JSON.parse(String(init.body));
+    if (sub === "link/v1/pair") return Response.json(links.redeemLinkInvite(body.code, body.device, body.name));
+    const headers = new Headers(init.headers);
+    const peer = links.authenticatePeer(headers.get("authorization")!.slice(7), "memory-sync")!;
+    if (sub === "memory-sync/v1/pull") return Response.json(servePull(peer, body.cursor));
+    if (sub === "memory-sync/v1/push") {
+      servePush(peer, body.changes);
+      return Response.json({ ok: true });
+    }
+    return Response.json({ error: "服务接口不存在" }, { status: 404 });
+  });
+
+  enableRelay(relay);
+  mem.addMemoryItem(relay, "v1 personal memory", "user");
+  const link = await links.createOutboundLink(client, { url, code: links.issueLinkInvite(relay).code });
+  connectLink(client, link.id);
+  await syncNow(client);
+
+  assert.equal(mem.readMemory(client).items[0]?.text, "v1 personal memory");
+  assert.equal(status(client).error, null);
+  assert.equal(status(client).v2Supported, false);
 });

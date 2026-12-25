@@ -19,6 +19,7 @@ import { dataDir, readJson } from "../home.js";
 import { ftsIndexText } from "./fts.js";
 import { linksSchema } from "./instance-links-schema.js";
 import { syncSchema } from "./memory-sync-schema.js";
+import { syncV2Schema } from "./memory-sync-scopes-schema.js";
 import { memoSyncSchema } from "./memo-sync-schema.js";
 import { botsSchema, LEGACY_BOT_CLEANUP_MIGRATION, LEGACY_BOT_DROP_SQL } from "./bots-schema.js";
 import { botChannelsSchema } from "./bot-channels-schema.js";
@@ -380,13 +381,19 @@ export function database(): DatabaseSync {
   installMemoryUnifiedScope(opened);
   installMemorySync(opened);
   const syncAccountColumns = opened.prepare("PRAGMA table_info(sync_account)").all() as { name: string }[];
-  if (!syncAccountColumns.some((c) => c.name === "link_id")) {
+  for (const [col, def] of [
+    ["link_id", "TEXT"],
+    ["v2_cursor", "INTEGER NOT NULL DEFAULT 0"],
+    ["v2_supported", "INTEGER NOT NULL DEFAULT 1"],
+  ] as const) {
+    if (syncAccountColumns.some((c) => c.name === col)) continue;
     try {
-      opened.exec("ALTER TABLE sync_account ADD COLUMN link_id TEXT");
+      opened.exec(`ALTER TABLE sync_account ADD COLUMN ${col} ${def}`);
     } catch (err) {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
   }
+  opened.exec(syncV2Schema);
   migrateLegacySyncToLinks(opened);
   // 旧库的 footers 表还没有这一列（列表里每轮改动的摘要，JSON）。老版本读写时不看它，降级也没事
   const footerColumns = opened.prepare("PRAGMA table_info(footers)").all() as { name: string }[];

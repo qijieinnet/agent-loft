@@ -42,6 +42,7 @@ import {
   isBotSharingBlocked,
   type Bot,
 } from "./bots.js";
+import { unbindAllBindingsForEntity } from "./memory-sync-scopes.js";
 import {
   agentBinding,
   deleteConversation,
@@ -1013,6 +1014,7 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
   const users = channelUserIds(channelId);
   const bots = listChannelBots(channelId);
   transaction(() => {
+    unbindAllBindingsForEntity("channel", channelId);
     clearTopicTables(channelId);
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(channelId);
@@ -1969,6 +1971,7 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
   const now = Date.now();
   for (const topic of listChannelTopics(channelId, { includeArchived: true })) retireTopic(channelId, topic.id);
   transaction(() => {
+    unbindAllBindingsForEntity("channel", channelId);
     clearTopicTables(channelId);
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_tasks WHERE channel_id = ?").run(channelId);

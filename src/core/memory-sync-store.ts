@@ -5,6 +5,7 @@ import { sql, transaction } from "./db.js";
 import { ftsIndexText } from "./fts.js";
 import { readMemory, setMemoryOptions } from "./memory.js";
 import { syncKinds, tables, type SyncKind } from "./memory-sync-schema.js";
+import { removeSyncV2Account, seedPersonalProfileForSync } from "./memory-sync-scopes.js";
 
 type Body = Record<string, string | number | null>;
 export type Document = { gid: string; kind: SyncKind; body: Body | null; revision: string | null; conflicts: string[] };
@@ -62,6 +63,7 @@ export function activate(u: string, device = randomId(), linkId: string | null =
         : kind === "summary" ? " AND scope NOT LIKE 'sync/%'" : "";
       sql(`UPDATE ${tables[kind]} SET ${col}=${col} WHERE user_id=?${ownOnly}`).run(u);
     }
+    seedPersonalProfileForSync(u);
   });
 }
 
@@ -459,5 +461,6 @@ export function removeSyncAccount(u: string) {
   transaction(() => {
     for (const t of ["sync_account", "sync_dirty", "sync_flight", "sync_map", "sync_doc", "sync_receipt"])
       sql(`DELETE FROM ${t} WHERE user_id=?`).run(u);
+    removeSyncV2Account(u);
   });
 }
