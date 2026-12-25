@@ -34,7 +34,8 @@ test("并行窗口按创建者隔离，沿用 Bot 记忆和状态本，归档保
   const bot = createBot(admin.id, { engine: "claude", soul: "直接回答" }, enabled);
   await assert.rejects(createBotThread(bot.id, member.id), /找不到/);
   addBotMember(admin.id, bot.id, member.id);
-  updateNotebook(bot.id, "项目进度", admin.id);
+  updateNotebook(bot.id, "管理员私有进度", admin.id, undefined, admin.id);
+  updateNotebook(bot.id, "项目进度", member.id, undefined, member.id);
   setMemoryOptions(member.id, { enabled: true });
   addMemoryEntry(member.id, "窗口共享的偏好", "user", { botId: bot.id });
   const a = await createBotThread(bot.id, member.id);
@@ -48,6 +49,7 @@ test("并行窗口按创建者隔离，沿用 Bot 记忆和状态本，归档保
   assert.notEqual(a.perAgent, b.perAgent);
   assert.match(botPromptBlock(a)!, /直接回答/);
   assert.match(botPromptBlock(a)!, /项目进度/);
+  assert.doesNotMatch(botPromptBlock(a)!, /管理员私有进度/);
   assert.match(sessionMemory(a)!.prompt, /窗口共享的偏好/);
   assert.equal(canSeeConv(admin, a), false);
   assert.equal(canSeeConv(member, a), true);

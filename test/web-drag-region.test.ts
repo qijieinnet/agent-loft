@@ -30,7 +30,7 @@ test("macOS 桌面端顶栏拖拽区：远端舞台覆盖时禁止底层主舞�
   assert.match(topbar, /\.in-desktop\s+\.settings-header\s+:is\([^)]*\.settings-server-tabs[^)]*\.stage-srv-tabs[^)]*\)/);
 
   // 备忘录工具栏的非 button 交互控件与服务器切换条同样为 no-drag
-  assert.match(memos, /\.in-desktop\s+:is\(\.memo-list-bar,\s*\.memo-bar\)\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
+  assert.match(memos, /\.in-desktop\s+:is\(\.memo-list-bar,\s*\.memo-bar,\s*\.memo-home-bar\)\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
 
   // shell.js 切换远端舞台时同步管理 .layout 下非侧栏/审批托盘舞台节点（含 .settings-view）的 inert，
   // 并在桌面端同步刷新布局以迫使 Blink 立即重新上报 DraggableRegionsChanged
