@@ -29,6 +29,7 @@ export function renderTopbar() {
   // 老版本桌面端把菜单放在窗口顶栏；菜单没有内容时也不放。
   const showMore = !isChannel && !desktopMenu && topMenuItems().length > 0;
   const stageSrvBtn = viewTitle && S.view !== "memos" ? renderStageServerButton(S.view) : null;
+  const stageSrvTabs = viewTitle && S.view !== "memos" ? renderStageServerTabs(S.view) : null;
   const sessionBar = isChannel ? channelSessionTabs() : botSessionTabs();
   const channelActions = isChannel ? renderChannelTopActions() : null;
   fill(ui.topbar,
@@ -44,9 +45,9 @@ export function renderTopbar() {
             ? h("span", { class: "conv-name", title: convTitle(c) }, c.botRole === "thread" ? findPersonalBot(c.botId)?.name ?? convTitle(c) : convTitle(c))
             : null,
       sessionBar?.mobileTrigger ?? null,
-      viewTitle ? renderStageServerTabs(S.view) : null,
     ),
     S.view === "memos" ? ui.memoTopActions : null,
+    stageSrvTabs,
     isChannel
       ? channelActions
       : showExpert || showMore || stageSrvBtn

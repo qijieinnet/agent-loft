@@ -76,7 +76,7 @@ export async function openSettings(requested, area = "settings") {
   };
   syncServerTabs();
   const pane = h("main", { class: "settings-view", "aria-label": "设置" },
-    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), serverTabsHost, h("span", { class: "grow" }), settingsActions),
+    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), h("span", { class: "grow" }), serverTabsHost, settingsActions),
     h("div", { class: "settings" }, nav, panel));
   const directoryOpen = () => mobile.matches && pane.classList.contains("searching");
   function showDirectory(on, find = false) {

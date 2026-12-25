@@ -377,9 +377,9 @@
 .in-desktop .side-top :is(button, a, input, select, textarea, label),
 .in-desktop .side-switch :is(button, a, input, select, textarea, label),
 .in-desktop .settings-header :is(button, a, input, select, textarea, label, .settings-server-tabs, .stage-srv-tabs),
-html.in-desktop #app[inert] :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
-html.in-desktop:has(dialog[open]) #app :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
-html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-list-bar, .memo-bar, .settings-header),
+html.in-desktop #app[inert] :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
+html.in-desktop:has(dialog[open]) #app :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
+html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
 .in-desktop :is(.server-frames, .server-frame),
 .in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
 .in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {

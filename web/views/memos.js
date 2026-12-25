@@ -3,7 +3,7 @@ import { h, fill, icon, toast } from "../lib/dom.js";
 import { openImageViewer } from "../lib/image-viewer.js";
 import { copyText, patchMarkdown } from "../lib/markdown.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
-import { renderStageServerButton } from "../lib/shell.js";
+import { renderStageServerButton, renderStageServerTabs } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { S, setContentHash, ui } from "../state.js";
 import { createEditor } from "./file-editor.js";
@@ -410,6 +410,7 @@ function notebook(initialTarget = null) {
     "aria-controls": tree.id, "aria-orientation": "vertical", title: "拖动调整文件树宽度，双击恢复默认" });
   const widthObserver = bindTreeWidth(root, handle, "aim.memoTreeWidth." + owner);
   const newNote = button("新建笔记", () => run(() => create(false)), "compose");
+  const homeBar = h("div", { class: "memo-home-bar" });
   const listBar = h("div", { class: "memo-list-bar" }, choose);
   const actionPill = h("div", { class: "memo-action-pill", role: "group", "aria-label": "笔记库操作" });
   const topActions = h("div", { class: "memo-top-actions", hidden: true });
@@ -422,6 +423,10 @@ function notebook(initialTarget = null) {
     const inNote = !!path && !root.classList.contains("show-list");
     const noteHeader = mobile && inNote;
     const stageSrvBtn = mobile ? renderStageServerButton("memos") : null;
+    const stageSrvTabs = !mobile ? renderStageServerTabs("memos") : null;
+    const homeSrvTabs = !mobile ? renderStageServerTabs("memos") : null;
+    homeBar.hidden = mobile || (!source && !homeSrvTabs);
+    fill(homeBar, source ? homeMore : null, homeSrvTabs);
     topActions.hidden = !mobile || (!source && !stageSrvBtn);
     actionPill.setAttribute("aria-label", inNote ? "笔记操作" : "笔记库操作");
     modeButton.hidden = readOnly() || imageFile(path);
@@ -431,7 +436,7 @@ function notebook(initialTarget = null) {
       fill(topActions, actionPill);
     } else {
       fill(topTitle, libraryTitle);
-      fill(toolbar, foldTree, pathLabel, presenceBadge, modeButton, more);
+      fill(toolbar, foldTree, pathLabel, presenceBadge, modeButton, more, stageSrvTabs);
       if (mobile) {
         if (source) {
           fill(actionPill, stageSrvBtn, newNote, libraryMore);
@@ -826,7 +831,8 @@ function notebook(initialTarget = null) {
   }
   function showEmptyPane() {
     if (source && !path) setTreeOpen(true);
-    fill(pane, source ? h("div", { class: "memo-home-bar" }, homeMore) : null, h("div", { class: "memo-empty" }, icon("notebook"),
+    placeHeaderControls();
+    fill(pane, homeBar, h("div", { class: "memo-empty" }, icon("notebook"),
       source ? h("h2", {}, "选择一篇笔记") : entryButton));
   }
   async function run(fn) {

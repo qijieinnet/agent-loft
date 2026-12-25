@@ -16,9 +16,9 @@
 .memo-side, .memo-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .memo-side { position: relative; background: var(--bg-side); border-right: 1px solid var(--border); }
 
-.memo-divider { position: absolute; inset: 0 -5px 0 auto; width: 9px; z-index: 2; cursor: col-resize; touch-action: none; }
+.memo-divider { position: absolute; inset: 0 -4px 0 auto; width: 8px; z-index: 2; cursor: col-resize; touch-action: none; }
 .memo-divider::after { content: ""; position: absolute; inset: 0 3px; }
-.memo-divider:hover::after, .memo-divider:focus-visible::after, .resizing .memo-divider::after { background: var(--link); }
+.memo-divider:focus-visible::after { background: var(--fg-faint); }
 .memo-page.resizing { user-select: none; cursor: col-resize; }
 .memo-list-bar, .memo-bar, .memo-list-heading, .memo-search-bar, .memo-list-row, .memo-footer {
   display: flex; align-items: center; gap: 6px;
@@ -158,12 +158,13 @@
 .memo-top-actions[hidden], .memo-top-actions > [hidden], .memo-action-pill > [hidden], .memo-page [hidden], .memo-fields[hidden] { display: none; }
 .memo-home-bar { display: none; }
 @media (min-width: 769px) {
-  .memo-home-bar { display: flex; justify-content: flex-end; align-items: center; min-height: 50px; padding-inline: 12px; }
+  .memo-home-bar { display: flex; justify-content: flex-end; align-items: center; gap: 6px; min-height: 50px; padding-inline: 12px; flex: none; }
+  .memo-home-bar[hidden] { display: none; }
   .memo-page:not(.has-file) .memo-list-bar > :last-child { display: none; }
   .topbar.memo-topbar { display: none; }
   .memo-page { padding-top: env(safe-area-inset-top); }
-  .in-desktop :is(.memo-list-bar, .memo-bar) { -webkit-app-region: drag; }
-  .in-desktop :is(.memo-list-bar, .memo-bar) :is(button, a, input, select, textarea, label, .stage-srv-tabs) { -webkit-app-region: no-drag; }
+  .in-desktop :is(.memo-list-bar, .memo-bar, .memo-home-bar) { -webkit-app-region: drag; }
+  .in-desktop :is(.memo-list-bar, .memo-bar, .memo-home-bar) :is(button, a, input, select, textarea, label, .stage-srv-tabs) { -webkit-app-region: no-drag; }
   .memo-page.has-file.tree-collapsed { grid-template-columns: minmax(0, 1fr); }
   .memo-page.has-file.tree-collapsed .memo-side { display: none; }
 }

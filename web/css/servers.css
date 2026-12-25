@@ -373,18 +373,18 @@ html.shell-stage-only .main {
   color: var(--fg);
 }
 
-/* 单服视图（定时任务/资料库/备忘录/远程控制/设置）顶栏分段服务器切换条 */
+/* 单服视图（定时任务/资料库/备忘录/远程控制/设置）顶栏分段服务器切换条（桌面端靠右） */
 .stage-srv-tabs {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: 10px;
+  margin-left: 0;
   padding: 2px;
   border-radius: 9px;
   background: var(--bg-hover);
   flex-shrink: 1;
   min-width: 0;
-  max-width: calc(100% - 10px);
+  max-width: min(460px, 60%);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -426,7 +426,8 @@ html.shell-stage-only .main {
   display: inline-flex;
   align-items: center;
   min-width: 0;
-  max-width: 100%;
+  flex-shrink: 1;
+  max-width: min(460px, 60%);
 }
 
 .settings-server-tabs .stage-srv-tabs {
