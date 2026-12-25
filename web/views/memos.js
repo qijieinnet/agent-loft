@@ -3,6 +3,7 @@ import { h, fill, icon, toast } from "../lib/dom.js";
 import { openImageViewer } from "../lib/image-viewer.js";
 import { copyText, patchMarkdown } from "../lib/markdown.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
+import { renderStageServerButton } from "../lib/shell.js";
 import { WS } from "../lib/ws.js";
 import { S, setContentHash, ui } from "../state.js";
 import { createEditor } from "./file-editor.js";
@@ -410,7 +411,8 @@ function notebook(initialTarget = null) {
   const widthObserver = bindTreeWidth(root, handle, "aim.memoTreeWidth." + owner);
   const newNote = button("新建笔记", () => run(() => create(false)), "compose");
   const listBar = h("div", { class: "memo-list-bar" }, choose);
-  const topActions = h("div", { class: "top-actions memo-top-actions", role: "group", "aria-label": "笔记库操作", hidden: true });
+  const actionPill = h("div", { class: "memo-action-pill", role: "group", "aria-label": "笔记库操作" });
+  const topActions = h("div", { class: "memo-top-actions", hidden: true });
   const topTitle = h("div", { class: "memo-top-title" });
   const libraryTitle = h("span", { class: "conv-name" }, "备忘录");
   const readOnly = () => source?.permission === "read";
@@ -419,17 +421,26 @@ function notebook(initialTarget = null) {
     const mobile = narrow.matches;
     const inNote = !!path && !root.classList.contains("show-list");
     const noteHeader = mobile && inNote;
-    topActions.hidden = !mobile || !source;
-    topActions.setAttribute("aria-label", inNote ? "笔记操作" : "笔记库操作");
+    const stageSrvBtn = mobile ? renderStageServerButton("memos") : null;
+    topActions.hidden = !mobile || (!source && !stageSrvBtn);
+    actionPill.setAttribute("aria-label", inNote ? "笔记操作" : "笔记库操作");
     modeButton.hidden = readOnly() || imageFile(path);
     if (noteHeader) {
       fill(topTitle, pathLabel, presenceBadge);
-      fill(topActions, openTree, modeButton, more);
+      fill(actionPill, stageSrvBtn, openTree, modeButton, more);
+      fill(topActions, actionPill);
     } else {
       fill(topTitle, libraryTitle);
       fill(toolbar, foldTree, pathLabel, presenceBadge, modeButton, more);
-      if (mobile) fill(topActions, list.searchBar, newNote, libraryMore);
-      else {
+      if (mobile) {
+        if (source) {
+          fill(actionPill, stageSrvBtn, newNote, libraryMore);
+          fill(topActions, list.searchBar, actionPill);
+        } else {
+          fill(actionPill, stageSrvBtn);
+          fill(topActions, actionPill);
+        }
+      } else {
         listBar.append(newNote, libraryMore);
         listBar.after(list.searchBar);
       }
@@ -1508,6 +1519,8 @@ function notebook(initialTarget = null) {
 
   fill(side, listBar, list.viewTabs, list.section, tree, handle);
   placeHeaderControls();
+  document.addEventListener("aim:servers", placeHeaderControls);
+  document.addEventListener("aim:shell-active", placeHeaderControls);
   fill(root, side, pane);
 
   async function openTarget(target) {
@@ -1558,6 +1571,8 @@ function notebook(initialTarget = null) {
     pending: () => dirty || busy || !!saving,
     destroy: () => {
       document.removeEventListener("keydown", shortcut);
+      document.removeEventListener("aim:servers", placeHeaderControls);
+      document.removeEventListener("aim:shell-active", placeHeaderControls);
       narrow.removeEventListener("change", onScreenChange);
       widthObserver.disconnect();
       list.destroy();

@@ -18,6 +18,7 @@ import { convExpert, expertChoices, expertIcon } from "./experts.js";
 let current = null;
 
 export function openSearch() {
+  closeSide();
   if (current) return current.input.focus();
   const federated = isAllMode();
   const st = { q: "", expert: null, server: null, results: null, loading: false, seq: 0, timer: 0, sel: 0 };

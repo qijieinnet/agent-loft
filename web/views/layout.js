@@ -90,6 +90,7 @@ window.addEventListener("pagehide", (event) => {
 // ---------- 主界面 ----------
 
 async function navigate(action) {
+  closeSide();
   if (ui.settings && !(await ui.settings.close())) return;
   return action();
 }
@@ -291,6 +292,9 @@ document.addEventListener("aim:shell-active", () => {
   if (!deferHomeView || activeStageServer() !== HOME) return;
   deferHomeView = false;
   if (!WS.stopped) void openInitialView().then(preloadCommands).catch(err => toast(err.message));
+});
+document.addEventListener("aim:servers", () => {
+  if (ui.topbar && S.view) renderTopbar();
 });
 let retryHome = null;
 function openNotice(url) {

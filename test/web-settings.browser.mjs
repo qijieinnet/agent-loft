@@ -519,7 +519,7 @@ for (const width of [390, 1280]) {
     await about.fill("正在修改的简介");
     const directory = page.getByRole("navigation", { name: "设置目录" });
     const search = directory.getByRole("searchbox");
-    if (width === 390) await page.getByRole("button", { name: "搜索设置", exact: true }).click();
+    if (width === 390) await page.getByRole("button", { name: "设置目录", exact: true }).click();
     const requests = [];
     page.on("request", req => { if (new URL(req.url()).pathname.startsWith("/api/")) requests.push(req.url()); });
     await search.fill("改端口");
@@ -534,7 +534,8 @@ for (const width of [390, 1280]) {
     assert.equal(await about.inputValue(), "正在修改的简介");
     if (width === 390) {
       assert.equal(await about.isVisible(), true);
-      await page.getByRole("button", { name: "搜索设置", exact: true }).click();
+      await page.getByRole("button", { name: "设置目录", exact: true }).click();
+      await search.fill("改端口");
     }
     await result.click();
     await dialog.getByRole("button", { name: "不保存", exact: true }).click();
@@ -545,7 +546,7 @@ for (const width of [390, 1280]) {
       await dialog.waitFor({ state: "detached" });
       await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/network-" + width + ".png" });
     }
-    if (width === 390) await page.getByRole("button", { name: "搜索设置", exact: true }).click();
+    if (width === 390) await page.getByRole("button", { name: "设置目录", exact: true }).click();
     await search.fill("");
     if (process.env.SETTINGS_SHOTS) await page.screenshot({ path: process.env.SETTINGS_SHOTS + "/directory-" + width + ".png" });
     await search.fill("换模型");
@@ -589,7 +590,7 @@ test("网络访问只保存监听配置，成员搜索与旧链接均无法读�
   await member.route("**/api/web-sessions", r => r.fulfill({ json: [] }));
   await member.evaluate(async () => (await import("/settings/index.js")).openSettings("network/port"));
   await member.getByRole("heading", { name: "账号与设备", exact: true }).waitFor();
-  await member.getByRole("button", { name: "搜索设置", exact: true }).click();
+  await member.getByRole("button", { name: "设置目录", exact: true }).click();
   await member.getByRole("searchbox").fill("改端口");
   await member.getByText("没有匹配项，试试其他关键词。").waitFor();
   assert.equal(reads, 0);

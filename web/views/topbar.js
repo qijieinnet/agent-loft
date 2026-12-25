@@ -4,7 +4,7 @@ import { fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { desktop, desktopMenu, isAdmin, S, ui } from "../state.js";
-import { renderStageServerTabs } from "../lib/shell.js";
+import { renderStageServerButton, renderStageServerTabs } from "../lib/shell.js";
 import { agentLabel, convTitle, openSide } from "./sidebar.js";
 import { convExpert, expertChoices, expertIcon, findExpert } from "./experts.js";
 import { closeMenu, modal, placePopover, showMenu, showPopover, submenuButton } from "../lib/overlay.js";
@@ -28,6 +28,7 @@ export function renderTopbar() {
   const showExpert = c && !viewTitle && !isChannel;
   // 老版本桌面端把菜单放在窗口顶栏；菜单没有内容时也不放。
   const showMore = !isChannel && !desktopMenu && topMenuItems().length > 0;
+  const stageSrvBtn = viewTitle && S.view !== "memos" ? renderStageServerButton(S.view) : null;
   const sessionBar = isChannel ? channelSessionTabs() : botSessionTabs();
   const channelActions = isChannel ? renderChannelTopActions() : null;
   fill(ui.topbar,
@@ -48,8 +49,9 @@ export function renderTopbar() {
     S.view === "memos" ? ui.memoTopActions : null,
     isChannel
       ? channelActions
-      : showExpert || showMore
-        ? h("div", { class: "top-actions", role: "group", "aria-label": "会话操作" },
+      : showExpert || showMore || stageSrvBtn
+        ? h("div", { class: `top-actions${!showExpert && !showMore && stageSrvBtn ? " mobile-only-actions" : ""}`, role: "group", "aria-label": viewTitle ? `${viewTitle}操作` : "会话操作" },
+            stageSrvBtn,
             showExpert ? expertAvatarButton(c) : null,
             showExpert && (!c.botId || c.botRole === "thread") ? workspaceButtons() : null,
             showMore ? h("button", { class: "icon-btn top-more", title: "更多", onclick: (e) => openTopMore(e.currentTarget) }, icon("more")) : null,

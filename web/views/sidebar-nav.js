@@ -1,6 +1,7 @@
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { closeMenu, modal, showPopover } from "../lib/overlay.js";
+import { closeSide } from "./sidebar.js";
 import { remoteTabs, S, ui } from "../state.js";
 import { activeStageServer, getFederationState, HOME, isAllMode, SH } from "../lib/shell.js";
 
@@ -57,6 +58,7 @@ function navButton(item, inMenu = false) {
       role: inMenu ? "menuitem" : null,
       onclick: () => {
         closeMenu();
+        closeSide();
         actions[item.id]?.();
       },
     },
@@ -175,7 +177,7 @@ function openMore(anchor, pin) {
     pop,
     ...folded.map((it) => navButton(it, true)),
     folded.length ? h("div", { class: "sep" }) : null,
-    h("button", { class: "pop-item", role: "menuitem", onclick: () => (closeMenu(), editSidebar()) }, icon("edit"), "编辑侧边栏"),
+    h("button", { class: "pop-item", role: "menuitem", onclick: () => (closeMenu(), closeSide(), editSidebar()) }, icon("edit"), "编辑侧边栏"),
   );
   syncSidebarNav();
   const r = anchor.getBoundingClientRect();

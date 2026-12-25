@@ -903,7 +903,13 @@ export function switchStageView(serverId, viewKind) {
   }
 }
 
-/** 融合模式下：单服功能页顶栏标题旁的紧凑服务器分段切换条 */
+function serverIconNode(s) {
+  const raw = typeof s?.icon === "string" ? s.icon.trim() : "";
+  if (raw) return h("span", { class: "stage-srv-emoji", "aria-hidden": "true" }, raw);
+  return h("span", { class: "stage-srv-glyph", "aria-hidden": "true" }, icon("laptop"));
+}
+
+/** 融合模式下：单服功能页顶栏标题旁的紧凑服务器分段切换条（桌面端） */
 export function renderStageServerTabs(viewKind) {
   if (!(isAllMode() || isStageOnly()) || SH.servers.length < 2) return null;
   const activeId = isStageOnly() ? SH.self : activeStageServer();
@@ -925,6 +931,42 @@ export function renderStageServerTabs(viewKind) {
       ),
     ),
   );
+}
+
+/** 融合模式下：移动端单服功能页右上角胶囊最前面的当前服务器图标按钮，点击弹出服务器列表 */
+export function renderStageServerButton(viewKind) {
+  if (!(isAllMode() || isStageOnly()) || SH.servers.length < 2) return null;
+  const activeId = isStageOnly() ? SH.self : activeStageServer();
+  const cur = SH.servers.find((s) => s.id === activeId) ?? SH.servers[0];
+  const btn = h(
+    "button",
+    {
+      type: "button",
+      class: "icon-btn stage-srv-btn",
+      title: `切换服务器（当前：${cur.name}）`,
+      "aria-label": `切换服务器（当前：${cur.name}）`,
+      "aria-haspopup": "menu",
+      onclick: () => {
+        if (ui.menu?.anchor === btn) return closeMenu();
+        const items = SH.servers.map((s) => ({
+          class: `srv-item stage-srv-menu-item${s.id === activeId ? " active" : ""}`,
+          label: [
+            serverIconNode(s),
+            h("span", { class: "srv-item-name" }, s.name),
+            s.id === activeId ? h("span", { class: "stage-srv-check", "aria-hidden": "true" }, icon("check")) : null,
+          ],
+          onclick: () => s.id !== activeId && switchStageView(s.id, viewKind),
+        }));
+        showMenu(btn, items);
+        ui.menu.anchor = btn;
+        for (const row of ui.menu.querySelectorAll(".stage-srv-menu-item.active")) {
+          row.setAttribute("aria-current", "true");
+        }
+      },
+    },
+    serverIconNode(cur),
+  );
+  return btn;
 }
 
 /** 融合模式下：被嵌页面把最新会话/Bot/群组/审批摘要推送给外壳，避免轮询延迟 */

@@ -1,7 +1,7 @@
 import { agentIcon, fill, h, icon } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { contentHash, isAdmin, S, ui } from "../state.js";
-import { activeStageServer, HOME, renderStageServerTabs } from "../lib/shell.js";
+import { activeStageServer, HOME, renderStageServerButton, renderStageServerTabs } from "../lib/shell.js";
 import { closeMenu, confirmDialog } from "../lib/overlay.js";
 import { closeSide, renderSidebar } from "../views/sidebar.js";
 import { syncDesktopMenu } from "../views/topbar.js";
@@ -60,20 +60,23 @@ export async function openSettings(requested, area = "settings") {
   const status = h("span", { class: "settings-sr", role: "status" });
   const list = h("div", { class: "settings-links" });
   const nav = h("nav", { class: "settings-nav", "aria-label": "设置目录" }, h("label", { class: "settings-search" }, icon("search"), search), status, list);
-  const back = h("button", { class: "icon-btn", "aria-label": "返回原页面", onclick: () => goBack() }, icon("back"));
+  const back = h("button", { class: "icon-btn settings-back", "aria-label": "返回原页面", onclick: () => goBack() }, icon("back"));
   const menu = h("button", { class: "icon-btn settings-find", "aria-label": "设置目录", "aria-expanded": "false",
     onclick: () => showDirectory(!directoryOpen()) }, icon("menu"));
-  const toggle = h("button", { class: "icon-btn settings-find", "aria-label": "搜索设置",
-    onclick: () => showDirectory(true, true) }, icon("search"));
   const serverTabsHost = h("span", { class: "settings-server-tabs" });
-  const syncServerTabs = () => fill(serverTabsHost, renderStageServerTabs("settings"));
+  const serverBtnHost = h("span", { class: "settings-server-btn-host" });
+  const settingsActions = h("div", { class: "settings-actions", role: "group", "aria-label": "设置操作" }, serverBtnHost, menu);
+  const syncServerTabs = () => {
+    fill(serverTabsHost, renderStageServerTabs("settings"));
+    fill(serverBtnHost, renderStageServerButton("settings"));
+  };
   const onStageActive = () => {
     syncServerTabs();
     if (activeStageServer() !== HOME) leftStageWhileOpen = true;
   };
   syncServerTabs();
   const pane = h("main", { class: "settings-view", "aria-label": "设置" },
-    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), serverTabsHost, h("span", { class: "grow" }), menu, toggle),
+    h("header", { class: "settings-header" }, back, h("h1", {}, "设置"), serverTabsHost, h("span", { class: "grow" }), settingsActions),
     h("div", { class: "settings" }, nav, panel));
   const directoryOpen = () => mobile.matches && pane.classList.contains("searching");
   function showDirectory(on, find = false) {

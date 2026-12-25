@@ -1356,6 +1356,8 @@ a.memory-link {
 }
 
 .settings-find { display: none; }
+.settings-actions { display: none; }
+.settings-server-btn-host { display: contents; }
 .memory-text { text-align: start; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 44px; width: 100%; }
 .memory-item .icon-btn { min-width: 44px; min-height: 44px; }
 

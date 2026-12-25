@@ -8,7 +8,11 @@
   }
 
   .menu-btn.icon-btn,
-  .top-actions {
+  .top-actions,
+  .memo-action-pill,
+  .memo-top-actions .memo-search-bar,
+  .settings-header .settings-back,
+  .settings-actions {
     border-radius: 999px;
     background: var(--bg-input);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08), 0 2px 5px rgba(0, 0, 0, 0.02);
@@ -16,7 +20,11 @@
 
   @media (prefers-color-scheme: dark) {
     .menu-btn.icon-btn,
-    .top-actions {
+    .top-actions,
+    .memo-action-pill,
+    .memo-top-actions .memo-search-bar,
+    .settings-header .settings-back,
+    .settings-actions {
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), 0 2px 5px rgba(0, 0, 0, 0.12);
     }
   }
@@ -35,6 +43,7 @@
 
   .top-actions .conv-expert-icon,
   .top-actions .top-more,
+  .top-actions .stage-srv-btn,
   .memo-top-actions .icon-btn {
     order: 0;
     margin: 0;
@@ -49,29 +58,36 @@
     font-weight: 600;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn) {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .stage-srv-btn, .memo-top-actions .icon-btn),
+  .settings-header :is(.settings-back, .settings-actions .icon-btn) {
     transition: scale 120ms ease;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):active {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .stage-srv-btn, .memo-top-actions .icon-btn):active,
+  .settings-header :is(.settings-back, .settings-actions .icon-btn):active {
     scale: 0.96;
   }
 
-  .top-actions :is(.top-more, .conv-expert-icon, .memo-top-actions .icon-btn):is(:hover, :active, :focus) {
+  .top-actions :is(.top-more, .conv-expert-icon, .stage-srv-btn):is(:hover, :active, :focus),
+  .memo-top-actions .icon-btn:is(:hover, :active, :focus),
+  .settings-actions .icon-btn:is(:hover, :active, :focus) {
     background: transparent;
   }
 
-  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):focus-visible {
+  .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .stage-srv-btn, .memo-top-actions .icon-btn):focus-visible,
+  .settings-header :is(.settings-back, .settings-actions .icon-btn):focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn) {
+    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .stage-srv-btn, .memo-top-actions .icon-btn),
+    .settings-header :is(.settings-back, .settings-actions .icon-btn) {
       transition: none;
     }
 
-    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .memo-top-actions .icon-btn):active {
+    .topbar :is(.menu-btn, .top-more, .conv-expert-icon, .stage-srv-btn, .memo-top-actions .icon-btn):active,
+    .settings-header :is(.settings-back, .settings-actions .icon-btn):active {
       scale: none;
     }
   }
@@ -215,8 +231,10 @@
   .settings-editor .modal { width: 100%; height: 100%; max-height: 100%; border-radius: 0; padding-top: env(safe-area-inset-top); }
   .settings-editor .modal-body { min-height: 0; overflow-y: auto; }
   .settings { flex-direction: column; }
-  .settings-header { padding-block: env(safe-area-inset-top) 0; border: 0; }
-  .settings-header .icon-btn { display: inline-flex; min-height: 44px; min-width: 44px; }
+  .settings-header { padding: calc(8px + env(safe-area-inset-top)) 12px 8px; gap: 10px; border: 0; }
+  .settings-actions { display: flex; align-items: center; flex-shrink: 0; }
+  .settings-header .icon-btn { display: inline-grid; place-items: center; width: 44px; height: 44px; min-height: 44px; min-width: 44px; border-radius: 999px; color: var(--fg); }
+  .settings-header .settings-back:is(:hover, :active, :focus) { background: var(--bg-input); }
   .settings-nav { display: none; flex: 1; border: 0; padding: 0 14px 12px; }
   .settings-view.searching .settings-nav { display: block; }
   .settings-view.searching .settings-body { display: none; }
@@ -242,5 +260,4 @@
   .settings-page-title { font-size: 20px; }
   .settings-crumb { min-height: 36px; margin: -6px 0 8px; }
   .settings-heading { margin-bottom: 16px; }
-  .settings-header { border-bottom: 1px solid var(--border); padding-inline: 8px; gap: 4px; }
 }
