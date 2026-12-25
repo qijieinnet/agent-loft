@@ -35,4 +35,10 @@ test("macOS 桌面端顶栏拖拽区：远端舞台覆盖时禁止底层主舞�
   // shell.js 切换远端舞台时同步管理 .layout 下非侧栏舞台节点（含 .settings-view）的 inert
   assert.match(shell, /function setHostStageInert\(/);
   assert.match(shell, /child\.inert = inert/);
+
+  // 全屏 <dialog>（图片/图表预览等）打开时关闭底层 drag，并为 macOS 红绿灯留出顶部安全区
+  assert.match(topbar, /html\.in-desktop:has\(dialog\[open\]\)\s+#app\s+:is\([^)]*\.sidebar[^)]*\.topbar[^)]*\.settings-header[^)]*\)/);
+  assert.match(topbar, /\.in-desktop\s+:is\(dialog,\s*\.diagram-viewer,/);
+  assert.match(topbar, /html\.desktop-frameless\.desktop-mac\s+\.photo-viewer\s+\.photo-bar/);
+  assert.match(topbar, /html\.desktop-frameless\.desktop-mac\.shell-stage-only\s+\.photo-viewer\s+\.photo-bar/);
 });

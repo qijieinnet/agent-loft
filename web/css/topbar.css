@@ -378,10 +378,11 @@
 .in-desktop .side-switch :is(button, a, input, select, textarea, label),
 .in-desktop .settings-header :is(button, a, input, select, textarea, label, .settings-server-tabs, .stage-srv-tabs),
 html.in-desktop #app[inert] :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
+html.in-desktop:has(dialog[open]) #app :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .settings-header),
 html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-list-bar, .memo-bar, .settings-header),
 .in-desktop :is(.server-frames, .server-frame),
-.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
-.in-desktop :is(.sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
+.in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
+.in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
   -webkit-app-region: no-drag;
 }
 
@@ -412,6 +413,27 @@ html.desktop-frameless.desktop-mac .auth {
 
 html.desktop-frameless.desktop-mac .auth-switch {
   top: calc(var(--mac-tl-h) + 8px);
+}
+
+/* 全屏图片/图表预览在 macOS 无顶栏窗口贴着左上角时，顶部避让红绿灯；宽屏全部模式远端 iframe 位于侧栏右侧，无需额外下移 */
+html.desktop-frameless.desktop-mac .photo-viewer .photo-bar,
+html.desktop-frameless.desktop-mac .diagram-viewer-head {
+  padding-top: max(16px, env(safe-area-inset-top), calc(var(--mac-tl-h) + 8px));
+}
+
+html.desktop-frameless.desktop-mac .diagram-viewer:not(.photo-viewer) .diagram-stage {
+  top: max(80px, calc(var(--mac-tl-h) + 64px));
+}
+
+@media (min-width: 769px) {
+  html.desktop-frameless.desktop-mac.shell-stage-only .photo-viewer .photo-bar,
+  html.desktop-frameless.desktop-mac.shell-stage-only .diagram-viewer-head {
+    padding-top: max(16px, env(safe-area-inset-top));
+  }
+
+  html.desktop-frameless.desktop-mac.shell-stage-only .diagram-viewer:not(.photo-viewer) .diagram-stage {
+    top: 80px;
+  }
 }
 
 @media (max-width: 768px) {
