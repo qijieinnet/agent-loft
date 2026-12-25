@@ -4,7 +4,9 @@
 //   - 微信等易失效渠道（如 24h 窗口过期）投递失败时，按降级链自动补偿投递到 Web / 飞书；
 //   - 渠道实现通过注册钩子注入，避免 core 层反向依赖渠道实现，同时便于单元测试。
 import {
+  canAccessBotConv,
   defaultConvKeyForMember,
+  ensureDefaultConvKeyForMember,
   getBot,
   getBotMember,
   listBotMembers,
@@ -14,6 +16,7 @@ import {
 } from "./bots.js";
 import type { EventDeliveryState, TriggerSeverity } from "./bot-triggers.js";
 import { sql } from "./db.js";
+import { getConversation } from "./store.js";
 import type { PushChannel } from "./tasks.js";
 import { getUser } from "./users.js";
 
@@ -127,7 +130,18 @@ export async function deliverBotNotification(
 
   for (const member of members) {
     const policy = member.notifyPolicy;
-    const targetConv = input.convKey ?? defaultConvKeyForMember(bot, member);
+    const memberUser = getUser(member.userId);
+    const inputConv = input.convKey ? getConversation(input.convKey) : undefined;
+    const canSeeInput = !!(memberUser && inputConv && canAccessBotConv(memberUser, inputConv));
+    const targetConv = canSeeInput
+      ? input.convKey!
+      : (() => {
+          try {
+            return ensureDefaultConvKeyForMember(bot, member);
+          } catch {
+            return defaultConvKeyForMember(bot, member);
+          }
+        })();
     if (!policy.channels.length) {
       channelResults[`${member.userId}:none`] = "skipped";
       continue;

@@ -302,14 +302,15 @@ test("多人权限与隐私边界：成员不能委托管理员私有 Bot；委�
     /找不到目标 Bot|无权/,
   );
 
-  // admin 把 botB 共享给 alice 后，alice 可以委托 botB，但隔离会话只带共享记忆，绝不带 admin 私人记忆
+  // admin 把 botB 共享给 alice 后，alice 可以委托 botB，但隔离会话只带 alice 自己在该 Bot 下的专属记忆，绝不带 admin 任何记忆
   addBotMember(admin.id, botB.id, alice.id);
+  addMemoryEntry(alice.id, "Alice 的个人账本记录 ALICE_LEDGER", "user", { botId: botB.id });
   const res = await executeBotDelegation({
     userId: alice.id,
     fromConvKey: aliceBot.mainConvKey,
     fromBotId: aliceBot.id,
     targetBotId: botB.id,
-    instruction: "查一下家庭共享账本",
+    instruction: "查一下我的账本",
     wait: true,
   });
   assert.equal(res.ok, true);
@@ -317,7 +318,9 @@ test("多人权限与隐私边界：成员不能委托管理员私有 Bot；委�
   assert.equal(dlgConv.botRole, "delegation");
   const mem = sessionMemory(dlgConv)!;
   assert.equal(mem.sharedBot, true);
-  assert.ok(mem.prompt.includes("家庭共享账本"));
+  assert.equal(mem.userId, alice.id);
+  assert.ok(mem.prompt.includes("ALICE_LEDGER"));
+  assert.ok(!mem.prompt.includes("家庭共享账本"), "不得泄露管理员的 Bot 专属记忆");
   assert.ok(!mem.prompt.includes("ADMIN_SECRET_ABOUT"), "不得泄露管理员自我介绍");
   assert.ok(!mem.prompt.includes("ADMIN_SECRET_PRIVATE_FACT"), "不得泄露管理员私人记忆");
   const dlgPrompt = botPromptBlock(dlgConv) ?? "";

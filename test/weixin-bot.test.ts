@@ -629,16 +629,15 @@ test("微信 ClawBot 绑定个人/共享 Bot、/bot 切换、/detach 退回与�
   const partner = createUser({ name: "wx-partner", password: "password1" });
   const personal = createBot(admin.id, { expertId: "claude", name: "财务小助手", soul: "严谨简洁" }, ["claude"]);
   const shared = createBot(admin.id, { expertId: "claude", name: "家庭日历" }, ["claude"]);
-  const { bot: sharedWithMember } = addBotMember(admin.id, shared.id, partner.id);
+  const { member: partnerMember } = addBotMember(admin.id, shared.id, partner.id);
 
-  // 1. /bot 列出可用 Bot 对话
+  // 1. /bot 列出可用 Bot 对话（纯各自私聊，不再展示多余的共享对话）
   let before = sends().length;
   say("/bot");
   await until(() => sends().length > before, "列出 Bot");
   const listMsg = sentTexts().at(-1)!;
   assert.ok(listMsg.includes("财务小助手"), listMsg);
   assert.ok(listMsg.includes("家庭日历"), listMsg);
-  assert.ok(listMsg.includes("共享对话"), listMsg);
 
   // 2. /bot 财务小助手 切换接入个人 Bot 主对话，发消息路由到 Bot 会话
   before = sends().length;
@@ -666,23 +665,23 @@ test("微信 ClawBot 绑定个人/共享 Bot、/bot 切换、/detach 退回与�
   await until(() => sends().length > before, "禁止换专家提示");
   assert.ok(sentTexts().at(-1)!.includes("不能直接在这里切换专家"));
 
-  // 3. 切换到共享 Bot 共享对话：发消息带【发言人】前缀；别人 Web 发消息不消耗本人微信额度
+  // 3. 切换到共享 Bot：owner 直接切入私有主对话，partner 私聊互不干扰
   before = sends().length;
-  say("/bot 家庭日历 共享");
+  say("/bot 家庭日历");
   await until(() => sends().length > before, "切换到共享 Bot");
   assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, shared.id);
-  assert.equal(accounts.getWeixinAccount(admin.id)?.boundConvKey, sharedWithMember.sharedConvKey);
+  assert.equal(accounts.getWeixinAccount(admin.id)?.boundConvKey, shared.mainConvKey);
 
   before = sends().length;
   say("周末买菜清单");
-  await until(() => sentTexts().slice(before).some((t) => t === "收到：【owner】周末买菜清单"), "共享 Bot 带发言人前缀回复");
+  await until(() => sentTexts().slice(before).some((t) => t === "收到：周末买菜清单"), "共享 Bot 主对话回复");
 
   before = sends().length;
-  hub.send(sharedWithMember.sharedConvKey!, { text: "【wx-partner】别人网页发的话", attachments: [] }, { channel: "web", channelId: "web", name: "wx-partner" });
+  hub.send(partnerMember.dmConvKey!, { text: "成员在自己私聊说的话", attachments: [] }, { channel: "web", channelId: "web", name: "wx-partner" });
   await tick(120);
-  assert.equal(sends().length, before, "共享 Bot 里其他人在 Web 说话不消耗本人微信额度");
+  assert.equal(sends().length, before, "其他成员在自己私聊说话不消耗本人微信额度");
 
-  // 4. /bot 家庭日历 私聊：owner 切入私有主对话（不带【发言人】前缀）
+  // 4. /bot 家庭日历 私聊：owner 同样回到私有主对话
   before = sends().length;
   say("/bot 家庭日历 私聊");
   await until(() => sends().length > before, "切换到共享 Bot 私聊");

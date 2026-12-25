@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import { recordBotActivity } from "./bot-activity.js";
 import {
   botUnavailableReason,
-  defaultConvKeyForMember,
+  ensureDefaultConvKeyForMember,
   getBot,
   getBotForUser,
   listBotsForUser,
@@ -93,7 +93,7 @@ export function listDelegatableBots(userId: string, excludeBotId: string): Deleg
       expertName,
       accessLabel,
       soul: bot.soul,
-      isShared: members.length > 1 || !!bot.sharedConvKey,
+      isShared: members.length > 1,
       writableMemos,
       readableMemos,
     });
@@ -182,7 +182,7 @@ export async function executeBotDelegation(params: DelegationRunParams): Promise
 
   let targetConvKey: string;
   if (mode === "main") {
-    targetConvKey = defaultConvKeyForMember(target, found.membership);
+    targetConvKey = ensureDefaultConvKeyForMember(target, found.membership);
   } else {
     const baseConv = getConversation(target.mainConvKey);
     const ex = isBuiltin(target.expertId) ? undefined : getExpert(target.expertId);

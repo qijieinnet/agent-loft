@@ -10,7 +10,7 @@ import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { accountBoundEngine, config, type FeishuBotConfig } from "../../core/config.js";
 import { isBuiltin } from "../../core/experts.js";
-import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBot, getBotForUser, listBotsForUser } from "../../core/bots.js";
+import { botUnavailableReason, canAccessBotConv, ensureDefaultConvKeyForMember, getBot, getBotForUser, listBotsForUser } from "../../core/bots.js";
 import { canAccessBotChannel, findChannelByFeishuChat } from "../../core/bot-channels.js";
 import { channelApprovalRecipient, registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
@@ -431,16 +431,17 @@ export class FeishuBot {
     const current = this.attachedWeb(feishuKey);
     const convs: WebConvEntry[] = [];
     for (const { bot, membership } of list) {
-      const primaryKey = defaultConvKeyForMember(bot, membership);
+      let primaryKey: string;
+      try {
+        primaryKey = ensureDefaultConvKeyForMember(bot, membership);
+      } catch {
+        continue;
+      }
       const e1 = this.webEntry(primaryKey);
       if (e1) convs.push(e1);
       if (bot.sharedConvKey && bot.sharedConvKey !== primaryKey) {
         const e2 = this.webEntry(bot.sharedConvKey);
         if (e2) convs.push(e2);
-      }
-      if (membership.dmConvKey && membership.dmConvKey !== primaryKey && membership.dmConvKey !== bot.sharedConvKey) {
-        const e3 = this.webEntry(membership.dmConvKey);
-        if (e3) convs.push(e3);
       }
     }
     await this.client.sendCard(
@@ -890,7 +891,7 @@ export class FeishuBot {
         await this.client.sendCard(chatId, replyCard(`绑定的专属 Bot「${bound.bot.name}」当前不可用：${issue}`));
         return;
       }
-      attach(ownKey, defaultConvKeyForMember(bound.bot, bound.membership));
+      attach(ownKey, ensureDefaultConvKeyForMember(bound.bot, bound.membership));
     }
     const key = this.attachedWeb(ownKey) ?? ownKey;
     this.operators.set(pairKey(key, chatId), operator);

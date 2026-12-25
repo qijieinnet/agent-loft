@@ -8,9 +8,9 @@
 //
 // 多人模式边界：
 //   - 私有 Bot：仅 owner 可见（比普通会话更严，管理员也不能越权查看他人私人 Bot）；
-//   - 共享 Bot：owner 添加站内成员后自动创建 1 条共享对话（botRole="shared"），成员共同查看与跟进，
-//     但共享对话绝不注入任何人的个人记忆（仅用 Bot 人设 + 共享 Notebook + Bot 共享记忆）；
-//     每位成员也可按需开 1 条仅本人可见的私聊对话（botRole="dm"），并各自独立配置推送渠道与安静时段。
+//   - 共享 Bot：owner 添加站内成员后，直接为该成员创建仅本人可见的专属私聊（botRole="dm"），
+//     每位成员各自维护独立的私聊对话、Bot 专属记忆、工作状态本（Notebook）、工具配置与通知策略，互不串台；
+//     多人共聊协作统一由群组（Bot Channels）承载。
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
@@ -18,6 +18,8 @@ import { sql, transaction } from "./db.js";
 import { purgeBotMemory } from "./memory.js";
 import { unbindAllBindingsForEntity } from "./memory-sync-scopes.js";
 import { canUseExpert, expertWorkspacePath, getExpert, isBuiltin, validateToolSelection, type Engine, type ExpertTools } from "./experts.js";
+import { canUseMcp, isMachineId } from "./mcp.js";
+import { activeSkills } from "./skills.js";
 import {
   agentBinding,
   BOT_THREAD_DEFAULT_TITLE,
@@ -109,11 +111,14 @@ export type BotMember = {
   role: BotMemberRole;
   dmConvKey?: string;
   notifyPolicy: BotNotifyPolicy;
+  /** 成员独立覆盖的工具配置；未设置（null/undefined）时沿用所有者工具中该成员可用的子集 */
+  tools?: ExpertTools | null;
   joinedAt: number;
 };
 
 export type BotNotebook = {
   botId: string;
+  userId?: string;
   content: string;
   rev: number;
   updatedAt: number;
@@ -191,11 +196,13 @@ type MemberRow = {
   role: string;
   dm_conv_key: string | null;
   notify_policy: string;
+  tools_cfg?: string | null;
   joined_at: number;
 };
 
 type NotebookRow = {
   bot_id: string;
+  user_id?: string;
   content: string;
   rev: number;
   updated_at: number;
@@ -301,13 +308,33 @@ function rowToBot(row: BotRow): Bot {
 }
 
 function rowToMember(row: MemberRow): BotMember {
+  const parsedTools = row.tools_cfg ? safeJson<ExpertTools | null>(row.tools_cfg, null) : null;
   return {
     botId: row.bot_id,
     userId: row.user_id,
     role: row.role === "owner" ? "owner" : "member",
     ...(row.dm_conv_key ? { dmConvKey: row.dm_conv_key } : {}),
     notifyPolicy: normalizeNotifyPolicy(safeJson(row.notify_policy, DEFAULT_NOTIFY_POLICY)),
+    ...(parsedTools ? { tools: parsedTools } : {}),
     joinedAt: row.joined_at,
+  };
+}
+
+/**
+ * 解析指定用户在某 Bot 下实际生效的工具配置：
+ *   - 所有者：直接使用 bot.tools；
+ *   - 普通成员：自己显式配置过则使用自己的 tools；否则沿用所有者 bot.tools 中该成员可用的子集
+ *     （成员自己已启用的共享技能、成员可用且非机器级的共享 MCP）。
+ */
+export function effectiveBotToolsForUser(bot: Pick<Bot, "id" | "owner" | "tools">, userId: string): ExpertTools | null {
+  if (userId === bot.owner) return bot.tools;
+  const member = getBotMember(bot.id, userId);
+  if (member?.tools) return member.tools;
+  if (!bot.tools) return null;
+  const active = new Set(activeSkills(userId).map((s) => s.id));
+  return {
+    skills: bot.tools.skills.filter((id) => active.has(id)),
+    mcp: bot.tools.mcp.filter((id) => !isMachineId(id) && canUseMcp(userId, id)),
   };
 }
 
@@ -474,8 +501,8 @@ export function canAccessBotConv(user: User, conv: Conversation): boolean {
     return !bot.archivedAt && isBotMember(bot.id, user.id);
   }
   if (conv.botRole === "analysis") {
-    // 共享 Bot 的后台分析会话所有成员可见；私有 Bot 的仅 owner 可见
-    return bot.sharedConvKey ? !bot.archivedAt && isBotMember(bot.id, user.id) : conv.owner === user.id;
+    // 后台巡检与事件分析会话使用所有者上下文与权限，仅所有者可见
+    return conv.owner === user.id;
   }
   // main（owner 主对话）、dm（成员私聊）与 delegation（跨 Bot 协助隔离会话）严格仅本人可见
   return conv.owner === user.id;
@@ -576,8 +603,8 @@ export async function deleteBotThread(botId: string, userId: string, convKey: st
 export function botConvKeysForUser(bot: Bot, membership: BotMember, threads = listBotThreads(bot.id, membership.userId)): string[] {
   const keys = new Set<string>();
   if (membership.role === "owner") keys.add(bot.mainConvKey);
-  if (bot.sharedConvKey) keys.add(bot.sharedConvKey);
   if (membership.dmConvKey) keys.add(membership.dmConvKey);
+  if (bot.sharedConvKey) keys.add(bot.sharedConvKey);
   for (const thread of threads) {
     if (thread.botId === bot.id && thread.owner === membership.userId && !thread.botThreadArchivedAt) keys.add(thread.key);
   }
@@ -586,15 +613,25 @@ export function botConvKeysForUser(bot: Bot, membership: BotMember, threads = li
 
 export function tasksOfBotForUser(bot: Bot, membership: BotMember, userId: string, keys = botConvKeysForUser(bot, membership)): Task[] {
   const all = listBotTasks(bot.id, keys);
-  // 共享 Bot 下：成员可以看到 owner 建在共享对话 / Bot 上的例行任务，以及自己建的任务
-  return all.filter((t) => t.owner === userId || (!!bot.sharedConvKey && t.owner === bot.owner && (t.botId === bot.id || t.target.key === bot.sharedConvKey)));
+  // 每位成员仅看自己的任务；历史共享对话上的任务仍兼容展示给成员
+  return all.filter((t) => t.owner === userId || (!!bot.sharedConvKey && t.target.key === bot.sharedConvKey));
 }
 
-/** 用户默认进入该 Bot 时应打开的会话 key */
+/** 用户默认进入该 Bot 时应打开的会话 key（统一优先各自私聊） */
 export function defaultConvKeyForMember(bot: Bot, membership: BotMember): string {
   if (membership.role === "owner") return bot.mainConvKey;
+  if (membership.dmConvKey) return membership.dmConvKey;
   if (bot.sharedConvKey) return bot.sharedConvKey;
-  return membership.dmConvKey ?? bot.mainConvKey;
+  return bot.mainConvKey;
+}
+
+/** 确保成员已有专属私聊对话，并返回其默认会话 key */
+export function ensureDefaultConvKeyForMember(bot: Bot, membership: BotMember): string {
+  if (membership.role === "owner") return bot.mainConvKey;
+  if (membership.dmConvKey && getConversation(membership.dmConvKey) && !getConversation(membership.dmConvKey)!.hidden) {
+    return membership.dmConvKey;
+  }
+  return ensureMemberDmConv(bot.id, membership.userId);
 }
 
 // ---------- 创建、更新、删除 ----------
@@ -716,9 +753,9 @@ export function createBot(ownerId: string, input: CreateBotInput, enabledAgents?
     `).run(id, ownerId, mainConvKey, JSON.stringify(notifyPolicy), now);
 
     sql(`
-      INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
-      VALUES (?, '', 1, ?, ?)
-    `).run(id, now, ownerId);
+      INSERT INTO bot_notebooks (bot_id, user_id, content, rev, updated_at, updated_by)
+      VALUES (?, ?, '', 1, ?, ?)
+    `).run(id, ownerId, now, ownerId);
   });
 
   const bot = getBot(id)!;
@@ -750,11 +787,30 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   const { bot, membership, members } = found;
   const now = Date.now();
 
-  // 普通成员只能改自己的个人通知与安静时段策略
+  // 普通成员可修改自己的个人通知/安静时段策略，以及仅作用于本人私聊的工具配置（技能与 MCP）
   if (membership.role !== "owner") {
-    if (patch.engine !== undefined || patch.tools !== undefined || patch.expertId !== undefined || patch.notifyPolicy === undefined) throw new Error("只有 Bot 所有者可以修改该设置");
-    const nextPolicy = normalizeNotifyPolicy(patch.notifyPolicy, membership.notifyPolicy);
-    sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
+    const ownerOnlyKeys = ["engine", "expertId", "name", "description", "avatar", "soul", "cwd", "isPrimary", "scoutAgent", "scoutModel", "heartbeat", "autoRollover", "automation"] as const;
+    if (ownerOnlyKeys.some((k) => patch[k] !== undefined)) {
+      throw new Error("只有 Bot 所有者可以修改该设置");
+    }
+    if (patch.notifyPolicy === undefined && patch.tools === undefined) {
+      throw new Error("没有可保存的个人设置");
+    }
+    if (patch.tools !== undefined) {
+      if (patch.tools === null) {
+        sql("UPDATE bot_members SET tools_cfg = NULL WHERE bot_id = ? AND user_id = ?").run(botId, actorId);
+      } else {
+        const engine = botEngineOf(bot);
+        if (!bot.engine && !isBuiltin(bot.expertId)) throw new Error("请先由所有者为 Bot 选择引擎");
+        const memberTools = validateToolSelection(actorId, patch.tools);
+        if (memberTools.mcp.length && engine === "trae") throw new Error("TRAE 不支持加载 MCP");
+        sql("UPDATE bot_members SET tools_cfg = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(memberTools), botId, actorId);
+      }
+    }
+    if (patch.notifyPolicy !== undefined) {
+      const nextPolicy = normalizeNotifyPolicy(patch.notifyPolicy, membership.notifyPolicy);
+      sql("UPDATE bot_members SET notify_policy = ? WHERE bot_id = ? AND user_id = ?").run(JSON.stringify(nextPolicy), botId, actorId);
+    }
     botEvents.emit("changed", [actorId], botId);
     return bot;
   }
@@ -817,7 +873,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   if (tools && !isBuiltin(nextExpertId)) throw new Error("请先为 Bot 选择引擎");
   if (tools?.mcp.length && nextExpertId === "trae") throw new Error("TRAE 不支持加载 MCP");
   const effectiveEngine = nextEngine ?? botEngineOf(bot);
-  const isShared = members.length > 1 || !!bot.sharedConvKey;
+  const isShared = members.length > 1;
   if (nextScoutAgent === "agy") {
     throw new Error("Antigravity（agy）不支持设为后台监控/分析引擎（Scout），请选择其他引擎");
   }
@@ -910,7 +966,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
     syncConv(bot.mainConvKey);
     syncConv(bot.sharedConvKey, "共享");
     for (const m of members) {
-      if (m.role === "member" && m.dmConvKey) syncConv(m.dmConvKey, "私聊");
+      if (m.role === "member" && m.dmConvKey) syncConv(m.dmConvKey);
     }
     flushStore();
   });
@@ -956,7 +1012,7 @@ export function deleteBot(actorId: string, botId: string): boolean {
 
 // ---------- 形态 B：站内成员共享 ----------
 
-/** 邀请站内成员共享同一个 Bot：首次共享时自动创建 1 条共享对话（所有成员共见，不注入个人隐私记忆） */
+/** 邀请站内成员共享同一个 Bot：直接为成员创建仅本人可见的专属私聊与独立工作状态本（互不串台） */
 export function addBotMember(ownerId: string, botId: string, targetUserId: string): { bot: Bot; member: BotMember } {
   const bot = getBot(botId);
   if (!bot || bot.archivedAt) throw new Error("找不到这个 Bot");
@@ -978,34 +1034,36 @@ export function addBotMember(ownerId: string, botId: string, targetUserId: strin
   }
 
   const now = Date.now();
-  let sharedKey = bot.sharedConvKey;
+  const mainConv = getConversation(bot.mainConvKey);
+  const resolved = resolveExpertEngine(ownerId, bot.expertId);
+  const engine = bot.engine ?? mainConv?.agent ?? resolved.engine;
+  const dmKey = `web:bot-dm-${crypto.randomBytes(6).toString("hex")}`;
 
   transaction(() => {
-    if (!sharedKey) {
-      sharedKey = `web:bot-shared-${crypto.randomBytes(6).toString("hex")}`;
-      const mainConv = getConversation(bot.mainConvKey);
-      const resolved = resolveExpertEngine(ownerId, bot.expertId);
-      ensureConversation({
-        key: sharedKey,
-        channel: "web",
-        channelId: "web",
-        agent: bot.engine ?? mainConv?.agent ?? resolved.engine,
-        ...(mainConv?.expert ? { expert: mainConv.expert } : resolved.expert ? { expert: resolved.expert } : {}),
-        ...(mainConv?.cwd ? { cwd: mainConv.cwd } : resolved.cwd ? { cwd: resolved.cwd } : {}),
-        owner: ownerId,
-        title: `${bot.name} · 共享`,
-        botId: bot.id,
-        botRole: "shared",
-      });
-      updateConversation(sharedKey, { titleAuto: false });
-      flushStore();
-      sql("UPDATE bots SET shared_conv_key = ?, updated_at = ? WHERE id = ?").run(sharedKey, now, botId);
-    }
+    ensureConversation({
+      key: dmKey,
+      channel: "web",
+      channelId: "web",
+      agent: engine,
+      ...(mainConv?.expert ? { expert: mainConv.expert } : resolved.expert ? { expert: resolved.expert } : {}),
+      ...(mainConv?.cwd ? { cwd: mainConv.cwd } : resolved.cwd ? { cwd: resolved.cwd } : {}),
+      owner: targetUserId,
+      title: bot.name,
+      botId: bot.id,
+      botRole: "dm",
+    });
+    updateConversation(dmKey, { titleAuto: false });
+    flushStore();
 
     sql(`
       INSERT INTO bot_members (bot_id, user_id, role, dm_conv_key, notify_policy, joined_at)
-      VALUES (?, ?, 'member', NULL, ?, ?)
-    `).run(botId, targetUserId, JSON.stringify(DEFAULT_NOTIFY_POLICY), now);
+      VALUES (?, ?, 'member', ?, ?, ?)
+    `).run(botId, targetUserId, dmKey, JSON.stringify(DEFAULT_NOTIFY_POLICY), now);
+
+    sql(`
+      INSERT OR IGNORE INTO bot_notebooks (bot_id, user_id, content, rev, updated_at, updated_by)
+      VALUES (?, ?, '', 1, ?, ?)
+    `).run(botId, targetUserId, now, targetUserId);
   });
 
   const updated = getBot(botId)!;
@@ -1025,6 +1083,7 @@ export function removeBotMember(actorId: string, botId: string, targetUserId: st
   if (!members.some((m) => m.userId === targetUserId)) return false;
 
   sql("DELETE FROM bot_deferred_notices WHERE bot_id = ? AND user_id = ?").run(botId, targetUserId);
+  sql("DELETE FROM bot_notebooks WHERE bot_id = ? AND user_id = ?").run(botId, targetUserId);
   sql("DELETE FROM bot_members WHERE bot_id = ? AND user_id = ?").run(botId, targetUserId);
   botEvents.emit("changed", members.map((m) => m.userId), botId);
   return true;
@@ -1046,6 +1105,7 @@ export function ensureMemberDmConv(botId: string, userId: string): string {
     throw new Error("个人账号绑定引擎（如 Antigravity）的 Bot 仅限绑定账号本人使用");
   }
   const dmKey = `web:bot-dm-${crypto.randomBytes(6).toString("hex")}`;
+  const now = Date.now();
   transaction(() => {
     ensureConversation({
       key: dmKey,
@@ -1055,13 +1115,17 @@ export function ensureMemberDmConv(botId: string, userId: string): string {
       ...(mainConv?.expert ? { expert: mainConv.expert } : !isBuiltin(bot.expertId) ? { expert: bot.expertId } : {}),
       ...(mainConv?.cwd ? { cwd: mainConv.cwd } : {}),
       owner: userId,
-      title: `${bot.name} · 私聊`,
+      title: bot.name,
       botId: bot.id,
       botRole: "dm",
     });
     updateConversation(dmKey, { titleAuto: false });
     flushStore();
     sql("UPDATE bot_members SET dm_conv_key = ? WHERE bot_id = ? AND user_id = ?").run(dmKey, botId, userId);
+    sql(`
+      INSERT OR IGNORE INTO bot_notebooks (bot_id, user_id, content, rev, updated_at, updated_by)
+      VALUES (?, ?, '', 1, ?, ?)
+    `).run(botId, userId, now, userId);
   });
   botEvents.emit("changed", [userId], botId);
   return dmKey;
@@ -1117,16 +1181,23 @@ export function purgeUserBots(userId: string): void {
     deleteBot(userId, bot.id);
   }
   sql("DELETE FROM bot_deferred_notices WHERE user_id = ?").run(userId);
+  sql("DELETE FROM bot_notebooks WHERE user_id = ?").run(userId);
   sql("DELETE FROM bot_members WHERE user_id = ?").run(userId);
 }
 
-// ---------- Notebook（工作状态本） ----------
+// ---------- Notebook（工作状态本，按 (bot_id, user_id) 隔离） ----------
 
-export function readNotebook(botId: string): BotNotebook {
-  const row = sql("SELECT * FROM bot_notebooks WHERE bot_id = ?").get(botId) as NotebookRow | undefined;
-  if (!row) return { botId, content: "", rev: 0, updatedAt: 0, updatedBy: "system" };
+function resolveNotebookOwner(botId: string, userId?: string): string {
+  return userId || getBot(botId)?.owner || "";
+}
+
+export function readNotebook(botId: string, userId?: string): BotNotebook {
+  const ownerId = resolveNotebookOwner(botId, userId);
+  const row = sql("SELECT * FROM bot_notebooks WHERE bot_id = ? AND user_id = ?").get(botId, ownerId) as NotebookRow | undefined;
+  if (!row) return { botId, userId: ownerId, content: "", rev: 0, updatedAt: 0, updatedBy: "system" };
   return {
     botId: row.bot_id,
+    userId: row.user_id ?? ownerId,
     content: row.content,
     rev: row.rev,
     updatedAt: row.updated_at,
@@ -1134,26 +1205,27 @@ export function readNotebook(botId: string): BotNotebook {
   };
 }
 
-export function updateNotebook(botId: string, content: string, updatedBy: string, expectedRev?: number): BotNotebook {
+export function updateNotebook(botId: string, content: string, updatedBy: string, expectedRev?: number, userId?: string): BotNotebook {
   const bot = getBot(botId);
   if (!bot || bot.archivedAt) throw new Error("Bot 不存在");
+  const ownerId = userId || bot.owner;
   const clean = content.replace(/\r\n/g, "\n").trim();
   if (clean.length > BOT_LIMITS.notebook) throw new Error(`工作状态本最多 ${BOT_LIMITS.notebook} 字`);
   const now = Date.now();
   const next = transaction(() => {
-    const cur = readNotebook(botId);
+    const cur = readNotebook(botId, ownerId);
     if (expectedRev !== undefined && cur.rev !== expectedRev) {
-      throw new Error("工作状态本已被其他人或 Bot 更新，请刷新后再保存");
+      throw new Error("工作状态本已被更新，请刷新后再保存");
     }
     const rev = cur.rev + 1;
     sql(`
-      INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(bot_id) DO UPDATE SET content = excluded.content, rev = excluded.rev, updated_at = excluded.updated_at, updated_by = excluded.updated_by
-    `).run(botId, clean, rev, now, updatedBy);
-    return { botId, content: clean, rev, updatedAt: now, updatedBy };
+      INSERT INTO bot_notebooks (bot_id, user_id, content, rev, updated_at, updated_by)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(bot_id, user_id) DO UPDATE SET content = excluded.content, rev = excluded.rev, updated_at = excluded.updated_at, updated_by = excluded.updated_by
+    `).run(botId, ownerId, clean, rev, now, updatedBy);
+    return { botId, userId: ownerId, content: clean, rev, updatedAt: now, updatedBy };
   });
-  const users = botMemberUserIds(botId);
+  const users = ownerId ? [ownerId] : botMemberUserIds(botId);
   botEvents.emit("notebookChanged", botId, users);
   botEvents.emit("changed", users, botId);
   return next;
@@ -1182,10 +1254,11 @@ export function rolloverBotConversation(
   const prev = binding.sessionId;
   let notebook: BotNotebook | undefined;
   if (opts.note?.trim()) {
-    const cur = readNotebook(botId);
+    const nbOwner = conv.owner ?? actorId;
+    const cur = readNotebook(botId, nbOwner);
     const stamp = new Date().toISOString().slice(0, 10);
     const appended = [cur.content, `\n### 上下文交接（${stamp}）\n${opts.note.trim()}`].filter(Boolean).join("\n").slice(-BOT_LIMITS.notebook);
-    notebook = updateNotebook(botId, appended, actorId);
+    notebook = updateNotebook(botId, appended, actorId, undefined, nbOwner);
   }
   if (!prev && !binding.forkFrom) {
     return { rolled: false, ...(notebook ? { notebook } : {}) };
@@ -1219,7 +1292,7 @@ export function botPromptBlock(
   if (!conv.botId) return undefined;
   const bot = getBot(conv.botId);
   if (!bot || bot.archivedAt) return undefined;
-  const nb = readNotebook(bot.id);
+  const nb = readNotebook(bot.id, conv.owner ?? bot.owner);
   const delegationIntro = (() => {
     const requesterName = grant?.requesterName ?? (conv.owner ? getUser(conv.owner)?.name : undefined);
     const requesterLabel = requesterName ? `「${requesterName}」` : "";

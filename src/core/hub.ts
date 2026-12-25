@@ -78,7 +78,7 @@ import { clearConversationToolAllows, listConversationToolAllows } from "./appro
 import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-prompt.js";
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
-import { botEvents, botPromptBlock, getBot } from "./bots.js";
+import { botEvents, botPromptBlock, effectiveBotToolsForUser, getBot } from "./bots.js";
 import { botChannelEvents, channelPromptBlock, getBotChannel, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
@@ -441,12 +441,12 @@ class Hub extends EventEmitter<{
       }
     });
     mcpEvents.on("changed", (users) => this.personalChanged(new Set(users)));
-    // Bot 人设或 Notebook 改动：让该 Bot 关联的空闲会话下次发消息时重新拉起以带上新提示词
-    botEvents.on("changed", (_users, botId, source) => {
+    // Bot 人设、工具或 Notebook 改动：让受影响用户在该 Bot 下的空闲会话下次发消息时重新拉起
+    botEvents.on("changed", (users, botId, source) => {
       // 开关窗口、改标签名都不改变提示词，不能导致同一 Bot 的其他会话重启。
-      if (botId && source !== "thread") this.botMemoryChanged(botId);
+      if (botId && source !== "thread") this.botMemoryChanged(botId, users.length ? new Set(users) : undefined);
     });
-    botEvents.on("notebookChanged", (botId) => this.botMemoryChanged(botId));
+    botEvents.on("notebookChanged", (botId, users) => this.botMemoryChanged(botId, users.length ? new Set(users) : undefined));
     botChannelEvents.on("contextChanged", (channelId) => this.refreshBotSessions("botChannelId", channelId));
     builtinAgentEvents.on("changed", (owner) => this.personalChanged(new Set([owner])));
     // workspaceRoot 改了：store 会把没显式 /cd 过的会话目录重置，正在跑的旧目录会话要作废
@@ -915,8 +915,9 @@ class Hub extends EventEmitter<{
     // 定时任务工具：和记忆一样只给有主人的对话（飞书群聊里谁都能让机器人建任务，算不清是谁的）
     const taskOwner = readOnly ? undefined : memoryOwnerOf(conv);
     // 技能也跟着主人走：他启用的技能、填的变量；成员看不到机器上原有的技能（见 skill-runtime.ts）。
-    // 自定义专家只给它选中的
-    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, bot) : {};
+    // 自定义专家只给它选中的；Bot 会话按当前对话用户解析其生效工具（所有者配置 / 成员自定义 / 共享子集）
+    const botRuntime = bot && taskOwner ? { id: bot.id, owner: bot.owner, tools: effectiveBotToolsForUser(bot, taskOwner) } : bot;
+    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, botRuntime) : {};
     const skills = expert ? sessionSkills(taskOwner, expert.skills) : builtin.skills;
     const permission = this.effectivePermission(conv);
     const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
@@ -1645,7 +1646,9 @@ class Hub extends EventEmitter<{
     // 只有内置的 Claude Code 专家读机器上的技能；自定义专家的技能白名单里只有它选的
     if (!conv || conv.agent !== "claude" || conv.expert) return null;
     const owner = memoryOwnerOf(conv);
-    if (!owner || (getUser(owner)?.role === "admin" && !(conv.botId && getBot(conv.botId)?.tools) && builtinAgentDefaults(owner).claude.machineSkills)) return null;
+    const bot = conv.botId ? getBot(conv.botId) : undefined;
+    const hasBotTools = !!(bot && owner && effectiveBotToolsForUser(bot, owner));
+    if (!owner || (getUser(owner)?.role === "admin" && !hasBotTools && builtinAgentDefaults(owner).claude.machineSkills)) return null;
     const driver = this.enabledAgents().find((d) => d.id === conv.agent);
     if (!driver?.commands) return null;
     const native = await withTimeout(driver.commands(conv.cwd), "读取命令列表").catch(() => [] as AgentCommand[]);
@@ -2179,14 +2182,16 @@ class Hub extends EventEmitter<{
     this.personalChanged(new Set([userId]), false, opts.except);
   }
 
-  /** 共享房间和成员私聊的主人可能不同，按 Bot 标识刷新。 */
-  botMemoryChanged(botId: string): void {
-    this.refreshBotSessions("botId", botId);
+  /** 按 Bot 标识刷新会话；传 userIds 时仅刷新对应成员名下的会话，不干扰他人。 */
+  botMemoryChanged(botId: string, userIds?: Set<string>): void {
+    this.refreshBotSessions("botId", botId, userIds);
   }
 
-  private refreshBotSessions(field: "botId" | "botChannelId", id: string): void {
+  private refreshBotSessions(field: "botId" | "botChannelId", id: string, userIds?: Set<string>): void {
     for (const [key, live] of this.live) {
-      if (getConversation(key)?.[field] !== id) continue;
+      const conv = getConversation(key);
+      if (conv?.[field] !== id) continue;
+      if (userIds && conv.owner && !userIds.has(conv.owner)) continue;
       this.staleLive.add(live.id);
       this.dropIfStale(key);
     }

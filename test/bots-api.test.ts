@@ -88,31 +88,49 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   assert.equal((await req("GET", `/api/bots/${bot.id}`, undefined, memberCookie)).status, 404);
   assert.equal((await req("DELETE", `/api/bots/${bot.id}`, undefined, memberCookie)).status, 404);
 
-  // 3. 邀请 member 共享，自动创建 sharedConvKey
+  // 3. 邀请 member 共享：不再创建 sharedConvKey，直接为 member 创建专属私聊 dmConvKey
   const addMemRes = await req("POST", `/api/bots/${bot.id}/members`, { userId: member.id });
   assert.equal(addMemRes.status, 201);
   const added = (await addMemRes.json()) as { bot: { sharedConvKey?: string; isShared: boolean } };
   assert.equal(added.bot.isShared, true);
-  assert.ok(added.bot.sharedConvKey);
-  assert.equal((await req("PATCH", `/api/bots/${bot.id}`, { tools: null }, memberCookie)).status, 400);
-  assert.throws(() => hub.session(added.bot.sharedConvKey!), /测试驱动已捕获/);
-  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), ["bot_notes"]);
+  assert.equal(added.bot.sharedConvKey, undefined);
 
-  // 4. bootstrap 返回 personalBots 给双方
-  const bootMember = (await (await req("GET", "/api/bootstrap", undefined, memberCookie)).json()) as { personalBots: { id: string; isShared: boolean }[] };
+  // 4. bootstrap 返回 personalBots 给双方，成员默认进入自己的私聊
+  const bootMember = (await (await req("GET", "/api/bootstrap", undefined, memberCookie)).json()) as { personalBots: { id: string; isShared: boolean; dmConvKey?: string; defaultConvKey: string }[] };
   assert.equal(bootMember.personalBots.length, 1);
   assert.equal(bootMember.personalBots[0]!.id, bot.id);
+  const dmKey = bootMember.personalBots[0]!.dmConvKey!;
+  assert.ok(dmKey.startsWith("web:bot-dm-"));
+  assert.equal(bootMember.personalBots[0]!.defaultConvKey, dmKey);
 
-  // 5. member 可以读写 Notebook 和开启个人私聊
-  const nbRes = await req("PUT", `/api/bots/${bot.id}/notebook`, { content: "已接手今晚值班" }, memberCookie);
+  // 5. member 读写自己的独立 Notebook（不污染 admin）、可自定义自己的工具配置且不能取得所有者私有 MCP
+  const nbRes = await req("PUT", `/api/bots/${bot.id}/notebook`, { content: "成员自己的值班记录" }, memberCookie);
   assert.equal(nbRes.status, 200);
+  const adminNb = (await (await req("GET", `/api/bots/${bot.id}/notebook`, undefined, adminCookie)).json()) as { notebook: { content: string } };
+  assert.equal(adminNb.notebook.content, "", "成员更新状态本不得污染所有者的状态本");
   const dmRes = await req("POST", `/api/bots/${bot.id}/dm`, {}, memberCookie);
   assert.equal(dmRes.status, 200);
-  const { key: dmKey } = (await dmRes.json()) as { key: string };
-  assert.ok(dmKey.startsWith("web:bot-dm-"));
+  assert.equal(((await dmRes.json()) as { key: string }).key, dmKey);
   assert.throws(() => hub.session(dmKey), /测试驱动已捕获/);
   assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), [], "成员私聊不能取得所有者的私有 MCP");
   assert.deepEqual(launched!.skills?.list, []);
+  // member 可自定义自己的技能和 MCP（只影响成员自己，不改动所有者配置）
+  const memberSkill = createSkill(member.id, { name: "member-tool", description: "成员自建技能", body: "member body" }, "manual");
+  const memberMcp = createMcp(member.id, { name: "member_http", type: "http", url: "https://example.test/member-mcp" });
+  const memberToolsRes = await req("PATCH", `/api/bots/${bot.id}`, { tools: { skills: [memberSkill.id], mcp: [memberMcp.id] } }, memberCookie);
+  assert.equal(memberToolsRes.status, 200);
+  const memberBotView = (await memberToolsRes.json()) as { bot: { tools: { skills: string[]; mcp: string[] }; memberToolsCustom: boolean } };
+  assert.equal(memberBotView.bot.memberToolsCustom, true);
+  assert.deepEqual(memberBotView.bot.tools, { skills: [memberSkill.id], mcp: [memberMcp.id] });
+  assert.throws(() => hub.session(dmKey), /测试驱动已捕获/);
+  assert.deepEqual(launched!.skills?.list.map((s: { name: string }) => s.name), ["member-tool"]);
+  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), ["member_http"]);
+  // 成员恢复跟随默认后，不报错且不再加载成员自定义工具
+  assert.equal((await req("PATCH", `/api/bots/${bot.id}`, { tools: null }, memberCookie)).status, 200);
+  assert.throws(() => hub.session(dmKey), /测试驱动已捕获/);
+  assert.deepEqual(Object.keys(launched!.builtinMcp!.mcp), []);
+  // 成员仍不能改所有者专属字段（如名称/引擎）
+  assert.equal((await req("PATCH", `/api/bots/${bot.id}`, { name: "越权改名" }, memberCookie)).status, 400);
   // 共享 Bot 的并行窗口仍是成员私有，主会话、其他成员均不可代操作。
   type WindowInfo = { key: string; title: string; botRole: string };
   type ThreadResponse = { key: string; info: WindowInfo; bot: { threads: WindowInfo[]; archivedThreadCount: number } };
@@ -192,12 +210,19 @@ test("Bot REST API + Webhook 端到端流程（个人 + 多人共享）", { time
   assert.equal(dupHook.status, 200);
   assert.deepEqual(await dupHook.json(), { accepted: false, reason: "duplicate" });
 
-  // 7. Bot 专属记忆增删
+  // 7. Bot 专属记忆按人隔离：admin 和 member 各自只能查看/增删自己的条目
   const memAdd = await req("POST", `/api/bots/${bot.id}/memories`, { text: "主数据库位于 10.0.0.5" });
   assert.equal(memAdd.status, 201);
   const { item } = (await memAdd.json()) as { item: { id: string } };
-  // 普通成员不能删共享记忆
-  assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${item.id}`, undefined, memberCookie)).status, 403);
+  // member 看不到也不能删 admin 的记忆
+  const memberMemList = (await (await req("GET", `/api/bots/${bot.id}/memories`, undefined, memberCookie)).json()) as { items: { id: string }[] };
+  assert.equal(memberMemList.items.length, 0);
+  assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${item.id}`, undefined, memberCookie)).status, 404);
+  // member 可自由新增和删除自己的 Bot 专属记忆
+  const memberMemAdd = await req("POST", `/api/bots/${bot.id}/memories`, { text: "成员自己的偏好" }, memberCookie);
+  assert.equal(memberMemAdd.status, 201);
+  const { item: memberItem } = (await memberMemAdd.json()) as { item: { id: string } };
+  assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${memberItem.id}`, undefined, memberCookie)).status, 200);
   assert.equal((await req("DELETE", `/api/bots/${bot.id}/memories/${item.id}`, undefined, adminCookie)).status, 200);
 
   // 7.5 微信 ClawBot 绑定 Bot API 与权限边界

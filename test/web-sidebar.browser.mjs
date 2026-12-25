@@ -850,7 +850,7 @@ test("顶部新建：旧会话沿用内置专家，不可用专家回退；没�
 test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷新从账号恢复", async (t) => {
   const { page } = await fixture(t, { order: ["recent", "/workspace"], bootstrap: {
     personalBots: [
-      { id: "one", name: "共享助手", isShared: true, members: [], sharedConvKey: "web:shared", defaultConvKey: "web:shared" },
+      { id: "one", name: "共享助手", isShared: true, members: [], sharedConvKey: "web:shared", dmConvKey: "web:dm", defaultConvKey: "web:dm" },
       { id: "two", name: "私人助手", defaultConvKey: "web:two" },
     ],
     botChannels: [{ id: "one", name: "讨论", botCount: 0 }],
@@ -871,7 +871,7 @@ test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷�
   ]);
   const expected = ["channel:one", "bot:two", "bot:one"];
   assert.deepEqual(await itemOrder(), expected);
-  assert.equal(await shared.evaluate((row) => row.nextElementSibling?.textContent), "我的私聊");
+  assert.equal(await shared.evaluate((row) => row.nextElementSibling?.textContent), "共享对话");
   await section.locator(".conv-item").click();
   await shared.waitFor({ state: "detached" });
   assert.deepEqual(await itemOrder(), []);
@@ -2246,6 +2246,11 @@ test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步
   });
   const bar = page.locator(".session-tabs");
   assert.equal(await bar.locator(".session-pinned .session-select").count(), 2);
+  assert.deepEqual(
+    await bar.locator(".session-pinned .session-select").allTextContents(),
+    ["私聊", "共享"],
+    "历史共享 Bot 顶栏固定标签应将私聊排在第一位",
+  );
   await bar.getByText("共享", { exact: true }).click();
   await page.waitForFunction(() => S.current === "web:shared");
   await bar.getByText("私聊", { exact: true }).click();

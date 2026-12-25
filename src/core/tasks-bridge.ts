@@ -276,7 +276,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
   // ---------- Bot Notebook 与跨 Bot 双向委托工具 ----------
   if (tool === "bot_read_notebook") {
     if (!conv.botId) return fail("当前对话不是 Bot 对话。");
-    const nb = readNotebook(conv.botId);
+    const nb = readNotebook(conv.botId, conv.owner);
     return { text: nb.content ? `工作状态本（rev ${nb.rev}）：\n\n${nb.content}` : `工作状态本目前为空（rev ${nb.rev}）。` };
   }
   if (tool === "bot_update_notebook") {
@@ -287,7 +287,7 @@ async function call(userId: string, convKey: string, tool: string, args: Record<
       if (!ok) return fail("用户没有同意更新工作状态本。");
     }
     try {
-      const nb = updateNotebook(conv.botId, content, "bot");
+      const nb = updateNotebook(conv.botId, content, "bot", undefined, conv.owner);
       recordBotActivity({
         botId: conv.botId,
         convKey,

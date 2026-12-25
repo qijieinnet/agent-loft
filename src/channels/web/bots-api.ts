@@ -9,6 +9,8 @@ import {
   defaultConvKeyForMember,
   deleteBot,
   deleteBotThread,
+  effectiveBotToolsForUser,
+  ensureDefaultConvKeyForMember,
   ensureMemberDmConv,
   getBotForUser,
   isAgyMonitoringRestricted,
@@ -96,26 +98,37 @@ export function buildBotSummary(
 ) {
   const enabled = hub.enabledAgents().map((d) => d.id);
   const unavailable = botUnavailableReason(bot, enabled);
+  let resolvedDmKey = membership.dmConvKey;
+  if (membership.role === "member" && (!resolvedDmKey || !getConversation(resolvedDmKey) || getConversation(resolvedDmKey)!.hidden)) {
+    try {
+      resolvedDmKey = ensureMemberDmConv(bot.id, userId);
+    } catch {
+      // 引擎受限或历史不可用时保持原样
+    }
+  }
+  const effectiveMembership: BotMember = resolvedDmKey !== membership.dmConvKey ? { ...membership, dmConvKey: resolvedDmKey } : membership;
   const mainConv = getConversation(bot.mainConvKey);
   const sharedConv = bot.sharedConvKey ? getConversation(bot.sharedConvKey) : undefined;
-  const dmConv = membership.dmConvKey ? getConversation(membership.dmConvKey) : undefined;
-  const primaryConv = mainConv ?? sharedConv ?? dmConv;
+  const dmConv = effectiveMembership.dmConvKey ? getConversation(effectiveMembership.dmConvKey) : undefined;
+  const primaryConv = (membership.role === "owner" ? mainConv : dmConv) ?? mainConv ?? sharedConv ?? dmConv;
   const expert = primaryConv ? hub.expertBadge(primaryConv) : { id: bot.expertId, name: bot.name, icon: "🤖", color: "#5b7cfa" };
   const threads = allThreads.filter((c) => !c.botThreadArchivedAt).map((c) => threadSummary(c, userId));
-  const convKeys = botConvKeysForUser(bot, membership, allThreads);
-  const tasks = tasksOfBotForUser(bot, membership, userId, convKeys);
+  const convKeys = botConvKeysForUser(bot, effectiveMembership, allThreads);
+  const tasks = tasksOfBotForUser(bot, effectiveMembership, userId, convKeys);
   const triggers = listTriggers(bot.id);
-  const nb = readNotebook(bot.id);
+  const nb = readNotebook(bot.id, userId);
   const busy = convKeys.some((k) => hub.isBusyForDisplay(k));
   const pending = convKeys.reduce((acc, k) => acc + interactions.listPending(k).length, 0);
   const activeAt = convKeys.reduce((latest, k) => Math.max(latest, getConversation(k)?.activeAt ?? 0), bot.updatedAt);
-  const isShared = members.length > 1 || !!bot.sharedConvKey;
+  const isShared = members.length > 1;
+  const effectiveTools = effectiveBotToolsForUser(bot, userId);
 
   return {
     id: bot.id,
     owner: bot.owner,
     engine: bot.engine,
-    ...(membership.role === "owner" ? { tools: bot.tools } : {}),
+    tools: effectiveTools,
+    memberToolsCustom: membership.role === "member" ? membership.tools != null : false,
     expertId: bot.expertId,
     expert,
     name: bot.name,
@@ -129,8 +142,8 @@ export function buildBotSummary(
     isPrimary: bot.isPrimary,
     mainConvKey: membership.role === "owner" ? bot.mainConvKey : undefined,
     sharedConvKey: bot.sharedConvKey,
-    dmConvKey: membership.role === "member" ? membership.dmConvKey : undefined,
-    defaultConvKey: defaultConvKeyForMember(bot, membership),
+    dmConvKey: membership.role === "member" ? effectiveMembership.dmConvKey : undefined,
+    defaultConvKey: defaultConvKeyForMember(bot, effectiveMembership),
     cwd: primaryConv?.cwd,
     agent: primaryConv?.agent,
     unavailable,
@@ -249,12 +262,10 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
   if (botLogUndo && method === "POST") {
     const target = getBotForUser(user.id, decodeURIComponent(botLogUndo[1]!));
     if (!target) throw new HttpError(404, "找不到这个 Bot");
-    const { bot: b, membership: memship } = target;
-    const memOwner = b.sharedConvKey ? b.owner : user.id;
-    if (b.sharedConvKey && memship.role !== "owner") throw new HttpError(403, "只有 Bot 所有者可以撤销共享记忆改动");
+    const { bot: b } = target;
     try {
-      const entry = undoScopedMemoryChange(botScope(memOwner, b.id), Number(botLogUndo[2]));
-      hub.botMemoryChanged(b.id);
+      const entry = undoScopedMemoryChange(botScope(user.id, b.id), Number(botLogUndo[2]));
+      hub.botMemoryChanged(b.id, new Set([user.id]));
       sendJson(res, 200, entry);
       return;
     } catch (err) {
@@ -338,8 +349,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     const routines = listBotRoutines(user.id, bot, membership);
     const requests = listBotRequests(bot.id, { limit: 50 });
     const activities = listBotActivities(bot.id, { limit: 80 });
-    const memoryOwner = bot.sharedConvKey ? bot.owner : user.id;
-    const memories = listBotMemoryItems(memoryOwner, bot.id);
+    const memories = listBotMemoryItems(user.id, bot.id);
     const boundFeishuBots = config()
       .feishu.bots.filter((fb) => fb.boundBotId === bot.id)
       .map((fb) => ({ id: fb.id, name: fb.name, enabled: fb.enabled }));
@@ -433,17 +443,17 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     }
   }
 
-  // GET / PUT /api/bots/:id/notebook
+  // GET / PUT /api/bots/:id/notebook（按当前用户隔离）
   if (sub === "notebook") {
     if (method === "GET") {
-      sendJson(res, 200, { notebook: readNotebook(bot.id) });
+      sendJson(res, 200, { notebook: readNotebook(bot.id, user.id) });
       return;
     }
     if (method === "PUT") {
       const body = await readJsonBody<{ content?: unknown; rev?: unknown }>(req);
       try {
         const expectedRev = typeof body.rev === "number" ? body.rev : undefined;
-        const nb = updateNotebook(bot.id, String(body.content ?? ""), user.id, expectedRev);
+        const nb = updateNotebook(bot.id, String(body.content ?? ""), user.id, expectedRev, user.id);
         sendJson(res, 200, { notebook: nb });
         return;
       } catch (err) {
@@ -455,7 +465,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
   // POST /api/bots/:id/rollover — 上下文无感滚存
   if (sub === "rollover" && method === "POST") {
     const body = await readJsonBody<{ convKey?: unknown; note?: unknown }>(req);
-    const convKey = typeof body.convKey === "string" && body.convKey ? body.convKey : defaultConvKeyForMember(bot, membership);
+    const convKey = typeof body.convKey === "string" && body.convKey ? body.convKey : ensureDefaultConvKeyForMember(bot, membership);
     try {
       if (hub.isBusy(convKey)) throw new HttpError(409, "当前对话正在回复中，请等这一轮结束后再开启新话题");
       await hub.drop(convKey, "Bot 开启新话题（保留工作状态本与记忆）");
@@ -498,8 +508,8 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     if (!subId && method === "POST") {
       const body = await readJsonBody<{ userId?: unknown }>(req);
       try {
-        const { bot: updated } = addBotMember(user.id, bot.id, String(body.userId ?? ""));
-        if (updated.sharedConvKey) hub.emitEvent(updated.sharedConvKey, { type: "meta" });
+        const { member } = addBotMember(user.id, bot.id, String(body.userId ?? ""));
+        if (member.dmConvKey) hub.emitEvent(member.dmConvKey, { type: "meta" });
         const next = getBotForUser(user.id, bot.id)!;
         sendJson(res, 201, { bot: buildBotSummary(user.id, next.bot, next.membership, next.members) });
         return;
@@ -718,9 +728,9 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     }
   }
 
-  // Bot-scoped memories
+  // Bot-scoped memories（按成员独立隔离，每人可完整维护自己在该 Bot 下的专属记忆）
   if (sub === "memories") {
-    const memOwner = bot.sharedConvKey ? bot.owner : user.id;
+    const memOwner = user.id;
     const scope = botScope(memOwner, bot.id);
     if (!subId && method === "GET") {
       const view = url.searchParams.get("view");
@@ -745,7 +755,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           ...(kind ? { kind } : {}),
           botId: bot.id,
         });
-        hub.botMemoryChanged(bot.id);
+        hub.botMemoryChanged(bot.id, new Set([user.id]));
         sendJson(res, 201, { item });
         return;
       } catch (err) {
@@ -761,7 +771,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
     if (subId && subAction === "restore" && method === "POST") {
       try {
         const item = restoreScopedMemoryItem(scope, subId, "user");
-        hub.botMemoryChanged(bot.id);
+        hub.botMemoryChanged(bot.id, new Set([user.id]));
         sendJson(res, 200, { item });
         return;
       } catch (err) {
@@ -769,9 +779,6 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       }
     }
     if (subId && !subAction && method === "PATCH") {
-      if (bot.sharedConvKey && membership.role !== "owner") {
-        throw new HttpError(403, "只有 Bot 所有者可以修改共享记忆");
-      }
       const body = await readJsonBody<{ text?: unknown; tier?: unknown; kind?: unknown }>(req);
       try {
         const tier = body.tier === "core" || body.tier === "active" || body.tier === "archive" ? body.tier : undefined;
@@ -785,7 +792,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
                 ...(kind ? { kind } : {}),
               })
             : cur;
-        hub.botMemoryChanged(bot.id);
+        hub.botMemoryChanged(bot.id, new Set([user.id]));
         sendJson(res, 200, { item });
         return;
       } catch (err) {
@@ -793,13 +800,10 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
       }
     }
     if (subId && !subAction && method === "DELETE") {
-      if (bot.sharedConvKey && membership.role !== "owner") {
-        throw new HttpError(403, "只有 Bot 所有者可以删除共享记忆");
-      }
       const existing = listScopedMemoryItems(scope, "live").find((i) => i.id === subId) ?? listScopedMemoryItems(scope, "archive").find((i) => i.id === subId);
       if (!existing) throw new HttpError(404, "该记忆条目不存在");
       removeMemoryItem(memOwner, subId, { actor: "user" });
-      hub.botMemoryChanged(bot.id);
+      hub.botMemoryChanged(bot.id, new Set([user.id]));
       sendJson(res, 200, { ok: true });
       return;
     }

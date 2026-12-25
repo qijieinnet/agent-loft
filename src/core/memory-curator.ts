@@ -114,6 +114,8 @@ export function startHistoryCapture(): void {
     try {
       const conv = hub.conversation(env.key);
       if (!conv || conv.hidden) return;
+      // 历史共享对话、跨 Bot 委派与后台分析会话不录入个人聊天索引，避免误提炼进个人记忆
+      if (conv.botRole === "shared" || conv.botRole === "delegation" || conv.botRole === "analysis" || conv.botRole === "channel") return;
       const owner = memoryOwnerOf(conv);
       if (!owner) return;
       const text =

@@ -661,7 +661,7 @@ function renderWorkbench(panel, scope, scopesData, state, reload, run, syncChip,
   };
   paintKindPick();
 
-  const canAdd = !(scope.type === "bot" && scope.shared && !scope.isOwner);
+  const canAdd = true;
   const composer = canAdd
     ? h("div", { class: "mem-composer", "data-form": "" }, newItem, h("div", { class: "mem-composer-right" }, kindPick, addBtn))
     : null;
@@ -714,7 +714,7 @@ function renderWorkbench(panel, scope, scopesData, state, reload, run, syncChip,
       .join(" · ");
   };
 
-  const canEdit = !(scope.type === "bot" && scope.shared && !scope.isOwner);
+  const canEdit = true;
 
   const itemRow = (it) => {
     const kind = it.kind ?? "fact";

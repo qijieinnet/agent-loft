@@ -225,14 +225,14 @@ test("群组只在上下文变化时通知，拒绝 agent 密钥，提示按最�
   assert.equal(channels.listChannelMemories(id).length, 12);
 });
 
-test("Hub 按群组或 Bot 刷新，覆盖成员私聊和共享会话，保留无关进程", async () => {
+test("Hub 按群组或 Bot 刷新，覆盖成员私聊与主会话，并支持按用户精准刷新", async () => {
   const bot = newBot("共享助手");
   const other = newBot("另一个助手");
   const channel = channels.createBotChannel(owner, { name: "热刷新", botIds: [bot.id, other.id] }, ["claude"]);
   const keys = channels.listChannelBots(channel.id).map((c) => c.convKey);
-  const { bot: shared } = addBotMember(owner, bot.id, member);
-  const dm = ensureMemberDmConv(bot.id, member);
-  const related = [bot.mainConvKey, shared.sharedConvKey!, dm];
+  const { member: addedMember } = addBotMember(owner, bot.id, member);
+  const dm = addedMember.dmConvKey!;
+  const related = [bot.mainConvKey, dm];
   const { live } = hub as unknown as { live: Map<string, { id: number; session: { dispose(): Promise<void> } }> };
   const all = [...keys, ...related, other.mainConvKey];
   try {
@@ -240,6 +240,11 @@ test("Hub 按群组或 Bot 刷新，覆盖成员私聊和共享会话，保留�
     channels.updateChannelNotebook(channel.id, "下一轮请刷新", owner);
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual([...live.keys()], [...related, other.mainConvKey]);
+    // 仅刷新 member 时保留 owner 的主对话进程
+    hub.botMemoryChanged(bot.id, new Set([member]));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([...live.keys()], [bot.mainConvKey, other.mainConvKey]);
+    // 不传 userIds 时刷新整个 Bot
     hub.botMemoryChanged(bot.id);
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual([...live.keys()], [other.mainConvKey]);

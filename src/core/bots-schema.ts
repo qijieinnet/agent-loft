@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS bot_members (
   role TEXT NOT NULL,
   dm_conv_key TEXT,
   notify_policy TEXT NOT NULL DEFAULT '{}',
+  tools_cfg TEXT,
   joined_at INTEGER NOT NULL,
   PRIMARY KEY (bot_id, user_id)
 );
@@ -42,12 +43,15 @@ CREATE INDEX IF NOT EXISTS bot_members_user ON bot_members (user_id, bot_id);
 CREATE INDEX IF NOT EXISTS bot_members_dm ON bot_members (dm_conv_key);
 
 CREATE TABLE IF NOT EXISTS bot_notebooks (
-  bot_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  user_id TEXT NOT NULL DEFAULT '',
   content TEXT NOT NULL DEFAULT '',
   rev INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL,
-  updated_by TEXT NOT NULL DEFAULT 'user'
+  updated_by TEXT NOT NULL DEFAULT 'user',
+  PRIMARY KEY (bot_id, user_id)
 );
+CREATE INDEX IF NOT EXISTS bot_notebooks_user ON bot_notebooks (user_id, bot_id);
 
 CREATE TABLE IF NOT EXISTS bot_triggers (
   id TEXT PRIMARY KEY,

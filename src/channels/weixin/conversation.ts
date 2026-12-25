@@ -3,6 +3,7 @@ import {
   botUnavailableReason,
   canAccessBotConv,
   defaultConvKeyForMember,
+  ensureDefaultConvKeyForMember,
   getBotForUser,
   listBotsForUser,
   type Bot,
@@ -35,7 +36,7 @@ export function weixinBotChoices(userId: string): WeixinBotChoice[] {
   const enabled = hub.enabledAgents().map((d) => d.id);
   const out: WeixinBotChoice[] = [];
   for (const { bot, membership, members } of listBotsForUser(userId)) {
-    const isShared = members.length > 1 || !!bot.sharedConvKey;
+    const isShared = members.length > 1;
     const unavailable = botUnavailableReason(bot, enabled);
     const addEntry = (convKey: string | undefined, role: "main" | "shared" | "dm", suffix?: string) => {
       if (!convKey || out.some((item) => item.convKey === convKey)) return;
@@ -51,15 +52,17 @@ export function weixinBotChoices(userId: string): WeixinBotChoice[] {
         ...(unavailable ? { unavailable } : {}),
       });
     };
-    const primary = defaultConvKeyForMember(bot, membership);
+    let primary: string;
+    try {
+      primary = ensureDefaultConvKeyForMember(bot, membership);
+    } catch {
+      primary = defaultConvKeyForMember(bot, membership);
+    }
     const primaryRole: "main" | "shared" | "dm" =
       primary === bot.sharedConvKey ? "shared" : primary === bot.mainConvKey ? "main" : "dm";
-    addEntry(primary, primaryRole, isShared ? (primaryRole === "shared" ? "共享对话" : "主对话") : undefined);
-    if (bot.sharedConvKey && bot.sharedConvKey !== primary) addEntry(bot.sharedConvKey, "shared", "共享对话");
-    if (membership.role === "owner" && bot.mainConvKey !== primary) addEntry(bot.mainConvKey, "main", "私有主对话");
-    if (membership.dmConvKey && membership.dmConvKey !== primary && membership.dmConvKey !== bot.sharedConvKey) {
-      addEntry(membership.dmConvKey, "dm", "我的私聊");
-    }
+    const hasLegacyShared = !!bot.sharedConvKey && bot.sharedConvKey !== primary;
+    addEntry(primary, primaryRole, hasLegacyShared ? (primaryRole === "main" ? "主对话" : "我的私聊") : undefined);
+    if (hasLegacyShared) addEntry(bot.sharedConvKey, "shared", "共享对话");
   }
   return out;
 }
@@ -93,7 +96,13 @@ export function resolveWeixinBoundBot(userId: string): ResolvedWeixinBot {
       convKey = undefined;
     }
   }
-  convKey ??= defaultConvKeyForMember(bot, membership);
+  if (!convKey) {
+    try {
+      convKey = ensureDefaultConvKeyForMember(bot, membership);
+    } catch {
+      convKey = defaultConvKeyForMember(bot, membership);
+    }
+  }
   const conv = getConversation(convKey);
   if (!conv || conv.hidden || !canAccessBotConv(user, conv)) {
     return { state: "stale", prevBotId: account.boundBotId };

@@ -365,7 +365,7 @@ export function findPersonalBotByConv(key) {
 }
 
 function botKeys(bot) {
-  return [bot.mainConvKey, bot.sharedConvKey, bot.dmConvKey, ...(bot.threads ?? []).map((t) => t.key)].filter(Boolean);
+  return [bot.mainConvKey, bot.dmConvKey, bot.sharedConvKey, ...(bot.threads ?? []).map((t) => t.key)].filter(Boolean);
 }
 
 // 本地操作和其他设备的 WS 刷新走同一条路径，优先切到右邻，其次左邻。
@@ -475,8 +475,8 @@ export function botSessionTabs() {
     };
   };
   const fixed = bot.sharedConvKey
-    ? [tab(bot.sharedConvKey, "共享"), tab(bot.mainConvKey || bot.dmConvKey || "dm", "私聊")]
-    : [tab(bot.mainConvKey ?? bot.defaultConvKey, "主会话")];
+    ? [tab(bot.mainConvKey || bot.dmConvKey || "dm", "私聊"), tab(bot.sharedConvKey, "共享")]
+    : [tab(bot.mainConvKey || bot.dmConvKey || bot.defaultConvKey, "主会话")];
   const threads = (bot.threads ?? []).map((t) => tab(t.key, null, t));
   const create = (worktree = false) => changeThread(bot, "POST", null, { worktree });
   sessionBar.update({
@@ -635,7 +635,7 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
     const keys = botKeys(bot);
     const isPrimaryActive = !S.view && !ui.settings && S.current === bot.defaultConvKey;
     const isAnyActive = !S.view && !ui.settings && keys.includes(S.current);
-    const active = bot.isShared ? isPrimaryActive || (isAnyActive && S.convs.get(S.current)?.botRole === "thread") : isAnyActive;
+    const active = bot.sharedConvKey ? isPrimaryActive || (isAnyActive && S.convs.get(S.current)?.botRole === "thread") : isAnyActive;
     const activeConv = S.convs.get(bot.defaultConvKey);
     const tip = [
       bot.name,
@@ -682,28 +682,23 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
       ),
     );
 
-    if (bot.isShared) {
-      const dmKey = bot.isOwner ? bot.mainConvKey : bot.dmConvKey;
-      const otherIsDm = bot.defaultConvKey === bot.sharedConvKey;
-      const subKey = otherIsDm ? dmKey : bot.sharedConvKey;
-      const subLabel = otherIsDm ? "我的私聊" : "共享对话";
-      const subActive = !S.view && !ui.settings && subKey && S.current === subKey;
-      const subDraft = draftIndicator(subKey && conversationDraftKey(subKey), subActive, subLabel);
+    if (bot.sharedConvKey && bot.sharedConvKey !== bot.defaultConvKey) {
+      const subKey = bot.sharedConvKey;
+      const subLabel = "共享对话";
+      const subActive = !S.view && !ui.settings && S.current === subKey;
+      const subDraft = draftIndicator(conversationDraftKey(subKey), subActive, subLabel);
       rows.push(
         h(
           "button",
           {
             class: `conv-item sub bot-sub-row${subActive ? " active" : ""}`,
-            "data-key": subKey || undefined,
+            "data-key": subKey,
             title: subDraft.title,
-            onclick: () => {
-              if (subKey) return void openBotConv(subKey);
-              return void openSharedBotDm(bot);
-            },
+            onclick: () => void openBotConv(subKey),
           },
           h("span", { class: "title" }, subLabel),
           subDraft.pill,
-          subKey && status ? status([subKey], S.convs.get(subKey)) : null,
+          status ? status([subKey], S.convs.get(subKey)) : null,
         ),
       );
     }
@@ -806,12 +801,13 @@ function botEngines() {
     .map(a => ({ id: a.id, engine: a.id, name: a.label || a.id, builtin: true }));
 }
 
-function botToolsControl(engine, initial, showSource = false) {
-  const mode = h("select", { "aria-label": "工具加载方式" },
-    h("option", { value: "default", selected: !initial }, "跟随账号的引擎设置"),
-    h("option", { value: "custom", selected: !!initial }, "为这个 Bot 指定"));
+function botToolsControl(engine, initial, showSource = false, { isMember = false, fallbackTools = null } = {}) {
+  const mode = h("select", { "aria-label": isMember ? "我的工具加载方式" : "工具加载方式" },
+    h("option", { value: "default", selected: !initial }, isMember ? "跟随 Bot 共享工具（仅生效我可用的）" : "跟随账号的引擎设置"),
+    h("option", { value: "custom", selected: !!initial }, isMember ? "为我的私聊单独指定" : "为这个 Bot 指定"));
   const body = h("div", { class: "bot-tool-groups" });
-  const selected = { skills: new Set(initial?.skills), mcp: new Set(initial?.mcp) };
+  const seed = initial ?? fallbackTools;
+  const selected = { skills: new Set(seed?.skills), mcp: new Set(seed?.mcp) };
   let catalog, loading;
   function checklist(label, items, ids) {
     const list = checkList(items, [], "暂无可选项", { selection: ids, keepMissing: true });
@@ -820,6 +816,15 @@ function botToolsControl(engine, initial, showSource = false) {
   }
   async function render() {
     if (mode.value !== "custom") {
+      if (isMember) {
+        const sCount = fallbackTools?.skills?.length ?? 0;
+        const mCount = fallbackTools?.mcp?.length ?? 0;
+        fill(body, h("small", { class: "muted" },
+          fallbackTools
+            ? `当前已继承 ${sCount} 个技能、${mCount} 个 MCP（均使用你自己的变量与密钥）。`
+            : "当前跟随你账号下该引擎的默认工具设置。"));
+        return;
+      }
       const source = showSource && engine.value && !engine.selectedOptions[0]?.disabled;
       fill(body, source ? h("button", { class: "btn small", type: "button",
         onclick: () => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "defaults/" + engine.value })) },
@@ -843,12 +848,12 @@ function botToolsControl(engine, initial, showSource = false) {
     fill(body, checklist("技能", catalog.skills ?? [], selected.skills),
       engine.value === "trae" ? h("small", { class: "muted" }, "TRAE 使用原生工具，不加载 Loft MCP。")
         : checklist("MCP 服务", [...(catalog.mcp ?? []), ...machine], selected.mcp),
-      h("small", { class: "muted" }, "只加载勾选的技能和 MCP，可全部取消。系统工具仍按现有权限提供。"));
+      h("small", { class: "muted" }, isMember ? "仅作用于你的私聊对话，使用你自己的变量与密钥，不影响其他成员。" : "只加载勾选的技能和 MCP，可全部取消。系统工具仍按现有权限提供。"));
   }
   engine.addEventListener("change", render);
   mode.addEventListener("change", render);
   void render();
-  return { el: h("div", {}, sheetField("工具加载方式", mode), body), summary: () => mode.value === "custom" ? "指定加载" : "跟随引擎设置", value() {
+  return { el: h("div", {}, sheetField(isMember ? "我的工具加载方式" : "工具加载方式", mode), body), summary: () => mode.value === "custom" ? "指定加载" : (isMember ? "跟随默认" : "跟随引擎设置"), value() {
     if (mode.value === "default") return null;
     if (!catalog) throw new Error("请先加载可用工具");
     return { skills: [...selected.skills], mcp: engine.value === "trae" ? [] : [...selected.mcp] };
@@ -1144,7 +1149,9 @@ function renderBotIdentity(bot) {
     current && !choices.some(e => e.id === current) ? h("option", { value: current, selected: true, disabled: true }, current) : null,
     choices.map(e => h("option", { value: e.id, selected: e.id === current,
       disabled: bot.isShared && ["agy", "trae"].includes(e.id) && current !== e.id }, e.name)));
-  const tools = bot.isOwner ? botToolsControl(engineSel, bot.tools, true) : null;
+  const tools = bot.isOwner
+    ? botToolsControl(engineSel, bot.tools, true)
+    : (!legacy ? botToolsControl(engineSel, bot.memberToolsCustom ? bot.tools : null, false, { isMember: true, fallbackTools: bot.tools }) : null);
   const syncTools = () => { if (tools) tools.el.hidden = !engineSel.value; };
   engineSel.addEventListener("change", syncTools);
   syncTools();
@@ -1158,6 +1165,17 @@ function renderBotIdentity(bot) {
   const primaryCb = h("input", { type: "checkbox", checked: !!bot.isPrimary, disabled: !bot.isOwner });
 
   const save = async () => {
+    if (!bot.isOwner) {
+      if (!tools) return;
+      await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
+        body: { tools: tools.value() },
+      });
+      toast("我的工具配置已保存");
+      await reloadPersonalBots();
+      await loadDetail(bot.id);
+      return;
+    }
     const cwdChanged = cwdCtrl.isDirty();
     const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH",
@@ -1184,7 +1202,7 @@ function renderBotIdentity(bot) {
     h("div", { class: "field" }, h("span", {}, "工作目录（切换后下条消息开启新会话）"), cwdCtrl.el),
     h("label", { class: "field" }, h("span", {}, "补充人设（Soul）"), soulArea),
     h("label", { class: "check" }, primaryCb, h("span", {}, "设为主 Bot（支持统筹委托其他 Bot 协作）")),
-  ], bot.isOwner ? save : null));
+  ], bot.isOwner || tools ? save : null));
 }
 
 function renderBotRunner(bot) {
@@ -1346,7 +1364,7 @@ async function deleteBot(bot) {
 // ---------- Tab 2: 统一例行与监听（Routines + 一句话创建 + 事件收件箱） ----------
 
 function renderRoutinesTab({ bot, tasks, triggers, events, routines, isAdmin: isAdminUser }) {
-  const targetKey = bot.sharedConvKey && bot.isOwner ? bot.sharedConvKey : bot.defaultConvKey;
+  const targetKey = bot.defaultConvKey;
   const newTaskBtn = h("button", { class: "btn small", disabled: !!bot.unavailable }, "新建定时/目标任务");
   newTaskBtn.onclick = () => {
     openTaskForm(null, {
@@ -2176,8 +2194,8 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
     }
   };
 
-  // Bot 专属/共享记忆管理
-  const memInput = h("input", { type: "text", maxlength: "200", placeholder: bot.isShared ? "添加共享记忆（回车直接保存，勿写个人隐私）…" : "添加仅属于此 Bot 的记忆（回车直接保存）…" });
+  // Bot 专属记忆管理（按成员独立隔离，每人可完整维护自己在该 Bot 下的专属记忆）
+  const memInput = h("input", { type: "text", maxlength: "200", placeholder: "添加仅属于你与本 Bot 的记忆（回车直接保存）…" });
   const memAdd = h("button", { class: "btn small" }, "记住");
   const submitMemory = async () => {
     if (!memInput.value.trim() || memAdd.disabled) return;
@@ -2207,15 +2225,13 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
         "div",
         { class: "row" },
         h("span", { class: "t grow", style: { fontWeight: "400" } }, m.text),
-        !bot.isShared || bot.isOwner
-          ? h("button", {
-              class: "btn ghost small",
-              onclick: async () => {
-                await api(`/api/bots/${encodeURIComponent(bot.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
-                void loadDetail(bot.id);
-              },
-            }, "删除")
-          : null,
+        h("button", {
+          class: "btn ghost small",
+          onclick: async () => {
+            await api(`/api/bots/${encodeURIComponent(bot.id)}/memories/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+            void loadDetail(bot.id);
+          },
+        }, "删除"),
       ),
     ),
   );
@@ -2264,8 +2280,8 @@ function renderMemoryTab({ bot, memories, pushOptions: opts, boundFeishuBots, we
     h(
       "section",
       { class: "section" },
-      h("h4", {}, `${bot.isShared ? "Bot 共享记忆" : "Bot 专属记忆"}（${memRows.length}）`),
-      h("div", { class: "muted" }, bot.isShared ? "共享对话只加载这里的共享记忆，绝不会泄露任何成员的个人隐私记忆。" : "与普通项目会话隔离，只在本 Bot 聊天时注入和检索。"),
+      h("h4", {}, `Bot 专属记忆（${memRows.length}）`),
+      h("div", { class: "muted" }, "仅归你本人可见，只在你与本 Bot 聊天时注入和检索，不会与其他成员共享。"),
       h("div", { class: "row" }, h("div", { class: "field grow" }, memInput), memAdd),
       memRows.length ? h("div", { class: "bot-stack" }, ...memRows) : h("div", { class: "muted" }, "暂无条目。"),
     ),
@@ -2288,7 +2304,7 @@ function renderMembersTab({ bot, shareableUsers }) {
           ? h("button", {
               class: "btn danger small",
               onclick: async () => {
-                if (!await confirmDialog({ title: `移除成员「${m.name}」？`, message: "对方将立即失去该 Bot 共享对话与状态本的访问权限。", confirmText: "移除", danger: true })) return;
+                if (!await confirmDialog({ title: `移除成员「${m.name}」？`, message: "对方将立即失去该 Bot 的访问权限，其在该 Bot 下的状态本也会被清理。", confirmText: "移除", danger: true })) return;
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
                 await reloadPersonalBots();
                 await loadDetail(bot.id);
@@ -2299,7 +2315,7 @@ function renderMembersTab({ bot, shareableUsers }) {
           ? h("button", {
               class: "btn danger small",
               onclick: async () => {
-                if (!await confirmDialog({ title: `退出共享 Bot「${bot.name}」？`, message: "退出后不再看到该 Bot 的共享对话与事件通知。", confirmText: "退出", danger: true })) return;
+                if (!await confirmDialog({ title: `退出共享 Bot「${bot.name}」？`, message: "退出后不再看到该 Bot 与事件通知。", confirmText: "退出", danger: true })) return;
                 await api(`/api/bots/${encodeURIComponent(bot.id)}/members/${encodeURIComponent(m.userId)}`, { method: "DELETE" });
                 closeBotDrawer();
                 await reloadPersonalBots();
@@ -2321,7 +2337,7 @@ function renderMembersTab({ bot, shareableUsers }) {
         add.disabled = true;
         try {
           await api(`/api/bots/${encodeURIComponent(bot.id)}/members`, { method: "POST", body: { userId: sel.value } });
-          toast("已添加到共享 Bot，共享对话已就绪");
+          toast("已添加到共享 Bot，对方已获得专属私聊");
           await reloadPersonalBots();
           await loadDetail(bot.id);
         } catch (err) {
@@ -2341,7 +2357,7 @@ function renderMembersTab({ bot, shareableUsers }) {
       "section",
       { class: "section" },
       h("h4", {}, `共享成员（${memberRows.length}）`),
-      h("div", { class: "muted" }, "邀请成员后会自动开启 1 条大家共见的「共享对话」（仅用 Bot 人设、状态本与共享记忆，绝不泄露个人隐私），同时每位成员可单独开启自己的「私聊」并配置独立通知。"),
+      h("div", { class: "muted" }, "邀请后每位成员各自拥有独立私聊、个人记忆、工作状态本与工具配置，互不串台。多人共聊请使用「群组」。"),
       inviteBox,
       h("div", { class: "bot-stack" }, ...memberRows),
     ),

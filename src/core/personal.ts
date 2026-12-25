@@ -45,15 +45,29 @@ export function sessionMemory(
       return undefined;
     }
   }
-  // 多人共享 Bot 房间，或非所有者成员委托到共享 Bot 的隔离会话：严禁加载所有者的个人记忆或个人聊天搜索
-  if (conv.botId && (conv.botRole === "shared" || conv.botRole === "delegation")) {
+  // 历史兼容：共享 Bot 房间（botRole="shared"）严禁加载所有者的个人记忆或个人聊天搜索；
+  // 跨 Bot 委托（botRole="delegation"）当非所有者成员调用共享 Bot 时，只加载发起成员自己在该 Bot 下的专属记忆，绝不泄露所有者记忆
+  if (conv.botId && conv.botRole === "shared") {
     const bot = getBot(conv.botId);
     if (!bot || bot.archivedAt) return undefined;
-    if (conv.botRole === "shared" || (bot.sharedConvKey && conv.owner !== bot.owner)) {
-      const prompt = memoryPrompt(bot.owner, Date.now(), { botId: bot.id, sharedBot: true });
+    const prompt = memoryPrompt(bot.owner, Date.now(), { botId: bot.id, sharedBot: true });
+    if (!prompt) return undefined;
+    return {
+      userId: bot.owner,
+      prompt,
+      botId: bot.id,
+      sharedBot: true,
+      ...(conv.key ? { convKey: conv.key } : {}),
+    };
+  }
+  if (conv.botId && conv.botRole === "delegation") {
+    const bot = getBot(conv.botId);
+    if (!bot || bot.archivedAt) return undefined;
+    if (conv.owner && conv.owner !== bot.owner) {
+      const prompt = memoryPrompt(conv.owner, Date.now(), { botId: bot.id, sharedBot: true });
       if (!prompt) return undefined;
       return {
-        userId: bot.owner,
+        userId: conv.owner,
         prompt,
         botId: bot.id,
         sharedBot: true,

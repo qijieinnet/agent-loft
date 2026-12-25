@@ -110,7 +110,7 @@ import {
   weixinBotChoices,
   weixinExpertChoices,
 } from "../weixin/conversation.js";
-import { botUnavailableReason, canAccessBotConv, defaultConvKeyForMember, getBotForUser } from "../../core/bots.js";
+import { botUnavailableReason, canAccessBotConv, ensureDefaultConvKeyForMember, getBotForUser } from "../../core/bots.js";
 import { cancelWeixinLogin, startWeixinLogin, submitWeixinVerifyCode, weixinLoginStatus } from "../weixin/login.js";
 import { fromThisMachine, isLoopbackHost, lanAddresses, listening, rebind } from "./listen.js";
 import { beginRegistration, initRegistration, pollRegistration, qrSvg } from "../feishu/register.js";
@@ -2224,13 +2224,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/account/memory/scopes" && method === "GET") {
     const userCounts = countMemoryItems(user.id);
     const userProfile = readMemoryProfile(userScope(user.id));
-    const bots = listBotsForUser(user.id).map(({ bot, membership }) => {
-      const memOwner = bot.sharedConvKey ? bot.owner : user.id;
-      const counts = countScopedMemoryItems(botScope(memOwner, bot.id));
+    const bots = listBotsForUser(user.id).map(({ bot, membership, members }) => {
+      const counts = countScopedMemoryItems(botScope(user.id, bot.id));
       return {
         id: bot.id,
         name: bot.name,
-        shared: !!bot.sharedConvKey,
+        shared: members.length > 1,
         isOwner: membership.role === "owner",
         counts,
       };
@@ -2651,7 +2650,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           throw new HttpError(400, "所选 Bot 对话无效或无权访问");
         }
       } else {
-        targetConvKey = defaultConvKeyForMember(found.bot, found.membership);
+        targetConvKey = ensureDefaultConvKeyForMember(found.bot, found.membership);
       }
       patchWeixinAccount(user.id, { boundBotId: found.bot.id, boundConvKey: targetConvKey });
       sendJson(res, 200, { ...weixinAccountView(user.id), message: `已将微信 ClawBot 绑定到「${found.bot.name}」` });

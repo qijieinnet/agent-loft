@@ -20,9 +20,12 @@ const {
   botPromptBlock,
   botUnavailableReason,
   createBot,
+  defaultConvKeyForMember,
   deleteBot,
+  effectiveBotToolsForUser,
   ensureMemberDmConv,
   getBot,
+  getBotForUser,
   isAgyMonitoringRestricted,
   isBotSharingBlocked,
   listBotsForUser,
@@ -95,69 +98,81 @@ test("形态 A：个人私有 Bot 严格隔离（管理员也不能看成员私�
   assert.ok(readNotebook(aliceBot.id).content.includes("已完成 NAS 巡检配置"));
 });
 
-test("形态 B：共享 Bot（共享对话 + 个人私聊 + 严防个人记忆串味 + 成员退出/移除）", () => {
-  // 给 admin 配置一条私密的个人记忆与自我介绍
+test("形态 B：共享 Bot（纯各自私聊 + 按人隔离记忆/状态本/工具 + 成员退出/移除）", () => {
+  // 给 admin 和 alice 各自配置私密的个人记忆与自我介绍
   setMemoryOptions(admin.id, { enabled: true, about: "这是管理员的私人自我介绍 SECRET_ABOUT" });
   addMemoryEntry(admin.id, "管理员的私人银行卡密码提示 SECRET_PERSONAL", "user");
+  setMemoryOptions(alice.id, { enabled: true, about: "这是 Alice 的个人介绍 ALICE_ABOUT" });
+  addMemoryEntry(alice.id, "Alice 喜欢喝拿铁 ALICE_PERSONAL", "user");
 
   const familyBot = createBot(admin.id, { expertId: "claude", name: "家庭管家", soul: "热情周到" }, ["claude"]);
-  // 给这个 Bot 加一条共享记忆
-  addMemoryEntry(admin.id, "每周五下午 4 点接孩子放学", "user", { botId: familyBot.id });
+  // 给 admin 和 alice 各自在这个 Bot 下加一条专属记忆
+  addMemoryEntry(admin.id, "管理员的专属待办 ADMIN_BOT_MEM", "user", { botId: familyBot.id });
+  addMemoryEntry(alice.id, "Alice 的专属待办 ALICE_BOT_MEM", "user", { botId: familyBot.id });
 
-  // 邀请 alice 加入共享 Bot
-  const { bot: shared } = addBotMember(admin.id, familyBot.id, alice.id);
-  assert.ok(shared.sharedConvKey, "首次添加成员时应自动创建共享对话");
-  const sharedConv = getConversation(shared.sharedConvKey!)!;
-  assert.equal(sharedConv.botRole, "shared");
+  // 邀请 alice 加入共享 Bot：不再创建共享对话，直接为 alice 创建专属私聊与独立状态本
+  const { bot: shared, member: aliceMember } = addBotMember(admin.id, familyBot.id, alice.id);
+  assert.equal(shared.sharedConvKey, undefined, "新共享成员不应自动创建共享对话");
+  assert.ok(aliceMember.dmConvKey, "添加成员时应直接创建专属私聊");
+  const dmConv = getConversation(aliceMember.dmConvKey!)!;
+  assert.equal(dmConv.botRole, "dm");
+  assert.equal(dmConv.owner, alice.id);
+  assert.equal(defaultConvKeyForMember(shared, aliceMember), aliceMember.dmConvKey);
 
-  // 权限边界：admin 和 alice 可见共享对话，bob 不可见；alice 不可见 admin 的 mainConv
-  assert.equal(canSeeConv(admin, sharedConv), true);
-  assert.equal(canSeeConv(alice, sharedConv), true);
-  assert.equal(canSeeConv(bob, sharedConv), false);
+  // 权限边界：admin 与 alice 各自只能看自己的私聊，bob 均不可见
+  assert.equal(canSeeConv(admin, getConversation(shared.mainConvKey)!), true);
   assert.equal(canSeeConv(alice, getConversation(shared.mainConvKey)!), false);
+  assert.equal(canSeeConv(alice, dmConv), true);
+  assert.equal(canSeeConv(admin, dmConv), false);
+  assert.equal(canSeeConv(bob, dmConv), false);
 
-  // 关键安全检查：共享对话的 sessionMemory 绝不能包含 admin 的个人记忆与自我介绍！
-  const sharedMem = sessionMemory(sharedConv);
-  assert.ok(sharedMem, "共享对话应加载 Bot 共享记忆");
-  assert.equal(sharedMem!.sharedBot, true);
-  assert.equal(sharedMem!.search, undefined, "共享对话禁止搜索个人历史聊天");
-  assert.ok(sharedMem!.prompt.includes("每周五下午 4 点接孩子放学"));
-  assert.ok(!sharedMem!.prompt.includes("SECRET_ABOUT"), "共享对话不得泄露 owner 自我介绍");
-  assert.ok(!sharedMem!.prompt.includes("SECRET_PERSONAL"), "共享对话不得泄露 owner 个人记忆");
-
-  // 共享搜索也只命中共享记忆
-  const hits = searchMemory(admin.id, "SECRET_PERSONAL", { botId: familyBot.id, sharedBot: true });
-  assert.equal(hits.length, 0);
+  // 关键安全检查：alice 私聊携带 alice 自己的个人记忆 + alice 的 Bot 专属记忆，绝不含 admin 任何记忆
+  const aliceMem = sessionMemory(dmConv);
+  assert.ok(aliceMem, "成员私聊应加载成员个人记忆与 Bot 专属记忆");
+  assert.equal(aliceMem!.userId, alice.id);
+  assert.ok(aliceMem!.prompt.includes("ALICE_ABOUT"));
+  assert.ok(aliceMem!.prompt.includes("ALICE_PERSONAL"));
+  assert.ok(aliceMem!.prompt.includes("ALICE_BOT_MEM"));
+  assert.ok(!aliceMem!.prompt.includes("SECRET_ABOUT"), "成员私聊不得泄露 owner 自我介绍");
+  assert.ok(!aliceMem!.prompt.includes("SECRET_PERSONAL"), "成员私聊不得泄露 owner 个人记忆");
+  assert.ok(!aliceMem!.prompt.includes("ADMIN_BOT_MEM"), "成员私聊不得泄露 owner 的 Bot 记忆");
 
   // 私有普通对话的 memoryPrompt 不会混入 Bot 专属记忆
   const normalPrompt = memoryPrompt(admin.id)!;
   assert.ok(normalPrompt.includes("SECRET_PERSONAL"));
-  assert.ok(!normalPrompt.includes("每周五下午 4 点接孩子放学"));
+  assert.ok(!normalPrompt.includes("ADMIN_BOT_MEM"));
 
-  // alice 为共享 Bot 开启仅本人可见的私聊
-  const dmKey = ensureMemberDmConv(familyBot.id, alice.id);
-  const dmConv = getConversation(dmKey)!;
-  assert.equal(dmConv.botRole, "dm");
-  assert.equal(canSeeConv(alice, dmConv), true);
-  assert.equal(canSeeConv(admin, dmConv), false);
+  // ensureMemberDmConv 幂等返回同一条私聊
+  assert.equal(ensureMemberDmConv(familyBot.id, alice.id), aliceMember.dmConvKey);
 
-  // 成员可独立改自己的通知策略，但不能改 Bot 名称/人设
+  // 成员可独立改自己的通知策略与个人工具配置，但不能改 Bot 名称/人设
   assert.throws(() => updateBot(alice.id, familyBot.id, { name: "篡改名" }), /所有者/);
   updateBot(alice.id, familyBot.id, { notifyPolicy: { channels: ["web"], quietHours: { enabled: true, start: "22:00", end: "07:00" }, fallback: true } });
+  updateBot(alice.id, familyBot.id, { tools: { skills: [], mcp: [] } });
+  assert.deepEqual(effectiveBotToolsForUser(getBot(familyBot.id)!, alice.id), { skills: [], mcp: [] });
+  updateBot(alice.id, familyBot.id, { tools: null });
 
-  // Bot 提示词拼装应包含共享隐私提醒与 Notebook
-  updateNotebook(familyBot.id, "- 周末采购清单：牛奶、鸡蛋", alice.id);
-  const block = botPromptBlock(sharedConv)!;
-  assert.ok(block.includes("多人共享 Bot 对话"));
-  assert.ok(block.includes("周末采购清单"));
+  // Notebook 按成员严格隔离：alice 更新自己的状态本不会覆盖 admin 的状态本
+  updateNotebook(familyBot.id, "- 管理员自己的待办", admin.id, undefined, admin.id);
+  updateNotebook(familyBot.id, "- Alice 自己的采购清单：牛奶、鸡蛋", alice.id, undefined, alice.id);
+  assert.ok(readNotebook(familyBot.id, admin.id).content.includes("管理员自己的待办"));
+  assert.ok(!readNotebook(familyBot.id, admin.id).content.includes("牛奶"));
+  assert.ok(readNotebook(familyBot.id, alice.id).content.includes("牛奶、鸡蛋"));
+  assert.ok(!readNotebook(familyBot.id, alice.id).content.includes("管理员自己的待办"));
+
+  // Bot 提示词拼装只注入当前对话主人的工作状态本
+  const aliceBlock = botPromptBlock(dmConv)!;
+  assert.ok(aliceBlock.includes("牛奶、鸡蛋"));
+  assert.ok(!aliceBlock.includes("管理员自己的待办"));
 
   // Notebook 乐观锁校验
-  const nb = readNotebook(familyBot.id);
-  assert.throws(() => updateNotebook(familyBot.id, "过期提交", admin.id, nb.rev - 1), /已被其他人或 Bot 更新/);
+  const nb = readNotebook(familyBot.id, alice.id);
+  assert.throws(() => updateNotebook(familyBot.id, "过期提交", alice.id, nb.rev - 1, alice.id), /已被更新/);
 
-  // 移除成员后立即回收共享对话可见性
+  // 移除成员后清理其状态本与成员资格
   assert.equal(removeBotMember(admin.id, familyBot.id, alice.id), true);
-  assert.equal(canSeeConv(alice, sharedConv), false);
+  assert.equal(readNotebook(familyBot.id, alice.id).content, "");
+  assert.equal(getBotForUser(alice.id, familyBot.id), undefined);
 });
 
 test("专家撤权与引擎停用检测（禁止静默换引擎）+ 删号转让与清理", () => {
@@ -513,13 +528,11 @@ test("updateBot 修改工作目录：同步主/共享/私聊对话并清理旧 s
   fs.mkdirSync(dirB, { recursive: true });
 
   const bot = createBot(admin.id, { expertId: "claude", name: "目录修改测试 Bot", cwd: dirA }, ["claude"]);
-  addBotMember(admin.id, bot.id, alice.id);
-  const dmKey = ensureMemberDmConv(bot.id, alice.id);
-  const sharedKey = getBot(bot.id)!.sharedConvKey!;
+  const { member: aliceMember } = addBotMember(admin.id, bot.id, alice.id);
+  const dmKey = aliceMember.dmConvKey!;
 
   // 模拟已有历史 sessionId
   updateAgentBinding(bot.mainConvKey, "claude", { sessionId: "sess-old-main" });
-  updateAgentBinding(sharedKey, "claude", { sessionId: "sess-old-shared" });
   updateAgentBinding(dmKey, "claude", { sessionId: "sess-old-dm" });
   assert.equal(getConversation(bot.mainConvKey)!.cwd, dirA);
 
@@ -528,9 +541,9 @@ test("updateBot 修改工作目录：同步主/共享/私聊对话并清理旧 s
   // 工作区外路径被拒绝
   assert.throws(() => updateBot(admin.id, bot.id, { cwd: "/etc" }, ["claude"]), /工作目录无效/);
 
-  // 切换到 dirB：主/共享/私聊全部同步更新，且旧 sessionId 被清理
+  // 切换到 dirB：主对话与成员私聊全部同步更新，且旧 sessionId 被清理
   updateBot(admin.id, bot.id, { cwd: dirB }, ["claude"]);
-  for (const key of [bot.mainConvKey, sharedKey, dmKey]) {
+  for (const key of [bot.mainConvKey, dmKey]) {
     const conv = getConversation(key)!;
     assert.equal(conv.cwd, dirB);
     assert.equal(conv.cwdExplicit, true);
@@ -540,6 +553,74 @@ test("updateBot 修改工作目录：同步主/共享/私聊对话并清理旧 s
   // 传 null 恢复默认工作区目录
   updateBot(admin.id, bot.id, { cwd: null }, ["claude"]);
   assert.equal(getConversation(bot.mainConvKey)!.cwd, config().workspaceRoot);
-  assert.equal(getConversation(sharedKey)!.cwd, config().workspaceRoot);
   assert.equal(getConversation(dmKey)!.cwd, config().workspaceRoot);
+});
+
+test("共享 Bot 成员工具继承过滤 + 自定义覆盖 + 通知自动落点到成员私聊", async () => {
+  const { createSkill, installSkill } = await import("../src/core/skills.js");
+  const { createMcp } = await import("../src/core/mcp.js");
+  const { deliverBotNotification, registerBotNotifiers } = await import("../src/core/bot-notifier.js");
+
+  const privSkill = createSkill(admin.id, { name: "owner-private-skill", description: "私有技能", body: "private" }, "manual");
+  const pubSkill = createSkill(admin.id, { name: "family-shared-skill", description: "共享技能", body: "shared", visibility: "all" }, "manual");
+  installSkill(alice.id, pubSkill.id, true);
+  const aliceSkill = createSkill(alice.id, { name: "alice-own-skill", description: "Alice 私有技能", body: "alice" }, "manual");
+
+  const privMcp = createMcp(admin.id, { name: "owner_priv_mcp", type: "http", url: "https://example.test/priv", shared: false });
+  const pubMcp = createMcp(admin.id, { name: "family_pub_mcp", type: "http", url: "https://example.test/pub", shared: true });
+  const aliceMcp = createMcp(alice.id, { name: "alice_own_mcp", type: "http", url: "https://example.test/alice", shared: false });
+
+  const bot = createBot(
+    admin.id,
+    {
+      engine: "claude",
+      name: "家庭工具助手",
+      tools: { skills: [privSkill.id, pubSkill.id], mcp: [privMcp.id, pubMcp.id] },
+    },
+    ["claude"],
+  );
+  const { member: aliceMember } = addBotMember(admin.id, bot.id, alice.id);
+
+  // 未自定义时：成员自动继承所有者工具中自己可用的共享子集（不含所有者私有技能/MCP）
+  assert.deepEqual(effectiveBotToolsForUser(bot, admin.id), { skills: [privSkill.id, pubSkill.id], mcp: [privMcp.id, pubMcp.id] });
+  assert.deepEqual(effectiveBotToolsForUser(bot, alice.id), { skills: [pubSkill.id], mcp: [pubMcp.id] });
+
+  // 成员自定义工具：可以加入自己的技能和 MCP，不影响所有者
+  updateBot(alice.id, bot.id, { tools: { skills: [pubSkill.id, aliceSkill.id], mcp: [aliceMcp.id] } });
+  assert.deepEqual(effectiveBotToolsForUser(getBot(bot.id)!, alice.id), { skills: [pubSkill.id, aliceSkill.id], mcp: [aliceMcp.id] });
+  assert.deepEqual(effectiveBotToolsForUser(getBot(bot.id)!, admin.id), { skills: [privSkill.id, pubSkill.id], mcp: [privMcp.id, pubMcp.id] });
+
+  // 传 tools: null 恢复跟随默认共享子集
+  updateBot(alice.id, bot.id, { tools: null });
+  assert.deepEqual(effectiveBotToolsForUser(getBot(bot.id)!, alice.id), { skills: [pubSkill.id], mcp: [pubMcp.id] });
+
+  // 通知分发传入 owner 的 mainConvKey 时，成员自动校正落点到成员自己的私聊 dmConvKey
+  const delivered: Array<{ userId: string; key: string }> = [];
+  registerBotNotifiers({
+    web: async (userId, payload) => {
+      delivered.push({ userId, key: payload.key });
+      return true;
+    },
+    feishu: null,
+    weixin: null,
+  });
+  try {
+    await deliverBotNotification({
+      botId: bot.id,
+      title: "巡检提醒",
+      body: "测试通知落点",
+      convKey: bot.mainConvKey,
+      tag: "test-dm-route",
+    });
+    assert.deepEqual(
+      delivered.find((d) => d.userId === admin.id),
+      { userId: admin.id, key: bot.mainConvKey },
+    );
+    assert.deepEqual(
+      delivered.find((d) => d.userId === alice.id),
+      { userId: alice.id, key: aliceMember.dmConvKey! },
+    );
+  } finally {
+    registerBotNotifiers({ web: null, feishu: null, weixin: null });
+  }
 });

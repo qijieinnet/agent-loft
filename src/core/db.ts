@@ -349,6 +349,38 @@ export function database(): DatabaseSync {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
   }
+  const botMemberColumns = opened.prepare("PRAGMA table_info(bot_members)").all() as { name: string }[];
+  if (!botMemberColumns.some((c) => c.name === "tools_cfg")) {
+    try {
+      opened.exec("ALTER TABLE bot_members ADD COLUMN tools_cfg TEXT");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  // 升级旧库 bot_notebooks：由单 Bot 单份升级为按 (bot_id, user_id) 成员隔离，原记录平滑归属给 Bot 所有者
+  const botNotebookColumns = opened.prepare("PRAGMA table_info(bot_notebooks)").all() as { name: string }[];
+  if (botNotebookColumns.length > 0 && !botNotebookColumns.some((c) => c.name === "user_id")) {
+    opened.exec(`
+      BEGIN IMMEDIATE;
+      ALTER TABLE bot_notebooks RENAME TO bot_notebooks_legacy;
+      CREATE TABLE bot_notebooks (
+        bot_id TEXT NOT NULL,
+        user_id TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        rev INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL DEFAULT 'user',
+        PRIMARY KEY (bot_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS bot_notebooks_user ON bot_notebooks (user_id, bot_id);
+      INSERT OR REPLACE INTO bot_notebooks (bot_id, user_id, content, rev, updated_at, updated_by)
+      SELECT n.bot_id, COALESCE(b.owner, ''), n.content, n.rev, n.updated_at, n.updated_by
+      FROM bot_notebooks_legacy n
+      LEFT JOIN bots b ON b.id = n.bot_id;
+      DROP TABLE bot_notebooks_legacy;
+      COMMIT;
+    `);
+  }
   // 内置标识本身就是引擎 ID；旧自定义专家由所有者在设置中切换。
   if (!opened.prepare("SELECT 1 FROM migrations WHERE name = 'bot-engine-binding'").get()) {
     opened.exec("UPDATE bots SET engine = expert_id WHERE engine IS NULL AND expert_id IN ('claude','codex','workbuddy','pi','dsh','agy','trae')");
