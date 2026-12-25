@@ -187,3 +187,56 @@ test("主会话与两个窗口在任一轮完成前都能接收输入，归档�
   assert.equal(first.title, "首条输入");
   assert.equal(second.title, "自定标题");
 });
+
+test("旧库 bot_notebooks 无 user_id 列时启动平滑迁移，不因索引创建顺序报 no such column: user_id", () => {
+  const legacyHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-legacy-nb-")));
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "-e",
+        `import { DatabaseSync } from "node:sqlite";
+         import fs from "node:fs";
+         import path from "node:path";
+         const dataDir = path.join(process.env.AGENT_LOFT_HOME, "data");
+         fs.mkdirSync(dataDir, { recursive: true });
+         const raw = new DatabaseSync(path.join(dataDir, "agent-loft.db"));
+         raw.exec(\`
+           CREATE TABLE bots (
+             id TEXT PRIMARY KEY, owner TEXT NOT NULL, expert_id TEXT NOT NULL,
+             name TEXT NOT NULL, main_conv_key TEXT NOT NULL, shared_conv_key TEXT,
+             archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+           );
+           CREATE TABLE bot_notebooks (
+             bot_id TEXT PRIMARY KEY,
+             content TEXT NOT NULL DEFAULT '',
+             rev INTEGER NOT NULL DEFAULT 1,
+             updated_at INTEGER NOT NULL,
+             updated_by TEXT NOT NULL DEFAULT 'user'
+           );
+           INSERT INTO bots (id, owner, expert_id, name, main_conv_key, created_at, updated_at)
+           VALUES ('bot_old', 'u_owner', 'claude', '旧机器人', 'web:old', 1, 1);
+           INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
+           VALUES ('bot_old', '历史工作状态本', 3, 100, 'user');
+         \`);
+         raw.close();
+         const { database } = await import("./src/core/db.ts");
+         const db = database();
+         const row = db.prepare("SELECT bot_id, user_id, content, rev FROM bot_notebooks WHERE bot_id = 'bot_old'").get();
+         const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'bot_notebooks_user'").get();
+         console.log(JSON.stringify({ row, hasIdx: !!idx }));`,
+      ],
+      { env: { ...process.env, AGENT_LOFT_HOME: legacyHome }, encoding: "utf8" },
+    );
+    const parsed = JSON.parse(out.trim().split(/\r?\n/).pop()!) as {
+      row?: { bot_id: string; user_id: string; content: string; rev: number };
+      hasIdx: boolean;
+    };
+    assert.deepEqual(parsed.row, { bot_id: "bot_old", user_id: "u_owner", content: "历史工作状态本", rev: 3 });
+    assert.equal(parsed.hasIdx, true);
+  } finally {
+    fs.rmSync(legacyHome, { recursive: true, force: true });
+  }
+});

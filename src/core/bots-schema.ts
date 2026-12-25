@@ -51,7 +51,6 @@ CREATE TABLE IF NOT EXISTS bot_notebooks (
   updated_by TEXT NOT NULL DEFAULT 'user',
   PRIMARY KEY (bot_id, user_id)
 );
-CREATE INDEX IF NOT EXISTS bot_notebooks_user ON bot_notebooks (user_id, bot_id);
 
 CREATE TABLE IF NOT EXISTS bot_triggers (
   id TEXT PRIMARY KEY,

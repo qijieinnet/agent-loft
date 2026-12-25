@@ -381,6 +381,7 @@ export function database(): DatabaseSync {
       COMMIT;
     `);
   }
+  opened.exec("CREATE INDEX IF NOT EXISTS bot_notebooks_user ON bot_notebooks (user_id, bot_id)");
   // 内置标识本身就是引擎 ID；旧自定义专家由所有者在设置中切换。
   if (!opened.prepare("SELECT 1 FROM migrations WHERE name = 'bot-engine-binding'").get()) {
     opened.exec("UPDATE bots SET engine = expert_id WHERE engine IS NULL AND expert_id IN ('claude','codex','workbuddy','pi','dsh','agy','trae')");
