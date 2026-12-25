@@ -492,7 +492,7 @@ function ensureFrame(id) {
 function setHostStageInert(inert) {
   if (ui.layout) {
     for (const child of ui.layout.children) {
-      if (child === ui.sidebar || child.classList.contains("scrim")) continue;
+      if (child === ui.sidebar || child.classList.contains("scrim") || child.classList.contains("approval-tray")) continue;
       child.inert = inert;
     }
   } else if (ui.main) {
@@ -500,16 +500,22 @@ function setHostStageInert(inert) {
   }
 }
 
+function flushDesktopDragRegions() {
+  if (desktop) void document.documentElement.offsetHeight;
+}
+
 function showCurrent() {
   const allMode = SH.role === "host" && SH.current === ALL && SH.servers.length >= 2;
   const stage = allMode ? SH.stage : SH.current;
   const remoteStage = SH.role === "host" && stage !== HOME;
   S.shellRemote = remoteStage;
+  document.documentElement.classList.toggle("shell-remote", remoteStage);
   document.documentElement.classList.toggle("shell-all", allMode);
   document.documentElement.classList.toggle("shell-all-remote", allMode && remoteStage);
   if (!box) {
     $app.inert = false;
     setHostStageInert(false);
+    flushDesktopDragRegions();
     return;
   }
   // 切离本机时清掉旧会话地址，尚未消费的通知由 applyLanding 转交目标机台。
@@ -518,9 +524,11 @@ function showCurrent() {
     clearHash ? location.pathname + location.search : location.href);
   box.hidden = !remoteStage;
   for (const [id, f] of frames) f.wrap.classList.toggle("on", id === stage);
-  // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏可交互，仅把底层本机主舞台（含设置页等非侧栏节点）设 inert
+  // 单服模式切到远端时整页 inert；融合模式保留外壳侧栏与审批托盘可交互，仅把底层本机主舞台设 inert
   $app.inert = remoteStage && !allMode;
   setHostStageInert(remoteStage && allMode);
+  // 同步刷新一次布局，强制 Electron / Blink 立即重新上报 DraggableRegionsChanged（避免旧顶栏 drag 残留）
+  flushDesktopDragRegions();
 }
 
 function notifyFramesActive() {

@@ -386,6 +386,16 @@ html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-
   -webkit-app-region: no-drag;
 }
 
+/*
+ * Chromium / Electron 中仅修改 -webkit-app-region 而不触发可见性或布局变更时，
+ * Blink 可能跳过 DraggableRegionsChanged 上报，导致 macOS 窗口残留切服前的旧 drag 区域。
+ * 远端 iframe 覆盖本机舞台时隐藏底层被遮挡舞台（visibility 保留滚动位置），强制实时刷新拖拽区。
+ */
+html.in-desktop.shell-all-remote #app .layout > :not(.sidebar):not(.scrim):not(.approval-tray),
+html.in-desktop.shell-remote:not(.shell-all) #app {
+  visibility: hidden;
+}
+
 /* 无顶栏全窗口 macOS 桌面端：为左上角红绿灯留出安全区，全屏时自动归零 */
 html.desktop-frameless.desktop-mac {
   --mac-tl-h: 38px;

@@ -461,8 +461,13 @@ test("macOS 桌面端全部模式切远端舞台时，清除底层主舞台与�
     const region = el => (el ? getComputedStyle(el).webkitAppRegion || getComputedStyle(el).getPropertyValue("-webkit-app-region") : null);
     return {
       hasClass: document.documentElement.classList.contains("shell-all-remote"),
+      hasRemote: document.documentElement.classList.contains("shell-remote"),
       mainInert: document.querySelector(".main")?.inert,
       settingsInert: document.querySelector(".settings-view")?.inert,
+      trayInert: document.querySelector(".approval-tray")?.inert,
+      mainVisibility: getComputedStyle(document.querySelector(".main")).visibility,
+      settingsVisibility: getComputedStyle(document.querySelector(".settings-view")).visibility,
+      trayVisibility: getComputedStyle(document.querySelector(".approval-tray")).visibility,
       topbar: region(document.querySelector(".topbar")),
       settingsHeader: region(document.querySelector(".settings-header")),
       serverFrames: region(document.querySelector(".server-frames")),
@@ -471,8 +476,13 @@ test("macOS 桌面端全部模式切远端舞台时，清除底层主舞台与�
     };
   });
   assert.equal(desktopState.hasClass, true);
+  assert.equal(desktopState.hasRemote, true);
   assert.equal(desktopState.mainInert, true);
   assert.equal(desktopState.settingsInert, true);
+  assert.equal(desktopState.trayInert, false);
+  assert.equal(desktopState.mainVisibility, "hidden");
+  assert.equal(desktopState.settingsVisibility, "hidden");
+  assert.equal(desktopState.trayVisibility, "visible");
   assert.equal(desktopState.topbar, "no-drag");
   assert.equal(desktopState.settingsHeader, "no-drag");
   assert.equal(desktopState.serverFrames, "no-drag");

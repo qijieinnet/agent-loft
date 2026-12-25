@@ -32,9 +32,20 @@ test("macOS 桌面端顶栏拖拽区：远端舞台覆盖时禁止底层主舞�
   // 备忘录工具栏的非 button 交互控件与服务器切换条同样为 no-drag
   assert.match(memos, /\.in-desktop\s+:is\(\.memo-list-bar,\s*\.memo-bar\)\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
 
-  // shell.js 切换远端舞台时同步管理 .layout 下非侧栏舞台节点（含 .settings-view）的 inert
+  // shell.js 切换远端舞台时同步管理 .layout 下非侧栏/审批托盘舞台节点（含 .settings-view）的 inert，
+  // 并在桌面端同步刷新布局以迫使 Blink 立即重新上报 DraggableRegionsChanged
   assert.match(shell, /function setHostStageInert\(/);
+  assert.match(shell, /approval-tray/);
   assert.match(shell, /child\.inert = inert/);
+  assert.match(shell, /classList\.toggle\("shell-remote", remoteStage\)/);
+  assert.match(shell, /function flushDesktopDragRegions\(/);
+
+  // 远端舞台覆盖时隐藏底层被遮挡舞台（保留 .sidebar / .scrim / .approval-tray 可见与滚动位置）
+  assert.match(
+    topbar,
+    /html\.in-desktop\.shell-all-remote\s+#app\s+\.layout\s*>\s*:not\(\.sidebar\):not\(\.scrim\):not\(\.approval-tray\)/,
+  );
+  assert.match(topbar, /html\.in-desktop\.shell-remote:not\(\.shell-all\)\s+#app/);
 
   // 全屏 <dialog>（图片/图表预览等）打开时关闭底层 drag，并为 macOS 红绿灯留出顶部安全区
   assert.match(topbar, /html\.in-desktop:has\(dialog\[open\]\)\s+#app\s+:is\([^)]*\.sidebar[^)]*\.topbar[^)]*\.settings-header[^)]*\)/);
