@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { endChannelTaskGrant, type ChannelApprovalScope } from "./approval-policy.js";
+import { registerActiveChannelActorResolver } from "./device-control.js";
 import {
   DEFAULT_WATCHDOG_CONFIG,
   evaluateRunHealth,
@@ -1612,6 +1613,8 @@ export function compactChannelContext(actorId: string, channelId: string): { cha
 export function currentChannelRunOf(convKey: string): ActiveRun | undefined {
   return activeRuns.get(convKey);
 }
+
+registerActiveChannelActorResolver((convKey) => activeRuns.get(convKey)?.actorId);
 
 /** 只在首次协作时记录分界，后续增量仍写入同一条可引用、可复制的回复。 */
 function captureChannelIntro(run: ActiveRun | undefined): void {

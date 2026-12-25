@@ -3,6 +3,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 import { ENGINES, resolveMcp, type Engine, type ExpertTools } from "./experts.js";
+import { resolvedDeviceControlMcp } from "./device-control.js";
 import { canUseMcp, getMcp, isMachineId, machineName } from "./mcp.js";
 import { activeSkills } from "./skills.js";
 import { sessionSkills } from "./skill-runtime.js";
@@ -109,15 +110,33 @@ export function setBuiltinAgentDefaults(owner: string, patch: unknown): Defaults
   return next;
 }
 
-export function resolveBuiltinMcp(owner: string, engine: Engine, bot?: { owner: string; tools: ExpertTools | null }) {
+export function resolveBuiltinMcp(
+  owner: string,
+  engine: Engine,
+  bot?: { owner: string; tools: ExpertTools | null },
+  deviceUserId: string | null = owner,
+) {
   const picked = bot?.tools ? bot.tools.mcp : builtinAgentDefaults(owner)[engine].mcp;
-  return resolveMcp({ owner, engine, mcp: picked ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
+  const base = resolveMcp({ owner, engine, mcp: picked ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
+  const device = engine === "trae" ? { mcp: {}, descriptions: {}, ask: [] } : resolvedDeviceControlMcp(deviceUserId);
+  return {
+    mcp: { ...base.mcp, ...device.mcp },
+    descriptions: { ...base.descriptions, ...device.descriptions },
+    ask: [...new Set([...base.ask, ...device.ask])],
+    machine: base.machine,
+  };
 }
 
-export function builtinAgentSession(owner: string | undefined, engine: Engine, bot?: { id: string; owner: string; tools: ExpertTools | null }): Pick<SessionOptions, "skills" | "builtinMcp"> {
+export function builtinAgentSession(
+  owner: string | undefined,
+  engine: Engine,
+  bot?: { id: string; owner: string; tools: ExpertTools | null },
+  opts: { deviceUserId?: string | null } = {},
+): Pick<SessionOptions, "skills" | "builtinMcp"> {
   if (!owner || !getUser(owner)) return {};
   const prefs = bot?.tools ? { ...bot.tools, machineSkills: false } : builtinAgentDefaults(owner)[engine];
-  const resolved = resolveBuiltinMcp(owner, engine, bot);
+  const deviceUserId = opts.deviceUserId !== undefined ? opts.deviceUserId : owner;
+  const resolved = resolveBuiltinMcp(owner, engine, bot, deviceUserId);
   return {
     skills: sessionSkills(owner, prefs.skills ?? undefined, prefs.machineSkills, bot?.tools ? bot.id : `builtin-${engine}`),
     builtinMcp: { mcp: resolved.mcp, mcpDescriptions: resolved.descriptions, askMcp: resolved.ask, machineMcp: resolved.machine, inheritMachine: prefs.mcp === null },

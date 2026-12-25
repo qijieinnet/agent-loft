@@ -15,6 +15,22 @@ import { defaultBackupConfig, normalizeBackupConfig, type BackupConfig } from ".
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
+export type DeviceToolConfig = {
+  /** 是否开启该设备控制能力（默认 false，需管理员按需安装并开启） */
+  enabled: boolean;
+  /** 可选自定义可执行文件路径（支持 ~/）；留空则优先使用 Agent Loft 托管安装目录，再回退系统 PATH */
+  path: string;
+  /** 调用工具前是否弹授权卡确认（默认 true） */
+  ask: boolean;
+};
+
+export type DeviceControlConfig = {
+  /** 浏览器控制（vercel-labs/agent-browser） */
+  browser: DeviceToolConfig;
+  /** 电脑桌面控制（trycua/cua cua-driver） */
+  desktop: DeviceToolConfig;
+};
+
 export type FeishuBotConfig = {
   /** 内部 id，会话键里会用到，创建后不要改 */
   id: string;
@@ -176,6 +192,8 @@ export type AppConfig = {
     vncUsername: string;
     vncPassword: string;
   };
+  /** 智能体设备控制（默认不安装、不开启）：浏览器控制（agent-browser）与桌面控制（cua-driver） */
+  deviceControl: DeviceControlConfig;
   feishu: {
     /** 长连接掉线多久就重建，0 关闭 */
     watchdogMs: number;
@@ -242,6 +260,10 @@ export function defaultConfig(): AppConfig {
       vncPort: 5900,
       vncUsername: "",
       vncPassword: "",
+    },
+    deviceControl: {
+      browser: { enabled: false, path: "", ask: true },
+      desktop: { enabled: false, path: "", ask: true },
     },
     feishu: { watchdogMs: 10 * 60 * 1000, bots: [] },
     servers: { selfName: "", selfIcon: "", list: [], embedders: [] },
@@ -322,6 +344,8 @@ function normalizeAgentPaths(cfg: AppConfig): void {
   cfg.agents.omp.path = expandHomePath(cfg.agents.omp.path) || "omp";
   cfg.agents.omp.home = expandHomePath(cfg.agents.omp.home);
   cfg.agents.omp.config = expandHomePath(cfg.agents.omp.config);
+  cfg.deviceControl.browser.path = expandHomePath(cfg.deviceControl.browser.path);
+  cfg.deviceControl.desktop.path = expandHomePath(cfg.deviceControl.desktop.path);
 }
 
 let current: AppConfig | null = null;

@@ -13,6 +13,7 @@ import path from "node:path";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 import { AGENT_IDS, accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
 import { canUseMcp, claudeMachineMcp, getMcp, isMachineId, machineName, specOf, type McpSpec } from "./mcp.js";
+import { resolvedDeviceControlMcp } from "./device-control.js";
 import { activeSkills, canSee, getSkill } from "./skills.js";
 import { canUseResource, getUser } from "./users.js";
 import { purgeExpertMemoAccess } from "./memo-index.js";
@@ -554,12 +555,23 @@ function subagentKey(name: string, taken: Set<string>): string {
  * 按专家配置拼出交给 driver 的样子。prompt：子智能体的完整提示词怎么拼（core/expert-prompt.ts 给）。
  * 子智能体的权限封顶在主专家的权限：主专家后来降了权限也不会被子智能体绕过去。
  */
-export function expertRuntime(expert: Expert, subPrompt: (sub: Expert, access: ExpertAccess) => string, owner = expert.owner): ExpertRuntime {
+export function expertRuntime(
+  expert: Expert,
+  subPrompt: (sub: Expert, access: ExpertAccess) => string,
+  owner = expert.owner,
+  opts: { deviceUserId?: string | null } = {},
+): ExpertRuntime {
   if (!canUseExpert(owner, expert.id)) throw new Error("这个专家不存在或已取消共享");
   const tools = expertTools(owner, expert);
   const admin = getUser(owner)?.role === "admin";
   const active = new Map(activeSkills(owner).map((s) => [s.id, s]));
-  const { mcp, ask, machine, descriptions } = resolveMcp({ owner, engine: expert.engine, mcp: tools.mcp }, admin);
+  const baseMcp = resolveMcp({ owner, engine: expert.engine, mcp: tools.mcp }, admin);
+  const deviceUserId = opts.deviceUserId !== undefined ? opts.deviceUserId : owner;
+  const device = expert.access === "exec" && expert.engine !== "trae" ? resolvedDeviceControlMcp(deviceUserId) : { mcp: {}, descriptions: {}, ask: [] };
+  const mcp = { ...baseMcp.mcp, ...device.mcp };
+  const descriptions = { ...baseMcp.descriptions, ...device.descriptions };
+  const ask = [...new Set([...baseMcp.ask, ...device.ask])];
+  const machine = baseMcp.machine;
   const taken = new Set<string>();
   const subagents: SubagentRuntime[] = [];
   if (expert.engine === "claude") {

@@ -137,7 +137,7 @@ export function remoteTab(cfg, page) {
         { class: "muted" },
         "侧栏「远程控制」里直接操作这台机器的桌面和终端，切回对话时连接留在后台。以运行 agent-loft 的系统用户执行，没有授权卡。管理员可用，成员需单独开通。",
       ),
-      h("div", { class: "settings-related" }, settingsLink("users", "管理成员权限")),
+      h("div", { class: "settings-related" }, settingsLink("users", "管理成员权限"), settingsLink("device-control", "智能体设备控制")),
       status,
       h("label", { class: "check" }, termOn, "网页终端"),
       h("label", { class: "check" }, deskOn, "远程桌面"),

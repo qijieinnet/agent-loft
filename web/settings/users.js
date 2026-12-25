@@ -183,6 +183,40 @@ export async function usersTab(page) {
         }),
       });
     }
+    // 设备控制（智能体操作浏览器 / 电脑桌面）：管理员一直能用，成员由管理员单独开通
+    if (u.role !== "admin") {
+      items.push({
+        label: u.deviceBrowser ? "关闭浏览器控制" : "开通浏览器控制…",
+        onclick: act(async () => {
+          if (!u.deviceBrowser) {
+            const sure = await confirmDialog({
+              title: `给「${u.name}」开通浏览器控制？`,
+              message: "开启后，在全局已安装并启用 agent-browser 时，他的智能体可以操作内置浏览器访问和交互网页。",
+              confirmText: "开通",
+            });
+            if (!sure) return false;
+          }
+          await patch(u, { deviceBrowser: !u.deviceBrowser });
+          toast(u.deviceBrowser ? "已关闭浏览器控制" : "已开通浏览器控制");
+        }),
+      });
+      items.push({
+        label: u.deviceDesktop ? "关闭桌面控制" : "开通桌面控制…",
+        onclick: act(async () => {
+          if (!u.deviceDesktop) {
+            const sure = await confirmDialog({
+              title: `给「${u.name}」开通电脑桌面控制？`,
+              message: "开启后，在全局已安装并启用 cua-driver 时，他的智能体可以查看本机屏幕并模拟鼠键操作图形桌面应用。只开给信任的人。",
+              confirmText: "开通",
+              danger: true,
+            });
+            if (!sure) return false;
+          }
+          await patch(u, { deviceDesktop: !u.deviceDesktop });
+          toast(u.deviceDesktop ? "已关闭桌面控制" : "已开通桌面控制");
+        }),
+      });
+    }
     items.push("sep");
     if (u.feishuLinks) {
       items.push({
@@ -240,7 +274,7 @@ export async function usersTab(page) {
       h("strong", {}, "仅给信任的人开通账号。"),
       "所有智能体共用服务器上的系统用户及模型订阅。成员可能通过智能体读取其他人的对话记录和配置密钥。",
     ),
-    h("div", { class: "settings-related" }, settingsLink("remote", "终端与桌面总开关")),
+    h("div", { class: "settings-related" }, settingsLink("remote", "终端与桌面总开关"), settingsLink("device-control", "设备控制总开关")),
     data.users.map((u) => {
       const self = u.id === data.me;
       const extra = h("div");
@@ -262,6 +296,8 @@ export async function usersTab(page) {
             u.role !== "admin" && u.remote ? h("span", { class: "status-tag" }, "远程控制") : null,
             u.role !== "admin" && u.files ? h("span", { class: "status-tag" }, "工作区面板") : null,
             u.role !== "admin" && u.files && u.gitRemote ? h("span", { class: "status-tag" }, "Git 远程") : null,
+            u.role !== "admin" && u.deviceBrowser ? h("span", { class: "status-tag" }, "浏览器控制") : null,
+            u.role !== "admin" && u.deviceDesktop ? h("span", { class: "status-tag" }, "桌面控制") : null,
           ),
           h("div", { class: "s" }, `创建于 ${relTime(u.createdAt)} · ${u.devices} 台设备已登录${u.feishuLinks ? ` · 绑定了 ${u.feishuLinks} 个飞书账号` : ""}`),
         ),
@@ -283,10 +319,15 @@ export async function usersTab(page) {
     const remote = h("input", { type: "checkbox" });
     const files = h("input", { type: "checkbox" });
     const gitRemote = h("input", { type: "checkbox" });
+    const deviceBrowser = h("input", { type: "checkbox" });
+    const deviceDesktop = h("input", { type: "checkbox" });
     const memberOptions = h("div", { class: "user-permissions" }, permissions.el,
       h("div", { class: "field" }, h("span", {}, "远程权限"), h("label", { class: "check-item" }, remote, h("span", {}, "允许使用终端和桌面"))),
       h("div", { class: "field" }, h("span", {}, "文件权限"), h("label", { class: "check-item" }, files, h("span", {}, "允许用工作区面板读写文件、操作 Git"))),
-      h("div", { class: "field" }, h("span", {}, "Git 远程权限"), h("label", { class: "check-item" }, gitRemote, h("span", {}, "允许用服务器的 Git 账号获取、拉取、推送（还要开文件权限）"))));
+      h("div", { class: "field" }, h("span", {}, "Git 远程权限"), h("label", { class: "check-item" }, gitRemote, h("span", {}, "允许用服务器的 Git 账号获取、拉取、推送（还要开文件权限）"))),
+      h("div", { class: "field" }, h("span", {}, "设备控制权限"),
+        h("label", { class: "check-item" }, deviceBrowser, h("span", {}, "允许智能体使用浏览器控制（agent-browser）")),
+        h("label", { class: "check-item" }, deviceDesktop, h("span", {}, "允许智能体使用电脑桌面控制（cua-driver）"))));
     role.onchange = () => { memberOptions.hidden = role.value === "admin"; };
     fill(
       addBox,
@@ -308,8 +349,13 @@ export async function usersTab(page) {
             message: "他能用这台服务器上配置的 Git 账号和密钥获取、拉取、推送。不会强制推送。只开给你信任的人。",
             confirmText: "开通并添加", danger: true,
           }))) return false;
+          if (role.value === "member" && deviceDesktop.checked && !(await confirmDialog({
+            title: `给「${name.value.trim()}」开通电脑桌面控制？`,
+            message: "开启后，在全局已启用 cua-driver 时，他的智能体可以查看本机屏幕并模拟鼠键操作图形桌面应用。只开给信任的人。",
+            confirmText: "开通并添加", danger: true,
+          }))) return false;
           await api("/api/users", { method: "POST", body: { name: name.value.trim(), password: pw.value, role: role.value,
-            ...(role.value === "member" ? { remote: remote.checked, files: files.checked, gitRemote: gitRemote.checked, permissions: permissions.value() } : {}) } });
+            ...(role.value === "member" ? { remote: remote.checked, files: files.checked, gitRemote: gitRemote.checked, deviceBrowser: deviceBrowser.checked, deviceDesktop: deviceDesktop.checked, permissions: permissions.value() } : {}) } });
           toast(`已添加「${name.value.trim()}」`);
           close();
           reload();

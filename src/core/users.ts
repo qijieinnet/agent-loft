@@ -39,6 +39,10 @@ export type User = {
   files?: boolean;
   /** 成员能不能在工作区面板里获取、拉取、推送（用的是服务器上的 Git 凭据）。管理员一直能用，不看这个 */
   gitRemote?: boolean;
+  /** 成员能不能让智能体使用浏览器控制（agent-browser）。管理员一直能用，不看这个 */
+  deviceBrowser?: boolean;
+  /** 成员能不能让智能体使用电脑桌面控制（cua-driver）。管理员一直能用，不看这个 */
+  deviceDesktop?: boolean;
   permissions?: ResourcePermissions;
 };
 
@@ -201,6 +205,18 @@ export function canUseGitRemote(user: Pick<User, "role" | "disabled" | "files" |
   return user!.role === "admin" || user!.gitRemote === true;
 }
 
+/** 能不能让智能体使用浏览器控制（agent-browser）：管理员一直能用，成员需管理员单独开通 */
+export function canUseDeviceBrowser(user: Pick<User, "role" | "disabled" | "deviceBrowser"> | undefined): boolean {
+  if (!user || user.disabled) return false;
+  return user.role === "admin" || user.deviceBrowser === true;
+}
+
+/** 能不能让智能体使用电脑桌面控制（cua-driver）：管理员一直能用，成员需管理员单独开通 */
+export function canUseDeviceDesktop(user: Pick<User, "role" | "disabled" | "deviceDesktop"> | undefined): boolean {
+  if (!user || user.disabled) return false;
+  return user.role === "admin" || user.deviceDesktop === true;
+}
+
 export function canUseResource(user: Pick<User, "role" | "disabled" | "permissions"> | undefined, kind: ResourceKind, id: string): boolean {
   if (!user || user.disabled) return false;
   return user.role === "admin" || user.permissions?.[kind] == null || user.permissions[kind]!.includes(id);
@@ -257,7 +273,17 @@ function assertAdminLeft(list: User[]): void {
   if (!list.some((u) => u.role === "admin" && !u.disabled && !u.botOnly)) throw new Error("至少要保留一个能登录的管理员");
 }
 
-export function createUser(params: { name: string; password: string; role?: Role; remote?: boolean; files?: boolean; gitRemote?: boolean; permissions?: unknown }): PublicUser {
+export function createUser(params: {
+  name: string;
+  password: string;
+  role?: Role;
+  remote?: boolean;
+  files?: boolean;
+  gitRemote?: boolean;
+  deviceBrowser?: boolean;
+  deviceDesktop?: boolean;
+  permissions?: unknown;
+}): PublicUser {
   return transaction(() => {
     const list = load(true);
     const name = checkName(params.name);
@@ -272,6 +298,8 @@ export function createUser(params: { name: string; password: string; role?: Role
       ...(params.remote === true ? { remote: true } : {}),
       ...(params.files === true ? { files: true } : {}),
       ...(params.gitRemote === true ? { gitRemote: true } : {}),
+      ...(params.deviceBrowser === true ? { deviceBrowser: true } : {}),
+      ...(params.deviceDesktop === true ? { deviceDesktop: true } : {}),
       ...(params.permissions !== undefined ? { permissions: cleanPermissions(params.permissions) } : {}),
     };
     save([...list, user]);
@@ -281,7 +309,18 @@ export function createUser(params: { name: string; password: string; role?: Role
 
 export function updateUser(
   id: string,
-  patch: { name?: string; role?: Role; disabled?: boolean; password?: string; remote?: boolean; files?: boolean; gitRemote?: boolean; permissions?: unknown },
+  patch: {
+    name?: string;
+    role?: Role;
+    disabled?: boolean;
+    password?: string;
+    remote?: boolean;
+    files?: boolean;
+    gitRemote?: boolean;
+    deviceBrowser?: boolean;
+    deviceDesktop?: boolean;
+    permissions?: unknown;
+  },
 ): PublicUser {
   return transaction(() => {
     const list = load(true).map((u) => ({ ...u }));
@@ -309,13 +348,28 @@ export function updateUser(
       if (patch.gitRemote) user.gitRemote = true;
       else delete user.gitRemote;
     }
+    if (patch.deviceBrowser !== undefined) {
+      if (patch.deviceBrowser) user.deviceBrowser = true;
+      else delete user.deviceBrowser;
+    }
+    if (patch.deviceDesktop !== undefined) {
+      if (patch.deviceDesktop) user.deviceDesktop = true;
+      else delete user.deviceDesktop;
+    }
     if (patch.permissions !== undefined) user.permissions = cleanPermissions(patch.permissions, user.permissions);
     if (patch.password !== undefined) {
       checkPassword(patch.password);
       user.passwordHash = hashPassword(patch.password);
     }
     assertAdminLeft(list);
-    save(list, patch.permissions !== undefined || patch.role !== undefined || patch.disabled !== undefined);
+    save(
+      list,
+      patch.permissions !== undefined ||
+        patch.role !== undefined ||
+        patch.disabled !== undefined ||
+        patch.deviceBrowser !== undefined ||
+        patch.deviceDesktop !== undefined,
+    );
     return publicUser(user);
   });
 }

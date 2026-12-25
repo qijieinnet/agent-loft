@@ -72,6 +72,7 @@ import { expertSystemPrompt, searchLabel, stripContext, VOICE_MARK, wrapContext 
 import { availableExperts, avatarUrl, canUseExpert, expertEvents, expertToolEvents, expertRuntime, getExpert, isBuiltin, type ExpertRuntime } from "./experts.js";
 import { builtinAgentDefaults, builtinAgentEvents, builtinAgentSession, defaultPermissionOf } from "./builtin-agents.js";
 import { mcpEvents } from "./mcp.js";
+import { activeChannelActorOf, deviceControlEvents, deviceControlScopeSignature, effectiveDeviceActor, traeDeviceBrowserPrompt } from "./device-control.js";
 import { isMachineCommand, sessionSkills } from "./skill-runtime.js";
 import { skillEvents } from "./skills.js";
 import { clearConversationToolAllows, listConversationToolAllows } from "./approval-policy.js";
@@ -79,7 +80,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock, effectiveBotToolsForUser, getBot } from "./bots.js";
-import { botChannelEvents, channelPromptBlock, getBotChannel, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
+import { botChannelEvents, channelPromptBlock, getBotChannel, getChannelUser, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -297,7 +298,7 @@ function withTimeout<T>(p: Promise<T>, what: string, ms = QUERY_TIMEOUT_MS): Pro
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
-type Live = { id: number; agent: string; cwd: string; session: AgentSession };
+type Live = { id: number; agent: string; cwd: string; session: AgentSession; deviceScopeSig?: string };
 
 /**
  * 空闲多久就关掉会话进程。每个活着的会话都占着一个 agent 进程（Claude Code 一条对话一个 CLI），
@@ -351,6 +352,8 @@ class Hub extends EventEmitter<{
    * 用来告诉页面哪条消息轮到了 / 被丢了，以及「打断并发送」时把哪条挪到前面
    */
   private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; origin?: Origin; interrupted?: boolean; started?: boolean }[]>();
+  /** 每条会话当前运行轮次的中断信号：stop / drop / jump 时立即触发，取消排队中的桌面互斥锁与在途工具调用 */
+  private turnAborts = new Map<string, AbortController>();
   private pendingInputs = new Map<string, Map<string, { input: UserInput; cancelled: boolean }>>();
   private rewinding = new Set<string>();
   /** 收到了、还在串行队列里没交给 agent 的消息数：这时再来的消息也算排队 */
@@ -441,6 +444,12 @@ class Hub extends EventEmitter<{
       }
     });
     mcpEvents.on("changed", (users) => this.personalChanged(new Set(users)));
+    deviceControlEvents.on("changed", () => {
+      for (const [key, live] of this.live) {
+        this.staleLive.add(live.id);
+        this.dropIfStale(key);
+      }
+    });
     // Bot 人设、工具或 Notebook 改动：让受影响用户在该 Bot 下的空闲会话下次发消息时重新拉起
     botEvents.on("changed", (users, botId, source) => {
       // 开关窗口、改标签名都不改变提示词，不能导致同一 Bot 的其他会话重启。
@@ -462,6 +471,12 @@ class Hub extends EventEmitter<{
             await this.drop(key, `${this.label(live.agent)} 已在设置里关闭`);
             this.emitEvent(key, { type: "notice", text: `${this.label(live.agent)} 已在设置里关闭，这条会话暂时不能用它。` });
           });
+        }
+      }
+      if (JSON.stringify(next.deviceControl) !== JSON.stringify(prev.deviceControl)) {
+        for (const [key, live] of this.live) {
+          this.staleLive.add(live.id);
+          this.dropIfStale(key);
         }
       }
       if (next.workspaceRoot === prev.workspaceRoot) return;
@@ -592,7 +607,7 @@ class Hub extends EventEmitter<{
    * 拉起会话时交给 driver 的专家。内置专家返回 undefined（agent 原装的样子）。
    * 专家被删了、未授权共享、引擎对不上：抛错 —— 不能悄悄换成别的专家接着聊。
    */
-  private expertFor(conv: Conversation): ExpertRuntime | undefined {
+  private expertFor(conv: Conversation, deviceUserId: string | null = memoryOwnerOf(conv) ?? null): ExpertRuntime | undefined {
     if (!conv.expert) return undefined;
     const e = getExpert(conv.expert);
     const owner = memoryOwnerOf(conv);
@@ -601,6 +616,7 @@ class Hub extends EventEmitter<{
     return expertRuntime(e, (sub, access) =>
       expertSystemPrompt({ name: sub.name, prompt: sub.prompt, access, webSearch: sub.webSearch, webFetch: sub.webFetch }, searchLabel("claude", sub), conv.cwd),
       owner,
+      { deviceUserId },
     );
   }
 
@@ -868,8 +884,29 @@ class Hub extends EventEmitter<{
     if (!canUseExpert(memoryOwnerOf(conv), conv.expert ?? conv.agent)) throw new Error("这条对话用的专家或 Agent 已删除、取消共享或未获授权。新开一个对话，换个专家吧。");
     const bot = conv.botId ? getBot(conv.botId) : undefined;
     if (bot?.engine && !canUseExpert(bot.owner, bot.engine)) throw new Error("Bot 所有者已无权使用绑定的引擎");
+    const readOnly = readOnlyTopic(key);
+    const taskOwner = readOnly ? undefined : memoryOwnerOf(conv);
+    const multiActor = conv.botRole === "channel" && (!conv.botChannelId || isMultiActorChannel(conv.botChannelId));
+    const activeActorId = conv.botRole === "channel" ? activeChannelActorOf(key) : undefined;
+    const isActorChannelMember =
+      conv.botRole === "channel" && activeActorId && !activeActorId.startsWith("fs:")
+        ? !!(conv.botChannelId && getChannelUser(conv.botChannelId, activeActorId))
+        : undefined;
+    const deviceActor = effectiveDeviceActor(conv, taskOwner, {
+      readOnly,
+      multiActorChannel: multiActor,
+      activeActorId,
+      isActorChannelMember,
+    });
+    const deviceScopeSig = deviceControlScopeSignature(deviceActor);
     const existing = this.live.get(key);
-    if (existing && existing.agent === conv.agent && existing.cwd === conv.cwd && !opts.resumeId) {
+    if (
+      existing &&
+      existing.agent === conv.agent &&
+      existing.cwd === conv.cwd &&
+      !opts.resumeId &&
+      existing.deviceScopeSig === deviceScopeSig
+    ) {
       this.liveUsedAt.set(existing.id, Date.now());
       return existing.session;
     }
@@ -897,9 +934,8 @@ class Hub extends EventEmitter<{
     const alive = () => this.live.get(key)?.session === holder.session;
 
     // 专家：自定义的按它的配置来；被删了就在这里抛错，这条对话不能再用
-    const configured = this.expertFor(conv);
-    const readOnly = readOnlyTopic(key);
     if (readOnly && !["codex", "claude"].includes(conv.agent)) throw new Error("当前引擎不支持只读话题");
+    const configured = this.expertFor(conv, deviceActor);
     // Give the engine a restricted tool set, including when the normal Bot has full access.
     const expert: ExpertRuntime | undefined = !readOnly ? configured : {
       id: "channel-readonly", rev: 1, name: configured?.name ?? "只读助手",
@@ -912,12 +948,10 @@ class Hub extends EventEmitter<{
     // 用户在设置里改了、后台整理改了、别的对话里记了，memoryChanged() 会让空闲的会话下次说话时
     // 带着新的重新拉起。专家可以不带记忆
     const memory = expert && !expert.memory ? undefined : sessionMemory(conv);
-    // 定时任务工具：和记忆一样只给有主人的对话（飞书群聊里谁都能让机器人建任务，算不清是谁的）
-    const taskOwner = readOnly ? undefined : memoryOwnerOf(conv);
     // 技能也跟着主人走：他启用的技能、填的变量；成员看不到机器上原有的技能（见 skill-runtime.ts）。
     // 自定义专家只给它选中的；Bot 会话按当前对话用户解析其生效工具（所有者配置 / 成员自定义 / 共享子集）
     const botRuntime = bot && taskOwner ? { id: bot.id, owner: bot.owner, tools: effectiveBotToolsForUser(bot, taskOwner) } : bot;
-    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, botRuntime) : {};
+    const builtin = !expert && isBuiltin(agent) ? builtinAgentSession(taskOwner, agent, botRuntime, { deviceUserId: deviceActor }) : {};
     const skills = expert ? sessionSkills(taskOwner, expert.skills) : builtin.skills;
     const permission = this.effectivePermission(conv);
     const delegationGrant = conv.botRole === "delegation" ? getDelegationGrant(key) : undefined;
@@ -927,6 +961,7 @@ class Hub extends EventEmitter<{
       questionTopic(key) ? "本轮为独立问答，不调用工具，也不读取工作区文件。" : "本轮为独立只读话题，仅查阅文件并回答问题，不修改工作区。",
     ].filter(Boolean).join("\n\n") : channelPromptBlock(conv);
     const memoGuide = taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined;
+    const traeBrowserGuide = conv.agent === "trae" ? traeDeviceBrowserPrompt(deviceActor, { readOnly, permission }) : undefined;
     // 一次性跨 Bot 协助隔离会话：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色，避免被严格模型当成不可信用户文本
     const developerPrompt = conv.botRole === "delegation" && conv.agent === "codex" ? botBlock : undefined;
     const extraPrompt = [developerPrompt ? undefined : botBlock, channelBlock, memoGuide].filter(Boolean).join("\n\n");
@@ -945,6 +980,7 @@ class Hub extends EventEmitter<{
         ...(expert ? { expert } : {}),
         ...(memory ? { memory } : {}),
         ...(extraPrompt ? { memoPrompt: extraPrompt } : {}),
+        ...(traeBrowserGuide ? { devicePrompt: traeBrowserGuide } : {}),
         ...(developerPrompt ? { developerPrompt } : {}),
         ...(taskOwner
           ? {
@@ -1121,7 +1157,7 @@ class Hub extends EventEmitter<{
           : Promise.resolve({ settlement: "cancelled" as const, answers: {} }),
     );
     holder.session = session;
-    this.live.set(key, { id: liveId, agent, cwd: conv.cwd, session });
+    this.live.set(key, { id: liveId, agent, cwd: conv.cwd, session, deviceScopeSig });
     return session;
   }
 
@@ -1241,6 +1277,7 @@ class Hub extends EventEmitter<{
 
   /** 丢掉活着的会话（不动绑定）。挂着的审批一并取消，否则阻塞的那一轮永远走不完。 */
   async drop(key: string, note: string): Promise<void> {
+    this.cancelTurnSignal(key, note);
     interactions.cancelAll(key, note);
     clearConversationToolAllows(key);
     const existing = this.live.get(key);
@@ -1286,6 +1323,23 @@ class Hub extends EventEmitter<{
   /** 当前的停止代次 */
   stopGeneration(key: string): number {
     return this.stopGen.get(key) ?? 0;
+  }
+
+  /** 当前对话轮次的取消信号（stop / drop / jump 时立即触发，供 MCP 网关及时中止排队与在途操作） */
+  turnSignal(key: string): AbortSignal {
+    let controller = this.turnAborts.get(key);
+    if (!controller || controller.signal.aborted) {
+      controller = new AbortController();
+      this.turnAborts.set(key, controller);
+    }
+    return controller.signal;
+  }
+
+  private cancelTurnSignal(key: string, reason = "本轮已中断"): void {
+    const controller = this.turnAborts.get(key);
+    if (!controller) return;
+    this.turnAborts.delete(key);
+    if (!controller.signal.aborted) controller.abort(new Error(reason));
   }
 
   /** 渠道在「收到消息」那一刻取，送进 send 的 gen 参数 */
@@ -2405,6 +2459,7 @@ class Hub extends EventEmitter<{
   async stop(key: string): Promise<string> {
     // 不进串行队列：停止要立刻生效。排队中还没送出的消息靠代次作废
     this.stopGen.set(key, (this.stopGen.get(key) ?? 0) + 1);
+    this.cancelTurnSignal(key, "本轮已中断");
     this.markStopped(key);
     const channel = getConversation(key)?.botRole === "channel";
     interactions.cancelAll(key, "本轮已中断", channel);
@@ -2446,6 +2501,7 @@ class Hub extends EventEmitter<{
     const tags = this.turnTags.get(key);
     if (tags && tags.length === fifo.length) tags.splice(1, 0, ...tags.splice(idx, 1));
     this.markStopped(key);
+    this.cancelTurnSignal(key, "本轮已中断");
     interactions.cancelAll(key, "本轮已中断");
     await live.session.interrupt({ keepQueue: true, first: entry!.input });
     return "已打断，马上处理这条。";
@@ -2453,6 +2509,7 @@ class Hub extends EventEmitter<{
 
   /** 一轮出结果了：队首出队，下一条要是排过队的，告诉页面轮到它了 */
   private finishTurn(key: string): void {
+    this.cancelTurnSignal(key, "本轮已结束");
     const fifo = this.turnFifo.get(key);
     if (!fifo) return;
     fifo.shift();

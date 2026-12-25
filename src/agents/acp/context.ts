@@ -22,6 +22,7 @@ export function appendPrompt(opts: SessionOptions, engine: "dsh" | "agy" | "trae
     engine === "agy" ? "需要用户在几个选项中选择时，使用 ask_question 工具，等待用户作答。" : engine === "trae" || engine === "omp" ? "需要用户选择时，在回复中提问并等待下一条消息。" : "ask_user_question 工具在这里用不了（没有提问界面）：需要用户拿主意时，直接在回复里问，然后结束这一轮。",
     opts.memory?.prompt,
     opts.memoPrompt,
+    opts.devicePrompt,
     codexSkillLines(opts.skills).join("\n"),
     engine === "trae" ? undefined : mcpHubPrompt(opts),
     opts.plan ? PLAN_LINES.join("\n") : "",

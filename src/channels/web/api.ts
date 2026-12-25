@@ -25,6 +25,8 @@ import { ensureIdentity } from "../../core/instance-links.js";
 import {
   createUser,
   getUser,
+  canUseDeviceBrowser,
+  canUseDeviceDesktop,
   canUseFiles,
   canUseGitRemote,
   isAdmin,
@@ -37,6 +39,15 @@ import {
   type Role,
   type User,
 } from "../../core/users.js";
+import {
+  DEVICE_TOOL_IDS,
+  getDeviceControlStatus,
+  invalidateDeviceControlCache,
+  purgeUserBrowserProfile,
+  startDeviceToolInstall,
+  uninstallDeviceTool,
+  type DeviceToolId,
+} from "../../core/device-control.js";
 import type { AttachmentInfo, HistoryMessage, SavedAttachment } from "../../core/types.js";
 import { transaction } from "../../core/db.js";
 import { dailyUsage } from "../../core/usage.js";
@@ -531,6 +542,36 @@ function applyConfig(input: Partial<AppConfig>, userId: string, selfOrigin?: str
     // 回传的是打了码的旧值：不改
     if (typeof r.vncPassword === "string" && !r.vncPassword.startsWith(MASK)) next.remote.vncPassword = r.vncPassword;
   }
+  if (input.deviceControl) {
+    const dc = input.deviceControl as Partial<Record<DeviceToolId, Partial<AppConfig["deviceControl"]["browser"]>>>;
+    let dcChanged = false;
+    for (const id of DEVICE_TOOL_IDS) {
+      const patch = dc[id];
+      if (!patch || typeof patch !== "object") continue;
+      if (typeof patch.enabled === "boolean") {
+        next.deviceControl[id].enabled = patch.enabled;
+        dcChanged = true;
+      }
+      if (typeof patch.ask === "boolean") {
+        next.deviceControl[id].ask = patch.ask;
+        dcChanged = true;
+      }
+      if (patch.path !== undefined) {
+        if (typeof patch.path !== "string" || patch.path.length > 500 || /[\x00-\x1f\x7f]/.test(patch.path)) {
+          throw new HttpError(400, "可执行文件路径格式不对");
+        }
+        const expanded = expandHomePath(patch.path);
+        if (expanded && /[\\/]/.test(expanded) && !path.isAbsolute(expanded)) {
+          throw new HttpError(400, "路径只能写命令名或绝对路径（支持 ~/），留空自动查找");
+        }
+        next.deviceControl[id].path = expanded;
+        dcChanged = true;
+      }
+    }
+    if (dcChanged) {
+      invalidateDeviceControlCache();
+    }
+  }
   if (input.commands) {
     // 只收字符串数组，别的一律当没传
     const names = (v: unknown) =>
@@ -645,6 +686,8 @@ function newSession(req: IncomingMessage, res: ServerResponse, userId: string): 
 function adminOnly(p: string): boolean {
   return (
     p === "/api/config" ||
+    p === "/api/device-control" ||
+    p.startsWith("/api/device-control/") ||
     p === "/api/server/upgrade" ||
     p.startsWith("/api/engine-packages/") ||
     p === "/api/agents/codex/install" ||
@@ -661,8 +704,16 @@ function adminOnly(p: string): boolean {
   );
 }
 
-function publicMe(user: Pick<User, "id" | "name" | "role" | "disabled" | "files" | "gitRemote">) {
-  return { id: user.id, name: user.name, role: user.role, ...(canUseFiles(user) ? { files: true } : {}), ...(canUseGitRemote(user) ? { gitRemote: true } : {}) };
+function publicMe(user: Pick<User, "id" | "name" | "role" | "disabled" | "files" | "gitRemote" | "deviceBrowser" | "deviceDesktop">) {
+  return {
+    id: user.id,
+    name: user.name,
+    role: user.role,
+    ...(canUseFiles(user) ? { files: true } : {}),
+    ...(canUseGitRemote(user) ? { gitRemote: true } : {}),
+    ...(canUseDeviceBrowser(user) ? { deviceBrowser: true } : {}),
+    ...(canUseDeviceDesktop(user) ? { deviceDesktop: true } : {}),
+  };
 }
 
 /** users.ts 抛的是给人看的错误，转成 400 */
@@ -1801,6 +1852,33 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     sendJson(res, 200, { ...(publicConfig() as object), network: networkInfo(req) });
     return;
   }
+  // ----- 设备控制（浏览器 agent-browser / 桌面 cua-driver） -----
+  if (p === "/api/device-control" && method === "GET") {
+    res.setHeader("cache-control", "no-store");
+    sendJson(res, 200, await getDeviceControlStatus(url.searchParams.get("refresh") === "1"));
+    return;
+  }
+  {
+    const dcRoute = /^\/api\/device-control\/(browser|desktop)\/(install|uninstall)$/.exec(p);
+    if (dcRoute && method === "POST") {
+      const id = dcRoute[1] as DeviceToolId;
+      const action = dcRoute[2];
+      res.setHeader("cache-control", "no-store");
+      try {
+        if (action === "install") {
+          const body = await readJsonBody<{ autoEnable?: boolean }>(req).catch(() => ({} as { autoEnable?: boolean }));
+          const status = await startDeviceToolInstall(id, { autoEnable: body?.autoEnable !== false });
+          sendJson(res, 202, status);
+        } else {
+          const status = await uninstallDeviceTool(id);
+          sendJson(res, 200, status);
+        }
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+  }
   // 侧栏的账号额度：各 agent 自己缓存（60 秒），这里并发问一遍，单个失败 / 超时不影响别的
   if (p === "/api/server/version" && method === "GET") {
     sendJson(res, 200, await versionInfo(url.searchParams.get("refresh") === "1"));
@@ -2750,11 +2828,33 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }
   }
   if (p === "/api/users" && method === "POST") {
-    const body = await readJsonBody<{ name?: string; password?: string; role?: Role; remote?: boolean; files?: boolean; gitRemote?: boolean; permissions?: unknown }>(req);
+    const body = await readJsonBody<{
+      name?: string;
+      password?: string;
+      role?: Role;
+      remote?: boolean;
+      files?: boolean;
+      gitRemote?: boolean;
+      deviceBrowser?: boolean;
+      deviceDesktop?: boolean;
+      permissions?: unknown;
+    }>(req);
     sendJson(
       res,
       200,
-      userOp(() => createUser({ name: String(body.name ?? ""), password: String(body.password ?? ""), role: body.role === "admin" ? "admin" : "member", ...(typeof body.remote === "boolean" ? { remote: body.remote } : {}), ...(typeof body.files === "boolean" ? { files: body.files } : {}), ...(typeof body.gitRemote === "boolean" ? { gitRemote: body.gitRemote } : {}), ...(body.permissions !== undefined ? { permissions: body.permissions } : {}) })),
+      userOp(() =>
+        createUser({
+          name: String(body.name ?? ""),
+          password: String(body.password ?? ""),
+          role: body.role === "admin" ? "admin" : "member",
+          ...(typeof body.remote === "boolean" ? { remote: body.remote } : {}),
+          ...(typeof body.files === "boolean" ? { files: body.files } : {}),
+          ...(typeof body.gitRemote === "boolean" ? { gitRemote: body.gitRemote } : {}),
+          ...(typeof body.deviceBrowser === "boolean" ? { deviceBrowser: body.deviceBrowser } : {}),
+          ...(typeof body.deviceDesktop === "boolean" ? { deviceDesktop: body.deviceDesktop } : {}),
+          ...(body.permissions !== undefined ? { permissions: body.permissions } : {}),
+        }),
+      ),
     );
     return;
   }
@@ -2763,10 +2863,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const id = userMatch[1]!;
     if (!getUser(id)) throw new HttpError(404, "用户不存在");
     if (method === "PATCH") {
-      const body = await readJsonBody<{ name?: string; role?: Role; disabled?: boolean; password?: string; remote?: boolean; files?: boolean; gitRemote?: boolean; permissions?: unknown }>(req);
+      const body = await readJsonBody<{
+        name?: string;
+        role?: Role;
+        disabled?: boolean;
+        password?: string;
+        remote?: boolean;
+        files?: boolean;
+        gitRemote?: boolean;
+        deviceBrowser?: boolean;
+        deviceDesktop?: boolean;
+        permissions?: unknown;
+      }>(req);
       if (id === user.id && (body.disabled === true || (body.role !== undefined && body.role !== "admin"))) {
         throw new HttpError(400, "不能停用自己，也不能取消自己的管理员");
       }
+      const hadBrowserBefore = canUseDeviceBrowser(getUser(id));
       // 一次改完：密码不合格时别的也不改。重置密码 / 停用会让他的设备全部下线
       const updated = userOp(() =>
         patchUser(id, {
@@ -2777,13 +2889,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           ...(typeof body.remote === "boolean" ? { remote: body.remote } : {}),
           ...(typeof body.files === "boolean" ? { files: body.files } : {}),
           ...(typeof body.gitRemote === "boolean" ? { gitRemote: body.gitRemote } : {}),
+          ...(typeof body.deviceBrowser === "boolean" ? { deviceBrowser: body.deviceBrowser } : {}),
+          ...(typeof body.deviceDesktop === "boolean" ? { deviceDesktop: body.deviceDesktop } : {}),
           ...(body.permissions !== undefined ? { permissions: body.permissions } : {}),
         }),
       );
       // 管理员在用户列表里重置了自己的密码：当前这台换个新登录态，别把自己踢出去
       if (id === user.id && typeof body.password === "string") newSession(req, res, user.id);
-      // 降级、停用：他活着的会话不能带着旧权限继续，空闲下来按新身份重新拉起
-      if (body.role !== undefined || body.disabled !== undefined) hub.memoryChanged(id);
+      // 降级、停用或设备控制权限变更：他活着的会话不能带着旧权限继续，空闲下来按新身份重新拉起
+      if (body.role !== undefined || body.disabled !== undefined || body.deviceBrowser !== undefined || body.deviceDesktop !== undefined) {
+        hub.memoryChanged(id);
+      }
+      // 任何导致浏览器控制实际权限丧失的变更（关闭开关、停用账号、降级成员），统一关闭会话并清理用户浏览器配置
+      if (hadBrowserBefore && !canUseDeviceBrowser(getUser(id))) purgeUserBrowserProfile(id);
       sendJson(res, 200, updated);
       return;
     }
@@ -2797,6 +2915,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       // 记忆和飞书绑定一起删：不像会话那样转给管理员（见 core/personal.ts）
       releaseFeishuChats(id);
       purgeUserData(id);
+      purgeUserBrowserProfile(id);
       hub.memoryChanged(id);
       sendJson(res, 200, removed);
       return;
