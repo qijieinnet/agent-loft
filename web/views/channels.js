@@ -1299,15 +1299,56 @@ function renderReplyQuote({ replyToId, quoteText }, isUser = false) {
   }, `${label}：${snippet}`);
 }
 
+function isChannelSupplement(m) {
+  return m?.authorKind === "user" && Boolean(m.taskId && m.replyToId);
+}
+
+/**
+ * 群组顶层时间线排序：
+ * 中途补充（steer）在落库时比正在流式输出的 Bot 占位消息拿到更大的 seq；
+ * 展示时将其归位到目标 Bot 回复紧上方，保持「原消息 → 补充 → Bot 最终回复」的因果顺序。
+ */
+function orderChannelTopEntries(messages, msgViews) {
+  const topEntries = messages.map((m) => msgViews.get(m.id)).filter((e) => e && !e.nested);
+  const topIds = new Set(topEntries.map((e) => e.m.id));
+  const supplementsByTarget = new Map();
+  for (const entry of topEntries) {
+    if (!isChannelSupplement(entry.m)) continue;
+    const targetId = entry.m.replyToId;
+    if (!targetId || targetId === entry.m.id || !topIds.has(targetId)) continue;
+    const list = supplementsByTarget.get(targetId) ?? [];
+    list.push(entry);
+    supplementsByTarget.set(targetId, list);
+  }
+  if (!supplementsByTarget.size) return topEntries;
+  const relocated = new Set();
+  for (const list of supplementsByTarget.values()) {
+    for (const e of list) relocated.add(e.m.id);
+  }
+  const ordered = [];
+  for (const entry of topEntries) {
+    if (relocated.has(entry.m.id)) continue;
+    const sups = supplementsByTarget.get(entry.m.id);
+    if (sups) ordered.push(...sups);
+    ordered.push(entry);
+  }
+  return ordered;
+}
+
 function syncChannelTimeline() {
   if (!C.timelineInnerEl) return;
   syncChannelCollaboration(C.messages, C.msgViews, C.timelineInnerEl, patchChannelAi);
+  const orderedTop = orderChannelTopEntries(C.messages, C.msgViews);
+  if (orderedTop.length) {
+    const moreBtn = C.timelineInnerEl.querySelector(":scope > .history-more");
+    placeChildren(C.timelineInnerEl, [moreBtn, ...orderedTop.map((e) => e.root)]);
+  }
   refreshDelegationMonitors();
   let latestId = null;
-  for (let i = C.messages.length - 1; i >= 0; i--) {
-    const m = C.messages[i];
+  for (let i = orderedTop.length - 1; i >= 0; i--) {
+    const m = orderedTop[i].m;
     if (m.authorKind === "user") break;
-    if ((m.authorKind === "bot" || m.authorKind === "task") && m.status !== "streaming" && !C.msgViews.get(m.id)?.nested) {
+    if ((m.authorKind === "bot" || m.authorKind === "task") && m.status !== "streaming") {
       latestId = m.id;
       break;
     }
@@ -1666,7 +1707,12 @@ function renderChannelUserActions(m) {
 
 function renderChannelQueueNote(m) {
   const controls = [];
-  if (m.taskId) controls.push(h("span", { class: "ch-delivery-meta" }, "已补充"));
+  if (m.taskId) {
+    const targetName =
+      findBotInChannel(m.targetBotIds?.[0])?.name
+      ?? (m.replyToId ? (C.msgViews.get(m.replyToId)?.m?.authorName ?? C.messages.find((x) => x.id === m.replyToId)?.authorName) : null);
+    controls.push(h("span", { class: "ch-delivery-meta" }, targetName ? `补充给 ${targetName}` : "已补充"));
+  }
   const schedule = C.detail?.schedule ?? [];
   const active = schedule.filter((t) => t.messageId === m.id);
   const mine = m.authorId === S.user?.id;
@@ -1777,7 +1823,7 @@ function buildMessageEntry(m) {
       "div",
       { class: "msg-user-group ch-msg-user", "data-msg-id": m.id },
       !m.text && origin ? h("span", { class: "origin" }, origin) : null,
-      renderReplyQuote(m, true),
+      isChannelSupplement(m) ? null : renderReplyQuote(m, true),
       renderAttachmentList(m.attachments, { align: "end" }),
       bubble,
       queueNoteEl,
@@ -1821,7 +1867,7 @@ function createChannelHistoryButton() {
       for (const entry of C.msgViews.values()) {
         if (ids.has(entry.m.id) || !ids.has(entry.m.replyToId)) continue;
         if (entry.kind === "ai") patchChannelAi(entry);
-        else if (entry.kind === "user") {
+        else if (entry.kind === "user" && !isChannelSupplement(entry.m)) {
           entry.root.querySelector(".ch-reply-quote")?.remove();
           entry.root.prepend(renderReplyQuote(entry.m, true));
         }
@@ -1901,7 +1947,7 @@ function syncChannelMessagesInPlace() {
   }
   C.timelineInnerEl.querySelector(".ch-empty")?.remove();
   syncChannelTimeline();
-  const topNodes = C.messages.map((m) => C.msgViews.get(m.id)).filter((e) => e && !e.nested).map((e) => e.root);
+  const topNodes = orderChannelTopEntries(C.messages, C.msgViews).map((e) => e.root);
   if (!topNodes.length) {
     const welcome = renderWelcomeCard();
     placeChildren(C.timelineInnerEl, [welcome]);
