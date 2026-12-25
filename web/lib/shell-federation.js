@@ -379,6 +379,38 @@ export function pickChannelEntryTopicId(ch, { currentChannelId = null, currentTo
   return best.topicId;
 }
 
+/**
+ * 打开飞书机器人或微信条目时选择最合适的会话：
+ * 已停留在该 IM 条目下则保持不变；否则按 待处理 > 运行中 > 最近活跃 选取。
+ */
+export function pickImEntryConv(convs, { askKeys = null, currentKey = null } = {}) {
+  const list = Array.isArray(convs) ? convs.filter((c) => c && !c.hidden) : [];
+  if (!list.length) return null;
+  if (currentKey) {
+    const stayed = list.find((c) => c.key === currentKey);
+    if (stayed) return stayed;
+  }
+  const hasAsk = (key) => (askKeys instanceof Set ? askKeys.has(key) : false);
+  let best = list[0];
+  let bestAsk = hasAsk(best.key);
+  let bestBusy = !!best.busy;
+  let bestAt = best.activeAt ?? 0;
+  for (let i = 1; i < list.length; i++) {
+    const c = list[i];
+    const ask = hasAsk(c.key);
+    const busy = !!c.busy;
+    const at = c.activeAt ?? 0;
+    if (ask !== bestAsk) {
+      if (ask) { best = c; bestAsk = ask; bestBusy = busy; bestAt = at; }
+    } else if (busy !== bestBusy) {
+      if (busy) { best = c; bestAsk = ask; bestBusy = busy; bestAt = at; }
+    } else if (at > bestAt) {
+      best = c; bestAsk = ask; bestBusy = busy; bestAt = at;
+    }
+  }
+  return best;
+}
+
 /** 融合跨服搜索结果（按匹配来源和活跃时间排序） */
 export function mergeSearchResults(perServerResults) {
   const out = [];

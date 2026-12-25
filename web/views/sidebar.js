@@ -12,6 +12,7 @@ import { syncSidebarNav } from "./sidebar-nav.js";
 import { botSessionTabs, renderBotSidebarSection } from "./bots.js";
 import { channelSessionTabs, currentChannelTopicId, currentChannelSummary, openChannel, openCreateChannelModal, renderChannelFoldedStatus, renderChannelSidebarItems } from "./channels.js";
 import { isFederatedDragging, renderFederatedSidebar } from "./sidebar-federated.js";
+import { pickImEntryConv } from "../lib/shell-federation.js";
 import { discardConversationDraft } from "./composer.js";
 import { draftIndicator } from "./drafts.js";
 
@@ -362,10 +363,14 @@ export const botGroupId = (id) => `feishu:${id}`;
 export let sidebarGroups = [];
 /** 当前「项目」分组内显示的目录顺序（拖拽 / 右键菜单用） */
 export let projectDirs = [];
+/** 当前「IM」分组内显示的条目顺序（拖拽 / 右键菜单用） */
+export let imItems = [];
 /** 顶层分组按最近活跃的顺序（「按最近活跃重排」用） */
 let groupsByActivity = [];
 /** 项目目录按最近活跃的顺序（「按最近活跃重排」用） */
 let projectDirsByActivity = [];
+/** IM 条目按最近活跃的顺序（「按最近活跃重排」用） */
+let imItemsByActivity = [];
 
 /** 移到另一个分组前 / 后；target 为 null 时置顶。隐藏的分组仍保留在已存顺序中。 */
 function movedOrder(visible, saved, id, target, after) {
@@ -388,6 +393,11 @@ export function moveProjectDir(dir, target, after = false) {
   if (order) setSidebarGroupOrder(order);
 }
 
+export function moveImItem(id, target, after = false) {
+  const order = movedOrder(imItems, sideState.order, id, target, after);
+  if (order) setSidebarGroupOrder(order);
+}
+
 /** 按最近活跃重排一次，之后照样固定 */
 export function resetSidebarGroupOrder(scope = "all") {
   if (scope === "projects") {
@@ -395,7 +405,12 @@ export function resetSidebarGroupOrder(scope = "all") {
     setSidebarGroupOrder([...sideState.order.filter((d) => !set.has(d)), ...projectDirsByActivity]);
     return;
   }
-  const combined = [...groupsByActivity, ...projectDirsByActivity];
+  if (scope === "im") {
+    const set = new Set(imItemsByActivity);
+    setSidebarGroupOrder([...sideState.order.filter((d) => !set.has(d)), ...imItemsByActivity]);
+    return;
+  }
+  const combined = [...groupsByActivity, ...projectDirsByActivity, ...imItemsByActivity];
   const set = new Set(combined);
   setSidebarGroupOrder([...combined, ...sideState.order.filter((d) => !set.has(d))]);
 }
@@ -417,6 +432,10 @@ function groupDragAttrs(id) {
 
 function projectDragAttrs(dir) {
   return sidebarDragAttrs(dir, "data-proj-dir", moveProjectDir);
+}
+
+function imDragAttrs(id) {
+  return sidebarDragAttrs(id, "data-im-item", moveImItem);
 }
 
 function sidebarDragAttrs(id, attribute, move) {
@@ -496,8 +515,9 @@ function moveBotItem(from, target, after) {
 export function sidebarMoveMenu(id, mode = false) {
   const isBotItem = mode === true || mode === "bot";
   const isProjectDir = mode === "project";
-  const list = isBotItem ? visibleBotItems : isProjectDir ? projectDirs : sidebarGroups;
-  const move = isBotItem ? moveBotItem : isProjectDir ? moveProjectDir : moveSidebarGroup;
+  const isImItem = mode === "im";
+  const list = isBotItem ? visibleBotItems : isProjectDir ? projectDirs : isImItem ? imItems : sidebarGroups;
+  const move = isBotItem ? moveBotItem : isProjectDir ? moveProjectDir : isImItem ? moveImItem : moveSidebarGroup;
   const index = list.indexOf(id);
   if (index < 0) return [];
   return [
@@ -774,11 +794,15 @@ export function renderSidebar() {
         const st = dirState(dir);
         if (st.next !== null && !st.loading) return fetchPage(st, { scope: "dir", dir, limit: String(limit) });
       },
-      loadLocalIm: (channel, id, limit) => {
+      loadLocalIm: async (channel, id, limit) => {
         const st = channel === "feishu" ? botState(id) : weixinState(id);
-        if (st.next === null || st.loading) return;
-        const params = channel === "feishu" ? { scope: "bot", bot: id, limit: String(limit) } : { scope: "weixin", user: id, limit: String(limit) };
-        return fetchPage(st, params);
+        if (st.next !== null && !st.loading) {
+          const params = channel === "feishu" ? { scope: "bot", bot: id, limit: String(limit) } : { scope: "weixin", user: id, limit: String(limit) };
+          await fetchPage(st, params);
+        }
+        return [...S.convs.values()]
+          .filter((c) => !c.hidden && c.channel === channel && c.channelId === id)
+          .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
       },
       rerender: () => renderSidebar(),
     });
@@ -829,100 +853,95 @@ export function renderSidebar() {
     );
   };
 
-  // 切到 IM 会话时展开所属分组一次，之后仍可手动收起。
+  // 切到 IM 会话时若 IM 分组处于收起态，自动展开一次（之后仍可手动收起）。
   if ((cur?.channel === "feishu" || cur?.channel === "weixin") && cur.key !== autoOpenedFor) {
     autoOpenedFor = cur.key;
-    const list = cur.channel === "feishu" ? sideState.botOpen : sideState.weixinOpen;
-    const id = cur.channel === "feishu" ? cur.channelId : `weixin:${cur.channelId}`;
-    if (!list.includes(id)) {
-      list.push(id);
+    const idx = sideState.folded.indexOf("im");
+    if (idx >= 0) {
+      sideState.folded.splice(idx, 1);
       saveSideState();
     }
   }
-  // 飞书和微信共用分组标题、折叠状态提示及静态渠道标识，不提供 Web 新建入口。
-  const imGroupRow = ({ id, channel, name, convs, expanded, toggle, attrs = {} }) => {
+  const openImEntry = async (channel, channelId, name, convs) => {
+    const picked = pickImEntryConv(convs, { askKeys, currentKey: S.current });
+    if (picked) {
+      await open(picked.key);
+      return;
+    }
+    try {
+      const q = channel === "feishu"
+        ? new URLSearchParams({ scope: "bot", bot: channelId, limit: "1" })
+        : new URLSearchParams({ scope: "weixin", user: channelId, limit: "1" });
+      const data = await api(`/api/conversations/page?${q}`);
+      for (const c of data.conversations ?? []) S.convs.set(c.key, c);
+      const fetched = pickImEntryConv(data.conversations ?? [], { askKeys, currentKey: S.current });
+      if (fetched) {
+        await open(fetched.key);
+      } else {
+        toast(`「${name}」还没有会话`);
+      }
+    } catch (err) {
+      toast(`加载会话失败：${err.message}`);
+    }
+  };
+  const imEntryRow = ({ id, channel, channelId, name, convs, attrs = {} }) => {
     const label = channel === "feishu" ? "飞书" : "微信";
+    const active = !S.view && !ui.settings && cur?.channel === channel && cur?.channelId === channelId;
+    const entry = pickImEntryConv(convs, { askKeys, currentKey: S.current });
+    const rowStatus = status(convs.map((c) => c.key), entry, true);
     return h(
       "div",
-      { class: "proj-row bot-row", ...attrs, ...groupDragAttrs(id) },
+      { class: "proj-row bot-row", ...attrs, ...imDragAttrs(id) },
       h(
         "button",
         {
-          class: "conv-item proj",
-          title: `${label} · ${name}\n拖动可调整顺序，右键更多操作`,
-          "aria-expanded": String(expanded),
-          onclick: toggle,
+          class: `conv-item sub im-item${active ? " active" : ""}`,
+          "data-key": entry?.key ?? null,
+          title: `${label} · ${name}\n点击直接打开会话，拖动可调整顺序，右键更多操作`,
+          onclick: () => void openImEntry(channel, channelId, name, convs),
         },
         h("span", { class: "title" }, name),
-        caret(!expanded),
-        expanded ? null : status(convs.map((c) => c.key)),
+        rowStatus,
       ),
       h(
         "span",
         {
           class: "bot-channel",
           title: label,
+          "aria-hidden": "true",
         },
-        h("span", { class: `brand-icon channel-mark ${channel}-mark`, html: ICON[channel], "aria-hidden": "true" }),
+        h("span", { class: `brand-icon channel-mark ${channel}-mark`, html: ICON[channel] }),
       ),
     );
   };
-  const botRows = [];
+  const imEntries = [];
   for (const bot of S.bots) {
     const convs = visible.filter((c) => c.channel === "feishu" && c.channelId === bot.id);
     if (bot.enabled === false && convs.length === 0) continue;
-    const latest = convs[0];
-    const expanded = sideState.botOpen.includes(bot.id);
-    const rows = [imGroupRow({
-      id: botGroupId(bot.id), channel: "feishu", name: bot.name, convs, expanded,
-      toggle: () => toggleSide("botOpen", bot.id), attrs: { "data-bot": bot.id },
-    })];
-    if (expanded) {
-      const st = botState(bot.id);
-      const load = (limit) => fetchPage(st, { scope: "bot", bot: bot.id, limit: String(limit) });
-      if (st.next === undefined && !st.loading && !st.failed) void load(st.show);
-      const forest = loadedPrefix(st, forkForest(convs));
-      for (const node of forest.slice(0, st.show)) {
-        rows.push(renderForkNode(node, (c, orphan, fold) => convRow(c, " sub", `${agentLabel(c.agent)} · ${c.cwd}`, orphan, fold)));
-      }
-      if (!convs.length && !st.loading && !st.failed) rows.push(h("div", { class: "conv-empty sub" }, "还没有会话"));
-      if (st.failed) rows.push(h("button", { class: "conv-more", onclick: () => { void load(st.show); renderSidebar(); } }, "加载失败，点击重试"));
-      const btn = moreButton(st, forest.length, PROJECT_LIMIT, load);
-      if (btn) rows.push(h("div", { class: "sub-more" }, btn));
-    }
-    botRows.push({
+    imEntries.push({
       id: botGroupId(bot.id),
-      at: latest?.activeAt ?? 0,
-      rows,
+      channel: "feishu",
+      channelId: bot.id,
+      name: bot.name,
+      convs,
+      at: convs[0]?.activeAt ?? 0,
+      attrs: { "data-bot": bot.id },
     });
   }
-
-  // 微信按账号归组，当前及历史对话共用一个分组；排序键沿用旧版单条会话的位置。
   const weixinGroups = new Map();
   for (const c of visible.filter((c) => c.channel === "weixin")) {
     if (!weixinGroups.has(c.channelId)) weixinGroups.set(c.channelId, []);
     weixinGroups.get(c.channelId).push(c);
   }
   for (const [user, convs] of weixinGroups) {
-    const id = `weixin:weixin:${user}`;
-    const expanded = sideState.weixinOpen.includes(`weixin:${user}`);
-    const rows = [imGroupRow({
-      id, channel: "weixin", name: "微信", convs, expanded,
-      toggle: () => toggleSide("weixinOpen", `weixin:${user}`),
-    })];
-    if (expanded) {
-      const st = weixinState(user);
-      const load = (limit) => fetchPage(st, { scope: "weixin", user, limit: String(limit) });
-      if (st.next === undefined && !st.loading && !st.failed) void load(st.show);
-      const forest = loadedPrefix(st, forkForest(convs));
-      for (const node of forest.slice(0, st.show)) {
-        rows.push(renderForkNode(node, (c, orphan, fold) => convRow(c, " sub", `微信 · ${agentLabel(c.agent)} · ${c.cwd}`, orphan, fold)));
-      }
-      if (st.failed) rows.push(h("button", { class: "conv-more", onclick: () => { void load(st.show); renderSidebar(); } }, "加载失败，点击重试"));
-      const btn = moreButton(st, forest.length, PROJECT_LIMIT, load);
-      if (btn) rows.push(h("div", { class: "sub-more" }, btn));
-    }
-    botRows.push({ id, at: convs[0].activeAt, rows });
+    imEntries.push({
+      id: `weixin:weixin:${user}`,
+      channel: "weixin",
+      channelId: user,
+      name: "微信",
+      convs,
+      at: convs[0].activeAt,
+    });
   }
 
   // 「最近」逐条按活跃时间排序，分叉也独立占一条；项目中仍按分叉树展示。Bot 会话归入「Bot」分组。
@@ -966,10 +985,44 @@ export function renderSidebar() {
   const dirsByActivity = [...dirAt.keys()].sort((a, b) => dirAt.get(b) - dirAt.get(a));
   projectDirsByActivity = dirsByActivity;
   projectDirs = dirsByActivity.length ? orderSidebarGroups(dirsByActivity, { defaults: [] }) : [];
-  const groupRows = new Map(botRows.map((group) => [group.id, group.rows]));
+
+  const imById = new Map(imEntries.map((item) => [item.id, item]));
+  const imSortedIds = [...imEntries].sort((a, b) => b.at - a.at).map((item) => item.id);
+  imItemsByActivity = imSortedIds;
+  imItems = imSortedIds.length ? orderSidebarGroups(imSortedIds, { defaults: [] }) : [];
+
+  const groupRows = new Map();
   groupRows.set("recent", recentRows);
-  const imSortedIds = [...botRows].sort((a, b) => b.at - a.at).map((group) => group.id);
-  groupsByActivity = ["bots", "recent", ...(dirsByActivity.length ? ["projects"] : []), ...imSortedIds];
+  if (imItems.length) {
+    const imExpanded = !sideState.folded.includes("im");
+    const allImKeys = imEntries.flatMap((item) => item.convs.map((c) => c.key));
+    const imSectionRows = [
+      h(
+        "div",
+        { class: "proj-row im-group-row", ...groupDragAttrs("im") },
+        h(
+          "button",
+          {
+            class: "conv-item proj",
+            title: "IM\n拖动可调整顺序，右键更多操作",
+            "aria-expanded": String(imExpanded),
+            onclick: () => toggleSide("folded", "im"),
+          },
+          h("span", { class: "title" }, "IM"),
+          caret(!imExpanded),
+          imExpanded ? null : status(allImKeys, null, true),
+        ),
+      ),
+    ];
+    if (imExpanded) {
+      for (const id of imItems) {
+        const item = imById.get(id);
+        if (item) imSectionRows.push(imEntryRow(item));
+      }
+    }
+    groupRows.set("im", imSectionRows);
+  }
+  groupsByActivity = ["bots", "recent", ...(dirsByActivity.length ? ["projects"] : []), ...(imItems.length ? ["im"] : [])];
   sidebarGroups = orderSidebarGroups(groupsByActivity, { anchorDirs: dirsByActivity });
   if (projectDirs.length) {
     const projectsExpanded = !sideState.folded.includes("projects");

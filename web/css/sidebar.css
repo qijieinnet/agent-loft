@@ -248,8 +248,9 @@ button.conv-group:hover {
   display: grid;
 }
 
-/* IM 分组的渠道图标仅作标识，不提供新建操作。 */
-.bot-row .conv-item.proj {
+/* IM 条目的渠道图标仅作标识，不阻断整行点击直开会话。 */
+.bot-row .conv-item.proj,
+.bot-row .conv-item.im-item {
   padding-right: 36px;
 }
 
@@ -263,6 +264,7 @@ button.conv-group:hover {
   display: grid;
   place-items: center;
   color: var(--fg-soft);
+  pointer-events: none;
 }
 
 .bot-channel .channel-mark,
@@ -280,7 +282,8 @@ button.conv-group:hover {
 
 .recent-row:hover .conv-item.proj,
 .projects-row:hover .conv-item.proj,
-.proj-group-row:hover .conv-item.proj {
+.proj-group-row:hover .conv-item.proj,
+.im-group-row:hover .conv-item.proj {
   padding-right: 10px;
 }
 

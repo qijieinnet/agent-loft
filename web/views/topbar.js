@@ -225,6 +225,101 @@ function openExpertCard(anchor, key, pinned, keyboard = false) {
   }
 }
 
+function imHistoryMenuItem(c) {
+  if (c?.channel !== "feishu" && c?.channel !== "weixin") return null;
+  const { channel, channelId } = c;
+  const pageLimit = 20;
+  let nextCursor = undefined;
+  let loadingMore = false;
+
+  const listConvs = () =>
+    [...S.convs.values()]
+      .filter((item) => !item.hidden && item.channel === channel && item.channelId === channelId)
+      .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+
+  const statusMark = (item) => {
+    const asking = [...S.pending.values()].some((p) => !p.settled && p.convKey === item.key);
+    if (asking) return h("span", { class: "dot ask", title: "等你处理" });
+    if (item.busy) return h("span", { class: "conv-spin", title: "进行中" });
+    if ((item.resultAt ?? 0) > (S.resultReads.get(item.key) ?? 0)) return h("span", { class: "dot unread", title: "有未读回复" });
+    return null;
+  };
+
+  const buildRows = (update, { loading = false, failed = false } = {}) => {
+    const convs = listConvs();
+    const rows = convs.map((item) => ({
+      label: convTitle(item),
+      title: `${convTitle(item)}${item.activeAt ? `\n${relTime(item.activeAt)}` : ""}`,
+      leading: statusMark(item),
+      sub: item.activeAt ? relTime(item.activeAt) : "",
+      checked: item.key === S.current,
+      class: "im-history-item",
+      onclick: () => {
+        if (item.key !== S.current) void openConversation(item.key);
+      },
+    }));
+    if (loading) {
+      rows.push({ label: "加载中…", disabled: true, class: "im-history-hint" });
+    } else if (failed) {
+      rows.push({
+        label: "加载失败，点击重试",
+        keepOpen: true,
+        class: "im-history-more",
+        onclick: () => void fetchHistory(update, false),
+      });
+    } else if (nextCursor) {
+      rows.push({
+        label: loadingMore ? "加载中…" : "加载更多…",
+        disabled: loadingMore,
+        keepOpen: true,
+        class: "im-history-more",
+        onclick: () => void fetchHistory(update, true),
+      });
+    } else if (!rows.length) {
+      rows.push({ label: "还没有历史会话", disabled: true, class: "im-history-hint" });
+    }
+    return rows;
+  };
+
+  const fetchHistory = async (update, append) => {
+    if (loadingMore) return;
+    loadingMore = true;
+    update(buildRows(update, { loading: !append && !listConvs().length }));
+    try {
+      const q = channel === "feishu"
+        ? new URLSearchParams({ scope: "bot", bot: channelId, limit: String(pageLimit) })
+        : new URLSearchParams({ scope: "weixin", user: channelId, limit: String(pageLimit) });
+      if (append && nextCursor) {
+        q.set("at", String(nextCursor.at));
+        q.set("key", nextCursor.key);
+      }
+      const data = await api(`/api/conversations/page?${q}`);
+      for (const item of data.conversations ?? []) S.convs.set(item.key, item);
+      nextCursor = data.next ?? null;
+      loadingMore = false;
+      update(buildRows(update));
+    } catch {
+      loadingMore = false;
+      update(buildRows(update, { failed: true }));
+    }
+  };
+
+  return {
+    id: "im-history",
+    label: "历史会话",
+    icon: "chat",
+    submenuClass: "im-history-submenu",
+    children: () => buildRows(() => {}, { loading: nextCursor === undefined }),
+    loadChildren: (update) => {
+      if (nextCursor !== undefined) {
+        update(buildRows(update));
+        return;
+      }
+      void fetchHistory(update, false);
+    },
+  };
+}
+
 /** 右上角「更多」只放当前对话的操作；设置从侧边栏进入。 */
 function topMenuItems() {
   const items = [];
@@ -232,6 +327,8 @@ function topMenuItems() {
     const c = S.convs.get(S.current);
     const botActions = c?.botId ? botMenuItems(c, { inTopbar: true }) : [];
     if (botActions.length) items.push(...botActions, "sep");
+    const imHistory = imHistoryMenuItem(c);
+    if (imHistory) items.push(imHistory, "sep");
     if ((!c?.botId || c.botRole === "thread") && S.convs.has(S.current) && canSeeChanges()) items.push({ id: "files", label: "文件", icon: "panel", detail: workspaceStats, onclick: () => void toggleWorkspace() });
     if (c?.cwd && !c.hidden && S.remote?.terminal?.allowed) {
       items.push({ id: "terminal", label: "打开终端", icon: "terminal", onclick: () => void openConversationTerminal(c.key, c.cwd) });

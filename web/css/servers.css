@@ -487,12 +487,14 @@ html.shell-stage-only .main {
   margin-left: 0;
 }
 
-/* 文件夹与 IM 分组行：设备名紧跟标题后面，不与右侧 + 按钮或渠道图标重叠 */
-.proj-row .conv-item.proj .srv-tag {
+/* 文件夹与 IM 条目行：设备名紧跟标题后面，不与右侧 + 按钮或渠道图标重叠 */
+.proj-row .conv-item.proj .srv-tag,
+.proj-row .conv-item.im-item .srv-tag {
   margin-left: 2px;
 }
 
-.proj-row .conv-item.proj .srv-tag ~ :is(.dot, .conv-spin) {
+.proj-row .conv-item.proj .srv-tag ~ :is(.dot, .conv-spin),
+.proj-row .conv-item.im-item .srv-tag ~ :is(.dot, .conv-spin) {
   margin-left: auto;
 }
 

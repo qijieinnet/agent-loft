@@ -391,6 +391,45 @@ button.list-item:hover {
   overflow-y: auto;
 }
 
+.menu.submenu.im-history-submenu {
+  width: min(296px, calc(100vw - 16px));
+  max-height: min(360px, calc(100dvh - 16px));
+}
+
+.submenu .submenu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.submenu .submenu-meta {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.submenu button.on {
+  font-weight: 500;
+}
+
+.submenu .check {
+  flex: none;
+  font-size: 12px;
+  color: var(--accent, var(--fg));
+}
+
+.submenu .im-history-more {
+  color: var(--fg-soft);
+  justify-content: center;
+}
+
+.submenu .im-history-hint {
+  color: var(--fg-faint);
+}
+
 .submenu .agent-icon {
   display: inline-grid;
   place-items: center;

@@ -10,6 +10,7 @@ import {
   buildLocalSummary,
   closeSide,
   convTitle,
+  imItems,
   marquee,
   openSide,
   projectDirs,
@@ -610,8 +611,9 @@ function renderLayout() {
     lastDown = { key, at: now };
   });
   ui.convList.addEventListener("contextmenu", (e) => {
-    // 顶层分组与项目目录支持右键调整顺序；触屏也可以通过长按触发。
+    // 顶层分组、项目目录与 IM 条目支持右键调整顺序；触屏也可以通过长按触发。
     const projDir = e.target.closest?.("[data-proj-dir]")?.dataset.projDir;
+    const imItem = e.target.closest?.("[data-im-item]")?.dataset.imItem;
     const dir = projDir ?? e.target.closest?.("[data-dir]")?.dataset.dir;
     const group = e.target.closest?.("[data-group]")?.dataset.group;
     if (projDir) {
@@ -619,6 +621,15 @@ function renderLayout() {
       const reset = projectDirs.length > 1 ? [{ label: "按最近活跃重排", onclick: () => resetSidebarGroupOrder("projects") }] : [];
       const items = moves.length && reset.length ? [...moves, "sep", ...reset] : [...moves, ...reset];
       if (projDir !== S.workspaceRoot) items.push(...(items.length ? ["sep"] : []), { label: "删除项目…", danger: true, onclick: () => deleteProject(projDir) });
+      if (!items.length) return;
+      e.preventDefault();
+      showMenu({ x: e.clientX, y: e.clientY }, items);
+      return;
+    }
+    if (imItem) {
+      const moves = sidebarMoveMenu(imItem, "im");
+      const reset = imItems.length > 1 ? [{ label: "按最近活跃重排", onclick: () => resetSidebarGroupOrder("im") }] : [];
+      const items = moves.length && reset.length ? [...moves, "sep", ...reset] : [...moves, ...reset];
       if (!items.length) return;
       e.preventDefault();
       showMenu({ x: e.clientX, y: e.clientY }, items);

@@ -49,8 +49,9 @@ export function showMenu(anchor, items) {
 const SUBMENU_LEAVE_MS = 200;
 
 /**
- * 带子菜单的一项：it.children 是 { label, leading?, onclick }。鼠标悬停展开，点击也能展开（触屏没有悬停）。
- * it.disabled 时只显示不能点。children 里的项点了之后关掉整个菜单。
+ * 带子菜单的一项：it.children 是 { label, leading?, sub?, checked?, disabled?, keepOpen?, title?, class?, onclick }。
+ * 可选 it.loadChildren(render) 用于在悬停/展开时异步补齐完整列表。鼠标悬停展开，点击也能展开（触屏没有悬停）。
+ * it.disabled 时只显示不能点。children 里的项点了之后默认关掉整个菜单（keepOpen: true 时保留菜单）。
  */
 export function submenuButton(it, attrs, ...content) {
   let timer = null;
@@ -64,32 +65,7 @@ export function submenuButton(it, attrs, ...content) {
       if (isOpen()) closeSubmenu();
     }, SUBMENU_LEAVE_MS);
   };
-  const open = () => {
-    cancelLeave();
-    if (isOpen()) return;
-    closeSubmenu();
-    const sub = h(
-      "div",
-      { class: "menu submenu", role: "menu", onpointerenter: cancelLeave, onpointerleave: (e) => e.pointerType === "mouse" && leaveSoon() },
-      it.children.map((c) =>
-        h(
-          "button",
-          {
-            role: "menuitem",
-            onclick: () => {
-              closeMenu();
-              c.onclick();
-            },
-          },
-          c.leading ?? null,
-          h("span", { class: "grow" }, c.label),
-        ),
-      ),
-    );
-    sub.trigger = button;
-    document.body.append(sub);
-    ui.submenu = sub;
-    button.setAttribute("aria-expanded", "true");
+  const placeSubmenu = (sub) => {
     const r = button.getBoundingClientRect();
     const w = sub.offsetWidth;
     const subH = sub.offsetHeight;
@@ -106,6 +82,64 @@ export function submenuButton(it, attrs, ...content) {
       // 手机上两边都放不下：放在这一项的下方（放不下就上方），不能盖住它，要留着点它收起
       sub.style.left = `${Math.max(8, Math.min(r.right - w, innerWidth - w - 8))}px`;
       sub.style.top = `${clampTop(r.bottom + subH + 12 <= innerHeight ? r.bottom + 4 : r.top - subH - 4)}px`;
+    }
+  };
+  const renderRows = (sub, list) => {
+    const rows = (list ?? []).map((c) =>
+      c === "sep"
+        ? h("div", { class: "sep" })
+        : h(
+            "button",
+            {
+              role: "menuitem",
+              class: [c.checked ? "on" : "", c.class ?? ""].join(" ").trim() || null,
+              disabled: c.disabled ? true : null,
+              title: c.title ?? null,
+              onclick: (e) => {
+                if (c.disabled) return;
+                if (c.keepOpen) {
+                  e.stopPropagation();
+                  c.onclick?.();
+                  return;
+                }
+                closeMenu();
+                c.onclick?.();
+              },
+            },
+            c.leading ?? null,
+            h("span", { class: "grow submenu-label" }, c.label),
+            c.sub ? h("span", { class: "submenu-meta" }, c.sub) : null,
+            c.checked ? h("span", { class: "check" }, "✓") : null,
+          ),
+    );
+    sub.replaceChildren(...rows);
+    placeSubmenu(sub);
+  };
+  const open = () => {
+    cancelLeave();
+    if (isOpen()) return;
+    closeSubmenu();
+    const sub = h(
+      "div",
+      {
+        class: ["menu submenu", it.submenuClass ?? ""].join(" ").trim(),
+        role: "menu",
+        onpointerenter: cancelLeave,
+        onpointerleave: (e) => e.pointerType === "mouse" && leaveSoon(),
+      },
+    );
+    sub.trigger = button;
+    document.body.append(sub);
+    ui.submenu = sub;
+    button.setAttribute("aria-expanded", "true");
+    const initial = typeof it.children === "function" ? it.children() : it.children;
+    renderRows(sub, initial);
+    if (typeof it.loadChildren === "function") {
+      const update = (nextItems) => {
+        if (ui.submenu !== sub || !sub.isConnected) return;
+        renderRows(sub, nextItems);
+      };
+      void it.loadChildren(update);
     }
   };
   const button = h(

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error 前端模块没有类型声明
-import { applySavedOrder, createFederation, latestLandingTargetOfSummary, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, pickBotEntryConvKey, pickChannelEntryTopicId, pickLatestFederatedTarget, reorderSavedIds } from "../web/lib/shell-federation.js";
+import { applySavedOrder, createFederation, latestLandingTargetOfSummary, mergeBotsAndChannels, mergePendingApprovals, mergeProjectDirs, mergeRecentConversations, mergeSearchResults, normalizeServerSummary, pickBotEntryConvKey, pickChannelEntryTopicId, pickImEntryConv, pickLatestFederatedTarget, reorderSavedIds } from "../web/lib/shell-federation.js";
 
 const home = { id: "home", name: "Mac mini", icon: "🖥️" };
 const nas = { id: "nas1", name: "NAS", icon: "🗄️" };
@@ -512,4 +512,23 @@ test("createFederation.refreshAll 对已打开但久未推送的 Guest 仍执行
   await fed.refreshAll();
   assert.equal(guestBootstrapCount, 1);
   assert.equal(fed.getState("nas1").summary.botChannels[0].busy, false);
+});
+
+test("pickImEntryConv 打开飞书/微信直开条目时按 已停留 > 待处理 > 运行中 > 最近活跃 选会话", () => {
+  const convs = [
+    { key: "feishu:b1:c1", activeAt: 300, busy: false },
+    { key: "feishu:b1:c2", activeAt: 200, busy: true },
+    { key: "feishu:b1:c3", activeAt: 100, busy: false },
+    { key: "feishu:b1:hidden", activeAt: 999, hidden: true },
+  ];
+  // 1) 无待处理时优先运行中
+  assert.equal(pickImEntryConv(convs)?.key, "feishu:b1:c2");
+  // 2) 有待处理时优先待处理
+  assert.equal(pickImEntryConv(convs, { askKeys: new Set(["feishu:b1:c3"]) })?.key, "feishu:b1:c3");
+  // 3) 已停留在该 IM 条目下某条历史会话时保持不动
+  assert.equal(pickImEntryConv(convs, { askKeys: new Set(["feishu:b1:c3"]), currentKey: "feishu:b1:c1" })?.key, "feishu:b1:c1");
+  // 4) 均空闲且无待处理时取最近活跃（忽略 hidden）
+  assert.equal(pickImEntryConv([convs[0], convs[2], convs[3]])?.key, "feishu:b1:c1");
+  // 5) 空列表返回 null
+  assert.equal(pickImEntryConv([]), null);
 });
