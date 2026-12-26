@@ -1,6 +1,6 @@
 // 通用会话窗口/话题管理组件：
-//   - PC 端（>= 769px）：单行精简融入顶栏，无多余文字备注，+ 与历史按钮沿用站内原生 icon-btn 风格；
-//   - 移动端（<= 768px）：点按单行标题，在底部列表切换或新建窗口。
+//   - 仅单个主会话/主频道时隐藏顶栏标签栏与移动端副标，多会话入口收敛至右上角「更多」；
+//   - 存在多个进行中会话时：PC 端（>= 769px）单行融合进顶栏，移动端（<= 768px）点按标题在底部列表切换。
 import { fill, h, icon, toast } from "../lib/dom.js";
 import { closeMenu, placePopover, showMenu, showPopover } from "../lib/overlay.js";
 
@@ -16,7 +16,7 @@ export function createSessionTabs() {
   const pinned = h("div", { class: "session-pinned" });
   const track = h("div", { class: "session-track" });
   const actions = h("div", { class: "session-actions" });
-  const el = h("nav", { class: "session-tabs", "aria-label": "会话窗口" }, pinned, track, actions);
+  const el = h("nav", { class: "session-tabs", "aria-label": "会话窗口", hidden: true }, pinned, track, actions);
 
   const mobileTrigger = h("button", {
     class: "session-mobile-trigger",
@@ -26,10 +26,12 @@ export function createSessionTabs() {
     onclick: () => openSheet(),
   });
 
+  const mobileMedia = typeof matchMedia === "function" ? matchMedia("(max-width: 768px)") : null;
   let lastClick;
   let signature;
   let options;
   let sheet;
+  let historySheet;
 
   const syncFade = () => {
     const max = track.scrollWidth - track.clientWidth;
@@ -159,6 +161,69 @@ export function createSessionTabs() {
     }
   }
 
+  function closeHistorySheet() {
+    if (!historySheet) return;
+    document.removeEventListener("keydown", historySheet.onKey);
+    historySheet.overlay.remove();
+    historySheet = null;
+  }
+
+  async function openHistorySheet() {
+    if (!options?.loadHistory) return;
+    closeSheet();
+    if (historySheet) return closeHistorySheet();
+    const body = h("div", { class: "session-sheet-body" }, h("div", { class: "session-sheet-empty" }, "正在加载…"));
+    const onKey = (e) => { if (e.key === "Escape") closeHistorySheet(); };
+    const overlay = h("div", {
+      class: "overlay session-sheet-overlay",
+      onclick: (e) => { if (e.target === overlay) closeHistorySheet(); },
+    }, h("div", { class: "modal session-sheet session-history-sheet", role: "dialog", "aria-label": "已归档" + options.noun },
+      h("div", { class: "modal-head" },
+        h("h3", {}, "已归档" + options.noun),
+        h("button", { type: "button", class: "icon-btn", "aria-label": "关闭", onclick: closeHistorySheet }, icon("x")),
+      ),
+      body,
+    ));
+    const current = { overlay, body, onKey };
+    historySheet = current;
+    document.addEventListener("keydown", onKey);
+    document.body.append(overlay);
+    try {
+      const list = await options.loadHistory();
+      if (historySheet !== current || !overlay.isConnected) return;
+      fill(body, list.length
+        ? h("div", { class: "session-sheet-history-list" }, list.map((entry) => h("div", { class: "session-sheet-row" },
+            h("button", {
+              type: "button",
+              class: "session-sheet-pick",
+              title: `恢复 ${entry.title}`,
+              onclick: () => { closeHistorySheet(); entry.onRestore(); },
+            },
+              sessionStatus(entry),
+              h("span", { class: "session-sheet-title" }, entry.title),
+              entry.branch && h("span", { class: "session-branch", title: entry.branch }, icon("fork")),
+            ),
+            entry.canDelete !== false && entry.onDelete && h("button", {
+              type: "button",
+              class: "icon-btn session-sheet-del",
+              "aria-label": `删除 ${entry.title}`,
+              onclick: () => { closeHistorySheet(); entry.onDelete(); },
+            }, icon("trash")),
+          )))
+        : h("div", { class: "session-sheet-empty" }, "暂无已归档" + options.noun));
+    } catch (err) {
+      if (historySheet === current) { closeHistorySheet(); toast(err.message); }
+    }
+  }
+
+  async function openHistory(anchor) {
+    if (!options) return;
+    if (mobileMedia?.matches || !anchor?.isConnected) {
+      if (options.loadHistory) return openHistorySheet();
+    }
+    return openHistoryPopover(anchor);
+  }
+
   // ---------- 移动端底部窗口切换面板 ----------
 
   function closeSheet() {
@@ -278,6 +343,7 @@ export function createSessionTabs() {
 
   function openSheet() {
     if (!options) return;
+    closeHistorySheet();
     if (sheet) return closeSheet();
     const body = h("div", { class: "session-sheet-body" });
     const onKey = (e) => { if (e.key === "Escape") closeSheet(); };
@@ -351,32 +417,33 @@ export function createSessionTabs() {
     if (sig === signature) return;
     signature = sig;
 
+    const multi = tabs.length > 1;
+    el.hidden = !multi;
+
     const prevTrack = track.scrollLeft;
-    // 只有单个固定主会话时不在 PC 顶栏重复显示“主会话”，避免与标题叠字
-    const showPinned = tabs.length > 1;
-    fill(pinned, showPinned ? tabs.filter((t) => t.fixed).map(item) : []);
-    fill(track, tabs.filter((t) => !t.fixed).map(item));
+    fill(pinned, multi ? tabs.filter((t) => t.fixed).map(item) : []);
+    fill(track, multi ? tabs.filter((t) => !t.fixed).map(item) : []);
     track.scrollLeft = prevTrack;
 
     fill(actions,
-      h("button", {
+      multi && h("button", {
         class: "icon-btn session-add", type: "button",
         title: hasMenu ? `${addTitle}（右键更多选项）` : addTitle,
         "aria-label": addTitle,
         onclick: () => options.onCreate(),
         oncontextmenu: openCreateMenu && ((e) => { e.preventDefault(); openCreateMenu(e.currentTarget); }),
       }, icon("plus")),
-      showHistory && h("button", {
+      multi && showHistory && h("button", {
         class: "icon-btn session-history", type: "button",
         title: "已归档" + options.noun, "aria-label": "已归档" + options.noun,
         "aria-haspopup": "true", onclick: (e) => void openHistoryPopover(e.currentTarget),
       }, icon("clock")),
     );
 
-    // 底部列表也是移动端新建入口，只有主会话时仍需显示。
+    // 只有多个会话同时进行时才在移动端标题后展示切换入口；单会话时收敛至右上角「更多」。
     const current = tabs.find((t) => t.id === activeId) ?? tabs[0];
-    mobileTrigger.hidden = !current;
-    if (current) {
+    mobileTrigger.hidden = !multi || !current;
+    if (multi && current) {
       const others = tabs.filter((t) => t.id !== current.id);
       const otherState = others.some((t) => t.pending) ? "ask"
         : others.some((t) => t.busy) ? "busy"
@@ -393,11 +460,11 @@ export function createSessionTabs() {
     if (sheet) renderSheetContent();
 
     requestAnimationFrame(() => {
-      if (!el.isConnected) return;
+      if (!el.isConnected || el.hidden) return;
       if (changed) track.querySelector(".selected")?.scrollIntoView({ block: "nearest", inline: "nearest" });
       syncFade();
     });
   }
 
-  return { el, mobileTrigger, update };
+  return { el, mobileTrigger, update, openHistory };
 }

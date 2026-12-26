@@ -4,7 +4,7 @@ import path from "node:path";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
 
 export type SidebarNavItem = { id: string; visible: boolean };
-const NAV_IDS = ["search", "tasks", "library", "memos", "remote", "settings"];
+const NAV_IDS = ["new", "search", "tasks", "library", "memos", "remote", "settings"];
 export type MemoSourcePrefs = { stars: string[]; recent: string[] };
 type Prefs = { taskTimeZone?: string; dirOrder?: string[]; botItemOrder?: string[]; sidebarNav?: SidebarNavItem[]; expertOrder?: string[]; memoPrefs?: Record<string, MemoSourcePrefs> };
 
@@ -81,7 +81,7 @@ export function setBotItemOrder(userId: string, order: string[]): string[] {
   return botItemOrder;
 }
 
-/** 新菜单接在最后；未配置过的菜单沿用默认显示方式。 */
+/** 新菜单接在最后；老配置首次引入「新建」时默认置顶，未配置过的菜单沿用默认显示方式。 */
 function cleanSidebarNav(value: unknown): SidebarNavItem[] {
   const items: SidebarNavItem[] = [];
   const seen = new Set<string>();
@@ -95,6 +95,10 @@ function cleanSidebarNav(value: unknown): SidebarNavItem[] {
     if (!item || typeof item !== "object" || !NAV_IDS.includes(item.id) || seen.has(item.id)) continue;
     seen.add(item.id);
     items.push({ id: item.id, visible: item.visible !== false });
+  }
+  if (!seen.has("new")) {
+    seen.add("new");
+    items.unshift({ id: "new", visible: true });
   }
   for (const id of NAV_IDS) if (!seen.has(id)) items.push({ id, visible: true });
   return items;

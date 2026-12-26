@@ -103,12 +103,8 @@ test("扫码连接微信、在设置里切换专家、收发消息、断开", as
   let settingsVisit = 0;
   const openSettings = async () => {
     await page.goto(`${base}/?settingsVisit=${++settingsVisit}#new`);
-    await page.locator(".side-top .new-chat").waitFor({ timeout: 8000 });
-    // 跟随页面实际加载的版本目录，避免另建一套 state 和事件监听器。
-    await page.evaluate(async () => {
-      const entry = document.querySelector('script[type="module"][src]').src;
-      await (await import(new URL("views/layout.js", entry).href)).openSettings("bindings/weixin");
-    });
+    await page.locator('.sidebar-nav [data-nav="settings"]').click({ timeout: 8000 });
+    await page.locator('.settings-nav-link[data-page="weixin"]').click({ timeout: 8000 });
     await page.locator(".settings-page").waitFor({ timeout: 8000 }).catch(async (err) => {
       throw new Error(`${err.message}\n页面：${await page.locator("#app").innerText()}`);
     });
@@ -179,30 +175,49 @@ test("扫码连接微信、在设置里切换专家、收发消息、断开", as
   inbox.push({ message_id: "5", from_user_id: "me@im.wechat", message_type: 1, context_token: "c5", item_list: [{ type: 1, text_item: { text: "/new" } }] });
   await wait(() => sends().length > secondNew, "第二条新会话");
 
-  await page.goto(base);
-  const wxHeader = page.locator('.proj-row[data-group^="weixin:"] .conv-item.proj');
+  await page.goto(`${base}/#new`);
+  const wxHeader = page.locator(".im-group-row .conv-item.proj");
   await wxHeader.waitFor({ timeout: 8000 });
   if (await wxHeader.getAttribute("aria-expanded") === "true") await wxHeader.click();
   assert.equal(await wxHeader.getAttribute("aria-expanded"), "false");
   await wxHeader.click();
-  const row = page.locator('.conv-item[data-key^="weixin:"]');
-  await wait(async () => await row.count() === 3, "同一微信分组包含三条会话");
-  assert.equal(await page.locator('.proj-row[data-group^="weixin:"]').count(), 1);
-  const keys = await row.evaluateAll((rows) => rows.map((el) => el.dataset.key));
-  assert.equal(new Set(keys).size, 3);
-  assert.equal((await row.first().locator(".title").innerText()).trim(), "微信");
+  // IM 侧栏按账号显示单个入口，具体会话从顶栏历史菜单选择。
+  const entry = page.locator('[data-im-item^="weixin:"] .im-item');
+  await entry.waitFor({ timeout: 8000 });
+  assert.equal(await entry.count(), 1);
+  assert.equal((await entry.locator(".title").innerText()).trim(), "微信");
+  const history = page.locator(".im-history-submenu .im-history-item");
+  const openHistory = async (count) => {
+    await page.locator(".top-more").click();
+    const response = page.waitForResponse(r => r.url().includes("/api/conversations/page?scope=weixin"));
+    await page.locator(".top-menu").getByText("历史会话", { exact: true }).click();
+    const keys = (await (await response).json()).conversations.map(c => c.key);
+    assert.equal(new Set(keys).size, count);
+    await wait(async () => await history.count() === count, "微信历史会话数量为 " + count);
+    return keys;
+  };
+  const firstKey = await entry.getAttribute("data-key");
+  await entry.click();
+  const keys = await openHistory(3);
+  assert.equal(firstKey, keys[0]);
+  await page.keyboard.press("Escape");
+  await page.locator('.sidebar-nav [data-nav="new"]').click();
   inbox.push({ message_id: "6", from_user_id: "me@im.wechat", message_type: 1, context_token: "c6", item_list: [{ type: 1, text_item: { text: "/new" } }] });
-  await wait(async () => await row.count() === 4, "微信中新建会话实时出现在 Web，不必刷新");
-  await row.last().click();
-  await page.waitForTimeout(500);
-  assert.equal(decodeURIComponent(new URL(page.url()).hash.slice(1)), keys.at(-1), "旧微信会话可以单独打开");
+  const activeKey = await wait(async () => {
+    const key = await entry.getAttribute("data-key");
+    return key && !keys.includes(key) && key;
+  }, "微信中新建会话实时出现在 Web，不必刷新");
+  await entry.click();
+  assert.equal((await openHistory(4))[0], activeKey);
+  await history.last().click();
+  await page.waitForURL(url => decodeURIComponent(url.hash.slice(1)) === keys.at(-1));
   const invalidCd = await ctx.request.post(`${base}/api/conversations/${encodeURIComponent(keys.at(-1))}/action`, { data: { action: "cd", value: "/nonexistent-weixin-directory" } });
   assert.equal((await invalidCd.json()).info.key, keys.at(-1), "无效操作不会跳到另一条会话");
-  const activeKey = await row.first().getAttribute("data-key");
   const fromWeb = await ctx.request.post(`${base}/api/conversations/${encodeURIComponent(activeKey)}/action`, { data: { action: "new" } });
   assert.ok(fromWeb.ok());
   assert.notEqual((await fromWeb.json()).info.key, activeKey, "Web 新建返回新记录，供页面切换");
-  await wait(async () => await row.count() === 5, "Web 新建也保留原记录");
+  const latestKeys = await openHistory(5);
+  assert.ok([...keys, activeKey].every(key => latestKeys.includes(key)), "Web 新建也保留原记录");
 
   await openSettings();
   await page.getByRole("button", { name: "断开" }).click();

@@ -16,7 +16,7 @@ const vendor = {
   "/vendor/xterm-fit.js": "node_modules/@xterm/addon-fit/lib/addon-fit.mjs",
   "/vendor/xterm.css": "node_modules/@xterm/xterm/css/xterm.css",
 };
-const defaults = ["search", "tasks", "library", "memos", "remote", "settings"].map((id) => ({ id, visible: true }));
+const defaults = ["new", "search", "tasks", "library", "memos", "remote", "settings"].map((id) => ({ id, visible: true }));
 
 async function fixture(t, { mobile = false, colorScheme = "light", feishu = false, projects = false, order = null, recentConvs = null, quotas = [], bootstrap = {} } = {}) {
   const browser = await chromium.launch({
@@ -369,7 +369,7 @@ for (const colorScheme of ["light", "dark"]) {
     }, busy.cwd);
     assert.equal(await header.locator(".conv-spin").count(), 0, "展开后状态回到会话行");
     await header.tap();
-    await page.locator(".side-top").tap({ position: { x: 1, y: 1 } });
+    await page.locator(".sidebar-nav").tap({ position: { x: 1, y: 1 } });
     await checkLayout(".conv-spin");
     await page.evaluate(() => {
       S.pending.set("busy-ask", { id: "busy-ask", convKey: "web:busy", settled: false });
@@ -555,7 +555,7 @@ test("侧栏手势：左边缘右滑跟手展开，左滑收起，短滑回弹�
   await page.waitForFunction(() => ui.sidebar.getBoundingClientRect().left === 0);
 
   // 从新建按钮上左滑，不能误触新建会话。
-  const button = await page.locator(".side-top .new-chat").boundingBox();
+  const button = await page.locator(".sidebar-nav [data-nav=new]").boundingBox();
   const y = button.y + button.height / 2;
   await touch.start(200, y);
   await touch.move(90, y);
@@ -576,7 +576,7 @@ test("侧栏手势：左边缘右滑跟手展开，左滑收起，短滑回弹�
 test("侧栏手势：新建对话页仅在更多设置展开时拦截左边缘右滑", async (t) => {
   const { page } = await fixture(t, { mobile: true, feishu: true, bootstrap: { user: { id: "u1", role: "admin", files: true } } });
   await page.route("**/api/dirs/git?*", route => route.fulfill({ json: { repoRoot: "/workspace", branch: "main", branches: ["main"] } }));
-  await page.locator(".side-top .new-chat").tap();
+  await page.locator(".sidebar-nav [data-nav=new]").tap();
   await page.waitForFunction(() => ui.sidebar.getBoundingClientRect().right <= 0);
   const touch = await touchInput(page);
   const swipe = async () => {
@@ -677,7 +677,7 @@ for (const mobile of [false, true]) {
       S.draftAgent = "claude";
       S.draftCwd = "/workspace/stale";
     });
-    await page.locator(".side-top .new-chat").click();
+    await page.locator(".sidebar-nav [data-nav=new]").click();
     const selection = () => page.evaluate(() => [S.current, S.draftExpert, S.draftAgent, S.draftCwd, location.hash]);
     assert.deepEqual(await selection(), [null, "e_helper", "codex", "/workspace/recent", "#new"]);
     assert.equal(await page.locator(".hero-dir").textContent(), "recent");
@@ -762,7 +762,7 @@ for (const mobile of [false, true]) {
       branch = body.branch;
       return route.fulfill({ json: { ok: true } });
     });
-    await page.locator(".side-top .new-chat").click();
+    await page.locator(".sidebar-nav [data-nav=new]").click();
     const pick = dir => page.evaluate(async dir => (await import("/views/conv-actions.js")).setDraftDirectory(dir), dir);
     const more = page.locator(".ctx-bar").getByRole("button", { name: "更多设置" });
     await pick("/workspace/repo");
@@ -832,16 +832,16 @@ test("顶部新建：旧会话沿用内置专家，不可用专家回退；没�
     S.convs.clear();
     S.convs.set("web:legacy", { key: "web:legacy", agent: "codex", cwd: "/workspace/legacy", activeAt: 1 });
   });
-  await page.locator(".side-top .new-chat").click();
+  await page.locator(".sidebar-nav [data-nav=new]").click();
   assert.deepEqual(await page.evaluate(() => [S.draftExpert, S.draftAgent, S.draftCwd]), ["codex", "codex", "/workspace/legacy"]);
   await page.evaluate(() => {
     S.convs.get("web:legacy").expert = { id: "deleted-expert" };
   });
-  await page.locator(".side-top .new-chat").click();
+  await page.locator(".sidebar-nav [data-nav=new]").click();
   assert.deepEqual(await page.evaluate(() => [S.draftExpert, S.draftCwd]), ["claude", "/workspace/legacy"]);
 
   const empty = await fixture(t, { feishu: true, bootstrap: { conversations: [] } });
-  await empty.page.locator(".side-top .new-chat").click();
+  await empty.page.locator(".sidebar-nav [data-nav=new]").click();
   await empty.page.reload();
   await empty.page.waitForFunction(() => window.booted);
   assert.deepEqual(await empty.page.evaluate(() => [S.current, S.draftExpert, S.draftCwd, location.hash]), [null, "claude", null, "#new"]);
@@ -1284,7 +1284,7 @@ for (const mobile of [false, true]) {
       await dialog.getByRole("checkbox", { name: "设置", exact: true }).uncheck();
       const grip = dialog.getByRole("button", { name: "调整资料库顺序", exact: true });
       const from = await grip.boundingBox();
-      const target = await dialog.locator('[data-nav="search"]').boundingBox();
+      const target = await dialog.locator('[data-nav="new"]').boundingBox();
       if (mobile) {
         const cdp = await page.context().newCDPSession(page);
         await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: from.x + from.width / 2, y: from.y + from.height / 2 }] });
@@ -1300,12 +1300,12 @@ for (const mobile of [false, true]) {
       await page.screenshot({ path: `/tmp/agent-loft-sidebar-editor-${mobile ? "mobile" : "desktop"}-${colorScheme}.png` });
       await dialog.getByRole("button", { name: "完成", exact: true }).click();
       await dialog.waitFor({ state: "detached" });
-      assert.deepEqual(getSaved().filter((it) => it.visible).map((it) => it.id), ["library", "search", "memos"]);
-      assert.deepEqual(await page.locator(".sidebar-nav [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["library", "search", "memos"]);
+      assert.deepEqual(getSaved().filter((it) => it.visible).map((it) => it.id), ["library", "new", "search", "memos"]);
+      assert.deepEqual(await page.locator(".sidebar-nav [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["library", "new", "search", "memos"]);
       await page.reload();
       await page.waitForFunction(() => window.booted);
       if (mobile) await page.locator(".topbar .menu-btn").click();
-      assert.deepEqual(await page.locator(".sidebar-nav [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["library", "search", "memos"]);
+      assert.deepEqual(await page.locator(".sidebar-nav [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["library", "new", "search", "memos"]);
       await page.evaluate(() => { S.view = "remote"; S.remoteLive.terminals = 1; window.renderSidebar(); });
       assert.equal(await page.locator("#sidebar-more").evaluate((el) => el.classList.contains("active") && el.classList.contains("live")), true);
       if (mobile) await page.locator("#sidebar-more").tap();
@@ -1334,8 +1334,8 @@ test("编辑：取消不保存；保存失败保留编辑；支持键盘排序�
   assert.equal(await page.locator('.sidebar-nav [data-nav="search"]').isVisible(), true);
   await openEditor(page);
   dialog = page.getByRole("dialog", { name: "编辑侧边栏", exact: true });
-  await dialog.getByRole("button", { name: "调整定时任务顺序", exact: true }).press("ArrowUp");
-  assert.equal(await dialog.locator(".sidebar-edit-row").first().getAttribute("data-nav"), "tasks");
+  await dialog.getByRole("button", { name: "调整搜索顺序", exact: true }).press("ArrowUp");
+  assert.equal(await dialog.locator(".sidebar-edit-row").first().getAttribute("data-nav"), "search");
   for (const checkbox of await dialog.getByRole("checkbox").all()) await checkbox.uncheck();
   failSave();
   await dialog.getByRole("button", { name: "完成", exact: true }).click();
@@ -1348,10 +1348,9 @@ test("编辑：取消不保存；保存失败保留编辑；支持键盘排序�
   await dialog.getByRole("button", { name: "完成", exact: true }).click();
   await dialog.waitFor({ state: "detached" });
   assert.equal(await page.locator(".sidebar-nav [data-nav]").count(), 0);
-  assert.equal(await page.locator(".side-top .new-chat").isVisible(), true);
   await page.locator("#sidebar-more").focus();
   await page.keyboard.press("ArrowDown");
-  assert.deepEqual(await page.locator(".side-more-menu [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["tasks", "search", "library", "memos", "remote", "settings"]);
+  assert.deepEqual(await page.locator(".side-more-menu [data-nav]").evaluateAll((els) => els.map((el) => el.dataset.nav)), ["search", "new", "tasks", "library", "memos", "remote", "settings"]);
 });
 
 for (const mobile of [false, true]) {
@@ -2080,21 +2079,22 @@ test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可
   await page.locator(".modal h3", { hasText: "重命名会话" }).waitFor();
 });
 
-async function openSingleSessionSheet(page, mainTitle) {
+async function checkSingleSessionHidden(page) {
   assert.equal(await page.locator(".session-mobile-add").count(), 0);
-  const trigger = page.locator(".session-mobile-trigger");
-  await trigger.getByText(mainTitle, { exact: true }).waitFor();
+  assert.equal(await page.locator(".session-mobile-trigger").isVisible(), false, "单会话时移动端不应显示会话副标");
+  assert.equal(await page.locator(".topbar .session-tabs").isVisible(), false, "单会话时桌面端不应显示多会话标签栏");
   const widths = await page.locator(".top-actions :is(.conv-expert-icon, .top-more)").evaluateAll(
     buttons => buttons.map(button => button.offsetWidth));
   assert.deepEqual(widths, [44, 44]);
+}
+
+async function openMultiSessionSheet(page) {
   // 点在主名称上方、44px 热区内，验证整行标题都能唤出面板。
   const name = await page.locator(".top-title .conv-name").boundingBox();
   await page.touchscreen.tap(name.x + name.width / 2, name.y + name.height / 2 - 20);
   const sheet = page.locator(".session-sheet");
   await sheet.waitFor();
-  assert.deepEqual(await sheet.locator(".session-sheet-title").allTextContents(), [mainTitle]);
-  assert.equal(await sheet.locator(".session-sheet-history-toggle").count(), 0);
-  return { trigger, sheet };
+  return sheet;
 }
 
 async function checkLongSessionTitle(page) {
@@ -2153,13 +2153,15 @@ for (const mobile of [false, true]) {
     });
     const bar = page.locator(".session-tabs");
     if (mobile) {
-      const { trigger, sheet } = await openSingleSessionSheet(page, "主会话");
-      const create = sheet.locator(".session-sheet-chip", { hasText: "新建窗口" });
-      await create.tap();
+      await checkSingleSessionHidden(page);
+      await page.locator(".top-more").click();
+      await page.locator(".top-menu").getByRole("button", { name: "新建并行窗口", exact: true }).click();
+      const trigger = page.locator(".session-mobile-trigger");
       await trigger.getByText("新窗口").waitFor();
       assert.ok(await page.evaluate(() => document.activeElement === ui.input));
       assert.equal(await page.locator(".bot-conv-item.active").count(), 1);
-      await trigger.tap();
+      const sheet = await openMultiSessionSheet(page);
+      const create = sheet.locator(".session-sheet-chip", { hasText: "新建窗口" });
       await create.tap();
       await page.waitForFunction(() => S.current === "web:bot-th-new-2");
       await trigger.tap();
@@ -2183,6 +2185,15 @@ for (const mobile of [false, true]) {
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "删除窗口", exact: true }).click();
       await page.locator(".confirm-dialog .danger-fill").click();
+      await trigger.getByText("新窗口").waitFor();
+      await trigger.tap();
+      await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
+      await page.getByRole("button", { name: "归档关闭", exact: true }).click();
+      // 最后一个并行窗口归档后，回到仅主会话，副标自动隐藏；从「更多」可恢复
+      await trigger.waitFor({ state: "hidden" });
+      await page.locator(".top-more").click();
+      await page.locator(".top-menu").getByRole("button", { name: "已归档窗口" }).click();
+      await page.locator(".session-history-sheet").getByText("新窗口").click();
       await trigger.getByText("新窗口").waitFor();
       await trigger.tap();
       await sheet.locator(".session-sheet-pick").getByText("主会话").click();
@@ -2240,16 +2251,17 @@ test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步
     (await import("/views/topbar.js")).renderTopbar();
   });
   const bar = page.locator(".session-tabs");
-  assert.equal(await bar.locator(".session-pinned .session-select").count(), 1);
+  assert.equal(await bar.isVisible(), false, "只有主会话时桌面端顶栏不显示多会话标签栏");
+  await page.locator(".top-more").click();
+  await page.locator(".top-menu").getByRole("button", { name: "新建隔离分支窗口", exact: true }).click();
+  await bar.waitFor({ state: "visible" });
   assert.deepEqual(
     await bar.locator(".session-pinned .session-select").allTextContents(),
     ["主会话"],
     "共享 Bot 已全面改为纯各自私聊，顶栏不再展示「共享」标签",
   );
-  await bar.locator(".session-add").click({ button: "right" });
-  await page.getByText("新建隔离分支窗口（Worktree）", { exact: true }).click();
   await bar.locator(".selected .session-branch[title='aloft/wt-test']").waitFor();
-  await bar.getByText("共享", { exact: true }).click();
+  await bar.getByText("主会话", { exact: true }).click();
   await page.evaluate((convKey) => {
     S.pending.set("p1", { id: "p1", convKey, spec: { kind: "approval", title: "执行" } });
     window.renderSidebar();
@@ -2303,13 +2315,15 @@ for (const mobile of [false, true]) {
     await timeline.getByText("消息 main", { exact: true }).waitFor();
     await input.fill("主频道草稿");
     if (mobile) {
-      const { trigger, sheet } = await openSingleSessionSheet(page, "主频道");
-      await sheet.locator(".session-sheet-chip", { hasText: "并行话题" }).tap();
+      await checkSingleSessionHidden(page);
+      await page.locator(".top-more").click();
+      await page.locator(".top-menu").getByRole("button", { name: "新建并行话题", exact: true }).click();
+      const trigger = page.locator(".session-mobile-trigger");
       await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
       assert.equal(await input.inputValue(), "");
       await page.waitForFunction(() => document.activeElement.matches(".ch-composer-wrap textarea"));
       await input.fill("并行草稿");
-      await trigger.tap();
+      const sheet = await openMultiSessionSheet(page);
       await sheet.locator(".session-sheet-pick").getByText("主频道", { exact: true }).click();
       await timeline.getByText("消息 main", { exact: true }).waitFor();
       assert.equal(await input.inputValue(), "主频道草稿");
@@ -2328,9 +2342,11 @@ for (const mobile of [false, true]) {
       await trigger.tap();
       await sheet.locator(".session-sheet-row.selected .session-sheet-more").tap();
       await page.getByRole("button", { name: "归档关闭", exact: true }).click();
-      await trigger.tap();
-      await sheet.locator(".session-sheet-history-toggle").tap();
-      await sheet.locator(".session-sheet-history-list").getByText(renamed, { exact: true }).click();
+      // 最后一个并行话题归档后，回到仅主频道，副标隐藏，从「更多」的「已归档话题」恢复
+      await trigger.waitFor({ state: "hidden" });
+      await page.locator(".top-more").click();
+      await page.locator(".top-menu").getByRole("button", { name: "已归档话题" }).click();
+      await page.locator(".session-history-sheet").getByText(renamed, { exact: true }).click();
       await page.waitForURL("**/#channel/ch_123/topic_abc");
       await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
       assert.equal(await input.inputValue(), "并行草稿");
@@ -2374,8 +2390,11 @@ for (const mobile of [false, true]) {
     }
     const bar = page.locator(".topbar .session-tabs");
     const main = bar.getByText("主频道", { exact: true });
+    assert.equal(await bar.isVisible(), false, "只有主频道时桌面端不应显示多会话标签栏");
+    await page.locator(".top-more").click();
+    await page.locator(".top-menu").getByRole("button", { name: "新建并行话题", exact: true }).click();
+    await bar.waitFor({ state: "visible" });
     assert.ok((await timeline.locator(".ch-msg-user").boundingBox()).y >= await bar.evaluate(e => e.getBoundingClientRect().bottom));
-    await bar.locator(".session-add").click();
     await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
     assert.equal(await input.inputValue(), "");
     await page.waitForFunction(() => document.activeElement.matches(".ch-composer-wrap textarea"));
@@ -2391,8 +2410,12 @@ for (const mobile of [false, true]) {
     await page.getByLabel("话题标题").press("Enter");
     await bar.getByText("验证发布", { exact: true }).waitFor();
     await bar.locator(".session-close").click();
-    await bar.locator(".session-history").click();
+    // 最后一个并行话题归档后，回到仅主频道，多会话标签栏隐藏，从「更多」的「已归档话题」恢复
+    await bar.waitFor({ state: "hidden" });
+    await page.locator(".top-more").click();
+    await page.locator(".top-menu").getByRole("button", { name: "已归档话题" }).click();
     await page.getByTitle("恢复 验证发布").click();
+    await bar.waitFor({ state: "visible" });
     await page.waitForURL("**/#channel/ch_123/topic_abc");
     await timeline.getByText("消息 topic_abc", { exact: true }).waitFor();
     assert.equal(await input.inputValue(), "并行草稿");

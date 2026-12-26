@@ -6,6 +6,7 @@
   min-width: 0;
 }
 
+.session-tabs[hidden],
 .session-mobile-trigger {
   display: none;
 }
@@ -94,24 +95,24 @@
 .session-history-row > button + button:hover { color: var(--danger); }
 .session-rename input { margin: 0; padding: 6px 8px; font-size: 14px; }
 
-/* ---------- PC 端：单行极简融合 ---------- */
+/* ---------- PC 端：单行极简融合（仅多会话进行中时显现） ---------- */
 @media (min-width: 769px) {
-  .topbar:has(> .session-tabs) {
+  .topbar:has(> .session-tabs:not([hidden])) {
     flex-wrap: nowrap;
     gap: 6px;
   }
-  .topbar:has(> .session-tabs) .conv-expert-icon {
+  .topbar:has(> .session-tabs:not([hidden])) .conv-expert-icon {
     order: -2;
   }
-  .topbar:has(> .session-tabs) .top-title {
+  .topbar:has(> .session-tabs:not([hidden])) .top-title {
     order: -1;
     flex: 0 0 auto;
     max-width: 180px;
   }
-  .topbar:has(> .session-tabs) .top-actions > :not(.conv-expert-icon) {
+  .topbar:has(> .session-tabs:not([hidden])) .top-actions > :not(.conv-expert-icon) {
     order: 1;
   }
-  .topbar > .session-tabs {
+  .topbar > .session-tabs:not([hidden]) {
     order: 0;
     flex: 1 1 auto;
     min-width: 0;

@@ -756,9 +756,9 @@ button.conv-group:hover {
   color: var(--fg);
 }
 
-/* 项目列表上方的菜单；「新建」固定，其余可配置显示和顺序。 */
+/* 项目列表上方的菜单；全部支持通过「编辑侧边栏」配置显示和顺序。 */
 .sidebar-nav {
-  padding: 4px 10px 8px;
+  padding: 10px 10px 8px;
   flex-shrink: 0;
 }
 

@@ -12,7 +12,7 @@ import { draftIndicator } from "./drafts.js";
 import { expertIcon } from "./experts.js";
 import { discardConversationDraft } from "./composer.js";
 import { pickBotEntryConvKey } from "../lib/shell-federation.js";
-import { createSessionTabs, sessionStatus } from "./session-tabs.js";
+import { createSessionTabs } from "./session-tabs.js";
 import { openConversation } from "./messages.js";
 import { closeSide, scheduleSidebar } from "./sidebar.js";
 import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
@@ -422,32 +422,6 @@ async function removeThread(bot, thread) {
   if (confirmed) await changeThread(bot, "DELETE", thread.key);
 }
 
-async function showThreadHistory(bot, anchor) {
-  if (ui.menu?.anchor === anchor) return closeMenu();
-  const pop = showPopover(anchor, { place: "below" });
-  pop.classList.add("session-history-pop");
-  fill(pop, h("div", { class: "pop-head" }, "正在加载…"));
-  placePopover(pop, anchor);
-  try {
-    const { threads } = await api(threadsPath(bot) + "?archived=1");
-    if (!pop.isConnected) return;
-    fill(pop, h("div", { class: "pop-head" }, threads.length ? "已归档" : "暂无历史窗口"),
-      threads.reverse().map((t) => h("div", { class: "session-history-row" },
-        h("button", { title: `恢复 ${t.title}`, onclick: () => {
-          closeMenu();
-          void changeThread(bot, "PATCH", t.key, { archived: false });
-        } }, sessionStatus(t), h("span", { class: "session-label" }, t.title), t.worktree && icon("fork")),
-        h("button", { title: "删除窗口", "aria-label": `删除 ${t.title}`, onclick: () => {
-          closeMenu();
-          void removeThread(bot, t);
-        } }, icon("trash")),
-      )));
-    placePopover(pop, anchor);
-  } catch (err) {
-    if (pop.isConnected) { closeMenu(); toast(err.message); }
-  }
-}
-
 /** 顶栏与侧栏共用实时会话/审批快照，后台窗口不必重新请求 Bot 详情。 */
 export function botSessionTabs() {
   const c = !S.view && S.convs.get(S.current);
@@ -489,7 +463,6 @@ export function botSessionTabs() {
     onRename: (key, title) => changeThread(bot, "PATCH", key, { title }),
     onDelete: (key) => removeThread(bot, S.convs.get(key) ?? bot.threads.find((t) => t.key === key)),
     hasHistory: !!bot.archivedThreadCount,
-    onHistory: bot.archivedThreadCount ? (anchor) => showThreadHistory(bot, anchor) : null,
     loadHistory: bot.archivedThreadCount ? async () => {
       const { threads: archived } = await api(threadsPath(bot) + "?archived=1");
       return archived.reverse().map((t) => ({
@@ -690,37 +663,55 @@ export function botMenuItems(conv, { inTopbar = true } = {}) {
   if (!conv?.botId) return [];
   const bot = findPersonalBot(conv.botId);
   if (!bot) return [];
-  const items = [
+  const settingsItem = {
+    id: "bot-settings",
+    label: bot.unavailable ? "Bot 设置（需修复）" : "Bot 设置",
+    icon: "gear",
+    ...(inTopbar && isBotDrawerOpen() && D.botId === bot.id ? { checked: true } : {}),
+    onclick: async () => {
+      if (ui.settings && !(await ui.settings.close())) return;
+      if (conv.key !== S.current || S.view) await openConversation(conv.key);
+      if (inTopbar) toggleBotDrawer(bot.id);
+      else openBotDrawer(bot.id, "overview");
+    },
+  };
+  if (conv.botRole === "analysis" || conv.botRole === "delegation") {
+    return [settingsItem];
+  }
+  const sessionItems = [
     {
-      id: "bot-settings",
-      label: bot.unavailable ? "Bot 设置（需修复）" : "Bot 设置",
-      icon: "gear",
-      ...(inTopbar && isBotDrawerOpen() && D.botId === bot.id ? { checked: true } : {}),
-      onclick: async () => {
-        if (ui.settings && !(await ui.settings.close())) return;
-        if (conv.key !== S.current || S.view) await openConversation(conv.key);
-        if (inTopbar) toggleBotDrawer(bot.id);
-        else openBotDrawer(bot.id, "overview");
-      },
+      id: "bot-new-thread",
+      label: "新建并行窗口",
+      icon: "plus",
+      onclick: () => void changeThread(bot, "POST", null, { worktree: false }),
     },
   ];
-  if (conv.botRole !== "analysis" && conv.botRole !== "delegation") {
-    if (S.user?.files && probe?.cwd === bot.cwd && probe?.eligible) {
-      items.push({
-        id: "bot-new-worktree",
-        label: "新建隔离分支窗口",
-        icon: "fork",
-        onclick: () => void changeThread(bot, "POST", null, { worktree: true }),
-      });
-    }
-    items.push({
-      id: "bot-rollover",
-      label: "开启新话题",
-      icon: "refresh",
-      onclick: () => void rolloverBotConv(bot, conv.key),
+  if (S.user?.files && probe?.cwd === bot.cwd && probe?.eligible) {
+    sessionItems.push({
+      id: "bot-new-worktree",
+      label: "新建隔离分支窗口",
+      icon: "fork",
+      onclick: () => void changeThread(bot, "POST", null, { worktree: true }),
     });
   }
-  return items;
+  if (inTopbar && bot.archivedThreadCount > 0) {
+    sessionItems.push({
+      id: "bot-archived-threads",
+      label: "已归档窗口",
+      icon: "clock",
+      detail: h("span", { class: "top-menu-count" }, String(bot.archivedThreadCount)),
+      onclick: () => void botSessionTabs()?.openHistory(ui.topbar?.querySelector(".top-more")),
+    });
+  }
+  const rolloverItem = {
+    id: "bot-rollover",
+    label: "开启新话题",
+    icon: "refresh",
+    onclick: () => void rolloverBotConv(bot, conv.key),
+  };
+  return inTopbar
+    ? [...sessionItems, "sep", settingsItem, rolloverItem]
+    : [settingsItem, ...sessionItems, rolloverItem];
 }
 
 // ---------- 新建 Bot 弹窗（含一键场景模板） ----------

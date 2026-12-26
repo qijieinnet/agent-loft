@@ -677,12 +677,8 @@ function renderLayout() {
     { class: "sidebar" },
     // 左上角切换服务器（lib/shell.js），没有别的服务器时藏着
     mountSwitcher("sidebar", h("div", { class: "side-switch", hidden: true })),
-    h(
-      "div",
-      { class: "side-top" },
-      h("button", { class: "btn new-chat", onclick: () => routeStageAction("new", () => (newDraft({ inheritLatest: true }), closeSide())) }, icon("plus"), "新建"),
-    ),
     createSidebarNav({
+      new: () => routeStageAction("new", () => newDraft({ inheritLatest: true })),
       search: () => navigate(openSearch),
       tasks: () => routeStageAction("tasks", openTasksView),
       library: () => routeStageAction("library", openLibraryView),

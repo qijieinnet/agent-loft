@@ -6,6 +6,7 @@ import { remoteTabs, S, ui } from "../state.js";
 import { activeStageServer, getFederationState, HOME, isAllMode, SH } from "../lib/shell.js";
 
 const ITEMS = [
+  { id: "new", label: "新建", icon: "plus" },
   { id: "search", label: "搜索", icon: "search" },
   { id: "tasks", label: "定时任务", icon: "clock" },
   { id: "library", label: "资料库", icon: "library" },
@@ -26,6 +27,10 @@ function configuredItems() {
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
     items.push({ ...item, visible: saved.visible !== false });
+  }
+  if (!seen.has("new")) {
+    seen.add("new");
+    items.unshift({ ...ITEMS[0], visible: true });
   }
   return [...items, ...ITEMS.filter((it) => !seen.has(it.id)).map((it) => ({ ...it, visible: true }))];
 }

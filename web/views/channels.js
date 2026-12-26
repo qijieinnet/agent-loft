@@ -1089,6 +1089,30 @@ function channelAvatarButton(ch, reset) {
 }
 
 let topicBar;
+async function selectChannelTopic(channelId, topicId) {
+  if (C.id !== channelId) return;
+  await openChannel(channelId, topicId);
+  if (C.id === channelId && C.topicId === topicId) C.textareaEl?.focus({ preventScroll: true });
+}
+
+async function changeChannelTopic(ch, method, id, body) {
+  const path = `/api/channels/${encodeURIComponent(ch.id)}/topics`;
+  const topics = ch.topics ?? [];
+  const previous = C.topicId;
+  try {
+    const result = await api(path + (id ? "/" + encodeURIComponent(id) : ""), { method, body });
+    const removed = method === "DELETE" || body?.archived;
+    if (method === "DELETE") discardChannelDraft(ch.id, id);
+    if (C.id !== ch.id || C.topicId !== previous) return;
+    if (removed && previous === id) {
+      const i = topics.findIndex(t => t.id === id);
+      await selectChannelTopic(ch.id, topics[i + 1]?.id ?? topics[i - 1]?.id ?? null);
+    } else if (method === "POST" || body?.archived === false) {
+      await selectChannelTopic(ch.id, result.topic.id);
+    } else await refreshCurrentChannel();
+  } catch (err) { toast(err.message); }
+}
+
 export function channelSessionTabs() {
   if (!C.id || S.view !== "channel") return null;
   const ch = S.botChannels?.find(x => x.id === C.id) ?? C.detail?.channel;
@@ -1096,53 +1120,12 @@ export function channelSessionTabs() {
   topicBar ??= createSessionTabs();
   const path = `/api/channels/${encodeURIComponent(ch.id)}/topics`;
   const topics = ch.topics ?? [];
-  const select = async id => {
-    if (C.id !== ch.id) return;
-    await openChannel(ch.id, id);
-    if (C.id === ch.id && C.topicId === id) C.textareaEl?.focus({ preventScroll: true });
-  };
-  const change = async (method, id, body) => {
-    const previous = C.topicId;
-    try {
-      const result = await api(path + (id ? "/" + encodeURIComponent(id) : ""), { method, body });
-      const removed = method === "DELETE" || body?.archived;
-      if (method === "DELETE") discardChannelDraft(ch.id, id);
-      if (C.id !== ch.id || C.topicId !== previous) return;
-      if (removed && previous === id) {
-        const i = topics.findIndex(t => t.id === id);
-        await select(topics[i + 1]?.id ?? topics[i - 1]?.id ?? null);
-      } else if (method === "POST" || body?.archived === false) {
-        await select(result.topic.id);
-      } else await refreshCurrentChannel();
-    } catch (err) { toast(err.message); }
-  };
+  const select = (id) => selectChannelTopic(ch.id, id);
+  const change = (method, id, body) => changeChannelTopic(ch, method, id, body);
   const create = mode => change("POST", null, { mode });
   const remove = async topic => {
     if (!await confirmDialog({ title: "删除话题？", message: `「${topic.title}」中的任务会停止，聊天记录将永久删除。`, confirmText: "删除", danger: true })) return;
     await change("DELETE", topic.id);
-  };
-  const history = async anchor => {
-    if (ui.menu?.anchor === anchor) return closeMenu();
-    const pop = showPopover(anchor, { place: "below" });
-    pop.classList.add("session-history-pop");
-    fill(pop, h("div", { class: "pop-head" }, "正在加载…"));
-    placePopover(pop, anchor);
-    try {
-      const data = await api(path + "?archived=1");
-      if (!pop.isConnected) return;
-      fill(pop, h("div", { class: "pop-head" }, data.topics.length ? "已归档" : "暂无历史话题"),
-        data.topics.sort((a, b) => b.archivedAt - a.archivedAt).map(t => h("div", { class: "session-history-row" },
-          h("button", { title: `恢复 ${t.title}`, onclick: () => {
-            closeMenu();
-            void change("PATCH", t.id, { archived: false });
-          } }, h("span", { class: "session-label" }, t.title)),
-          t.canDelete && h("button", { title: "删除话题", "aria-label": `删除 ${t.title}`, onclick: () => {
-            closeMenu();
-            void remove(t);
-          } }, icon("trash")),
-        )));
-      placePopover(pop, anchor);
-    } catch (err) { if (pop.isConnected) { closeMenu(); toast(err.message); } }
   };
   const status = t => ({ busy: !!t?.busy, pending: !!t?.pendingCount, unread: !!t?.unreadCount });
   const tabs = [{ id: null, title: "主频道", fixed: true, ...status(ch.mainState) },
@@ -1165,7 +1148,6 @@ export function channelSessionTabs() {
     onClose: id => change("PATCH", id, { archived: true }),
     onDelete: id => remove(topics.find(t => t.id === id)),
     hasHistory: !!ch.archivedTopicCount,
-    onHistory: ch.archivedTopicCount ? history : null,
     loadHistory: ch.archivedTopicCount ? async () => {
       const data = await api(path + "?archived=1");
       return data.topics.sort((a, b) => b.archivedAt - a.archivedAt).map((t) => ({
@@ -1212,14 +1194,23 @@ export function renderChannelTopActions() {
         title: "更多",
         "aria-label": "更多",
         onclick: (e) => {
-          openTopMore(e.currentTarget, [
-            ...(ch.canReadOnlyTopic ? [
-              { label: "新建只读话题", icon: "eye", onclick: () => void api(`/api/channels/${encodeURIComponent(ch.id)}/topics`, { method: "POST", body: { mode: "read" } }).then(r => openChannel(ch.id, r.topic.id)).catch(err => toast(err.message)) },
-              { label: "新建独立问答", icon: "help", onclick: () => void api(`/api/channels/${encodeURIComponent(ch.id)}/topics`, { method: "POST", body: { mode: "ask" } }).then(r => openChannel(ch.id, r.topic.id)).catch(err => toast(err.message)) },
-              "sep",
+          const cur = currentChannelSummary() ?? ch;
+          const moreBtn = e.currentTarget;
+          openTopMore(moreBtn, [
+            { label: "新建并行话题", icon: "plus", onclick: () => void changeChannelTopic(cur, "POST", null, { mode: "topic" }) },
+            ...(cur.canReadOnlyTopic ? [
+              { label: "新建只读话题", icon: "eye", onclick: () => void changeChannelTopic(cur, "POST", null, { mode: "read" }) },
+              { label: "新建独立问答", icon: "help", onclick: () => void changeChannelTopic(cur, "POST", null, { mode: "ask" }) },
             ] : []),
+            ...(cur.archivedTopicCount > 0 ? [{
+              label: "已归档话题",
+              icon: "clock",
+              detail: h("span", { class: "top-menu-count" }, String(cur.archivedTopicCount)),
+              onclick: () => void channelSessionTabs()?.openHistory(moreBtn),
+            }] : []),
+            "sep",
             { label: "开启新对话", icon: "chat", onclick: reset },
-            { label: "压缩上下文", icon: "outline", onclick: () => void channelSessionAction(ch, "compact") },
+            { label: "压缩上下文", icon: "outline", onclick: () => void channelSessionAction(cur, "compact") },
             "sep",
             { label: C.drawerOpen ? "收起群组设置" : "群组设置", icon: "gear", onclick: () => toggleChannelDrawer(!C.drawerOpen, "settings") },
             { label: "成员 Bot", icon: "spark", onclick: () => toggleChannelDrawer(true, "bots") },
