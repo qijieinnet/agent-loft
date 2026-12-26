@@ -871,7 +871,7 @@ test("Bot 分类和内部条目可分层拖拽，子对话随 Bot 移动，刷�
   ]);
   const expected = ["channel:one", "bot:two", "bot:one"];
   assert.deepEqual(await itemOrder(), expected);
-  assert.equal(await shared.evaluate((row) => row.nextElementSibling?.textContent), "共享对话");
+  assert.equal(await page.locator(".bot-sub-row").count(), 0, "共享 Bot 不再渲染「共享对话」子行");
   await section.locator(".conv-item").click();
   await shared.waitFor({ state: "detached" });
   assert.deepEqual(await itemOrder(), []);
@@ -2062,9 +2062,8 @@ test("Bot 上下文滚存提示与临时放行条挂载在输入框外上方并�
 });
 
 test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可双击重命名", async (t) => {
-  const bot = { id: "b_dbl", name: "莫斯", agent: "codex", isShared: true, isOwner: true, members: [{ userId: "u1" }], defaultConvKey: "web:bot_shared", mainConvKey: "web:bot_dm", sharedConvKey: "web:bot_shared" };
+  const bot = { id: "b_dbl", name: "莫斯", agent: "codex", isShared: true, isOwner: true, members: [{ userId: "u1" }], defaultConvKey: "web:bot_dm", mainConvKey: "web:bot_dm" };
   const convs = [
-    { key: "web:bot_shared", botId: bot.id, botRole: "shared", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 300 },
     { key: "web:bot_dm", botId: bot.id, botRole: "main", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 200 },
     { key: "web:normal", title: "普通会话", channel: "web", agent: "codex", cwd: "/workspace", activeAt: 100 },
   ];
@@ -2075,10 +2074,6 @@ test("侧栏 Bot 列表双击不打开重命名会话弹窗，普通会话仍可
   await botRow.waitFor();
   await botRow.dblclick();
   assert.equal(await page.locator(".modal h3", { hasText: "重命名会话" }).count(), 0, "双击 Bot 主行不应弹出重命名会话");
-
-  const subRow = page.locator('.conv-list .bot-sub-row[data-key="web:bot_dm"]');
-  await subRow.dblclick();
-  assert.equal(await page.locator(".modal h3", { hasText: "重命名会话" }).count(), 0, "双击 Bot 子行不应弹出重命名会话");
 
   const normalRow = page.locator('.conv-list .conv-item[data-key="web:normal"]').first();
   await normalRow.dblclick();
@@ -2245,16 +2240,12 @@ test("共享 Bot 固定入口与隔离分支窗口，后台审批随侧栏同步
     (await import("/views/topbar.js")).renderTopbar();
   });
   const bar = page.locator(".session-tabs");
-  assert.equal(await bar.locator(".session-pinned .session-select").count(), 2);
+  assert.equal(await bar.locator(".session-pinned .session-select").count(), 1);
   assert.deepEqual(
     await bar.locator(".session-pinned .session-select").allTextContents(),
-    ["私聊", "共享"],
-    "历史共享 Bot 顶栏固定标签应将私聊排在第一位",
+    ["主会话"],
+    "共享 Bot 已全面改为纯各自私聊，顶栏不再展示「共享」标签",
   );
-  await bar.getByText("共享", { exact: true }).click();
-  await page.waitForFunction(() => S.current === "web:shared");
-  await bar.getByText("私聊", { exact: true }).click();
-  await page.waitForFunction(() => S.current === "web:1");
   await bar.locator(".session-add").click({ button: "right" });
   await page.getByText("新建隔离分支窗口（Worktree）", { exact: true }).click();
   await bar.locator(".selected .session-branch[title='aloft/wt-test']").waitFor();

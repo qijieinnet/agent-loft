@@ -215,7 +215,7 @@ async function runDueHeartbeats(now = Date.now()): Promise<void> {
 
     const runner = resolveRunnerEngine(bot);
     if (runner.agent === "agy" || !enabled.includes(runner.agent)) continue;
-    const targetConv = getConversation(bot.sharedConvKey ?? bot.mainConvKey);
+    const targetConv = getConversation(bot.mainConvKey);
     const key = `web:bot-hb-${crypto.randomBytes(6).toString("hex")}`;
     ensureConversation({
       key,
@@ -258,7 +258,7 @@ function dispatchEventAnalysis(bot: Bot, trigger: BotTrigger, event: BotEventRec
     triggerEvents.emit("changed", bot.id);
     return;
   }
-  const parent = getConversation(bot.sharedConvKey ?? bot.mainConvKey);
+  const parent = getConversation(bot.mainConvKey);
   const key = `web:bot-evt-${crypto.randomBytes(6).toString("hex")}`;
 
   // 先在事务中落盘派生对话与 analyzing 状态，防重复派发
@@ -345,7 +345,7 @@ async function processPendingEvent(event: BotEventRecord, now = Date.now()): Pro
   `).run(lease, event.id, now);
   if (!claimed.changes) return;
 
-  const targetConvKey = bot.sharedConvKey ?? bot.mainConvKey;
+  const targetConvKey = bot.mainConvKey;
   const res = await deliverBotNotification(
     {
       botId: bot.id,
@@ -429,8 +429,8 @@ function onHubEvent(env: EventEnvelope): void {
     }
     const bot = getBot(analysis.botId);
     if (bot) {
-      // 把结论摘要以通知事件回流到主/共享对话时间线，方便用户一眼看到并跳转分析详情
-      const homeKey = bot.sharedConvKey ?? bot.mainConvKey;
+      // 把结论摘要以通知事件回流到主对话时间线，方便用户一眼看到并跳转分析详情
+      const homeKey = bot.mainConvKey;
       hub.emitEvent(homeKey, {
         type: "notice",
         text: `🔔 事件分析完成（${analysis.title}）：${clean.slice(0, 240)}${clean.length > 240 ? "…" : ""}`,
@@ -479,7 +479,7 @@ function onHubEvent(env: EventEnvelope): void {
     const clean = stripSilentMark(env.ev.text);
     const bot = getBot(hb.botId);
     if (!bot) return;
-    const homeKey = bot.sharedConvKey ?? bot.mainConvKey;
+    const homeKey = bot.mainConvKey;
     hub.emitEvent(homeKey, { type: "notice", text: `💡 周期巡检提醒：${clean.slice(0, 260)}${clean.length > 260 ? "…" : ""}` });
     recordBotActivity({
       botId: hb.botId,

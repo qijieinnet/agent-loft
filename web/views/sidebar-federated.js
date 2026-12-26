@@ -410,27 +410,6 @@ export function renderFederatedSidebar({
           engine: bot.agent ?? "claude",
           name: bot.agent || bot.expertId || "智能体",
         };
-        const dmRow = bot.sharedConvKey && bot.sharedConvKey !== bot.defaultConvKey
-          ? (() => {
-              const sharedActive = isTargetActive(server, summary, "conv", bot.sharedConvKey);
-              const sharedConv = convByKey.get(bot.sharedConvKey);
-              const sharedStatus = statusIndicator({
-                asking: askKeys.has(bot.sharedConvKey),
-                busy: !!sharedConv?.busy,
-                unread: !!(sharedConv && (sharedConv.resultAt ?? 0) > (reads[bot.sharedConvKey] ?? 0)),
-              });
-              return h(
-                "button",
-                {
-                  class: `conv-item sub bot-sub-row${sharedActive ? " active" : ""}`,
-                  title: `${bot.name}（共享对话） · ${server.name}`,
-                  onclick: () => openConvOn(server, bot.sharedConvKey),
-                },
-                h("span", { class: "title" }, "共享对话"),
-                sharedStatus,
-              );
-            })()
-          : null;
         const activeTarget = activeStageServer() === server.id ? summary?.activeTarget : null;
         const entryKey = pickBotEntryConvKey(bot, {
           convs: convByKey,
@@ -458,7 +437,6 @@ export function renderFederatedSidebar({
               bot.unavailable ? h("span", { class: "badge warn", title: bot.unavailable }, "不可用") : null,
               statusIndicator({ asking, busy, unread }),
             ),
-            dmRow,
           ),
         );
       } else {

@@ -216,8 +216,8 @@ test("旧库 bot_notebooks 无 user_id 列时启动平滑迁移，不因索引�
              updated_at INTEGER NOT NULL,
              updated_by TEXT NOT NULL DEFAULT 'user'
            );
-           INSERT INTO bots (id, owner, expert_id, name, main_conv_key, created_at, updated_at)
-           VALUES ('bot_old', 'u_owner', 'claude', '旧机器人', 'web:old', 1, 1);
+           INSERT INTO bots (id, owner, expert_id, name, main_conv_key, shared_conv_key, created_at, updated_at)
+           VALUES ('bot_old', 'u_owner', 'claude', '旧机器人', 'web:old', 'web:old-shared', 1, 1);
            INSERT INTO bot_notebooks (bot_id, content, rev, updated_at, updated_by)
            VALUES ('bot_old', '历史工作状态本', 3, 100, 'user');
          \`);
@@ -225,16 +225,19 @@ test("旧库 bot_notebooks 无 user_id 列时启动平滑迁移，不因索引�
          const { database } = await import("./src/core/db.ts");
          const db = database();
          const row = db.prepare("SELECT bot_id, user_id, content, rev FROM bot_notebooks WHERE bot_id = 'bot_old'").get();
+         const botRow = db.prepare("SELECT shared_conv_key FROM bots WHERE id = 'bot_old'").get();
          const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'bot_notebooks_user'").get();
-         console.log(JSON.stringify({ row, hasIdx: !!idx }));`,
+         console.log(JSON.stringify({ row, sharedConvKey: botRow?.shared_conv_key ?? null, hasIdx: !!idx }));`,
       ],
       { env: { ...process.env, AGENT_LOFT_HOME: legacyHome }, encoding: "utf8" },
     );
     const parsed = JSON.parse(out.trim().split(/\r?\n/).pop()!) as {
       row?: { bot_id: string; user_id: string; content: string; rev: number };
+      sharedConvKey: string | null;
       hasIdx: boolean;
     };
     assert.deepEqual(parsed.row, { bot_id: "bot_old", user_id: "u_owner", content: "历史工作状态本", rev: 3 });
+    assert.equal(parsed.sharedConvKey, null, "旧库遗留的 shared_conv_key 启动迁移时应被清空");
     assert.equal(parsed.hasIdx, true);
   } finally {
     fs.rmSync(legacyHome, { recursive: true, force: true });

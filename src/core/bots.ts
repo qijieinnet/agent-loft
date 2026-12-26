@@ -293,7 +293,6 @@ function rowToBot(row: BotRow): Bot {
     ...(row.avatar ? { avatar: row.avatar } : {}),
     soul: row.soul ?? "",
     mainConvKey: row.main_conv_key,
-    ...(row.shared_conv_key ? { sharedConvKey: row.shared_conv_key } : {}),
     isPrimary: row.is_primary === 1,
     ...(row.scout_agent ? { scoutAgent: row.scout_agent } : {}),
     ...(row.scout_model ? { scoutModel: row.scout_model } : {}),
@@ -604,7 +603,6 @@ export function botConvKeysForUser(bot: Bot, membership: BotMember, threads = li
   const keys = new Set<string>();
   if (membership.role === "owner") keys.add(bot.mainConvKey);
   if (membership.dmConvKey) keys.add(membership.dmConvKey);
-  if (bot.sharedConvKey) keys.add(bot.sharedConvKey);
   for (const thread of threads) {
     if (thread.botId === bot.id && thread.owner === membership.userId && !thread.botThreadArchivedAt) keys.add(thread.key);
   }
@@ -613,15 +611,14 @@ export function botConvKeysForUser(bot: Bot, membership: BotMember, threads = li
 
 export function tasksOfBotForUser(bot: Bot, membership: BotMember, userId: string, keys = botConvKeysForUser(bot, membership)): Task[] {
   const all = listBotTasks(bot.id, keys);
-  // 每位成员仅看自己的任务；历史共享对话上的任务仍兼容展示给成员
-  return all.filter((t) => t.owner === userId || (!!bot.sharedConvKey && t.target.key === bot.sharedConvKey));
+  // 共享 Bot 纯各自私聊：每位成员仅看自己的任务
+  return all.filter((t) => t.owner === userId);
 }
 
-/** 用户默认进入该 Bot 时应打开的会话 key（统一优先各自私聊） */
+/** 用户默认进入该 Bot 时应打开的会话 key（统一使用各自私聊） */
 export function defaultConvKeyForMember(bot: Bot, membership: BotMember): string {
   if (membership.role === "owner") return bot.mainConvKey;
   if (membership.dmConvKey) return membership.dmConvKey;
-  if (bot.sharedConvKey) return bot.sharedConvKey;
   return bot.mainConvKey;
 }
 

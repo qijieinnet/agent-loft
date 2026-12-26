@@ -288,7 +288,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         id: b.id,
         name: b.name,
         expertId: b.expertId,
-        convKey: b.sharedConvKey ?? b.mainConvKey,
+        convKey: b.mainConvKey,
         runsPerHour: b.automation.runsPerHour,
       }));
     sendJson(res, 200, { ok: true, bots });
@@ -351,7 +351,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         return;
       }
-      const convKey = bot.sharedConvKey ?? bot.mainConvKey;
+      const convKey = bot.mainConvKey;
       const runId = `auto_${crypto.randomBytes(5).toString("hex")}`;
       run = {
         runId,

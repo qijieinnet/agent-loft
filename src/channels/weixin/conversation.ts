@@ -58,11 +58,8 @@ export function weixinBotChoices(userId: string): WeixinBotChoice[] {
     } catch {
       primary = defaultConvKeyForMember(bot, membership);
     }
-    const primaryRole: "main" | "shared" | "dm" =
-      primary === bot.sharedConvKey ? "shared" : primary === bot.mainConvKey ? "main" : "dm";
-    const hasLegacyShared = !!bot.sharedConvKey && bot.sharedConvKey !== primary;
-    addEntry(primary, primaryRole, hasLegacyShared ? (primaryRole === "main" ? "主对话" : "我的私聊") : undefined);
-    if (hasLegacyShared) addEntry(bot.sharedConvKey, "shared", "共享对话");
+    const primaryRole: "main" | "shared" | "dm" = primary === bot.mainConvKey ? "main" : "dm";
+    addEntry(primary, primaryRole);
   }
   return out;
 }

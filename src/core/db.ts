@@ -387,6 +387,11 @@ export function database(): DatabaseSync {
     opened.exec("UPDATE bots SET engine = expert_id WHERE engine IS NULL AND expert_id IN ('claude','codex','workbuddy','pi','dsh','agy','trae')");
     opened.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES ('bot-engine-binding', ?)").run(Date.now());
   }
+  // 共享 Bot 已全面改为纯各自私聊，清理老库遗留的 shared_conv_key，彻底移除「共享对话」入口
+  if (!opened.prepare("SELECT 1 FROM migrations WHERE name = 'bot-clear-shared-conv-v1'").get()) {
+    opened.exec("UPDATE bots SET shared_conv_key = NULL WHERE shared_conv_key IS NOT NULL");
+    opened.prepare("INSERT OR IGNORE INTO migrations (name, at) VALUES ('bot-clear-shared-conv-v1', ?)").run(Date.now());
+  }
   // 一次性清理 v0.2.145 移除 Web Bot 时遗留的废弃表
   if (!opened.prepare("SELECT 1 FROM migrations WHERE name = ?").get(LEGACY_BOT_CLEANUP_MIGRATION)) {
     opened.exec(LEGACY_BOT_DROP_SQL);

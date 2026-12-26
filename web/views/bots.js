@@ -474,9 +474,7 @@ export function botSessionTabs() {
       branch: (info ?? summary)?.worktree?.branch,
     };
   };
-  const fixed = bot.sharedConvKey
-    ? [tab(bot.mainConvKey || bot.dmConvKey || "dm", "私聊"), tab(bot.sharedConvKey, "共享")]
-    : [tab(bot.mainConvKey || bot.dmConvKey || bot.defaultConvKey, "主会话")];
+  const fixed = [tab(bot.mainConvKey || bot.dmConvKey || bot.defaultConvKey, "主会话")];
   const threads = (bot.threads ?? []).map((t) => tab(t.key, null, t));
   const create = (worktree = false) => changeThread(bot, "POST", null, { worktree });
   sessionBar.update({
@@ -633,9 +631,8 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
     const rows = [];
     items.set(`bot:${bot.id}`, rows);
     const keys = botKeys(bot);
-    const isPrimaryActive = !S.view && !ui.settings && S.current === bot.defaultConvKey;
     const isAnyActive = !S.view && !ui.settings && keys.includes(S.current);
-    const active = bot.sharedConvKey ? isPrimaryActive || (isAnyActive && S.convs.get(S.current)?.botRole === "thread") : isAnyActive;
+    const active = isAnyActive;
     const activeConv = S.convs.get(bot.defaultConvKey);
     const tip = [
       bot.name,
@@ -681,27 +678,6 @@ export function renderBotSidebarSection({ status, groupAttrs, renderItems, chann
         status ? status(keys, activeConv, true) : null,
       ),
     );
-
-    if (bot.sharedConvKey && bot.sharedConvKey !== bot.defaultConvKey) {
-      const subKey = bot.sharedConvKey;
-      const subLabel = "共享对话";
-      const subActive = !S.view && !ui.settings && S.current === subKey;
-      const subDraft = draftIndicator(conversationDraftKey(subKey), subActive, subLabel);
-      rows.push(
-        h(
-          "button",
-          {
-            class: `conv-item sub bot-sub-row${subActive ? " active" : ""}`,
-            "data-key": subKey,
-            title: subDraft.title,
-            onclick: () => void openBotConv(subKey),
-          },
-          h("span", { class: "title" }, subLabel),
-          subDraft.pill,
-          status ? status([subKey], S.convs.get(subKey)) : null,
-        ),
-      );
-    }
   }
 
   for (const [id, row] of channelItems()) items.set(id, [row]);
@@ -728,20 +704,6 @@ export function botMenuItems(conv, { inTopbar = true } = {}) {
       },
     },
   ];
-  if (bot.isShared && bot.sharedConvKey) {
-    const inShared = conv.key === bot.sharedConvKey;
-    items.push({
-      id: "bot-switch-room",
-      label: inShared ? "切换到我的私聊" : "切换到共享对话",
-      icon: "chat",
-      onclick: () => {
-        if (!inShared) return void openConversation(bot.sharedConvKey);
-        if (bot.isOwner) return void openConversation(bot.mainConvKey);
-        if (bot.dmConvKey) return void openConversation(bot.dmConvKey);
-        return void openSharedBotDm(bot);
-      },
-    });
-  }
   if (conv.botRole !== "analysis" && conv.botRole !== "delegation") {
     if (S.user?.files && probe?.cwd === bot.cwd && probe?.eligible) {
       items.push({

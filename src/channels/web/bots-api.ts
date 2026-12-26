@@ -108,9 +108,8 @@ export function buildBotSummary(
   }
   const effectiveMembership: BotMember = resolvedDmKey !== membership.dmConvKey ? { ...membership, dmConvKey: resolvedDmKey } : membership;
   const mainConv = getConversation(bot.mainConvKey);
-  const sharedConv = bot.sharedConvKey ? getConversation(bot.sharedConvKey) : undefined;
   const dmConv = effectiveMembership.dmConvKey ? getConversation(effectiveMembership.dmConvKey) : undefined;
-  const primaryConv = (membership.role === "owner" ? mainConv : dmConv) ?? mainConv ?? sharedConv ?? dmConv;
+  const primaryConv = (membership.role === "owner" ? mainConv : dmConv) ?? mainConv ?? dmConv;
   const expert = primaryConv ? hub.expertBadge(primaryConv) : { id: bot.expertId, name: bot.name, icon: "🤖", color: "#5b7cfa" };
   const threads = allThreads.filter((c) => !c.botThreadArchivedAt).map((c) => threadSummary(c, userId));
   const convKeys = botConvKeysForUser(bot, effectiveMembership, allThreads);
@@ -141,7 +140,6 @@ export function buildBotSummary(
     analysisBlocked: isAgyMonitoringRestricted(bot),
     isPrimary: bot.isPrimary,
     mainConvKey: membership.role === "owner" ? bot.mainConvKey : undefined,
-    sharedConvKey: bot.sharedConvKey,
     dmConvKey: membership.role === "member" ? effectiveMembership.dmConvKey : undefined,
     defaultConvKey: defaultConvKeyForMember(bot, effectiveMembership),
     cwd: primaryConv?.cwd,

@@ -439,10 +439,6 @@ export class FeishuBot {
       }
       const e1 = this.webEntry(primaryKey);
       if (e1) convs.push(e1);
-      if (bot.sharedConvKey && bot.sharedConvKey !== primaryKey) {
-        const e2 = this.webEntry(bot.sharedConvKey);
-        if (e2) convs.push(e2);
-      }
     }
     await this.client.sendCard(
       chatId,
