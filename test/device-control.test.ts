@@ -188,9 +188,75 @@ test("cua-driver GitHub Release 资产匹配正确忽略校验文件、macOS 优
 
   const hashA = "a".repeat(64);
   const hashB = "b".repeat(64);
-  const manifest = `${hashA}  cua-driver-rs-0.5.0-linux-x86_64-binary.tar.gz\n${hashB} *cua-driver-rs-0.5.0-darwin-arm64-cli.tar.gz\n`;
+  const manifest = `## SHA256 Checksums\n\`\`\`\n${hashA}  cua-driver-rs-0.5.0-linux-x86_64-binary.tar.gz\n${hashB} *cua-driver-rs-0.5.0-darwin-arm64-cli.tar.gz\n\`\`\`\n`;
   assert.equal(dc.parseExpectedSha256(manifest, "cua-driver-rs-0.5.0-darwin-arm64-cli.tar.gz", false), hashB);
   assert.throws(() => dc.parseExpectedSha256("not-a-valid-sha\n", "cua-driver-rs-0.5.0-darwin-arm64-cli.tar.gz", false), /未找到/);
+});
+
+test("cua-driver 稳定版筛选：放行标记为 prerelease 的正式版 tag，过滤 nightly/rc 并支持分页查找", async () => {
+  const nightly = {
+    tag_name: "nightly-cua-driver-rs-v0.86.1-nightly.20261225.123",
+    draft: false,
+    prerelease: true,
+    assets: [
+      { name: "cua-driver-rs-0.86.1-nightly.20261225.123-darwin-arm64-cli.tar.gz", browser_download_url: "https://example.com/nightly" },
+      { name: "checksums.txt", browser_download_url: "https://example.com/nightly-sums" },
+    ],
+  };
+  const rc = {
+    tag_name: "cua-driver-rs-v0.86.1-rc.1",
+    draft: false,
+    prerelease: true,
+    assets: [
+      { name: "cua-driver-rs-0.86.1-rc.1-darwin-arm64-cli.tar.gz", browser_download_url: "https://example.com/rc" },
+      { name: "checksums.txt", browser_download_url: "https://example.com/rc-sums" },
+    ],
+  };
+  const sneakyNonPrereleases = [
+    "cua-driver-rs-v0.86.1rc1",
+    "cua-driver-rs-v0.86.1-preview.1",
+    "cua-driver-rs-v0.86.1+nightly.1",
+  ].map((tag_name) => ({
+    tag_name,
+    draft: false,
+    prerelease: false,
+    assets: [
+      { name: "cua-driver-rs-0.86.1-darwin-arm64-cli.tar.gz", browser_download_url: "https://example.com/sneaky" },
+      { name: "checksums.txt", browser_download_url: "https://example.com/sneaky-sums" },
+    ],
+  }));
+  const stable = {
+    tag_name: "cua-driver-rs-v0.86.0",
+    draft: false,
+    prerelease: true,
+    assets: [
+      { name: "python-sdk-checksums.txt", browser_download_url: "https://example.com/py-sums" },
+      { name: "cua-driver-rs-0.86.0-darwin-arm64-cli.tar.gz.sigstore.json", browser_download_url: "https://example.com/sig" },
+      { name: "cua-driver-rs-0.86.0-darwin-arm64-cli.tar.gz", browser_download_url: "https://example.com/stable-cli" },
+      { name: "checksums.txt", browser_download_url: "https://example.com/stable-sums" },
+    ],
+  };
+  const chosen = dc.selectCuaRelease([nightly, rc, ...sneakyNonPrereleases, stable], "darwin", "arm64");
+  assert.equal(chosen.tag, "cua-driver-rs-v0.86.0");
+  assert.equal(chosen.asset.name, "cua-driver-rs-0.86.0-darwin-arm64-cli.tar.gz");
+  assert.equal(chosen.shaAsset.name, "checksums.txt");
+
+  // 翻页查询：第一页满 100 条全是其他子包与 nightly，第二页命中正式版即停止
+  const fetchedUrls: string[] = [];
+  const otherRel = { tag_name: "cua-spaces-v0.45.14", draft: false, prerelease: false, assets: [] as { name: string; browser_download_url: string }[] };
+  const page1 = [...Array.from({ length: 99 }, () => otherRel), nightly];
+  const page2 = [otherRel, stable];
+  const mockFetch = (async (url: string | URL) => {
+    fetchedUrls.push(String(url));
+    const data = fetchedUrls.length === 1 ? page1 : page2;
+    return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+
+  const paged = await dc.fetchLatestCuaRelease("darwin", "arm64", mockFetch);
+  assert.equal(paged.tag, "cua-driver-rs-v0.86.0");
+  assert.equal(fetchedUrls.length, 2);
+  assert.match(fetchedUrls[0]!, /per_page=100&page=1/);
+  assert.match(fetchedUrls[1]!, /per_page=100&page=2/);
 });
 
 test("HTTP 接口：仅管理员可管理设备控制与成员授权，成员访问被拒", async (t) => {

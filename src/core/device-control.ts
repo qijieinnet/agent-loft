@@ -77,7 +77,11 @@ const INSTALL_TIMEOUT_MS = 12 * 60_000;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES = 350 * 1024 * 1024;
 const MAX_ARG_DEPTH = 16;
-const RELEASE_API_URL = "https://api.github.com/repos/trycua/cua/releases?per_page=30";
+const RELEASE_API_BASE = "https://api.github.com/repos/trycua/cua/releases";
+const RELEASE_PER_PAGE = 100;
+const MAX_RELEASE_PAGES = 5;
+/** trycua/cua 上游为了不覆盖仓库 Latest Release，会给正式版 cua-driver-rs-vX.Y.Z 标记 prerelease=true，严格按稳定版 tag 白名单筛选 */
+const STABLE_CUA_DRIVER_TAG_RE = /^cua-driver(?:-rs)?-v\d+\.\d+\.\d+$/i;
 const CHROMIUM_MARKER = ".chromium-ready";
 
 /** 禁止调用方通过浏览器工具参数越过用户隔离的字段名（大小写不敏感） */
@@ -584,24 +588,63 @@ export function parseExpectedSha256(manifestText: string, assetName: string, sin
   throw new Error(`校验清单中未找到 ${assetName} 的有效 SHA-256 摘要`);
 }
 
-/** 从 GitHub Releases 中挑选目标平台发行包及其必填 SHA-256 校验资产（缺失校验清单即拒绝） */
-export function selectCuaRelease(
+type SelectedCuaRelease = { tag: string; asset: ReleaseAsset; shaAsset: ReleaseAsset; singleSha: boolean };
+
+function isEligibleCuaRelease(rel: GitHubRelease): boolean {
+  if (rel.draft || !Array.isArray(rel.assets)) return false;
+  return STABLE_CUA_DRIVER_TAG_RE.test(rel.tag_name ?? "");
+}
+
+/** 在单页发行版列表中尝试挑选目标平台发行包及其必填 SHA-256 校验资产（缺失校验清单立即 fail-closed 抛错） */
+function trySelectCuaRelease(
   releases: GitHubRelease[],
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-): { tag: string; asset: ReleaseAsset; shaAsset: ReleaseAsset; singleSha: boolean } {
+): SelectedCuaRelease | undefined {
   for (const rel of releases) {
-    if (rel.draft || rel.prerelease || !Array.isArray(rel.assets)) continue;
-    if (!rel.tag_name.toLowerCase().includes("cua-driver") && !rel.assets.some((a) => a.name.toLowerCase().includes("cua-driver"))) continue;
-    const asset = matchCuaReleaseAsset(rel.assets, platform, arch);
+    if (!isEligibleCuaRelease(rel)) continue;
+    const asset = matchCuaReleaseAsset(rel.assets ?? [], platform, arch);
     if (!asset) continue;
-    const perAssetSha = rel.assets.find((a) => a.name === `${asset.name}.sha256` || a.name === `${asset.name}.sha256sum`);
-    const manifestSha = rel.assets.find((a) => /^(SHA256SUMS(\.txt)?|checksums\.(txt|sha256))$/i.test(a.name));
+    const perAssetSha = (rel.assets ?? []).find((a) => a.name === `${asset.name}.sha256` || a.name === `${asset.name}.sha256sum`);
+    const manifestSha = (rel.assets ?? []).find((a) => /^(SHA256SUMS(\.txt)?|checksums\.(txt|sha256))$/i.test(a.name));
     const shaAsset = perAssetSha ?? manifestSha;
     if (!shaAsset) {
       throw new Error(`发行版 ${rel.tag_name} 缺少 SHA-256 校验清单，已拒绝安装`);
     }
     return { tag: rel.tag_name, asset, shaAsset, singleSha: !!perAssetSha };
+  }
+  return undefined;
+}
+
+/** 从 GitHub Releases 中挑选目标平台发行包及其必填 SHA-256 校验资产（缺失校验清单即拒绝） */
+export function selectCuaRelease(
+  releases: GitHubRelease[],
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): SelectedCuaRelease {
+  const found = trySelectCuaRelease(releases, platform, arch);
+  if (found) return found;
+  throw new Error(`未找到适配 ${platform}/${arch} 的 cua-driver 发行包，请手动安装后填写路径`);
+}
+
+/** 分页查询 trycua/cua Releases，避免被同仓其他子包（lume / cua-sdk / cua-spaces）挤出首页 */
+export async function fetchLatestCuaRelease(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SelectedCuaRelease> {
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const url = `${RELEASE_API_BASE}?per_page=${RELEASE_PER_PAGE}&page=${page}`;
+    const res = await fetchImpl(url, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "agent-loft" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`拉取 GitHub Release 列表失败（HTTP ${res.status}）`);
+    const releases = (await res.json()) as GitHubRelease[];
+    if (!Array.isArray(releases) || releases.length === 0) break;
+    const found = trySelectCuaRelease(releases, platform, arch);
+    if (found) return found;
+    if (releases.length < RELEASE_PER_PAGE) break;
   }
   throw new Error(`未找到适配 ${platform}/${arch} 的 cua-driver 发行包，请手动安装后填写路径`);
 }
@@ -790,13 +833,7 @@ async function installDesktopReal(report: (stage: string, chunk?: string) => voi
   if (!support.supported) throw new Error(support.reason ?? "当前平台不支持自动安装 cua-driver");
 
   report("正在查询 cua-driver 最新发行版…", "$ fetch trycua/cua releases\n");
-  const res = await fetch(RELEASE_API_URL, {
-    headers: { Accept: "application/vnd.github+json", "User-Agent": "agent-loft" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`拉取 GitHub Release 列表失败（HTTP ${res.status}）`);
-  const releases = (await res.json()) as GitHubRelease[];
-  const chosen = selectCuaRelease(releases);
+  const chosen = await fetchLatestCuaRelease();
 
   report(`正在下载 ${chosen.asset.name}…`, `找到版本 ${chosen.tag}：${chosen.asset.name}\n`);
   const buf = await downloadBounded(chosen.asset.browser_download_url);
