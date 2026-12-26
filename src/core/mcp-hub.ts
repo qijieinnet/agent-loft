@@ -7,6 +7,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
+import { approvalPolicyEvents, classifyStructuredActionRisk, getToolGrantGeneration, revokeToolAllowEverywhere } from "./approval-policy.js";
 import { botChannelEvents, getChannelUser, isMultiActorChannel, readOnlyTopic } from "./bot-channels.js";
 import { getBot } from "./bots.js";
 import { resolveBuiltinMcp } from "./builtin-agents.js";
@@ -18,6 +19,7 @@ import {
   DEVICE_DESKTOP_MCP_NAME,
   deviceControlEvents,
   effectiveDeviceActor,
+  ensureDesktopDaemonReady,
   resolvedDeviceControlMcp,
 } from "./device-control.js";
 import { canUseExpert, expertTools, getExpert, isBuiltin, resolveMcp, type ResolvedMcp } from "./experts.js";
@@ -210,8 +212,17 @@ mcpEvents.on("changed", (users) => {
 
 const DEVICE_MCP_SERVERS = new Set([DEVICE_BROWSER_MCP_NAME, DEVICE_DESKTOP_MCP_NAME]);
 
-/** 精准回收设备控制连接池与工具缓存，不中断无关的普通外接 MCP */
+export const DEVICE_DESKTOP_TOOL_KEY = "device:desktop";
+export const DEVICE_BROWSER_TOOL_KEY = "device:browser";
+
+/** 精准回收设备控制连接池、工具缓存、会话临时放行与挂起中的旧审批卡，不中断无关的普通外接 MCP */
 function invalidateDeviceMcpPools(servers: Set<string> = DEVICE_MCP_SERVERS): void {
+  if (servers.has(DEVICE_DESKTOP_MCP_NAME)) {
+    revokeToolAllowEverywhere(DEVICE_DESKTOP_TOOL_KEY);
+  }
+  if (servers.has(DEVICE_BROWSER_MCP_NAME)) {
+    revokeToolAllowEverywhere(DEVICE_BROWSER_TOOL_KEY);
+  }
   for (const [key, listing] of discovery) {
     if (!servers.has(listing.server)) continue;
     discovery.delete(key);
@@ -278,13 +289,25 @@ function pruneRevokedDeviceMcpPools(): void {
   if (changed) saveCache();
 }
 
+approvalPolicyEvents.on("revoked", (convKey, toolKey) => {
+  if (!convKey) return; // 全局变更由连接池统一回收。
+  for (const call of activeDeviceCalls) {
+    const key = call.server === DEVICE_DESKTOP_MCP_NAME ? DEVICE_DESKTOP_TOOL_KEY : DEVICE_BROWSER_TOOL_KEY;
+    if (call.convKey === convKey && (!toolKey || key === toolKey)) call.abort.abort();
+  }
+});
+
 deviceControlEvents.on("changed", (tool) => {
   if (tool === "browser") invalidateDeviceMcpPools(new Set([DEVICE_BROWSER_MCP_NAME]));
   else if (tool === "desktop") invalidateDeviceMcpPools(new Set([DEVICE_DESKTOP_MCP_NAME]));
   else invalidateDeviceMcpPools();
 });
 userEvents.on("changed", (accessChanged) => {
-  if (accessChanged) pruneRevokedDeviceMcpPools();
+  if (accessChanged) {
+    pruneRevokedDeviceMcpPools();
+    revokeToolAllowEverywhere(DEVICE_DESKTOP_TOOL_KEY);
+    revokeToolAllowEverywhere(DEVICE_BROWSER_TOOL_KEY);
+  }
 });
 botChannelEvents.on("changed", () => {
   revokeInvalidActiveDeviceCalls();
@@ -347,6 +370,11 @@ async function withDesktopLock<T>(
       releaseLock();
     }
   }
+}
+
+export async function waitForDesktopIdle(): Promise<void> {
+  await desktopLockChain;
+  if (desktopUncertainReason) throw new Error(desktopUncertainReason);
 }
 
 export async function closeMcpHub(): Promise<void> {
@@ -449,6 +477,9 @@ async function connect(entry: PoolEntry, spec: ResolvedMcp): Promise<Client> {
   };
 
   if (spec.type === "stdio") {
+    if (entry.server === DEVICE_DESKTOP_MCP_NAME) {
+      await untilAbort(ensureDesktopDaemonReady(spec.command, { signal }), signal);
+    }
     const transport = new StdioClientTransport({ command: spec.command, args: spec.args, env: spec.env, stderr: "pipe" });
     transport.stderr?.on("data", (chunk) => { entry.stderr = (entry.stderr + String(chunk)).slice(-4096); });
     return open(transport);
@@ -640,16 +671,20 @@ async function callUpstream(
   const subjectId = poolOwnerFor(userId, server, deviceActor);
   const key = fingerprint(subjectId, server, spec);
   const sessionId = hub.liveSessionId(convKey);
+  const toolKey = server === DEVICE_BROWSER_MCP_NAME ? DEVICE_BROWSER_TOOL_KEY :
+    server === DEVICE_DESKTOP_MCP_NAME ? DEVICE_DESKTOP_TOOL_KEY : undefined;
+  const grantGen = toolKey && getToolGrantGeneration(toolKey);
   const stopGen = hub.stopGeneration(convKey);
   const turnSignal = hub.turnSignal(convKey);
   const callAbort = new AbortController();
   const combinedSignal = AbortSignal.any([turnSignal, callAbort.signal]);
   const startedIn = generation;
+  let dispatched = false;
   const stillAllowed = () => {
     if (turnSignal.aborted || hub.stopGeneration(convKey) !== stopGen) {
       throw new Error("本轮任务已停止，工具调用已取消。");
     }
-    if (callAbort.signal.aborted) {
+    if (callAbort.signal.aborted || (!dispatched && ask && toolKey && getToolGrantGeneration(toolKey) !== grantGen)) {
       throw new Error("权限或配置已变更，工具调用已取消。");
     }
     const current = scopeOf(userId, convKey);
@@ -661,19 +696,50 @@ async function callUpstream(
     }
   };
 
-  if (ask) {
+  const isDeviceTool = !!toolKey;
+  const toolLabel = server === DEVICE_BROWSER_MCP_NAME
+    ? "浏览器控制"
+    : server === DEVICE_DESKTOP_MCP_NAME
+      ? "桌面控制"
+      : undefined;
+  const title = server === DEVICE_BROWSER_MCP_NAME
+    ? `浏览器控制：${tool}`
+    : server === DEVICE_DESKTOP_MCP_NAME
+      ? `桌面控制：${tool}`
+      : `调用外接 MCP「${server}」`;
+  // 设备控制：对完整结构化 args 做高危资金/凭据扫描（不受 600 字展示摘要截断限制）；
+  // 一旦命中 payment 或 credential，即使临时放行或 ask=false 也必须强制逐次确认。
+  const structuredRisk = isDeviceTool
+    ? classifyStructuredActionRisk({ title, toolName: tool, args })
+    : undefined;
+  const forceStrictApproval = structuredRisk?.category === "payment" || structuredRisk?.category === "credential";
+
+  if (ask || forceStrictApproval) {
     const timeout = Math.min(config().approvalTimeoutMs, (TASK_TOOL_TIMEOUT_SEC - CALL_TIMEOUT_MS / 1000 - 30) * 1000);
-    const title = server === DEVICE_BROWSER_MCP_NAME
-      ? `浏览器控制：${tool}`
-      : server === DEVICE_DESKTOP_MCP_NAME
-        ? `桌面控制：${tool}`
-        : `调用外接 MCP「${server}」`;
-    const detail = `工具 ${tool}\n\n${JSON.stringify(args, null, 2).slice(0, 4000)}`;
+    const detail = structuredRisk?.category === "credential"
+      ? "工具 " + tool + "（含凭据或安全设置，已隐藏参数）"
+      : `工具 ${tool}\n\n${JSON.stringify(args, null, 2).slice(0, 4000)}`;
     const outcome = await interactions.create(
       convKey,
-      { kind: "approval", title, detail, allowToolSession: false, ...(server === DEVICE_DESKTOP_MCP_NAME ? { highRisk: true } : {}) },
+      {
+        kind: "approval",
+        title,
+        detail,
+        ...(forceStrictApproval && structuredRisk
+          ? {
+              ...(toolKey ? { toolKey, toolLabel, scopedToolTask: true } : {}),
+              allowToolSession: false,
+              highRisk: true,
+              riskCategory: structuredRisk.category,
+              riskLabel: structuredRisk.label,
+            }
+          : toolKey
+            ? { toolKey, toolLabel, allowToolSession: true, scopedToolTask: true }
+            : { allowToolSession: false }),
+      },
       timeout,
       sessionId,
+      toolKey ? subjectId : undefined,
     );
     if (outcome.settlement !== "allow-once") {
       const reason = outcome.settlement === "timeout" ? "授权超时" : outcome.settlement === "cancelled" ? "授权已取消" : "用户未批准";
@@ -706,6 +772,7 @@ async function callUpstream(
         throw new Error(`连接 MCP「${server}」失败（${diagnostic(spec, err, entry.stderr)}）。`);
       });
       stillAllowed();
+      dispatched = true;
       if (server === DEVICE_DESKTOP_MCP_NAME) {
         // 桌面控制：不向 SDK 传入软取消信号，避免丢弃独立守护进程（如 macOS CuaDriver.app）的完成回执；
         // 软取消时立即给当前调用方返回取消错误，同时保持互斥锁直至上游 RPC 结算（或排空超时后强杀并 fail-closed）。

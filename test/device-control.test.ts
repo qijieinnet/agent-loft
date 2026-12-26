@@ -675,6 +675,20 @@ rl.on("line", async (line) => {
   ensureConversation({ key: convA, channel: "web", channelId: "web", agent: "claude", owner: admin.id });
   ensureConversation({ key: convB, channel: "web", channelId: "web", agent: "claude", owner: admin.id });
 
+  // 即使 ask 关闭也必须先弹卡，且凭据不能落入审批内容或上游调用。
+  const { interactions } = await import("../src/core/interactions.js");
+  for (const label of ["输入密码", "a".repeat(5000) + "确认支付", "inputPassword", "confirm_payment"]) {
+    const approval = mcpHubToolCall(admin.id, convA, "call_mcp_tool", {
+      server: dc.DEVICE_DESKTOP_MCP_NAME, tool: "click", arguments: { label, value: "private-text" },
+    });
+    const card = interactions.listPending(convA)[0]!;
+    assert.ok(card && card.spec.kind === "approval" && card.spec.highRisk);
+    if (card.spec.riskCategory === "credential") assert.doesNotMatch(card.spec.detail, /private-text/);
+    assert.equal(interactions.decide(card.id, "allow-tool-session", "admin", admin.id), undefined);
+    interactions.decide(card.id, "deny", "admin", admin.id);
+    assert.ok((await approval).isError);
+    assert.equal(fs.existsSync(logFile), false);
+  }
   const callA = mcpHubToolCall(admin.id, convA, "call_mcp_tool", {
     server: dc.DEVICE_DESKTOP_MCP_NAME,
     tool: "click",
@@ -1409,4 +1423,335 @@ rl.on("line", async (line) => {
     reset.deviceControl.desktop.ask = true;
     saveConfig(reset);
   }
+});
+
+test("桌面控制 --foreground 参数、macOS .app 路径解析与 diagnose 体检解析", () => {
+  dc._setDeviceControlDepsForTest({
+    resolveBinary: (id) => (id === "desktop" ? "/Applications/CuaDriver.app/Contents/MacOS/cua-driver" : undefined),
+  });
+  const next = structuredClone(config());
+  next.deviceControl.desktop.enabled = true;
+  saveConfig(next);
+  try {
+    const resolved = dc.resolvedDeviceControlMcp(admin.id);
+    const spec = resolved.mcp[dc.DEVICE_DESKTOP_MCP_NAME];
+    assert.equal(spec?.type, "stdio");
+    if (spec?.type === "stdio") {
+      assert.deepEqual(spec.args, ["mcp", "--foreground"]);
+    }
+  } finally {
+    dc._setDeviceControlDepsForTest();
+    const reset = structuredClone(config());
+    reset.deviceControl.desktop.enabled = false;
+    saveConfig(reset);
+  }
+
+  assert.equal(
+    dc.resolveMacAppBundleFromBinary("/Applications/CuaDriver.app/Contents/MacOS/cua-driver"),
+    "/Applications/CuaDriver.app",
+  );
+  assert.equal(
+    dc.resolveMacAppBundleFromBinary("/Users/u/.agent-loft/device-tools/cua-driver/CuaDriver.app/Contents/MacOS/cua-driver"),
+    "/Users/u/.agent-loft/device-tools/cua-driver/CuaDriver.app",
+  );
+  assert.equal(dc.resolveMacAppBundleFromBinary("/usr/local/bin/cua-driver"), undefined);
+
+  const okDiag = dc.parseMacDesktopDiagnose(
+    "## tcc probes (daemon)\naccessibility     (AXIsProcessTrusted): true\nscreen recording  (CGPreflightScreenCaptureAccess): true\n",
+  );
+  assert.equal(okDiag?.ok, true);
+  assert.match(okDiag?.summary ?? "", /均已就绪/);
+
+  const missingScr = dc.parseMacDesktopDiagnose(
+    "accessibility     (AXIsProcessTrusted): true\nscreen recording  (CGPreflightScreenCaptureAccess): false\n",
+  );
+  assert.equal(missingScr?.ok, false);
+  assert.match(missingScr?.summary ?? "", /录屏与系统录音/);
+
+  const unknownDiag = dc.parseMacDesktopDiagnose(
+    "accessibility     (AXIsProcessTrusted): unknown (daemon unavailable)\nscreen recording  (CGPreflightScreenCaptureAccess): unknown (daemon unavailable)\n",
+  );
+  assert.equal(unknownDiag, undefined);
+});
+
+test("设备控制会话与任务级授权优化：免重复弹窗、与普通命令严格隔离、高危操作强制确认与配置变更即刻撤销", async () => {
+  const { interactions } = await import("../src/core/interactions.js");
+  const {
+    clearConversationToolAllows,
+    endChannelTaskGrant,
+    revokeToolAllowEverywhere,
+  } = await import("../src/core/approval-policy.js");
+  const channels = await import("../src/core/bot-channels.js");
+
+  // 1. 私聊：点一次 allow-tool-session 后同会话后续桌面控制自动放行；命中 payment/credential 仍强制弹窗；revoke 后立即恢复询问
+  const dmConv = "web:dm-device-approval";
+  clearConversationToolAllows(dmConv);
+  const p1 = interactions.create(
+    dmConv,
+    { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+    5000,
+    1,
+  );
+  const req1 = interactions.listPending(dmConv)[0]!;
+  assert.equal(req1.spec.kind, "approval");
+  if (req1.spec.kind === "approval") {
+    assert.equal(req1.spec.allowToolSession, true);
+    assert.equal(req1.spec.toolKey, "device:desktop");
+  }
+  interactions.decide(req1.id, "allow-tool-session", "admin", admin.id);
+  assert.equal((await p1).settlement, "allow-once");
+
+  // 同会话后续普通桌面控制立即自动放行，不挂 pending
+  const autoRes = await interactions.create(
+    dmConv,
+    { kind: "approval", title: "桌面控制：computer", detail: "{\"actions\":[{\"click\":{\"row\":1}}]}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+    5000,
+    1,
+  );
+  assert.equal(autoRes.settlement, "allow-once");
+  assert.equal(interactions.listPending(dmConv).length, 0);
+
+  // 命中资金/凭据语义的高危操作绝不自动放行，且不提供 allowToolSession
+  const pPay = interactions.create(
+    dmConv,
+    { kind: "approval", title: "桌面控制：computer", detail: "点击确认付款 checkout", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+    5000,
+    1,
+  );
+  const reqPay = interactions.listPending(dmConv)[0]!;
+  assert.equal(reqPay.spec.kind === "approval" && reqPay.spec.allowToolSession, false, "资金操作绝不放开本会话放行");
+  interactions.decide(reqPay.id, "deny", "admin", admin.id);
+  assert.equal((await pPay).settlement, "deny");
+
+  // 全局撤销桌面控制放行后，普通桌面控制立即恢复弹卡
+  revokeToolAllowEverywhere("device:desktop");
+  const pAfterRevoke = interactions.create(
+    dmConv,
+    { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+    5000,
+    1,
+  );
+  const reqAfterRevoke = interactions.listPending(dmConv)[0];
+  assert.ok(reqAfterRevoke, "全局撤销后必须重新弹窗询问");
+  interactions.decide(reqAfterRevoke!.id, "deny", "admin", admin.id);
+  await pAfterRevoke;
+  clearConversationToolAllows(dmConv);
+
+  // 2. 单人群组：本地本人允许按 toolKey 本会话放行，非本人外部发起禁止，且不与普通命令混用
+  const soloCh = channels.createBotChannel(admin.id, { name: "单人审批隔离群" });
+  const soloConv = `ch:${soloCh.id}:bot_solo`;
+  // 3. 多人群组：普通命令的 allow-task 与桌面控制的 allow-task 严格按 toolKey 隔离，互不串权，任务结束即失效
+  const multiCh = channels.createBotChannel(admin.id, { name: "多人审批隔离群" });
+  channels.addChannelUser(admin.id, multiCh.id, alice.id);
+  const multiConv = `ch:${multiCh.id}:bot_test`;
+  const prevResolver = interactions.channelScope;
+  let activeTask = "task_1";
+  let soloPersonal = true;
+  interactions.channelScope = (key) => {
+    if (key === soloConv) return { taskId: activeTask, actorId: admin.id, approverId: admin.id, personal: soloPersonal };
+    if (key === multiConv) return { taskId: activeTask, actorId: admin.id, approverId: admin.id, personal: true };
+    return undefined;
+  };
+  try {
+    // 单人群组：非本地本人（如外部飞书发起）禁止 allowToolSession
+    soloPersonal = false;
+    const pSoloExt = interactions.create(
+      soloConv,
+      { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      9,
+    );
+    const reqSoloExt = interactions.listPending(soloConv)[0]!;
+    assert.equal(reqSoloExt.spec.kind === "approval" && reqSoloExt.spec.allowToolSession, false);
+    interactions.decide(reqSoloExt.id, "deny", "admin", admin.id);
+    await pSoloExt;
+
+    // 单人群组：本地本人允许「本会话允许桌面控制」，后续调用免重复弹卡
+    soloPersonal = true;
+    const pSolo1 = interactions.create(
+      soloConv,
+      { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      9,
+    );
+    const reqSolo1 = interactions.listPending(soloConv)[0]!;
+    assert.equal(reqSolo1.spec.kind === "approval" && reqSolo1.spec.allowToolSession, true);
+    assert.ok(interactions.decide(reqSolo1.id, "allow-tool-session", "admin", admin.id));
+    assert.equal((await pSolo1).settlement, "allow-once");
+
+    const soloAuto = await interactions.create(
+      soloConv,
+      { kind: "approval", title: "桌面控制：computer", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      9,
+    );
+    assert.equal(soloAuto.settlement, "allow-once");
+    assert.equal(interactions.listPending(soloConv).length, 0);
+
+    // 切换任务后旧卡不能建立新授权；普通审批也能兑现同类按钮。
+    const browser = { kind: "approval", title: "浏览器控制：open", detail: "{}", toolKey: "device:browser", scopedToolTask: true } as const;
+    const old = interactions.create(soloConv, browser, 5000, 9, admin.id);
+    const oldId = interactions.listPending(soloConv)[0]!.id;
+    activeTask = "task_after_switch";
+    assert.equal(interactions.decide(oldId, "allow-tool-session", "admin", admin.id), undefined);
+    interactions.decide(oldId, "deny", "admin", admin.id);
+    await old;
+    const regular = { kind: "approval", title: "运行命令", detail: "ls", scopedApproval: true, allowSession: true } as const;
+    const single = interactions.create(soloConv, regular, 5000, 9);
+    const regularId = interactions.listPending(soloConv)[0]!.id;
+    assert.ok(interactions.decide(regularId, "allow-tool-session", "admin", admin.id));
+    await single;
+    assert.equal((await interactions.create(soloConv, regular, 5000, 9)).settlement, "allow-once");
+
+    // 多人群组：先给普通命令点 allow-task
+    const pCmd = interactions.create(
+      multiConv,
+      { kind: "approval", title: "运行命令", detail: "ls", scopedApproval: true, allowSession: true },
+      5000,
+      10,
+    );
+    const reqCmd = interactions.listPending(multiConv)[0]!;
+    assert.equal(reqCmd.spec.kind === "approval" && reqCmd.spec.allowTask, true);
+    interactions.decide(reqCmd.id, "allow-task", "admin", admin.id);
+    assert.equal((await pCmd).settlement, "allow-once");
+
+    // 普通命令的 allow-task 绝不能顺带放行桌面控制
+    const pDesk1 = interactions.create(
+      multiConv,
+      { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      10,
+    );
+    const reqDesk1 = interactions.listPending(multiConv)[0];
+    assert.ok(reqDesk1, "普通命令的本次任务放行绝不能顺带放行桌面控制");
+    assert.equal(reqDesk1!.spec.kind === "approval" && reqDesk1!.spec.allowToolSession, false, "多人群组禁止 allowToolSession");
+    assert.equal(reqDesk1!.spec.kind === "approval" && reqDesk1!.spec.allowTask, true, "多人群组支持本次任务允许桌面控制");
+    interactions.decide(reqDesk1!.id, "allow-task", "admin", admin.id);
+    assert.equal((await pDesk1).settlement, "allow-once");
+
+    // 同一任务内后续桌面控制自动放行
+    const deskAuto = await interactions.create(
+      multiConv,
+      { kind: "approval", title: "桌面控制：computer", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      10,
+    );
+    assert.equal(deskAuto.settlement, "allow-once");
+    assert.equal(interactions.listPending(multiConv).length, 0);
+
+    const other = interactions.create(multiConv, browser, 5000, 10, admin.id);
+    const pendingBrowser = interactions.listPending(multiConv)[0]!;
+    assert.ok(pendingBrowser && pendingBrowser.spec.kind === "approval" && pendingBrowser.spec.allowTask);
+    revokeToolAllowEverywhere("device:browser");
+    assert.equal((await other).settlement, "cancelled");
+    assert.equal(interactions.decide(pendingBrowser.id, "allow-task", "admin", admin.id), undefined);
+
+    // 结束任务后立即失效
+    endChannelTaskGrant(multiConv, activeTask);
+    activeTask = "task_2";
+    const pDesk2 = interactions.create(
+      multiConv,
+      { kind: "approval", title: "桌面控制：apps", detail: "{}", toolKey: "device:desktop", allowToolSession: true, scopedToolTask: true },
+      5000,
+      10,
+    );
+    const reqDesk2 = interactions.listPending(multiConv)[0];
+    assert.ok(reqDesk2, "任务结束后桌面控制放行必须失效");
+    interactions.decide(reqDesk2!.id, "deny", "admin", admin.id);
+    await pDesk2;
+  } finally {
+    interactions.channelScope = prevResolver;
+    clearConversationToolAllows(soloConv);
+    clearConversationToolAllows(multiConv);
+    channels.deleteBotChannel(admin.id, soloCh.id);
+    channels.deleteBotChannel(admin.id, multiCh.id);
+  }
+});
+
+test("临时放行绑定用户与进程，普通命令不能冒用设备键，撤销取消并行旧卡", async () => {
+  const { interactions: ix } = await import("../src/core/interactions.js");
+  const policy = await import("../src/core/approval-policy.js");
+  const key = "web:device-revoke";
+  const spec = { kind: "approval", title: "桌面控制：apps", toolKey: "device:desktop", detail: "{}", scopedToolTask: true } as const;
+  const add = (owner?: number, actor = admin.id) => ix.create(key, spec, 5000, owner, actor);
+  const first = add(1);
+  const second = add(1);
+  const different = [add(2), add(1, alice.id), add(), ix.create(key, { ...spec, scopedToolTask: false }, 5000, 1)];
+  const id = ix.listPending(key)[0]!.id;
+  assert.equal(ix.decide(id, "allow-tool-session", "test"), undefined);
+  assert.equal(ix.decide(id, "allow-tool-session", "test", alice.id), undefined);
+  assert.ok(ix.decide(id, "allow-tool-session", "test", admin.id));
+  assert.deepEqual((await Promise.all([first, second, add(1)])).map(x => x.settlement), Array(3).fill("allow-once"));
+  assert.equal(ix.listPending(key).length, 4);
+  const stale = ix.listPending(key)[0]!.id;
+  policy.revokeToolAllowEverywhere(spec.toolKey);
+  assert.equal(ix.decide(stale, "allow-tool-session", "test", admin.id), undefined);
+  assert.equal(ix.listPending(key).length, 1);
+  ix.cancelAll(key, "测试结束");
+  assert.ok((await Promise.all(different)).every(x => x.settlement === "cancelled"));
+  let nested: unknown = { field: "password" };
+  for (let i = 0; i < 30; i++) nested = [nested];
+  assert.equal(policy.classifyStructuredActionRisk({ title: "click", args: nested }).category, "credential");
+});
+
+test("macOS 托管部署、同版本外部替换、标记写入回滚与受控卸载", () => {
+  const root = fs.mkdtempSync(path.join(home, "mac-deploy-"));
+  const dir = path.join(root, "managed");
+  const src = path.join(root, "staging.app");
+  const app = path.join(root, "CuaDriver.app");
+  fs.mkdirSync(path.join(src, "Contents", "MacOS"), { recursive: true });
+  fs.writeFileSync(path.join(src, "Contents", "MacOS", "cua-driver"), "driver");
+  fs.writeFileSync(path.join(src, "Contents", "Info.plist"), "plist");
+  assert.ok(dc.deployMacApp(src, dir, app));
+  const previous = dc.verifiedMacApp(dir, app)!;
+  assert.ok(previous);
+  const blocker = path.join(dir, ".managed-app.json." + process.pid + ".tmp");
+  fs.mkdirSync(blocker);
+  assert.throws(() => dc.deployMacApp(src, dir, app));
+  assert.deepEqual(dc.verifiedMacApp(dir, app), previous);
+  fs.rmdirSync(blocker);
+  assert.ok(dc.deployMacApp(src, dir, app));
+  assert.notEqual(dc.verifiedMacApp(dir, app)!.instance, previous.instance);
+  fs.renameSync(app, app + ".managed");
+  fs.cpSync(src, app, { recursive: true });
+  assert.equal(dc.verifiedMacApp(dir, app), undefined);
+  assert.equal(dc.removeManagedMacApp(dir, app), false);
+  assert.equal(dc.deployMacApp(src, dir, app), false);
+  assert.ok(fs.existsSync(app));
+  fs.renameSync(app, app + ".external");
+  fs.renameSync(app + ".managed", app);
+  assert.ok(dc.removeManagedMacApp(dir, app));
+  assert.ok(!fs.existsSync(app) && fs.existsSync(src) && fs.existsSync(app + ".external"));
+});
+
+test("macOS daemon 并发启动去重、归属核验、停止失败和超时均不误报就绪", async () => {
+  const bin = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
+  const ok = (out: string) => ({ ok: true, code: 0, out });
+  const offline = { ok: false, code: 1, out: "Cua Driver daemon is not running" };
+  const status = (state: string) => ok("Cua Driver daemon is running\n  pid: 101\n  tool calls: " + state);
+  let mode = "off", launches = 0, stops = 0;
+  const exec = async (cmd: string, args: string[]) => {
+    if (cmd === "/bin/ps") return ok(mode === "external" ? "/other" + bin : bin);
+    if (args[0] === "status") return mode === "off" ? offline : status(mode === "open" ? "open" : "waiting for permissions");
+    if (args[0] === "stop") { stops++; return { ...offline, out: "stop failed" }; }
+    assert.equal(cmd, "/usr/bin/open");
+    launches++;
+    mode = "open";
+    return ok("");
+  };
+  const start = () => dc.ensureDesktopDaemonReady(bin, { exec, managed: true, sleepMs: 1 });
+  await Promise.all([start(), start(), start()]);
+  assert.equal(launches, 1);
+  mode = "external";
+  await assert.rejects(start(), /其他路径/);
+  assert.equal(stops, 0);
+  mode = "gated";
+  await assert.rejects(start(), /停止.*失败/);
+  assert.equal(stops, 1);
+  assert.equal(launches, 1);
+  await assert.rejects(dc.ensureDesktopDaemonReady(bin, { exec: async () => ok("unknown") }), /无法确认/);
+  await assert.rejects(dc.ensureDesktopDaemonReady(bin, {
+    exec: async cmd => cmd === bin ? offline : ok(""), timeoutMs: 10, sleepMs: 1,
+  }), /超时/);
+  assert.ok(dc.parseDoctorReport("desktop", { ok: true, out: "[ok  ] input monitoring: not granted (optional, not used for sending input)" }).ok);
 });

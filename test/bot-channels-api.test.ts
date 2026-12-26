@@ -195,6 +195,22 @@ test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本
     assert.equal((await p2).settlement, "allow-session");
   }
 
+  await t.test("只允许群组本人按 Bot、话题和工具收回放行", async () => {
+    const policy = await import("../src/core/approval-policy.js");
+    const key = "ch:" + channel.id + ":" + b1.id;
+    const grant = { actorId: admin.id, toolKey: "device:desktop", label: "桌面控制", by: "admin", category: "normal" as const };
+    policy.allowToolForConversation(key, grant);
+    const url = "/api/channels/" + channel.id;
+    const del = url + "/session-allows?toolKey=device:desktop&botId=" + b1.id;
+    assert.deepEqual((await (await req("GET", url)).json() as any).sessionAllows,
+      [{ botId: b1.id, toolKey: grant.toolKey, label: grant.label }]);
+    assert.equal((await req("DELETE", del, undefined, memberCookie)).status, 404);
+    assert.equal((await req("DELETE", del + "&topicId=other")).status, 404);
+    assert.equal((await req("DELETE", del)).status, 200);
+    assert.equal(policy.isToolAllowedForConversation(key, grant.toolKey, { actorId: admin.id }), undefined);
+    assert.equal((await req("DELETE", del)).status, 404);
+  });
+
   // 3. 未邀请时，member 无权查看或发消息
   assert.equal((await req("GET", `/api/channels/${channel.id}`, undefined, memberCookie)).status, 404);
   assert.equal((await req("POST", `/api/channels/${channel.id}/messages`, { text: "hi" }, memberCookie)).status, 400);

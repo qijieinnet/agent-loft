@@ -12,7 +12,9 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   allowToolForConversation,
+  approvalPolicyEvents,
   classifyApprovalRisk,
+  getToolGrantGeneration,
   grantChannelApproval,
   matchingChannelGrant,
   type ChannelApprovalScope,
@@ -45,6 +47,9 @@ export type Interaction = {
 
 type Entry = Interaction & {
   scope?: ChannelApprovalScope;
+  deviceActor?: string;
+  /** 隔离工具集创建时的授权代次；撤销或配置变更后代次递增，旧卡拒绝落权 */
+  grantGen?: number;
   resolve: (outcome: InteractionOutcome) => void;
   timer: NodeJS.Timeout;
 };
@@ -61,11 +66,12 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   /** 已收束的留一小段时间，供渠道回调时给出准确的「已由 xx 处理」提示 */
   private recent = new Map<string, Interaction>();
 
-  create(convKey: string, rawSpec: InteractionSpec, timeoutMs: number, owner?: number): Promise<InteractionOutcome> {
+  create(convKey: string, rawSpec: InteractionSpec, timeoutMs: number, owner?: number, deviceActor?: string): Promise<InteractionOutcome> {
     const id = `req_${crypto.randomBytes(4).toString("hex")}`;
     const now = Date.now();
     let spec: InteractionSpec = rawSpec;
     let scope: ChannelApprovalScope | undefined;
+    let grantGen: number | undefined;
 
     if (rawSpec.kind === "approval") {
       const shared = isMultiActorChannelConv(convKey);
@@ -73,16 +79,25 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       const category = rawSpec.riskCategory ?? risk.category;
       const riskLabel = rawSpec.riskLabel ?? risk.label;
       const highRisk = rawSpec.highRisk ?? risk.highRisk;
-      const toolKey = deriveApprovalToolKey(rawSpec.title, rawSpec.toolKey);
+      const derived = deriveApprovalToolKey(rawSpec.title, rawSpec.toolKey);
+      const toolKey = !rawSpec.scopedToolTask && derived?.startsWith("device:") ? "tool:" + derived : derived;
       // 资金/凭据类高风险动作绝不放开「本会话全部允许」或「同类临时放行」，每次必须确认
       const strictPerAction = category === "payment" || category === "credential";
       // 共享引擎不能记住任何人的授权。只有驱动明确标明可放行的普通操作才能复用。
-      const channelEngine = convKey.startsWith("ch:") && owner !== undefined;
-      if (channelEngine && rawSpec.scopedApproval && !rawSpec.detached && !rawSpec.allowLabel &&
+      const channelEngine = convKey.startsWith("ch:") && (owner !== undefined || !!rawSpec.scopedToolTask);
+      const isolatedTool = !!rawSpec.scopedToolTask && !!toolKey;
+      if (isolatedTool) rawSpec = { ...rawSpec, allowSession: false, alwaysLabel: undefined };
+      if (isolatedTool && toolKey) {
+        grantGen = getToolGrantGeneration(toolKey);
+      }
+      if (channelEngine && owner !== undefined && (rawSpec.scopedApproval || isolatedTool) && !rawSpec.detached && !rawSpec.allowLabel &&
         !rawSpec.denyLabel && !highRisk && !risk.highRisk && category === "normal") {
         scope = this.channelScope?.(convKey);
+        if (isolatedTool && (!scope?.personal || (deviceActor && scope.actorId !== deviceActor))) scope = undefined;
       }
-      if (shared || (channelEngine && !scope)) {
+      // 单人群组的隔离工具集（如桌面/浏览器控制）仅在本地本人会话（scope.personal）下允许按 toolKey 本会话放行；
+      // 多人群组绝不跨人共享 allowToolSession，仅允许当前发起人「本次任务允许此类」（allowTask，按 toolKey 隔离）。
+      if (shared || (channelEngine && !scope) || (isolatedTool && owner === undefined)) {
         rawSpec = { ...rawSpec, allowSession: false, allowToolSession: false, alwaysLabel: undefined };
       }
       const allowToolSession =
@@ -92,7 +107,7 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       spec = {
         ...rawSpec,
         allowTask: shared && !!scope,
-        allowActorSession: shared && !!scope?.personal,
+        allowActorSession: shared && !isolatedTool && !!scope?.personal,
         riskCategory: category,
         riskLabel,
         highRisk,
@@ -102,8 +117,15 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       };
 
       // 单人群组的会话授权也由 Loft 兑现，之后加人或绑定群时可立即清除。
-      const scoped = scope && owner !== undefined ? matchingChannelGrant(convKey, scope, owner) : undefined;
-      const tool = allowToolSession && toolKey ? isToolAllowedForConversation(convKey, toolKey) : undefined;
+      const grantToolKey = isolatedTool ? toolKey : undefined;
+      const scoped = scope && owner !== undefined ? matchingChannelGrant(convKey, scope, owner, grantToolKey) : undefined;
+      const canUseToolAllow = allowToolSession && !!toolKey && (!channelEngine || (!shared && !!scope));
+      const tool = canUseToolAllow
+        ? isToolAllowedForConversation(convKey, toolKey, {
+            ...(isolatedTool ? { owner, grantGen, actorId: deviceActor } : {}),
+            ...(channelEngine && scope ? { owner, actorId: scope.actorId } : {}),
+          })
+        : undefined;
       const granted = scoped ?? (tool && (!highRisk || tool.category === category) ? tool : undefined);
       if (granted) {
         const autoView: Interaction = {
@@ -138,6 +160,8 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       freeText: {},
       ...(owner !== undefined ? { owner } : {}),
       scope,
+      deviceActor,
+      ...(grantGen !== undefined ? { grantGen } : {}),
       resolve,
       timer,
     };
@@ -166,6 +190,19 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
   decide(id: string, decision: Settlement, by: string, userId?: string): Interaction | undefined {
     const entry = this.pending.get(id);
     if (!entry || entry.spec.kind !== "approval") return undefined;
+    // 隔离工具集（如设备控制）授权代次已递增时，历史待处理卡一律拒绝落权
+    if (entry.grantGen !== undefined && entry.spec.toolKey && getToolGrantGeneration(entry.spec.toolKey) !== entry.grantGen) {
+      return undefined;
+    }
+    if (entry.spec.scopedToolTask && decision !== "deny") {
+      if (decision !== "allow-once" && decision !== "allow-tool-session" && decision !== "allow-task") return;
+      if (entry.deviceActor && userId !== entry.deviceActor) return;
+      if (entry.scope) {
+        const current = this.channelScope?.(entry.convKey);
+        if (!current?.personal || current.taskId !== entry.scope.taskId || current.actorId !== entry.scope.actorId ||
+          current.approverId !== userId) return;
+      }
+    }
     // 卡上没有这个按钮（比如批准计划、资金/凭据高危卡、多人/外部共享群组）就不认：不能靠手打 /approve 绕过去
     const shared = isMultiActorChannelConv(entry.convKey);
     if (entry.convKey.startsWith("ch:") && decision === "allow-always" && !entry.spec.alwaysLabel) return undefined;
@@ -180,23 +217,35 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       if (decision === "allow-actor-session" && (!shared || !entry.spec.allowActorSession)) return undefined;
       if (decision !== "allow-task" && !current.personal) return undefined;
       const grant = decision === "allow-task" ? decision : "allow-actor-session";
-      grantChannelApproval(entry.convKey, current, entry.owner, grant, by);
+      const grantToolKey = entry.spec.scopedToolTask ? entry.spec.toolKey : undefined;
+      grantChannelApproval(entry.convKey, current, entry.owner, grant, by, grantToolKey);
       const settled = this.settle(id, grant, by);
       for (const other of [...this.pending.values()]) {
+        const otherToolKey = other.spec.kind === "approval" && other.spec.scopedToolTask ? other.spec.toolKey : undefined;
         if (other.convKey === entry.convKey && other.owner === entry.owner && other.scope?.taskId === current.taskId &&
-          other.scope.actorId === current.actorId) this.settle(other.id, grant, by);
+          other.scope.actorId === current.actorId && other.deviceActor === entry.deviceActor && otherToolKey === grantToolKey &&
+          (other.grantGen === undefined || other.grantGen === entry.grantGen)) this.settle(other.id, grant, by);
       }
       return settled;
     }
     if (shared && decision !== "allow-once" && decision !== "deny") return undefined;
     if (decision === "allow-session" && !entry.spec.allowSession) return undefined;
     if (decision === "allow-tool-session" && (!entry.spec.allowToolSession || !entry.spec.toolKey)) return undefined;
+    if (decision === "allow-tool-session" && entry.owner !== undefined && entry.convKey.startsWith("ch:")) {
+      const current = this.channelScope?.(entry.convKey);
+      if (!entry.scope || !current || entry.owner === undefined || !current.personal ||
+        current.taskId !== entry.scope.taskId || current.approverId !== userId ||
+        current.actorId !== entry.scope.actorId) return undefined;
+    }
     if (decision === "allow-tool-session" && entry.spec.toolKey) {
       allowToolForConversation(entry.convKey, {
         toolKey: entry.spec.toolKey,
-        label: entry.spec.toolKey,
+        label: entry.spec.toolLabel ?? entry.spec.toolKey,
         category: entry.spec.riskCategory ?? "normal",
         by,
+        ...(entry.spec.scopedToolTask || entry.convKey.startsWith("ch:") ? { owner: entry.owner } : {}),
+        actorId: entry.scope?.actorId ?? entry.deviceActor,
+        ...(entry.grantGen !== undefined ? { grantGen: entry.grantGen } : {}),
       });
     }
     const settled = this.settle(id, decision, by);
@@ -204,6 +253,11 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       for (const other of [...this.pending.values()]) {
         if (other.convKey !== entry.convKey || other.spec.kind !== "approval") continue;
         if (!other.spec.allowToolSession || other.spec.toolKey !== entry.spec.toolKey) continue;
+        if (other.deviceActor !== entry.deviceActor) continue;
+        if (!!other.spec.scopedToolTask !== !!entry.spec.scopedToolTask) continue;
+        if ((entry.spec.scopedToolTask || entry.convKey.startsWith("ch:")) && other.owner !== entry.owner) continue;
+        if (entry.scope && (other.scope?.actorId !== entry.scope.actorId || other.scope?.taskId !== entry.scope.taskId)) continue;
+        if (other.grantGen !== undefined && other.grantGen !== entry.grantGen) continue;
         if (other.spec.highRisk && other.spec.riskCategory !== entry.spec.riskCategory) continue;
         this.settle(other.id, "allow-tool-session", `${by}（随「本会话允许此类操作」）`);
       }
@@ -308,6 +362,18 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
     }
   }
 
+  /** 配置变更或权限撤销时，立即取消挂起中对应 toolKey 的全部旧审批卡，防止旧卡重新落权 */
+  cancelDeviceApprovals(convKey?: string, toolKey?: string): Interaction[] {
+    const out: Interaction[] = [];
+    for (const entry of [...this.pending.values()]) {
+      if (entry.spec.kind !== "approval" || !entry.spec.scopedToolTask) continue;
+      if ((convKey && entry.convKey !== convKey) || (toolKey && entry.spec.toolKey !== toolKey)) continue;
+      const settled = this.settle(entry.id, "cancelled", "设备控制权限或配置已变更");
+      if (settled) out.push(settled);
+    }
+    return out;
+  }
+
   /** 取消某会话上所有挂着的请求。中断、切目录、开新会话时必须调用。 */
   cancelAll(convKey: string, note: string, keepDetached: boolean | ((ix: Interaction) => boolean) = false): Interaction[] {
     const out: Interaction[] = [];
@@ -408,3 +474,4 @@ export const SETTLEMENT_LABEL: Record<Settlement, string> = {
 };
 
 export const interactions = new InteractionCenter();
+approvalPolicyEvents.on("revoked", (key, toolKey) => interactions.cancelDeviceApprovals(key, toolKey));

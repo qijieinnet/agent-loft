@@ -105,7 +105,6 @@ export const FORBIDDEN_BROWSER_OVERRIDE_KEYS = new Set([
 
 let testDeps: DeviceControlDeps = {};
 const probeCache = new Map<DeviceToolId, ProbeSnapshot>();
-const activeJobs = new Map<DeviceToolId, Promise<void>>();
 const jobStates: Record<DeviceToolId, { busy: boolean; stage?: string; output: string; error?: string }> = {
   browser: { busy: false, output: "" },
   desktop: { busy: false, output: "" },
@@ -114,7 +113,6 @@ const jobStates: Record<DeviceToolId, { busy: boolean; stage?: string; output: s
 export function _setDeviceControlDepsForTest(next?: DeviceControlDeps): void {
   testDeps = next ?? {};
   probeCache.clear();
-  activeJobs.clear();
   jobStates.browser = { busy: false, output: "" };
   jobStates.desktop = { busy: false, output: "" };
 }
@@ -136,6 +134,62 @@ function managedDir(id: DeviceToolId): string {
   return path.join(deviceToolsRoot(), id === "browser" ? "agent-browser" : "cua-driver");
 }
 
+const MANAGED_APP_MARKER = ".managed-app.json";
+const SYSTEM_CUA_APP_PATH = "/Applications/CuaDriver.app";
+
+type ManagedAppMarker = {
+  appPath: string;
+  instance: string;
+  binSha256: string;
+  plistSha256: string;
+  installedAt?: string;
+};
+
+// 同版本外部重装也会改变目录的文件标识。拒绝目录或内部文件被重定向到符号链接。
+function macAppInstance(app: string): string | undefined {
+  const stat = fs.lstatSync(app, { bigint: true, throwIfNoEntry: false });
+  return stat?.isDirectory() ? [stat.dev, stat.ino, stat.birthtimeNs].join(":") : undefined;
+}
+
+type AppIdentity = Pick<ManagedAppMarker, "instance" | "binSha256" | "plistSha256">;
+// 每次网关权限复核都会解析路径。只有文件元数据变化时才重新读取数十 MB 的二进制。
+let lastIdentity: { stamp: string; value: AppIdentity } | undefined;
+export function computeMacAppIdentity(app: string, fresh = false): AppIdentity | undefined {
+  try {
+    const instance = macAppInstance(app);
+    if (!instance) return;
+    const contents = path.join(app, "Contents");
+    const mac = path.join(contents, "MacOS");
+    if (!fs.lstatSync(contents).isDirectory() || !fs.lstatSync(mac).isDirectory()) return;
+    const files = [path.join(mac, "cua-driver"), path.join(contents, "Info.plist")];
+    const stats = files.map(f => fs.lstatSync(f, { bigint: true }));
+    if (stats.some(st => !st.isFile() || st.size > MAX_EXTRACTED_BYTES)) return;
+    const stamp = [instance, ...stats.map(st => [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":"))].join("/");
+    if (!fresh && lastIdentity?.stamp === stamp) return lastIdentity.value;
+    const hash = (file: string) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    const value = { instance, binSha256: hash(files[0]!), plistSha256: hash(files[1]!) };
+    lastIdentity = { stamp, value };
+    return value;
+  } catch {
+    return;
+  }
+}
+
+function sameApp(a: AppIdentity | undefined, b: AppIdentity): boolean {
+  return !!a && a.instance === b.instance && a.binSha256 === b.binSha256 && a.plistSha256 === b.plistSha256;
+}
+
+export function verifiedMacApp(dir: string, expected: string, fresh = false): ManagedAppMarker | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, MANAGED_APP_MARKER), "utf8")) as ManagedAppMarker;
+    if (parsed.appPath === expected && sameApp(computeMacAppIdentity(expected, fresh), parsed)) return parsed;
+  } catch { /* 缺失、旧格式、损坏的标记均视为非托管 */ }
+}
+
+function readVerifiedManagedAppPath(): string | undefined {
+  return verifiedMacApp(managedDir("desktop"), SYSTEM_CUA_APP_PATH)?.appPath;
+}
+
 function managedBinaryCandidates(id: DeviceToolId): string[] {
   const dir = managedDir(id);
   if (id === "browser") {
@@ -144,7 +198,9 @@ function managedBinaryCandidates(id: DeviceToolId): string[] {
     ];
   }
   if (process.platform === "darwin") {
+    const appPath = readVerifiedManagedAppPath();
     return [
+      ...(appPath ? [path.join(appPath, "Contents", "MacOS", "cua-driver")] : []),
       path.join(dir, "CuaDriver.app", "Contents", "MacOS", "cua-driver"),
       path.join(dir, "bin", "cua-driver"),
     ];
@@ -206,15 +262,28 @@ export function resolveDeviceBinary(id: DeviceToolId): string | undefined {
 
 function isManagedBinary(id: DeviceToolId, binPath: string | undefined): boolean {
   if (!binPath) return false;
-  try {
-    const managedRoot = fs.existsSync(managedDir(id)) ? fs.realpathSync(managedDir(id)) : path.resolve(managedDir(id));
-    const resolved = fs.existsSync(binPath) ? fs.realpathSync(binPath) : path.resolve(binPath);
-    return resolved === managedRoot || resolved.startsWith(`${managedRoot}${path.sep}`);
-  } catch {
-    const managedRoot = path.resolve(managedDir(id));
-    const resolved = path.resolve(binPath);
-    return resolved === managedRoot || resolved.startsWith(`${managedRoot}${path.sep}`);
+  const roots = [managedDir(id)];
+  if (id === "desktop" && process.platform === "darwin") {
+    const appPath = readVerifiedManagedAppPath();
+    if (appPath) roots.push(appPath);
   }
+  const resolved = (() => {
+    try {
+      return fs.existsSync(binPath) ? fs.realpathSync(binPath) : path.resolve(binPath);
+    } catch {
+      return path.resolve(binPath);
+    }
+  })();
+  return roots.some((root) => {
+    const managedRoot = (() => {
+      try {
+        return fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+      } catch {
+        return path.resolve(root);
+      }
+    })();
+    return resolved === managedRoot || resolved.startsWith(`${managedRoot}${path.sep}`);
+  });
 }
 
 /** 构造最小化运行环境：避免把服务端环境变量中的密钥传给安装、探测或外部驱动进程 */
@@ -367,7 +436,9 @@ export function parseDoctorReport(id: DeviceToolId, res: { ok: boolean; out: str
     .map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").trim())
     .filter(Boolean);
   const problemPattern = /(✗|✘|❌|\[fail\]|\[error\]|\[warn\]|not granted|permission denied|missing|not installed|not running|unavailable|cannot connect|failed|denied)/i;
-  const problemLines = allLines.filter((l) => problemPattern.test(l));
+  // 忽略驱动明确标记为 [ok] 且属于可选能力的提示行（例如 macOS input monitoring: not granted (optional...)）
+  const isBenignOptionalOk = (line: string) => /^\[ok\s*\]/i.test(line) && /\(optional\b/i.test(line);
+  const problemLines = allLines.filter((l) => !isBenignOptionalOk(l) && problemPattern.test(l));
   const problemLine = problemLines[0];
   if (res.ok && !problemLine) {
     return {
@@ -430,7 +501,134 @@ function findInstalledChromiumExecutable(installLog = ""): string | undefined {
   return undefined;
 }
 
-async function probeRaw(id: DeviceToolId): Promise<Omit<ProbeSnapshot, "checkedAt">> {
+/** 从二进制路径反推其所属 macOS .app 应用包（仅标准 *.app/Contents/MacOS/cua-driver 布局返回） */
+export function resolveMacAppBundleFromBinary(binPath: string): string | undefined {
+  if (!binPath) return undefined;
+  const norm = path.resolve(binPath);
+  if (path.basename(norm) !== "cua-driver") return;
+  const macosDir = path.dirname(norm);
+  if (path.basename(macosDir) !== "MacOS") return undefined;
+  const contentsDir = path.dirname(macosDir);
+  if (path.basename(contentsDir) !== "Contents") return undefined;
+  const appDir = path.dirname(contentsDir);
+  if (!appDir.toLowerCase().endsWith(".app")) return undefined;
+  return appDir;
+}
+
+/** 解析 macOS `cua-driver diagnose` 输出中的真实 TCC 权限状态 */
+export function parseMacDesktopDiagnose(raw: string): DeviceDoctorReport | undefined {
+  const accMatch = /accessibility\s*\(AXIsProcessTrusted\)\s*:\s*(true|false|unknown)/i.exec(raw);
+  const scrMatch = /screen recording\s*\(CGPreflightScreenCaptureAccess\)\s*:\s*(true|false|unknown)/i.exec(raw);
+  if (!accMatch && !scrMatch) return undefined;
+  const acc = accMatch?.[1]?.toLowerCase();
+  const scr = scrMatch?.[1]?.toLowerCase();
+  if (acc === "true" && scr === "true") {
+    return {
+      ok: true,
+      summary: "macOS 辅助功能与录屏权限均已就绪",
+      details: ["accessibility (AXIsProcessTrusted): true", "screen recording (CGPreflightScreenCaptureAccess): true"],
+    };
+  }
+  const missing: string[] = [];
+  if (acc === "false") missing.push("辅助功能");
+  if (scr === "false") missing.push("录屏与系统录音");
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      summary: `缺少 macOS 系统权限：${missing.join("、")}（请在「系统设置 → 隐私与安全性」为 CuaDriver 开启后点击刷新）`,
+      details: [
+        `accessibility (AXIsProcessTrusted): ${acc ?? "unknown"}`,
+        `screen recording (CGPreflightScreenCaptureAccess): ${scr ?? "unknown"}`,
+      ],
+    };
+  }
+  return undefined;
+}
+
+type DaemonExec = (cmd: string, args: string[], timeoutMs: number, env: NodeJS.ProcessEnv) => Promise<{ ok: boolean; code: number; out: string }>;
+
+const daemonStartInFlight = new Map<string, Promise<void>>();
+const offline = (out: string) => /^Cua Driver daemon is not running\b/im.test(out);
+const running = (out: string) => /^Cua Driver daemon is running\b/im.test(out);
+
+async function checkDaemonOwner(bin: string, out: string, exec: DaemonExec): Promise<boolean> {
+  const pid = /^\s*pid:\s*(\d+)\s*$/im.exec(out)?.[1];
+  if (!pid) return false;
+  const ps = await exec("/bin/ps", ["-p", pid, "-o", "comm="], 3000, desktopRuntimeEnv());
+  if (!ps.ok || !path.isAbsolute(ps.out.trim())) return false;
+  const canonical = (p: string) => fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+  return canonical(ps.out.trim()) === canonical(bin);
+}
+
+async function stopDaemon(bin: string, exec: DaemonExec, pause: number, signal?: AbortSignal) {
+  const env = desktopRuntimeEnv();
+  const state = await exec(bin, ["status"], 3000, env);
+  if (offline(state.out)) return;
+  if (!state.ok || !running(state.out) || !await checkDaemonOwner(bin, state.out, exec)) {
+    throw new Error("无法确认 CuaDriver 后台服务归属，已取消停止操作");
+  }
+  signal?.throwIfAborted();
+  const stopped = await exec(bin, ["stop"], 3000, env);
+  if (!stopped.ok) throw new Error("停止 CuaDriver 后台服务失败");
+  const deadline = Date.now() + 3000;
+  do {
+    const state = await exec(bin, ["status"], 2000, env);
+    if (offline(state.out)) return;
+    await new Promise(r => setTimeout(r, pause));
+  } while (Date.now() < deadline);
+  throw new Error("无法确认旧 CuaDriver 后台服务已退出");
+}
+
+/** 只在确认离线时启动。首次权限门控仅允许重启 Loft 托管的同路径进程。 */
+export async function ensureDesktopDaemonReady(
+  bin: string,
+  opts: { exec?: DaemonExec; sleepMs?: number; timeoutMs?: number; signal?: AbortSignal; managed?: boolean } = {},
+): Promise<void> {
+  if (!opts.exec && (process.platform !== "darwin" || testDeps.probe || testDeps.resolveBinary)) return;
+  const app = resolveMacAppBundleFromBinary(bin);
+  if (!app) return;
+  const key = opts.exec ? app : fs.realpathSync(app);
+  const exec = opts.exec ?? execText;
+  const env = desktopRuntimeEnv();
+  const signal = opts.signal;
+  const pause = opts.sleepMs ?? 250;
+  const sleep = () => new Promise(r => setTimeout(r, pause));
+  signal?.throwIfAborted();
+  const existing = daemonStartInFlight.get(key);
+  if (existing) return existing;
+  const run = (async () => {
+    const deadline = Date.now() + (opts.timeoutMs ?? 10000);
+    let launched = false;
+    do {
+      signal?.throwIfAborted();
+      const state = await exec(bin, ["status"], 2500, env);
+      signal?.throwIfAborted();
+      if (state.ok && running(state.out)) {
+        if (!await checkDaemonOwner(bin, state.out, exec)) throw new Error("其他路径的 CuaDriver 正在运行，请先退出该版本");
+        if (/tool calls:\s*open\b/i.test(state.out)) return;
+        if (!/waiting for permissions/i.test(state.out) || launched || !(opts.managed ?? isManagedBinary("desktop", bin))) {
+          throw new Error("CuaDriver 尚未开放工具调用，请检查权限或重启应用");
+        }
+        await stopDaemon(bin, exec, pause, signal);
+      } else if (launched || /daemon is starting/i.test(state.out)) {
+        await sleep();
+        continue;
+      } else if (!offline(state.out)) {
+        throw new Error("无法确认 CuaDriver 后台服务状态，已取消重复启动");
+      }
+      signal?.throwIfAborted();
+      const launch = await exec("/usr/bin/open", ["-g", "-n", app, "--args", "serve", "--no-permissions-gate"], 5000, env);
+      if (!launch.ok) throw new Error("启动 CuaDriver.app 失败：" + launch.out.slice(0, 200));
+      launched = true;
+      await sleep();
+    } while (Date.now() < deadline);
+    throw new Error("等待 CuaDriver.app 后台服务就绪超时");
+  })();
+  daemonStartInFlight.set(key, run);
+  try { await run; } finally { daemonStartInFlight.delete(key); }
+}
+
+async function probeRaw(id: DeviceToolId, installing: boolean): Promise<Omit<ProbeSnapshot, "checkedAt">> {
   if (testDeps.probe) return testDeps.probe(id);
   const bin = resolveDeviceBinary(id);
   if (!bin) {
@@ -450,6 +648,36 @@ async function probeRaw(id: DeviceToolId): Promise<Omit<ProbeSnapshot, "checkedA
   }
   const version = parseVersion(ver.out);
   if (id === "desktop") {
+    if (process.platform === "darwin" && resolveMacAppBundleFromBinary(bin)) {
+      try {
+        if (mcpHubEnabled() && (installing || (!jobStates.desktop.busy && config().deviceControl.desktop.enabled))) {
+          await ensureDesktopDaemonReady(bin);
+        } else {
+          const state = await execText(bin, ["status"], 3000, env);
+          if (!state.ok || !running(state.out) || !/tool calls:\s*open\b/i.test(state.out) || !await checkDaemonOwner(bin, state.out, execText)) {
+            throw new Error("CuaDriver 未就绪，开启后可重新检测");
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          installed: true,
+          managed,
+          binaryPath: bin,
+          ...(version ? { version } : {}),
+          doctor: { ok: false, summary: msg, details: [msg] },
+        };
+      }
+      const diag = await execText(bin, ["diagnose"], 10_000, env);
+      const macReport = parseMacDesktopDiagnose(diag.out);
+      if (macReport && (diag.ok || !macReport.ok)) {
+        return { installed: true, managed, binaryPath: bin, ...(version ? { version } : {}), doctor: macReport };
+      }
+      if (!diag.ok || /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/i.test(diag.out)) {
+        return { installed: true, managed, binaryPath: bin, version,
+          doctor: { ok: false, summary: "无法确认 macOS 辅助功能或录屏权限，请刷新重试", details: [] } };
+      }
+    }
     const doc = await execText(bin, ["doctor"], 15_000, env);
     return { installed: true, managed, binaryPath: bin, ...(version ? { version } : {}), doctor: parseDoctorReport("desktop", doc) };
   }
@@ -488,10 +716,11 @@ function hostDesktopPrecheck(): DeviceDoctorReport | undefined {
   return undefined;
 }
 
-async function getProbe(id: DeviceToolId, refresh = false): Promise<ProbeSnapshot> {
+async function getProbe(id: DeviceToolId, refresh = false, installing = false): Promise<ProbeSnapshot> {
   const cached = probeCache.get(id);
   if (!refresh && cached && Date.now() - cached.checkedAt < PROBE_TTL_MS) return cached;
-  const fresh = { ...(await probeRaw(id)), checkedAt: Date.now() };
+  const fresh = { ...(await probeRaw(id, installing)), checkedAt: Date.now() };
+  if (jobStates[id].busy && !installing) return fresh;
   probeCache.set(id, fresh);
   return fresh;
 }
@@ -828,6 +1057,92 @@ async function installBrowserReal(report: (stage: string, chunk?: string) => voi
   }
 }
 
+// 不通过用户自定义路径停止守护进程。安装/卸载只管理本实例持有的副本。
+async function stopManagedDesktop() {
+  const managed = managedBinaryCandidates("desktop").find(bin => isExecutable(bin) && isManagedBinary("desktop", bin));
+  if (!managed) return;
+  const state = await execText(managed, ["status"], 3000, desktopRuntimeEnv());
+  if (offline(state.out)) return;
+  if (state.ok && running(state.out) && !await checkDaemonOwner(managed, state.out, execText)) {
+    throw new Error("正在运行的 CuaDriver 归属不明，请先退出后重试");
+  }
+  await stopDaemon(managed, execText, 150);
+}
+
+// 先移入私有目录并复核同一个实例，再递归清理。遇到外部替换，保留并尽量原路还原。
+function moveOwnedApp(app: string, dest: string, owner: AppIdentity) {
+  if (!sameApp(computeMacAppIdentity(app, true), owner)) throw new Error("CuaDriver.app 已被替换，停止操作");
+  fs.renameSync(app, dest);
+  if (!sameApp(computeMacAppIdentity(dest, true), owner)) {
+    if (!fs.lstatSync(app, { throwIfNoEntry: false })) fs.renameSync(dest, app);
+    throw new Error("CuaDriver.app 归属已变化，已保留该副本");
+  }
+}
+
+export function removeManagedMacApp(dir: string, app: string): boolean {
+  const marker = verifiedMacApp(dir, app, true);
+  if (!marker) return false;
+  const trash = fs.mkdtempSync(path.join(path.dirname(app), ".loft-remove-"));
+  moveOwnedApp(app, path.join(trash, "CuaDriver.app"), marker);
+  fs.rmSync(trash, { recursive: true });
+  return true;
+}
+
+/** 只在目标卷内 rename。应用和标记均准备完成后才切换，失败时保留旧托管标记及应用。 */
+export function deployMacApp(src: string, dir: string, app: string): boolean {
+  const previous = verifiedMacApp(dir, app, true);
+  const exists = (p: string) => !!fs.lstatSync(p, { throwIfNoEntry: false });
+  if (exists(app) && !previous) return false;
+  let tmp: string;
+  try {
+    tmp = fs.mkdtempSync(path.join(path.dirname(app), ".loft-install-"));
+  } catch (err) {
+    if (!previous && ["EPERM", "EACCES", "EROFS"].includes((err as NodeJS.ErrnoException).code ?? "")) return false;
+    throw err;
+  }
+  const staged = path.join(tmp, "new.app");
+  const backup = path.join(tmp, "old.app");
+  let installed: AppIdentity | undefined;
+  let committed = false;
+  try {
+    fs.cpSync(src, staged, { recursive: true, verbatimSymlinks: true });
+    const identity = computeMacAppIdentity(staged, true);
+    const source = computeMacAppIdentity(src, true);
+    if (!identity || !source || identity.binSha256 !== source.binSha256 || identity.plistSha256 !== source.plistSha256) {
+      throw new Error("CuaDriver.app 复制后校验失败");
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (previous) moveOwnedApp(app, backup, previous);
+    if (exists(app)) throw new Error("检测到外部 CuaDriver.app，已停止安装");
+    fs.renameSync(staged, app);
+    installed = identity;
+    if (!sameApp(computeMacAppIdentity(app, true), identity)) throw new Error("CuaDriver.app 切换后校验失败");
+    writeJsonAtomic(path.join(dir, MANAGED_APP_MARKER), {
+      appPath: app, ...identity, installedAt: new Date().toISOString(),
+    } satisfies ManagedAppMarker);
+    committed = true;
+  } catch (err) {
+    if (installed) moveOwnedApp(app, staged, installed);
+    if (previous && exists(backup) && !exists(app)) fs.renameSync(backup, app);
+    throw err;
+  } finally {
+    // 回滚失败时保留备份以便恢复。
+    if (committed || !exists(backup)) fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  fs.rmSync(path.join(dir, "CuaDriver.app"), { recursive: true, force: true });
+  fs.rmSync(path.join(dir, "bin"), { recursive: true, force: true });
+  return true;
+}
+
+async function prepareDeviceChange(id: DeviceToolId) {
+  deviceControlEvents.emit("changed", id);
+  if (id !== "desktop" || process.platform !== "darwin" || testDeps.install || testDeps.uninstall) return;
+  // busy 阻止新调用，旧调用须先收到上游完成回执，才允许停止 daemon。
+  const { waitForDesktopIdle } = await import("./mcp-hub.js");
+  await waitForDesktopIdle();
+  await Promise.allSettled([...daemonStartInFlight.values()]);
+}
+
 async function installDesktopReal(report: (stage: string, chunk?: string) => void): Promise<void> {
   const support = platformSupport("desktop");
   if (!support.supported) throw new Error(support.reason ?? "当前平台不支持自动安装 cua-driver");
@@ -932,6 +1247,13 @@ async function installDesktopReal(report: (stage: string, chunk?: string) => voi
     if (!check.ok) throw new Error(`验证 cua-driver 失败：${check.out.slice(0, 240)}`);
 
     const targetDir = managedDir("desktop");
+    if (process.platform === "darwin") {
+      await stopManagedDesktop();
+      if (deployMacApp(path.join(staging, "CuaDriver.app"), targetDir, SYSTEM_CUA_APP_PATH)) {
+        fs.rmSync(staging, { recursive: true, force: true });
+        return;
+      }
+    }
     await atomicSwapDir(staging, targetDir, async () => {
       const swappedBin =
         process.platform === "darwin"
@@ -950,7 +1272,7 @@ async function installDesktopReal(report: (stage: string, chunk?: string) => voi
 
 export async function startDeviceToolInstall(id: DeviceToolId, opts: { autoEnable?: boolean } = {}): Promise<DeviceToolStatus> {
   if (!DEVICE_TOOL_IDS.includes(id)) throw new Error("未知的设备控制组件");
-  if (activeJobs.has(id)) return getDeviceToolStatus(id, false);
+  if (jobStates[id].busy) return getDeviceToolStatus(id, false);
   const support = platformSupport(id);
   if (!support.supported && !testDeps.install) throw new Error(support.reason ?? "当前平台不支持自动安装");
 
@@ -968,8 +1290,9 @@ export async function startDeviceToolInstall(id: DeviceToolId, opts: { autoEnabl
     }
   };
 
-  const job = (async () => {
+  void (async () => {
     try {
+      await prepareDeviceChange(id);
       if (testDeps.install) {
         await testDeps.install(id, report);
       } else if (id === "browser") {
@@ -984,7 +1307,7 @@ export async function startDeviceToolInstall(id: DeviceToolId, opts: { autoEnabl
         saveConfig(cleared);
       }
       invalidateDeviceControlCache(id);
-      const probe = await getProbe(id, true);
+      const probe = await getProbe(id, true, opts.autoEnable !== false);
       if (!probe.installed) throw new Error("安装已完成，但未检测到可执行文件");
       const readyNow = mcpHubEnabled() && probe.doctor?.ok !== false;
       if (readyNow) {
@@ -1013,17 +1336,27 @@ export async function startDeviceToolInstall(id: DeviceToolId, opts: { autoEnabl
     } finally {
       state.busy = false;
       state.stage = undefined;
-      activeJobs.delete(id);
     }
   })();
 
-  activeJobs.set(id, job);
   return getDeviceToolStatus(id, false);
 }
 
 export async function uninstallDeviceTool(id: DeviceToolId): Promise<DeviceToolStatus> {
   if (!DEVICE_TOOL_IDS.includes(id)) throw new Error("未知的设备控制组件");
-  if (activeJobs.has(id)) throw new Error("正在安装中，请稍后再卸载");
+  if (jobStates[id].busy) throw new Error("正在安装或卸载，请稍后再试");
+  jobStates[id].busy = true;
+  try {
+    await prepareDeviceChange(id);
+    await removeDeviceTool(id);
+  } finally {
+    jobStates[id].busy = false;
+    invalidateDeviceControlCache(id);
+  }
+  return getDeviceToolStatus(id, true);
+}
+
+async function removeDeviceTool(id: DeviceToolId) {
   if (id === "browser" && !testDeps.uninstall) {
     const profilesRoot = browserProfilesRoot();
     if (fs.existsSync(profilesRoot)) {
@@ -1036,6 +1369,10 @@ export async function uninstallDeviceTool(id: DeviceToolId): Promise<DeviceToolS
   if (testDeps.uninstall) {
     await testDeps.uninstall(id);
   } else {
+    if (id === "desktop" && process.platform === "darwin") {
+      await stopManagedDesktop();
+      removeManagedMacApp(managedDir("desktop"), SYSTEM_CUA_APP_PATH);
+    }
     fs.rmSync(managedDir(id), { recursive: true, force: true });
     if (id === "browser") {
       fs.rmSync(path.join(deviceToolsRoot(), "agent-browser-profiles"), { recursive: true, force: true });
@@ -1051,7 +1388,6 @@ export async function uninstallDeviceTool(id: DeviceToolId): Promise<DeviceToolS
   jobStates[id] = { busy: false, output: "" };
   invalidateDeviceControlCache(id);
   deviceControlEvents.emit("changed", id);
-  return getDeviceToolStatus(id, true);
 }
 
 // ---------- 用户隔离：浏览器会话与配置目录 ----------
@@ -1361,7 +1697,7 @@ export function resolvedDeviceControlMcp(
   if (!user || user.disabled) return { mcp, descriptions, ask };
 
   const dc = config().deviceControl;
-  if (dc.browser.enabled && canUseDeviceBrowser(user) && isBrowserIsolationHealthy(user.id)) {
+  if (!jobStates.browser.busy && dc.browser.enabled && canUseDeviceBrowser(user) && isBrowserIsolationHealthy(user.id)) {
     const bin = resolveDeviceBinary("browser");
     if (bin) {
       try {
@@ -1385,17 +1721,18 @@ export function resolvedDeviceControlMcp(
       }
     }
   }
-  if (dc.desktop.enabled && canUseDeviceDesktop(user)) {
+  if (!jobStates.desktop.busy && dc.desktop.enabled && canUseDeviceDesktop(user)) {
     const bin = resolveDeviceBinary("desktop");
     if (bin) {
-      const spec = commandSpec(bin, ["mcp"]);
+      // 传入 --foreground 允许窗口聚焦、原生菜单及 macOS 系统保存/打开对话框交互
+      const spec = commandSpec(bin, ["mcp", "--foreground"]);
       mcp[DEVICE_DESKTOP_MCP_NAME] = {
         type: "stdio",
         command: spec.command,
         args: spec.args,
         env: desktopRuntimeEnv(),
       };
-      descriptions[DEVICE_DESKTOP_MCP_NAME] = "电脑桌面控制（cua-driver）：查看屏幕与窗口、点击鼠标、输入键盘、操作本机图形桌面应用";
+      descriptions[DEVICE_DESKTOP_MCP_NAME] = "电脑桌面控制（cua-driver）：查看屏幕与窗口、点击鼠标、输入键盘、操作本机图形桌面应用。原生对话框请先用 apps 聚焦目标应用并确认当前窗口。";
       if (dc.desktop.ask) ask.push(DEVICE_DESKTOP_MCP_NAME);
     }
   }

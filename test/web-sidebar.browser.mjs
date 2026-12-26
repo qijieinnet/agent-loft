@@ -2456,3 +2456,61 @@ for (const mobile of [false, true]) {
     await timeline.getByText("消息 ask_abc", { exact: true }).waitFor();
   });
 }
+
+for (const mobile of [false, true]) for (const colorScheme of ["light", "dark"]) {
+  test("群组设备控制审批和收回 · " + (mobile ? "390" : "1280") + " · " + colorScheme, async t => {
+    const channel = {
+      id: "ch_qa", name: "开发协作", icon: "#", isOwner: true,
+      bots: [{ botId: "b1", name: "研发", agent: "claude", convKey: "ch:ch_qa:b1" }],
+      topics: [], mainState: {}, botCount: 1, userCount: 1,
+    };
+    const { page } = await fixture(t, { mobile, colorScheme, bootstrap: { botChannels: [channel] } });
+    page.setDefaultTimeout(6000);
+    let sessionAllows = [{ botId: "b1", toolKey: "device:desktop", label: "桌面控制" }];
+    const pending = [{ id: "ix_qa", convKey: "ch:ch_qa:b1", spec: {
+      kind: "approval", toolKey: "device:browser", toolLabel: "浏览器控制", title: "浏览器控制：open",
+      detail: "打开项目文档", allowToolSession: true, scopedToolTask: true,
+    }}];
+    await page.route("**/api/channels**", route => {
+      const req = route.request();
+      const { pathname, searchParams } = new URL(req.url());
+      if (pathname.endsWith("/session-allows") && req.method() === "DELETE") {
+        assert.equal(searchParams.get("toolKey"), "device:desktop");
+        assert.equal(searchParams.get("botId"), "b1");
+        assert.equal(searchParams.get("topicId"), "main");
+        sessionAllows = [];
+        return route.fulfill({ json: { ok: true } });
+      }
+      return route.fulfill({ json: { channel, channels: [channel], messages: [], pending, sessionAllows } });
+    });
+    await page.evaluate(async () => (await import("/views/channels.js")).openChannel("ch_qa"));
+    const revoke = page.getByRole("button", { name: "收回 研发 · 桌面控制" });
+    await revoke.waitFor();
+    await page.getByRole("button", { name: "本会话允许「浏览器控制」" }).waitFor();
+    const check = async name => {
+      const buttons = page.locator(".ix-card .ix-buttons button");
+      const label = name === "session" ? "本会话允许「浏览器控制」" : "本次任务允许「浏览器控制」";
+      assert.deepEqual(await buttons.allTextContents(), [label, "允许一次", "拒绝"]);
+      assert.deepEqual(await buttons.evaluateAll(btns => btns.map(b =>
+        b.matches(".primary") ? "primary" : b.matches(".danger") ? "danger" : "default"
+      )), ["primary", "default", "danger"]);
+      assert.equal(await buttons.first().evaluate(b => getComputedStyle(b).backgroundColor),
+        colorScheme === "light" ? "rgb(13, 13, 13)" : "rgb(236, 236, 236)");
+      const overflow = await page.locator(".ch-session-allows button,.ix-card button").evaluateAll(btns =>
+        btns.filter(b => b.getBoundingClientRect().left < 0 || b.getBoundingClientRect().right > innerWidth ||
+          b.scrollWidth > b.clientWidth + 1).map(b => b.textContent));
+      assert.deepEqual(overflow, []);
+      if (process.env.LOFT_QA_SHOTS) await page.screenshot({ path: process.env.LOFT_QA_SHOTS + "/" + name + "-" + (mobile ? 390 : 1280) + "-" + colorScheme + ".png" });
+    };
+    await check("session");
+    await revoke.click();
+    await revoke.waitFor({ state: "hidden" });
+    assert.equal(sessionAllows.length, 0);
+    await page.evaluate(async ix => {
+      const { onChannelWsEvent } = await import("/views/channels.js");
+      onChannelWsEvent({ t: "ch-ix", interaction: ix, channelId: "ch_qa" });
+    }, { ...pending[0], spec: { ...pending[0].spec, allowToolSession: false, allowTask: true } });
+    await page.getByRole("button", { name: "本次任务允许「浏览器控制」" }).waitFor();
+    await check("task");
+  });
+}

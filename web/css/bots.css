@@ -423,6 +423,31 @@
   color: var(--fg);
   font-size: 12px;
 }
+.ch-session-allows:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 10px 6px;
+  max-height: 100px;
+  overflow: auto;
+}
+.ch-session-allows .session-allow-chip {
+  max-width: 100%;
+  min-height: 32px;
+  padding-inline: 10px;
+  cursor: pointer;
+}
+.ch-session-allows span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ch-session-allows svg { width: 14px; height: 14px; }
+.ch-session-allows button:hover { color: var(--danger); }
+@media (pointer: coarse) {
+  .ch-session-allows .session-allow-chip { min-height: 44px; }
+}
 .session-allow-chip button {
   border: none;
   background: none;

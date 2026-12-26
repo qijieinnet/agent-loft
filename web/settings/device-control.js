@@ -108,7 +108,7 @@ export async function deviceControlTab(cfg, page) {
   const patchToolConfig = async (id, patch) => {
     const next = await api("/api/config", { method: "PUT", body: { deviceControl: { [id]: patch } } });
     Object.assign(cfg, next);
-    await loadStatus(false);
+    await loadStatus(true);
   };
 
   const runInstall = async (id) => {
@@ -117,7 +117,7 @@ export async function deviceControlTab(cfg, page) {
       title: `安装并开启${meta.title}？`,
       message: id === "browser"
         ? "将安装 agent-browser 与内置 Chromium 到实例隔离目录，装好后自动开启供有权限的智能体使用。"
-        : "将下载当前平台对应的 cua-driver 到实例隔离目录并检测桌面环境；权限就绪时自动开启，macOS 如尚未授予辅助功能/录屏权限将提示补权。",
+        : "macOS 优先安装到 /Applications/CuaDriver.app，已有外部版本或目录不可写时使用实例目录。检测通过后自动开启。",
       confirmText: "安装并开启",
     });
     if (!ok) return;
@@ -138,7 +138,7 @@ export async function deviceControlTab(cfg, page) {
     const meta = TOOL_META[id];
     const ok = await confirmDialog({
       title: `卸载${meta.title}？`,
-      message: `将关闭该功能并删除实例目录中托管安装的 ${meta.pkg}${id === "browser" ? " 与用户浏览器配置" : ""}。`,
+      message: `将关闭该功能并删除 Agent Loft 托管安装的 ${meta.pkg}${id === "browser" ? " 与用户浏览器配置" : ""}。`,
       confirmText: "卸载",
       danger: true,
     });

@@ -27,6 +27,8 @@ import {
   getBotChannelForUser,
   isChannelSharingBlocked,
   isSharedBotChannel,
+  isMultiActorChannel,
+  topicConvKey,
   latestChannelSeq,
   listBotChannelsForUser,
   listChannelBots,
@@ -81,6 +83,7 @@ import {
   stopChannelRuns,
 } from "../../core/bot-channel-orchestrator.js";
 import { botUnavailableReason, getBot, listBotsForUser } from "../../core/bots.js";
+import { listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { config } from "../../core/config.js";
 import { hub } from "../../core/hub.js";
 import { getConversation } from "../../core/store.js";
@@ -259,6 +262,17 @@ function withLiveContent(message: BotChannelMessage): BotChannelMessage {
   return run?.messageId === message.id ? { ...message, text: run.text, steps: run.steps } : message;
 }
 
+// 群组 Bot 引擎会话不走个人会话 API，只暴露当前单人群、当前话题中本人的授权。
+function channelAllows(user: User, channelId: string, topicId?: string | null) {
+  if (!canAccessBotChannel(user, channelId) || isMultiActorChannel(channelId)) return [];
+  return listChannelBots(channelId).flatMap(bot => {
+    const key = topicConvKey(bot.convKey, topicId ?? undefined);
+    return listConversationToolAllows(key)
+      .filter(a => a.actorId === user.id)
+      .map(({ toolKey, label }) => ({ botId: bot.botId, toolKey, label }));
+  });
+}
+
 function buildChannelDetail(user: User, channelId: string, topicId?: string | null) {
   const found = getBotChannelForUser(user.id, channelId);
   if (!found) throw new HttpError(404, "群组不存在或无权访问");
@@ -301,6 +315,7 @@ function buildChannelDetail(user: User, channelId: string, topicId?: string | nu
   return {
     serverTime: Date.now(),
     channel: summary,
+    sessionAllows: channelAllows(user, channelId, topicId),
     summaryText: channel.summaryText,
     summaryThroughSeq: channel.summaryThroughSeq,
     messages: messages.map(withLiveContent),
@@ -380,6 +395,15 @@ export async function handleBotChannelsApi(
 
   const rawTopic = url.searchParams.get("topicId");
   const topicId = rawTopic === null ? undefined : rawTopic === "main" || !rawTopic ? null : rawTopic;
+  if (sub === "session-allows" && method === "DELETE") {
+    const grant = channelAllows(user, channelId, topicId).find(a =>
+      a.botId === url.searchParams.get("botId") && a.toolKey === url.searchParams.get("toolKey"));
+    if (!grant) throw new HttpError(404, "放行已失效或无权操作");
+    const bot = listChannelBots(channelId).find(b => b.botId === grant.botId)!;
+    revokeConversationToolAllow(topicConvKey(bot.convKey, topicId ?? undefined), grant.toolKey);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
   const topicRoute = /^topics(?:\/([^/]+))?$/.exec(sub);
   if (topicRoute) {
     if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");

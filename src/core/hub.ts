@@ -912,7 +912,7 @@ class Hub extends EventEmitter<{
     }
     if (existing) {
       interactions.cancelAll(key, "会话已切换");
-      if (conv.botRole === "channel") clearConversationToolAllows(key);
+      clearConversationToolAllows(key);
       this.rememberRuntime(key, existing);
       this.live.delete(key);
       void existing.session.dispose();
@@ -2022,7 +2022,7 @@ class Hub extends EventEmitter<{
   private applyPermission(key: string, level: PermissionLevel | undefined): void {
     updateConversation(key, { permission: level, autoEdit: undefined });
     const conv = getConversation(key)!;
-    if (conv.botRole === "channel") clearConversationToolAllows(key);
+    clearConversationToolAllows(key);
     const live = this.live.get(key);
     live?.session.setPermission?.(this.effectivePermission(conv))?.catch((err) => {
       // 切换没生效（比如调低时 CLI 没响应）：不能让它带着旧权限继续，空闲下来就按新级别重新拉起
@@ -2826,6 +2826,7 @@ class Hub extends EventEmitter<{
       channel?: string;
       /** 多用户：发命令的人能看到哪些 agent 会话（/sessions 列哪些、/resume 能恢复哪些） */
       sessionVisible?: (sessionId: string) => boolean;
+      approverId?: string;
       /** 多用户：/approve 只能处理这些会话里的请求 */
       convVisible?: (convKey: string) => boolean;
       /** 多用户：false = 不能点会落盘的「总是允许」（见 InteractionSpec.alwaysGlobal） */
@@ -2901,7 +2902,7 @@ class Hub extends EventEmitter<{
         if (target?.spec.kind === "approval" && target.spec.alwaysGlobal && cmd.decision === "allow-always" && ctx.allowGlobalAlways === false) {
           return text(GLOBAL_ALWAYS_DENIED);
         }
-        const settled = interactions.decide(cmd.requestId, cmd.decision as ApprovalDecision, ctx.by);
+        const settled = interactions.decide(cmd.requestId, cmd.decision as ApprovalDecision, ctx.by, ctx.approverId);
         if (!settled && interactions.isPending(cmd.requestId)) {
           return text(`请求 ${cmd.requestId} 不支持 ${cmd.decision}。`);
         }

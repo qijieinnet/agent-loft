@@ -99,6 +99,11 @@ export function renderInteraction(item, { onOp } = {}) {
       await runOp(ix.id, "decide", { decision });
       for (const button of buttons) button.disabled = false;
     }
+    const scoped = spec.scopedToolTask && (spec.allowTask || (spec.allowToolSession && spec.toolKey));
+    const once = h("button", {
+      class: spec.allowSession || scoped ? "btn" : "btn primary",
+      onclick: () => decide("allow-once"),
+    }, spec.allowLabel ?? "允许一次");
     const card = h(
       "div",
       { class: `ix-card${settled ? " settled" : ""}${spec.highRisk ? " high-risk" : ""}` },
@@ -118,7 +123,7 @@ export function renderInteraction(item, { onOp } = {}) {
         ? h("div", { class: "ix-meta" }, settledText(settled, spec))
         : h(
             "div",
-            { class: "ix-buttons" },
+            { class: scoped ? "ix-buttons device-approval" : "ix-buttons" },
             spec.allowSession
               ? h("button", { class: "btn primary", onclick: () => decide("allow-session") }, "本会话全部允许")
               : null,
@@ -126,17 +131,28 @@ export function renderInteraction(item, { onOp } = {}) {
               ? h(
                   "button",
                   {
-                    class: "btn",
-                    title: `仅本会话放行「${spec.toolKey}」同类操作，可随时在输入框上方收回`,
+                    class: scoped ? "btn primary ix-scoped" : "btn",
+                    title: `仅本会话放行「${spec.toolLabel ?? spec.toolKey}」同类操作，可随时在输入框上方收回`,
                     onclick: () => decide("allow-tool-session"),
                   },
-                  "本会话允许此类",
+                  spec.scopedToolTask ? `本会话允许「${spec.toolLabel ?? spec.toolKey}」` : "本会话允许此类",
                 )
               : null,
-            h("button", { class: `btn${spec.allowSession ? "" : " primary"}`, onclick: () => decide("allow-once") }, spec.allowLabel ?? "允许一次"),
+            scoped ? null : once,
             spec.allowTask
-              ? h("button", { class: "btn", title: "仅放行当前任务的常规操作，任务结束即失效", onclick: () => decide("allow-task") }, "本次任务全部允许")
+              ? h(
+                  "button",
+                  {
+                    class: scoped ? "btn primary ix-scoped" : "btn",
+                    title: spec.scopedToolTask && (spec.toolLabel ?? spec.toolKey)
+                      ? `仅放行当前任务的「${spec.toolLabel ?? spec.toolKey}」操作，任务结束即失效`
+                      : "仅放行当前任务的常规操作，任务结束即失效",
+                    onclick: () => decide("allow-task"),
+                  },
+                  spec.scopedToolTask && (spec.toolLabel ?? spec.toolKey) ? `本次任务允许「${spec.toolLabel ?? spec.toolKey}」` : "本次任务全部允许",
+                )
               : null,
+            scoped ? once : null,
             spec.allowActorSession
               ? h("button", { class: "btn", title: "仅放行你在此 Bot 当前会话中发起的常规操作", onclick: () => decide("allow-actor-session") }, "我的本会话全部允许")
               : null,

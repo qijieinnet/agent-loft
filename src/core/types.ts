@@ -70,9 +70,17 @@ export type InteractionSpec =
       riskCategory?: ApprovalRiskCategory;
       riskLabel?: string;
       highRisk?: boolean;
+      /** 供审批卡显示的工具短名（内部仍使用专属命名空间 toolKey，避免与普通审批碰撞） */
+      toolLabel?: string;
       /** 动作/工具键，用于「本会话允许此类操作」细粒度放行 */
       toolKey?: string;
       allowToolSession?: boolean;
+      /**
+       * 独立工具集（如桌面控制 / 浏览器控制）的隔离范围放行：
+       * - 单人私聊与单人群组（本地本人）：支持按 toolKey 本会话放行，绝不被普通命令的「本会话全部允许」顺带放行；
+       * - 多人群组：支持按 (taskId, actorId, toolKey) 仅限当前任务放行，任务结束即失效。
+       */
+      scopedToolTask?: boolean;
       /** 「允许一次」「拒绝」按钮换个说法（批准计划：开始执行 / 继续改方案） */
       allowLabel?: string;
       denyLabel?: string;

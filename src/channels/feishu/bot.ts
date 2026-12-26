@@ -201,6 +201,7 @@ export class FeishuBot {
     const viewer = this.viewerOf(feishuKey);
     const members = hasMembers();
     return {
+      approverId: viewer?.id,
       sessionVisible: (id: string) => {
         const owner = assistantSessionOwner(id);
         if (owner) return viewer?.id === owner && linkedUser(this.cfg.id, getConversation(feishuKey)?.boundOpenId)?.id === owner;
@@ -1155,7 +1156,7 @@ export class FeishuBot {
     }
     switch (envelope.a) {
       case "approval": {
-        const settled = interactions.decide(envelope.r, envelope.d, by, channelUserId);
+        const settled = interactions.decide(envelope.r, envelope.d, by, channelUserId ?? linkedUser(this.id, operatorOpenId)?.id);
         if (!settled) return stale(interactions.get(envelope.r));
         this.cards.delete(settled.id);
         return {

@@ -434,6 +434,7 @@ export class WeixinBot {
       const reply = await hub.command(key, command, {
         allowedAgents: allowed,
         by: "微信命令",
+        approverId: user.id,
         channel: "weixin",
         sessionVisible: (id) => {
           const owner = assistantSessionOwner(id);
@@ -507,7 +508,7 @@ export class WeixinBot {
         this.say("刚换了一个新的授权请求，请看清内容后再回复。");
         return true;
       }
-      interactions.decide(i.id, decision, by);
+      interactions.decide(i.id, decision, by, this.user?.id);
       return true;
     }
 

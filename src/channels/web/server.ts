@@ -708,6 +708,7 @@ function handleClientMessage(client: Client, raw: string): void {
             .command(key, command, {
               allowedAgents,
               by: "Web 命令",
+              approverId: user.id,
               ...(() => {
                 const sessionVisible = sessionVisibleTo(user);
                 return sessionVisible ? { sessionVisible } : {};
@@ -944,7 +945,11 @@ export async function startWeb(): Promise<void> {
     for (const client of clients) if (set.has(client.user.id)) send(client, { t: "bots", ...(botId ? { botId } : {}) });
   };
   const broadcastBotTriggers = (botId: string) => broadcastBots(botMemberUserIds(botId), botId);
-  const broadcastSessionAllows = (convKey: string) => hub.emitEvent(convKey, { type: "meta" });
+  const broadcastSessionAllows = (convKey: string) => {
+    const channelId = convKey.startsWith("ch:") && convKey.split(":")[1];
+    if (channelId) broadcastChannels(channelUserIds(channelId), channelId);
+    else hub.emitEvent(convKey, { type: "meta" });
+  };
   botEvents.on("changed", broadcastBots);
   const broadcastChannels = (users: string[], channelId?: string) => {
     const set = new Set(users);

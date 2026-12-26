@@ -79,11 +79,18 @@ export function approvalCard(interaction: Interaction, ctx: CardCtx) {
   const spec = interaction.spec;
   if (spec.kind !== "approval") throw new Error("不是审批");
   const id = interaction.id;
+  const scoped = spec.scopedToolTask && (spec.allowTask || (spec.allowToolSession && spec.toolKey));
+  const once = button(spec.allowLabel ?? "允许一次", { a: "approval", r: id, d: "allow-once" }, ctx, scoped ? "default" : "primary");
   const buttons = [
-    button(spec.allowLabel ?? "允许一次", { a: "approval", r: id, d: "allow-once" }, ctx, "primary"),
-    ...(spec.allowTask ? [button("本次任务全部允许", { a: "approval", r: id, d: "allow-task" }, ctx)] : []),
+    ...(scoped ? [] : [once]),
+    ...(spec.allowTask
+      ? [button(spec.scopedToolTask && (spec.toolLabel ?? spec.toolKey) ? `本次任务允许「${spec.toolLabel ?? spec.toolKey}」` : "本次任务全部允许", { a: "approval", r: id, d: "allow-task" }, ctx, scoped ? "primary" : "default")]
+      : []),
     ...(spec.allowActorSession ? [button("我的本会话全部允许", { a: "approval", r: id, d: "allow-actor-session" }, ctx)] : []),
-    ...(spec.allowToolSession && spec.toolKey ? [button("本会话允许此类", { a: "approval", r: id, d: "allow-tool-session" }, ctx)] : []),
+    ...(spec.allowToolSession && spec.toolKey
+      ? [button(spec.scopedToolTask ? `本会话允许「${spec.toolLabel ?? spec.toolKey}」` : "本会话允许此类", { a: "approval", r: id, d: "allow-tool-session" }, ctx, scoped ? "primary" : "default")]
+      : []),
+    ...(scoped ? [once] : []),
     ...(spec.allowSession ? [button("本会话全部允许", { a: "approval", r: id, d: "allow-session" }, ctx)] : []),
     ...(spec.alwaysLabel ? [button(spec.alwaysLabel, { a: "approval", r: id, d: "allow-always" }, ctx)] : []),
     button(spec.denyLabel ?? "拒绝", { a: "approval", r: id, d: "deny" }, ctx, "danger"),

@@ -166,6 +166,24 @@ test("/expert 弹选择卡，/claude 换过去开新会话，换回来也是新�
   assert.equal(hub.conversation("feishu:b1:oc_chat")?.perAgent.codex?.sessionId, undefined);
 });
 
+test("飞书设备授权卡优先显示范围按钮，仅可单次确认时保留原主按钮", async () => {
+  const { approvalCard } = await import("../src/channels/feishu/cards.js");
+  for (const mode of ["allow-tool-session", "allow-task", "allow-once"]) {
+    const card = approvalCard({
+      id: "qa", convKey: "web:qa", createdAt: 1, expiresAt: 100, selections: [], freeText: {},
+      spec: {
+        kind: "approval", title: "桌面控制", detail: "apps", scopedToolTask: true,
+        toolKey: "device:desktop", toolLabel: "桌面控制",
+        allowToolSession: mode === "allow-tool-session", allowTask: mode === "allow-task",
+      },
+    }, { expiresAt: 100 });
+    const buttons = card.body.elements.flatMap((e: any) => e.columns ?? []).map(c => c.elements[0]);
+    assert.deepEqual(buttons.map(b => [b.behaviors[0].value.d, b.type]), [
+      [mode, "primary"], ...(mode === "allow-once" ? [] : [["allow-once", "default"]]), ["deny", "danger"],
+    ]);
+  }
+});
+
 test("飞书上点授权卡：agent 收到允许，卡片换成结果卡", async () => {
   sent.length = 0;
   outcomes.length = 0;

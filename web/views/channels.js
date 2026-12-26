@@ -1972,6 +1972,27 @@ function renderTimeline() {
 
 function renderChannelInteractions() {
   if (!C.ixWrapEl) return;
+  const bar = C.composerHostEl?.querySelector(".ch-session-allows");
+  if (bar) {
+    const grants = C.detail?.sessionAllows ?? [];
+    bar.hidden = !grants.length;
+    fill(bar, ...grants.map(({ botId, toolKey, label }) => {
+      const bot = findBotInChannel(botId);
+      const name = (bot?.name ? bot.name + " · " : "") + label;
+      const params = topicQuery() + "&" + new URLSearchParams({ botId, toolKey });
+      const id = C.id;
+      return h("button", {
+        class: "session-allow-chip", type: "button", title: "收回本会话放行",
+        "aria-label": "收回 " + name,
+        onclick: async () => {
+          try {
+            await api("/api/channels/" + encodeURIComponent(id) + "/session-allows?" + params, { method: "DELETE" });
+          } catch (err) { toast(err.message); }
+          if (C.id === id) await refreshCurrentChannel();
+        },
+      }, h("span", {}, name), icon("x"));
+    }));
+  }
   const pending = (C.pending ?? []).filter(ix => !ix.settled);
   const open = pending.filter(inCurrentTopic);
   for (const ch of new Set([C.detail?.channel, S.botChannels?.find(x => x.id === C.id)])) {
@@ -2252,7 +2273,7 @@ function mountChannelComposer() {
     "div",
     { class: "composer-wrap ch-composer-wrap" },
     C.toBottomEl,
-    h("div", { class: "composer-box" }, C.targetBarEl, C.composerEl),
+    h("div", { class: "composer-box" }, h("div", { class: "ch-session-allows", hidden: true }), C.targetBarEl, C.composerEl),
   );
   renderChannelComposer();
 }
