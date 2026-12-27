@@ -155,3 +155,36 @@ test("destroying the view cancels retries and prevents further state changes", (
   assert.equal(f.loads.length, 1);
   assert.equal(f.ready(), 0);
 });
+
+test("macOS LAN -109 ERR_ADDRESS_UNREACHABLE fails fast after short retries", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const lanUrl = "http://192.168.8.10:8800/";
+  const wc = new EventEmitter();
+  wc.isDestroyed = () => false;
+  const loads = [];
+  wc.loadURL = (target) => {
+    loads.push(target);
+    return Promise.reject(new Error("net::ERR_ADDRESS_UNREACHABLE"));
+  };
+  let state = {};
+  const loader = createPageLoader(wc, {
+    url: lanUrl,
+    platform: "darwin",
+    onConnecting: () => { state = { connecting: true }; },
+    onFailure: (error) => { state = { connecting: false, error }; },
+    onLoaded: () => { state = { connecting: false }; },
+  });
+  loader.start();
+  // 首次 + 2 次短重试（共 3 次尝试）后立即进入失败态，不再傻等 60 秒
+  wc.emit("did-fail-load", {}, -109, "net::ERR_ADDRESS_UNREACHABLE", lanUrl, true);
+  assert.deepEqual(state, { connecting: true });
+  t.mock.timers.tick(2000);
+  wc.emit("did-fail-load", {}, -109, "net::ERR_ADDRESS_UNREACHABLE", lanUrl, true);
+  assert.deepEqual(state, { connecting: true });
+  t.mock.timers.tick(2000);
+  wc.emit("did-fail-load", {}, -109, "net::ERR_ADDRESS_UNREACHABLE", lanUrl, true);
+  assert.equal(loads.length, 3);
+  assert.deepEqual(state, { connecting: false, error: { code: -109, message: "net::ERR_ADDRESS_UNREACHABLE" } });
+  t.mock.timers.tick(60_000);
+  assert.equal(loads.length, 3);
+});

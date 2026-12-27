@@ -21,6 +21,7 @@ import {
   directorySyncRuntime,
   dispose,
   inheritRemoteCookies,
+  openLocalNetworkPrivacy,
   pageOwner,
   pageWantsQuota,
   probe,
@@ -1166,6 +1167,7 @@ const calls = {
   reload: (id) => reload(id),
   refreshPage: (id) => refreshPage(id),
   trustCert: (id) => trustCert(id),
+  openLocalNetworkSettings: () => openLocalNetworkPrivacy(),
   refresh: manualRefresh,
   usage: (from, to) => usageOfAll(from, to),
 

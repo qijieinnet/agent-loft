@@ -42,7 +42,8 @@
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.png",
       "extendInfo": {
-        "CFBundleIconFile": "AgentLoft-Confluence.icns"
+        "CFBundleIconFile": "AgentLoft-Confluence.icns",
+        "NSLocalNetworkUsageDescription": "Agent Loft 需要访问本地网络以连接同一局域网内的 Agent Loft 服务器。"
       },
       "target": [
         "dmg",

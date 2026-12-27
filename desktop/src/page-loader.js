@@ -1,3 +1,5 @@
+import { isLocalNetworkError, isLoopbackUrl, normalizeErrorName } from "./load-error.js";
+
 // 首次加载和手动重试时，给尚未启动的服务端一分钟准备时间。
 // 只重试临时网络错误；证书、地址格式等错误立即交给界面处理。
 const RETRYABLE = new Set([
@@ -9,9 +11,12 @@ const RETRYABLE = new Set([
 const RETRY_WINDOW = 60_000;
 const RETRY_INTERVAL = 2000;
 const MAX_RETRIES = 30;
+// macOS 上访问局域网被系统「本地网络」权限拦截时会立即返回 -109 ERR_ADDRESS_UNREACHABLE：
+// 只做短重试（扛过休眠唤醒瞬断），避免白等 60 秒才展示权限引导。
+const LOCAL_NETWORK_MAX_RETRIES = 2;
 
 /** 管理一张服务器页面的加载；切换标签不取消，销毁视图时取消所有重试。 */
-export function createPageLoader(wc, { url, canRetry = () => true, onConnecting, onFailure, onLoaded }) {
+export function createPageLoader(wc, { url, canRetry = () => true, platform = process.platform, onConnecting, onFailure, onLoaded }) {
   let active = false;
   let failed = false;
   let startedAt = 0;
@@ -42,7 +47,12 @@ export function createPageLoader(wc, { url, canRetry = () => true, onConnecting,
     failed = true;
     clearTimeout(timer);
     const remaining = RETRY_WINDOW - (Date.now() - startedAt);
-    if (active && RETRYABLE.has(message.replace(/^net::/, "")) && canRetry(failedUrl) && retries < MAX_RETRIES && remaining > 0) {
+    const errorName = normalizeErrorName(message);
+    const targetUrl = failedUrl || url;
+    const retryLimit = isLocalNetworkError({ code, message: errorName, platform }) && !isLoopbackUrl(targetUrl)
+      ? LOCAL_NETWORK_MAX_RETRIES
+      : MAX_RETRIES;
+    if (active && RETRYABLE.has(errorName) && canRetry(failedUrl) && retries < retryLimit && remaining > 0) {
       retries++;
       timer = setTimeout(load, Math.min(RETRY_INTERVAL, remaining));
       return;

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { store } from "./store.js";
 import { canReadMetrics } from "./metric-selection.js";
 import { createPageLoader } from "./page-loader.js";
+import { attachLoadErrorHandler, LOCAL_NETWORK_PRIVACY_URL } from "./load-error.js";
 import { rewriteEmbedHeaders } from "./cookie-rewrite.js";
 import { normalizeDirectoryPayload, resolveLocalMatch } from "./directory-sync.js";
 
@@ -261,6 +262,10 @@ function isEmbedAuthPopup(url) {
   }
 }
 
+export function openLocalNetworkPrivacy() {
+  if (process.platform === "darwin") void shell.openExternal(LOCAL_NETWORK_PRIVACY_URL);
+}
+
 function openExternal(url) {
   try {
     const { protocol } = new URL(url);
@@ -268,6 +273,38 @@ function openExternal(url) {
   } catch {
     // 不是合法地址：不管
   }
+}
+
+/** 统一挂载「授权服务器嵌入」弹窗的创建、加载失败兜底页与关闭同步。 */
+function installEmbedAuthPopups(wc, id) {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isEmbedAuthPopup(url)) {
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: 920,
+          height: 700,
+          title: "授权服务器嵌入",
+          webPreferences: {
+            session: sessionFor(id),
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+          },
+        },
+      };
+    }
+    openExternal(url);
+    return { action: "deny" };
+  });
+  wc.on("did-create-window", (child, details) => {
+    attachLoadErrorHandler(child.webContents, {
+      initialUrl: details?.url ?? "",
+      kind: "auth-popup",
+      openLocalNetworkSettings: openLocalNetworkPrivacy,
+    });
+    child.once("closed", () => servers.emit("auth-popup-closed", id));
+  });
 }
 
 /** 取（必要时创建）服务器的页面视图。视图常驻，切走也不销毁。 */
@@ -314,29 +351,7 @@ export function viewFor(id) {
       return false;
     }
   };
-  wc.setWindowOpenHandler(({ url }) => {
-    if (isEmbedAuthPopup(url)) {
-      return {
-        action: "allow",
-        overrideBrowserWindowOptions: {
-          width: 920,
-          height: 700,
-          title: "授权服务器嵌入",
-          webPreferences: {
-            session: sessionFor(id),
-            contextIsolation: true,
-            sandbox: true,
-            nodeIntegration: false,
-          },
-        },
-      };
-    }
-    openExternal(url);
-    return { action: "deny" };
-  });
-  wc.on("did-create-window", (child) => {
-    child.once("closed", () => servers.emit("auth-popup-closed", id));
-  });
+  installEmbedAuthPopups(wc, id);
   wc.on("will-navigate", (e, url) => {
     if (allowed(url)) return;
     e.preventDefault();
@@ -424,29 +439,7 @@ export function createExtraView(id) {
       return false;
     }
   };
-  wc.setWindowOpenHandler(({ url }) => {
-    if (isEmbedAuthPopup(url)) {
-      return {
-        action: "allow",
-        overrideBrowserWindowOptions: {
-          width: 920,
-          height: 700,
-          title: "授权服务器嵌入",
-          webPreferences: {
-            session: sessionFor(id),
-            contextIsolation: true,
-            sandbox: true,
-            nodeIntegration: false,
-          },
-        },
-      };
-    }
-    openExternal(url);
-    return { action: "deny" };
-  });
-  wc.on("did-create-window", (child) => {
-    child.once("closed", () => servers.emit("auth-popup-closed", id));
-  });
+  installEmbedAuthPopups(wc, id);
   wc.on("will-navigate", (e, url) => {
     if (allowed(url)) return;
     e.preventDefault();
@@ -468,7 +461,13 @@ export function createExtraView(id) {
     }
   });
   wc.once("destroyed", () => viewOwner.delete(wc.id));
-  void wc.loadURL(`${server.url}/`);
+  attachLoadErrorHandler(wc, {
+    initialUrl: `${server.url}/`,
+    kind: "server",
+    serverName: server.name,
+    openLocalNetworkSettings: openLocalNetworkPrivacy,
+  });
+  void wc.loadURL(`${server.url}/`).catch(() => {});
   return view;
 }
 

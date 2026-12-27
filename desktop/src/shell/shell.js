@@ -164,17 +164,90 @@ function renderPanel() {
   $panel.replaceChildren(active.cert ? certNotice(active) : offlineNotice(active));
 }
 
+function isLoopbackAddress(url) {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function describeOfflineFailure(s) {
+  const code = Number(s.loadFailed?.code);
+  const errorName = String(s.loadFailed?.message ?? "").trim().replace(/^net::/i, "");
+  const localNetwork = IS_MAC && (code === -109 || errorName === "ERR_ADDRESS_UNREACHABLE") && !isLoopbackAddress(s.url);
+  if (localNetwork) {
+    return {
+      localNetwork: true,
+      code,
+      errorName: errorName || "ERR_ADDRESS_UNREACHABLE",
+      heading: `无法访问「${s.name}」`,
+      reason: "macOS 阻止了局域网连接，开启「本地网络」权限后重试即可恢复。",
+    };
+  }
+  const reasons = {
+    ERR_ADDRESS_UNREACHABLE: "当前网络无法到达该地址，请确认设备与服务器网络连通。",
+    ERR_CONNECTION_REFUSED: "目标端口未响应，请确认服务端已启动且地址正确。",
+    ERR_NAME_NOT_RESOLVED: "域名无法解析，请检查地址拼写或 DNS 设置。",
+    ERR_CONNECTION_TIMED_OUT: "服务器长时间未响应，请检查网络连通性。",
+    ERR_TIMED_OUT: "服务器长时间未响应，请检查网络连通性。",
+    ERR_INTERNET_DISCONNECTED: "当前设备未连接到网络。",
+  };
+  return {
+    localNetwork: false,
+    code,
+    errorName,
+    heading: `连不上「${s.name}」`,
+    reason: reasons[errorName] || "",
+  };
+}
+
 function offlineNotice(s) {
+  const info = describeOfflineFailure(s);
+  const codeBadge = [Number.isFinite(info.code) && info.code !== 0 ? String(info.code) : "", info.errorName].filter(Boolean).join(" · ");
+  const guide = info.localNetwork
+    ? h(
+        "div",
+        { class: "notice-guide", "aria-label": "本地网络权限路径" },
+        h(
+          "div",
+          { class: "notice-steps" },
+          h("span", { class: "notice-step" }, "系统设置"),
+          h("span", { class: "notice-chev", "aria-hidden": "true" }, "›"),
+          h("span", { class: "notice-step" }, "隐私与安全性"),
+          h("span", { class: "notice-chev", "aria-hidden": "true" }, "›"),
+          h("span", { class: "notice-step" }, "本地网络"),
+          h("span", { class: "notice-chev", "aria-hidden": "true" }, "›"),
+          h(
+            "span",
+            { class: "notice-step toggle" },
+            h("span", {}, "Agent Loft"),
+            h("span", { class: "mini-switch", "aria-hidden": "true" }, h("i")),
+          ),
+        ),
+      )
+    : null;
   return h(
     "div",
     { class: "panel-inner notice" },
     serverIcon(s, "big-avatar"),
-    h("h1", {}, `连不上「${s.name}」`),
-    h("p", { class: "muted" }, `${s.url}${s.loadFailed.message ? ` · ${s.loadFailed.message}` : ""}`),
+    h("h1", {}, info.heading),
+    info.reason ? h("p", { class: "muted notice-reason" }, info.reason) : null,
+    h(
+      "div",
+      { class: "notice-meta" },
+      h("span", { class: "notice-pill mono" }, s.url),
+      codeBadge ? h("span", { class: `notice-pill code mono${info.localNetwork ? " warn" : ""}` }, codeBadge) : null,
+    ),
+    guide,
     h(
       "div",
       { class: "actions" },
       h("button", { class: "btn primary", onclick: () => call("reload", s.id) }, "重试"),
+      info.localNetwork
+        ? h("button", { class: "btn", onclick: () => call("openLocalNetworkSettings") }, "打开本地网络设置")
+        : null,
       h("button", { class: "btn", onclick: () => openServerDialog(s) }, "修改地址"),
       h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置"),
     ),
