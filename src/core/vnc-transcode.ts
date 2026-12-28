@@ -15,6 +15,7 @@
 // 流量控制：页面画完一帧才会要下一帧，WebSocket 积压多了也先不发；和 VNC 服务之间每帧最少隔 FRAME_MS。
 import zlib from "node:zlib";
 import { ByteReader, serveNoAuth, vncLogin, type VncCreds } from "./vnc-auth.js";
+import type { DesktopStatsRecorder } from "./desktop-stats.js";
 
 /** 画质档位：长边缩到多少像素、JPEG 质量 */
 export const DESKTOP_QUALITIES = {
@@ -34,13 +35,17 @@ const ENC_TIGHT = 7;
 const ENC_ZRLE = 16;
 const ENC_DESKTOP_SIZE = -223;
 const ENC_CURSOR = -239;
+const ENC_FENCE = -312;
+const ENC_CONTINUOUS_UPDATES = -313;
 
 /** 脏格子的边长（输出画面上的像素） */
 const TILE = 64;
 /** 拼出来的矩形最高这么多格：一个 JPEG 别太大（Tight 的长度字段最多 4MB） */
 const MAX_RECT_TILES = 8;
-/** 和 VNC 服务之间每帧最少隔多久（毫秒）：解码、缩放都在主线程上，别占满 CPU */
-const FRAME_MS = 40;
+/** 和 VNC 服务之间每帧最少隔多久（毫秒）：16ms 最高约 60fps，快源不再被锁死在 25fps */
+const FRAME_MS = 16;
+/** RFB Fence RTT 探测间隔（毫秒） */
+const FENCE_INTERVAL_MS = 2000;
 /** 页面收得慢：WebSocket 里积压到这么多就先不发 */
 const HIGH_WATER = 2 * 1024 * 1024;
 /** 学各块屏在哪时，比这小的矩形不算一块屏（macOS 在两块屏交界处会夹带几像素宽的细条） */
@@ -461,6 +466,8 @@ export type TranscodeOptions = {
   /** 只看第几块屏（从 1 数，按 screens 的顺序）；0、没这块屏或者还不知道各块屏在哪时看整个画面 */
   screen?: number;
   screens?: ScreenSource;
+  /** 实时性能指标记录器（供 /api/desktop/stats 展示） */
+  stats?: DesktopStatsRecorder;
   /** 两头都握手完了（之后就是正常收发画面） */
   onReady?: () => void;
 };
@@ -597,8 +604,15 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
   };
   pickView();
 
-  // 我们这头要的格式和编码
-  const bpp = opts.local && opts.quality === "smooth" ? 2 : 4;
+  // 我们这头要的格式和编码：
+  // 流畅档，以及本机 4K/5K 大屏缩小到标准档（缩放 >= 1.3x，面积平均后色深无可见损失）用 16 位色（RGB565），
+  // 环回数据减半（59MB → 29.5MB），macOS 屏幕共享出图快约三成。
+  const bpp =
+    opts.local &&
+    (opts.quality === "smooth" || (opts.quality === "standard" && Math.max(frame.view.w, frame.view.h) >= preset.edge * 1.3))
+      ? 2
+      : 4;
+  opts.stats?.setGeometry(frame.outW, frame.outH, frame.view.w, frame.view.h);
   vnc.write(Buffer.concat([Buffer.from([0, 0, 0, 0]), bpp === 2 ? pixelFormat16() : pixelFormat()]));
   // 光标形状按我们的像素格式发：16 位时不要（noVNC 会画一个小圆点）
   const encs = [
@@ -622,11 +636,13 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
   // ---------- 状态 ----------
   let closed = false;
   /** 页面支持什么 */
-  const pageEnc = { tight: false, cursor: false, desktopSize: false };
+  const pageEnc = { tight: false, cursor: false, desktopSize: false, continuous: false, fence: false };
   /** 页面的像素格式和我们的一样（光标像素要按它的格式发） */
   let pageFormatOk = true;
-  /** 页面在等下一帧 */
+  /** 页面在等下一帧（未启用 ContinuousUpdates 时使用） */
   let wanted = false;
+  /** 页面已启用 ContinuousUpdates（-313）：服务端主动持续推帧，消除每帧 1 RTT 等待 */
+  let continuous = false;
   let sending = false;
   let sizeChanged = false;
   let cursor: Cursor | null = null;
@@ -635,22 +651,50 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
   let gotFirst = false;
   /** 下一次向 VNC 服务要整个视野（不增量）：只看一块屏时挪进来的内容可能是从视野外拷的，那边没要过，不一定是新的 */
   let refresh = false;
+  let lastCaptureMs: number | undefined;
+  let fenceTimer: NodeJS.Timeout | null = null;
+  const pendingFences = new Map<string, number>();
+  let fenceSeq = 0;
+
+  const startFenceLoop = (): void => {
+    if (fenceTimer || !pageEnc.fence || !opts.stats) return;
+    const ping = () => {
+      if (closed) return;
+      const id = `v${++fenceSeq}`;
+      pendingFences.set(id, Date.now());
+      if (pendingFences.size > 8) {
+        const oldest = pendingFences.keys().next().value;
+        if (oldest) pendingFences.delete(oldest);
+      }
+      const p = Buffer.from(id, "latin1");
+      const head = Buffer.alloc(9);
+      head[0] = 248;
+      head.writeUInt32BE(0x80000000, 4);
+      head[8] = p.length;
+      page.write(Buffer.concat([head, p]));
+    };
+    ping();
+    fenceTimer = setInterval(ping, FENCE_INTERVAL_MS);
+  };
 
   const pump = (): void => {
-    if (closed || !wanted || sending) return;
+    if (closed || (!wanted && !continuous) || sending) return;
     if (!pageEnc.tight || !gotFirst) return;
     if (page.backlog() > HIGH_WATER) {
+      opts.stats?.recordDrop();
       setTimeout(pump, 30);
       return;
     }
     const sendCursor = cursorChanged && cursor && pageEnc.cursor && pageFormatOk;
     if (!frame.hasDirty && !sizeChanged && !sendCursor) return;
-    wanted = false;
+    if (!continuous) wanted = false;
     sending = true;
+    const encStart = Date.now();
     const parts: Buffer[] = [];
     let count = 0;
     if (sizeChanged && pageEnc.desktopSize) {
       parts.push(rectHeader(0, 0, frame.outW, frame.outH, ENC_DESKTOP_SIZE));
+      opts.stats?.setGeometry(frame.outW, frame.outH, frame.view.w, frame.view.h);
       count++;
     }
     sizeChanged = false;
@@ -679,8 +723,12 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
         count += rects.length;
         const head = Buffer.alloc(4);
         head.writeUInt16BE(count, 2);
-        page.write(Buffer.concat([head, ...parts]));
-        // 发的这会儿里页面又要了（不太会）、画面又变了：接着发
+        const packet = Buffer.concat([head, ...parts]);
+        page.write(packet);
+        if (rects.length > 0) {
+          opts.stats?.recordFrame(packet.length, { captureMs: lastCaptureMs, encodeMs: Date.now() - encStart });
+        }
+        // 发的这会儿里画面又变了：接着发
         pump();
       },
       (err) => {
@@ -796,9 +844,12 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
             }
           }
           gotFirst = true;
+          lastCaptureMs = Date.now() - lastRequest;
           pump();
-          // 下一帧：本机的 VNC 服务会等到画面有变化才回
-          setTimeout(() => requestVnc(true), Math.max(0, FRAME_MS - (Date.now() - lastRequest)));
+          // 下一帧：立刻流水线发起下一次增量请求（至少隔 FRAME_MS），与异步 JPEG 编码重叠
+          const wait = Math.max(0, FRAME_MS - lastCaptureMs);
+          if (wait === 0) requestVnc(true);
+          else setTimeout(() => requestVnc(true), wait);
         } else if (type === 1) {
           const n = (await vnc.reader.read(5)).readUInt16BE(3);
           await vnc.reader.read(n * 6);
@@ -829,7 +880,14 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
         pageEnc.tight = set.has(ENC_TIGHT);
         pageEnc.cursor = set.has(ENC_CURSOR);
         pageEnc.desktopSize = set.has(ENC_DESKTOP_SIZE);
+        pageEnc.continuous = set.has(ENC_CONTINUOUS_UPDATES);
+        pageEnc.fence = set.has(ENC_FENCE);
         if (!pageEnc.tight) throw new Error("页面不支持 Tight 编码");
+        if (pageEnc.continuous) {
+          // 通知客户端支持 ContinuousUpdates，noVNC 会立刻发 msg 150 开启持续推送
+          page.write(Buffer.from([150]));
+        }
+        startFenceLoop();
         cursorChanged = !!cursor;
       } else if (type === 3) {
         const req = await page.reader.read(9);
@@ -851,6 +909,20 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
         const head = await page.reader.read(7);
         const text = await page.reader.read(head.readUInt32BE(3));
         vnc.write(Buffer.concat([Buffer.from([6]), head, text]));
+      } else if (type === 150) {
+        const body = await page.reader.read(9);
+        continuous = body[0] !== 0;
+        opts.stats?.setContinuous(continuous);
+        if (continuous) pump();
+      } else if (type === 248) {
+        const head = await page.reader.read(8);
+        const len = head[7]!;
+        const payload = (await page.reader.read(len)).toString("latin1");
+        const sentAt = pendingFences.get(payload);
+        if (sentAt !== undefined) {
+          pendingFences.delete(payload);
+          opts.stats?.recordRtt(Date.now() - sentAt);
+        }
       } else throw new Error(`页面发来了不认识的消息 ${type}`);
     }
   };
@@ -861,5 +933,6 @@ export async function transcode(opts: TranscodeOptions): Promise<void> {
     await done;
   } finally {
     closed = true;
+    if (fenceTimer) clearInterval(fenceTimer);
   }
 }

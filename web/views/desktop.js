@@ -15,26 +15,39 @@ import { createTouch } from "./desktop-touch.js";
 // 画质：除了「原画」，服务端都会把画面缩小、压成 JPEG 再发过来（vnc-transcode.ts），换画质要重连。
 // 多块屏：可以只看其中一块（服务端只截那块再缩），名字是系统里的显示器名称；也只在转码时管用，换屏幕要重连。
 
-/** 画质档位：和服务端 DESKTOP_QUALITIES 对应，original 是原样转发 */
+/** 画质档位：和服务端 DESKTOP_QUALITIES / MACOS_NATIVE_PRESETS 对应 */
 const QUALITIES = [
   ["smooth", "流畅", "长边 1280，最省流量"],
   ["standard", "标准", "长边 1920"],
   ["high", "高清", "长边 2560"],
-  ["original", "原画", "不缩放、无损，很费流量，只适合局域网"],
+  ["original", "原画", "原生分辨率（VNC 下无损，仅建议局域网）"],
 ];
 const savedQuality = localStorage.getItem("aim.deskQuality");
+const savedMode = localStorage.getItem("aim.deskMode");
 
 /** 连上后问几次有哪几块屏：macOS 的要服务端从画面里学，刚连上时可能还没学到 */
 const MONITOR_POLLS = 6;
+/** 实时性能指标轮询间隔 */
+const STATS_POLL_MS = 1200;
 
 const D = {
   rfb: null,
   quality: QUALITIES.some(([id]) => id === savedQuality) ? savedQuality : "standard",
+  /** macOS 可选模式："" 按服务端设置，"native" 原生高速 H.264，"vnc" VNC 兜底 */
+  mode: savedMode === "native" || savedMode === "vnc" ? savedMode : "",
+  /** 本次连接实际使用的源（"native" | "vnc"）与 macOS 辅助功能权限状态 */
+  activeSource: "",
+  accessibility: null,
   /** 只看第几块屏（从 1 数），0 是全部 */
   monitor: Number(localStorage.getItem("aim.deskMonitor")) || 0,
   /** 远程那边有哪几块屏：[{ name }]，不到两块时不显示选屏幕 */
   monitors: [],
   monitorPoll: 0,
+  /** 实时性能 HUD 开关与最新指标 */
+  showStats: localStorage.getItem("aim.deskStats") === "1",
+  statsExpanded: false,
+  stats: null,
+  statsTimer: 0,
   /** idle / connecting / connected / error */
   state: "idle",
   message: "",
@@ -54,6 +67,7 @@ const D = {
   tools: null,
   screen: null,
   status: null,
+  hud: null,
 };
 
 function setLive(on) {
@@ -82,7 +96,17 @@ export function showDesktop(pane, tools) {
       : null;
     D.exitFull = h("button", { class: "desk-fbtn", title: "退出全屏", "aria-label": "退出全屏", onclick: () => setFull(false) }, icon("shrink"));
     D.fullBar = h("div", { class: "desk-fullbar", hidden: true }, D.exitFull, D.keysBtn);
-    D.viewport = h("div", { class: "desk-viewport" }, D.screen, D.zoomBadge, D.hint, D.idle, D.fullBar);
+    D.hud = h("button", {
+      class: "desk-hud",
+      type: "button",
+      hidden: true,
+      title: "点击展开/收起采集、编码与延迟明细",
+      onclick: () => {
+        D.statsExpanded = !D.statsExpanded;
+        renderHud();
+      },
+    });
+    D.viewport = h("div", { class: "desk-viewport" }, D.screen, D.hud, D.zoomBadge, D.hint, D.idle, D.fullBar);
     D.keyInput = isTouch ? mobileKeyInput() : null;
     D.keyRow = isTouch ? keyRow() : null;
     fill(pane, D.status, D.viewport, D.keyRow, D.keyInput);
@@ -105,22 +129,45 @@ export function showDesktop(pane, tools) {
   renderStatus();
 }
 
+/** 当前生效的桌面模式（仅 macOS 支持 native/vnc 切换） */
+function effectiveMode() {
+  if (!S.remote?.desktop?.nativeAvailable) return "vnc";
+  if (D.mode === "native" || D.mode === "vnc") return D.mode;
+  return S.remote?.desktop?.source === "auto" ? "native" : "vnc";
+}
+
+function setDesktopMode(next) {
+  D.mode = next;
+  localStorage.setItem("aim.deskMode", next);
+  renderTools();
+  toast(next === "native" ? "已切换为 macOS 原生高速模式" : "已切换为 VNC 模式（兼容锁屏）");
+  if (D.want || D.state === "error") reconnect();
+}
+
 async function connect() {
   clearTimeout(D.retry);
   if (!D.want || D.rfb) return;
   D.state = "connecting";
   D.message = "";
+  D.stats = null;
+  D.accessibility = null;
   render();
+  const mode = effectiveMode();
+  const modeQs = S.remote?.desktop?.nativeAvailable ? `&mode=${mode}` : "";
   let password;
   try {
-    ({ password } = await api("/api/desktop/session", { method: "POST" }));
+    const res = await api(`/api/desktop/session${S.remote?.desktop?.nativeAvailable ? `?mode=${mode}` : ""}`, { method: "POST" });
+    password = res.password;
+    D.activeSource = res.source ?? mode;
+    D.accessibility = typeof res.accessibility === "boolean" ? res.accessibility : null;
+    if (Array.isArray(res.screens) && res.screens.length) D.monitors = res.screens;
   } catch (err) {
-    return fail(err.message, err.status !== 403);
+    return fail(err.message, err.status !== 403 && err.status !== 503);
   }
   // 等密码的这会儿里点了断开，或者又发起了一次连接（切回前台、点了重连）：这次作罢
   if (!D.want || D.rfb) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const rfb = new RFB(D.screen, `${proto}://${location.host}/ws/desktop?q=${D.quality}&screen=${D.monitor}`, { credentials: { password }, shared: true, wsProtocols: [] });
+  const rfb = new RFB(D.screen, `${proto}://${location.host}/ws/desktop?q=${D.quality}&screen=${D.monitor}${modeQs}`, { credentials: { password }, shared: true, wsProtocols: [] });
   D.rfb = rfb;
   rfb.scaleViewport = D.fit;
   // 不裁剪：原始大小时 noVNC 的画面容器自己出滚动条
@@ -146,6 +193,7 @@ async function connect() {
     D.backoff = 1000;
     setLive(true);
     render();
+    syncStatsPoll();
     loadMonitors(rfb, MONITOR_POLLS);
     // 第一帧到了画布才有大小
     setTimeout(() => {
@@ -156,6 +204,8 @@ async function connect() {
   rfb.addEventListener("disconnect", (e) => {
     if (D.rfb !== rfb) return;
     D.rfb = null;
+    D.stats = null;
+    stopStatsPoll();
     setLive(false);
     if (!D.want) {
       // 认证失败之后 noVNC 还会报一次断开：别把「认证失败」盖成「已断开」
@@ -238,8 +288,11 @@ function fail(message, retry) {
 function disconnect() {
   D.want = false;
   clearTimeout(D.retry);
+  stopStatsPoll();
   const rfb = D.rfb;
   D.rfb = null;
+  D.stats = null;
+  D.accessibility = null;
   D.state = "idle";
   setLive(false);
   rfb?.disconnect();
@@ -269,28 +322,122 @@ window.addEventListener("online", wake);
 function render() {
   renderTools();
   renderStatus();
+  renderHud();
 }
 
 function renderStatus() {
   if (!D.status) return;
+  const warnAccessibility = D.state === "connected" && D.activeSource === "native" && D.accessibility === false;
   const text =
     D.state === "connected"
-      ? null
+      ? warnAccessibility
+        ? "未授「辅助功能」权限：当前仅可观看，请在 设置 → 终端与桌面 申请权限后恢复键鼠控制"
+        : null
       : D.state === "connecting"
         ? "正在连接桌面…"
         : D.state === "error"
           ? D.message
           : null;
   D.status.hidden = !text;
+  const showVncFallback = D.state === "error" && S.remote?.desktop?.nativeAvailable && effectiveMode() === "native";
   fill(
     D.status,
     text ? h("span", { class: D.state === "error" ? "error-text" : "muted" }, text) : null,
-    D.state === "error" && !D.want ? h("button", { class: "btn small", onclick: reconnect }, "连接") : null,
+    D.state === "error" && !D.want ? h("button", { class: "btn small", onclick: reconnect }, "重试") : null,
+    showVncFallback ? h("button", { class: "btn small", onclick: () => setDesktopMode("vnc") }, "改用 VNC") : null,
   );
   // 没连着（还没点过连接、点了断开）：中间的「连接桌面」
   D.idle.hidden = D.state !== "idle";
   D.screen.classList.toggle("dim", D.state !== "connected");
   D.touch?.refresh();
+}
+
+function stopStatsPoll() {
+  clearInterval(D.statsTimer);
+  D.statsTimer = 0;
+}
+
+function syncStatsPoll() {
+  stopStatsPoll();
+  if (!D.showStats || D.state !== "connected") return renderHud();
+  const pull = () => {
+    if (!D.showStats || D.state !== "connected") return;
+    void api("/api/desktop/stats").then(
+      ({ stats }) => {
+        D.stats = stats ?? null;
+        if (typeof stats?.accessibility === "boolean") D.accessibility = stats.accessibility;
+        renderHud();
+      },
+      () => {},
+    );
+  };
+  pull();
+  D.statsTimer = setInterval(pull, STATS_POLL_MS);
+}
+
+function toggleStats() {
+  D.showStats = !D.showStats;
+  localStorage.setItem("aim.deskStats", D.showStats ? "1" : "0");
+  renderTools();
+  syncStatsPoll();
+}
+
+function formatRate(kbps) {
+  if (!kbps || kbps < 1) return "0 KB/s";
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbps`;
+  return `${Math.round(kbps / 8)} KB/s`;
+}
+
+function renderHud() {
+  if (!D.hud) return;
+  if (!D.showStats || D.state !== "connected") {
+    D.hud.hidden = true;
+    return;
+  }
+  D.hud.hidden = false;
+  const st = D.stats;
+  if (!st) {
+    fill(D.hud, h("div", { class: "desk-hud-row" }, h("span", { class: "desk-hud-dot" }), h("span", {}, "统计采集中…")));
+    return;
+  }
+  const tag =
+    st.engine === "macos-native"
+      ? st.codec === "h264"
+        ? "原生 H.264"
+        : "原生 JPEG"
+      : st.engine === "vnc-bridge"
+        ? "VNC 原画"
+        : "VNC 转码";
+  const rtt = st.rttMs;
+  const dotCls =
+    st.engine === "vnc-bridge"
+      ? "good"
+      : (rtt !== null && rtt >= 200) || (st.fps > 0 && st.fps < 5)
+        ? "bad"
+        : (rtt !== null && rtt >= 80) || (st.fps > 0 && st.fps < 15)
+          ? "warn"
+          : "good";
+  const mainItems = [
+    h("span", { class: `desk-hud-dot ${dotCls}` }),
+    h("span", { class: "desk-hud-tag" }, tag),
+    st.width > 0 ? h("span", {}, `${st.width}×${st.height}`) : null,
+    st.engine !== "vnc-bridge" ? h("span", {}, `${Math.round(st.fps)} fps`) : null,
+    rtt !== null ? h("span", {}, `${rtt} ms`) : null,
+    h("span", {}, formatRate(st.kbps)),
+  ];
+  const subParts = [];
+  if (st.srcWidth && st.srcHeight && (st.srcWidth !== st.width || st.srcHeight !== st.height)) {
+    subParts.push(`源 ${st.srcWidth}×${st.srcHeight}`);
+  }
+  if (st.captureMs !== null) subParts.push(`采集 ${st.captureMs}ms`);
+  if (st.encodeMs !== null) subParts.push(`编码 ${st.encodeMs}ms`);
+  if (st.droppedFrames > 0) subParts.push(`丢帧 ${st.droppedFrames}`);
+  if (st.continuous) subParts.push("持续推送");
+  fill(
+    D.hud,
+    h("div", { class: "desk-hud-row" }, ...mainItems),
+    D.statsExpanded && subParts.length ? h("div", { class: "desk-hud-sub" }, subParts.join(" · ")) : null,
+  );
 }
 
 /** 手机竖着看横的桌面：提示一次横过来 */
@@ -328,7 +475,8 @@ function renderTools() {
     tool("剪贴板", "clipboard", openClipboard, { disabled: !on }),
     tool("发送按键", "command", (e) => openKeysMenu(e.currentTarget), { disabled: !on || D.viewOnly }),
     tool(D.viewOnly ? "只看（点一下恢复控制）" : "只看不控制", "eye", toggleViewOnly, { on: D.viewOnly }),
-    tool(`画质：${QUALITIES.find(([id]) => id === D.quality)[1]}`, "gauge", (e) => openQualityMenu(e.currentTarget)),
+    tool(`画质：${QUALITIES.find(([id]) => id === D.quality)[1]}${S.remote?.desktop?.nativeAvailable ? ` · ${effectiveMode() === "native" ? "原生" : "VNC"}` : ""}`, "gauge", (e) => openQualityMenu(e.currentTarget)),
+    tool(D.showStats ? "隐藏实时性能指标" : "显示实时性能指标（FPS / 延迟 / 码率）", "activity", toggleStats, { on: D.showStats }),
     D.monitors.length > 1 ? tool(`屏幕：${monitorName()}`, "monitor", (e) => openMonitorMenu(e.currentTarget)) : null,
     // 手机上靠双指放大，不切原始大小
     isTouch ? null : tool(D.fit ? "原始大小" : "缩放到窗口", D.fit ? "maximize" : "restore", toggleFit),
@@ -385,12 +533,30 @@ function toggleViewOnly() {
   renderTools();
 }
 
-/** 选画质：存下来，连着的话马上按新画质重连 */
+/** 选画质（macOS 上一并支持切换「原生高速 / VNC 兜底」）：存下来，连着的话马上重连 */
 function openQualityMenu(anchor) {
-  const r = anchor.getBoundingClientRect();
-  showMenu(
-    { x: r.right - 240, y: r.bottom + 4 },
-    QUALITIES.map(([id, name, hint]) => ({
+  const modeItems = S.remote?.desktop?.nativeAvailable
+    ? [
+        {
+          label: `${effectiveMode() === "native" ? "✓ " : "　 "}原生高速 · 硬件 H.264 60fps（推荐）`,
+          onclick: () => {
+            if (effectiveMode() === "native") return;
+            setDesktopMode("native");
+          },
+        },
+        {
+          label: `${effectiveMode() === "vnc" ? "✓ " : "　 "}VNC 模式 · 兼容锁屏界面`,
+          onclick: () => {
+            if (effectiveMode() === "vnc") return;
+            setDesktopMode("vnc");
+          },
+        },
+        "sep",
+      ]
+    : [];
+  showMenu(anchor, [
+    ...modeItems,
+    ...QUALITIES.map(([id, name, hint]) => ({
       label: `${id === D.quality ? "✓ " : "　 "}${name} · ${hint}`,
       onclick: () => {
         if (id === D.quality) return;
@@ -401,19 +567,20 @@ function openQualityMenu(anchor) {
         if (D.want) reconnect();
       },
     })),
-  );
+  ]);
 }
 
 function monitorName() {
   return D.monitors[D.monitor - 1]?.name ?? "全部屏幕";
 }
 
-/** 选只看哪块屏：存下来，连着的话马上重连。原画是原样转发，截不了 */
+/** 选只看哪块屏：存下来，连着的话马上重连。VNC 原画是原样转发，截不了 */
 function openMonitorMenu(anchor) {
-  if (D.quality === "original") return toast("原画是原样转发，只能看全部屏幕；换成流畅、标准或高清才能选", 3000);
-  const r = anchor.getBoundingClientRect();
+  if (D.quality === "original" && effectiveMode() !== "native") {
+    return toast("VNC 原画是原样转发，只能看全部屏幕；换成流畅、标准、高清或原生模式才能选", 3000);
+  }
   showMenu(
-    { x: r.right - 240, y: r.bottom + 4 },
+    anchor,
     [{ name: "全部屏幕" }, ...D.monitors].map(({ name }, i) => ({
       label: `${i === (D.monitors[D.monitor - 1] ? D.monitor : 0) ? "✓ " : "　 "}${name}`,
       onclick: () => {

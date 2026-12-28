@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import sharp from "sharp";
 import { ByteReader } from "../src/core/vnc-auth.js";
+import { DesktopStatsRecorder } from "../src/core/desktop-stats.js";
 import { decodeZrle, Frame, transcode } from "../src/core/vnc-transcode.js";
 import { screenSource } from "../src/core/desktop-screens.js";
 
@@ -299,6 +300,135 @@ test("转码会话：macOS 的多块屏先从画面里学，学全了换成只�
   send(Buffer.from([5, 0, 0, 0, 0, 0]));
   while (!forwarded.length) await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual([forwarded[0]!.readUInt16BE(2), forwarded[0]!.readUInt16BE(4)], [400, 0]);
+  pageIn.fail(new Error("页面断开了"));
+  await assert.rejects(session, /页面断开了/);
+  vncIn.fail(new Error("结束"));
+  vncOut.fail(new Error("结束"));
+});
+
+test("转码会话：支持 ContinuousUpdates 持续推送、ServerFence RTT 探测与 5K 标准档 RGB565", async () => {
+  const vncIn = new ByteReader();
+  const vncOut = new ByteReader();
+  const pageIn = new ByteReader();
+  const pageOut = new ByteReader();
+  const forwarded: Buffer[] = [];
+  let negotiatedBpp = 0;
+
+  // 5120×2880（5K）在 standard（1920）下缩放比 2.67x >= 1.3x，自动采用 RGB565（bpp=2）
+  void (async () => {
+    vncIn.push(Buffer.from("RFB 003.008\n"));
+    await vncOut.read(12);
+    vncIn.push(Buffer.from([1, 1]));
+    await vncOut.read(1);
+    vncIn.push(Buffer.from([0, 0, 0, 0]));
+    await vncOut.read(1);
+    const init = Buffer.alloc(24);
+    init.writeUInt16BE(5120, 0);
+    init.writeUInt16BE(2880, 2);
+    init[4] = 32;
+    init.writeUInt32BE(2, 20);
+    vncIn.push(Buffer.concat([init, Buffer.from("5k")]));
+    for (;;) {
+      const type = (await vncOut.read(1))[0];
+      if (type === 0) negotiatedBpp = (await vncOut.read(19))[3]! / 8;
+      else if (type === 2) await vncOut.read((await vncOut.read(3)).readUInt16BE(1) * 4);
+      else if (type === 3) {
+        const q = await vncOut.read(9);
+        if (q[0]) continue;
+        // 发一个 64×64 的亮色更新即可验证通路，避免在单测里分配 59MB
+        const head = Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 64, 0, 64, 0, 0, 0, 0]);
+        const px = Buffer.alloc(64 * 64 * negotiatedBpp, 0xff);
+        vncIn.push(Buffer.concat([head, px]));
+      } else {
+        const rest = await vncOut.read(type === 5 ? 5 : 7);
+        forwarded.push(Buffer.concat([Buffer.from([type!]), rest]));
+      }
+    }
+  })().catch(() => {});
+
+  const stats = new DesktopStatsRecorder("vnc-transcode", "jpeg", "standard");
+  const session = transcode({
+    vnc: { reader: vncIn, write: (b) => vncOut.push(b) },
+    page: { reader: pageIn, write: (b) => pageOut.push(b), backlog: () => 0 },
+    creds: { password: "" },
+    quality: "standard",
+    local: true,
+    stats,
+  });
+  session.catch(() => {});
+
+  const send = (b: Buffer) => pageIn.push(b);
+  await pageOut.read(12);
+  send(Buffer.from("RFB 003.008\n"));
+  await pageOut.read(2);
+  send(Buffer.from([1]));
+  await pageOut.read(4);
+  send(Buffer.from([1]));
+  const init = await pageOut.read(24);
+  assert.equal(init.readUInt16BE(0), 1920);
+  assert.equal(init.readUInt16BE(2), 1080);
+  await pageOut.read(init.readUInt32BE(20));
+
+  // 声明支持 Tight(7) + Fence(-312) + ContinuousUpdates(-313)
+  const se = Buffer.alloc(4 + 3 * 4);
+  se[0] = 2;
+  se.writeUInt16BE(3, 2);
+  se.writeInt32BE(7, 4);
+  se.writeInt32BE(-312, 8);
+  se.writeInt32BE(-313, 12);
+  send(se);
+
+  let gotEndContinuous = false;
+  let gotFence = false;
+  let gotFrame = false;
+
+  // 不发 FramebufferUpdateRequest（msg 3），仅靠 EnableContinuousUpdates（msg 150）就应该收到首帧！
+  for (let steps = 0; steps < 6 && !(gotEndContinuous && gotFence && gotFrame); steps++) {
+    const t = (await pageOut.read(1))[0];
+    if (t === 150) {
+      gotEndContinuous = true;
+      // 回传 EnableContinuousUpdates
+      send(Buffer.from([150, 1, 0, 0, 0, 0, 1920 >> 8, 1920 & 255, 1080 >> 8, 1080 & 255]));
+    } else if (t === 248) {
+      gotFence = true;
+      const hd = await pageOut.read(8);
+      const len = hd[7]!;
+      const payload = await pageOut.read(len);
+      // 回传 ClientFence（清除 bit 31）
+      const reply = Buffer.alloc(9);
+      reply[0] = 248;
+      reply.writeUInt32BE(0, 4);
+      reply[8] = len;
+      send(Buffer.concat([reply, payload]));
+    } else if (t === 0) {
+      gotFrame = true;
+      const n = (await pageOut.read(3)).readUInt16BE(1);
+      for (let i = 0; i < n; i++) {
+        await pageOut.read(12);
+        await pageOut.read(1);
+        let len = 0;
+        for (let k = 0, shift = 0; k < 3; k++, shift += 7) {
+          const b = (await pageOut.read(1))[0]!;
+          len |= (b & 0x7f) << shift;
+          if (!(b & 0x80)) break;
+        }
+        await pageOut.read(len);
+      }
+    }
+  }
+
+  assert.equal(negotiatedBpp, 2, "5K 标准档本机 VNC 自动使用 RGB565 减半流量");
+  assert.equal(gotEndContinuous, true);
+  assert.equal(gotFence, true);
+  assert.equal(gotFrame, true, "开启 ContinuousUpdates 后无需发 FramebufferUpdateRequest 也能持续推帧");
+
+  // 等 ClientFence 被服务端消费
+  await new Promise((r) => setTimeout(r, 20));
+  const snap = stats.snapshot();
+  assert.equal(snap.continuous, true);
+  assert.notEqual(snap.rttMs, null);
+  assert.ok(snap.fps > 0);
+
   pageIn.fail(new Error("页面断开了"));
   await assert.rejects(session, /页面断开了/);
   vncIn.fail(new Error("结束"));

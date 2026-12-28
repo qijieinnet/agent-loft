@@ -14,6 +14,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { home } from "../home.js";
 import { config } from "./config.js";
+import { hasSwiftc } from "./macos-desktop.js";
 import { canUseRemote, type User } from "./users.js";
 
 export function canUseDesktop(user: Pick<User, "role" | "disabled" | "remote"> | undefined): boolean {
@@ -77,14 +78,19 @@ export type DesktopStatus = { available: boolean; reason?: string; source: "auto
 export function desktopAvailability(): DesktopStatus {
   const cfg = config().remote;
   if (cfg.desktopSource === "vnc") return { available: true, source: "vnc" };
+  if (process.platform === "darwin") {
+    if (hasSwiftc()) return { available: true, source: "auto" };
+    return {
+      available: false,
+      source: "auto",
+      reason: "macOS 原生高速桌面需要命令行编译工具（运行 xcode-select --install），或改用「连接已有 VNC 服务」",
+    };
+  }
   if (process.platform !== "linux") {
     return {
       available: false,
       source: "auto",
-      reason:
-        process.platform === "darwin"
-          ? "macOS 上请改用「已有的 VNC 服务」：打开 系统设置 → 通用 → 共享 → 屏幕共享，在「电脑设置」里允许 VNC 用密码控制，再把密码填到这里"
-          : "这个系统上没法自动共享桌面，改用「已有的 VNC 服务」",
+      reason: "这个系统上没法自动共享桌面，改用「已有的 VNC 服务」",
     };
   }
   const display = pickDisplay();

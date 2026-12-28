@@ -450,6 +450,136 @@
   font-size: 16px;
 }
 
+/* 实时性能监控悬浮胶囊（右上角，点击展开采集/编码/RTT明细） */
+.desk-hud {
+  position: absolute;
+  right: max(10px, env(safe-area-inset-right));
+  top: 10px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  max-width: calc(100% - 20px);
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  background: rgba(15, 16, 20, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f3f4f6;
+  font: 11px/1.35 var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  cursor: pointer;
+}
+
+.desk-hud[hidden] {
+  display: none;
+}
+
+.desk-hud-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.desk-hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #9ca3af;
+}
+
+.desk-hud-dot.good {
+  background: #22c55e;
+}
+
+.desk-hud-dot.warn {
+  background: #f59e0b;
+}
+
+.desk-hud-dot.bad {
+  background: #ef4444;
+}
+
+.desk-hud-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-weight: 600;
+}
+
+.desk-hud-sub {
+  color: rgba(229, 231, 235, 0.76);
+  font-size: 10.5px;
+}
+
+@media (max-width: 768px) {
+  .desk-hud {
+    top: 8px;
+    right: 8px;
+    padding: 4px 8px;
+    font-size: 10.5px;
+  }
+}
+
+/* 设置里 macOS 权限状态胶囊行 */
+.desk-perm-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
+.desk-perm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+  border: 1px solid var(--border);
+}
+
+.desk-perm-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-soft);
+}
+
+.desk-perm-pill.ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
+}
+
+.desk-perm-pill.ok::before {
+  background: var(--ok);
+}
+
+.desk-perm-pill.warn {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+}
+
+.desk-perm-pill.warn::before {
+  background: var(--danger);
+}
+
+.desk-perm-row[hidden],
+.field-group .field[hidden] {
+  display: none;
+}
+
 /* 设置里按选项显示的一组输入框：照常吃 section 的间距 */
 .field-group {
   display: contents;

@@ -51,6 +51,12 @@ export class ByteReader {
   }
 
   private take(n: number): Buffer {
+    if (n === 0) return Buffer.alloc(0);
+    // 零拷贝快路径：整块刚好对齐时直接移交，避免 5K 帧下重复分配与拷贝
+    if (this.offset === 0 && this.chunks[0]!.length === n) {
+      this.length -= n;
+      return this.chunks.shift()!;
+    }
     const out = Buffer.allocUnsafe(n);
     let filled = 0;
     while (filled < n) {

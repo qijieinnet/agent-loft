@@ -69,12 +69,9 @@ export function remoteTab(cfg, page) {
   const termOn = h("input", { type: "checkbox", checked: r.terminal !== false });
   const deskOn = h("input", { type: "checkbox", checked: r.desktop !== false });
   const keep = h("input", { type: "number", required: true, min: 1, max: 1440, value: r.keepAliveMin ?? 30 });
-  const source = h(
-    "select",
-    {},
-    h("option", { value: "auto" }, "共享本机桌面（Linux）"),
-    h("option", { value: "vnc" }, "连接已有 VNC 服务"),
-  );
+  const autoOpt = h("option", { value: "auto" }, "共享本机桌面（推荐 · macOS 硬件加速 / Linux）");
+  const vncOpt = h("option", { value: "vnc" }, "连接已有 VNC 服务（兼容锁屏）");
+  const source = h("select", {}, autoOpt, vncOpt);
   source.value = r.desktopSource ?? "auto";
   const display = h("input", { value: r.display ?? "", placeholder: "留空自动找，如 :0", autocapitalize: "off", spellcheck: "false" });
   const host = h("input", { value: r.vncHost ?? "127.0.0.1", autocapitalize: "off", spellcheck: "false" });
@@ -84,7 +81,31 @@ export function remoteTab(cfg, page) {
   const syncPassword = () => (password.placeholder = username.value.trim() ? "Mac 的登录密码" : "VNC 密码");
   username.addEventListener("input", syncPassword);
   syncPassword();
-  const autoBox = h("div", { class: "field-group" }, field("X 显示", display, "一台机器上有好几个桌面（比如登录界面 :0、登录后的桌面 :1）时可以指定"));
+  const xDisplayField = field("X 显示", display, "一台机器上有好几个桌面（比如登录界面 :0、登录后的桌面 :1）时可以指定");
+  const macPermRow = h("div", { class: "desk-perm-row", hidden: true });
+  const autoBox = h("div", { class: "field-group" }, xDisplayField, macPermRow);
+  let isMacHost = false;
+  const loadMacPermissions = (request = false) => {
+    if (!isMacHost) return;
+    fill(macPermRow, h("span", { class: "desk-perm-pill" }, request ? "正在唤起系统授权…" : "检测 macOS 权限中…"));
+    void api("/api/desktop/permissions", { method: request ? "POST" : "GET" }).then(
+      (res) => {
+        if (!res.supported) {
+          fill(macPermRow, h("span", { class: "desk-perm-pill warn" }, res.reason ?? "需先安装 Xcode 命令行工具"));
+          return;
+        }
+        const needGrant = !res.screenRecording || !res.accessibility;
+        fill(
+          macPermRow,
+          h("span", { class: `desk-perm-pill ${res.screenRecording ? "ok" : "warn"}` }, `屏幕录制：${res.screenRecording ? "已授权" : "未授权"}`),
+          h("span", { class: `desk-perm-pill ${res.accessibility ? "ok" : "warn"}` }, `辅助功能：${res.accessibility ? "已授权" : "未授权"}`),
+          needGrant ? h("button", { type: "button", class: "btn small", onclick: () => loadMacPermissions(true) }, "申请权限") : null,
+          h("button", { type: "button", class: "btn small", onclick: () => loadMacPermissions(false) }, "重新检测"),
+        );
+      },
+      (err) => fill(macPermRow, h("span", { class: "desk-perm-pill warn" }, err.message || "权限检测失败")),
+    );
+  };
   const vncBox = h(
     "div",
     { class: "field-group" },
@@ -104,10 +125,14 @@ export function remoteTab(cfg, page) {
   // 桌面关着时，桌面来源那几项用不上，收起来
   const deskBox = h("div", { class: "field-group" }, field("桌面来源", source), autoBox, vncBox);
   const sync = () => {
-    autoBox.hidden = source.value !== "auto";
+    const isAuto = source.value === "auto";
+    autoBox.hidden = !isAuto;
+    xDisplayField.hidden = isMacHost;
+    macPermRow.hidden = !isMacHost;
     vncBox.hidden = source.value !== "vnc";
     deskBox.hidden = !deskOn.checked;
     port.disabled = deskBox.hidden || vncBox.hidden;
+    if (isAuto && isMacHost && !macPermRow.childNodes.length) loadMacPermissions(false);
   };
   source.addEventListener("change", sync);
   deskOn.addEventListener("change", sync);
@@ -117,6 +142,10 @@ export function remoteTab(cfg, page) {
   const loadStatus = () =>
     api("/api/remote").then(
       (st) => {
+        isMacHost = st.desktop?.platform === "darwin";
+        if (isMacHost) autoOpt.textContent = "macOS 原生高速桌面（推荐 · 硬件 H.264）";
+        else if (st.desktop?.platform === "linux") autoOpt.textContent = "共享本机桌面（Linux · x11vnc）";
+        sync();
         const lines = [
           st.terminal.available ? null : `终端：${st.terminal.reason ?? "用不了"}`,
           st.desktop.available ? null : `桌面：${st.desktop.reason ?? "这台机器没有桌面"}（远程控制里只有终端）`,

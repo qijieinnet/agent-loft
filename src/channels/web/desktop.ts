@@ -1,24 +1,39 @@
-// 远程控制的接口：GET /api/remote 告诉页面终端、桌面各自能不能用；
-// POST /api/desktop/session 准备好桌面（必要时起 x11vnc），把这次的 VNC 密码给页面；
-// GET /api/desktop/screens 有哪几块屏（页面选只看哪块）；
-// /ws/desktop 把页面（noVNC）的 WebSocket 原样转到 VNC 服务的 TCP 端口，和 websockify 一样。
+// 远程控制的接口：
+//   GET  /api/remote              告诉页面终端、桌面各自能不能用（含 macOS 原生高速支持）
+//   POST /api/desktop/session     准备好桌面（macOS 原生检查权限并按需编译 / Linux 起 x11vnc / VNC 探活）
+//   GET  /api/desktop/screens     有哪几块屏（页面选只看哪块）
+//   GET  /api/desktop/stats       当前用户活跃桌面会话的实时性能指标（FPS / 延迟 / 码率 / 耗时）
+//   GET/POST /api/desktop/permissions  macOS 检查或唤起「屏幕录制 / 辅助功能」系统授权（仅管理员）
+//   /ws/desktop                   macOS 原生 H.264/JPEG 会话、VNC 转码会话（支持 ContinuousUpdates/Fence）、或 VNC 原画转发
 import net from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket, WebSocketServer } from "ws";
 import { canUseDesktop, desktopAvailability, desktopTarget, desktopViewer, type DesktopTarget } from "../../core/desktop.js";
 import { desktopScreens, screenSource } from "../../core/desktop-screens.js";
+import { DesktopStatsRecorder } from "../../core/desktop-stats.js";
+import {
+  ensureMacDesktopHelper,
+  hasSwiftc,
+  macDesktopCheck,
+  macDesktopScreens,
+  macosNativeSession,
+  normalizeMacQuality,
+} from "../../core/macos-desktop.js";
 import { canUseRemote, isAdmin, type User } from "../../core/users.js";
 import { config } from "../../core/config.js";
 import { ByteReader, serveNoAuth, vncLogin } from "../../core/vnc-auth.js";
 import { isDesktopQuality, loadSharp, transcode, type DesktopQuality } from "../../core/vnc-transcode.js";
 import { sessionUser } from "./auth.js";
-import { HttpError, sendJson } from "./http.js";
+import { cookies, HttpError, sendJson } from "./http.js";
 import { terminalStatus } from "./terminal.js";
+
+const SESSION_COOKIE = "aim_session";
 
 /** 页面要知道的：能不能用远程控制，终端、桌面各自开着没、能不能用 */
 export function remoteStatus(user: User) {
   const desktop = desktopAvailability();
+  const nativeAvailable = hasSwiftc();
   return {
     allowed: canUseRemote(user),
     terminal: terminalStatus(user),
@@ -26,10 +41,22 @@ export function remoteStatus(user: User) {
       allowed: canUseDesktop(user),
       available: desktop.available,
       source: desktop.source,
+      platform: process.platform,
+      nativeAvailable,
       // 为什么用不了、怎么装：只给管理员看（成员只知道没有桌面）
       ...(desktop.reason && isAdmin(user) ? { reason: desktop.reason } : {}),
     },
   };
+}
+
+/** 结合系统配置与请求里的 ?mode= 判断本次会话走 macOS 原生高速还是 VNC */
+function resolveDesktopMode(modeParam: string | null): "native" | "vnc" {
+  if (process.platform === "darwin") {
+    if (modeParam === "native" && hasSwiftc()) return "native";
+    if (modeParam === "vnc") return "vnc";
+    if (config().remote.desktopSource === "auto" && hasSwiftc()) return "native";
+  }
+  return "vnc";
 }
 
 export async function handleDesktopApi(req: IncomingMessage, res: ServerResponse, p: string, user: User): Promise<boolean> {
@@ -40,24 +67,99 @@ export async function handleDesktopApi(req: IncomingMessage, res: ServerResponse
   }
   if (p === "/api/desktop/session" && method === "POST") {
     if (!canUseDesktop(user)) throw new HttpError(403, "你没有使用远程桌面的权限，找管理员在 设置 → 实例管理 → 成员与权限 里开通");
+    const reqUrl = new URL(req.url ?? p, "http://localhost");
+    const mode = resolveDesktopMode(reqUrl.searchParams.get("mode"));
+    if (mode === "native") {
+      try {
+        await ensureMacDesktopHelper();
+        const check = await macDesktopCheck();
+        if (!check.screenRecording) {
+          throw new HttpError(
+            503,
+            "未授予 macOS「屏幕录制」权限：请在 系统设置 → 隐私与安全性 → 屏幕与系统音频录制 中勾选运行 Agent Loft 的应用，授权后重试（或临时切到 VNC 模式）",
+          );
+        }
+        sendJson(res, 200, {
+          password: "",
+          source: "native",
+          accessibility: check.accessibility,
+          screens: check.screens.map((s) => ({ name: s.name })),
+        });
+        return true;
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(503, err instanceof Error ? err.message : String(err));
+      }
+    }
     let target;
     try {
-      target = await desktopTarget();
+      // macOS 配置为 auto 但用户临时切到 VNC（例如锁屏解锁）时，仍允许连已配好的 VNC 地址
+      if (process.platform === "darwin" && config().remote.desktopSource === "auto") {
+        const cfg = config().remote;
+        target = {
+          host: cfg.vncHost,
+          port: cfg.vncPort,
+          password: cfg.vncPassword,
+          ...(cfg.vncUsername ? { username: cfg.vncUsername } : {}),
+        };
+      } else {
+        target = await desktopTarget();
+      }
     } catch (err) {
       throw new HttpError(503, err instanceof Error ? err.message : String(err));
     }
     // 已有的 VNC 服务（比如 macOS 屏幕共享）没开：现在就说清楚，别让页面一直「正在重连」
-    if (config().remote.desktopSource === "vnc" && !(await reachable(target.host, target.port))) {
+    if ((config().remote.desktopSource === "vnc" || process.platform === "darwin") && !(await reachable(target.host, target.port))) {
       throw new HttpError(503, `连不上 VNC 服务 ${target.host}:${target.port}，先确认它开着（macOS：系统设置 → 通用 → 共享 → 屏幕共享）`);
     }
     // 苹果认证由服务端登录，Mac 的登录密码不给页面
-    sendJson(res, 200, { password: target.username ? "" : target.password, source: config().remote.desktopSource });
+    sendJson(res, 200, { password: target.username ? "" : target.password, source: "vnc" });
     return true;
   }
   if (p === "/api/desktop/screens" && method === "GET") {
     if (!canUseDesktop(user)) throw new HttpError(403, "你没有使用远程桌面的权限");
+    const native = macDesktopScreens();
+    if (process.platform === "darwin" && native.length) {
+      sendJson(res, 200, { screens: native });
+      return true;
+    }
     sendJson(res, 200, desktopScreens());
     return true;
+  }
+  if (p === "/api/desktop/stats" && method === "GET") {
+    if (!canUseDesktop(user)) throw new HttpError(403, "你没有使用远程桌面的权限");
+    const token = cookies(req)[SESSION_COOKIE];
+    let matched: DesktopClient | null = null;
+    for (const c of clients) {
+      if (token && c.token === token) matched = c;
+      else if (!matched && c.userId === user.id) matched = c;
+    }
+    sendJson(res, 200, { stats: matched?.stats.snapshot() ?? null });
+    return true;
+  }
+  if (p === "/api/desktop/permissions" && (method === "GET" || method === "POST")) {
+    if (!isAdmin(user)) throw new HttpError(403, "仅管理员可检查或申请系统桌面权限");
+    if (process.platform !== "darwin") {
+      sendJson(res, 200, { supported: false, screenRecording: false, accessibility: false, screens: [] });
+      return true;
+    }
+    if (!hasSwiftc()) {
+      sendJson(res, 200, {
+        supported: false,
+        reason: "未检测到 swiftc（请运行 xcode-select --install）",
+        screenRecording: false,
+        accessibility: false,
+        screens: [],
+      });
+      return true;
+    }
+    try {
+      const check = await macDesktopCheck({ requestPermissions: method === "POST" });
+      sendJson(res, 200, { supported: true, ...check });
+      return true;
+    } catch (err) {
+      throw new HttpError(503, err instanceof Error ? err.message : String(err));
+    }
   }
   return false;
 }
@@ -76,9 +178,16 @@ function reachable(host: string, port: number): Promise<boolean> {
   });
 }
 
-// ---------- WebSocket ↔ VNC ----------
+// ---------- WebSocket ↔ 桌面 ----------
 
-type DesktopClient = { ws: WebSocket; tcp: net.Socket; token: string; alive: boolean };
+type DesktopClient = {
+  ws: WebSocket;
+  tcp?: net.Socket;
+  userId: string;
+  token: string;
+  alive: boolean;
+  stats: DesktopStatsRecorder;
+};
 const clients = new Set<DesktopClient>();
 
 /** 同时连着桌面的页面最多这么多（每个都是一整路画面） */
@@ -88,7 +197,7 @@ const HIGH_WATER = 4 * 1024 * 1024;
 
 function drop(client: DesktopClient): void {
   if (!clients.delete(client)) return;
-  client.tcp.destroy();
+  client.tcp?.destroy();
   desktopViewer(-1);
 }
 
@@ -107,16 +216,39 @@ function reject(socket: Duplex, status: string): void {
 
 /**
  * /ws/desktop 的握手：user 已经由调用方核对过登录和 Origin。
- * ?q= 是画质：smooth / standard / high 由服务端缩小、压成 JPEG 再发（vnc-transcode.ts）；original 或不带是原样转发。
- * ?screen= 只看第几块屏（从 1 数，按 /api/desktop/screens 的顺序），只在转码时管用
+ * ?mode=native|vnc（macOS 可选：原生 ScreenCaptureKit+VideoToolbox 或 VNC 兜底）
+ * ?q= 是画质：smooth / standard / high / original
+ * ?screen= 只看第几块屏（从 1 数，按 /api/desktop/screens 的顺序）
  */
 export function upgradeDesktop(wss: WebSocketServer, req: IncomingMessage, socket: Duplex, head: Buffer, user: User, token: string, url: URL): void {
   if (!canUseDesktop(user)) return reject(socket, "403 Forbidden");
   if (clients.size >= MAX_CLIENTS) return reject(socket, "429 Too Many Requests");
+
+  const q = url.searchParams.get("q");
+  const screen = Math.max(0, Math.floor(Number(url.searchParams.get("screen")) || 0));
+  const mode = resolveDesktopMode(url.searchParams.get("mode"));
+
+  if (mode === "native") {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      void nativeSession(ws, user.id, token, normalizeMacQuality(q), screen);
+    });
+    return;
+  }
+
   // 下面要等 x11vnc 起来（最多 10 秒）：这期间浏览器断开的话，socket 上没人接 error 会把进程带崩
   const onError = () => socket.destroy();
   socket.on("error", onError);
-  void desktopTarget().then(
+  const getTarget =
+    process.platform === "darwin" && config().remote.desktopSource === "auto"
+      ? Promise.resolve<DesktopTarget>({
+          host: config().remote.vncHost,
+          port: config().remote.vncPort,
+          password: config().remote.vncPassword,
+          ...(config().remote.vncUsername ? { username: config().remote.vncUsername } : {}),
+        })
+      : desktopTarget();
+
+  void getTarget.then(
     (target) => {
       if (socket.destroyed) return;
       const tcp = net.connect(target.port, target.host);
@@ -126,12 +258,10 @@ export function upgradeDesktop(wss: WebSocketServer, req: IncomingMessage, socke
       tcp.once("connect", () => {
         if (socket.destroyed) return void tcp.destroy();
         socket.off("error", onError);
-        const q = url.searchParams.get("q");
-        const screen = Math.max(0, Math.floor(Number(url.searchParams.get("screen")) || 0));
         wss.handleUpgrade(req, socket, head, (ws) => {
-          if (isDesktopQuality(q)) return void transcodeSession(ws, tcp, token, target, q, screen);
-          if (!target.username) return bridge(ws, tcp, token);
-          void loginThenBridge(ws, tcp, token, target.username, target.password);
+          if (isDesktopQuality(q)) return void transcodeSession(ws, tcp, user.id, token, target, q, screen);
+          if (!target.username) return bridge(ws, tcp, user.id, token);
+          void loginThenBridge(ws, tcp, user.id, token, target.username, target.password);
         });
       });
     },
@@ -144,9 +274,53 @@ export function upgradeDesktop(wss: WebSocketServer, req: IncomingMessage, socke
 
 /** 握手最多等这么久（对方不回话） */
 const LOGIN_TIMEOUT = 15_000;
+/** macOS 首次编译 Swift 采集器可能需要数十秒 */
+const NATIVE_READY_TIMEOUT = 120_000;
+
+/** macOS 原生高速桌面会话（ScreenCaptureKit + VideoToolbox H.264 / Metal JPEG） */
+async function nativeSession(
+  ws: WebSocket,
+  userId: string,
+  token: string,
+  quality: ReturnType<typeof normalizeMacQuality>,
+  screen: number,
+): Promise<void> {
+  const stats = new DesktopStatsRecorder("macos-native", "h264", quality);
+  const client: DesktopClient = { ws, userId, token, alive: true, stats };
+  clients.add(client);
+  desktopViewer(1);
+  const fromPage = new ByteReader();
+  ws.on("message", (d: Buffer) => fromPage.push(d));
+  ws.on("close", () => fromPage.fail(new Error("页面断开了")));
+  ws.on("error", () => fromPage.fail(new Error("页面断开了")));
+  ws.on("pong", () => (client.alive = true));
+  const timer = setTimeout(() => {
+    fromPage.fail(new Error("macOS 原生桌面启动超时"));
+  }, NATIVE_READY_TIMEOUT);
+  try {
+    await macosNativeSession({
+      page: {
+        reader: fromPage,
+        write: (b) => void (ws.readyState === ws.OPEN && ws.send(b, { binary: true })),
+        backlog: () => ws.bufferedAmount,
+      },
+      quality,
+      screen,
+      stats,
+      onReady: () => clearTimeout(timer),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/页面断开了/.test(msg)) console.error("[桌面] macOS 原生会话结束:", msg);
+    if (ws.readyState === ws.OPEN) setTimeout(() => ws.close(4000, "桌面连接已断开"), 200);
+  } finally {
+    clearTimeout(timer);
+    drop(client);
+  }
+}
 
 /** 苹果认证：先由这里和 VNC 服务登录，对页面装成不用认证的，谈完了再原样转发 */
-async function loginThenBridge(ws: WebSocket, tcp: net.Socket, token: string, username: string, password: string): Promise<void> {
+async function loginThenBridge(ws: WebSocket, tcp: net.Socket, userId: string, token: string, username: string, password: string): Promise<void> {
   // 握手前那个「回 502」的已经用不上了（socket 交给 WebSocket 了）
   tcp.removeAllListeners("error");
   const fromVnc = new ByteReader();
@@ -177,7 +351,7 @@ async function loginThenBridge(ws: WebSocket, tcp: net.Socket, token: string, us
     ws.off("message", onWs).off("close", onWsEnd);
   }
   if (ws.readyState !== ws.OPEN || tcp.destroyed) return void tcp.destroy();
-  bridge(ws, tcp, token, fromVnc.rest(), fromPage.rest());
+  bridge(ws, tcp, userId, token, fromVnc.rest(), fromPage.rest());
 }
 
 function isLoopback(host: string): boolean {
@@ -186,7 +360,15 @@ function isLoopback(host: string): boolean {
 }
 
 /** 转码：服务端连 VNC、缩小画面压成 JPEG 发给页面 */
-async function transcodeSession(ws: WebSocket, tcp: net.Socket, token: string, target: DesktopTarget, quality: DesktopQuality, screen: number): Promise<void> {
+async function transcodeSession(
+  ws: WebSocket,
+  tcp: net.Socket,
+  userId: string,
+  token: string,
+  target: DesktopTarget,
+  quality: DesktopQuality,
+  screen: number,
+): Promise<void> {
   // 握手前那个「回 502」的已经用不上了（socket 交给 WebSocket 了）
   tcp.removeAllListeners("error");
   tcp.on("error", () => tcp.destroy());
@@ -195,12 +377,13 @@ async function transcodeSession(ws: WebSocket, tcp: net.Socket, token: string, t
     await loadSharp();
   } catch (err) {
     console.error("[桌面] 加载 sharp 失败，画质设置不起作用，按原画转发:", err instanceof Error ? err.message : err);
-    if (!target.username) return bridge(ws, tcp, token);
-    return loginThenBridge(ws, tcp, token, target.username, target.password);
+    if (!target.username) return bridge(ws, tcp, userId, token);
+    return loginThenBridge(ws, tcp, userId, token, target.username, target.password);
   }
   tcp.removeAllListeners("error");
   tcp.setNoDelay(true);
-  const client: DesktopClient = { ws, tcp, token, alive: true };
+  const stats = new DesktopStatsRecorder("vnc-transcode", "jpeg", quality);
+  const client: DesktopClient = { ws, tcp, userId, token, alive: true, stats };
   clients.add(client);
   desktopViewer(1);
   const local = isLoopback(target.host);
@@ -229,6 +412,7 @@ async function transcodeSession(ws: WebSocket, tcp: net.Socket, token: string, t
       local,
       screen,
       screens: await screens,
+      stats,
       onReady: () => clearTimeout(timer),
     });
   } catch (err) {
@@ -243,8 +427,9 @@ async function transcodeSession(ws: WebSocket, tcp: net.Socket, token: string, t
 }
 
 /** pending：握手时多读进来、还没转发的字节 */
-function bridge(ws: WebSocket, tcp: net.Socket, token: string, pendingVnc?: Buffer, pendingPage?: Buffer): void {
-  const client: DesktopClient = { ws, tcp, token, alive: true };
+function bridge(ws: WebSocket, tcp: net.Socket, userId: string, token: string, pendingVnc?: Buffer, pendingPage?: Buffer): void {
+  const stats = new DesktopStatsRecorder("vnc-bridge", "raw", "original");
+  const client: DesktopClient = { ws, tcp, userId, token, alive: true, stats };
   clients.add(client);
   desktopViewer(1);
   tcp.removeAllListeners("error");
@@ -260,6 +445,7 @@ function bridge(ws: WebSocket, tcp: net.Socket, token: string, pendingVnc?: Buff
   tcp.on("data", (chunk) => {
     if (ws.readyState !== ws.OPEN) return;
     ws.send(chunk, { binary: true });
+    stats.recordTraffic(chunk.length);
     if (!paused && ws.bufferedAmount > HIGH_WATER) {
       paused = true;
       tcp.pause();
