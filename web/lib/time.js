@@ -35,11 +35,14 @@ setInterval(() => {
 
 const tokenCount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
-/** 显示脚注时换算用时和 token 单位，历史回复也采用同样的格式 */
+/** 显示脚注时换算用时和 token 单位，并隐藏单条回复里的预估金额（历史回复同样生效） */
 export function tidyFooter(footer) {
-  return footer
-    ?.replace(/用时 ([\d.]+)s/, (_, s) => `用时 ${formatDuration(Number(s) * 1000)}`)
-    .replace(/\b(\d+) tokens\b/g, (_, n) => `${tokenCount.format(Number(n))} tokens`) ?? "";
+  return (footer ?? "")
+    .replace(/用时 ([\d.]+)s/, (_, s) => `用时 ${formatDuration(Number(s) * 1000)}`)
+    .replace(/(?:^|[　\s]+)约\s*\$[\d.,]+(?=[　\s]+|$)/g, "　")
+    .replace(/\b(\d+) tokens\b/g, (_, n) => `${tokenCount.format(Number(n))} tokens`)
+    .replace(/[　\s]*　[　\s]*/g, "　")
+    .replace(/^[　\s]+|[　\s]+$/g, "");
 }
 
 /** 回复下面的时间：今天只显示时分，今年显示月日，再早带上年份 */

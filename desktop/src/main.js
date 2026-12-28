@@ -983,6 +983,18 @@ ipcMain.on("page:notify", (e, notice) => {
   note.show();
 });
 
+ipcMain.on("page:notify-clear", (e, notice) => {
+  const id = pageOwner(e);
+  if (!id) return;
+  const remoteSrv = str(notice?.server, 100);
+  const tag = `${id}:${remoteSrv || "self"}:${str(notice?.tag, 200)}`;
+  const live = liveNotices.get(tag);
+  if (live) {
+    liveNotices.delete(tag);
+    live.close();
+  }
+});
+
 ipcMain.on("page:state", (e, state) => {
   const id = pageOwner(e);
   if (id) setPageState(id, state);

@@ -57,7 +57,7 @@ import {
   synthesizeMemoryProfile,
   type SynthesizeOutcome,
 } from "./memory-profile.js";
-import { botChannelEvents, getBotChannel } from "./bot-channels.js";
+import { getBotChannel, notifyChannelDynamicContextChanged } from "./bot-channels.js";
 import { parseDay } from "./memory-dates.js";
 import {
   convSummariesOfMonth,
@@ -1122,7 +1122,7 @@ function refreshOtherSessions(userId: string): void {
   if (before === undefined || maxId <= before) return;
   if (convs.size > 0) hub.memoryChanged(userId, { except: convs });
   for (const botId of bots) hub.botMemoryChanged(botId);
-  for (const chId of channels) botChannelEvents.emit("contextChanged", chId);
+  for (const chId of channels) notifyChannelDynamicContextChanged(chId);
 }
 
 /** 定时自动综合个人与群组 L2 综合画像（Dreaming）：仅对已启用综合文档的作用域每日增量刷新，避免未启用时偷跑额度或清空后被悄悄重建 */
@@ -1176,7 +1176,7 @@ async function maybeSynthesizeProfiles(userId: string, now: number, driver?: Age
         now,
       });
       if (chRes.updated) {
-        botChannelEvents.emit("contextChanged", ch.id);
+        notifyChannelDynamicContextChanged(ch.id);
         console.log(`[记忆] 群组 #${ch.name}：综合记忆文档已更新（v${chRes.profile.rev}）`);
       }
     } catch (err) {
@@ -1238,7 +1238,7 @@ export function synthesizeChannelProfileNow(
       force: true,
       actor: "user",
     });
-    if (res.updated) botChannelEvents.emit("contextChanged", ch.id);
+    if (res.updated) notifyChannelDynamicContextChanged(ch.id);
     return res;
   });
 }

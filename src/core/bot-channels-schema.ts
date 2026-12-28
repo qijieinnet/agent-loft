@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS bot_channel_bot_engines (
   engine TEXT NOT NULL,
   through_seq INTEGER NOT NULL DEFAULT 0,
   summary_version INTEGER NOT NULL DEFAULT 0,
+  notebook_rev INTEGER NOT NULL DEFAULT 0,
+  memory_sig TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (channel_id, bot_id, topic_id, engine)
 );

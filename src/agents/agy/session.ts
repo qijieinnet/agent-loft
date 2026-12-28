@@ -37,6 +37,7 @@ export class AgySession implements AgentSession {
   constructor(private opts: SessionOptions, private events: AgentEvents, private host: InteractionHost) {
     if (opts.fork || opts.expert) throw new Error("Antigravity 只支持内置专家和原会话续聊");
     this.sessionId = opts.resumeId;
+    this.contextPending = !opts.skipInitialContext;
   }
 
   async warmup() {
@@ -140,7 +141,8 @@ export class AgySession implements AgentSession {
         ...(init.agentCapabilities?.sessionCapabilities?.additionalDirectories && this.opts.uploadsDir !== this.opts.cwd
           ? { additionalDirectories: [this.opts.uploadsDir] } : {}),
       };
-      const reply = this.sessionId
+      const resumed = !!this.sessionId;
+      const reply = resumed
         ? await conn.request<SessionReply>("session/resume", { ...params, sessionId: this.sessionId })
         : await conn.request<SessionReply>("session/new", params);
       if (!this.sessionId) {
@@ -149,7 +151,7 @@ export class AgySession implements AgentSession {
         this.events.onSessionId(this.sessionId);
       }
       this.options = reply.configOptions ?? [];
-      this.contextPending = true;
+      if (!resumed) this.contextPending = true;
       return conn;
     } finally {
       clearTimeout(timer);

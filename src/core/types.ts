@@ -327,6 +327,8 @@ export type SessionOptions = {
   skills?: SessionSkills;
   /** 内置 Agent 的个人 MCP 选择；不给时沿用 CLI 原配置。 */
   builtinMcp?: Pick<ExpertRuntime, "mcp" | "mcpDescriptions" | "askMcp" | "machineMcp"> & { inheritMachine: boolean };
+  /** 恢复已有原生会话且静态上下文指纹未变时为 true：Codex/AGY 跳过首轮重复注入完整 <agent-loft-context> 以保前缀缓存 */
+  skipInitialContext?: boolean;
 };
 
 export type SessionSkills = {

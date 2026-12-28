@@ -989,12 +989,36 @@ class Hub extends EventEmitter<{
     const channelBlock = readOnly ? [
       conv.botChannelId && getBotChannel(conv.botChannelId)?.instructions,
       questionTopic(key) ? "本轮为独立问答，不调用工具，也不读取工作区文件。" : "本轮为独立只读话题，仅查阅文件并回答问题，不修改工作区。",
-    ].filter(Boolean).join("\n\n") : channelPromptBlock(conv);
+    ].filter(Boolean).join("\n\n") : channelPromptBlock(conv, { includeDynamic: false });
     const memoGuide = taskOwner && !conv.plan && hasWritableMemo(memoSources(taskOwner), expertIdOf(conv)) ? MEMO_WRITING_GUIDE : undefined;
     const traeBrowserGuide = conv.agent === "trae" ? traeDeviceBrowserPrompt(deviceActor, { readOnly, permission }) : undefined;
     // 一次性跨 Bot 协助隔离会话：Codex 走 thread/start.developerInstructions 写入真正的 developer 角色，避免被严格模型当成不可信用户文本
     const developerPrompt = conv.botRole === "delegation" && conv.agent === "codex" ? botBlock : undefined;
     const extraPrompt = [developerPrompt ? undefined : botBlock, channelBlock, memoGuide].filter(Boolean).join("\n\n");
+    const todayKey = new Intl.DateTimeFormat("en-CA").format(new Date());
+    const staticContextHash = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          day: todayKey,
+          expert: expert ? { id: expert.id, rev: expert.rev, prompt: expert.prompt, basePrompt: expert.basePrompt } : null,
+          memory: memory?.prompt ?? "",
+          skills: skills?.prompt ?? "",
+          extraPrompt,
+          traeBrowserGuide: traeBrowserGuide ?? "",
+          developerPrompt: developerPrompt ?? "",
+          builtinMcp: builtin.builtinMcp ? { inheritMachine: builtin.builtinMcp.inheritMachine, mcp: Object.keys(builtin.builtinMcp.mcp).sort() } : null,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 16);
+    const skipInitialContext = !!(
+      resumeId &&
+      !fork &&
+      binding.sessionId === resumeId &&
+      binding.contextHash &&
+      binding.contextHash === staticContextHash
+    );
     const session = driver.createSession(
       {
         cwd: conv.cwd,
@@ -1004,6 +1028,7 @@ class Hub extends EventEmitter<{
         ...(binding.fastModel ? { fastModel: binding.fastModel } : {}),
         ...(resumeId ? { resumeId } : {}),
         ...(fork ? { fork: true } : {}),
+        ...(skipInitialContext ? { skipInitialContext: true } : {}),
         ...(readOnly ? { permission: "ask" as const } : permission ? { permission } : {}),
         ...(conv.plan ? { plan: true } : {}),
         ...((conv.botRole === "channel" && (!conv.botChannelId || isMultiActorChannel(conv.botChannelId))) || (taskOwner && getUser(taskOwner)?.role !== "admin") ? { noSessionGrant: true } : {}),
@@ -1109,7 +1134,9 @@ class Hub extends EventEmitter<{
               ts: at,
             });
             assistantConvMsgId = row.id;
-            updateAgentBinding(key, agent, { syncedSeq: row.seq, pendingHandoff: undefined });
+            updateAgentBinding(key, agent, { syncedSeq: row.seq, pendingHandoff: undefined, contextHash: staticContextHash });
+          } else if (conv && !tag?.isolated) {
+            updateAgentBinding(key, agent, { contextHash: staticContextHash });
           }
           if (!silent) updateConversation(key, { resultAt: at });
           this.emitEvent(key, {
@@ -1978,7 +2005,7 @@ class Hub extends EventEmitter<{
         this.live.delete(key);
         void oldLive.session.dispose().catch(() => {});
       }
-      updateAgentBinding(key, agent, { sessionId: undefined, forkFrom: undefined, syncedSeq: undefined });
+      updateAgentBinding(key, agent, { sessionId: undefined, forkFrom: undefined, syncedSeq: undefined, contextHash: undefined });
       this.emitEvent(key, { type: "notice", text: "底层会话已失效或账号已变更，正在自动接续历史上下文…" });
       let retryInput = active.rawInput ?? active.input;
       if (this.persistsConvMessages(conv)) {

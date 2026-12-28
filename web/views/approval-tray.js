@@ -1,6 +1,6 @@
 import { h, icon } from "../lib/dom.js";
 import { S } from "../state.js";
-import { renderInteraction } from "./interaction.js";
+import { isBatchableApproval, renderBatchApproval, renderInteraction } from "./interaction.js";
 
 /** 只在本页记住收起状态。请求内容、是否已处理始终以 S.pending（或融合审批源）为准。 */
 export function createApprovalTray(sourceOf, open, { federated } = {}) {
@@ -22,6 +22,8 @@ export function createApprovalTray(sourceOf, open, { federated } = {}) {
   }, icon("shield"), "待授权", count, action, icon("down"));
   const el = h("section", { class: "approval-tray", "aria-label": "其他会话的授权", hidden: true }, toggle, list);
 
+  let totalPendingCount = 0;
+
   function update() {
     el.hidden = !entries.size;
     if (el.hidden) return;
@@ -38,15 +40,31 @@ export function createApprovalTray(sourceOf, open, { federated } = {}) {
     const verb = entries.size > 1 ? "全部收起" : "收起";
     action.textContent = expanded ? verb : "";
     toggle.title = expanded ? verb : "展开待授权请求";
-    if (count.textContent !== String(entries.size)) count.textContent = String(entries.size);
+    const badge = String(totalPendingCount || entries.size);
+    if (count.textContent !== badge) count.textContent = badge;
   }
 
-  function createEntry(uid, ix, { server, onOpen, onOp } = {}) {
+  function buildCard(items, { onOp, onBatchOp } = {}) {
+    if (items.length > 1) {
+      return renderBatchApproval(items, {
+        ...(onOp ? { onOp } : {}),
+        ...(onBatchOp ? { onBatchOp } : {}),
+      });
+    }
+    return renderInteraction({ ix: items[0] }, onOp ? { onOp } : {});
+  }
+
+  function summaryText(items) {
+    return items.length > 1 ? `${items.length} 项待授权` : items[0].spec.title;
+  }
+
+  function createEntry(uid, items, { server, onOpen, onOp, onBatchOp } = {}) {
     const srvTag = server
       ? h("span", { class: "approval-srv-tag", title: server.name }, server.icon ? `${server.icon} ${server.name}` : server.name)
       : null;
     const title = h("span", { class: "approval-name" });
-    const source = h("button", { class: "approval-source", onclick: () => (onOpen ? onOpen() : open(ix.convKey)) }, icon("chat"), srvTag, title, icon("back"));
+    const source = h("button", { class: "approval-source", onclick: () => (onOpen ? onOpen() : open(items[0].convKey)) }, icon("chat"), srvTag, title, icon("back"));
+    const summary = h("span", { class: "approval-summary" }, summaryText(items));
     const fold = h("button", {
       class: "approval-fold",
       onclick() {
@@ -54,65 +72,101 @@ export function createApprovalTray(sourceOf, open, { federated } = {}) {
         update();
         if (list.hidden) toggle.focus({ preventScroll: true });
       },
-    }, h("span", { class: "approval-summary" }, ix.spec.title), icon("down"));
-    const card = renderInteraction({ ix }, onOp ? { onOp } : {});
+    }, summary, icon("down"));
+    const card = buildCard(items, { onOp, onBatchOp });
     const row = h("article", { class: "approval-item" }, h("div", { class: "approval-head" }, source, fold), card);
     // 正在操作时保持原按钮位置，避免新请求挤到指针下面。
     if (list.matches(":hover, :focus-within")) list.append(row);
     else list.prepend(row);
-    return { row, card, title, source, fold };
+    return {
+      row,
+      card,
+      title,
+      source,
+      fold,
+      summary,
+      sig: items.map((x) => x.id).join(","),
+      onOp,
+      onBatchOp,
+    };
   }
 
   function sync() {
     const visible = new Set();
     const activeIds = new Set();
     let changed = false;
+    totalPendingCount = 0;
+
+    // 将同服务器、同会话的常规待授权合并为同一条托盘入口；高危/隔离工具仍保持独立入口
+    const grouped = new Map();
+    const order = [];
+    const addCandidate = (groupKey, item) => {
+      let g = grouped.get(groupKey);
+      if (!g) {
+        g = { uid: groupKey, name: item.name, server: item.server, onOpen: item.onOpen, onOp: item.onOp, onBatchOp: item.onBatchOp, items: [] };
+        grouped.set(groupKey, g);
+        order.push(g);
+      }
+      g.items.push(item.ix);
+    };
 
     if (federated?.active()) {
       for (const item of federated.list()) {
         const { uid, server, ix } = item;
-        activeIds.add(uid);
+        const groupKey = isBatchableApproval(ix) ? `batch:${server.id}:${ix.convKey}` : uid;
+        activeIds.add(groupKey);
         const name = federated.sourceOf(item);
         if (name === null) {
-          folded.add(uid);
+          folded.add(groupKey);
           continue;
         }
-        visible.add(uid);
-        if (!entries.has(uid)) {
-          entries.set(uid, createEntry(uid, ix, {
-            server,
-            onOpen: () => federated.open(server, ix.convKey),
-            onOp: federated.onOp ? (id, op, extra) => federated.onOp(server, id, op, extra) : undefined,
-          }));
-          changed = true;
-        }
-        const entry = entries.get(uid);
-        if (entry.title.textContent !== name) {
-          entry.title.textContent = name;
-          entry.source.title = `打开「${server.name} · ${name}」`;
-        }
+        addCandidate(groupKey, {
+          ix,
+          name,
+          server,
+          onOpen: () => federated.open(server, ix.convKey),
+          onOp: federated.onOp ? (id, op, extra) => federated.onOp(server, id, op, extra) : undefined,
+          onBatchOp: federated.onBatchOp ? (ids, decision) => federated.onBatchOp(server, ids, decision) : undefined,
+        });
       }
     } else {
-      // 按请求 ID 复用节点，同一会话可以同时有多张卡。保留详情滚动、焦点和提交中的按钮。
       for (const ix of S.pending.values()) {
         if (ix.settled || ix.spec?.kind !== "approval") continue;
-        activeIds.add(ix.id);
+        const groupKey = isBatchableApproval(ix) ? `batch:self:${ix.convKey}` : ix.id;
+        activeIds.add(groupKey);
         const name = sourceOf(ix.convKey);
         if (name === null) {
           // 已经在原会话看过，切走时若还没处理，只恢复折叠入口。
-          folded.add(ix.id);
+          folded.add(groupKey);
           continue;
         }
-        visible.add(ix.id);
-        if (!entries.has(ix.id)) {
-          entries.set(ix.id, createEntry(ix.id, ix));
+        addCandidate(groupKey, { ix, name });
+      }
+    }
+
+    for (const g of order) {
+      totalPendingCount += g.items.length;
+      visible.add(g.uid);
+      const sig = g.items.map((x) => x.id).join(",");
+      if (!entries.has(g.uid)) {
+        entries.set(g.uid, createEntry(g.uid, g.items, g));
+        changed = true;
+      } else {
+        const entry = entries.get(g.uid);
+        if (entry.sig !== sig) {
+          const nextCard = buildCard(g.items, g);
+          nextCard.hidden = folded.has(g.uid);
+          entry.card.replaceWith(nextCard);
+          entry.card = nextCard;
+          entry.sig = sig;
+          entry.summary.textContent = summaryText(g.items);
           changed = true;
         }
-        const entry = entries.get(ix.id);
-        if (entry.title.textContent !== name) {
-          entry.title.textContent = name;
-          entry.source.title = `打开「${name}」`;
-        }
+      }
+      const entry = entries.get(g.uid);
+      if (entry.title.textContent !== g.name) {
+        entry.title.textContent = g.name;
+        entry.source.title = g.server ? `打开「${g.server.name} · ${g.name}」` : `打开「${g.name}」`;
       }
     }
 

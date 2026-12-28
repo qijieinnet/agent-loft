@@ -10,7 +10,7 @@ import { cleanCustomCommands } from "../../core/command-catalog.js";
 import { quickAskApi } from "./quick-ask.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
-import type { Settlement } from "../../core/types.js";
+import type { ApprovalDecision, Settlement } from "../../core/types.js";
 import { canHandleInteraction } from "../../core/bot-channel-orchestrator.js";
 import { approve, listApproved, listPending, revoke } from "../../core/pairing.js";
 import { agentBinding, conversationLabels, ensureConversation, expertIdOf, getConversation, listConversations, projectDirOf, touchConversation, updateConversation } from "../../core/store.js";
@@ -1323,6 +1323,29 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   if (p === "/api/conversations" && method === "GET") {
     sendJson(res, 200, hub.list(visible));
+    return;
+  }
+  if (p === "/api/interactions/batch" && method === "POST") {
+    const body = await readJsonBody<{ op?: string; ids?: unknown; decision?: string }>(req);
+    if (body.op !== "decide-batch") throw new HttpError(400, "不支持的操作");
+    const rawIds = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+    const ids = [...new Set(rawIds)].slice(0, 50);
+    if (ids.length === 0) throw new HttpError(400, "缺少待处理的请求");
+    const decision = String(body.decision ?? "") as ApprovalDecision;
+    if (decision === "allow-always") throw new HttpError(400, "批量授权不支持「总是允许」");
+    for (const id of ids) {
+      const target = interactions.get(id);
+      const conv = target ? getConversation(target.convKey) : undefined;
+      if (!target || !visible(conv) || !canHandleInteraction(user.id, target)) {
+        throw new HttpError(404, "包含已失效或无权处理的请求");
+      }
+    }
+    const settled = interactions.decideBatch(ids, decision, "已在 Web 处理", user.id);
+    if (settled.length === 0) {
+      const firstSettled = interactions.get(ids[0]!)?.settled;
+      throw new HttpError(409, firstSettled ? `已经处理过了（${firstSettled.by}）` : "请求已失效或不允许批量放行");
+    }
+    sendJson(res, 200, { ok: true, count: settled.length });
     return;
   }
   const ixOpMatch = /^\/api\/interactions\/([^/]+)\/op$/.exec(p);

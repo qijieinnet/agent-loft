@@ -15,6 +15,7 @@ export const ENVELOPE_VERSION = "aim2";
 /** k 是会话键：卡片回调里拿不到 thread_id，凡是作用于某条会话的动作都得带上它。 */
 export type EnvelopeAction =
   | { a: "approval"; r: string; d: ApprovalDecision }
+  | { a: "approval-batch"; rs: string[]; d: ApprovalDecision }
   | { a: "ask"; r: string; q: number; o: number; v: 0 | 1 }
   | { a: "ask-submit"; r: string }
   | { a: "ask-skip"; r: string }
@@ -92,6 +93,10 @@ function validAction(v: Record<string, unknown>): boolean {
     case "approval":
       return str(v.r) && (v.d === "allow-once" || v.d === "allow-always" || v.d === "allow-session" || v.d === "allow-tool-session" ||
         v.d === "allow-task" || v.d === "allow-actor-session" || v.d === "deny");
+    case "approval-batch":
+      return Array.isArray(v.rs) && v.rs.length > 0 && v.rs.length <= 20 && v.rs.every(str) &&
+        (v.d === "allow-once" || v.d === "allow-session" || v.d === "allow-tool-session" ||
+          v.d === "allow-task" || v.d === "allow-actor-session" || v.d === "deny");
     case "ask":
       return str(v.r) && idx(v.q) && idx(v.o) && (v.v === 0 || v.v === 1);
     case "ask-submit":

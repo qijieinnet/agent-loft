@@ -7,12 +7,58 @@ import { addItem, updateItem } from "./messages.js";
 
 // ---------- 交互（授权 / 提问） ----------
 
+const expandedBatchIds = new Set();
+const browserNoticeTimers = new Map();
+const activeBrowserNotices = new Map();
+
+/** 是否允许合并到「同会话批量授权卡」（高危、隔离设备、自定义标签、非阻塞卡一律独立展示） */
+export function isBatchableApproval(ix) {
+  const spec = ix?.spec;
+  return !!(
+    spec &&
+    spec.kind === "approval" &&
+    !ix.settled &&
+    !spec.highRisk &&
+    !spec.scopedToolTask &&
+    !spec.allowLabel &&
+    !spec.denyLabel &&
+    !spec.detached
+  );
+}
+
+/**
+ * 将同会话待处理的常规授权按 convKey 合并（保留首次出现顺序）。
+ * 每项返回 { kind: "batch", convKey, items } 或 { kind: "single", ix }。
+ */
+export function groupPendingInteractions(list) {
+  const groups = new Map();
+  const out = [];
+  for (const ix of list) {
+    if (isBatchableApproval(ix)) {
+      let g = groups.get(ix.convKey);
+      if (!g) {
+        g = { kind: "batch", convKey: ix.convKey, items: [] };
+        groups.set(ix.convKey, g);
+        out.push(g);
+      }
+      g.items.push(ix);
+    } else {
+      out.push({ kind: "single", ix });
+    }
+  }
+  return out.map((entry) => (entry.kind === "batch" && entry.items.length === 1 ? { kind: "single", ix: entry.items[0] } : entry));
+}
+
 export function upsertInteraction(ix) {
   // 只进不退：本地已经知道它处理完了，晚到的旧快照（还写着待处理）不能把它复活
   const known = S.pending.get(ix.id);
   if (known?.settled && !ix.settled) return;
   S.pending.set(ix.id, ix);
-  if (ix.settled) setTimeout(() => S.pending.get(ix.id)?.settled && S.pending.delete(ix.id), 60000);
+  if (ix.settled) {
+    expandedBatchIds.delete(ix.id);
+    clearBrowserNoticeIfEmpty(ix.convKey);
+    setTimeout(() => S.pending.get(ix.id)?.settled && S.pending.delete(ix.id), 60000);
+  }
   scheduleSidebar();
   if (ix.convKey !== S.current) {
     if (ix.spec.kind === "question" && !ix.settled && document.visibilityState === "visible") {
@@ -51,21 +97,67 @@ const settledText = (s, spec) => {
   return [custom ? `已选「${custom}」` : (SETTLE_LABEL[s.settlement] ?? s.settlement), s.by].filter(Boolean).join(" · ");
 };
 
+function clearBrowserNoticeIfEmpty(convKey) {
+  const hasMore = [...S.pending.values()].some((p) => !p.settled && p.convKey === convKey && p.spec?.kind === "approval");
+  if (hasMore) return;
+  const timer = browserNoticeTimers.get(convKey);
+  if (timer) {
+    clearTimeout(timer);
+    browserNoticeTimers.delete(convKey);
+  }
+  const tag = `ix-approval:${convKey}`;
+  const live = activeBrowserNotices.get(tag);
+  if (live) {
+    activeBrowserNotices.delete(tag);
+    try { live.close(); } catch {}
+  }
+}
+
 function notifyIfHidden(ix) {
   // 桌面端由服务端的 notice 统一弹，这里再弹就重复了
   if (desktop || document.visibilityState === "visible" || !("Notification" in window)) return;
-  if (Notification.permission === "granted") {
+  if (Notification.permission !== "granted") return;
+  if (ix.spec.kind !== "approval") {
     try {
       new Notification("Agent Loft 需要你处理", { body: ix.spec.title, tag: ix.id });
     } catch {
       // 某些浏览器只允许在 SW 里发
     }
+    return;
   }
+  const convKey = ix.convKey;
+  const prev = browserNoticeTimers.get(convKey);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    browserNoticeTimers.delete(convKey);
+    if (document.visibilityState === "visible") return;
+    const pending = [...S.pending.values()].filter((p) => !p.settled && p.convKey === convKey && p.spec?.kind === "approval");
+    if (!pending.length) return;
+    const tag = `ix-approval:${convKey}`;
+    const title = pending.length > 1 ? `Agent Loft · ${pending.length} 项待授权` : "Agent Loft 需要你处理";
+    const body = pending.length > 1 ? `${pending[0].spec.title} 等 ${pending.length} 项操作` : pending[0].spec.title;
+    try {
+      const note = new Notification(title, { body, tag });
+      activeBrowserNotices.set(tag, note);
+      note.onclose = () => activeBrowserNotices.get(tag) === note && activeBrowserNotices.delete(tag);
+    } catch {
+      // 某些浏览器只允许在 SW 里发
+    }
+  }, 300);
+  browserNoticeTimers.set(convKey, timer);
 }
 
 async function ixOp(id, op, extra = {}) {
   try {
     await WS.request({ t: "ix", id, op, ...extra });
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+export async function ixBatchOp(ids, decision) {
+  try {
+    await WS.request({ t: "ix", op: "decide-batch", ids, decision });
   } catch (err) {
     toast(err.message);
   }
@@ -85,6 +177,179 @@ const SETTLE_LABEL = {
   skipped: "已跳过",
   gone: "已处理",
 };
+
+export function renderBatchApproval(items, { ownerLabel, onOp, onBatchOp } = {}) {
+  const runOp = onOp ?? ixOp;
+  const runBatchOp =
+    onBatchOp ??
+    (onOp
+      ? async (ids, decision) => {
+          for (const id of ids) await onOp(id, "decide", { decision });
+        }
+      : ixBatchOp);
+  const ids = items.map((ix) => ix.id);
+  const canSession = items.every((ix) => ix.spec.allowSession);
+  const canTask = items.every((ix) => ix.spec.allowTask);
+  const canActorSession = items.every((ix) => ix.spec.allowActorSession);
+  const firstToolKey = items[0]?.spec.toolKey;
+  const sameToolKey = !!firstToolKey && items.every((ix) => ix.spec.allowToolSession && ix.spec.toolKey === firstToolKey);
+
+  let card;
+  async function decideBatch(decision) {
+    const buttons = card.querySelectorAll("button");
+    for (const b of buttons) b.disabled = true;
+    try {
+      await runBatchOp(ids, decision);
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  }
+  async function decideOne(ix, decision, rowEl) {
+    const buttons = rowEl.querySelectorAll(".ix-batch-item-ops button");
+    for (const b of buttons) b.disabled = true;
+    try {
+      await runOp(ix.id, "decide", { decision });
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  }
+
+  const rows = items.map((ix) => {
+    const cleanTitle = (ix.spec.title || "").replace(/^需要授权：/, "");
+    const open = expandedBatchIds.has(ix.id);
+    const detailEl = h("div", { class: "ix-detail ix-batch-detail", hidden: !open }, open ? renderMarkdown(ix.spec.detail) : null);
+    let renderedDetail = open;
+    const toggleBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "ix-batch-toggle",
+        "aria-expanded": String(open),
+        onclick() {
+          const next = !expandedBatchIds.has(ix.id);
+          if (next) {
+            expandedBatchIds.add(ix.id);
+            if (!renderedDetail) {
+              renderedDetail = true;
+              detailEl.append(renderMarkdown(ix.spec.detail));
+            }
+          } else {
+            expandedBatchIds.delete(ix.id);
+          }
+          detailEl.hidden = !next;
+          toggleBtn.setAttribute("aria-expanded", String(next));
+          rowEl.classList.toggle("is-open", next);
+        },
+      },
+      h("span", { class: "ix-batch-chev", "aria-hidden": "true" }, "›"),
+      h("span", { class: "ix-batch-item-title", title: cleanTitle }, cleanTitle),
+    );
+    const rowEl = h(
+      "div",
+      { class: `ix-batch-item${open ? " is-open" : ""}`, "data-ix-id": ix.id },
+      h(
+        "div",
+        { class: "ix-batch-row" },
+        toggleBtn,
+        h(
+          "div",
+          { class: "ix-batch-item-ops" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "ix-batch-mini allow",
+              title: "仅允许此项一次",
+              "aria-label": `仅允许「${cleanTitle}」一次`,
+              onclick: () => decideOne(ix, "allow-once", rowEl),
+            },
+            icon("check"),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "ix-batch-mini deny",
+              title: "仅拒绝此项",
+              "aria-label": `仅拒绝「${cleanTitle}」`,
+              onclick: () => decideOne(ix, "deny", rowEl),
+            },
+            icon("x"),
+          ),
+        ),
+      ),
+      detailEl,
+    );
+    return rowEl;
+  });
+
+  const headText = ownerLabel ? `${ownerLabel} · ${items.length} 项待授权` : `${items.length} 项待授权`;
+  card = h(
+    "div",
+    { class: "ix-card ix-batch", "data-batch-count": String(items.length) },
+    h(
+      "div",
+      { class: "ix-title ix-batch-head" },
+      h("span", { class: "ix-title-icon" }, "⚠️"),
+      h("span", { class: "ix-title-text" }, headText),
+    ),
+    h("div", { class: "ix-batch-list" }, ...rows),
+    h(
+      "div",
+      { class: "ix-buttons" },
+      canSession
+        ? h("button", { type: "button", class: "btn primary", onclick: () => decideBatch("allow-session") }, "本会话全部允许")
+        : null,
+      sameToolKey
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: `仅本会话放行「${items[0].spec.toolLabel ?? firstToolKey}」同类操作`,
+              onclick: () => decideBatch("allow-tool-session"),
+            },
+            "本会话允许此类",
+          )
+        : null,
+      h(
+        "button",
+        {
+          type: "button",
+          class: canSession ? "btn" : "btn primary",
+          onclick: () => decideBatch("allow-once"),
+        },
+        `全部允许一次 (${items.length})`,
+      ),
+      canTask
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "仅放行当前任务的常规操作，任务结束即失效",
+              onclick: () => decideBatch("allow-task"),
+            },
+            "本次任务全部允许",
+          )
+        : null,
+      canActorSession
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              title: "仅放行你在此 Bot 当前会话中发起的常规操作",
+              onclick: () => decideBatch("allow-actor-session"),
+            },
+            "我的本会话全部允许",
+          )
+        : null,
+      h("button", { type: "button", class: "btn danger", onclick: () => decideBatch("deny") }, "全部拒绝"),
+    ),
+  );
+  return card;
+}
 
 export function renderInteraction(item, { onOp } = {}) {
   const runOp = onOp ?? ixOp;

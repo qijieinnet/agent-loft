@@ -23,6 +23,7 @@ import { linkedUser } from "./feishu-links.js";
 import { conflictKey, resourceKey } from "./channel-resources.js";
 import {
   advanceChannelBotEngineCursor,
+  channelDynamicContextSnapshot,
   channelContextVisible,
   ensureChannelBotConversation,
   getChannelBotEngineCursor,
@@ -133,6 +134,8 @@ type ActiveRun = {
   /** 本轮是否已收到过底层 busy/turn_start（防止旧轮次尾声的 state(busy=false) 误杀新轮次） */
   seenTurnActivity?: boolean;
   inputId?: string;
+  /** 本轮提示词构建时已注入的动态上下文版本（状态本 rev + 记忆指纹），用于推进引擎游标避免重复注入 */
+  syncedDynamic?: { notebookRev: number; memorySig: string };
   /** L1/L2 哨兵运行态遥测 */
   startedAt: number;
   lastActivityAt: number;
@@ -580,6 +583,24 @@ export function buildChannelTurnPrompt(params: {
     }
   }
 
+  // 动态上下文（工作状态本 + 群组长期记忆/综合文档）按引擎游标仅在变化时追加到本轮尾部，
+  // 保持 systemPrompt 字节级稳定，避免其他 Bot 改了状态本或记忆后击穿本 Bot 的前缀缓存。
+  if (!questionTopic(targetConvKey)) {
+    const dyn = channelDynamicContextSnapshot(channel.id);
+    const updates: string[] = [];
+    if (dyn.notebookRev !== engineCursor.notebookRev) {
+      updates.push(dyn.notebookText || "### 群组共享工作状态本\n（工作状态本已清空）");
+    }
+    if (dyn.memorySig !== engineCursor.memorySig) {
+      updates.push(dyn.memoryText || "### 群组已保存记忆\n（群组记忆已清空）");
+    }
+    if (updates.length > 0) {
+      parts.push(
+        `<channel-context-update>\n以下是群组 #${channel.name} 的最新共享上下文（仅在首次或发生变化时同步）：\n\n${updates.join("\n\n")}\n</channel-context-update>`,
+      );
+    }
+  }
+
   if (!topicId && isLeadRouting && channel.autoRoute) {
     parts.push(
       `（路由提示：你是群组「${channel.name}」的负责人，本条消息未点名具体 Bot。如果其他成员明显更擅长该任务，优先用 \`channel_transfer\` 整单转交，或用 \`channel_assign\` 拆分协作后汇总；若属于你职责范围或简单问题，直接回复即可。）`,
@@ -737,6 +758,7 @@ async function dispatchToChannelBot(params: {
     }
 
     // 真正开始执行时再构建提示词，确保拿到上一轮刚刚生成的最新增量上下文
+    const dynAtLaunch = questionTopic(cb.convKey) ? undefined : channelDynamicContextSnapshot(latestChannel.id);
     const finalPrompt = buildPrompt ? buildPrompt() : (promptText ?? "");
 
     // 创建流式占位消息，用户立即可见哪位 Bot 正在思考/干活
@@ -782,6 +804,7 @@ async function dispatchToChannelBot(params: {
       waiters,
       resourceKeys: heldKeys,
       releaseLocks,
+      ...(dynAtLaunch ? { syncedDynamic: { notebookRev: dynAtLaunch.notebookRev, memorySig: dynAtLaunch.memorySig } } : {}),
       startedAt: now,
       lastActivityAt: now,
       totalSteps: 0,
@@ -794,7 +817,15 @@ async function dispatchToChannelBot(params: {
     if (task) updateChannelTask(task.id, { ownerBotId: latestBot.id, state: "running" });
 
     // 按当前执行引擎推进阅读游标（主线与子话题均按引擎独立记录，切引擎后可精确增量同步）
-    advanceChannelBotEngineCursor(latestChannel.id, latestBot.id, activeEngine, placeholder.seq, latestChannel.summaryVersion, topicId ?? "");
+    advanceChannelBotEngineCursor(
+      latestChannel.id,
+      latestBot.id,
+      activeEngine,
+      placeholder.seq,
+      latestChannel.summaryVersion,
+      topicId ?? "",
+      run.syncedDynamic,
+    );
 
     try {
       const launchDir = getConversation(cb.convKey)?.cwd;
@@ -976,7 +1007,14 @@ function finalizeRun(
     lastCompletedMsgByConv.set(convKey, updated.id);
     const doneEngine = updated.engine ?? getConversation(convKey)?.agent ?? getBot(run.botId)?.engine ?? "claude";
     const chSummaryVer = getBotChannel(run.channelId)?.summaryVersion ?? 0;
-    advanceChannelBotEngineCursor(run.channelId, run.botId, doneEngine, updated.seq, chSummaryVer, run.topicId ?? "");
+    let nextDynamic = run.syncedDynamic;
+    if (!questionTopic(convKey) && outcome.ok) {
+      const latestDyn = channelDynamicContextSnapshot(run.channelId);
+      if (latestDyn.notebookUpdatedBy === run.botId && latestDyn.notebookRev !== nextDynamic?.notebookRev) {
+        nextDynamic = { ...(nextDynamic ?? { memorySig: latestDyn.memorySig }), notebookRev: latestDyn.notebookRev };
+      }
+    }
+    advanceChannelBotEngineCursor(run.channelId, run.botId, doneEngine, updated.seq, chSummaryVer, run.topicId ?? "", nextDynamic);
     if (outcome.ok && !run.delegated) notifyMirrors(run, updated);
   }
 

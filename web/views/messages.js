@@ -10,7 +10,7 @@ import { activeStageServer, isAllMode, isStageOnly, SH, switchNewChatServer } fr
 import { WS } from "../lib/ws.js";
 import { agentLabel, convTitle, projectDirOf, renderSidebar } from "./sidebar.js";
 import { baseName, composerModelLabel, currentCwd, modelName, renderContext, renderTopbar, updateCtxVisibility, usableAgents } from "./topbar.js";
-import { insertCard, renderInteraction, upsertInteraction } from "./interaction.js";
+import { insertCard, isBatchableApproval, renderBatchApproval, renderInteraction, upsertInteraction } from "./interaction.js";
 import { parseQuote } from "../lib/quote.js";
 import { quoteInComposer, replaceComposerUploads, sendTextMessage, setBusy, switchComposerDraft, updateSendBtn } from "./composer.js";
 import { openQuickAsk } from "./quick-ask.js";
@@ -376,6 +376,7 @@ export async function openConversation(key) {
     bulk = false;
   }
   clampLongUsers(S.items);
+  syncApprovalBatches();
   markLatestAi();
   updateCtxVisibility();
   scheduleNav();
@@ -595,6 +596,27 @@ function firstQueuedIndex() {
   return S.items.findIndex((it, i) => i > activeUser && it.type === "user" && it.queued);
 }
 
+/** 将当前会话内多条并行待处理的常规授权收束为一张批量卡，避免竖向堆叠多张卡片 */
+function syncApprovalBatches() {
+  if (!ui.msgInner) return;
+  const pendingItems = S.items.filter((it) => it.type === "ix" && it.el?.isConnected && isBatchableApproval(it.ix));
+  const existingMount = ui.msgInner.querySelector(":scope > .ix-batch-mount");
+  if (pendingItems.length < 2) {
+    existingMount?.remove();
+    for (const it of S.items) {
+      if (it.type === "ix") it.el?.classList.remove("ix-batched-hidden");
+    }
+    return;
+  }
+  const batchedSet = new Set(pendingItems);
+  for (const it of S.items) {
+    if (it.type === "ix") it.el?.classList.toggle("ix-batched-hidden", batchedSet.has(it));
+  }
+  const mount = h("div", { class: "ix-batch-mount" }, renderBatchApproval(pendingItems.map((it) => it.ix)));
+  if (existingMount) existingMount.replaceWith(mount);
+  else pendingItems[0].el.before(mount);
+}
+
 export function addItem(item) {
   ui.msgInner.querySelector(".empty")?.remove();
   item.el = renderItem(item);
@@ -614,6 +636,7 @@ export function addItem(item) {
     clampLongUsers([item]);
     scheduleNav();
   }
+  if (item.type === "ix") syncApprovalBatches();
   markLatestAi();
   updateCtxVisibility();
   afterLayout();
@@ -628,6 +651,7 @@ export function updateItem(item) {
   flushScheduled = true;
   requestAnimationFrame(() => {
     flushScheduled = false;
+    let touchedIx = false;
     for (const it of dirty) {
       if (!it.el?.isConnected) continue;
       // 回复原地更新；其它（交互卡片等）不常变，整个重建
@@ -635,11 +659,13 @@ export function updateItem(item) {
         patchAi(it);
         continue;
       }
+      if (it.type === "ix") touchedIx = true;
       const next = renderItem(it);
       it.el.replaceWith(next);
       it.el = next;
     }
     dirty.clear();
+    if (touchedIx) syncApprovalBatches();
     markLatestAi();
     afterLayout();
   });

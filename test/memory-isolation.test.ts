@@ -188,19 +188,23 @@ test("删除 Bot 清理所有者、成员私聊的归档、回收站与日志，
   assert.deepEqual(mem.getMemoryItem(owner, other.id), other);
 });
 
-test("群组只在上下文变化时通知，拒绝 agent 密钥，提示按最近更新限制在 4000 字", () => {
+test("群组静态配置变化才发 contextChanged，状态本/记忆发 dynamicContextChanged，拒绝 agent 密钥且提示限 4000 字", () => {
   const bot = newBot("群组助手");
   const { id } = channels.createBotChannel(owner, { name: "上下文", botIds: [bot.id] }, ["claude"]);
-  const events: string[] = [];
-  const onChange = (channelId: string) => events.push(channelId);
-  channels.botChannelEvents.on("contextChanged", onChange);
+  const staticEvents: string[] = [];
+  const dynamicEvents: string[] = [];
+  const onStatic = (channelId: string) => staticEvents.push(channelId);
+  const onDynamic = (channelId: string) => dynamicEvents.push(channelId);
+  channels.botChannelEvents.on("contextChanged", onStatic);
+  channels.botChannelEvents.on("dynamicContextChanged", onDynamic);
   try {
     channels.appendChannelMessage({ channelId: id, authorKind: "user", authorId: owner, authorName: "用户", text: "普通消息" });
     assert.throws(() => channels.addChannelMemory(id, "密码：abcd1234", "agent", bot.id), /密码或密钥/);
     assert.throws(() => channels.addChannelMemory(id, "sk-" + "A".repeat(30), "agent", bot.id), /密码或密钥/);
     assert.equal(channels.deleteChannelMemory(id, "不存在"), false);
     assert.equal(channels.clearChannelMemories(id), 0);
-    assert.deepEqual(events, []);
+    assert.deepEqual(staticEvents, []);
+    assert.deepEqual(dynamicEvents, []);
     channels.updateBotChannel(owner, id, { instructions: "群组指令" });
     channels.updateChannelNotebook(id, "新进度", owner);
     const saved = channels.addChannelMemory(id, "测试条目", "manual", owner);
@@ -208,9 +212,11 @@ test("群组只在上下文变化时通知，拒绝 agent 密钥，提示按最�
     assert.ok(channels.deleteChannelMemory(id, saved.id));
     channels.addChannelMemory(id, "第二条", "manual", owner);
     assert.equal(channels.clearChannelMemories(id), 1);
-    assert.deepEqual(events, Array(7).fill(id));
+    assert.deepEqual(staticEvents, [id]);
+    assert.deepEqual(dynamicEvents, Array(6).fill(id));
   } finally {
-    channels.botChannelEvents.off("contextChanged", onChange);
+    channels.botChannelEvents.off("contextChanged", onStatic);
+    channels.botChannelEvents.off("dynamicContextChanged", onDynamic);
   }
   for (let i = 0; i < 12; i++) {
     const m = channels.addChannelMemory(id, "记录" + i + "号" + "甲".repeat(480), "agent", bot.id);
@@ -237,7 +243,12 @@ test("Hub 按群组或 Bot 刷新，覆盖成员私聊与主会话，并支持�
   const all = [...keys, ...related, other.mainConvKey];
   try {
     all.forEach((key, id) => live.set(key, { id: id + 1, session: { dispose: async () => {} } }));
-    channels.updateChannelNotebook(channel.id, "下一轮请刷新", owner);
+    // 状态本更新走增量尾注，不杀群内活进程（保住各 Bot 的前缀缓存）
+    channels.updateChannelNotebook(channel.id, "下一轮增量同步", owner);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([...live.keys()], all);
+    // 静态群指令变更才刷新群组活进程
+    channels.updateBotChannel(owner, channel.id, { instructions: "新版静态指令" });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual([...live.keys()], [...related, other.mainConvKey]);
     // 仅刷新 member 时保留 owner 的主对话进程

@@ -288,6 +288,10 @@ export function settleRemoteInteraction(serverId, id, body) {
   return federation.settleInteraction(serverId, id, body);
 }
 
+export function settleRemoteInteractionBatch(serverId, ids, decision) {
+  return federation.settleInteractionBatch(serverId, ids, decision);
+}
+
 const post = (f, msg) => f.iframe.contentWindow?.postMessage({ ns: NS, ...msg }, f.s.url);
 
 function sendWhenReady(f, msg) {
@@ -860,6 +864,11 @@ function onGuestMessage(f, m) {
         });
       }
       return;
+    case "notify-clear":
+      if (desktop?.clearNotice && typeof m.tag === "string") {
+        desktop.clearNotice({ server: f.s.id, tag: m.tag });
+      }
+      return;
     case "open-side":
       if (isAllMode()) emit("aim:open-side");
       return;
@@ -878,6 +887,11 @@ function onGuestMessage(f, m) {
 /** 融合模式下：被嵌页面把原生通知请求转发给外壳（由全窗口桌面端外壳统一弹系统通知） */
 export function forwardShellNotify(notice) {
   if (SH.role === "guest" && SH.hostOrigin && notice) toHost({ t: "notify", ...notice });
+}
+
+/** 融合模式下：被嵌页面清除指定 tag 的桌面端系统通知 */
+export function forwardShellNoticeClear(notice) {
+  if (SH.role === "guest" && SH.hostOrigin && notice) toHost({ t: "notify-clear", ...notice });
 }
 
 /** 融合模式下：被嵌页面（Guest）点击移动端汉堡按钮时，请外壳打开统一侧栏抽屉 */
@@ -1117,6 +1131,14 @@ async function handleGuestFedReq(m) {
       url = `/api/conversations/search?${q}`;
     } else if (m.action === "ix-op" && typeof m.id === "string") {
       url = `/api/interactions/${encodeURIComponent(m.id)}/op`;
+      init = {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(m.body ?? {}),
+      };
+    } else if (m.action === "ix-batch") {
+      url = "/api/interactions/batch";
       init = {
         method: "POST",
         credentials: "same-origin",

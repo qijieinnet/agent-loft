@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld("agentLoftDesktop", {
   remoteReady: (url) => ipcRenderer.send("page:remote-ready", String(url ?? "")),
   /** @param {{ key: string, server?: string, serverName?: string, title: string, body: string, tag: string }} notice */
   notify: (notice) => ipcRenderer.send("page:notify", notice),
+  /** @param {{ server?: string, tag: string }} notice */
+  clearNotice: (notice) => ipcRenderer.send("page:notify-clear", notice),
   /** @param {{ pending: { id: string, key: string, title: string, conv: string }[], busy: number }} state */
   setState: (state) => ipcRenderer.send("page:state", state),
   /** 老版本页面自己查了额度报上来用的 */

@@ -34,7 +34,7 @@ import { linkReplyFiles } from "./file-preview.js";
 import { newDraft } from "./messages.js";
 import { createMessageNav, formatNavSnippet } from "./msg-nav.js";
 import { renderReplyActions } from "./reply-actions.js";
-import { renderInteraction } from "./interaction.js";
+import { groupPendingInteractions, renderBatchApproval, renderInteraction } from "./interaction.js";
 import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
 import { openChannelModelPicker } from "./composer-models.js";
 import { agentCatalog, allAgentCatalogs, catalogDefaults, catalogLoaded, composerModelLabel, effortLabel, handleAvatarClick, modelName, openTopMore, renderTopbar, renderUsageBlock } from "./topbar.js";
@@ -2018,13 +2018,17 @@ function renderChannelInteractions() {
   }
   fill(
     C.ixWrapEl,
-    ...open.map((ix) => {
-      const bot = (C.detail?.channel?.bots ?? []).find((b) => b.convKey === ix.convKey || ix.convKey.startsWith(b.convKey + ":topic:"));
+    ...groupPendingInteractions(open).map((entry) => {
+      const sample = entry.kind === "batch" ? entry.items[0] : entry.ix;
+      const bot = (C.detail?.channel?.bots ?? []).find((b) => b.convKey === sample.convKey || sample.convKey.startsWith(b.convKey + ":topic:"));
+      if (entry.kind === "batch") {
+        return h("div", {}, renderBatchApproval(entry.items, { ownerLabel: bot?.name }));
+      }
       return h(
         "div",
         {},
         bot ? h("div", { class: "ch-ix-owner" }, `来自群组成员「${bot.name}」的请求：`) : null,
-        renderInteraction({ ix }),
+        renderInteraction({ ix: entry.ix }),
       );
     }),
   );

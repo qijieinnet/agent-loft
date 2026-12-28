@@ -8,7 +8,7 @@ import { renderTopbar } from "../views/topbar.js";
 import { applyEvent, openConversation, renderIdleNotice } from "../views/messages.js";
 import { upsertInteraction } from "../views/interaction.js";
 import { setBusy } from "../views/composer.js";
-import { applyShellInfo, forwardShellNotify, SH, shownHere } from "./shell.js";
+import { applyShellInfo, forwardShellNoticeClear, forwardShellNotify, SH, shownHere } from "./shell.js";
 import { currentPushSub } from "./push.js";
 import { renderScheduled } from "../views/schedule.js";
 import { onRealtimeAudio, onRealtimeEvent, onSocketLost } from "../views/voice-call.js";
@@ -374,6 +374,15 @@ function onWsMessage(msg) {
       if (document.visibilityState === "visible" && document.hasFocus() && msg.key === activeViewingKey()) return;
       if (desktop) desktop.notify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
       else forwardShellNotify({ key: msg.key, title: msg.title, body: msg.body, tag: msg.tag });
+      return;
+    case "notice-clear":
+      if (desktop?.clearNotice) desktop.clearNotice({ tag: msg.tag });
+      else if (framed) forwardShellNoticeClear({ tag: msg.tag });
+      if (msg.tag && "serviceWorker" in navigator) {
+        navigator.serviceWorker.getRegistration?.("/").then((reg) => {
+          reg?.active?.postMessage({ type: "clear-notice-tag", tag: msg.tag });
+        }).catch(() => {});
+      }
       return;
   }
 }

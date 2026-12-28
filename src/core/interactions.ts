@@ -22,7 +22,30 @@ import {
   isToolAllowedForConversation,
 } from "./approval-policy.js";
 import { isMultiActorChannel } from "./bot-channels.js";
-import type { InteractionOutcome, InteractionSpec, QuestionSpec, Settlement } from "./types.js";
+import type { ApprovalDecision, InteractionOutcome, InteractionSpec, QuestionSpec, Settlement } from "./types.js";
+
+/** 是否允许参与「同会话多条常规授权」合并展示与批量放行（高危、隔离设备、计划确认、非阻塞卡一律独立处理） */
+export function isBatchableApproval(ix: Pick<Interaction, "spec" | "settled">): boolean {
+  const spec = ix.spec;
+  return (
+    spec.kind === "approval" &&
+    !ix.settled &&
+    !spec.highRisk &&
+    !spec.scopedToolTask &&
+    !spec.allowLabel &&
+    !spec.denyLabel &&
+    !spec.detached
+  );
+}
+
+const BATCH_DECISIONS = new Set<ApprovalDecision>([
+  "allow-once",
+  "allow-session",
+  "allow-tool-session",
+  "allow-task",
+  "allow-actor-session",
+  "deny",
+]);
 
 function isMultiActorChannelConv(convKey: string): boolean {
   if (!convKey.startsWith("ch:")) return false;
@@ -271,6 +294,47 @@ class InteractionCenter extends EventEmitter<InteractionEvents> {
       }
     }
     return settled;
+  }
+
+  /**
+   * 批量审批：底层仍逐条调用 decide() 校验权限、风险与会话作用域，不绕过任何单卡护栏。
+   * 当 ids 超过 1 条且为放行决策时，要求所有目标均属于同一 convKey 且满足 isBatchableApproval。
+   */
+  decideBatch(ids: string[], decision: ApprovalDecision, by: string, userId?: string): Interaction[] {
+    if (!BATCH_DECISIONS.has(decision)) return [];
+    const unique = [...new Set(ids.filter((x): x is string => typeof x === "string" && x.length > 0))].slice(0, 50);
+    if (unique.length === 0) return [];
+    if (unique.length === 1) {
+      const one = this.decide(unique[0]!, decision, by, userId);
+      return one ? [one] : [];
+    }
+    const entries: Entry[] = [];
+    for (const id of unique) {
+      const entry = this.pending.get(id);
+      if (!entry || entry.spec.kind !== "approval") continue;
+      entries.push(entry);
+    }
+    if (entries.length === 0) return [];
+    const firstConvKey = entries[0]!.convKey;
+    if (entries.some((e) => e.convKey !== firstConvKey)) return [];
+    if (decision !== "deny" && entries.some((e) => !isBatchableApproval(e))) return [];
+
+    const candidateIds = entries.map((e) => e.id);
+    const settledIds = new Set<string>();
+    for (const id of candidateIds) {
+      if (!this.pending.has(id)) {
+        // 可能已被前面同批的 allow-session / allow-task / allow-tool-session 连带收束
+        if (this.recent.get(id)?.settled) settledIds.add(id);
+        continue;
+      }
+      const res = this.decide(id, decision, by, userId);
+      if (res) settledIds.add(res.id);
+    }
+    // 补收最后一次 decide 连带收束的同批条目
+    for (const id of candidateIds) {
+      if (!this.pending.has(id) && this.recent.get(id)?.settled) settledIds.add(id);
+    }
+    return candidateIds.filter((id) => settledIds.has(id)).map((id) => this.get(id)!).filter(Boolean);
   }
 
   /** 把某个选项设成选中 / 未选中。全单选且都答完时自动收束。 */

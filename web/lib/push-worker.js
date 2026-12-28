@@ -59,6 +59,14 @@ self.addEventListener("message", event => {
     });
     return;
   }
+  if (data.type === "clear-notice-tag" && typeof data.tag === "string" && data.tag) {
+    update(event, async () => {
+      const notices = await self.registration.getNotifications({ tag: data.tag });
+      for (const notice of notices) notice.close();
+      await syncBadge();
+    });
+    return;
+  }
   const disabled = data.type === "notifications-disabled";
   if (!disabled && data.type !== "workbench-notices-read") return;
   update(event, async () => {

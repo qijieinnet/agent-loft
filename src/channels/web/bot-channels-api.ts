@@ -58,6 +58,7 @@ import {
   botChannelEvents,
   type BotChannel,
   type BotChannelBot,
+  notifyChannelDynamicContextChanged,
   type BotChannelMessage,
   type BotChannelUser,
 } from "../../core/bot-channels.js";
@@ -995,7 +996,7 @@ export async function handleBotChannelsApi(
         channelName: ch.name,
         channelInstructions: ch.instructions,
       });
-      botChannelEvents.emit("contextChanged", channelId);
+      notifyChannelDynamicContextChanged(channelId);
       sendJson(res, 200, {
         ...result,
         revisions: listMemoryProfileRevisions(sc, 15),
@@ -1014,7 +1015,7 @@ export async function handleBotChannelsApi(
     if (!sc) throw new HttpError(404, "群组不存在");
     try {
       const profile = restoreMemoryProfileRevision(sc, Number(chProfRestore[1]), "user");
-      botChannelEvents.emit("contextChanged", channelId);
+      notifyChannelDynamicContextChanged(channelId);
       sendJson(res, 200, { profile, revisions: listMemoryProfileRevisions(sc, 15) });
     } catch (err) {
       mapErr(err);
@@ -1026,7 +1027,7 @@ export async function handleBotChannelsApi(
     if (!ch || !canManageBotChannel(user, ch)) throw new HttpError(403, "只有群组创建者可以清空综合记忆文档");
     const sc = channelMemoryScope(channelId)!;
     clearMemoryProfile(sc);
-    botChannelEvents.emit("contextChanged", channelId);
+    notifyChannelDynamicContextChanged(channelId);
     sendJson(res, 200, { ok: true, profile: readMemoryProfile(sc), revisions: [] });
     return;
   }

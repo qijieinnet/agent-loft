@@ -746,6 +746,30 @@ export function createFederation({
     return res;
   }
 
+  async function settleInteractionBatch(serverId, ids, decision) {
+    const res = await request(serverId, "ix-batch", { body: { op: "decide-batch", ids, decision } });
+    if (res.ok) {
+      const drop = new Set(ids);
+      const st = stateOf(serverId);
+      if (st.summary) {
+        st.summary.pending = st.summary.pending.filter((ix) => !drop.has(ix.id));
+        const { pending, busy } = countsOf(st.summary);
+        onServerState?.(serverId, { pending, busy, state: "ready" });
+        onChange?.();
+      }
+      return res;
+    }
+    // 兼容尚未升级的远端服务器：404 / unsupported action 时退回逐条调用
+    if (res.status === 404 || res.error === "unsupported action") {
+      let last = { ok: true };
+      for (const id of ids) {
+        last = await settleInteraction(serverId, id, { op: "decide", decision });
+      }
+      return last;
+    }
+    return res;
+  }
+
   function onMessage(event) {
     const m = event.data;
     if (!m || typeof m !== "object" || m.ns !== NS) return false;
@@ -845,6 +869,7 @@ export function createFederation({
     fetchQuota,
     fetchMetrics,
     settleInteraction,
+    settleInteractionBatch,
     onMessage,
     setActive,
     onGuestReady,

@@ -15,7 +15,7 @@ import { canAccessBotChannel, findChannelByFeishuChat } from "../../core/bot-cha
 import { channelApprovalRecipient, registerChannelMirror, sendChannelMessage } from "../../core/bot-channel-orchestrator.js";
 import { botAgentIds, botExpertIds } from "../../core/feishu-experts.js";
 import { GLOBAL_ALWAYS_DENIED, hub, type CommandReply, type EventEnvelope, type Origin } from "../../core/hub.js";
-import { interactions, type Interaction } from "../../core/interactions.js";
+import { interactions, isBatchableApproval, type Interaction } from "../../core/interactions.js";
 import { parseCommand } from "../../core/commands.js";
 import { Dedup } from "../../core/dedup.js";
 import { isPaired, requestPairing } from "../../core/pairing.js";
@@ -32,6 +32,8 @@ import {
   agentPickerCard,
   approvalCard,
   attachedCard,
+  batchApprovalCard,
+  batchSettledCard,
   botNoticeCard,
   commandListCard,
   modelPickerCard,
@@ -68,6 +70,22 @@ function feishuCommandOf(text: string): FeishuCommand | null {
   return null;
 }
 
+const FEISHU_APPROVAL_BATCH_MS = 300;
+
+type FeishuApprovalBatch = {
+  key: string;
+  convKey: string;
+  chatId: string;
+  direct: boolean;
+  ids: string[];
+  messageId?: string;
+  timer?: NodeJS.Timeout;
+  sending?: boolean;
+  dirty?: boolean;
+  refreshQueued?: boolean;
+  suppressRefresh?: boolean;
+};
+
 /** 一条会话画到某个飞书聊天里：流式卡片、操作人都按这一对记 */
 const pairKey = (key: string, chatId: string) => `${key}\n${chatId}`;
 
@@ -80,6 +98,8 @@ export class FeishuBot {
   private typing = new Map<string, { messageId: string; reactionId: string }>();
   /** 交互 id → 发出去的飞书卡片（可能发在好几个聊天里） */
   private cards = new Map<string, { chatId: string; messageId: string }[]>();
+  /** 同会话并行的常规待授权合并批次（300ms 防抖发一张卡，后续再来的原地更新同一张卡） */
+  private approvalBatches = new Map<string, FeishuApprovalBatch>();
   /** 飞书提问卡作答触发的后续 card 轮次：会话键 → 发起作答的飞书聊天 */
   private cardFollowUps = new Map<string, string>();
   /** (会话键, 聊天) → 最后一个在这个聊天里说话的人。卡片默认只让他点 */
@@ -488,8 +508,8 @@ export class FeishuBot {
     this.offs.push(() => hub.off("event", onEvent));
 
     const onCreated = (i: Interaction) => void this.showInteraction(i);
-    const onUpdated = (i: Interaction) => this.cards.has(i.id) && void this.refreshInteraction(i);
-    const onSettled = (i: Interaction) => this.cards.has(i.id) && void this.refreshInteraction(i);
+    const onUpdated = (i: Interaction) => (this.cards.has(i.id) || this.hasBatchFor(i.id)) && void this.refreshInteraction(i);
+    const onSettled = (i: Interaction) => (this.cards.has(i.id) || this.hasBatchFor(i.id)) && void this.refreshInteraction(i);
     interactions.on("created", onCreated);
     interactions.on("updated", onUpdated);
     interactions.on("settled", onSettled);
@@ -524,6 +544,10 @@ export class FeishuBot {
     this.slash.stop();
     if (this.slashTimer) clearInterval(this.slashTimer);
     this.slashTimer = null;
+    for (const batch of this.approvalBatches.values()) {
+      if (batch.timer) clearTimeout(batch.timer);
+    }
+    this.approvalBatches.clear();
     for (const off of this.offs.splice(0)) off();
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
@@ -724,8 +748,123 @@ export class FeishuBot {
     }
   }
 
+  private hasBatchFor(id: string): boolean {
+    for (const batch of this.approvalBatches.values()) {
+      if (batch.ids.includes(id)) return true;
+    }
+    return false;
+  }
+
+  private batchCtx(batch: FeishuApprovalBatch, items: Interaction[]): CardCtx {
+    const expiresAt = Math.max(...items.map((x) => x.expiresAt), Date.now() + config().approvalTimeoutMs);
+    return batch.direct
+      ? { operatorOpenId: batch.chatId, expiresAt }
+      : { ...this.cardCtx(batch.convKey, batch.chatId), expiresAt };
+  }
+
+  private renderBatchCard(batch: FeishuApprovalBatch): ReturnType<typeof batchApprovalCard> | null {
+    const items = batch.ids.map((id) => interactions.get(id)).filter((x): x is Interaction => !!x);
+    if (items.length === 0) return null;
+    const prefix = batch.direct ? getConversation(batch.convKey)?.title : undefined;
+    return batchApprovalCard(items, this.batchCtx(batch, items), prefix);
+  }
+
+  private linkBatchCard(batch: FeishuApprovalBatch, id: string): void {
+    if (!batch.messageId) return;
+    const list = this.cards.get(id) ?? [];
+    if (!list.some((c) => c.chatId === batch.chatId && c.messageId === batch.messageId)) {
+      list.push({ chatId: batch.chatId, messageId: batch.messageId });
+      this.cards.set(id, list);
+    }
+  }
+
+  private cleanupBatchIfDone(batch: FeishuApprovalBatch): void {
+    const stillPending = batch.ids.some((id) => {
+      const ix = interactions.get(id);
+      return !!ix && !ix.settled;
+    });
+    if (stillPending) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = undefined;
+    this.approvalBatches.delete(batch.key);
+    for (const id of batch.ids) {
+      const list = this.cards.get(id);
+      if (!list) continue;
+      const kept = list.filter((c) => !(c.chatId === batch.chatId && c.messageId === batch.messageId));
+      if (kept.length) this.cards.set(id, kept);
+      else this.cards.delete(id);
+    }
+  }
+
+  private async flushApprovalBatch(batch: FeishuApprovalBatch): Promise<void> {
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
+    if (this.stopped) return;
+    if (batch.sending) {
+      batch.dirty = true;
+      return;
+    }
+    if (getConversation(batch.convKey)?.assistant && !this.controls(batch.convKey, batch.chatId)) {
+      this.approvalBatches.delete(batch.key);
+      return;
+    }
+    const items = batch.ids.map((id) => interactions.get(id)).filter((x): x is Interaction => !!x);
+    const pending = items.filter((x) => !x.settled);
+    if (!batch.messageId) {
+      if (pending.length === 0) {
+        this.approvalBatches.delete(batch.key);
+        return;
+      }
+      batch.sending = true;
+      try {
+        const cardData = this.renderBatchCard(batch);
+        if (!cardData) return;
+        const messageId = await this.client.sendCard(batch.chatId, cardData, batch.direct ? "open_id" : "chat_id");
+        if (!messageId) {
+          this.approvalBatches.delete(batch.key);
+          return;
+        }
+        batch.messageId = messageId;
+        for (const id of batch.ids) this.linkBatchCard(batch, id);
+      } finally {
+        batch.sending = false;
+      }
+      const needsRefresh =
+        batch.dirty ||
+        batch.ids.some((id) => {
+          const latest = interactions.get(id);
+          return !!latest?.settled;
+        });
+      batch.dirty = false;
+      if (needsRefresh) await this.flushApprovalBatch(batch);
+      return;
+    }
+    const cardData = this.renderBatchCard(batch);
+    if (cardData) await this.client.updateCard(batch.messageId, cardData);
+    this.cleanupBatchIfDone(batch);
+  }
+
   private async showInteractionIn(i: Interaction, chatId: string, direct = false): Promise<void> {
     if (getConversation(i.convKey)?.assistant && !this.controls(i.convKey, chatId)) return;
+    if (isBatchableApproval(i)) {
+      const bKey = `${i.convKey}\0${chatId}\0${direct ? 1 : 0}`;
+      const existing = this.approvalBatches.get(bKey);
+      if (existing) {
+        if (!existing.ids.includes(i.id)) existing.ids.push(i.id);
+        if (existing.messageId) {
+          this.linkBatchCard(existing, i.id);
+          await this.flushApprovalBatch(existing);
+        }
+        return;
+      }
+      const batch: FeishuApprovalBatch = { key: bKey, convKey: i.convKey, chatId, direct, ids: [i.id] };
+      this.approvalBatches.set(bKey, batch);
+      batch.timer = setTimeout(() => void this.flushApprovalBatch(batch), FEISHU_APPROVAL_BATCH_MS);
+      batch.timer.unref?.();
+      return;
+    }
     const ctx = direct ? { operatorOpenId: chatId, expiresAt: i.expiresAt } : undefined;
     const title = direct ? getConversation(i.convKey)?.title : undefined;
     const card = title ? { ...i, spec: { ...i.spec, title: title + " · " + i.spec.title } } : i;
@@ -740,6 +879,24 @@ export class FeishuBot {
   }
 
   private async refreshInteraction(i: Interaction): Promise<void> {
+    const matchedBatches = [...this.approvalBatches.values()].filter((b) => b.ids.includes(i.id));
+    if (matchedBatches.length > 0) {
+      for (const batch of matchedBatches) {
+        if (batch.suppressRefresh) continue;
+        if (!batch.messageId) {
+          this.cleanupBatchIfDone(batch);
+          continue;
+        }
+        if (batch.refreshQueued) continue;
+        batch.refreshQueued = true;
+        queueMicrotask(() => {
+          batch.refreshQueued = false;
+          if (!this.approvalBatches.has(batch.key) || batch.suppressRefresh) return;
+          void this.flushApprovalBatch(batch);
+        });
+      }
+      return;
+    }
     const list = this.cards.get(i.id);
     if (!list) return;
     if (i.settled) this.cards.delete(i.id);
@@ -1136,11 +1293,27 @@ export class FeishuBot {
     });
 
     const denied = { toast: { type: "error" as const, content: "此聊天已不能操作该私人会话" } };
-    const request = "r" in envelope ? interactions.get(envelope.r) : undefined;
+    const batchRequests = envelope.a === "approval-batch" ? envelope.rs.map((rid) => interactions.get(rid)) : undefined;
+    const request = "r" in envelope ? interactions.get(envelope.r) : batchRequests?.find((x): x is Interaction => !!x);
     const targetKey = "k" in envelope ? envelope.k : request?.convKey;
     const target = targetKey ? getConversation(targetKey) : undefined;
     let channelUserId: string | undefined;
-    if (request?.convKey.startsWith("ch:")) {
+    if (envelope.a === "approval-batch") {
+      if (!batchRequests || batchRequests.some((r) => !r || r.convKey !== request?.convKey)) {
+        return stale(request);
+      }
+      if (request?.convKey.startsWith("ch:")) {
+        const op = operatorOpenId?.trim().toLowerCase();
+        for (const r of batchRequests) {
+          const recipient = channelApprovalRecipient(r!, this.id);
+          if (!recipient || recipient !== op || !this.cards.get(r!.id)?.some((c) => c.chatId === recipient && c.messageId === data?.context?.open_message_id)) {
+            return denied;
+          }
+        }
+        channelUserId = linkedUser(this.id, op)?.id;
+        if (!channelUserId) return denied;
+      }
+    } else if (request?.convKey.startsWith("ch:")) {
       // 信封可编辑。按服务端记录的发卡消息、当前绑定与原任务三者核对本人。
       const recipient = channelApprovalRecipient(request, this.id);
       if (envelope.a !== "approval" || !recipient || recipient !== operatorOpenId?.trim().toLowerCase() ||
@@ -1155,6 +1328,35 @@ export class FeishuBot {
       return { toast: { type: "error", content: GLOBAL_ALWAYS_DENIED } };
     }
     switch (envelope.a) {
+      case "approval-batch": {
+        const matchedBatch = [...this.approvalBatches.values()].find((b) => b.messageId === data?.context?.open_message_id);
+        if (matchedBatch) matchedBatch.suppressRefresh = true;
+        let settled: Interaction[];
+        try {
+          settled = interactions.decideBatch(envelope.rs, envelope.d, by, channelUserId ?? linkedUser(this.id, operatorOpenId)?.id);
+        } finally {
+          if (matchedBatch) matchedBatch.suppressRefresh = false;
+        }
+        const latestItems = envelope.rs.map((rid) => interactions.get(rid)).filter((x): x is Interaction => !!x);
+        if (settled.length === 0) {
+          return {
+            toast: { type: "error", content: "这批请求已处理或已失效。" },
+            ...(latestItems.length ? { card: { type: "raw", data: batchSettledCard(latestItems, matchedBatch?.direct ? target?.title : undefined) } } : {}),
+          };
+        }
+        const batchItems = matchedBatch
+          ? matchedBatch.ids.map((rid) => interactions.get(rid)).filter((x): x is Interaction => !!x)
+          : latestItems;
+        if (matchedBatch) this.cleanupBatchIfDone(matchedBatch);
+        const prefix = matchedBatch?.direct ? target?.title : undefined;
+        const cardData = matchedBatch && batchItems.some((x) => !x.settled)
+          ? batchApprovalCard(batchItems, this.batchCtx(matchedBatch, batchItems), prefix)
+          : batchSettledCard(batchItems, prefix);
+        return {
+          toast: { type: "success", content: envelope.d === "deny" ? `已拒绝 ${settled.length} 项` : `已允许 ${settled.length} 项` },
+          card: { type: "raw", data: cardData },
+        };
+      }
       case "approval": {
         const settled = interactions.decide(envelope.r, envelope.d, by, channelUserId ?? linkedUser(this.id, operatorOpenId)?.id);
         if (!settled) return stale(interactions.get(envelope.r));

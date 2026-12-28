@@ -109,6 +109,103 @@ export function approvalCard(interaction: Interaction, ctx: CardCtx) {
   );
 }
 
+/** 批量审批卡：将同会话并行的多条常规待授权合并到一张飞书卡，避免连续发卡刷屏。 */
+export function batchApprovalCard(items: Interaction[], ctx: CardCtx, titlePrefix?: string) {
+  const approvals = items.filter((i) => i.spec.kind === "approval");
+  const pending = approvals.filter((i) => !i.settled);
+  if (pending.length === 0) return batchSettledCard(approvals, titlePrefix);
+  if (approvals.length === 1) {
+    const one = approvals[0]!;
+    const titled = titlePrefix ? { ...one, spec: { ...one.spec, title: `${titlePrefix} · ${one.spec.title}` } } : one;
+    return approvalCard(titled, ctx);
+  }
+  const rs = pending.map((i) => i.id).slice(0, 20);
+  const canSession = pending.every((i) => i.spec.kind === "approval" && i.spec.allowSession);
+  const canTask = pending.every((i) => i.spec.kind === "approval" && i.spec.allowTask);
+  const canActorSession = pending.every((i) => i.spec.kind === "approval" && i.spec.allowActorSession);
+  const firstToolKey = pending[0]?.spec.kind === "approval" ? pending[0].spec.toolKey : undefined;
+  const sameToolKey =
+    !!firstToolKey &&
+    pending.every((i) => i.spec.kind === "approval" && i.spec.allowToolSession && i.spec.toolKey === firstToolKey);
+
+  const summaryLines = approvals.map((i, idx) => {
+    const cleanTitle = i.spec.title.replace(/^需要授权：/, "");
+    if (i.settled) {
+      const ok = i.settled.settlement !== "deny" && i.settled.settlement !== "timeout" && i.settled.settlement !== "cancelled";
+      return `${idx + 1}. ${ok ? "✅" : "⛔"} ~~${clip(cleanTitle, 80)}~~（${SETTLEMENT_LABEL[i.settled.settlement]}）`;
+    }
+    return `${idx + 1}. ⚠️ **${clip(cleanTitle, 100)}**`;
+  });
+  const detailLines = pending.map((i, idx) => {
+    const cleanTitle = i.spec.title.replace(/^需要授权：/, "");
+    const detail = i.spec.kind === "approval" ? i.spec.detail : "";
+    return `**${idx + 1}. ${clip(cleanTitle, 100)}**\n${clip(detail, 400)}`;
+  });
+  const buttons = [
+    button(`全部允许一次 (${pending.length})`, { a: "approval-batch", rs, d: "allow-once" }, ctx, canSession ? "default" : "primary"),
+    ...(canSession ? [button("本会话全部允许", { a: "approval-batch", rs, d: "allow-session" }, ctx, "primary")] : []),
+    ...(sameToolKey ? [button("本会话允许此类", { a: "approval-batch", rs, d: "allow-tool-session" }, ctx)] : []),
+    ...(canTask ? [button("本次任务全部允许", { a: "approval-batch", rs, d: "allow-task" }, ctx)] : []),
+    ...(canActorSession ? [button("我的本会话全部允许", { a: "approval-batch", rs, d: "allow-actor-session" }, ctx)] : []),
+    button("全部拒绝", { a: "approval-batch", rs, d: "deny" }, ctx, "danger"),
+  ];
+  const isChannel = approvals[0]?.convKey.startsWith("ch:");
+  const head = titlePrefix ? `${titlePrefix} · ${pending.length} 项待授权` : `${pending.length} 项待授权`;
+  return card(
+    [
+      { tag: "markdown", content: clip(summaryLines.join("\n"), 1800) },
+      {
+        tag: "collapsible_panel",
+        expanded: false,
+        header: {
+          title: { tag: "plain_text", content: `查看 ${pending.length} 项参数详情` },
+          vertical_align: "center",
+          icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+        },
+        padding: "8px 8px 8px 8px",
+        elements: [{ tag: "markdown", content: clip(detailLines.join("\n\n---\n\n"), 2200) }],
+      },
+      { tag: "hr" },
+      buttonRow(buttons),
+      {
+        tag: "markdown",
+        content: isChannel
+          ? "仅限本人处理。也可在 Agent Loft 对应群组逐项处理。"
+          : `共 ${pending.length} 项请求，也可在 Agent Loft 页面逐项处理。`,
+      },
+    ],
+    { title: head, template: "orange" },
+  );
+}
+
+/** 批量审批全部收束后的静态卡片 */
+export function batchSettledCard(items: Interaction[], titlePrefix?: string) {
+  if (items.length === 1) return settledCard(items[0]!);
+  const allowedCount = items.filter((i) => {
+    const s = i.settled?.settlement;
+    return s === "allow-once" || s === "allow-always" || s === "allow-session" || s === "allow-task" || s === "allow-actor-session" || s === "allow-tool-session";
+  }).length;
+  const allAllowed = allowedCount === items.length && items.length > 0;
+  const by = items.find((i) => i.settled?.by)?.settled?.by ?? "";
+  const lines = items.map((i, idx) => {
+    const s = i.settled?.settlement ?? "cancelled";
+    const ok = s === "allow-once" || s === "allow-always" || s === "allow-session" || s === "allow-task" || s === "allow-actor-session" || s === "allow-tool-session";
+    return `${idx + 1}. ${ok ? "✅" : "⛔"} ${clip(i.spec.title.replace(/^需要授权：/, ""), 80)}（${SETTLEMENT_LABEL[s]}）`;
+  });
+  const summary = allAllowed
+    ? `已全部允许（${items.length} 项）`
+    : allowedCount === 0
+      ? `已处理（${items.length} 项未放行）`
+      : `已处理（允许 ${allowedCount}/${items.length} 项）`;
+  return card(
+    [
+      { tag: "markdown", content: clip(lines.join("\n"), 1800) },
+      ...(by ? [{ tag: "markdown", content: by }] : []),
+    ],
+    { title: titlePrefix ? `${titlePrefix} · ${summary}` : summary, template: allAllowed ? "green" : "grey" },
+  );
+}
+
 /** 提问卡：有状态，每点一下就用最新的勾选重渲。全单选且都选完自动收束，多选要点「提交」。 */
 export function questionCard(interaction: Interaction, ctx: CardCtx, agentLabel: string) {
   const spec = interaction.spec;

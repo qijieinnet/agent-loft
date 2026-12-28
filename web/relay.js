@@ -52,6 +52,14 @@ if (window.parent !== window) {
         });
         return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
       }
+      if (m.action === "ix-batch") {
+        const r = await readJson("/api/interactions/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(m.body ?? {}),
+        });
+        return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
+      }
       if (m.action === "quota") {
         const r = await readJson("/api/quota");
         return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });

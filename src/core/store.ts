@@ -16,6 +16,8 @@ export type AgentBinding = {
   syncedSeq?: number;
   /** 刚刚从其他引擎原位切换过来，下一轮发消息前需注入跨引擎上下文 */
   pendingHandoff?: boolean;
+  /** 最近一次完整注入到该原生会话中的静态上下文指纹（恢复或切回引擎时一致则跳过重复注入） */
+  contextHash?: string;
   /** 用户显式选的模型，开新会话清掉 */
   model?: string;
   effort?: string;

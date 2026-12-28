@@ -36,8 +36,8 @@ import { expertEvents } from "../../core/experts.js";
 import { enforceTerminalAccess, killAllTerminals, terminalEvents, watchTerminalAccess } from "../../core/terminals.js";
 import { RUNNING_VERSION } from "../../core/upgrade.js";
 import { RealtimeRelay, RELAY_RATE } from "../../core/realtime-relay.js";
-import type { RealtimeEvent, Settlement } from "../../core/types.js";
-import { getUser, isAdmin, legacyOwnerId, userEvents, type User } from "../../core/users.js";
+import type { ApprovalDecision, RealtimeEvent, Settlement } from "../../core/types.js";
+import { getUser, isAdmin, legacyOwnerId, listUsers, userEvents, type User } from "../../core/users.js";
 import { currentUser, handleApi, takeUploads } from "./api.js";
 import { authEvents, ensureSetupToken, sessionUser } from "./auth.js";
 import { canSeeKey, sessionVisibleTo } from "./access.js";
@@ -587,16 +587,105 @@ function pushEvent(env: EventEnvelope): void {
   deliverNotice(env.key, { ...payload, tag: `reply:${env.key}:${Date.now()}` });
 }
 
-function pushInteraction(i: Interaction): void {
+export const APPROVAL_NOTICE_DEBOUNCE_MS = 300;
+
+export function approvalNoticeTag(targetKey: string): string {
+  return `ix-approval:${targetKey}`;
+}
+
+/** 合并同会话多条待授权通知文案（单条保持原样，多条合并为 1 条带数量提示） */
+export function buildApprovalNoticePayload(name: string, items: Interaction[]): { title: string; body: string } {
+  if (items.length <= 1) {
+    const first = items[0];
+    return { title: `${name} · 需要授权`, body: plainPreview(first?.spec.title ?? "") };
+  }
+  const hasHighRisk = items.some((x) => x.spec.kind === "approval" && x.spec.highRisk);
+  const firstTitle = plainPreview(items[0]!.spec.title.replace(/^需要授权：/, ""), 24);
+  return {
+    title: `${name} · ${items.length} 项待授权${hasHighRisk ? "（含高风险）" : ""}`,
+    body: firstTitle ? `${firstTitle} 等 ${items.length} 项操作` : `共 ${items.length} 项操作等待确认`,
+  };
+}
+
+const approvalNoticeTimers = new Map<string, NodeJS.Timeout>();
+
+function shouldNotifyApproval(i: Interaction): boolean {
   const origin = hub.currentTurnOrigin(i.convKey);
-  // 委托结果交给主 Bot 汇总，但需用户处理的授权和提问仍要及时提醒。
-  const notify = origin?.channel === "bot-delegate" ? isWebConv(i.convKey) : shouldNotifyWeb(i.convKey, origin);
-  if (!notify) return;
+  return origin?.channel === "bot-delegate" ? isWebConv(i.convKey) : shouldNotifyWeb(i.convKey, origin);
+}
+
+function flushApprovalNotice(targetKey: string): void {
+  const existing = approvalNoticeTimers.get(targetKey);
+  if (existing) {
+    clearTimeout(existing);
+    approvalNoticeTimers.delete(targetKey);
+  }
+  const pending = interactions
+    .listPending()
+    .filter((ix) => ix.spec.kind === "approval" && resolveNoticeTarget(ix.convKey).key === targetKey && shouldNotifyApproval(ix));
+  if (pending.length === 0) return;
+
+  const first = pending[0]!;
+  const target = resolveNoticeTarget(first.convKey);
+  const name = convName(first.convKey);
+  const tag = approvalNoticeTag(target.key);
+
+  for (const client of clients) {
+    const mine = pending.filter((ix) => canSeeKey(client.user, ix.convKey) && canHandleInteraction(client.user.id, ix));
+    if (mine.length === 0) continue;
+    const payload = buildApprovalNoticePayload(name, mine);
+    send(client, { t: "notice", key: target.key, ...payload, tag });
+  }
+  if (!hasSubscriptions()) return;
+  const legacy = legacyOwnerId();
+  for (const pub of listUsers()) {
+    const u = getUser(pub.id);
+    if (!u || u.disabled) continue;
+    const mine = pending.filter((ix) => canSeeKey(u, ix.convKey) && canHandleInteraction(u.id, ix));
+    if (mine.length === 0) continue;
+    const payload = buildApprovalNoticePayload(name, mine);
+    void pushToAll(
+      { ...payload, tag, url: target.url },
+      (owner) => (owner ?? legacy) === u.id,
+      (endpoint, owner) => !foregroundDevice(endpoint, owner ?? legacy, target.key),
+    );
+  }
+}
+
+function onApprovalSettledNotice(i: Interaction): void {
+  if (i.spec.kind !== "approval") return;
+  const target = resolveNoticeTarget(i.convKey);
+  const remaining = interactions
+    .listPending()
+    .filter((ix) => ix.spec.kind === "approval" && resolveNoticeTarget(ix.convKey).key === target.key);
+  if (remaining.length === 0) {
+    const timer = approvalNoticeTimers.get(target.key);
+    if (timer) {
+      clearTimeout(timer);
+      approvalNoticeTimers.delete(target.key);
+    }
+  }
+  const tag = approvalNoticeTag(target.key);
+  for (const client of clients) {
+    if (!canSeeKey(client.user, i.convKey)) continue;
+    const stillMine = remaining.some((ix) => canSeeKey(client.user, ix.convKey) && canHandleInteraction(client.user.id, ix));
+    if (!stillMine) send(client, { t: "notice-clear", key: target.key, tag });
+  }
+}
+
+function pushInteraction(i: Interaction): void {
+  if (!shouldNotifyApproval(i)) return;
+  if (i.spec.kind === "approval") {
+    const target = resolveNoticeTarget(i.convKey);
+    const prev = approvalNoticeTimers.get(target.key);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => flushApprovalNotice(target.key), APPROVAL_NOTICE_DEBOUNCE_MS);
+    timer.unref?.();
+    approvalNoticeTimers.set(target.key, timer);
+    return;
+  }
   const name = convName(i.convKey);
-  const payload =
-    i.spec.kind === "approval"
-      ? { title: `${name} · 需要授权`, body: plainPreview(i.spec.title) }
-      : { title: `${name} · 有问题要你回答`, body: plainPreview(i.spec.questions[0]?.question ?? i.spec.title) };
+  const payload = { title: `${name} · 有问题要你回答`, body: plainPreview(i.spec.questions[0]?.question ?? i.spec.title) };
   deliverNotice(i.convKey, { ...payload, tag: `ix:${i.id}` }, i);
 }
 
@@ -780,6 +869,22 @@ function handleClientMessage(client: Client, raw: string): void {
       }
 
       case "ix": {
+        if (msg.op === "decide-batch") {
+          const rawIds = Array.isArray(msg.ids) ? msg.ids.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+          const ids = [...new Set(rawIds)].slice(0, 50);
+          const decision = String(msg.decision ?? "") as ApprovalDecision;
+          if (ids.length === 0) return ack(false, { error: "缺少待处理的请求" });
+          if (decision === "allow-always") return ack(false, { error: "批量授权不支持「总是允许」" });
+          const targets = ids.map((rid) => interactions.get(rid));
+          const allowed = targets.filter((t): t is Interaction => !!t && canSeeKey(user, t.convKey) && canHandleInteraction(user.id, t));
+          if (allowed.length !== ids.length) return ack(false, { error: "包含已失效或无权处理的请求" });
+          const settled = interactions.decideBatch(ids, decision, BY, user.id);
+          if (settled.length === 0) {
+            const firstSettled = interactions.get(ids[0]!)?.settled;
+            return ack(false, { error: firstSettled ? `已经处理过了（${firstSettled.by}）` : "请求已失效或不允许批量放行" });
+          }
+          return ack(true, { count: settled.length });
+        }
         const id = String(msg.id ?? "");
         const target = interactions.get(id);
         if (!target || !canSeeKey(user, target.convKey) || !canHandleInteraction(user.id, target)) return ack(false, { error: "请求已失效" });
@@ -940,6 +1045,7 @@ export async function startWeb(): Promise<void> {
   interactions.on("created", pushInteraction);
   interactions.on("updated", broadcastInteraction);
   interactions.on("settled", broadcastInteraction);
+  interactions.on("settled", onApprovalSettledNotice);
   const broadcastBots = (users: string[], botId?: string) => {
     const set = new Set(users);
     for (const client of clients) if (set.has(client.user.id)) send(client, { t: "bots", ...(botId ? { botId } : {}) });
@@ -1131,6 +1237,9 @@ export async function stopWeb(): Promise<void> {
   interactions.off("created", pushInteraction);
   interactions.off("updated", broadcastInteraction);
   interactions.off("settled", broadcastInteraction);
+  interactions.off("settled", onApprovalSettledNotice);
+  for (const timer of approvalNoticeTimers.values()) clearTimeout(timer);
+  approvalNoticeTimers.clear();
   (stopWeb as unknown as { _offBots?: () => void })._offBots?.();
   taskEvents.off("changed", broadcastTasks);
   skillEvents.off("changed", broadcastSkills);

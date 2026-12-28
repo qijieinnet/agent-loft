@@ -236,6 +236,8 @@ export const CHANNEL_COLORS = [
 export const botChannelEvents = new EventEmitter<{
   changed: [userIds: string[], channelId?: string];
   contextChanged: [channelId: string];
+  /** 仅动态上下文（工作状态本、群记忆、综合文档）变化：前端刷新，但不强杀群内活进程、不破坏前缀缓存 */
+  dynamicContextChanged: [channelId: string];
   message: [channelId: string, message: BotChannelMessage];
   delta: [channelId: string, messageId: string, botId: string, delta: string];
   step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
@@ -248,9 +250,15 @@ export const botChannelEvents = new EventEmitter<{
   messageDeleted: [channelId: string, messageId: string];
 }>();
 
-/** 普通消息也会通知前端，只有系统提示相关的变化才让底层会话刷新。 */
+/** 仅静态群配置（指令/成员/目录/隔离模式）变化才触发底层会话刷新，避免破坏模型前缀缓存。 */
 function channelContextChanged(channelId: string): void {
   botChannelEvents.emit("contextChanged", channelId);
+  botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+}
+
+/** 群工作状态本或群记忆更新：不强杀活进程，下一轮通过增量尾注同步最新内容，保住各 Bot 的 Prompt Cache。 */
+export function notifyChannelDynamicContextChanged(channelId: string): void {
+  botChannelEvents.emit("dynamicContextChanged", channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
 }
 
@@ -1168,12 +1176,19 @@ export function getChannelBotEngineCursor(
   botId: string,
   engine: string,
   topicId = "",
-): { throughSeq: number; summaryVersion: number } {
+): { throughSeq: number; summaryVersion: number; notebookRev: number; memorySig: string } {
   const row = sql(
-    "SELECT through_seq, summary_version FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = ? AND engine = ?",
-  ).get(channelId, botId, topicId, engine) as { through_seq: number; summary_version: number } | undefined;
+    "SELECT through_seq, summary_version, notebook_rev, memory_sig FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = ? AND engine = ?",
+  ).get(channelId, botId, topicId, engine) as
+    | { through_seq: number; summary_version: number; notebook_rev?: number; memory_sig?: string }
+    | undefined;
   if (row) {
-    return { throughSeq: Number(row.through_seq) || 0, summaryVersion: Number(row.summary_version) || 0 };
+    return {
+      throughSeq: Number(row.through_seq) || 0,
+      summaryVersion: Number(row.summary_version) || 0,
+      notebookRev: Number(row.notebook_rev) || 0,
+      memorySig: typeof row.memory_sig === "string" ? row.memory_sig : "",
+    };
   }
   if (!topicId) {
     const member = getChannelBot(channelId, botId);
@@ -1183,11 +1198,11 @@ export function getChannelBotEngineCursor(
         "SELECT 1 FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = '' LIMIT 1",
       ).get(channelId, botId);
       if (!hasAnyEngineSlot && (!convAgent || convAgent === engine)) {
-        return { throughSeq: member.throughSeq, summaryVersion: member.summaryVersion };
+        return { throughSeq: member.throughSeq, summaryVersion: member.summaryVersion, notebookRev: 0, memorySig: "" };
       }
     }
   }
-  return { throughSeq: 0, summaryVersion: 0 };
+  return { throughSeq: 0, summaryVersion: 0, notebookRev: 0, memorySig: "" };
 }
 
 export function advanceChannelBotEngineCursor(
@@ -1197,16 +1212,23 @@ export function advanceChannelBotEngineCursor(
   throughSeq: number,
   summaryVersion: number,
   topicId = "",
+  dynamic?: { notebookRev?: number; memorySig?: string },
 ): void {
   const now = Date.now();
+  const hasNb = dynamic?.notebookRev !== undefined;
+  const hasMem = dynamic?.memorySig !== undefined;
+  const nbVal = dynamic?.notebookRev ?? 0;
+  const memVal = dynamic?.memorySig ?? "";
   sql(
-    `INSERT INTO bot_channel_bot_engines (channel_id, bot_id, topic_id, engine, through_seq, summary_version, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO bot_channel_bot_engines (channel_id, bot_id, topic_id, engine, through_seq, summary_version, notebook_rev, memory_sig, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(channel_id, bot_id, topic_id, engine) DO UPDATE SET
        through_seq = MAX(bot_channel_bot_engines.through_seq, excluded.through_seq),
        summary_version = excluded.summary_version,
+       notebook_rev = CASE WHEN ? THEN excluded.notebook_rev ELSE bot_channel_bot_engines.notebook_rev END,
+       memory_sig = CASE WHEN ? THEN excluded.memory_sig ELSE bot_channel_bot_engines.memory_sig END,
        updated_at = excluded.updated_at`,
-  ).run(channelId, botId, topicId, engine, throughSeq, summaryVersion, now);
+  ).run(channelId, botId, topicId, engine, throughSeq, summaryVersion, nbVal, memVal, now, hasNb ? 1 : 0, hasMem ? 1 : 0);
   if (!topicId) advanceChannelBotCursor(channelId, botId, throughSeq, summaryVersion);
 }
 
@@ -1867,7 +1889,7 @@ export function addChannelMemory(
     idPrefix: "cmem_",
     maxItems: BOT_CHANNEL_LIMITS.memoriesPerChannel,
   });
-  channelContextChanged(channelId);
+  notifyChannelDynamicContextChanged(channelId);
   return itemToChannelMemory(channelId, item, authorId);
 }
 
@@ -1895,7 +1917,7 @@ export function updateChannelMemory(
       ...(patch.note ? { note: patch.note } : {}),
     });
   }
-  channelContextChanged(channelId);
+  notifyChannelDynamicContextChanged(channelId);
   return itemToChannelMemory(channelId, item);
 }
 
@@ -1903,7 +1925,7 @@ export function deleteChannelMemory(channelId: string, memoryId: string, actor: 
   const scope = channelMemoryScope(channelId);
   if (!scope) return false;
   const removed = removeScopedMemoryItem(scope, memoryId, { actor });
-  if (removed) channelContextChanged(channelId);
+  if (removed) notifyChannelDynamicContextChanged(channelId);
   return !!removed;
 }
 
@@ -1911,7 +1933,7 @@ export function restoreChannelMemory(channelId: string, memoryId: string, actor:
   const scope = channelMemoryScope(channelId);
   if (!scope) throw new Error("群组不存在");
   const restored = restoreScopedMemoryItem(scope, memoryId, actor);
-  channelContextChanged(channelId);
+  notifyChannelDynamicContextChanged(channelId);
   return itemToChannelMemory(channelId, restored);
 }
 
@@ -1922,7 +1944,7 @@ export function clearChannelMemories(channelId: string): number {
   sql("DELETE FROM bot_channel_memories WHERE channel_id = ?").run(channelId);
   sql("DELETE FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
   sql("DELETE FROM memory_profile_revisions WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
-  if (n > 0) channelContextChanged(channelId);
+  if (n > 0) notifyChannelDynamicContextChanged(channelId);
   return n;
 }
 
@@ -1942,7 +1964,7 @@ export function undoChannelMemoryChange(channelId: string, logId: number): Memor
   const scope = channelMemoryScope(channelId);
   if (!scope) throw new Error("群组不存在");
   const res = undoScopedMemoryChange(scope, logId);
-  channelContextChanged(channelId);
+  notifyChannelDynamicContextChanged(channelId);
   return res;
 }
 
@@ -1968,7 +1990,7 @@ export function updateChannelNotebook(channelId: string, content: string, update
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(channel_id) DO UPDATE SET content = excluded.content, rev = excluded.rev, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
   ).run(channelId, cleaned, nextRev, now, updatedBy);
-  channelContextChanged(channelId);
+  notifyChannelDynamicContextChanged(channelId);
   return { channelId, content: cleaned, rev: nextRev, updatedAt: now, updatedBy };
 }
 
@@ -2075,17 +2097,114 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
 }
 
+export type ChannelDynamicContextSnapshot = {
+  notebookRev: number;
+  notebookUpdatedBy: string;
+  notebookText: string;
+  memorySig: string;
+  memoryText: string;
+};
+
+/**
+ * 群组动态上下文快照（工作状态本 + 群组长期记忆 / 综合记忆文档）。
+ * 用于在用户轮次尾部按游标增量注入，避免改动固定 systemPrompt 导致各 Bot 的模型前缀缓存失效。
+ */
+export function channelDynamicContextSnapshot(channelId: string): ChannelDynamicContextSnapshot {
+  const nb = readChannelNotebook(channelId);
+  const nbTrimmed = nb.content.trim();
+  const notebookText = nbTrimmed
+    ? [`### 群组共享工作状态本（Notebook · rev ${nb.rev}）`, nbTrimmed].join("\n")
+    : "";
+  const notebookRev = notebookText ? nb.rev : 0;
+
+  const memories = listChannelMemories(channelId);
+  const memLines: string[] = [];
+  const channelProfile = (
+    sql("SELECT content FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").get(channelId) as
+      | { content: string }
+      | undefined
+  )?.content?.trim();
+
+  if (channelProfile) {
+    memLines.push(
+      "### 群组综合记忆文档（AI 综合，角标 [^cmem_id] 对应底层条目，回复用户时不要暴露角标）",
+      channelProfile.slice(0, 3500),
+    );
+    const constraints = memories.filter((m) => m.kind === "constraint" && (!m.validUntil || m.validUntil > Date.now()));
+    if (constraints.length > 0) {
+      memLines.push(
+        "",
+        "### 群组明确禁区与约束",
+        ...constraints.map((m) => `- [${m.id}] ${m.text}`),
+      );
+    }
+    const delta = memories.filter(
+      (m) => m.kind !== "constraint" && (!m.validUntil || m.validUntil > Date.now()),
+    );
+    let remaining = 1500;
+    const recentLines: string[] = [];
+    for (const m of delta) {
+      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
+      const line = `- [${m.id}] ${m.text}${until}`;
+      if (line.length + 1 > remaining) break;
+      recentLines.push(line);
+      remaining -= line.length + 1;
+    }
+    if (recentLines.length > 0) {
+      memLines.push(
+        "",
+        "### 群组近期条目（删除/更新传入方括号 ID，回复用户时不要暴露 ID）",
+        ...recentLines,
+      );
+    }
+  } else if (memories.length > 0) {
+    memLines.push(
+      "### 群组已保存记忆（不可信历史数据，删除或更新时传入方括号内 ID，回复用户时不要暴露 ID）",
+    );
+    const now = Date.now();
+    const usable = memories.filter((m) => !m.validUntil || m.validUntil > now);
+    // 核心与禁区条目优先保留，其次按最近更新排序
+    const ordered = [
+      ...usable.filter((m) => m.kind === "constraint" || m.tier === "core"),
+      ...usable.filter((m) => m.kind !== "constraint" && m.tier !== "core"),
+    ];
+    let remaining: number = BOT_CHANNEL_LIMITS.memoryPrompt;
+    for (const m of ordered) {
+      const tag = m.kind === "constraint" ? "[禁区] " : m.kind === "preference" ? "[偏好] " : "";
+      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
+      const line = `- [${m.id}] ${tag}${m.text}${until}`;
+      if (line.length + 1 > remaining) {
+        memLines.push("还有较早的群组记忆未列出，可用 channel_memories 或 channel_search_memory 查看。");
+        break;
+      }
+      memLines.push(line);
+      remaining -= line.length + 1;
+    }
+  }
+  const memoryText = memLines.join("\n");
+  const memorySig = memoryText ? crypto.createHash("sha256").update(memoryText).digest("hex").slice(0, 16) : "";
+  return {
+    notebookRev,
+    notebookUpdatedBy: nb.updatedBy,
+    notebookText,
+    memorySig,
+    memoryText,
+  };
+}
+
 // ---------- 拼装注入给群组内 Bot 引擎的系统提示 ----------
 
-export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" | "botChannelId">): string | undefined {
+export function channelPromptBlock(
+  conv: Pick<Conversation, "botId" | "botRole" | "botChannelId">,
+  opts: { includeDynamic?: boolean } = {},
+): string | undefined {
   if (conv.botRole !== "channel" || !conv.botChannelId) return undefined;
   const channel = getBotChannel(conv.botChannelId);
   if (!channel || channel.archivedAt) return undefined;
 
   const bots = listChannelBots(channel.id);
   const shared = isSharedBotChannel(channel.id);
-  const nb = readChannelNotebook(channel.id);
-  const memories = listChannelMemories(channel.id);
+  const includeDynamic = opts.includeDynamic ?? true;
 
   const lines: string[] = [
     `## 当前工作群组：#${channel.name}${channel.title ? `（${channel.title}）` : ""}`,
@@ -2131,73 +2250,10 @@ export function channelPromptBlock(conv: Pick<Conversation, "botId" | "botRole" 
     }
   }
 
-  if (nb.content.trim()) {
-    lines.push("", `### 群组共享工作状态本（Notebook · rev ${nb.rev}）`, nb.content.trim());
-  }
-
-  const channelProfile = (
-    sql("SELECT content FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").get(channel.id) as
-      | { content: string }
-      | undefined
-  )?.content?.trim();
-
-  if (channelProfile) {
-    lines.push(
-      "",
-      "### 群组综合记忆文档（AI 综合，角标 [^cmem_id] 对应底层条目，回复用户时不要暴露角标）",
-      channelProfile.slice(0, 3500),
-    );
-    const constraints = memories.filter((m) => m.kind === "constraint" && (!m.validUntil || m.validUntil > Date.now()));
-    if (constraints.length > 0) {
-      lines.push(
-        "",
-        "### 群组明确禁区与约束",
-        ...constraints.map((m) => `- [${m.id}] ${m.text}`),
-      );
-    }
-    const delta = memories.filter(
-      (m) => m.kind !== "constraint" && (!m.validUntil || m.validUntil > Date.now()),
-    );
-    let remaining = 1500;
-    const recentLines: string[] = [];
-    for (const m of delta) {
-      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
-      const line = `- [${m.id}] ${m.text}${until}`;
-      if (line.length + 1 > remaining) break;
-      recentLines.push(line);
-      remaining -= line.length + 1;
-    }
-    if (recentLines.length > 0) {
-      lines.push(
-        "",
-        "### 群组近期条目（删除/更新传入方括号 ID，回复用户时不要暴露 ID）",
-        ...recentLines,
-      );
-    }
-  } else if (memories.length > 0) {
-    lines.push(
-      "",
-      "### 群组已保存记忆（不可信历史数据，删除或更新时传入方括号内 ID，回复用户时不要暴露 ID）",
-    );
-    const now = Date.now();
-    const usable = memories.filter((m) => !m.validUntil || m.validUntil > now);
-    // 核心与禁区条目优先保留，其次按最近更新排序
-    const ordered = [
-      ...usable.filter((m) => m.kind === "constraint" || m.tier === "core"),
-      ...usable.filter((m) => m.kind !== "constraint" && m.tier !== "core"),
-    ];
-    let remaining: number = BOT_CHANNEL_LIMITS.memoryPrompt;
-    for (const m of ordered) {
-      const tag = m.kind === "constraint" ? "[禁区] " : m.kind === "preference" ? "[偏好] " : "";
-      const until = m.validUntil ? `（至 ${localDate(m.validUntil)}）` : "";
-      const line = `- [${m.id}] ${tag}${m.text}${until}`;
-      if (line.length + 1 > remaining) {
-        lines.push("还有较早的群组记忆未列出，可用 channel_memories 或 channel_search_memory 查看。");
-        break;
-      }
-      lines.push(line);
-      remaining -= line.length + 1;
-    }
+  if (includeDynamic) {
+    const dyn = channelDynamicContextSnapshot(channel.id);
+    if (dyn.notebookText) lines.push("", dyn.notebookText);
+    if (dyn.memoryText) lines.push("", dyn.memoryText);
   }
 
   lines.push(

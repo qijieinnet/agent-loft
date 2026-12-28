@@ -50,6 +50,7 @@ import {
   routeToServer,
   routeToServerByUrl,
   settleRemoteInteraction,
+  settleRemoteInteractionBatch,
   shellBooted,
   shellNavSeq,
   switchServer,
@@ -786,6 +787,18 @@ function renderLayout() {
         }
         const res = await settleRemoteInteraction(server.id, id, { op, ...extra });
         if (!res.ok) toast(res.error || "远程处理失败");
+      },
+      onBatchOp: async (server, ids, decision) => {
+        if (server.id === HOME) {
+          try {
+            await WS.request({ t: "ix", op: "decide-batch", ids, decision });
+          } catch (err) {
+            toast(err.message);
+          }
+          return;
+        }
+        const res = await settleRemoteInteractionBatch(server.id, ids, decision);
+        if (!res.ok) toast(res.error || "远程批量处理失败");
       },
     },
   });

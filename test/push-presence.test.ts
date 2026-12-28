@@ -201,19 +201,32 @@ async function noticeFixture(t: TestContext, name: string) {
 
   const ws = await connect(alice.id);
   const notices: Array<{ key: string; title: string; body: string }> = [];
+  const noticeWaiters: { count: number; resolve: () => void }[] = [];
   ws.on("message", (raw) => {
     const msg = JSON.parse(raw.toString()) as { t: string; key?: string; title?: string; body?: string };
-    if (msg.t === "notice" && msg.key) notices.push({ key: msg.key, title: msg.title ?? "", body: msg.body ?? "" });
+    if (msg.t !== "notice" || !msg.key) return;
+    notices.push({ key: msg.key, title: msg.title ?? "", body: msg.body ?? "" });
+    for (const w of [...noticeWaiters]) {
+      if (notices.length < w.count) continue;
+      noticeWaiters.splice(noticeWaiters.indexOf(w), 1);
+      w.resolve();
+    }
   });
   async function flush() {
     await new Promise<void>((resolve) => setImmediate(resolve));
     await ping(ws);
   }
-  return { alice, notices, pushed, endpoint, flush };
+  /** 常规授权提醒按会话防抖合并后才送达，直接等待足够数量的 notice 事件而非固定时长 */
+  async function waitNotices(count: number) {
+    if (notices.length >= count) return;
+    await new Promise<void>((resolve) => noticeWaiters.push({ count, resolve }));
+    await flush();
+  }
+  return { alice, notices, pushed, endpoint, flush, waitNotices };
 }
 
 test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot 通知", { timeout: 15000 }, async t => {
-  const { alice, notices, pushed, endpoint, flush } = await noticeFixture(t, "delegate-owner");
+  const { alice, notices, pushed, endpoint, flush, waitNotices } = await noticeFixture(t, "delegate-owner");
   const bot = createBot(alice.id, { expertId: "claude", name: "协作成员" }, ["claude"]);
   const channel = createBotChannel(alice.id, { name: "协作", botIds: [bot.id] }, ["claude"]);
   const channelKey = getChannelBot(channel.id, bot.id)!.convKey;
@@ -238,11 +251,14 @@ test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot
       kind: "question", title: "确认范围",
       questions: [{ id: "scope", header: "范围", question: "检查哪些文件？", options: [], multiSelect: false, allowOther: true }],
     }, 60_000);
-    interactions.cancelAll(key, "test");
-    await flush();
+    await waitNotices(2);
     const target = key === channelKey ? `channel/${channel.id}` : key;
-    assert.deepEqual(notices.map(n => [n.key, n.body]), [[target, "读取文件"], [target, "检查哪些文件？"]]);
+    assert.deepEqual(
+      notices.map(n => [n.key, n.body]).sort(),
+      [[target, "读取文件"], [target, "检查哪些文件？"]].sort(),
+    );
     assert.deepEqual(pushed, [endpoint, endpoint]);
+    interactions.cancelAll(key, "test");
   }
 
   notices.length = pushed.length = 0;
@@ -263,7 +279,7 @@ test("Bot 委托只提醒待处理的授权和提问，汇总完成后由主 Bot
 });
 
 test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向 Web 推送，Web 发起与兜底告警照常提醒", { timeout: 15000 }, async (t) => {
-  const { alice, notices, pushed, flush } = await noticeFixture(t, "bot-owner");
+  const { alice, notices, pushed, flush, waitNotices } = await noticeFixture(t, "bot-owner");
   const botKey = "web:bot-main-origin";
   const wxKey = `weixin:${alice.id}`;
   hub.ensure({ key: botKey, channel: "web", channelId: "web", defaultAgent: "claude", owner: alice.id });
@@ -318,7 +334,7 @@ test("按发起渠道隔离 Web 提醒：微信/飞书发给 Bot 的消息不向
   });
   void interactions.create(botKey, { kind: "approval", title: "读取文件", detail: "a.txt" }, 60_000);
   const webApproval = interactions.listPending(botKey)[0]!;
-  await flush();
+  await waitNotices(2);
   assert.equal(notices.length, 2, "Web 发起的回复和授权请求应推送到 Web");
   assert.ok(notices.some((n) => n.body.includes("网页回复")));
   assert.ok(notices.some((n) => n.title.includes("需要授权")));

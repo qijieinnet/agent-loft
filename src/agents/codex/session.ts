@@ -564,7 +564,7 @@ export class CodexSession implements AgentSession {
   private contextSent = false;
 
   private get contextPending(): boolean {
-    return !this.contextSent;
+    return !this.contextSent && !this.opts.skipInitialContext;
   }
 
   private async openOnce(): Promise<string> {
@@ -581,6 +581,7 @@ export class CodexSession implements AgentSession {
     if (this.disposed) throw new DisposedError();
     const resumeId = this.threadId ?? this.opts.resumeId;
     const fork = this.opts.fork && !this.forked;
+    if (!resumeId || fork) this.opts.skipInitialContext = false;
     // 这个 thread 正在别的会话里跑：不接管。接管后它的后续输出和审批请求都按 threadId
     // 路由，会串到这边来；等它跑完再恢复。（fork 出来的是新 thread，不受影响）
     const owner = resumeId && !fork ? byThread.get(resumeId) : undefined;

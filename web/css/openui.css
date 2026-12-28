@@ -2,6 +2,8 @@
 
 .openui-host {
   margin: 0.7em 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .openui-host.is-streaming .oui-canvas {
@@ -12,6 +14,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .openui-host .oui-wait {
