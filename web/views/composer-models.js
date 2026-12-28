@@ -1,29 +1,69 @@
 import { api } from "../lib/api.js";
-import { fill, h, icon } from "../lib/dom.js";
+import { agentIcon, fill, h, icon, toast } from "../lib/dom.js";
 import { closeMenu, placePopover, showPopover } from "../lib/overlay.js";
 import { S, ui } from "../state.js";
 import { doAction } from "./conv-actions.js";
 import { findExpert } from "./experts.js";
-import { agentCatalog, catalogDefaults, catalogLoaded, draftPick, effortLabel, composerModelLabel, modelName, renderContext, saveDraftPick, visibleModels } from "./topbar.js";
+import {
+  agentCatalog,
+  allAgentCatalogs,
+  cachedAgentCatalogs,
+  catalogDefaults,
+  catalogLoaded,
+  composerModelLabel,
+  draftPick,
+  effortLabel,
+  modelName,
+  renderContext,
+  renderTopbar,
+  saveDraftPick,
+  visibleModels,
+} from "./topbar.js";
 
-export async function openModelPicker(view = "effort", catalog) {
-  const anchor = ui.modelSlot;
+/** 简短供应商名，避免窄屏胶囊条拥挤 */
+function shortProviderLabel(id, label) {
+  const map = { claude: "Claude", codex: "Codex", agy: "AGY", pi: "Pi", omp: "OMP", trae: "Trae", dsh: "DSH", workbuddy: "WB" };
+  return map[id] ?? label ?? id;
+}
+
+/**
+ * 统一「引擎 + 模型 + 思考程度」一屏选择器（私聊 / Bot 窗口 / 群聊输入框共用）：
+ * - 顶部：横向 Provider 胶囊条（多引擎可用时展示，只读话题自动锁定不支持只读的引擎）；
+ * - 中部：独立可滚动模型列表，点选立即生效；
+ * - 底部：思考程度滑块 + 快速模式 + 恢复默认（随选中模型的能力自动显隐），一屏完成无需来回切页。
+ */
+export async function openEngineModelPicker(opts) {
+  const {
+    anchor,
+    menuTag = "model",
+    initialAgent,
+    initialModel,
+    initialEffort,
+    initialFastModel,
+    allowEngineSwitch = true,
+    readOnlyTopic = false,
+    botContext = null,
+    matchesContext,
+    loadInitial,
+    onSameEngineSave,
+    onSwitchEngine,
+  } = opts;
+
   if (!anchor) return;
-  if (ui.menu?.dataset.for === "model") return closeMenu();
-  const key = S.current;
-  const expertId = S.draftExpert;
-  const conv = S.convs.get(key);
-  const agent = conv?.agent ?? S.draftAgent;
+  if (ui.menu?.dataset.for === menuTag) return closeMenu();
+
   const pop = showPopover(anchor);
-  pop.dataset.for = "model";
-  pop.matchesContext = () => S.current === key && (!!key || (S.draftExpert === expertId && S.draftAgent === agent));
+  pop.dataset.for = menuTag;
+  pop.dataset.view = "unified";
+  anchor.dataset.picker = "unified";
+  pop.matchesContext = matchesContext;
   pop.classList.add("model-pop");
   pop.setAttribute("role", "dialog");
-  pop.setAttribute("aria-label", "模型设置");
+  pop.setAttribute("aria-label", "引擎、模型与思考程度");
   const trigger = () => anchor.querySelector("button");
   trigger()?.setAttribute("aria-expanded", "true");
   const position = () => {
-    pop.style.maxHeight = `min(480px, ${Math.max(0, anchor.getBoundingClientRect().top - 16)}px)`;
+    pop.style.maxHeight = `min(520px, ${Math.max(0, anchor.getBoundingClientRect().top - 16)}px)`;
     placePopover(pop, anchor);
     pop.style.setProperty("--picker-left", pop.style.left);
   };
@@ -36,85 +76,344 @@ export async function openModelPicker(view = "effort", catalog) {
     window.visualViewport?.removeEventListener("resize", position);
     if (pop.contains(document.activeElement)) trigger()?.focus({ preventScroll: true });
   };
-  let models, current, currentEffort, fastModel;
-  let effortSupported, configuredEffort;
-  let provisional = false;
-  function render(data) {
-    const focus = !pop.dataset.view || pop.contains(document.activeElement);
-    ({ models, current, currentEffort, fastModel, effortSupported = true } = data);
-    current ||= (models.find((m) => m.isDefault) ?? models.find((m) => m.id === "default"))?.id;
-    currentEffort ||= catalogDefaults.get(agent)?.effort;
-    configuredEffort = [findExpert(conv ? (conv.expert?.id ?? agent) : expertId)?.effort, catalogDefaults.get(agent)?.effort];
-    if (view === "model" || !supportsControls()) showModels(focus);
-    else showEffort(focus);
-  }
-  const selectedModel = () => {
-    const exact = models.find((m) => m.id === current);
-    if (exact) return exact;
-    const name = modelName(agent, current);
-    return models.find((m) => m.id !== "default" && (m.label || m.id) === name);
-  };
 
+  let activeAgent = initialAgent;
+  let browsingAgent = initialAgent;
+  let providers = cachedAgentCatalogs() ?? [];
+  let models = [];
+  let current = initialModel;
+  let currentEffort = initialEffort;
+  let fastModel = initialFastModel;
+  let effortSupported = true;
+  let configuredEffort = [];
+  let provisional = false;
+  let setAsBotDefault = false;
+  let pendingCrossEffort = null;
   let busy = false;
-  async function save(kind, value) {
-    if (!pop.matchesContext()) return false;
-    if (conv) {
-      const res = await doAction(kind, value, {}, { quiet: true });
-      if (!res) return false;
-      fastModel = res.info.fastModel;
-      currentEffort = res.info.runtimeEffort ?? res.info.effort ?? currentEffort;
-    } else {
-      const pick = draftPick();
-      if (kind === "fastModel") S.draftFastModel = value || null;
-      else {
-        if (kind === "model") {
-          if (S.draftFastModel !== value) S.draftFastModel = null;
-          const supported = models.find((m) => m.id === value)?.efforts;
-          if (pick.effort && !supported?.includes(pick.effort)) delete pick.effort;
-          currentEffort = pick.effort || configuredEffort.find(Boolean);
-        }
-        pick[kind] = value;
-        saveDraftPick();
-      }
-      fastModel = S.draftFastModel;
-      renderContext();
+
+  const isOpen = () => ui.menu === pop && pop.matchesContext();
+
+  function providerOf(agentId) {
+    return providers.find((p) => p.id === agentId);
+  }
+
+  function modelsFor(agentId) {
+    if (agentId === activeAgent && models.length) return models;
+    return providerOf(agentId)?.models ?? catalogLoaded.get(agentId) ?? [];
+  }
+
+  function supportsEffortFor(agentId) {
+    if (agentId === activeAgent) return effortSupported;
+    return providerOf(agentId)?.capabilities?.effort
+      ?? S.agents.find((a) => a.id === agentId)?.capabilities?.effort
+      ?? true;
+  }
+
+  function selectedModelFor(agentId) {
+    const list = modelsFor(agentId);
+    const id = agentId === activeAgent ? current : (providerOf(agentId)?.defaults?.model ?? catalogDefaults.get(agentId)?.model);
+    const exact = list.find((m) => m.id === id);
+    if (exact) return exact;
+    const name = modelName(agentId, id);
+    return list.find((m) => m.id !== "default" && (m.label || m.id) === name)
+      ?? list.find((m) => m.isDefault)
+      ?? list.find((m) => m.id === "default")
+      ?? list[0];
+  }
+
+  function effortsFor(agentId, modelObj) {
+    if (!supportsEffortFor(agentId)) return [];
+    const m = modelObj ?? selectedModelFor(agentId) ?? modelsFor(agentId).find((x) => x.efforts?.length);
+    return m?.efforts ?? [];
+  }
+
+  function buildProviderBar() {
+    if (!allowEngineSwitch) return null;
+    const list = providers.length ? providers : S.agents.filter((a) => a.enabled !== false).map((a) => ({
+      id: a.id,
+      label: a.label,
+      supportsReadOnly: a.id === "claude" || a.id === "codex",
+      capabilities: a.capabilities,
+      models: catalogLoaded.get(a.id) ?? [],
+      defaults: catalogDefaults.get(a.id) ?? {},
+    }));
+    if (list.length <= 1) return null;
+
+    const bar = h("div", { class: "picker-providers", role: "tablist", "aria-label": "切换引擎" });
+    for (const p of list) {
+      const locked = readOnlyTopic && p.supportsReadOnly === false;
+      const selected = p.id === browsingAgent;
+      const isActive = p.id === activeAgent;
+      bar.append(
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            class: `picker-provider${selected ? " is-selected" : ""}${isActive ? " is-current" : ""}`,
+            "aria-selected": String(selected),
+            disabled: locked,
+            title: locked ? `${p.label} 暂不支持只读/问答话题` : p.label,
+            onclick: async () => {
+              if (busy || locked) return;
+              browsingAgent = p.id;
+              pendingCrossEffort = null;
+              if (!modelsFor(p.id).length) {
+                try {
+                  const loaded = await agentCatalog(p.id);
+                  if (providerOf(p.id)) providerOf(p.id).models = loaded;
+                } catch {}
+              }
+              if (isOpen()) renderUnified(false);
+            },
+          },
+          agentIcon(p.id, "picker-provider-icon"),
+          h("span", { class: "picker-provider-label" }, shortProviderLabel(p.id, p.label)),
+          locked ? h("span", { class: "picker-lock", "aria-hidden": "true" }, icon("shield")) : null,
+        ),
+      );
     }
+    return bar;
+  }
+
+  function buildBotDefaultToggle() {
+    if (!botContext?.canSetDefault) return null;
+    const isDiffEngine = browsingAgent !== botContext.defaultEngine;
+    if (!isDiffEngine && !setAsBotDefault) return null;
+    return h(
+      "button",
+      {
+        type: "button",
+        role: "switch",
+        class: "picker-default-toggle",
+        "aria-checked": String(setAsBotDefault),
+        onclick: () => {
+          if (busy) return;
+          setAsBotDefault = !setAsBotDefault;
+          renderUnified(false);
+        },
+      },
+      h("span", { class: "picker-default-dot" }),
+      h("span", { class: "picker-default-text" }, `同时设为 ${botContext.name || "Bot"} 默认引擎`),
+    );
+  }
+
+  async function saveSameEngine(kind, value) {
+    if (!pop.matchesContext()) return false;
+    const res = await onSameEngineSave(kind, value);
+    if (!res) return false;
+    if (res.fastModel !== undefined) fastModel = res.fastModel;
+    if (res.effort !== undefined) currentEffort = res.effort;
+    if (res.model !== undefined) current = res.model;
     if (kind === "effort") currentEffort = value;
     if (kind === "model") current = value;
     return true;
   }
 
-  function setView(name) {
-    anchor.dataset.picker = pop.dataset.view = name;
+  async function commitSwitch(targetAgent, modelId, effortValue) {
+    const res = await onSwitchEngine({
+      agent: targetAgent,
+      ...(modelId !== undefined ? { model: modelId } : {}),
+      ...(effortValue !== undefined ? { effort: effortValue } : {}),
+      setAsBotDefault,
+    });
+    if (!res) return false;
+    activeAgent = targetAgent;
+    browsingAgent = targetAgent;
+    models = modelsFor(targetAgent);
+    current = res.model ?? modelId ?? current;
+    currentEffort = res.effort ?? effortValue ?? providerOf(targetAgent)?.defaults?.effort;
+    fastModel = res.fastModel;
+    effortSupported = providerOf(targetAgent)?.capabilities?.effort
+      ?? S.agents.find((a) => a.id === targetAgent)?.capabilities?.effort
+      ?? true;
+    configuredEffort = [providerOf(targetAgent)?.defaults?.effort ?? catalogDefaults.get(targetAgent)?.effort];
+    if (res.defaultUpdated && botContext) botContext.defaultEngine = targetAgent;
+    setAsBotDefault = false;
+    pendingCrossEffort = null;
+    provisional = false;
+    if (res.deferred) {
+      const mLabel = composerModelLabel(targetAgent, modelName(targetAgent, current) || current || shortProviderLabel(targetAgent));
+      toast(`已切换至 ${shortProviderLabel(targetAgent)} · ${mLabel}，将在下一轮生效`);
+    }
+    return true;
   }
 
-  function showModels(focus) {
-    setView("models");
-    const selected = selectedModel();
-    const list = h("div", { class: "picker-options", "aria-label": "选择模型", role: "group" });
-    const shown = visibleModels(agent, models);
-    for (const m of shown) {
-      list.append(h("button", {
-        class: "picker-option", "aria-pressed": String(m === selected),
-        onclick: async () => {
-          if (busy) return;
-          busy = true;
-          const ok = (!provisional && m === selected) || await save("model", m.id);
-          busy = false;
-          if (ok && ui.menu === pop) {
-            if (supportsControls()) showEffort(true);
-            else closeMenu();
+  async function pickModel(targetAgent, modelObj) {
+    if (busy || !pop.matchesContext()) return;
+    const sameEngine = targetAgent === activeAgent;
+    const currentSelected = sameEngine ? selectedModelFor(activeAgent) : null;
+    if (sameEngine && !provisional && modelObj === currentSelected && !setAsBotDefault) return;
+    busy = true;
+    try {
+      if (sameEngine && !setAsBotDefault) {
+        const ok = await saveSameEngine("model", modelObj.id);
+        if (ok && isOpen()) renderUnified(false);
+      } else {
+        const eff = pendingCrossEffort && modelObj.efforts?.includes(pendingCrossEffort)
+          ? pendingCrossEffort
+          : undefined;
+        const ok = await commitSwitch(targetAgent, modelObj.id, eff);
+        if (ok && isOpen()) renderUnified(false);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  function buildEffortSection(targetAgent) {
+    const sameEngine = targetAgent === activeAgent;
+    const model = selectedModelFor(targetAgent);
+    const levels = effortsFor(targetAgent, model);
+    const hasFast = sameEngine && !!model?.fastMode;
+    if (!levels.length && !hasFast) return null;
+
+    const fallback = [
+      ...(sameEngine ? configuredEffort : [providerOf(targetAgent)?.defaults?.effort, catalogDefaults.get(targetAgent)?.effort]),
+      model?.defaultEffort,
+    ].find((v) => levels.includes(v));
+    const currentVal = sameEngine ? currentEffort : (pendingCrossEffort ?? fallback);
+    const initial = levels.includes(currentVal) ? currentVal : fallback;
+    const resetTo = fallback ?? initial;
+
+    const valEl = h("strong", { class: "effort-inline-value" }, initial ? effortLabel(initial) : "默认");
+    const resetBtn = resetTo && levels.length
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "picker-icon-inline picker-reset-inline",
+            title: fallback ? "恢复默认思考程度" : "还原打开时的思考程度",
+            disabled: initial === resetTo,
+            onclick: () => slider?.select(resetTo),
+          },
+          icon("undo"),
+        )
+      : null;
+
+    let nextEffort;
+    let slider;
+    async function commitEffort(value) {
+      nextEffort = value;
+      if (busy) return;
+      busy = true;
+      try {
+        while (nextEffort && pop.matchesContext()) {
+          const next = nextEffort;
+          nextEffort = undefined;
+          if (browsingAgent === activeAgent) {
+            if (next !== currentEffort) {
+              const ok = await saveSameEngine("effort", next);
+              if (!ok && !nextEffort) slider?.restore(currentEffort ?? initial);
+            }
+          } else {
+            // 在预览另一家供应商时拖动滑块：直接按该供应商默认模型 + 所选思考档位一步切换生效
+            pendingCrossEffort = next;
+            const targetModel = selectedModelFor(browsingAgent);
+            const ok = await commitSwitch(browsingAgent, targetModel?.id, next);
+            if (ok && isOpen()) renderUnified(false);
           }
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    if (levels.length) {
+      slider = effortSlider(
+        levels,
+        initial,
+        (value) => {
+          valEl.textContent = value ? effortLabel(value) : "默认";
+          if (resetBtn) resetBtn.disabled = !resetTo || value === resetTo;
         },
-      }, composerModelLabel(agent, m.label || m.id), m === selected ? icon("check") : null));
+        commitEffort,
+      );
+    }
+
+    let fastBtn = null;
+    if (hasFast) {
+      const speed = model.fastMode.description?.match(/(\d+(?:\.\d+)?)\s*[x×]/i)?.[1];
+      fastBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "picker-icon-inline picker-fast-inline",
+          role: "switch",
+          "aria-label": "快速模式",
+          "aria-checked": String(fastModel === model.id),
+          title: speed ? `快速模式（${speed} 倍速度，用量更多）` : "快速模式（用量更多）",
+          onclick: async () => {
+            if (busy) return;
+            busy = true;
+            const ok = await saveSameEngine("fastModel", fastModel === model.id ? "" : model.id);
+            busy = false;
+            if (ok) fastBtn.setAttribute("aria-checked", String(fastModel === model.id));
+            if (nextEffort) void commitEffort(nextEffort);
+          },
+        },
+        icon("bolt"),
+      );
+    }
+
+    return h(
+      "div",
+      { class: "picker-effort-section" },
+      h(
+        "div",
+        { class: "picker-effort-bar" },
+        h("span", { class: "picker-effort-left" }, fastBtn, levels.length ? h("span", { class: "picker-effort-title" }, "思考程度") : h("span", { class: "picker-effort-title" }, "快速模式")),
+        h("span", { class: "picker-effort-right" }, levels.length ? valEl : null, resetBtn),
+      ),
+      slider?.el,
+    );
+  }
+
+  function renderUnified(focus) {
+    const targetAgent = browsingAgent;
+    const listModels = modelsFor(targetAgent);
+    const shown = visibleModels(targetAgent, listModels);
+    const selected = targetAgent === activeAgent ? selectedModelFor(activeAgent) : null;
+    const list = h("div", { class: "picker-options", "aria-label": "选择模型", role: "group" });
+    for (const m of shown) {
+      const isPicked = targetAgent === activeAgent && m === selected;
+      list.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "picker-option",
+            "aria-pressed": String(isPicked),
+            onclick: () => void pickModel(targetAgent, m),
+          },
+          h("span", { class: "picker-option-name" }, composerModelLabel(targetAgent, m.label || m.id)),
+          isPicked ? icon("check") : null,
+        ),
+      );
     }
     list.onkeydown = (e) => {
       const option = e.target;
-      const to = { ArrowDown: option.nextElementSibling, ArrowUp: option.previousElementSibling,
-        Home: list.firstElementChild, End: list.lastElementChild };
-      if (Object.hasOwn(to, e.key)) { e.preventDefault(); to[e.key]?.focus(); }
+      const to = {
+        ArrowDown: option.nextElementSibling,
+        ArrowUp: option.previousElementSibling,
+        Home: list.firstElementChild,
+        End: list.lastElementChild,
+      };
+      if (Object.hasOwn(to, e.key)) {
+        e.preventDefault();
+        to[e.key]?.focus();
+      }
     };
-    fill(pop, h("div", { class: "pop-head" }, "选择模型"), list);
+    const bar = buildProviderBar();
+    const effortSection = buildEffortSection(targetAgent);
+    const defToggle = buildBotDefaultToggle();
+    fill(
+      pop,
+      bar ?? h("div", { class: "pop-head" }, "选择模型"),
+      list,
+      effortSection,
+      defToggle,
+    );
     if (!shown.length) fill(list, h("div", { class: "pop-error" }, "暂无可选模型"));
     position();
     const active = list.querySelector('[aria-pressed="true"]') ?? list.querySelector("button");
@@ -122,121 +421,237 @@ export async function openModelPicker(view = "effort", catalog) {
     if (focus) active?.focus({ preventScroll: true });
   }
 
-  function supportedEfforts() {
-    const m = selectedModel() ?? models.find((m) => m.efforts?.length);
-    return effortSupported ? m?.efforts ?? [] : [];
-  }
-  function supportsControls() { return supportedEfforts().length || selectedModel()?.fastMode; }
-
-  function showEffort(focus) {
-    setView("effort");
-    const model = selectedModel();
-    const levels = supportedEfforts();
-    if (!levels.length) anchor.dataset.picker = "model";
-    const fallback = [...configuredEffort, model?.defaultEffort].find((v) => levels.includes(v));
-    const initial = levels.includes(currentEffort) ? currentEffort : fallback;
-    const resetTo = fallback ?? initial;
-    const title = h("strong", { class: "effort-value" }, initial ? effortLabel(initial) : "默认");
-    const modelButton = h(
-      "button",
-      {
-        type: "button", class: "picker-model-link", "aria-label": "选择模型",
-        onclick: () => { if (!busy) showModels(true); },
-      },
-      levels.length ? title : null,
-      h("span", { class: "picker-model-label" },
-        h("span", {}, composerModelLabel(agent, modelName(agent, current) || "选择模型")), icon("back")),
-    );
-    const reset = h("button", {
-      class: "picker-icon picker-reset", title: fallback ? "恢复默认思考程度" : "还原打开时的思考程度",
-      onclick: () => slider?.select(resetTo),
-    }, icon("undo"));
-    let nextEffort;
-    let slider;
-    async function commit(value) {
-      nextEffort = value;
-      if (busy) return;
-      busy = true;
-      while (nextEffort && pop.matchesContext()) {
-        const next = nextEffort;
-        nextEffort = undefined;
-        if (next !== currentEffort && !await save("effort", next) && !nextEffort) slider.restore(currentEffort ?? initial);
-      }
-      busy = false;
-    }
-    if (levels.length) slider = effortSlider(levels, initial, (value) => {
-      title.textContent = value ? effortLabel(value) : "默认";
-      reset.disabled = !resetTo || value === resetTo;
-    }, commit);
-
-    let fast;
-    if (model?.fastMode) {
-      const speed = model.fastMode.description?.match(/(\d+(?:\.\d+)?)\s*[x×]/i)?.[1];
-      fast = h("button", {
-        class: "picker-icon picker-fast", role: "switch", "aria-label": "快速模式",
-        "aria-checked": String(fastModel === model.id), "aria-describedby": "picker-fast-tip",
-        onclick: async () => {
-          if (busy) return;
-          busy = true;
-          const ok = await save("fastModel", fastModel === model.id ? "" : model.id);
-          busy = false;
-          if (ok) fast.setAttribute("aria-checked", String(fastModel === model.id));
-          if (nextEffort) void commit(nextEffort);
-        },
-      }, icon("bolt"), h("span", { class: "picker-tip", role: "tooltip", id: "picker-fast-tip" },
-        speed ? h("strong", {}, `${speed} 倍速度`) : null, h("span", {}, "用量更多")));
-    }
-    fill(pop, h("div", { class: "effort-header" }, fast, modelButton, resetTo ? reset : null), slider?.el);
-    position();
-    if (focus) (slider?.el ?? modelButton).focus({ preventScroll: true });
+  function renderData(data) {
+    const focus = !pop.childElementCount || pop.contains(document.activeElement);
+    ({ models, current, currentEffort, fastModel, effortSupported = true } = data);
+    if (data.configuredEffort) configuredEffort = data.configuredEffort;
+    current ||= (models.find((m) => m.isDefault) ?? models.find((m) => m.id === "default"))?.id;
+    currentEffort ||= catalogDefaults.get(activeAgent)?.effort;
+    renderUnified(focus);
   }
 
-  const isOpen = () => ui.menu === pop && pop.matchesContext();
-  const cached = catalogLoaded.get(agent);
   let interacted = false;
-  if (conv && catalog && cached) return render(catalog);
-  if (conv && cached?.length) {
+  const markInteraction = () => { interacted = true; };
+  for (const event of ["pointerdown", "keydown", "click"]) {
+    pop.addEventListener(event, markInteraction, { capture: true, once: true });
+  }
+
+  const cachedModels = catalogLoaded.get(activeAgent);
+  if (cachedModels?.length) {
     provisional = true;
-    render({
-      models: cached,
-      current: conv.runtimeModel ?? conv.model ?? catalogDefaults.get(agent)?.model,
-      currentEffort: conv.runtimeEffort ?? conv.effort,
-      fastModel: conv.fastModel,
-      effortSupported: S.agents.find((a) => a.id === agent)?.capabilities?.effort,
+    renderData({
+      models: cachedModels,
+      current: initialModel ?? catalogDefaults.get(activeAgent)?.model,
+      currentEffort: initialEffort,
+      fastModel: initialFastModel,
+      effortSupported: S.agents.find((a) => a.id === activeAgent)?.capabilities?.effort ?? true,
+      configuredEffort: [catalogDefaults.get(activeAgent)?.effort],
     });
-    // 一旦开始操作，保留这次打开的控件与选择，避免迟到的响应打断点击或拖动。
-    const markInteraction = () => { interacted = true; };
-    for (const event of ["pointerdown", "keydown", "click"]) {
-      pop.addEventListener(event, markInteraction, { capture: true, once: true });
-    }
   } else {
     fill(pop, h("div", { class: "pop-loading", role: "status", "aria-label": "正在读取模型" }, h("span", { class: "spinner" })));
     position();
   }
+
   try {
-    if (conv) {
-      const [data] = await Promise.all([
-        catalog ?? api(`/api/conversations/${encodeURIComponent(key)}/models`),
-        cached ?? agentCatalog(agent).catch(() => []),
-      ]);
-      if (isOpen() && !interacted) {
-        provisional = false;
-        render(data);
-      }
-    } else {
-      const models = await agentCatalog(agent);
-      if (!isOpen()) return;
-      const expert = findExpert(expertId);
-      render({
-        models,
-        current: draftPick().model || expert?.model || catalogDefaults.get(agent)?.model,
-        currentEffort: draftPick().effort || expert?.effort,
-        fastModel: S.draftFastModel,
-      });
+    const [all, detail] = await Promise.all([
+      allowEngineSwitch ? allAgentCatalogs().catch(() => providers) : Promise.resolve(providers),
+      loadInitial(),
+    ]);
+    if (!isOpen()) return;
+    providers = all;
+    if (!interacted) {
+      provisional = false;
+      renderData(detail);
+    } else if (allowEngineSwitch && !pop.querySelector(".picker-providers")) {
+      renderUnified(false);
     }
   } catch (err) {
     if (isOpen() && !provisional) fill(pop, h("div", { class: "pop-error", role: "alert" }, err.message));
   }
+}
+
+/** 私聊 / 普通会话 / Bot 并行窗口入口（保留原有函数签名） */
+export async function openModelPicker(_view = "effort", catalog) {
+  const anchor = ui.modelSlot;
+  if (!anchor) return;
+  const key = S.current;
+  const expertId = S.draftExpert;
+  const conv = S.convs.get(key);
+  const agent = conv?.agent ?? S.draftAgent;
+  const bot = conv?.botId ? S.bots?.find((b) => b.id === conv.botId) : null;
+  const allowSwitch = !!conv && !conv.taskId;
+
+  return openEngineModelPicker({
+    anchor,
+    menuTag: "model",
+    initialAgent: agent,
+    initialModel: conv ? (conv.runtimeModel ?? conv.model) : (draftPick().model || findExpert(expertId)?.model),
+    initialEffort: conv ? (conv.runtimeEffort ?? conv.effort) : (draftPick().effort || findExpert(expertId)?.effort),
+    initialFastModel: conv ? conv.fastModel : S.draftFastModel,
+    allowEngineSwitch: allowSwitch,
+    readOnlyTopic: false,
+    botContext: bot
+      ? { id: bot.id, name: bot.name, defaultEngine: bot.engine, canSetDefault: bot.owner === S.user?.id }
+      : null,
+    matchesContext: () => S.current === key && (!!key || (S.draftExpert === expertId && S.draftAgent === agent)),
+    loadInitial: async () => {
+      if (conv) {
+        const data = catalog ?? (await api(`/api/conversations/${encodeURIComponent(key)}/models`));
+        return {
+          ...data,
+          configuredEffort: [findExpert(conv.expert?.id ?? conv.agent)?.effort, catalogDefaults.get(conv.agent)?.effort],
+        };
+      }
+      const models = await agentCatalog(agent);
+      const expert = findExpert(expertId);
+      return {
+        models,
+        current: draftPick().model || expert?.model || catalogDefaults.get(agent)?.model,
+        currentEffort: draftPick().effort || expert?.effort,
+        fastModel: S.draftFastModel,
+        effortSupported: S.agents.find((a) => a.id === agent)?.capabilities?.effort ?? true,
+        configuredEffort: [expert?.effort, catalogDefaults.get(agent)?.effort],
+      };
+    },
+    onSameEngineSave: async (kind, value) => {
+      if (conv) {
+        const res = await doAction(kind, value, {}, { quiet: true });
+        if (!res) return null;
+        return {
+          model: res.info.runtimeModel ?? res.info.model,
+          effort: res.info.runtimeEffort ?? res.info.effort,
+          fastModel: res.info.fastModel,
+        };
+      }
+      const pick = draftPick();
+      if (kind === "fastModel") {
+        S.draftFastModel = value || null;
+      } else {
+        if (kind === "model") {
+          if (S.draftFastModel !== value) S.draftFastModel = null;
+          const supported = catalogLoaded.get(agent)?.find((m) => m.id === value)?.efforts;
+          if (pick.effort && !supported?.includes(pick.effort)) delete pick.effort;
+        }
+        pick[kind] = value;
+        saveDraftPick();
+      }
+      renderContext();
+      return { model: pick.model, effort: pick.effort, fastModel: S.draftFastModel };
+    },
+    onSwitchEngine: async ({ agent: nextAgent, model, effort, setAsBotDefault }) => {
+      try {
+        const res = await api(`/api/conversations/${encodeURIComponent(key)}/engine`, {
+          method: "POST",
+          body: {
+            agent: nextAgent,
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
+            ...(setAsBotDefault ? { setAsBotDefault: true } : {}),
+          },
+        });
+        if (res.info) {
+          S.convs.set(key, res.info);
+          if (res.defaultUpdated && bot) bot.engine = nextAgent;
+          renderContext();
+          renderTopbar();
+        }
+        return {
+          model: res.info?.runtimeModel ?? res.info?.model ?? model,
+          effort: res.info?.runtimeEffort ?? res.info?.effort,
+          fastModel: res.info?.fastModel,
+          deferred: res.deferred,
+          defaultUpdated: res.defaultUpdated,
+        };
+      } catch (err) {
+        toast(err.message || "切换引擎失败");
+        return null;
+      }
+    },
+  });
+}
+
+/** 群聊输入框：为当前目标 Bot（主线或指定话题）一屏切换引擎、模型与思考程度 */
+export async function openChannelModelPicker({ anchor, channelId, bot, topicId, readOnlyTopic, matchesContext, onUpdated }) {
+  const topicCfg = topicId ? bot.topicEngines?.[topicId] : null;
+  let activeAgent = topicCfg?.agent || bot.agent || "claude";
+  const activeModel = topicCfg ? topicCfg.model : bot.model;
+  const activeEffort = topicCfg ? topicCfg.effort : bot.effort;
+  const activeFastModel = topicCfg ? topicCfg.fastModel : bot.fastModel;
+
+  return openEngineModelPicker({
+    anchor,
+    menuTag: "ch-model",
+    initialAgent: activeAgent,
+    initialModel: activeModel,
+    initialEffort: activeEffort,
+    initialFastModel: activeFastModel,
+    allowEngineSwitch: true,
+    readOnlyTopic: !!readOnlyTopic,
+    botContext: bot.canSetDefault
+      ? { id: bot.botId, name: bot.name, defaultEngine: bot.expertId || bot.agent, canSetDefault: true }
+      : null,
+    matchesContext,
+    loadInitial: async () => {
+      const models = await agentCatalog(activeAgent).catch(() => catalogLoaded.get(activeAgent) ?? []);
+      return {
+        models,
+        current: activeModel || catalogDefaults.get(activeAgent)?.model,
+        currentEffort: activeEffort || catalogDefaults.get(activeAgent)?.effort,
+        fastModel: activeFastModel,
+        effortSupported: S.agents.find((a) => a.id === activeAgent)?.capabilities?.effort ?? true,
+        configuredEffort: [catalogDefaults.get(activeAgent)?.effort],
+      };
+    },
+    onSameEngineSave: async (kind, value) => {
+      try {
+        const res = await api(`/api/channels/${encodeURIComponent(channelId)}/bots/${encodeURIComponent(bot.botId)}/engine`, {
+          method: "POST",
+          body: {
+            agent: activeAgent,
+            ...(kind === "model" ? { model: value } : {}),
+            ...(kind === "effort" ? { effort: value } : {}),
+            ...(kind === "fastModel" ? { fastModel: value } : {}),
+            ...(topicId ? { topicId } : {}),
+          },
+        });
+        onUpdated?.(res);
+        return {
+          model: res.info?.runtimeModel ?? res.info?.model,
+          effort: res.info?.runtimeEffort ?? res.info?.effort,
+          fastModel: res.info?.fastModel,
+        };
+      } catch (err) {
+        toast(err.message || "更新模型失败");
+        return null;
+      }
+    },
+    onSwitchEngine: async ({ agent: nextAgent, model, effort, setAsBotDefault }) => {
+      try {
+        const res = await api(`/api/channels/${encodeURIComponent(channelId)}/bots/${encodeURIComponent(bot.botId)}/engine`, {
+          method: "POST",
+          body: {
+            agent: nextAgent,
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
+            ...(topicId ? { topicId } : {}),
+            ...(setAsBotDefault ? { setAsBotDefault: true } : {}),
+          },
+        });
+        activeAgent = nextAgent;
+        onUpdated?.(res);
+        return {
+          model: res.info?.runtimeModel ?? res.info?.model ?? model,
+          effort: res.info?.runtimeEffort ?? res.info?.effort,
+          fastModel: res.info?.fastModel,
+          deferred: res.deferred,
+          defaultUpdated: res.defaultUpdated,
+        };
+      } catch (err) {
+        toast(err.message || "切换引擎失败");
+        return null;
+      }
+    },
+  });
 }
 
 /** 拖动时按连续坐标绘制，释放时吸附到最近档位并保存。 */

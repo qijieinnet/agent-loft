@@ -10,8 +10,13 @@ import {
   canAccessBotChannel,
   canManageBotChannel,
   channelMemoryScope,
+  channelUserIds,
   createChannelTopic,
+  engineSupportsReadOnlyTopic,
+  ensureChannelBotConversation,
+  getChannelBot,
   listChannelTopics,
+  requireChannelTopic,
   updateChannelTopic,
   deleteChannelTopic,
   markChannelTopicRead,
@@ -82,7 +87,7 @@ import {
   sendChannelMessage,
   stopChannelRuns,
 } from "../../core/bot-channel-orchestrator.js";
-import { botUnavailableReason, getBot, listBotsForUser } from "../../core/bots.js";
+import { botUnavailableReason, getBot, listBotsForUser, setBotDefaultEngine } from "../../core/bots.js";
 import { listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { config } from "../../core/config.js";
 import { hub } from "../../core/hub.js";
@@ -109,12 +114,31 @@ function resolveChannelUploads(channelId: string, ids: unknown): SavedAttachment
   return entries.map((e) => e!.attachment);
 }
 
-function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: readonly string[]) {
+function buildChannelBotItem(
+  channel: BotChannel,
+  cb: BotChannelBot,
+  enabled: readonly string[],
+  topics: readonly { id: string }[] = [],
+  viewerUserId?: string,
+) {
   const bot = getBot(cb.botId);
   const convInfo = hub.info(cb.convKey);
   const expert = convInfo?.expert;
   const model = convInfo?.runtimeModel || convInfo?.model;
   const effort = convInfo?.runtimeEffort || convInfo?.effort;
+  const topicEngines: Record<string, { agent: string; model?: string; effort?: string; fastModel?: string }> = {};
+  for (const t of topics) {
+    const tInfo = hub.info(topicConvKey(cb.convKey, t.id));
+    if (!tInfo) continue;
+    const tModel = tInfo.runtimeModel || tInfo.model;
+    const tEffort = tInfo.runtimeEffort || tInfo.effort;
+    topicEngines[t.id] = {
+      agent: tInfo.agent,
+      ...(tModel ? { model: tModel } : {}),
+      ...(tEffort ? { effort: tEffort } : {}),
+      ...(tInfo.fastModel ? { fastModel: tInfo.fastModel } : {}),
+    };
+  }
   return {
     botId: cb.botId,
     name: bot?.name ?? "（已删除的 Bot）",
@@ -125,6 +149,9 @@ function buildChannelBotItem(channel: BotChannel, cb: BotChannelBot, enabled: re
     ...(convInfo?.agent ? { agent: convInfo.agent } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(convInfo?.fastModel ? { fastModel: convInfo.fastModel } : {}),
+    ...(Object.keys(topicEngines).length ? { topicEngines } : {}),
+    ...(viewerUserId && bot ? { canSetDefault: bot.owner === viewerUserId } : {}),
     ...(convInfo?.usage ? { usage: convInfo.usage } : {}),
     ...(convInfo?.context ? { context: convInfo.context } : {}),
     expert,
@@ -196,7 +223,7 @@ export function buildChannelSummary(
   const unread = topics.reduce((n, t) => n + t.unreadCount, mainState.unreadCount);
   const latestMsgs = listChannelMessages(channel.id, { limit: 1 });
   const lastMsg = latestMsgs[0];
-  const botItems = bots.map((cb) => buildChannelBotItem(channel, cb, enabled));
+  const botItems = bots.map((cb) => buildChannelBotItem(channel, cb, enabled, topics, userId));
   const usage = mergeChannelUsage(botItems);
   return {
     id: channel.id,
@@ -682,6 +709,74 @@ export async function handleBotChannelsApi(
     } catch (err) {
       mapErr(err);
     }
+    return;
+  }
+
+  const botEngineMatch = /^bots\/([^/]+)\/engine$/.exec(sub);
+  if (botEngineMatch && method === "POST") {
+    if (!canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    const body = await readJsonBody<{
+      agent?: string;
+      model?: string;
+      effort?: string;
+      fastModel?: string;
+      topicId?: string | null;
+      setAsBotDefault?: boolean;
+    }>(req);
+    const botId = decodeURIComponent(botEngineMatch[1]!);
+    const channel = getBotChannel(channelId);
+    if (!channel || channel.archivedAt) throw new HttpError(404, "群组不存在");
+    const member = getChannelBot(channelId, botId);
+    if (!member) throw new HttpError(404, "该 Bot 不在此群组中");
+    const bot = getBot(botId);
+    if (!bot || bot.archivedAt) throw new HttpError(404, "Bot 不存在或已归档");
+    const targetAgent = typeof body.agent === "string" ? body.agent.trim() : "";
+    if (!targetAgent) throw new HttpError(400, "请指定要切换的引擎");
+    const topicId = typeof body.topicId === "string" && body.topicId.trim() ? body.topicId.trim() : undefined;
+    if (topicId) {
+      let topic;
+      try {
+        topic = requireChannelTopic(user.id, channelId, topicId);
+      } catch (err) {
+        mapErr(err);
+      }
+      if ((topic.mode === "read" || topic.mode === "ask") && !engineSupportsReadOnlyTopic(targetAgent)) {
+        throw new HttpError(400, "所选引擎暂不支持只读或问答话题");
+      }
+    }
+    const convKey = ensureChannelBotConversation(channel, bot, topicId);
+    const switched = await hub
+      .switchEngine(convKey, {
+        agent: targetAgent,
+        ...(body.model !== undefined ? { model: String(body.model) } : {}),
+        ...(body.effort !== undefined ? { effort: String(body.effort) } : {}),
+        ...(body.fastModel !== undefined ? { fastModel: String(body.fastModel) } : {}),
+        actorId: user.id,
+      })
+      .catch((err: Error) => {
+        throw new HttpError(400, err.message);
+      });
+    let defaultUpdated = false;
+    if (body.setAsBotDefault) {
+      if (bot.owner !== user.id) throw new HttpError(403, "只有 Bot 所有者可以修改默认引擎");
+      try {
+        setBotDefaultEngine(
+          user.id,
+          botId,
+          targetAgent,
+          hub.enabledAgents().map((d) => d.id),
+        );
+        defaultUpdated = true;
+      } catch (err) {
+        mapErr(err);
+      }
+    }
+    botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
+    sendJson(res, 200, {
+      ...switched,
+      defaultUpdated,
+      ...buildChannelDetail(user, channelId, topicId),
+    });
     return;
   }
 

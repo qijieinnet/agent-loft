@@ -21,9 +21,10 @@ import {
 import { linkedUser } from "./feishu-links.js";
 import { conflictKey, resourceKey } from "./channel-resources.js";
 import {
-  advanceChannelBotCursor,
+  advanceChannelBotEngineCursor,
   channelContextVisible,
   ensureChannelBotConversation,
+  getChannelBotEngineCursor,
   questionTopic,
   readOnlyTopic,
   topicConvKey,
@@ -531,21 +532,31 @@ export function buildChannelTurnPrompt(params: {
   senderLabel: string;
   isLeadRouting: boolean;
   extraGuidance?: string;
+  topicId?: string;
+  engine?: string;
 }): string {
   const { channel, cb, triggerMsg, upToSeq, directInstruction, senderLabel, isLeadRouting, extraGuidance } = params;
   const parts: string[] = [];
 
-  // 如果群组做过上下文压缩且该 Bot 还没看到新版摘要，注入精简摘要
-  const topicId = triggerMsg?.topicId;
-  if (!topicId && channel.summaryVersion > cb.summaryVersion && channel.summaryText.trim()) {
+  const topicId = params.topicId ?? triggerMsg?.topicId;
+  const targetConvKey = topicId ? topicConvKey(cb.convKey, topicId) : cb.convKey;
+  const activeEngine =
+    params.engine ??
+    getConversation(targetConvKey)?.agent ??
+    getConversation(cb.convKey)?.agent ??
+    getBot(cb.botId)?.engine ??
+    "claude";
+  const engineCursor = getChannelBotEngineCursor(channel.id, cb.botId, activeEngine, topicId ?? "");
+
+  // 如果群组做过上下文压缩且该 Bot 当前引擎还没看到新版摘要，注入精简摘要
+  if (!topicId && channel.summaryVersion > engineCursor.summaryVersion && channel.summaryText.trim()) {
     parts.push(`<channel-summary version="${channel.summaryVersion}" through_seq="${channel.summaryThroughSeq}">\n${channel.summaryText.trim()}\n</channel-summary>`);
   }
 
-  // 拉取自上次 through_seq 之后（且在 reset_seq 之后）的群组增量消息（排除当前触发消息自身）
+  // 拉取自当前引擎槽位上次 through_seq 之后（且在 reset_seq 之后）的群组增量消息（排除当前触发消息自身）
   const recent = listChannelContext(channel.id, { topicId, beforeSeq: upToSeq + 1, limit: DELTA_MAX_MESSAGES });
-  const cursor = topicId ? recent.findLast(m => m.topicId === topicId && m.authorKind === "bot"
-    && m.authorId === cb.botId && m.status === "completed")?.seq : cb.throughSeq;
-  const sinceSeq = Math.max(cursor ?? 0, topicId ? 0 : channel.resetSeq);
+  const cursor = engineCursor.throughSeq;
+  const sinceSeq = Math.max(cursor, topicId ? 0 : channel.resetSeq);
   const deltaMsgs = recent.filter(
     (m) => m.seq > sinceSeq && m.seq <= upToSeq && m.id !== triggerMsg?.id && m.text.trim().length > 0,
   );
@@ -726,6 +737,9 @@ async function dispatchToChannelBot(params: {
     const finalPrompt = buildPrompt ? buildPrompt() : (promptText ?? "");
 
     // 创建流式占位消息，用户立即可见哪位 Bot 正在思考/干活
+    const convInfoAtLaunch = hub.info(cb.convKey);
+    const activeEngine = convInfoAtLaunch?.agent ?? getConversation(cb.convKey)?.agent ?? latestBot.engine ?? "claude";
+    const activeModel = convInfoAtLaunch?.runtimeModel || convInfoAtLaunch?.model;
     const placeholder = resume
       ? updateChannelMessage(resume.messageId, { status: "streaming", text: "", introLength: 0, steps: [] })
       : appendChannelMessage({
@@ -740,6 +754,8 @@ async function dispatchToChannelBot(params: {
       topicId,
       status: "streaming",
       steps: [],
+      engine: activeEngine,
+      ...(activeModel ? { model: activeModel } : {}),
     });
     if (!placeholder) throw new Error("原任务消息已被删除");
     startedMessageId = placeholder.id;
@@ -774,8 +790,8 @@ async function dispatchToChannelBot(params: {
 
     if (task) updateChannelTask(task.id, { ownerBotId: latestBot.id, state: "running" });
 
-    // 推进该 Bot 的阅读游标
-    if (!topicId) advanceChannelBotCursor(latestChannel.id, latestBot.id, placeholder.seq, latestChannel.summaryVersion);
+    // 按当前执行引擎推进阅读游标（主线与子话题均按引擎独立记录，切引擎后可精确增量同步）
+    advanceChannelBotEngineCursor(latestChannel.id, latestBot.id, activeEngine, placeholder.seq, latestChannel.summaryVersion, topicId ?? "");
 
     try {
       const launchDir = getConversation(cb.convKey)?.cwd;
@@ -955,7 +971,9 @@ function finalizeRun(
 
   if (updated) {
     lastCompletedMsgByConv.set(convKey, updated.id);
-    if (!run.topicId) advanceChannelBotCursor(run.channelId, run.botId, updated.seq);
+    const doneEngine = updated.engine ?? getConversation(convKey)?.agent ?? getBot(run.botId)?.engine ?? "claude";
+    const chSummaryVer = getBotChannel(run.channelId)?.summaryVersion ?? 0;
+    advanceChannelBotEngineCursor(run.channelId, run.botId, doneEngine, updated.seq, chSummaryVer, run.topicId ?? "");
     if (outcome.ok && !run.delegated) notifyMirrors(run, updated);
   }
 

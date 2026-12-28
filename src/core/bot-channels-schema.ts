@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS bot_channel_bots (
 CREATE INDEX IF NOT EXISTS bot_channel_bots_bot ON bot_channel_bots (bot_id);
 CREATE INDEX IF NOT EXISTS bot_channel_bots_conv ON bot_channel_bots (conv_key);
 
+CREATE TABLE IF NOT EXISTS bot_channel_bot_engines (
+  channel_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL DEFAULT '',
+  engine TEXT NOT NULL,
+  through_seq INTEGER NOT NULL DEFAULT 0,
+  summary_version INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (channel_id, bot_id, topic_id, engine)
+);
+CREATE INDEX IF NOT EXISTS bot_channel_bot_engines_bot ON bot_channel_bot_engines (channel_id, bot_id);
+
 CREATE TABLE IF NOT EXISTS bot_channel_users (
   channel_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
@@ -99,6 +111,8 @@ CREATE TABLE IF NOT EXISTS bot_channel_messages (
   steps_json TEXT NOT NULL DEFAULT '[]',
   footer TEXT,
   changes_json TEXT,
+  engine TEXT,
+  model TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

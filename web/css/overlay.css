@@ -500,7 +500,7 @@ button.list-item:hover {
 
 /* 输入框的强度滑杆与模型列表共用一个锚点。 */
 .model-pop {
-  width: 256px;
+  width: min(292px, calc(100vw - 24px));
   min-width: 0;
   padding: 0;
   border-radius: 16px;
@@ -508,6 +508,122 @@ button.list-item:hover {
   box-shadow: 0 6px 18px color-mix(in srgb, var(--fg) 9%, transparent);
   transform-origin: bottom right;
   animation: picker-open 140ms ease-out;
+}
+
+.picker-providers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 5px;
+  margin-bottom: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+}
+.picker-providers::-webkit-scrollbar { display: none; }
+
+.model-pop[data-view="effort"] .picker-providers {
+  margin: -6px -12px 6px;
+  padding: 7px 8px 6px;
+}
+
+.model-pop .picker-provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-soft);
+  background: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.model-pop .picker-provider:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.model-pop .picker-provider.is-selected {
+  background: var(--fg);
+  color: var(--bg);
+}
+.model-pop .picker-provider:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.picker-provider-icon,
+.picker-inline-agent {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.picker-provider-icon svg,
+.picker-provider-icon img,
+.picker-inline-agent svg,
+.picker-inline-agent img {
+  width: 13px;
+  height: 13px;
+}
+.picker-lock {
+  display: inline-flex;
+  width: 11px;
+  height: 11px;
+  opacity: 0.7;
+}
+.picker-lock svg { width: 11px; height: 11px; }
+
+.model-pop .picker-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-pop .picker-default-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+  border-radius: 0 0 10px 10px;
+  font-size: 12px;
+  color: var(--fg-soft);
+  text-align: left;
+}
+.model-pop .picker-default-toggle:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+.picker-default-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  flex-shrink: 0;
+  position: relative;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.picker-default-toggle[aria-checked="true"] .picker-default-dot {
+  border-color: var(--fg);
+  background: var(--fg);
+}
+.picker-default-toggle[aria-checked="true"] .picker-default-dot::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--bg);
+}
+.picker-default-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .model-pop[data-view="effort"] {
@@ -647,9 +763,61 @@ button.list-item:hover {
 .effort-slider.dragging { cursor: grabbing; }
 .effort-slider.dragging :is(.effort-handle, .effort-fill) { transition: none; }
 
-.model-pop[data-view="models"] { padding: 5px; }
+.model-pop[data-view="models"],
+.model-pop[data-view="unified"] {
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+}
 .model-pop .pop-head { padding: 3px 7px; font-weight: 500; }
-.picker-options { min-height: 0; max-height: 300px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.picker-options { min-height: 0; max-height: 210px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+
+.picker-effort-section {
+  margin-top: 4px;
+  padding: 8px 7px 3px;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+}
+.picker-effort-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.picker-effort-left,
+.picker-effort-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.picker-effort-title {
+  font-size: 12px;
+  color: var(--fg-soft);
+}
+.effort-inline-value {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.model-pop .picker-icon-inline {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  padding: 0;
+  color: var(--fg-faint);
+}
+.model-pop .picker-icon-inline:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.model-pop .picker-icon-inline:disabled {
+  opacity: 0.35;
+}
+.picker-icon-inline svg { width: 14px; height: 14px; }
+.model-pop .picker-fast-inline[aria-checked="true"] { color: var(--fg); }
+.picker-fast-inline[aria-checked="true"] svg { fill: currentColor; }
 .model-pop .picker-option { width: 100%; padding: 4px 7px; min-height: 29px; line-height: 20px; justify-content: space-between; }
 .picker-option svg { width: 15px; height: 15px; }
 .model-pop :is(button, [role="slider"]):focus-visible,

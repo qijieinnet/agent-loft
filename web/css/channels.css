@@ -285,6 +285,48 @@
   gap: 6px;
   min-width: 0;
   margin-bottom: 1px;
+  flex-wrap: wrap;
+}
+
+.ch-ai-engine,
+.msg-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1;
+  color: var(--fg-soft);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+.msg-engine-badge {
+  align-self: flex-start;
+  width: fit-content;
+  margin-bottom: 6px;
+}
+.ch-ai-engine > span:last-child,
+.msg-engine-badge > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ch-ai-engine-icon,
+.msg-engine-icon {
+  display: inline-flex;
+  align-items: center;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.ch-ai-engine-icon svg,
+.ch-ai-engine-icon img,
+.msg-engine-icon svg,
+.msg-engine-icon img {
+  width: 12px;
+  height: 12px;
 }
 .ch-ai-head .bot-avatar {
   width: 20px;

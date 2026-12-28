@@ -121,7 +121,7 @@ import {
   weixinBotChoices,
   weixinExpertChoices,
 } from "../weixin/conversation.js";
-import { botUnavailableReason, canAccessBotConv, ensureDefaultConvKeyForMember, getBotForUser } from "../../core/bots.js";
+import { botUnavailableReason, canAccessBotConv, ensureDefaultConvKeyForMember, getBotForUser, setBotDefaultEngine } from "../../core/bots.js";
 import { cancelWeixinLogin, startWeixinLogin, submitWeixinVerifyCode, weixinLoginStatus } from "../weixin/login.js";
 import { fromThisMachine, isLoopbackHost, lanAddresses, listening, rebind } from "./listen.js";
 import { beginRegistration, initRegistration, pollRegistration, qrSvg } from "../feishu/register.js";
@@ -1770,6 +1770,42 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       sendJson(res, 200, await hub.models(key));
       return;
     }
+    if (sub === "engine" && method === "POST") {
+      const body = await readJsonBody<{ agent?: string; model?: string; effort?: string; setAsBotDefault?: boolean }>(req);
+      const targetAgent = typeof body.agent === "string" ? body.agent.trim() : "";
+      if (!targetAgent) throw new HttpError(400, "请指定要切换的引擎");
+      const result = await hub
+        .switchEngine(key, {
+          agent: targetAgent,
+          ...(body.model !== undefined ? { model: String(body.model) } : {}),
+          ...(body.effort !== undefined ? { effort: String(body.effort) } : {}),
+          actorId: user.id,
+        })
+        .catch((err: Error) => {
+          throw new HttpError(400, err.message);
+        });
+      let defaultUpdated = false;
+      if (body.setAsBotDefault && conv.botId) {
+        const bot = getBot(conv.botId);
+        if (!bot || bot.owner !== user.id) throw new HttpError(403, "只有 Bot 所有者可以修改默认引擎");
+        try {
+          setBotDefaultEngine(
+            user.id,
+            conv.botId,
+            targetAgent,
+            hub.enabledAgents().map((d) => d.id),
+          );
+          defaultUpdated = true;
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : String(err));
+        }
+      }
+      sendJson(res, 200, {
+        ...result,
+        defaultUpdated,
+      });
+      return;
+    }
     if (sub === "status" && method === "GET") {
       sendJson(res, 200, { text: await hub.status(key), runtime: await hub.runtime(key) });
       return;
@@ -2204,6 +2240,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }),
     );
     sendJson(res, 200, { quotas: results.filter(Boolean), at: Date.now() });
+    return;
+  }
+  if (p === "/api/agents/catalog" && method === "GET") {
+    const agents = await hub.agentCatalogs(user.id);
+    sendJson(res, 200, { agents });
     return;
   }
   {

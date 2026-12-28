@@ -13,7 +13,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { accountBoundEngine, config, onConfigChange, resolveWorkspacePath } from "./config.js";
 import { attachFooters, copyFooters, formatDuration, recordFooter, setFooterChanges } from "./footers.js";
-import { buildHandoffContext, handoffMessage, readHandoffGit, type UnfinishedTurn } from "./handoff.js";
+import { buildHandoffContext, buildInPlaceHandoffContext, handoffMessage, isRecoverableSessionError, readHandoffGit, type UnfinishedTurn } from "./handoff.js";
+import {
+  appendConvMessage,
+  clearConvMessages,
+  copyConvMessages,
+  deleteConvMessage,
+  hasConvMessages,
+  latestConvSeq,
+  listConvMessages,
+  listConvMessagesAfter,
+  seedConvMessagesIfEmpty,
+  truncateConvMessagesBefore,
+  updateConvMessageAnchor,
+  updateConvMessageChanges,
+} from "./conv-messages.js";
 import { beginTurnSnapshot, finishTurnSnapshot } from "./turn-changes.js";
 import { removeHistoryRecord, replaceConversationRecords } from "./chat-history.js";
 import { recordUsage, usageOf, type UsageTotals } from "./usage.js";
@@ -80,7 +94,7 @@ import { clearTurnNoUpdate, consumeTurnNoUpdate, isSilentReply } from "./task-pr
 import { findTask, listTasks, taskEvents } from "./tasks.js";
 import { patchWeixinAccount } from "./weixin-accounts.js";
 import { botEvents, botPromptBlock, effectiveBotToolsForUser, getBot } from "./bots.js";
-import { botChannelEvents, channelPromptBlock, getBotChannel, getChannelUser, isMultiActorChannel, questionTopic, readOnlyTopic } from "./bot-channels.js";
+import { botChannelEvents, channelPromptBlock, getBotChannel, getChannelUser, isMultiActorChannel, listChannelContext, questionTopic, readOnlyTopic, resetChannelBotEngineCursor } from "./bot-channels.js";
 import { getDelegationGrant } from "./bot-delegation.js";
 
 // ---------- 事件 ----------
@@ -122,7 +136,7 @@ export type ConvEvent =
    * task：这一轮是定时任务发起的；silent：任务让 agent 自己判断要不要提醒，它判断这次不用 ——
    * 推送、飞书都不发，网页上折叠显示
    */
-  | { type: "result"; text: string; footer: string; at: number; anchor?: string; task?: { id: string; title: string }; silent?: true; origin?: Origin }
+  | { type: "result"; text: string; footer: string; at: number; anchor?: string; agent?: string; model?: string; effort?: string; task?: { id: string; title: string }; silent?: true; origin?: Origin }
   | { type: "error"; message: string; origin?: Origin }
   | { type: "notice"; text: string; interrupted?: true }
   | { type: "state"; busy: boolean }
@@ -351,7 +365,23 @@ class Hub extends EventEmitter<{
    * 已经交给 agent 会话、还没出结果的消息，和 inflight、turnTags 一一对应：第一条在跑，后面的在排队。
    * 用来告诉页面哪条消息轮到了 / 被丢了，以及「打断并发送」时把哪条挪到前面
    */
-  private turnFifo = new Map<string, { id: string; input: UserInput; queued: boolean; origin?: Origin; interrupted?: boolean; started?: boolean }[]>();
+  private turnFifo = new Map<
+    string,
+    {
+      id: string;
+      input: UserInput;
+      rawInput?: UserInput;
+      queued: boolean;
+      origin?: Origin;
+      interrupted?: boolean;
+      started?: boolean;
+      agent?: string;
+      model?: string;
+      effort?: string;
+      convMsgId?: string;
+      healed?: boolean;
+    }[]
+  >();
   /** 每条会话当前运行轮次的中断信号：stop / drop / jump 时立即触发，取消排队中的桌面互斥锁与在途工具调用 */
   private turnAborts = new Map<string, AbortController>();
   private pendingInputs = new Map<string, Map<string, { input: UserInput; cancelled: boolean }>>();
@@ -883,7 +913,7 @@ class Hub extends EventEmitter<{
     // 撤回共享后，即使上一轮还在运行，也不能把新输入交给缓存着的会话。
     if (!canUseExpert(memoryOwnerOf(conv), conv.expert ?? conv.agent)) throw new Error("这条对话用的专家或 Agent 已删除、取消共享或未获授权。新开一个对话，换个专家吧。");
     const bot = conv.botId ? getBot(conv.botId) : undefined;
-    if (bot?.engine && !canUseExpert(bot.owner, bot.engine)) throw new Error("Bot 所有者已无权使用绑定的引擎");
+    if (bot?.engine && conv.agent === bot.engine && !canUseExpert(bot.owner, bot.engine)) throw new Error("Bot 所有者已无权使用绑定的引擎");
     const readOnly = readOnlyTopic(key);
     const taskOwner = readOnly ? undefined : memoryOwnerOf(conv);
     const multiActor = conv.botRole === "channel" && (!conv.botChannelId || isMultiActorChannel(conv.botChannelId));
@@ -999,6 +1029,8 @@ class Hub extends EventEmitter<{
         onUserAnchor: (input, anchor) => {
           // 临时会话里的消息：跑完它就不是当前会话了，不能从这里回退
           if (!alive() || !input.id || this.isolatedRuns.has(key)) return;
+          const current = getConversation(key);
+          if (current && this.persistsConvMessages(current)) updateConvMessageAnchor(key, input.id, anchor);
           this.emitEvent(key, { type: "user_anchor", id: input.id, anchor });
         },
         onStatus: (text) => {
@@ -1049,28 +1081,55 @@ class Hub extends EventEmitter<{
           if (result.tokens !== undefined) parts.push(`${result.tokens} tokens`);
           const footer = parts.join("　");
           const tag = this.takeTurnTag(key);
-          const origin = this.turnFifo.get(key)?.[0]?.origin;
+          const active = this.turnFifo.get(key)?.[0];
+          const origin = active?.origin;
           const conv = getConversation(key);
           const noUpdate = consumeTurnNoUpdate(key);
           const silent = (!!tag?.smart && (!!noUpdate || isSilentReply(result.text))) || (conv?.botRole === "analysis" && !!noUpdate);
           const finalText = !result.text.trim() && noUpdate?.summary ? noUpdate.summary : result.text;
           const at = Math.max(Date.now(), (conv?.resultAt ?? 0) + 1);
+          const rt = conv ? this.displayRuntime({ key, agent }, agentBinding(conv, agent)) : {};
+          const usedModel = active?.model ?? rt.model;
+          const usedEffort = active?.effort ?? rt.effort;
+          const sid = holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined);
+          let assistantConvMsgId: string | undefined;
+          if (conv && this.persistsConvMessages(conv) && !tag?.isolated && !silent) {
+            const extras = this.collectTurnExtras(key);
+            const row = appendConvMessage(key, {
+              role: "assistant",
+              agent,
+              ...(usedModel ? { model: usedModel } : {}),
+              ...(usedEffort ? { effort: usedEffort } : {}),
+              text: finalText,
+              ...(extras.steps ? { steps: extras.steps } : {}),
+              ...(extras.todos ? { todos: extras.todos } : {}),
+              footer,
+              ...(sid ? { sessionId: sid } : {}),
+              ...(result.anchor ? { anchor: result.anchor } : {}),
+              ts: at,
+            });
+            assistantConvMsgId = row.id;
+            updateAgentBinding(key, agent, { syncedSeq: row.seq, pendingHandoff: undefined });
+          }
           if (!silent) updateConversation(key, { resultAt: at });
           this.emitEvent(key, {
             type: "result",
             text: finalText,
             footer,
             at,
+            agent,
+            ...(usedModel ? { model: usedModel } : {}),
+            ...(usedEffort ? { effort: usedEffort } : {}),
             ...(result.anchor && !tag?.isolated ? { anchor: result.anchor } : {}),
             ...(tag ? { task: { id: tag.taskId, title: tag.title } } : {}),
             ...(silent ? { silent: true as const } : {}),
             ...(origin ? { origin } : {}),
           });
           if (tag) this.emit("task", { ...tag, key, status: silent ? "silent" : "notified", text: finalText });
-          const footerId = recordFooter(holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined), finalText, footer);
+          const footerId = recordFooter(sid, finalText, footer);
           this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
           this.finishTurn(key);
-          this.reportTurnChanges(key, at, footerId, origin?.channelReplyId);
+          this.reportTurnChanges(key, at, footerId, origin?.channelReplyId, assistantConvMsgId);
           this.refreshRuntimeOnce(key, liveId);
           this.syncTitle(key, agent);
           this.dropIfStale(key);
@@ -1079,6 +1138,28 @@ class Hub extends EventEmitter<{
           if (!alive()) return;
           clearTurnNoUpdate(key);
           const diagnosis = driver.diagnose(err);
+          const active = this.turnFifo.get(key)?.[0];
+          const stopped = active ? active.interrupted : this.recentlyStopped(key);
+          const tag = this.takeTurnTag(key);
+          const latestConv = getConversation(key);
+          const currentSid = latestConv ? agentBinding(latestConv, agent).sessionId : undefined;
+          // 换账号 / 原生 session 过期失效：自动清掉旧 sessionId，从宿主时间线打包上下文静默重试一次
+          if (
+            !stopped &&
+            active &&
+            !active.healed &&
+            !tag?.isolated &&
+            latestConv &&
+            currentSid &&
+            isRecoverableSessionError(err, diagnosis.kind)
+          ) {
+            console.warn(`[${agent}] ${key} 原生会话 ${currentSid} 不可恢复，触发自动重建接力:`, err instanceof Error ? err.message : err);
+            interactions.cancelAll(key, "会话重建中", latestConv.botRole === "channel");
+            this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
+            this.finishTurn(key);
+            void this.recoverSessionTurn(key, agent, active, tag);
+            return;
+          }
           if (!this.announced.has(diagnosis.kind)) {
             this.announced.add(diagnosis.kind);
             console.error(`[${agent}] ${diagnosis.consoleHint}`);
@@ -1086,9 +1167,6 @@ class Hub extends EventEmitter<{
           console.error(`[${agent}] ${key} 出错:`, err instanceof Error ? err.message : err);
           // 这一轮已经结束了，挂着的审批没人会再等它
           interactions.cancelAll(key, "本轮出错结束", conv.botRole === "channel");
-          const active = this.turnFifo.get(key)?.[0];
-          const stopped = active ? active.interrupted : this.recentlyStopped(key);
-          const tag = this.takeTurnTag(key);
           if (tag) {
             this.emit("task", { ...tag, key, status: stopped ? "interrupted" : "error", text: stopped ? "被停止了" : diagnosis.chatMessage });
           }
@@ -1136,7 +1214,11 @@ class Hub extends EventEmitter<{
           // 第一条是在跑的那一轮（它自己会报结果），丢的只会是后面排队的
           const fifo = this.turnFifo.get(key) ?? [];
           const k = Math.min(n, Math.max(0, fifo.length - 1));
-          for (const e of fifo.splice(fifo.length - k, k)) this.emitEvent(key, { type: "queue", id: e.id, state: "dropped" });
+          const current = getConversation(key);
+          for (const e of fifo.splice(fifo.length - k, k)) {
+            if (current && this.persistsConvMessages(current) && e.convMsgId) deleteConvMessage(key, e.convMsgId);
+            this.emitEvent(key, { type: "queue", id: e.id, state: "dropped" });
+          }
         },
         onSessionId: (sessionId) => {
           // 切走之后旧会话晚到的回调不该覆盖新绑定
@@ -1265,12 +1347,13 @@ class Hub extends EventEmitter<{
     await beginTurnSnapshot(key, conv.cwd, (root) => this.busyInRepo(key, root));
   }
 
-  private reportTurnChanges(key: string, at?: number, footerId?: number, channelReplyId?: string): void {
+  private reportTurnChanges(key: string, at?: number, footerId?: number, channelReplyId?: string, convMsgId?: string): void {
     const conv = getConversation(key);
     if (!conv || !this.tracksChanges(conv)) return;
     void finishTurnSnapshot(key, conv.cwd, (root) => this.busyInRepo(key, root)).then((changes) => {
       if (!changes) return;
       if (footerId !== undefined) setFooterChanges(footerId, changes);
+      if (convMsgId && this.persistsConvMessages(conv)) updateConvMessageChanges(key, convMsgId, changes);
       this.emitEvent(key, { type: "turn_changes", changes, ...(channelReplyId ? { channelReplyId } : {}), ...(at !== undefined ? { at } : {}) });
     });
   }
@@ -1582,7 +1665,15 @@ class Hub extends EventEmitter<{
           this.emitEvent(key, { type: "error", message: "工作目录或成员权限已改变，任务未执行，请重新发送。" });
           return;
         }
-        this.sendNow(key, task ? input : this.withTaskResults(key, input), task ?? null, { id: shown.id, queued: shown.queued, origin });
+        const baseInput = task ? input : this.withTaskResults(key, input);
+        const latestConvNow = getConversation(key);
+        if (latestConvNow && this.persistsConvMessages(latestConvNow) && !task?.isolated && !task?.fresh && !hasConvMessages(key)) {
+          await this.ensureConvMessagesSeeded(latestConvNow);
+        }
+        const dispatched = !task?.isolated && !task?.fresh ? await this.withInPlaceHandoff(key, baseInput) : baseInput;
+        if (waiting.cancelled) return;
+        if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
+        this.sendNow(key, dispatched, task ?? null, { id: shown.id, queued: shown.queued, origin, rawInput: input });
       } finally {
         pendingInputs.delete(shown.id);
         if (!pendingInputs.size) this.pendingInputs.delete(key);
@@ -1776,13 +1867,194 @@ class Hub extends EventEmitter<{
     return segments.filter((s): s is HistoryMessage[] => s !== null);
   }
 
+  /** 非群聊会话统一把展示历史落盘在 conv_messages，彻底与各家 CLI 本地目录解耦 */
+  private persistsConvMessages(conv: Conversation): boolean {
+    return conv.botRole !== "channel";
+  }
+
+  private collectTurnExtras(key: string): { steps?: string[]; todos?: TodoItem[] } {
+    const steps: string[] = [];
+    let todos: TodoItem[] | undefined;
+    for (const { ev } of this.liveTurn(key)) {
+      if (ev.type === "step") steps.push(ev.text);
+      else if (ev.type === "todos") todos = ev.todos;
+    }
+    return { ...(steps.length ? { steps } : {}), ...(todos?.length ? { todos } : {}) };
+  }
+
+  private async readDriverHistoryRaw(conv: Conversation): Promise<HistoryMessage[]> {
+    const { sessionId, pastSessions = [], parked } = agentBinding(conv);
+    const main = parked ? parked.sessionId : sessionId;
+    const others = parked && sessionId ? [...pastSessions, sessionId] : pastSessions;
+    if (!main && !others.length) return [];
+    const driver = this.drivers.get(conv.agent);
+    if (!driver) return [];
+    if (!main) return (await this.pastHistory(conv, others)).flat();
+    const [past, mainMessages] = await Promise.all([
+      this.pastHistory(conv, others),
+      driver.readHistory(main, conv.cwd).catch((err) => {
+        console.error(`[历史] 读取 ${conv.key} 失败:`, err);
+        return null;
+      }),
+    ]);
+    if (!mainMessages) return past.flat();
+    return mergeSessionHistory(past, attachFooters(main, mainMessages));
+  }
+
+  /** 老会话首次切引擎 / 读历史 / 自愈前按需一次性回填进 conv_messages */
+  private async ensureConvMessagesSeeded(conv: Conversation): Promise<number> {
+    if (!this.persistsConvMessages(conv)) return 0;
+    if (hasConvMessages(conv.key)) return latestConvSeq(conv.key);
+    const binding = agentBinding(conv);
+    if (!binding.sessionId && !binding.pastSessions?.length && !binding.parked?.sessionId) return 0;
+    const raw = await this.readDriverHistoryRaw(conv).catch(() => []);
+    if (!raw.length) return 0;
+    const seededSeq = seedConvMessagesIfEmpty(conv.key, conv.agent, raw, {
+      sessionId: binding.parked?.sessionId ?? binding.sessionId,
+      fallbackTs: conv.createdAt,
+    });
+    if (seededSeq > 0 && binding.sessionId && !(binding.syncedSeq && binding.syncedSeq >= seededSeq)) {
+      updateAgentBinding(conv.key, conv.agent, { syncedSeq: seededSeq });
+    }
+    return seededSeq;
+  }
+
+  /**
+   * 跨引擎原位接力：
+   * 仅当显式跨引擎切换过来（pendingHandoff === true）或时间线中在 syncedSeq 之后存在其他引擎产生的消息时触发，
+   * 避免同引擎续聊、/resume 或未回报 sessionId 的场景误注入上下文。
+   */
+  private async withInPlaceHandoff(key: string, input: UserInput): Promise<UserInput> {
+    const conv = getConversation(key);
+    if (!conv || !this.persistsConvMessages(conv)) return input;
+    const latest = latestConvSeq(key);
+    if (latest <= 0) return input;
+    const binding = agentBinding(conv);
+    const synced = binding.syncedSeq ?? 0;
+    const unsynced = listConvMessagesAfter(key, synced);
+    const hasCrossEngineDelta = unsynced.some((m) => m.agent && m.agent !== conv.agent);
+    if (!binding.pendingHandoff && !hasCrossEngineDelta) return input;
+    if (binding.sessionId && synced >= latest) {
+      if (binding.pendingHandoff) updateAgentBinding(key, conv.agent, { pendingHandoff: undefined });
+      return input;
+    }
+    const deltaOnly = !!binding.sessionId && synced > 0;
+    const history = deltaOnly ? unsynced : listConvMessages(key);
+    if (!history.length) return input;
+    const lastAssistant = history.findLast((m) => m.role === "assistant" && m.agent);
+    const git = await readHandoffGit(conv.cwd);
+    const lines = buildInPlaceHandoffContext({
+      ...(lastAssistant?.agent && lastAssistant.agent !== conv.agent ? { from: this.label(lastAssistant.agent) } : {}),
+      to: this.label(conv.agent),
+      history,
+      deltaOnly,
+      reason: "switch",
+      ...(git ? { git } : {}),
+    });
+    if (!lines.length) return input;
+    // 已经在本轮注入，清掉待交接标记避免排队消息重复注入
+    if (binding.pendingHandoff) updateAgentBinding(key, conv.agent, { pendingHandoff: undefined });
+    return { ...input, text: `${wrapContext(lines)}\n\n${input.text}` };
+  }
+
+  /** 原生会话因换账号/过期失效时：清旧 sessionId，从宿主时间线打包历史并静默重试一次 */
+  private async recoverSessionTurn(
+    key: string,
+    agent: string,
+    active: {
+      id: string;
+      input: UserInput;
+      rawInput?: UserInput;
+      origin?: Origin;
+      convMsgId?: string;
+    },
+    tag: TaskTurn | null,
+  ): Promise<void> {
+    try {
+      const conv = getConversation(key);
+      if (!conv || conv.agent !== agent) return;
+      const oldLive = this.live.get(key);
+      if (oldLive && oldLive.agent === agent) {
+        this.live.delete(key);
+        void oldLive.session.dispose().catch(() => {});
+      }
+      updateAgentBinding(key, agent, { sessionId: undefined, forkFrom: undefined, syncedSeq: undefined });
+      this.emitEvent(key, { type: "notice", text: "底层会话已失效或账号已变更，正在自动接续历史上下文…" });
+      let retryInput = active.rawInput ?? active.input;
+      if (this.persistsConvMessages(conv)) {
+        const exclude = active.convMsgId ? new Set([active.convMsgId]) : undefined;
+        const history = listConvMessagesAfter(key, 0, exclude);
+        if (history.length) {
+          const git = await readHandoffGit(conv.cwd);
+          const lines = buildInPlaceHandoffContext({
+            to: this.label(agent),
+            history,
+            deltaOnly: false,
+            reason: "recover",
+            ...(git ? { git } : {}),
+          });
+          if (lines.length) retryInput = { ...retryInput, text: `${wrapContext(lines)}\n\n${retryInput.text}` };
+        }
+      } else if (conv.botRole === "channel" && conv.botChannelId && conv.botId) {
+        const parts = key.split(":");
+        const topicId = parts.length >= 4 ? parts.slice(3).join(":") : "";
+        resetChannelBotEngineCursor(conv.botChannelId, conv.botId, agent, topicId);
+        const recent = listChannelContext(conv.botChannelId, { ...(topicId ? { topicId } : {}), limit: 30 });
+        const history: HistoryMessage[] = recent
+          .filter((m) => m.status === "completed" && m.text.trim())
+          .map((m) => ({
+            role: m.authorKind === "bot" ? ("assistant" as const) : ("user" as const),
+            text: `[${m.authorName}] ${m.text}`,
+            ...(m.engine ? { agent: m.engine } : {}),
+            ts: m.createdAt,
+          }));
+        if (history.length) {
+          const lines = buildInPlaceHandoffContext({
+            to: this.label(agent),
+            history,
+            deltaOnly: false,
+            reason: "recover",
+          });
+          if (lines.length) retryInput = { ...retryInput, text: `${wrapContext(lines)}\n\n${retryInput.text}` };
+        }
+      }
+      this.sendNow(key, retryInput, tag, {
+        id: active.id,
+        queued: false,
+        origin: active.origin,
+        rawInput: active.rawInput ?? active.input,
+        convMsgId: active.convMsgId,
+        skipConvRecord: true,
+        healed: true,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.emitEvent(key, { type: "error", message, ...(active.origin ? { origin: active.origin } : {}) });
+      if (tag) this.emit("task", { ...tag, key, status: "error", text: message });
+    }
+  }
+
   /** msg：页面上那条消息的编号和收到时是否排队（见 send 里的 shown） */
-  private sendNow(key: string, input: UserInput, tag: TaskTurn | null, msg: { id: string; queued: boolean; origin?: Origin }): void {
+  private sendNow(
+    key: string,
+    input: UserInput,
+    tag: TaskTurn | null,
+    msg: {
+      id: string;
+      queued: boolean;
+      origin?: Origin;
+      rawInput?: UserInput;
+      convMsgId?: string;
+      skipConvRecord?: boolean;
+      healed?: boolean;
+    },
+  ): void {
     const fail = (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       this.emitEvent(key, { type: "error", message, ...(msg.origin ? { origin: msg.origin } : {}) });
       if (tag) this.emit("task", { ...tag, key, status: "error", text: message });
     };
+    const conv = getConversation(key);
     let session: AgentSession;
     try {
       session = this.session(key);
@@ -1790,18 +2062,45 @@ class Hub extends EventEmitter<{
       fail(err);
       return;
     }
+    const rt = conv ? this.displayRuntime(conv, agentBinding(conv)) : {};
+    const raw = msg.rawInput ?? input;
+    let convMsgId = msg.convMsgId;
+    if (conv && this.persistsConvMessages(conv) && !tag?.isolated && !msg.skipConvRecord) {
+      const row = appendConvMessage(key, {
+        id: msg.id,
+        role: "user",
+        agent: conv.agent,
+        ...(rt.model ? { model: rt.model } : {}),
+        ...(rt.effort ? { effort: rt.effort } : {}),
+        text: stripContext(raw.text),
+        attachments: raw.attachments.map(attachmentInfo),
+      });
+      convMsgId = row.id;
+    }
     this.setInflight(key, (this.inflight.get(key) ?? 0) + 1);
     const tags = this.turnTags.get(key) ?? [];
     tags.push(tag);
     this.turnTags.set(key, tags);
     const fifo = this.turnFifo.get(key) ?? [];
-    fifo.push({ ...msg, input });
+    fifo.push({
+      id: msg.id,
+      input,
+      rawInput: raw,
+      queued: msg.queued,
+      origin: msg.origin,
+      agent: conv?.agent,
+      model: rt.model,
+      effort: rt.effort,
+      convMsgId,
+      healed: msg.healed,
+    });
     this.turnFifo.set(key, fifo);
     try {
       session.send(input);
     } catch (err) {
       tags.pop();
       fifo.pop();
+      if (conv && this.persistsConvMessages(conv) && convMsgId && !msg.skipConvRecord) deleteConvMessage(key, convMsgId);
       this.setInflight(key, (this.inflight.get(key) ?? 1) - 1);
       fail(err);
       return;
@@ -1864,7 +2163,12 @@ class Hub extends EventEmitter<{
     this.markSwitched(key, op.seq);
     const next = this.nextWeixinConversation(conv);
     this.clearFullPermission(next.key);
-    updateAgentBinding(next.key, next.agent, { sessionId: undefined, forkFrom: undefined, pastSessions: undefined, taskResults: undefined, model: model || undefined, effort: undefined, fastModel: undefined });
+    if (this.persistsConvMessages(next)) clearConvMessages(next.key);
+    const resetPerAgent = Object.fromEntries(
+      Object.entries(next.perAgent).map(([a, b]) => [a, { ...b, sessionId: undefined, forkFrom: undefined, syncedSeq: undefined }]),
+    );
+    updateConversation(next.key, { perAgent: resetPerAgent });
+    updateAgentBinding(next.key, next.agent, { sessionId: undefined, forkFrom: undefined, syncedSeq: undefined, pastSessions: undefined, taskResults: undefined, model: model || undefined, effort: undefined, fastModel: undefined });
     if (next.resultAt) updateConversation(next.key, { resultAt: undefined, resultReadAt: undefined });
     this.emitEvent(next.key, { type: "meta" });
     const runtime = await this.runtimeNow(next.key);
@@ -2339,6 +2643,7 @@ class Hub extends EventEmitter<{
     }
     this.buffers.set(key, (this.buffers.get(key) ?? []).filter(({ ev }) => !("id" in ev && ev.id === id && ["user", "queue", "user_anchor"].includes(ev.type))));
     const conv = getConversation(key);
+    if (conv && this.persistsConvMessages(conv)) deleteConvMessage(key, id);
     const owner = conv && memoryOwnerOf(conv);
     if (owner) removeHistoryRecord(owner, key, id);
     this.emitEvent(key, { type: "queue", id, state: "removed" });
@@ -2389,7 +2694,19 @@ class Hub extends EventEmitter<{
         await this.drop(key, "对话已回退");
         const sessionId = index > 0 && source && anchor ? await withTimeout(driver.rewindTo(source, conv.cwd, anchor), "回退会话") : undefined;
         this.markSwitched(key, op.seq);
-        updateAgentBinding(key, conv.agent, { sessionId, forkFrom: undefined });
+        if (this.persistsConvMessages(conv)) {
+          const remainingSeq = truncateConvMessagesBefore(key, { id: target.id, anchor });
+          const clamped = Object.fromEntries(
+            Object.entries(conv.perAgent).map(([a, b]) => [
+              a,
+              b.syncedSeq && b.syncedSeq > remainingSeq ? { ...b, syncedSeq: remainingSeq } : b,
+            ]),
+          );
+          updateConversation(key, { perAgent: clamped });
+          updateAgentBinding(key, conv.agent, { sessionId, forkFrom: undefined, syncedSeq: remainingSeq });
+        } else {
+          updateAgentBinding(key, conv.agent, { sessionId, forkFrom: undefined });
+        }
         if (sessionId) {
           recordSessionOwner(sessionId, conv.owner, !!conv.assistant);
           for (const m of kept) if (m.footer) recordFooter(sessionId, m.text, m.footer, m.changes);
@@ -2452,7 +2769,30 @@ class Hub extends EventEmitter<{
     tags.push(null);
     this.turnTags.set(key, tags);
     const fifo = this.turnFifo.get(key) ?? [];
-    fifo.push({ id, input: { text: shown, attachments: [], id }, queued: false, origin: { channel: "voice", channelId: "voice", name: "语音" } });
+    const rt = this.displayRuntime(conv, agentBinding(conv));
+    let convMsgId: string | undefined;
+    if (this.persistsConvMessages(conv)) {
+      convMsgId = appendConvMessage(key, {
+        id,
+        role: "user",
+        agent: conv.agent,
+        ...(rt.model ? { model: rt.model } : {}),
+        ...(rt.effort ? { effort: rt.effort } : {}),
+        text: shown,
+        ...(anchor ? { anchor } : {}),
+      }).id;
+    }
+    fifo.push({
+      id,
+      input: { text: shown, attachments: [], id },
+      rawInput: { text: shown, attachments: [], id },
+      queued: false,
+      origin: { channel: "voice", channelId: "voice", name: "语音" },
+      agent: conv.agent,
+      model: rt.model,
+      effort: rt.effort,
+      convMsgId,
+    });
     this.turnFifo.set(key, fifo);
   }
 
@@ -2596,22 +2936,30 @@ class Hub extends EventEmitter<{
   async history(key: string): Promise<HistoryMessage[]> {
     const conv = getConversation(key);
     if (!conv) return [];
-    const { sessionId, pastSessions = [], parked } = agentBinding(conv);
-    // 任务正在临时会话里跑：当前显示的主线还是聊天的会话，临时会话算一段穿插的记录
-    const main = parked ? parked.sessionId : sessionId;
-    const others = parked && sessionId ? [...pastSessions, sessionId] : pastSessions;
-    if (!main && !others.length) return [];
-    const driver = this.requireDriver(conv);
-    if (!main) return (await this.pastHistory(conv, others)).flat();
-    const [past, mainMessages] = await Promise.all([
-      this.pastHistory(conv, others),
-      driver.readHistory(main, conv.cwd).catch((err) => {
-        console.error(`[历史] 读取 ${key} 失败:`, err);
-        return null;
-      }),
-    ]);
-    if (!mainMessages) return past.flat();
-    return mergeSessionHistory(past, attachFooters(main, mainMessages));
+    if (this.persistsConvMessages(conv)) {
+      const stored = listConvMessages(key);
+      // 跨引擎对话（含非当前引擎的历史记录）：必须以宿主 conv_messages 为唯一权威时间线
+      if (stored.some((m) => m.agent && m.agent !== conv.agent)) return stored;
+      // 单引擎对话优先读取底层原生历史以保持原有 anchor / 定时任务穿插 / 回退语义；
+      // 若原生历史不可读（换账号、session 过期或被删）则自动无缝兜底到 conv_messages，确保历史永不丢失
+      const fromDriver = await this.readDriverHistoryRaw(conv).catch(() => []);
+      if (fromDriver.length) {
+        if (!stored.length) {
+          const binding = agentBinding(conv);
+          const seededSeq = seedConvMessagesIfEmpty(conv.key, conv.agent, fromDriver, {
+            sessionId: binding.parked?.sessionId ?? binding.sessionId,
+            fallbackTs: conv.createdAt,
+          });
+          if (seededSeq > 0 && binding.sessionId && !(binding.syncedSeq && binding.syncedSeq >= seededSeq)) {
+            updateAgentBinding(conv.key, conv.agent, { syncedSeq: seededSeq });
+          }
+        }
+        return fromDriver;
+      }
+      if (stored.length) return stored;
+      return [];
+    }
+    return this.readDriverHistoryRaw(conv);
   }
 
   // ---------- 对外的操作：都经过 serial() ----------
@@ -2665,6 +3013,11 @@ class Hub extends EventEmitter<{
         },
       },
     });
+    if (this.persistsConvMessages(conv)) {
+      await this.ensureConvMessagesSeeded(conv);
+      const copiedSeq = copyConvMessages(key, newKey, anchor);
+      if (copiedSeq > 0) updateAgentBinding(newKey, conv.agent, { syncedSeq: copiedSeq });
+    }
     this.emitEvent(newKey, { type: "meta" });
     return newKey;
   }
@@ -2796,6 +3149,136 @@ class Hub extends EventEmitter<{
 
   setEffort(key: string, effort: string): Promise<string> {
     return this.serial(key, () => this.setEffortNow(key, effort));
+  }
+
+  /**
+   * 原位切换当前会话的引擎（以及可选模型 / 思考程度），不新建对话窗口：
+   * - 同引擎内换模型/思考程度：复用原原生 sessionId；
+   * - 跨引擎切换：保留旧引擎槽位（含 sessionId 与 syncedSeq），下次切回可增量续聊；
+   *   若切换前老对话尚未落 conv_messages，会先按需回填防止历史丢失；
+   * - 若当前正在回复：不强杀进行中的轮次，标记旧进程为 stale，待本轮结束后自动释放并在下一轮生效。
+   */
+  switchEngine(
+    key: string,
+    target: { agent: string; model?: string; effort?: string; fastModel?: string; actorId?: string },
+  ): Promise<{ info: ConversationInfo; deferred?: boolean }> {
+    return this.serial(key, async () => {
+      if (this.rewinding.has(key)) throw new Error("会话正在回退，请稍后再切换引擎");
+      const conv = getConversation(key);
+      if (!conv) throw new Error(`会话不存在：${key}`);
+      const nextAgent = target.agent?.trim();
+      if (!nextAgent) throw new Error("请选择要切换的引擎");
+      const enabled = this.enabledAgents().some((d) => d.id === nextAgent);
+      if (!enabled) throw new Error(`引擎「${nextAgent}」未启用或不可用`);
+      const actor = target.actorId ?? memoryOwnerOf(conv);
+      if (!canUseExpert(actor, nextAgent)) throw new Error(`无权使用引擎「${this.label(nextAgent)}」`);
+      if (readOnlyTopic(key) && !["codex", "claude"].includes(nextAgent)) {
+        throw new Error(`「${this.label(nextAgent)}」暂不支持只读/问答话题`);
+      }
+
+      const driver = this.drivers.get(nextAgent)!;
+      const changingEngine = conv.agent !== nextAgent;
+      if (changingEngine && this.persistsConvMessages(conv)) {
+        // 切走前先把尚未落盘的老会话历史回填到 conv_messages，确保切完后历史不丢
+        await this.ensureConvMessagesSeeded(conv);
+      }
+
+      if (!changingEngine) {
+        if (target.model !== undefined) {
+          if (target.model) await this.setModelNow(key, target.model);
+          else {
+            updateAgentBinding(key, nextAgent, { model: undefined, fastModel: undefined });
+            this.emitEvent(key, { type: "meta" });
+          }
+        }
+        if (target.effort !== undefined) {
+          if (target.effort) {
+            if (driver.capabilities.effort) await this.setEffortNow(key, target.effort);
+          } else {
+            updateAgentBinding(key, nextAgent, { effort: undefined });
+            this.emitEvent(key, { type: "meta" });
+          }
+        }
+        if (target.fastModel !== undefined) {
+          const liveSession = this.live.get(key)?.session;
+          liveSession?.setFastModel?.(target.fastModel || undefined);
+          updateAgentBinding(key, nextAgent, { fastModel: target.fastModel || undefined });
+          this.emitEvent(key, { type: "meta" });
+        }
+        return { info: this.info(key)! };
+      }
+
+      const busy = this.isBusy(key);
+      const live = this.live.get(key);
+      if (live) {
+        if (busy) {
+          // 正在跑的一轮不能强杀，等它完成后由 dropIfStale 自动释放
+          this.staleLive.add(live.id);
+        } else {
+          interactions.cancelAll(key, "引擎已切换");
+          clearConversationToolAllows(key);
+          this.rememberRuntime(key, live);
+          this.live.delete(key);
+          await live.session.dispose().catch(() => {});
+        }
+      }
+
+      const dropExpert = !!conv.expert && getExpert(conv.expert)?.engine !== nextAgent;
+      updateConversation(key, {
+        agent: nextAgent,
+        ...(dropExpert ? { expert: undefined } : {}),
+      });
+      const existingTarget = agentBinding(getConversation(key)!, nextAgent);
+      const bindingPatch: Partial<AgentBinding> = {
+        pendingHandoff: hasConvMessages(key) ? true : undefined,
+      };
+      if (target.model !== undefined) {
+        bindingPatch.model = target.model || undefined;
+        if (existingTarget.fastModel && existingTarget.fastModel !== target.model) {
+          bindingPatch.fastModel = undefined;
+        }
+      }
+      if (target.effort !== undefined) {
+        bindingPatch.effort = driver.capabilities.effort && target.effort ? target.effort : undefined;
+      }
+      updateAgentBinding(key, nextAgent, bindingPatch);
+      this.emitEvent(key, { type: "meta" });
+      return { info: this.info(key)!, ...(busy ? { deferred: true } : {}) };
+    });
+  }
+
+  /** 一次性汇总当前用户有权使用的所有已启用引擎及其模型/默认配置，供前端统一供应商选择器秒开 */
+  async agentCatalogs(userId?: string): Promise<
+    {
+      id: string;
+      label: string;
+      capabilities: AgentDriver["capabilities"];
+      supportsReadOnly: boolean;
+      models: ModelInfo[];
+      defaults: RuntimeInfo;
+    }[]
+  > {
+    const drivers = this.enabledAgents().filter((d) => canUseExpert(userId, d.id));
+    return Promise.all(
+      drivers.map(async (driver) => {
+        const [models, defaults] = await Promise.all([
+          withTimeout(driver.catalog(), `读取 ${driver.label} 模型列表`).catch(() => [] as ModelInfo[]),
+          withTimeout(driver.defaults(), `读取 ${driver.label} 默认配置`).catch(() => ({}) as RuntimeInfo),
+        ]);
+        const agentCfg = (config().agents as Record<string, { defaultModel?: string; defaultEffort?: string } | undefined>)[driver.id];
+        return {
+          id: driver.id,
+          label: driver.label,
+          capabilities: driver.capabilities,
+          supportsReadOnly: driver.id === "codex" || driver.id === "claude",
+          models,
+          defaults: {
+            ...(agentCfg?.defaultModel || defaults.model ? { model: agentCfg?.defaultModel || defaults.model } : {}),
+            ...(agentCfg?.defaultEffort || defaults.effort ? { effort: agentCfg?.defaultEffort || defaults.effort } : {}),
+          },
+        };
+      }),
+    );
   }
 
   setExpert(key: string, target: string, allowed: string[], allowedExperts?: string[]): Promise<string> {

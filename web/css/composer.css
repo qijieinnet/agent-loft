@@ -207,14 +207,54 @@ button.ctx-item:hover {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: min(260px, 45vw);
+  max-width: min(280px, 54vw);
   height: 32px;
   padding: 0 10px;
   border-radius: 999px;
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--fg);
   white-space: nowrap;
   transition: background-color 140ms ease;
+}
+
+.model-pill .pill-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.model-pill .pill-agent-icon svg,
+.model-pill .pill-agent-icon img {
+  width: 14px;
+  height: 14px;
+}
+
+.ch-model-pill .ch-pill-bot {
+  display: inline-flex;
+  align-items: center;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+@media (max-width: 520px) {
+  .model-pill {
+    max-width: min(220px, 56vw);
+    padding: 0 8px;
+    font-size: 13px;
+  }
+  .ch-model-pill .ch-pill-bot {
+    max-width: 52px;
+  }
 }
 
 .model-pill:hover,

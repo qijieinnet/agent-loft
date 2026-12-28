@@ -12,6 +12,10 @@ import type { PermissionLevel } from "./permission.js";
 export type AgentBinding = {
   /** agent 侧的会话 id（Claude 的 sessionId / Codex 的 threadId） */
   sessionId?: string;
+  /** 该引擎的原生会话已同步到的 conv_messages.seq（跨引擎来回切换时用于增量接力） */
+  syncedSeq?: number;
+  /** 刚刚从其他引擎原位切换过来，下一轮发消息前需注入跨引擎上下文 */
+  pendingHandoff?: boolean;
   /** 用户显式选的模型，开新会话清掉 */
   model?: string;
   effort?: string;

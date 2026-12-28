@@ -23,6 +23,7 @@ import { syncV2Schema } from "./memory-sync-scopes-schema.js";
 import { memoSyncSchema } from "./memo-sync-schema.js";
 import { botsSchema, LEGACY_BOT_CLEANUP_MIGRATION, LEGACY_BOT_DROP_SQL } from "./bots-schema.js";
 import { botChannelsSchema } from "./bot-channels-schema.js";
+import { convMessagesSchema } from "./conv-messages.js";
 
 export const dbPath = path.join(dataDir, "agent-loft.db");
 
@@ -276,6 +277,7 @@ export function database(): DatabaseSync {
   }
   opened.exec("CREATE INDEX IF NOT EXISTS history_source_order ON history(user_id,conv_key,coalesce(source_order,id))");
   opened.exec(linksSchema);
+  opened.exec(convMessagesSchema);
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
   const taskColumns = opened.prepare("PRAGMA table_info(bot_channel_tasks)").all();
@@ -287,7 +289,14 @@ export function database(): DatabaseSync {
     }
   }
   const channelColumns = opened.prepare("PRAGMA table_info(bot_channel_messages)").all();
-  for (const [col, type] of [["quote_text", "TEXT"], ["collaboration_json", "TEXT"], ["intro_length", "INTEGER"], ["topic_id", "TEXT"]] as const) {
+  for (const [col, type] of [
+    ["quote_text", "TEXT"],
+    ["collaboration_json", "TEXT"],
+    ["intro_length", "INTEGER"],
+    ["topic_id", "TEXT"],
+    ["engine", "TEXT"],
+    ["model", "TEXT"],
+  ] as const) {
     if (channelColumns.some(c => c.name === col)) continue;
     try {
       opened.exec(`ALTER TABLE bot_channel_messages ADD COLUMN ${col} ${type}`);

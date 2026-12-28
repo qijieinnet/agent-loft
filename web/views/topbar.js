@@ -1,6 +1,6 @@
 import { draftGitButton } from "./draft-git.js";
 import { openModelPicker } from "./composer-models.js";
-import { fill, h, icon, ICON, toast } from "../lib/dom.js";
+import { agentIcon, fill, h, icon, ICON, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { desktop, desktopMenu, isAdmin, S, ui } from "../state.js";
@@ -530,6 +530,38 @@ export function agentCatalog(agent) {
   }
   return catalogCache.get(agent);
 }
+/** 全量可用引擎与模型目录（/api/agents/catalog），统一供应商选择器秒开用 */
+let allCatalogsPromise = null;
+let allCatalogsData = null;
+let allCatalogsAt = 0;
+export function allAgentCatalogs(force = false) {
+  const fresh = allCatalogsData && Date.now() - allCatalogsAt < 60_000;
+  if (!force && fresh) return Promise.resolve(allCatalogsData);
+  if (!force && allCatalogsPromise) return allCatalogsPromise;
+  allCatalogsPromise = api("/api/agents/catalog")
+    .then((d) => {
+      const list = Array.isArray(d?.agents) ? d.agents : [];
+      allCatalogsData = list;
+      allCatalogsAt = Date.now();
+      for (const item of list) {
+        if (item.models) catalogLoaded.set(item.id, item.models);
+        if (item.defaults) catalogDefaults.set(item.id, item.defaults);
+      }
+      return list;
+    })
+    .finally(() => {
+      allCatalogsPromise = null;
+    });
+  return allCatalogsPromise;
+}
+export function cachedAgentCatalogs() {
+  return allCatalogsData;
+}
+export function invalidateAgentCatalogs() {
+  allCatalogsData = null;
+  allCatalogsAt = 0;
+}
+
 /** 列表还没拿到就去拿，拿到后重画输入框的模型按钮 */
 function ensureCatalog(agent) {
   if (!agent || catalogLoaded.has(agent) || catalogCache.has(agent)) return;
@@ -567,6 +599,7 @@ export function modelName(agent, id) {
   if (exact) return exact.id === "default" ? (defaultEntryName(exact) ?? exact.label) : exact.label || exact.id;
   const claude = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(bareModelId(id));
   if (claude) return `${claude[1][0].toUpperCase()}${claude[1].slice(1)} ${claude[2]}${claude[3] ? `.${claude[3]}` : ""}`;
+  if (/^gpt-/i.test(id)) return id.replace(/^gpt-/i, "GPT-");
   return id;
 }
 
@@ -665,9 +698,10 @@ export function renderContext() {
       ? h(
           "button",
           {
-            class: "model-pill", title: "切换模型和思考程度", "aria-haspopup": "dialog",
+            class: "model-pill", title: "切换引擎、模型和思考程度", "aria-haspopup": "dialog",
             "aria-expanded": String(ui.menu?.dataset.for === "model"), onclick: () => void openModelPicker(),
           },
+          modelAgent ? agentIcon(modelAgent, "pill-agent-icon") : null,
           fastOn ? h("span", { class: "fast-mark", role: "img", "aria-label": "快速模式已开启" }, icon("bolt")) : null,
           h("span", { class: "model-name" }, composerModelLabel(modelAgent, model)),
           effort ? h("span", { class: "sub", title: effort }, effortLabel(effort)) : null,

@@ -235,8 +235,18 @@ export type SessionSummary = {
 };
 
 export type HistoryMessage = {
+  /** 消息在 conv_messages 中的唯一 id */
+  id?: string;
+  /** 消息在会话时间线中的递增序号 */
+  seq?: number;
   /** question：agent 问过的问题和你的回答（答过的提问卡，刷新后照样显示） */
   role: "user" | "assistant" | "question";
+  /** 这条消息实际由哪个引擎执行（用于跨引擎对话角标与分隔标） */
+  agent?: string;
+  /** 这条消息实际使用的模型名/id */
+  model?: string;
+  /** 这条消息实际使用的思考程度 */
+  effort?: string;
   text: string;
   /** 助手消息：被提问卡打断的前半段（只显示过程，不带复制 / 分叉 / 脚注） */
   segment?: boolean;

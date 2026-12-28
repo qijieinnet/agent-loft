@@ -973,6 +973,30 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   return updated;
 }
 
+/**
+ * 仅更新 Bot 的默认引擎（影响新开的私聊窗口/群话题，不强行覆写已开启的独立会话或其他成员私聊）。
+ * 仅 Bot 所有者可调用。
+ */
+export function setBotDefaultEngine(
+  actorId: string,
+  botId: string,
+  engine: string,
+  enabledAgents?: readonly string[],
+): Bot {
+  const bot = getBot(botId);
+  if (!bot || bot.archivedAt) throw new Error("Bot 不存在");
+  if (bot.owner !== actorId) throw new Error("只有 Bot 所有者可以修改默认引擎");
+  if (!isBuiltin(engine)) throw new Error("只能选择内置引擎作为默认引擎");
+  if (enabledAgents && !enabledAgents.includes(engine)) throw new Error(`引擎「${engine}」当前未启用`);
+  if (!canUseExpert(actorId, engine)) throw new Error("无权使用所选引擎");
+  const now = Date.now();
+  sql("UPDATE bots SET engine = ?, expert_id = ?, updated_at = ? WHERE id = ?").run(engine, engine, now, botId);
+  const members = listBotMembers(botId);
+  const updated = getBot(botId)!;
+  botEvents.emit("changed", members.map((m) => m.userId), botId);
+  return updated;
+}
+
 export function touchBotHeartbeatRun(botId: string, at = Date.now()): void {
   const bot = getBot(botId);
   if (!bot) return;

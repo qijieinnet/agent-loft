@@ -143,6 +143,8 @@ export type BotChannelMessage = {
   steps: BotChannelStep[];
   footer?: string;
   changes?: TurnChanges;
+  engine?: string;
+  model?: string;
   createdAt: number;
   updatedAt: number;
 };
@@ -318,6 +320,8 @@ type ChannelMessageRow = {
   steps_json: string;
   footer: string | null;
   changes_json: string | null;
+  engine?: string | null;
+  model?: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -439,6 +443,8 @@ function rowToMessage(r: ChannelMessageRow): BotChannelMessage {
     steps: parseJson<BotChannelStep[]>(r.steps_json, []),
     ...(r.footer ? { footer: r.footer } : {}),
     ...(r.changes_json ? { changes: parseJson<TurnChanges | undefined>(r.changes_json, undefined) } : {}),
+    ...(r.engine ? { engine: r.engine } : {}),
+    ...(r.model ? { model: r.model } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -1023,6 +1029,7 @@ export function deleteBotChannel(actorId: string, channelId: string): boolean {
     sql("DELETE FROM memory_profiles WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
     sql("DELETE FROM memory_profile_revisions WHERE scope_type = 'channel' AND scope_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_notebooks WHERE channel_id = ?").run(channelId);
+    sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_bots WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channel_users WHERE channel_id = ?").run(channelId);
     sql("DELETE FROM bot_channels WHERE id = ?").run(channelId);
@@ -1123,6 +1130,7 @@ export function removeBotFromChannel(actorId: string, channelId: string, botId: 
 
   const now = Date.now();
   transaction(() => {
+    sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ?").run(channelId, botId);
     sql("DELETE FROM bot_channel_bots WHERE channel_id = ? AND bot_id = ?").run(channelId, botId);
     if (channel.leadBotId === botId) {
       const next = sql("SELECT bot_id FROM bot_channel_bots WHERE channel_id = ? ORDER BY added_at ASC LIMIT 1").get(channelId) as
@@ -1150,6 +1158,73 @@ export function advanceChannelBotCursor(channelId: string, botId: string, throug
   }
 }
 
+/**
+ * 读取群组内某 Bot 在指定话题（主线为 ""）与引擎槽位上的同步游标。
+ * 兼容旧库：若主线尚无按引擎记录，且 engine 恰好是该 Bot 主线当前引擎，则承接 bot_channel_bots.through_seq；
+ * 若切到了此前没用过的新引擎，返回 { throughSeq: 0, summaryVersion: 0 } 以便自动注入群摘要和近期历史。
+ */
+export function getChannelBotEngineCursor(
+  channelId: string,
+  botId: string,
+  engine: string,
+  topicId = "",
+): { throughSeq: number; summaryVersion: number } {
+  const row = sql(
+    "SELECT through_seq, summary_version FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = ? AND engine = ?",
+  ).get(channelId, botId, topicId, engine) as { through_seq: number; summary_version: number } | undefined;
+  if (row) {
+    return { throughSeq: Number(row.through_seq) || 0, summaryVersion: Number(row.summary_version) || 0 };
+  }
+  if (!topicId) {
+    const member = getChannelBot(channelId, botId);
+    if (member && member.throughSeq > 0) {
+      const convAgent = getConversation(member.convKey)?.agent;
+      const hasAnyEngineSlot = !!sql(
+        "SELECT 1 FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = '' LIMIT 1",
+      ).get(channelId, botId);
+      if (!hasAnyEngineSlot && (!convAgent || convAgent === engine)) {
+        return { throughSeq: member.throughSeq, summaryVersion: member.summaryVersion };
+      }
+    }
+  }
+  return { throughSeq: 0, summaryVersion: 0 };
+}
+
+export function advanceChannelBotEngineCursor(
+  channelId: string,
+  botId: string,
+  engine: string,
+  throughSeq: number,
+  summaryVersion: number,
+  topicId = "",
+): void {
+  const now = Date.now();
+  sql(
+    `INSERT INTO bot_channel_bot_engines (channel_id, bot_id, topic_id, engine, through_seq, summary_version, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel_id, bot_id, topic_id, engine) DO UPDATE SET
+       through_seq = MAX(bot_channel_bot_engines.through_seq, excluded.through_seq),
+       summary_version = excluded.summary_version,
+       updated_at = excluded.updated_at`,
+  ).run(channelId, botId, topicId, engine, throughSeq, summaryVersion, now);
+  if (!topicId) advanceChannelBotCursor(channelId, botId, throughSeq, summaryVersion);
+}
+
+export function resetChannelBotEngineCursor(channelId: string, botId: string, engine: string, topicId = ""): void {
+  sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ? AND topic_id = ? AND engine = ?").run(
+    channelId,
+    botId,
+    topicId,
+    engine,
+  );
+  if (!topicId) {
+    sql("UPDATE bot_channel_bots SET through_seq = 0, summary_version = 0 WHERE channel_id = ? AND bot_id = ?").run(
+      channelId,
+      botId,
+    );
+  }
+}
+
 /** 当某个 Bot 被删除时，自动从所有群组中摘除并重选负责人 */
 export function purgeBotFromAllChannels(botId: string): void {
   const rows = sql("SELECT channel_id, conv_key FROM bot_channel_bots WHERE bot_id = ?").all(botId) as {
@@ -1162,6 +1237,7 @@ export function purgeBotFromAllChannels(botId: string): void {
   transaction(() => {
     for (const r of rows) {
       for (const uid of channelUserIds(r.channel_id)) affectedUsers.add(uid);
+      sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ? AND bot_id = ?").run(r.channel_id, botId);
       sql("DELETE FROM bot_channel_bots WHERE channel_id = ? AND bot_id = ?").run(r.channel_id, botId);
       const ch = getBotChannel(r.channel_id);
       if (ch && ch.leadBotId === botId) {
@@ -1326,11 +1402,15 @@ export function requireChannelTopic(actorId: string, channelId: string, topicId:
   return rowToTopic(row);
 }
 
+export function engineSupportsReadOnlyTopic(engine: string): boolean {
+  return engine === "claude" || engine === "codex";
+}
+
 export function supportsReadOnlyTopic(cb: BotChannelBot, enabled?: readonly string[]) {
   const bot = getBot(cb.botId);
   const agent = getConversation(cb.convKey)?.agent;
   return !!bot && !bot.archivedAt && !botUnavailableReason(bot, enabled) &&
-    (agent === "claude" || agent === "codex") && botEngineOf(bot) === agent;
+    !!agent && engineSupportsReadOnlyTopic(agent) && botEngineOf(bot) === agent;
 }
 
 export function createChannelTopic(actorId: string, channelId: string,
@@ -1390,6 +1470,7 @@ export function deleteChannelTopic(actorId: string, channelId: string, topicId: 
       DELETE FROM bot_channel_tasks WHERE channel_id = ? AND
       (request_msg_id IN (SELECT id FROM messages) OR id IN (SELECT task_id FROM messages))`).run(channelId, topicId, channelId);
     sql("DELETE FROM bot_channel_messages WHERE channel_id = ? AND topic_id = ?").run(channelId, topicId);
+    sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ? AND topic_id = ?").run(channelId, topicId);
     sql("DELETE FROM bot_channel_topic_reads WHERE channel_id = ? AND topic_id = ?").run(channelId, topicId);
     sql("DELETE FROM bot_channel_topics WHERE channel_id = ? AND id = ?").run(channelId, topicId);
   });
@@ -1511,6 +1592,8 @@ export type AppendChannelMessageInput = {
   steps?: BotChannelStep[];
   footer?: string;
   changes?: TurnChanges;
+  engine?: string;
+  model?: string;
 };
 
 export function appendChannelMessage(input: AppendChannelMessageInput): BotChannelMessage {
@@ -1521,8 +1604,8 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     `INSERT INTO bot_channel_messages (
       id, channel_id, author_kind, author_id, author_name, text,
       attachments_json, topic_id, reply_to_id, quote_text, collaboration_json, target_bot_ids_json, task_id, conv_key,
-      status, steps_json, footer, changes_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, steps_json, footer, changes_json, engine, model, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.channelId,
@@ -1542,6 +1625,8 @@ export function appendChannelMessage(input: AppendChannelMessageInput): BotChann
     JSON.stringify(input.steps ?? []),
     input.footer ?? null,
     input.changes ? JSON.stringify(input.changes) : null,
+    input.engine ?? null,
+    input.model ?? null,
     now,
     now,
   );
@@ -1929,6 +2014,7 @@ export function resetChannelContext(actorId: string, channelId: string): BotChan
       "UPDATE bot_channels SET reset_seq = ?, summary_text = '', summary_through_seq = 0, summary_version = summary_version + 1, updated_at = ? WHERE id = ?",
     ).run(divider.seq, now, channelId);
     sql("UPDATE bot_channel_bots SET through_seq = ? WHERE channel_id = ?").run(divider.seq, channelId);
+    sql("UPDATE bot_channel_bot_engines SET through_seq = ? WHERE channel_id = ? AND topic_id = ''").run(divider.seq, channelId);
   });
   rolloverMainChannelSessions(channelId);
   botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
@@ -1947,6 +2033,9 @@ export function applyChannelCompaction(channelId: string, summaryText: string, t
     ).run(summaryText.slice(0, 12_000), throughSeq, nextVersion, now, channelId);
     sql(
       "UPDATE bot_channel_bots SET through_seq = MAX(through_seq, ?), summary_version = 0 WHERE channel_id = ?",
+    ).run(throughSeq, channelId);
+    sql(
+      "UPDATE bot_channel_bot_engines SET through_seq = MAX(through_seq, ?), summary_version = 0 WHERE channel_id = ? AND topic_id = ''",
     ).run(throughSeq, channelId);
   });
   rolloverMainChannelSessions(channelId);
@@ -1979,6 +2068,7 @@ export function clearChannelHistory(actorId: string, channelId: string): void {
       "UPDATE bot_channels SET reset_seq = 0, summary_text = '', summary_through_seq = 0, summary_version = summary_version + 1, updated_at = ? WHERE id = ?",
     ).run(now, channelId);
     sql("UPDATE bot_channel_bots SET through_seq = 0, summary_version = 0 WHERE channel_id = ?").run(channelId);
+    sql("DELETE FROM bot_channel_bot_engines WHERE channel_id = ?").run(channelId);
     sql("UPDATE bot_channel_users SET read_seq = 0 WHERE channel_id = ?").run(channelId);
   });
   rolloverMainChannelSessions(channelId);

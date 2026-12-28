@@ -11,7 +11,7 @@ import { pickChannelEntryTopicId } from "../lib/shell-federation.js";
 import { createSessionTabs } from "./session-tabs.js";
 import { api } from "../lib/api.js";
 import { channelDraftKey } from "../lib/drafts.js";
-import { fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
+import { agentIcon, fill, h, icon, ICON, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { copyText, patchMarkdown, renderMarkdown } from "../lib/markdown.js";
 import { unmountDiagrams } from "../lib/diagrams.js";
 import { unmountOpenUI } from "../lib/openui.js";
@@ -36,7 +36,8 @@ import { createMessageNav, formatNavSnippet } from "./msg-nav.js";
 import { renderReplyActions } from "./reply-actions.js";
 import { renderInteraction } from "./interaction.js";
 import { agentLabel, closeSide, renderSidebar, scheduleSidebar, sidebarMoveMenu } from "./sidebar.js";
-import { handleAvatarClick, openTopMore, renderTopbar, renderUsageBlock } from "./topbar.js";
+import { openChannelModelPicker } from "./composer-models.js";
+import { agentCatalog, allAgentCatalogs, catalogDefaults, catalogLoaded, composerModelLabel, effortLabel, handleAvatarClick, modelName, openTopMore, renderTopbar, renderUsageBlock } from "./topbar.js";
 import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { draftIndicator, drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
@@ -78,6 +79,7 @@ const C = {
   chipsEl: null,
   fileInputEl: null,
   addBtnEl: null,
+  modelSlotEl: null,
   micBtnEl: null,
   sendBtnEl: null,
   drawerHostEl: null,
@@ -557,6 +559,7 @@ function cleanupChannelDom() {
   C.chipsEl = null;
   C.fileInputEl = null;
   C.addBtnEl = null;
+  C.modelSlotEl = null;
   C.micBtnEl = null;
   C.sendBtnEl = null;
   C.drawerHostEl = null;
@@ -1369,6 +1372,25 @@ function patchChannelAi(entry) {
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
   }
+  if (isBot && m.engine) {
+    const mLabel = composerModelLabel(m.engine, modelName(m.engine, m.model) || m.model || agentLabel(m.engine));
+    const badgeKey = `${m.engine}:${mLabel}`;
+    if (v.engineBadgeKey !== badgeKey) {
+      v.engineBadge?.remove();
+      v.engineBadgeKey = badgeKey;
+      v.engineBadge = h(
+        "span",
+        { class: "ch-ai-engine", title: `${agentLabel(m.engine)} · ${mLabel}` },
+        agentIcon(m.engine, "ch-ai-engine-icon"),
+        h("span", {}, mLabel),
+      );
+      v.head.append(v.engineBadge);
+    }
+  } else {
+    v.engineBadge?.remove();
+    v.engineBadge = null;
+    v.engineBadgeKey = null;
+  }
 
   v.replyQuote = entry.relation ? null : renderReplyQuote(m, false);
   if (entry.relation) {
@@ -1886,6 +1908,8 @@ function channelAiChanged(prev, next) {
     || prev.text !== next.text
     || (prev.steps?.length ?? 0) !== (next.steps?.length ?? 0)
     || prev.footer !== next.footer
+    || prev.engine !== next.engine
+    || prev.model !== next.model
     || prev.introLength !== next.introLength
     || prev.topicId !== next.topicId
     || (prev.attachments?.length ?? 0) !== (next.attachments?.length ?? 0);
@@ -2114,9 +2138,104 @@ function syncChannelTargetBar() {
         if (C.selectedBots.has(bot.botId)) C.selectedBots.delete(bot.botId);
         else C.selectedBots.add(bot.botId);
         syncChannelTargetBar();
+        syncChannelModelButton();
         saveChannelDraft();
       },
     }, "@" + bot.name)));
+}
+
+/**
+ * 推导群聊输入框当前控制的目标 Bot（随 @提及 / 选中接收者 / 回复对象自动联动）：
+ * 1) 显式选中了唯一一个接收 Bot；
+ * 2) 输入框文本中 @提及 了唯一一个 Bot；
+ * 3) 正在回复某位 Bot 的消息；
+ * 4) 否则落到群负责人（leadBotId）或首位可用 Bot。
+ */
+function effectiveChannelModelBot() {
+  const ch = C.detail?.channel;
+  const bots = ch?.bots ?? [];
+  if (!bots.length) return null;
+  const usable = bots.filter((b) => !b.unavailableReason);
+  const pool = usable.length ? usable : bots;
+  if (C.selectedBots.size === 1) {
+    const pickedId = [...C.selectedBots][0];
+    const hit = pool.find((b) => b.botId === pickedId);
+    if (hit) return hit;
+  }
+  const text = C.textareaEl?.value ?? "";
+  if (text.includes("@")) {
+    const matched = pool.filter((b) => text.includes(`@${b.name}`));
+    if (matched.length === 1) return matched[0];
+  }
+  if (C.replyTo?.authorKind === "bot") {
+    const hit = pool.find((b) => b.botId === C.replyTo.authorId);
+    if (hit) return hit;
+  }
+  return pool.find((b) => b.isLead) ?? pool[0] ?? null;
+}
+
+function syncChannelModelButton() {
+  if (!C.modelSlotEl) return;
+  const ch = C.detail?.channel;
+  const bot = effectiveChannelModelBot();
+  if (!ch || ch.archivedAt || !bot) {
+    fill(C.modelSlotEl);
+    return;
+  }
+  const topicCfg = C.topicId ? bot.topicEngines?.[C.topicId] : null;
+  const engine = topicCfg?.agent || bot.agent || "claude";
+  const rawModel = topicCfg ? topicCfg.model : bot.model;
+  const effort = topicCfg ? topicCfg.effort : bot.effort;
+  if (!catalogLoaded.has(engine)) {
+    void agentCatalog(engine).then(() => { if (S.view === "channel" && C.id === ch.id) syncChannelModelButton(); }).catch(() => {});
+  }
+  void allAgentCatalogs().catch(() => {});
+  const displayModel = modelName(engine, rawModel) ?? (catalogLoaded.has(engine) ? agentLabel(engine) : (rawModel || agentLabel(engine)));
+  const multiBot = (ch.bots?.length ?? 0) > 1;
+  const curTopic = C.topicId ? ch.topics?.find((t) => t.id === C.topicId) : null;
+  const readOnly = curTopic?.mode === "read" || curTopic?.mode === "ask";
+  const channelId = ch.id;
+  const topicId = C.topicId;
+  const botId = bot.botId;
+
+  const picker = ui.menu?.dataset.for === "ch-model" ? ui.menu : null;
+  if (picker && !picker.matchesContext()) closeMenu();
+
+  fill(
+    C.modelSlotEl,
+    h(
+      "button",
+      {
+        type: "button",
+        class: "model-pill ch-model-pill",
+        title: `切换 ${bot.name} 的引擎与模型（${agentLabel(engine)} · ${composerModelLabel(engine, displayModel)}）`,
+        "aria-haspopup": "dialog",
+        "aria-expanded": String(ui.menu?.dataset.for === "ch-model"),
+        onclick: () =>
+          void openChannelModelPicker({
+            anchor: C.modelSlotEl,
+            channelId,
+            bot,
+            topicId,
+            readOnlyTopic: readOnly,
+            matchesContext: () => S.view === "channel" && C.id === channelId && C.topicId === topicId && effectiveChannelModelBot()?.botId === botId,
+            onUpdated: (res) => {
+              if (res?.channel && C.id === channelId) {
+                C.detail = { ...C.detail, ...res };
+                renderChannelComposer();
+              }
+            },
+          }),
+      },
+      multiBot
+        ? h("span", { class: "ch-pill-bot" }, bot.name)
+        : null,
+      agentIcon(engine, "pill-agent-icon"),
+      h("span", { class: "model-name" }, composerModelLabel(engine, displayModel)),
+      effort ? h("span", { class: "sub", title: effort }, effortLabel(effort)) : null,
+      h("span", { class: "picker-prompt" }, "选择推理强度"),
+    ),
+  );
 }
 
 /** 仅同步群组输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
@@ -2124,6 +2243,7 @@ function renderChannelComposer() {
   syncChannelTargetBar();
   syncChannelReplyBar();
   syncChannelChips();
+  syncChannelModelButton();
   syncChannelSendBtn();
 }
 
@@ -2161,6 +2281,7 @@ function mountChannelComposer() {
       autosizeChannelInput();
       saveChannelDraft();
       updateMentionMenu();
+      syncChannelModelButton();
       syncChannelSendBtn();
     },
     onselect: saveChannelDraft,
@@ -2252,6 +2373,7 @@ function mountChannelComposer() {
     },
   });
 
+  C.modelSlotEl = h("span", { class: "model-slot ch-model-slot" });
   C.composerEl = h(
     "div",
     { class: "composer ch-composer" },
@@ -2265,6 +2387,7 @@ function mountChannelComposer() {
       C.addBtnEl,
       C.fileInputEl,
       h("span", { class: "spacer" }),
+      C.modelSlotEl,
       C.micBtnEl,
       C.sendBtnEl,
     ),

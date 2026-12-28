@@ -128,3 +128,89 @@ export async function readHandoffGit(cwd: string): Promise<GitStatus | undefined
     return undefined;
   }
 }
+
+export type InPlaceHandoffInput = {
+  /** 上一个引擎名称（可选） */
+  from?: string;
+  /** 当前接手引擎名称 */
+  to: string;
+  /** 待注入的历史记录（全量或增量） */
+  history: HistoryMessage[];
+  /** true 表示切回曾用过的引擎，只同步缺失的增量对话 */
+  deltaOnly?: boolean;
+  /** switch：用户主动切换引擎；recover：底层会话失效/换账号自动重建 */
+  reason?: "switch" | "recover";
+  git?: GitStatus;
+};
+
+/**
+ * 原位跨引擎接力 / 换账号自动自愈时拼装的隐藏背景（交给 wrapContext）。
+ * 与跨会话 handoff 不同：这里是同一对话内自然接续，不要求重复自我介绍或汇报交接仪式。
+ */
+export function buildInPlaceHandoffContext(input: InPlaceHandoffInput): string[] {
+  const { history, deltaOnly = false, reason = "switch" } = input;
+  if (!history.length) return [];
+  const section = (name: string, lines: string[]) => (lines.length ? ["", `## ${name}`, ...lines] : []);
+  if (deltaOnly) {
+    const picked: string[] = [];
+    let left = MAX_RECENT_TOTAL;
+    for (let i = history.length - 1; i >= 0 && left > 0; i--) {
+      const m = history[i]!;
+      const text = messageText(m);
+      if (!text) continue;
+      const by = m.role === "assistant" && m.agent ? `(${m.agent})` : "";
+      const line = `【${ROLE[m.role]}${by}】${clip(text, Math.min(MAX_MESSAGE, left))}`;
+      picked.unshift(line);
+      left -= line.length;
+    }
+    if (!picked.length) return [];
+    return [
+      "你在同一条对话里重新接管了后续回复。下面是在你暂停期间，用户与其他引擎之间的新增对话记录（供同步上下文）：",
+      "请结合这些最新进展自然回应用户的下一条消息，不必重复之前已完成的步骤或强调引擎切换。",
+      ...section("期间新增的对话", picked),
+      ...section("工作区现状", input.git ? gitLines(input.git) : []),
+    ];
+  }
+
+  const request = history.find((m) => m.role === "user" && m.text.trim());
+  const todos = latestTodos(history);
+  const steps = recentSteps(history, undefined);
+  const recent = recentMessages(history, request);
+  const lead =
+    reason === "recover"
+      ? `原底层会话因账号变更或会话过期已重置，你正在同一条对话里接续之前的上下文。`
+      : `用户在同一条对话里将执行引擎${input.from ? `从 ${input.from} ` : ""}切换到了 ${input.to}，以下是之前的对话记录。`;
+  return [
+    lead,
+    "请直接基于这些上下文自然回应用户的最新消息；不要重复自我介绍，也不要重做已经完成的操作（如涉及文件改动请以工作区实际状态为准）。",
+    ...section("原始需求", request ? [clip(messageText(request), MAX_REQUEST)] : []),
+    ...section("最近的对话", recent),
+    ...section("任务清单", todos.slice(0, MAX_TODOS).map((t) => `${TODO_MARK[t.status]} ${t.content}`)),
+    ...section("最近一轮的操作摘要", steps),
+    ...section("工作区现状", input.git ? gitLines(input.git) : []),
+  ];
+}
+
+const RECOVERABLE_SESSION_PATTERNS: RegExp[] = [
+  /session\b[^.\n]{0,80}(?:not\s+found|missing|expired|invalid|does\s+not\s+exist|unknown)/i,
+  /no\s+conversation\s+found/i,
+  /conversation\b[^.\n]{0,80}(?:not\s+found|expired|invalid|does\s+not\s+exist)/i,
+  /thread\b[^.\n]{0,80}(?:not\s+found|missing|expired|invalid|does\s+not\s+exist|unknown)/i,
+  /rollout\b[^.\n]{0,80}(?:not\s+found|missing)/i,
+  /resume[\s_-]*(?:failed|error|not\s+found|invalid)/i,
+  /(?:session|thread|conversation).*(?:does\s+not\s+belong|different\s+account|account\s+mismatch|wrong\s+account|owned\s+by\s+another)/i,
+  /ENOENT.*(?:sessions|conversations|rollout)/i,
+  /找不到会话|会话不存在|会话已失效|会话已过期/,
+];
+
+const NON_RECOVERABLE_KINDS = new Set(["auth", "quota", "rate_limit", "network", "missing_binary"]);
+
+/**
+ * 判断错误是否属于“原底层 session 失效 / 换账号导致旧 session 不可续接”。
+ * 明确排除全局未登录、额度耗尽、断网、CLI 未安装，避免无意义的静默重试。
+ */
+export function isRecoverableSessionError(err: unknown, diagnosisKind?: string): boolean {
+  if (diagnosisKind && NON_RECOVERABLE_KINDS.has(diagnosisKind)) return false;
+  const text = err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : String(err ?? "");
+  return RECOVERABLE_SESSION_PATTERNS.some((re) => re.test(text));
+}
