@@ -770,7 +770,15 @@ button.list-item:hover {
   flex-direction: column;
 }
 .model-pop .pop-head { padding: 3px 7px; font-weight: 500; }
-.picker-options { min-height: 0; max-height: 210px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+/* 继承 base.css 细圆角无轨道滚动条（与会话列表完全一致），并贴紧弹窗右侧边框 */
+.picker-options {
+  min-height: 0;
+  max-height: 210px;
+  margin-right: -5px;
+  padding-right: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 
 .picker-effort-section {
   margin-top: 4px;

@@ -16,6 +16,7 @@ import {
   parseCheckinVerdict,
   type CheckinVerdictRecord,
   type WatchdogAlert,
+  type WatchdogAlertKind,
   type WatchdogConfig,
 } from "./channel-watchdog.js";
 import { linkedUser } from "./feishu-links.js";
@@ -138,6 +139,8 @@ type ActiveRun = {
   totalSteps: number;
   recentToolSigs: string[];
   watchdogAlert?: WatchdogAlert;
+  /** 本轮已推过系统通知的预警类型（防止窗口滑出再命中时反复轰炸推送） */
+  notifiedAlertKinds?: Set<WatchdogAlertKind>;
   autoCheckinCount: number;
   lastCheckinAt: number;
   checkinInFlight?: boolean;
@@ -2154,8 +2157,12 @@ function onHubEvent(env: EventEnvelope): void {
     run.seenTurnActivity = true;
     run.lastActivityAt = now;
     run.totalSteps += 1;
-    run.recentToolSigs.push(normalizeStepSignature(ev.kind, ev.text));
-    if (run.recentToolSigs.length > 12) run.recentToolSigs = run.recentToolSigs.slice(-12);
+    const stepSig = normalizeStepSignature(ev.kind, ev.text);
+    if (stepSig) {
+      run.recentToolSigs.push(stepSig);
+      const maxKeep = Math.max(20, watchdogConfig.loopWindowSize + 4);
+      if (run.recentToolSigs.length > maxKeep) run.recentToolSigs = run.recentToolSigs.slice(-maxKeep);
+    }
     if (run.watchdogAlert?.kind === "stall") {
       run.watchdogAlert = undefined;
       publishSchedule(channelId);
@@ -2345,8 +2352,14 @@ function reconcileChannelRuns(now = Date.now()) {
     const prevAlert = run.watchdogAlert;
     const alertChanged = prevAlert?.kind !== health.alert?.kind || prevAlert?.message !== health.alert?.message;
     run.watchdogAlert = health.alert;
-    if (health.alert && !health.alert.notifiedAt) {
+    // 1) 同一次运行内同类预警最多推一次系统通知，避免滑动窗口波动导致反复轰炸；
+    // 2) 对委托子任务的 loop 疑似打转，若即将由负责人 L2 自动巡检，先静默交给 L2 确认真异常后再提示，不直接弹系统通知打扰用户。
+    const deferLoopToCheckin = health.alert?.kind === "loop" && health.shouldAutoCheckin;
+    const alreadyNotified = health.alert ? !!run.notifiedAlertKinds?.has(health.alert.kind) : false;
+    if (health.alert && !health.alert.notifiedAt && !alreadyNotified && !deferLoopToCheckin) {
       health.alert.notifiedAt = now;
+      run.notifiedAlertKinds ??= new Set();
+      run.notifiedAlertKinds.add(health.alert.kind);
       const channel = getBotChannel(run.channelId);
       const botName = getBot(run.botId)?.name || run.botId;
       if (channel) {

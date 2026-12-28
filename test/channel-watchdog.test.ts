@@ -14,11 +14,31 @@ import {
 
 // ---------- L1 确定性规则单测 ----------
 
-test("L1 normalizeStepSignature 归一化易变数字与哈希", () => {
+test("L1 normalizeStepSignature 归一化易变数字与哈希，并避免正常探索误判打转", () => {
   const a = normalizeStepSignature("tool", "ps -p 12345 && git show a1b2c3d4e5");
   const b = normalizeStepSignature("tool", "ps -p 98765 && git show deadbeef12");
   assert.equal(a, b);
   assert.match(a, /^tool:ps -p <n> && git show <hex>$/);
+
+  // 思考/说明步骤与无参数笼统工具名不参与打转计数
+  assert.equal(normalizeStepSignature("thinking", "正在分析代码结构"), "");
+  assert.equal(normalizeStepSignature("note", "步骤说明"), "");
+  assert.equal(normalizeStepSignature("tool", "读取文件"), "");
+  assert.equal(normalizeStepSignature("tool", "Edit"), "");
+
+  // 长路径读不同文件：保留尾部文件名，不误判为同一操作
+  const prefix = "/Users/qijie/project/very-long-monorepo-workspace-directory-name/packages/core/src/modules/";
+  const f1 = normalizeStepSignature("tool", `read_file ${prefix}alpha.ts`);
+  const f2 = normalizeStepSignature("tool", `read_file ${prefix}beta.ts`);
+  assert.notEqual(f1, f2);
+
+  // 分段读同一个文件的不同行号或翻页：保留范围差异，不误判为原地打转
+  const p1 = normalizeStepSignature("tool", "read_file src/hub.ts L1-L100");
+  const p2 = normalizeStepSignature("tool", "read_file src/hub.ts L101-L200");
+  assert.notEqual(p1, p2);
+  const pg1 = normalizeStepSignature("tool", "fetch_issues page=1");
+  const pg2 = normalizeStepSignature("tool", "fetch_issues page=2");
+  assert.notEqual(pg1, pg2);
 });
 
 test("L1 detectStepLoop 识别窗口内重复打转", () => {

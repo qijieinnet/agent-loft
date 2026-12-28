@@ -564,6 +564,8 @@ a.att-file:hover {
   display: flex;
   gap: 4px;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   /* 两类消息预留相同高度，隐藏时也占位，展开操作栏不会改变消息间距。 */
   min-height: 28px;
   opacity: 0;
@@ -612,11 +614,23 @@ a.att-file:hover {
 
 .ai-actions .footer-note {
   margin-left: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-actions .footer-model {
+  margin-left: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ai-actions .icon-btn {
   width: 28px;
   height: 28px;
+  flex-shrink: 0;
 }
 
 .ai-actions .icon-btn svg {

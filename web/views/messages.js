@@ -1,4 +1,4 @@
-import { agentIcon, fill, h, icon, isTouch, starsLoader, toast } from "../lib/dom.js";
+import { fill, h, icon, isTouch, starsLoader, toast } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { NEW_DRAFT, conversationDraftKey } from "../lib/drafts.js";
 import { serverNow, setServerTime } from "../lib/time.js";
@@ -376,7 +376,6 @@ export async function openConversation(key) {
     bulk = false;
   }
   clampLongUsers(S.items);
-  syncAiEngineBadges();
   markLatestAi();
   updateCtxVisibility();
   scheduleNav();
@@ -908,52 +907,18 @@ function patchAi(item) {
   else if (v.error?.textContent !== item.error) v.error = h("div", { class: "error-box" }, item.error);
 
   if (item.interrupted && !v.interrupted) v.interrupted = h("div", { class: "footer-note" }, item.interrupted);
-  syncAiEngineBadge(item, v);
-  placeChildren(item.el, [v.engineTag, v.steps, v.body, v.thinking, v.error, v.interrupted, renderAiActions(item, body)]);
-}
-
-function isMultiEngineConv() {
-  const agents = new Set();
-  for (const x of S.items) {
-    if (x.type === "ai" && x.agent) agents.add(x.agent);
-    if (agents.size > 1) return true;
-  }
-  return false;
-}
-
-function syncAiEngineBadge(item, v) {
-  const convAgent = S.convs.get(S.current)?.agent;
-  const showEngineTag = !!item.agent && !item.segment && (isMultiEngineConv() || (convAgent && item.agent !== convAgent));
-  if (showEngineTag) {
-    const label = composerModelLabel(item.agent, modelName(item.agent, item.model) || item.model || agentLabel(item.agent));
-    const tagKey = `${item.agent}:${label}`;
-    if (v.engineTagKey !== tagKey) {
-      v.engineTagKey = tagKey;
-      v.engineTag = h(
-        "div",
-        { class: "msg-engine-badge", title: `${agentLabel(item.agent)} · ${label}` },
-        agentIcon(item.agent, "msg-engine-icon"),
-        h("span", {}, label),
-      );
-    }
-  } else {
-    v.engineTag = null;
-    v.engineTagKey = null;
-  }
-}
-
-function syncAiEngineBadges() {
-  if (!isMultiEngineConv()) return;
-  for (const it of S.items) {
-    if (it.type === "ai" && it.el) updateItem(it);
-  }
+  placeChildren(item.el, [v.steps, v.body, v.thinking, v.error, v.interrupted, renderAiActions(item, body)]);
 }
 
 function renderAiActions(item, body) {
   if (!item.done || item.segment || !(body || item.footer)) return null;
   const key = S.current;
   const fork = item.anchor && S.convs.get(key)?.canFork ? () => forkConversation(item.anchor, key) : null;
-  return renderReplyActions(body, item.at, item.footer, { fork });
+  const modelAgent = item.agent || S.convs.get(key)?.agent;
+  const model = item.model || item.agent
+    ? composerModelLabel(modelAgent, modelName(modelAgent, item.model) || item.model || agentLabel(modelAgent))
+    : "";
+  return renderReplyActions(body, item.at, item.footer, { fork, model });
 }
 
 /**
@@ -1134,7 +1099,6 @@ export function applyEvent(env) {
       if (ev.agent) ai.agent = ev.agent;
       if (ev.model) ai.model = ev.model;
       updateItem(ai);
-      syncAiEngineBadges();
       if (!ev.silent) {
         S.displayedResult = { key: env.key, at: ev.at };
         if (!bulk) WS.presence();

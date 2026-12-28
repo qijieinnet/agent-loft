@@ -231,19 +231,76 @@ button.ctx-item:hover {
   height: 14px;
 }
 
-.ch-model-pill .ch-pill-bot {
+/* 群聊输入框叠层图标：顶层显示 Bot 头像，底层右侧仅探出一点点引擎图标 */
+.ch-pill-avatar-stack {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  max-width: 68px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
-  color: var(--fg-soft);
-  font-size: 11.5px;
-  font-weight: 500;
+  width: 26px;
+  height: 19px;
   flex-shrink: 0;
+}
+.ch-pill-engine-under {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--fg) 7%, var(--bg-input));
+  z-index: 1;
+}
+.ch-pill-engine-under .pill-agent-icon,
+.ch-pill-engine-under svg,
+.ch-pill-engine-under img {
+  width: 12px;
+  height: 12px;
+}
+.ch-pill-bot-over {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-input);
+  box-shadow: 0 0 0 1.5px var(--bg-input);
+  overflow: hidden;
+  z-index: 2;
+}
+.ch-pill-bot-over .bot-avatar {
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+  line-height: 1;
+  border-radius: 50%;
+}
+.ch-pill-bot-over .bot-avatar img {
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+  border-radius: 50%;
+}
+.ch-pill-bot-initial {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--bg);
+  background: color-mix(in srgb, var(--fg) 78%, transparent);
 }
 
 @media (max-width: 520px) {
@@ -251,9 +308,6 @@ button.ctx-item:hover {
     max-width: min(220px, 56vw);
     padding: 0 8px;
     font-size: 13px;
-  }
-  .ch-model-pill .ch-pill-bot {
-    max-width: 52px;
   }
 }
 

@@ -5,10 +5,11 @@ import { clockTime, tidyFooter } from "../lib/time.js";
 import { ui } from "../state.js";
 import { saveMessageToMemo } from "./memo-chat-bridge.js";
 
-export function renderReplyActions(text, at, footer, { fork, quote } = {}) {
+export function renderReplyActions(text, at, footer, { fork, quote, model } = {}) {
   const note = [at ? clockTime(at) : "", tidyFooter(footer)].filter(Boolean).join("　");
+  const modelLabel = typeof model === "string" ? model.trim() : "";
   const hasMenu = !!(text || fork || quote);
-  if (!hasMenu && !note) return null;
+  if (!hasMenu && !note && !modelLabel) return null;
 
   const openMore = (e) => {
     const button = e.currentTarget;
@@ -31,5 +32,6 @@ export function renderReplyActions(text, at, footer, { fork, quote } = {}) {
   return h("div", { class: "ai-actions" },
     text ? h("button", { type: "button", class: "icon-btn", title: "复制", onclick: () => copyText(text) }, icon("copy")) : null,
     hasMenu ? h("button", { type: "button", class: "icon-btn", title: "更多", "aria-expanded": "false", onclick: openMore }, icon("more")) : null,
-    note ? h("span", { class: "footer-note" }, note) : null);
+    note ? h("span", { class: "footer-note" }, note) : null,
+    modelLabel ? h("span", { class: "footer-note footer-model", title: modelLabel }, modelLabel) : null);
 }

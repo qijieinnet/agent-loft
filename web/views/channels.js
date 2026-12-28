@@ -1372,25 +1372,6 @@ function patchChannelAi(entry) {
       m.authorKind === "task" ? h("span", { class: "ch-task-pill" }, "定时任务") : null,
     );
   }
-  if (isBot && m.engine) {
-    const mLabel = composerModelLabel(m.engine, modelName(m.engine, m.model) || m.model || agentLabel(m.engine));
-    const badgeKey = `${m.engine}:${mLabel}`;
-    if (v.engineBadgeKey !== badgeKey) {
-      v.engineBadge?.remove();
-      v.engineBadgeKey = badgeKey;
-      v.engineBadge = h(
-        "span",
-        { class: "ch-ai-engine", title: `${agentLabel(m.engine)} · ${mLabel}` },
-        agentIcon(m.engine, "ch-ai-engine-icon"),
-        h("span", {}, mLabel),
-      );
-      v.head.append(v.engineBadge);
-    }
-  } else {
-    v.engineBadge?.remove();
-    v.engineBadge = null;
-    v.engineBadgeKey = null;
-  }
 
   v.replyQuote = entry.relation ? null : renderReplyQuote(m, false);
   if (entry.relation) {
@@ -1455,13 +1436,17 @@ function patchChannelAi(entry) {
     v.cancelled = null;
   }
 
+  const modelLabel = isBot && (m.model || m.engine)
+    ? composerModelLabel(m.engine || botInfo?.agent || "claude", modelName(m.engine || botInfo?.agent || "claude", m.model) || m.model || agentLabel(m.engine))
+    : "";
   if (working || m.status === "waiting") {
     v.actions = null;
-  } else if (!v.actions || v.actionsText !== m.text || v.actionsFooter !== m.footer || v.actionsAt !== m.createdAt) {
+  } else if (!v.actions || v.actionsText !== m.text || v.actionsFooter !== m.footer || v.actionsAt !== m.createdAt || v.actionsModel !== modelLabel) {
     v.actionsText = m.text;
     v.actionsFooter = m.footer;
     v.actionsAt = m.createdAt;
-    v.actions = renderReplyActions(m.text, m.createdAt, m.footer, { quote: () => quoteChannelMessage(m) });
+    v.actionsModel = modelLabel;
+    v.actions = renderReplyActions(m.text, m.createdAt, m.footer, { quote: () => quoteChannelMessage(m), model: modelLabel });
   }
 
   placeChildren(entry.root, [
@@ -2191,7 +2176,6 @@ function syncChannelModelButton() {
   }
   void allAgentCatalogs().catch(() => {});
   const displayModel = modelName(engine, rawModel) ?? (catalogLoaded.has(engine) ? agentLabel(engine) : (rawModel || agentLabel(engine)));
-  const multiBot = (ch.bots?.length ?? 0) > 1;
   const curTopic = C.topicId ? ch.topics?.find((t) => t.id === C.topicId) : null;
   const readOnly = curTopic?.mode === "read" || curTopic?.mode === "ask";
   const channelId = ch.id;
@@ -2201,6 +2185,18 @@ function syncChannelModelButton() {
   const picker = ui.menu?.dataset.for === "ch-model" ? ui.menu : null;
   if (picker && !picker.matchesContext()) closeMenu();
 
+  // 群聊输入框叠层图标：顶层展示 Bot 头像，底层右侧仅探出一点点引擎图标
+  const hasCustomAvatar = !!(bot.avatar || (bot.expert && !bot.expert.builtin));
+  const botAvatarNode = hasCustomAvatar
+    ? renderBotAvatar({ name: bot.name, avatar: bot.avatar, expert: bot.expert })
+    : h("span", { class: "ch-pill-bot-initial" }, (bot.name || "B").slice(0, 1));
+  const stackedIcon = h(
+    "span",
+    { class: "ch-pill-avatar-stack", "aria-hidden": "true" },
+    h("span", { class: "ch-pill-engine-under" }, agentIcon(engine, "pill-agent-icon")),
+    h("span", { class: "ch-pill-bot-over" }, botAvatarNode),
+  );
+
   fill(
     C.modelSlotEl,
     h(
@@ -2208,7 +2204,8 @@ function syncChannelModelButton() {
       {
         type: "button",
         class: "model-pill ch-model-pill",
-        title: `切换 ${bot.name} 的引擎与模型（${agentLabel(engine)} · ${composerModelLabel(engine, displayModel)}）`,
+        title: `${bot.name} · ${agentLabel(engine)} · ${composerModelLabel(engine, displayModel)}`,
+        "aria-label": `切换 ${bot.name} 的引擎与模型`,
         "aria-haspopup": "dialog",
         "aria-expanded": String(ui.menu?.dataset.for === "ch-model"),
         onclick: () =>
@@ -2219,6 +2216,28 @@ function syncChannelModelButton() {
             topicId,
             readOnlyTopic: readOnly,
             matchesContext: () => S.view === "channel" && C.id === channelId && C.topicId === topicId && effectiveChannelModelBot()?.botId === botId,
+            onOptimistic: (next) => {
+              if (C.id !== channelId) return;
+              const target = C.detail?.channel?.bots?.find((b) => b.botId === botId);
+              if (!target) return;
+              if (topicId) {
+                target.topicEngines = {
+                  ...(target.topicEngines ?? {}),
+                  [topicId]: {
+                    agent: next.agent,
+                    ...(next.model ? { model: next.model } : {}),
+                    ...(next.effort ? { effort: next.effort } : {}),
+                    ...(next.fastModel ? { fastModel: next.fastModel } : {}),
+                  },
+                };
+              } else {
+                target.agent = next.agent;
+                target.model = next.model;
+                target.effort = next.effort;
+                target.fastModel = next.fastModel;
+              }
+              syncChannelModelButton();
+            },
             onUpdated: (res) => {
               if (res?.channel && C.id === channelId) {
                 C.detail = { ...C.detail, ...res };
@@ -2227,10 +2246,7 @@ function syncChannelModelButton() {
             },
           }),
       },
-      multiBot
-        ? h("span", { class: "ch-pill-bot" }, bot.name)
-        : null,
-      agentIcon(engine, "pill-agent-icon"),
+      stackedIcon,
       h("span", { class: "model-name" }, composerModelLabel(engine, displayModel)),
       effort ? h("span", { class: "sub", title: effort }, effortLabel(effort)) : null,
       h("span", { class: "picker-prompt" }, "选择推理强度"),

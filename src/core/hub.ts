@@ -3219,7 +3219,8 @@ class Hub extends EventEmitter<{
           clearConversationToolAllows(key);
           this.rememberRuntime(key, live);
           this.live.delete(key);
-          await live.session.dispose().catch(() => {});
+          // 异步释放旧进程，避免 CLI 优雅退出耗时拖慢前端切换响应
+          void live.session.dispose().catch(() => {});
         }
       }
 

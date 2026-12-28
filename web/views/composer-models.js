@@ -28,9 +28,9 @@ function shortProviderLabel(id, label) {
 
 /**
  * 统一「引擎 + 模型 + 思考程度」一屏选择器（私聊 / Bot 窗口 / 群聊输入框共用）：
- * - 顶部：横向 Provider 胶囊条（多引擎可用时展示，只读话题自动锁定不支持只读的引擎）；
- * - 中部：独立可滚动模型列表，点选立即生效；
- * - 底部：思考程度滑块 + 快速模式 + 恢复默认（随选中模型的能力自动显隐），一屏完成无需来回切页。
+ * - 顶部：横向 Provider 胶囊条（支持鼠标滚轮直接横向滚动，只读话题自动锁定不支持只读的引擎）；
+ * - 中部：独立可滚动模型列表（按引擎严格分桶，乐观更新零延迟）；
+ * - 底部：思考程度滑块 + 快速模式 + 重置按钮（位于当前思考程度前面）。
  */
 export async function openEngineModelPicker(opts) {
   const {
@@ -45,6 +45,7 @@ export async function openEngineModelPicker(opts) {
     botContext = null,
     matchesContext,
     loadInitial,
+    onOptimistic,
     onSameEngineSave,
     onSwitchEngine,
   } = opts;
@@ -80,7 +81,8 @@ export async function openEngineModelPicker(opts) {
   let activeAgent = initialAgent;
   let browsingAgent = initialAgent;
   let providers = cachedAgentCatalogs() ?? [];
-  let models = [];
+  /** 按引擎严格隔离模型列表，绝不出现切引擎后串显示旧引擎模型的问题 */
+  const modelsByAgent = new Map();
   let current = initialModel;
   let currentEffort = initialEffort;
   let fastModel = initialFastModel;
@@ -89,7 +91,7 @@ export async function openEngineModelPicker(opts) {
   let provisional = false;
   let setAsBotDefault = false;
   let pendingCrossEffort = null;
-  let busy = false;
+  let opSeq = 0;
 
   const isOpen = () => ui.menu === pop && pop.matchesContext();
 
@@ -98,8 +100,11 @@ export async function openEngineModelPicker(opts) {
   }
 
   function modelsFor(agentId) {
-    if (agentId === activeAgent && models.length) return models;
-    return providerOf(agentId)?.models ?? catalogLoaded.get(agentId) ?? [];
+    const own = modelsByAgent.get(agentId);
+    if (own?.length) return own;
+    const fromProvider = providerOf(agentId)?.models;
+    if (fromProvider?.length) return fromProvider;
+    return catalogLoaded.get(agentId) ?? [];
   }
 
   function supportsEffortFor(agentId) {
@@ -127,6 +132,30 @@ export async function openEngineModelPicker(opts) {
     return m?.efforts ?? [];
   }
 
+  function snapshotState() {
+    return {
+      activeAgent,
+      browsingAgent,
+      current,
+      currentEffort,
+      fastModel,
+      effortSupported,
+      configuredEffort: [...configuredEffort],
+    };
+  }
+
+  function restoreState(snap) {
+    activeAgent = snap.activeAgent;
+    browsingAgent = snap.browsingAgent;
+    current = snap.current;
+    currentEffort = snap.currentEffort;
+    fastModel = snap.fastModel;
+    effortSupported = snap.effortSupported;
+    configuredEffort = snap.configuredEffort;
+    onOptimistic?.({ agent: activeAgent, model: current, effort: currentEffort, fastModel });
+    if (isOpen()) renderUnified(false);
+  }
+
   function buildProviderBar() {
     if (!allowEngineSwitch) return null;
     const list = providers.length ? providers : S.agents.filter((a) => a.enabled !== false).map((a) => ({
@@ -140,6 +169,15 @@ export async function openEngineModelPicker(opts) {
     if (list.length <= 1) return null;
 
     const bar = h("div", { class: "picker-providers", role: "tablist", "aria-label": "切换引擎" });
+    // 鼠标滚轮直接驱动引擎栏横向滚动，无需按住 Shift
+    bar.addEventListener("wheel", (e) => {
+      if (bar.scrollWidth <= bar.clientWidth) return;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (!delta) return;
+      e.preventDefault();
+      bar.scrollLeft += delta;
+    }, { passive: false });
+
     for (const p of list) {
       const locked = readOnlyTopic && p.supportsReadOnly === false;
       const selected = p.id === browsingAgent;
@@ -155,16 +193,20 @@ export async function openEngineModelPicker(opts) {
             disabled: locked,
             title: locked ? `${p.label} 暂不支持只读/问答话题` : p.label,
             onclick: async () => {
-              if (busy || locked) return;
+              if (locked) return;
               browsingAgent = p.id;
               pendingCrossEffort = null;
+              if (isOpen()) renderUnified(false);
               if (!modelsFor(p.id).length) {
                 try {
                   const loaded = await agentCatalog(p.id);
-                  if (providerOf(p.id)) providerOf(p.id).models = loaded;
+                  if (loaded?.length) {
+                    modelsByAgent.set(p.id, loaded);
+                    if (providerOf(p.id)) providerOf(p.id).models = loaded;
+                  }
                 } catch {}
+                if (isOpen() && browsingAgent === p.id) renderUnified(false);
               }
-              if (isOpen()) renderUnified(false);
             },
           },
           agentIcon(p.id, "picker-provider-icon"),
@@ -188,7 +230,6 @@ export async function openEngineModelPicker(opts) {
         class: "picker-default-toggle",
         "aria-checked": String(setAsBotDefault),
         onclick: () => {
-          if (busy) return;
           setAsBotDefault = !setAsBotDefault;
           renderUnified(false);
         },
@@ -198,29 +239,37 @@ export async function openEngineModelPicker(opts) {
     );
   }
 
-  async function saveSameEngine(kind, value) {
+  async function saveSameEngine(kind, value, seq, rollback) {
     if (!pop.matchesContext()) return false;
     const res = await onSameEngineSave(kind, value);
-    if (!res) return false;
+    if (seq !== opSeq) return false;
+    if (!res) {
+      if (rollback) restoreState(rollback);
+      return false;
+    }
     if (res.fastModel !== undefined) fastModel = res.fastModel;
     if (res.effort !== undefined) currentEffort = res.effort;
     if (res.model !== undefined) current = res.model;
     if (kind === "effort") currentEffort = value;
     if (kind === "model") current = value;
+    if (isOpen()) renderUnified(false);
     return true;
   }
 
-  async function commitSwitch(targetAgent, modelId, effortValue) {
+  async function commitSwitch(targetAgent, modelId, effortValue, seq, rollback) {
     const res = await onSwitchEngine({
       agent: targetAgent,
       ...(modelId !== undefined ? { model: modelId } : {}),
       ...(effortValue !== undefined ? { effort: effortValue } : {}),
       setAsBotDefault,
     });
-    if (!res) return false;
+    if (seq !== opSeq) return false;
+    if (!res) {
+      if (rollback) restoreState(rollback);
+      return false;
+    }
     activeAgent = targetAgent;
     browsingAgent = targetAgent;
-    models = modelsFor(targetAgent);
     current = res.model ?? modelId ?? current;
     currentEffort = res.effort ?? effortValue ?? providerOf(targetAgent)?.defaults?.effort;
     fastModel = res.fastModel;
@@ -236,28 +285,51 @@ export async function openEngineModelPicker(opts) {
       const mLabel = composerModelLabel(targetAgent, modelName(targetAgent, current) || current || shortProviderLabel(targetAgent));
       toast(`已切换至 ${shortProviderLabel(targetAgent)} · ${mLabel}，将在下一轮生效`);
     }
+    if (isOpen()) renderUnified(false);
     return true;
   }
 
-  async function pickModel(targetAgent, modelObj) {
-    if (busy || !pop.matchesContext()) return;
+  function applyOptimisticModel(targetAgent, modelObj, effortOverride) {
+    const targetEffortCap = providerOf(targetAgent)?.capabilities?.effort
+      ?? S.agents.find((a) => a.id === targetAgent)?.capabilities?.effort
+      ?? true;
+    const supported = targetEffortCap ? (modelObj?.efforts ?? []) : [];
+    const desiredEffort = effortOverride
+      ?? (targetAgent === activeAgent ? currentEffort : (providerOf(targetAgent)?.defaults?.effort ?? catalogDefaults.get(targetAgent)?.effort))
+      ?? modelObj?.defaultEffort;
+    const nextEffort = supported.includes(desiredEffort)
+      ? desiredEffort
+      : ([providerOf(targetAgent)?.defaults?.effort, catalogDefaults.get(targetAgent)?.effort, modelObj?.defaultEffort].find((v) => supported.includes(v)));
+    activeAgent = targetAgent;
+    browsingAgent = targetAgent;
+    current = modelObj?.id ?? current;
+    currentEffort = nextEffort;
+    if (fastModel && fastModel !== current) fastModel = undefined;
+    effortSupported = targetEffortCap;
+    configuredEffort = [providerOf(targetAgent)?.defaults?.effort ?? catalogDefaults.get(targetAgent)?.effort];
+    provisional = false;
+    onOptimistic?.({ agent: activeAgent, model: current, effort: currentEffort, fastModel });
+    if (isOpen()) renderUnified(false);
+  }
+
+  function pickModel(targetAgent, modelObj) {
+    if (!pop.matchesContext()) return;
     const sameEngine = targetAgent === activeAgent;
     const currentSelected = sameEngine ? selectedModelFor(activeAgent) : null;
     if (sameEngine && !provisional && modelObj === currentSelected && !setAsBotDefault) return;
-    busy = true;
-    try {
-      if (sameEngine && !setAsBotDefault) {
-        const ok = await saveSameEngine("model", modelObj.id);
-        if (ok && isOpen()) renderUnified(false);
-      } else {
-        const eff = pendingCrossEffort && modelObj.efforts?.includes(pendingCrossEffort)
-          ? pendingCrossEffort
-          : undefined;
-        const ok = await commitSwitch(targetAgent, modelObj.id, eff);
-        if (ok && isOpen()) renderUnified(false);
-      }
-    } finally {
-      busy = false;
+
+    const seq = ++opSeq;
+    const rollback = snapshotState();
+    const eff = !sameEngine && pendingCrossEffort && modelObj.efforts?.includes(pendingCrossEffort)
+      ? pendingCrossEffort
+      : undefined;
+    // 零延迟乐观更新：选中态、思考滑块与输入框胶囊瞬间响应
+    applyOptimisticModel(targetAgent, modelObj, eff);
+
+    if (sameEngine && !setAsBotDefault) {
+      void saveSameEngine("model", modelObj.id, seq, rollback);
+    } else {
+      void commitSwitch(targetAgent, modelObj.id, eff, seq, rollback);
     }
   }
 
@@ -291,31 +363,23 @@ export async function openEngineModelPicker(opts) {
         )
       : null;
 
-    let nextEffort;
     let slider;
-    async function commitEffort(value) {
-      nextEffort = value;
-      if (busy) return;
-      busy = true;
-      try {
-        while (nextEffort && pop.matchesContext()) {
-          const next = nextEffort;
-          nextEffort = undefined;
-          if (browsingAgent === activeAgent) {
-            if (next !== currentEffort) {
-              const ok = await saveSameEngine("effort", next);
-              if (!ok && !nextEffort) slider?.restore(currentEffort ?? initial);
-            }
-          } else {
-            // 在预览另一家供应商时拖动滑块：直接按该供应商默认模型 + 所选思考档位一步切换生效
-            pendingCrossEffort = next;
-            const targetModel = selectedModelFor(browsingAgent);
-            const ok = await commitSwitch(browsingAgent, targetModel?.id, next);
-            if (ok && isOpen()) renderUnified(false);
-          }
-        }
-      } finally {
-        busy = false;
+    function commitEffort(value) {
+      if (!pop.matchesContext()) return;
+      const seq = ++opSeq;
+      const rollback = snapshotState();
+      if (browsingAgent === activeAgent) {
+        if (value === currentEffort) return;
+        currentEffort = value;
+        onOptimistic?.({ agent: activeAgent, model: current, effort: currentEffort, fastModel });
+        void saveSameEngine("effort", value, seq, rollback);
+      } else {
+        // 预览另一家供应商时拖动滑块：立即按该供应商默认模型 + 所选思考档位乐观切换
+        pendingCrossEffort = value;
+        const targetModel = selectedModelFor(browsingAgent);
+        const targetAgent = browsingAgent;
+        applyOptimisticModel(targetAgent, targetModel, value);
+        void commitSwitch(targetAgent, targetModel?.id, value, seq, rollback);
       }
     }
 
@@ -343,13 +407,14 @@ export async function openEngineModelPicker(opts) {
           "aria-label": "快速模式",
           "aria-checked": String(fastModel === model.id),
           title: speed ? `快速模式（${speed} 倍速度，用量更多）` : "快速模式（用量更多）",
-          onclick: async () => {
-            if (busy) return;
-            busy = true;
-            const ok = await saveSameEngine("fastModel", fastModel === model.id ? "" : model.id);
-            busy = false;
-            if (ok) fastBtn.setAttribute("aria-checked", String(fastModel === model.id));
-            if (nextEffort) void commitEffort(nextEffort);
+          onclick: () => {
+            const seq = ++opSeq;
+            const rollback = snapshotState();
+            const nextFast = fastModel === model.id ? "" : model.id;
+            fastModel = nextFast || undefined;
+            fastBtn.setAttribute("aria-checked", String(fastModel === model.id));
+            onOptimistic?.({ agent: activeAgent, model: current, effort: currentEffort, fastModel });
+            void saveSameEngine("fastModel", nextFast, seq, rollback);
           },
         },
         icon("bolt"),
@@ -362,15 +427,26 @@ export async function openEngineModelPicker(opts) {
       h(
         "div",
         { class: "picker-effort-bar" },
-        h("span", { class: "picker-effort-left" }, fastBtn, levels.length ? h("span", { class: "picker-effort-title" }, "思考程度") : h("span", { class: "picker-effort-title" }, "快速模式")),
-        h("span", { class: "picker-effort-right" }, levels.length ? valEl : null, resetBtn),
+        h(
+          "span",
+          { class: "picker-effort-left" },
+          fastBtn,
+          levels.length ? h("span", { class: "picker-effort-title" }, "思考程度") : h("span", { class: "picker-effort-title" }, "快速模式"),
+        ),
+        // 刷新按钮放在当前思考程度值前面：[刷新] 高
+        h("span", { class: "picker-effort-right" }, resetBtn, levels.length ? valEl : null),
       ),
       slider?.el,
     );
   }
 
   function renderUnified(focus) {
+    const prevBarScroll = pop.querySelector(".picker-providers")?.scrollLeft ?? 0;
+    const prevListScroll = pop.querySelector(".picker-options")?.scrollTop ?? 0;
+    const prevAgent = pop.dataset.browsingAgent;
+
     const targetAgent = browsingAgent;
+    pop.dataset.browsingAgent = targetAgent;
     const listModels = modelsFor(targetAgent);
     const shown = visibleModels(targetAgent, listModels);
     const selected = targetAgent === activeAgent ? selectedModelFor(activeAgent) : null;
@@ -384,7 +460,7 @@ export async function openEngineModelPicker(opts) {
             type: "button",
             class: "picker-option",
             "aria-pressed": String(isPicked),
-            onclick: () => void pickModel(targetAgent, m),
+            onclick: () => pickModel(targetAgent, m),
           },
           h("span", { class: "picker-option-name" }, composerModelLabel(targetAgent, m.label || m.id)),
           isPicked ? icon("check") : null,
@@ -416,17 +492,38 @@ export async function openEngineModelPicker(opts) {
     );
     if (!shown.length) fill(list, h("div", { class: "pop-error" }, "暂无可选模型"));
     position();
-    const active = list.querySelector('[aria-pressed="true"]') ?? list.querySelector("button");
-    active?.scrollIntoView({ block: "nearest" });
-    if (focus) active?.focus({ preventScroll: true });
+    if (bar) {
+      bar.scrollLeft = prevBarScroll;
+      if (prevAgent !== targetAgent) {
+        bar.querySelector(".picker-provider.is-selected")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+      }
+    }
+    if (prevAgent === targetAgent) {
+      list.scrollTop = prevListScroll;
+    } else {
+      const active = list.querySelector('[aria-pressed="true"]') ?? list.querySelector("button");
+      active?.scrollIntoView({ block: "nearest" });
+    }
+    if (focus) {
+      const active = list.querySelector('[aria-pressed="true"]') ?? list.querySelector("button");
+      active?.focus({ preventScroll: true });
+    }
   }
 
   function renderData(data) {
     const focus = !pop.childElementCount || pop.contains(document.activeElement);
-    ({ models, current, currentEffort, fastModel, effortSupported = true } = data);
-    if (data.configuredEffort) configuredEffort = data.configuredEffort;
-    current ||= (models.find((m) => m.isDefault) ?? models.find((m) => m.id === "default"))?.id;
-    currentEffort ||= catalogDefaults.get(activeAgent)?.effort;
+    const dataAgent = data.agent ?? activeAgent;
+    if (data.models?.length) modelsByAgent.set(dataAgent, data.models);
+    if (dataAgent === activeAgent) {
+      current = data.current ?? current;
+      currentEffort = data.currentEffort ?? currentEffort;
+      fastModel = data.fastModel;
+      effortSupported = data.effortSupported ?? true;
+      if (data.configuredEffort) configuredEffort = data.configuredEffort;
+      const list = modelsFor(activeAgent);
+      current ||= (list.find((m) => m.isDefault) ?? list.find((m) => m.id === "default"))?.id;
+      currentEffort ||= catalogDefaults.get(activeAgent)?.effort;
+    }
     renderUnified(focus);
   }
 
@@ -440,6 +537,7 @@ export async function openEngineModelPicker(opts) {
   if (cachedModels?.length) {
     provisional = true;
     renderData({
+      agent: activeAgent,
       models: cachedModels,
       current: initialModel ?? catalogDefaults.get(activeAgent)?.model,
       currentEffort: initialEffort,
@@ -459,6 +557,9 @@ export async function openEngineModelPicker(opts) {
     ]);
     if (!isOpen()) return;
     providers = all;
+    for (const p of all) {
+      if (p.models?.length && !modelsByAgent.has(p.id)) modelsByAgent.set(p.id, p.models);
+    }
     if (!interacted) {
       provisional = false;
       renderData(detail);
@@ -499,12 +600,14 @@ export async function openModelPicker(_view = "effort", catalog) {
         const data = catalog ?? (await api(`/api/conversations/${encodeURIComponent(key)}/models`));
         return {
           ...data,
+          agent: data.agent ?? conv.agent,
           configuredEffort: [findExpert(conv.expert?.id ?? conv.agent)?.effort, catalogDefaults.get(conv.agent)?.effort],
         };
       }
       const models = await agentCatalog(agent);
       const expert = findExpert(expertId);
       return {
+        agent,
         models,
         current: draftPick().model || expert?.model || catalogDefaults.get(agent)?.model,
         currentEffort: draftPick().effort || expert?.effort,
@@ -512,6 +615,21 @@ export async function openModelPicker(_view = "effort", catalog) {
         effortSupported: S.agents.find((a) => a.id === agent)?.capabilities?.effort ?? true,
         configuredEffort: [expert?.effort, catalogDefaults.get(agent)?.effort],
       };
+    },
+    onOptimistic: ({ agent: nextAgent, model, effort, fastModel }) => {
+      if (!conv) return;
+      const cur = S.convs.get(key);
+      if (!cur) return;
+      S.convs.set(key, {
+        ...cur,
+        agent: nextAgent,
+        model: model || undefined,
+        runtimeModel: model || undefined,
+        effort: effort || undefined,
+        runtimeEffort: effort || undefined,
+        fastModel: fastModel || undefined,
+      });
+      renderContext();
     },
     onSameEngineSave: async (kind, value) => {
       if (conv) {
@@ -571,7 +689,7 @@ export async function openModelPicker(_view = "effort", catalog) {
 }
 
 /** 群聊输入框：为当前目标 Bot（主线或指定话题）一屏切换引擎、模型与思考程度 */
-export async function openChannelModelPicker({ anchor, channelId, bot, topicId, readOnlyTopic, matchesContext, onUpdated }) {
+export async function openChannelModelPicker({ anchor, channelId, bot, topicId, readOnlyTopic, matchesContext, onOptimistic, onUpdated }) {
   const topicCfg = topicId ? bot.topicEngines?.[topicId] : null;
   let activeAgent = topicCfg?.agent || bot.agent || "claude";
   const activeModel = topicCfg ? topicCfg.model : bot.model;
@@ -594,6 +712,7 @@ export async function openChannelModelPicker({ anchor, channelId, bot, topicId, 
     loadInitial: async () => {
       const models = await agentCatalog(activeAgent).catch(() => catalogLoaded.get(activeAgent) ?? []);
       return {
+        agent: activeAgent,
         models,
         current: activeModel || catalogDefaults.get(activeAgent)?.model,
         currentEffort: activeEffort || catalogDefaults.get(activeAgent)?.effort,
@@ -601,6 +720,10 @@ export async function openChannelModelPicker({ anchor, channelId, bot, topicId, 
         effortSupported: S.agents.find((a) => a.id === activeAgent)?.capabilities?.effort ?? true,
         configuredEffort: [catalogDefaults.get(activeAgent)?.effort],
       };
+    },
+    onOptimistic: (next) => {
+      activeAgent = next.agent;
+      onOptimistic?.(next);
     },
     onSameEngineSave: async (kind, value) => {
       try {
