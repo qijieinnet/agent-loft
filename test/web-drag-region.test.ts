@@ -25,7 +25,7 @@ test("macOS 桌面端顶栏拖拽区：远端舞台覆盖时禁止底层主舞�
     /html\.in-desktop\.shell-all-remote\s+#app\s+\.layout:not\(\.side-open\):not\(\.side-dragging\)\s+:is\(\.sidebar,\s*\.side-switch,\s*\.side-top\)/,
   );
   // 远端容器兜底声明 no-drag，且顶栏与设置页的服务器切换条容器为 no-drag
-  assert.match(topbar, /\.in-desktop\s+:is\(\.server-frames,\s*\.server-frame\)/);
+  assert.match(topbar, /\.in-desktop\s+:is\(\.server-frames,\s*\.server-frame,\s*\.srv-pill\)/);
   assert.match(topbar, /\.in-desktop\s+\.topbar\s+:is\([^)]*\.stage-srv-tabs[^)]*\)/);
   assert.match(topbar, /\.in-desktop\s+\.settings-header\s+:is\([^)]*\.settings-server-tabs[^)]*\.stage-srv-tabs[^)]*\)/);
 
