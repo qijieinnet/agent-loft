@@ -63,6 +63,7 @@ import {
   type BotChannelTask,
 } from "./bot-channels.js";
 import { botUnavailableReason, getBot, type Bot } from "./bots.js";
+import { expandChannelCommand } from "./command-catalog.js";
 import { hub, type EventEnvelope } from "./hub.js";
 import { interactions, type Interaction } from "./interactions.js";
 import { deleteConversation, getConversation } from "./store.js";
@@ -1067,7 +1068,9 @@ export async function sendChannelMessage(params: {
   if (!canAccessBotChannel(user, channelId)) throw new Error("无权向该群组发送消息");
 
   if (replyToId && getChannelMessage(replyToId)?.channelId !== channelId) throw new Error("引用消息不在当前群组");
-  const text = String(params.text ?? "").trim();
+  const rawText = String(params.text ?? "").trim();
+  const expanded = rawText ? expandChannelCommand(rawText, channel.commands) : null;
+  const text = expanded ?? rawText;
   if (!text && !attachments.length) throw new Error("消息内容不能为空");
 
   const channelBots = listChannelBots(channelId);

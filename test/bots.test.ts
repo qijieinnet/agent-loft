@@ -624,3 +624,34 @@ test("共享 Bot 成员工具继承过滤 + 自定义覆盖 + 通知自动落点
     registerBotNotifiers({ web: null, feishu: null, weixin: null });
   }
 });
+
+test("Bot 专属快捷指令：仅所有者可配置、持久化读写、允许中英文与原引擎同名指令", () => {
+  const bot = createBot(admin.id, { expertId: "claude", name: "指令测试 Bot" }, ["claude"]);
+  assert.deepEqual(bot.commands, []);
+  addBotMember(admin.id, bot.id, alice.id);
+
+  // 普通成员不能修改 Bot 的快捷指令
+  assert.throws(
+    () => updateBot(alice.id, bot.id, { commands: [{ name: "日报", description: "", prompt: "写日报" }] }),
+    /只有 Bot 所有者可以修改该设置/,
+  );
+
+  // 所有者可配置中英文与与引擎内置同名的指令（如 status）
+  updateBot(admin.id, bot.id, {
+    commands: [
+      { name: "/Status", description: "项目状态", prompt: "汇报当前项目进展" },
+      { name: "总结", description: "总结参数", prompt: "请总结：$ARGUMENTS" },
+    ],
+  });
+  const saved = getBot(bot.id)!;
+  assert.deepEqual(saved.commands, [
+    { name: "status", description: "项目状态", prompt: "汇报当前项目进展" },
+    { name: "总结", description: "总结参数", prompt: "请总结：$ARGUMENTS" },
+  ]);
+
+  // 重复指令名严格校验报错
+  assert.throws(
+    () => updateBot(admin.id, bot.id, { commands: [{ name: "status", prompt: "a" }, { name: "status", prompt: "b" }] }),
+    /重复/,
+  );
+});

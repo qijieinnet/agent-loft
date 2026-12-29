@@ -1621,3 +1621,34 @@ test("只读和问答要求强制只读引擎，普通话题不受影响", async
     assert.equal(heldTurns[0]!.interrupted, true);
   });
 });
+
+test("群组专属快捷指令：配置持久化、支持 /指令 与 @Bot /指令 展开并精准路由", async () => {
+  await withHeldChannel(undefined, async channelId => {
+    // 非创建者不能修改群快捷指令
+    assert.throws(
+      () => updateBotChannel(bob.id, channelId, { commands: [{ name: "日报", description: "", prompt: "生成日报" }] }),
+      /只有群组创建者可以修改群组设置/,
+    );
+
+    const updated = updateBotChannel(alice.id, channelId, {
+      commands: [
+        { name: "发布", description: "走发布流程", prompt: "按发布规范处理：$ARGUMENTS" },
+        { name: "review", description: "代码审查", prompt: "审查最近的改动" },
+      ],
+    });
+    assert.deepEqual(updated.commands, [
+      { name: "发布", description: "走发布流程", prompt: "按发布规范处理：$ARGUMENTS" },
+      { name: "review", description: "代码审查", prompt: "审查最近的改动" },
+    ]);
+    assert.deepEqual(getBotChannel(channelId)!.commands, updated.commands);
+
+    // 1. 直接发 /发布 + 参数：展开为完整提示词
+    const direct = await sendChannelMessage({ channelId, userId: alice.id, text: "/发布 v0.2.272" });
+    assert.equal(direct.userMessage.text, "按发布规范处理：v0.2.272");
+
+    // 2. 先 @点名 再发 /review + 补充：保留前置 @ 并精准路由到对应 Bot
+    const targeted = await sendChannelMessage({ channelId, userId: bob.id, text: "@前端专家 /review 侧边栏样式" });
+    assert.equal(targeted.userMessage.text, "@前端专家 审查最近的改动\n\n侧边栏样式");
+    assert.deepEqual(targeted.dispatchedBotIds, [feBot.id]);
+  });
+});

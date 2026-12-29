@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { clearConversationToolAllows } from "./approval-policy.js";
 import { config, resolveWorkspacePath } from "./config.js";
+import { cleanScopedCommands, type CustomCommand } from "./command-catalog.js";
 import { sql, transaction } from "./db.js";
 import {
   addScopedMemoryEntry,
@@ -75,6 +76,7 @@ export type BotChannel = {
   autoRoute: boolean;
   feishuChatId?: string;
   feishuBotId?: string;
+  commands: CustomCommand[];
   archivedAt?: number;
   resetSeq: number;
   summaryText: string;
@@ -280,6 +282,7 @@ type ChannelRow = {
   auto_route: number;
   feishu_chat_id: string | null;
   feishu_bot_id: string | null;
+  commands_json?: string | null;
   archived_at: number | null;
   reset_seq: number;
   summary_text: string;
@@ -397,6 +400,7 @@ function rowToChannel(r: ChannelRow): BotChannel {
     autoRoute: r.auto_route !== 0,
     ...(r.feishu_chat_id ? { feishuChatId: r.feishu_chat_id } : {}),
     ...(r.feishu_bot_id ? { feishuBotId: r.feishu_bot_id } : {}),
+    commands: cleanScopedCommands(parseJson<unknown>(r.commands_json, []), false),
     ...(r.archived_at ? { archivedAt: r.archived_at } : {}),
     resetSeq: r.reset_seq || 0,
     summaryText: r.summary_text || "",
@@ -833,6 +837,7 @@ export function createBotChannel(ownerId: string, input: CreateBotChannelInput, 
     autoRoute,
     ...(feishuChatId ? { feishuChatId } : {}),
     ...(feishuBotId ? { feishuBotId } : {}),
+    commands: [],
     resetSeq: 0,
     summaryText: "",
     summaryThroughSeq: 0,
@@ -904,6 +909,7 @@ export type UpdateBotChannelInput = {
   autoRoute?: boolean;
   feishuChatId?: string | null;
   feishuBotId?: string | null;
+  commands?: unknown;
 };
 
 export function updateBotChannel(actorId: string, channelId: string, patch: UpdateBotChannelInput): BotChannel {
@@ -930,6 +936,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
   const folders = patch.folders !== undefined ? normalizeFolders(patch.folders) : existing.folders;
   const isolated = patch.isolated !== undefined ? patch.isolated === true : existing.isolated;
   const autoRoute = patch.autoRoute !== undefined ? patch.autoRoute === true : existing.autoRoute;
+  const commands = patch.commands !== undefined ? cleanScopedCommands(patch.commands, true) : existing.commands;
 
   let feishuChatId = existing.feishuChatId;
   if (patch.feishuChatId !== undefined) {
@@ -956,7 +963,7 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
     `UPDATE bot_channels SET
       name = ?, title = ?, instructions = ?, icon = ?, color = ?, avatar = ?,
       cwd = ?, folders_json = ?, lead_bot_id = ?, isolated = ?, auto_route = ?,
-      feishu_chat_id = ?, feishu_bot_id = ?, updated_at = ?
+      feishu_chat_id = ?, feishu_bot_id = ?, commands_json = ?, updated_at = ?
      WHERE id = ?`,
   ).run(
     name,
@@ -972,28 +979,43 @@ export function updateBotChannel(actorId: string, channelId: string, patch: Upda
     autoRoute ? 1 : 0,
     feishuChatId ?? null,
     feishuBotId ?? null,
+    JSON.stringify(commands),
     now,
     channelId,
   );
 
   const updated = getBotChannel(channelId)!;
+  const staticChanged =
+    existing.name !== updated.name ||
+    existing.title !== updated.title ||
+    existing.instructions !== updated.instructions ||
+    existing.cwd !== updated.cwd ||
+    JSON.stringify(existing.folders) !== JSON.stringify(updated.folders) ||
+    existing.leadBotId !== updated.leadBotId ||
+    existing.isolated !== updated.isolated ||
+    existing.autoRoute !== updated.autoRoute ||
+    existing.feishuChatId !== updated.feishuChatId ||
+    existing.feishuBotId !== updated.feishuBotId;
   if (existing.feishuChatId !== updated.feishuChatId || existing.feishuBotId !== updated.feishuBotId) {
     clearChannelToolAllows(channelId);
   }
-  // 同步底层 Bot 会话的标题与工作目录
-  for (const cb of listChannelBots(channelId)) {
-    const bot = getBot(cb.botId);
-    if (!bot) continue;
-    const nextCwd = resolveChannelBotCwd(updated, bot);
-    for (const key of memberKeys(cb.convKey)) updateConversation(key, {
-      title: `#${updated.name} · ${bot.name}`,
-      cwd: nextCwd,
-      cwdExplicit: true,
-    });
+  if (existing.name !== updated.name || existing.cwd !== updated.cwd) {
+    // 同步底层 Bot 会话的标题与工作目录
+    for (const cb of listChannelBots(channelId)) {
+      const bot = getBot(cb.botId);
+      if (!bot) continue;
+      const nextCwd = resolveChannelBotCwd(updated, bot);
+      for (const key of memberKeys(cb.convKey)) updateConversation(key, {
+        title: `#${updated.name} · ${bot.name}`,
+        cwd: nextCwd,
+        cwdExplicit: true,
+      });
+    }
+    flushStore();
   }
-  flushStore();
 
-  channelContextChanged(channelId);
+  if (staticChanged) channelContextChanged(channelId);
+  else botChannelEvents.emit("changed", channelUserIds(channelId), channelId);
   return updated;
 }
 

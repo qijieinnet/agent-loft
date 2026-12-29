@@ -19,6 +19,7 @@ import { editTaskById, openTaskForm, runTaskById } from "./tasks.js";
 import { selectRightPanel } from "./workspace-entry.js";
 
 import { autoSizeTextarea, focusSheetPage, leaveSheet, openCreationSheet, resizeTextarea, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow, syncAutoSizeTextareas } from "./settings-sheet.js";
+import { renderScopedCommandsPanel, summarizeScopedCommands } from "./scoped-commands.js";
 
 const D = {
   open: false,
@@ -1002,10 +1003,15 @@ async function loadDetail(botId, background = false) {
 }
 
 const botPageNames = {
-  overview: "Bot 信息", identity: "引擎与工具", runner: "后台巡检", ops: "自动化与滚存",
+  overview: "Bot 信息", identity: "引擎与工具", commands: "快捷指令", runner: "后台巡检", ops: "自动化与滚存",
   notebook: "工作状态本", routines: "例行与监听", requests: "请求", activity: "活动",
   memory: "通知与记忆", members: "共享成员",
 };
+
+document.addEventListener("aim:open-bot-drawer", (e) => {
+  const botId = e.detail?.botId;
+  if (botId) openBotDrawer(botId, e.detail?.tab || "overview");
+});
 
 function goBotPage(page) {
   return leaveSheet(ui.botDrawer, () => {
@@ -1034,6 +1040,7 @@ function renderDrawerBody() {
   }
   if (D.tab === "overview") renderBotInfo(D.detail);
   else if (D.tab === "identity") renderBotIdentity(D.detail.bot);
+  else if (D.tab === "commands") renderBotCommands(D.detail.bot);
   else if (D.tab === "notebook") renderBotNotebook(D.detail.bot);
   else if (D.tab === "runner") renderBotRunner(D.detail.bot);
   else if (D.tab === "ops") renderBotAutomation(D.detail.bot);
@@ -1065,6 +1072,7 @@ function renderBotInfo({ bot, requests, boundFeishuBots, weixinBinding }) {
   fill(ui.botDrawerBody, bot.unavailable ? h("div", { class: "bot-alert" }, bot.unavailable) : null,
     profile,
     sheetGroup("运行设置", row("identity", "spark", [bot.expert?.name || bot.expertId, bot.cwd].filter(Boolean).join(" · ")),
+      row("commands", "bolt", summarizeScopedCommands(bot.commands)),
       row("runner", "gauge", bot.heartbeat?.enabled ? `每 ${bot.heartbeat.intervalMin} 分钟` : "未启用"),
       row("ops", "terminal", bot.autoRollover?.enabled ? "已开启自动滚存" : "手动滚存")),
     sheetGroup("工作与记录", row("notebook", "notebook", bot.notebook?.updatedAt && relTime(bot.notebook.updatedAt)),
@@ -1074,6 +1082,25 @@ function renderBotInfo({ bot, requests, boundFeishuBots, weixinBinding }) {
     sheetGroup("共享与通知", row("members", "chat", bot.isShared ? `${bot.members.length} 位成员` : "个人私有"),
       row("memory", "bookmark", bindings.join("、"))),
     bot.isOwner ? sheetGroup(null, sheetRow("删除 Bot", "trash", null, () => deleteBot(bot), true)) : null);
+}
+
+function renderBotCommands(bot) {
+  fill(
+    ui.botDrawerBody,
+    renderScopedCommandsPanel({
+      commands: bot.commands,
+      readOnly: !bot.isOwner,
+      scopeLabel: "Bot",
+      onSave: async (next) => {
+        const res = await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "PATCH", body: { commands: next } });
+        const saved = res?.bot?.commands ?? next;
+        bot.commands = saved;
+        if (D.detail?.bot?.id === bot.id) D.detail.bot.commands = saved;
+        await reloadPersonalBots();
+        return saved;
+      },
+    }),
+  );
 }
 
 function renderBotNotebook(bot) {

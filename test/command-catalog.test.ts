@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildCatalog, cleanCustomCommands, expandCustomCommand } from "../src/core/command-catalog.js";
+import {
+  buildCatalog,
+  buildScopedCatalog,
+  cleanCustomCommands,
+  cleanScopedCommands,
+  expandChannelCommand,
+  expandCustomCommand,
+  expandScopedCommand,
+} from "../src/core/command-catalog.js";
 import { parseCommand } from "../src/core/commands.js";
 
 const native = [
@@ -157,4 +165,48 @@ test("整理自定义命令：保存时不合规直接报错，读配置时悄�
     { name: "ok", description: "", prompt: "y" },
   ]);
   assert.deepEqual(cleanCustomCommands(undefined), []);
+});
+
+test("Bot / 群组专属快捷指令：允许中文和原引擎同名指令，支持直接展开与群内 @点名 + 指令展开", () => {
+  const cleaned = cleanScopedCommands(
+    [
+      { name: " /Status ", description: " 进度汇总 ", prompt: "汇报当前进度" },
+      { name: "发布", description: "走发布流程", prompt: "按规范发布：$ARGUMENTS" },
+      { name: "Review-PR", description: "", prompt: "审查改动" },
+    ],
+    true,
+  );
+  assert.deepEqual(cleaned, [
+    { name: "status", description: "进度汇总", prompt: "汇报当前进度" },
+    { name: "发布", description: "走发布流程", prompt: "按规范发布：$ARGUMENTS" },
+    { name: "review-pr", description: "", prompt: "审查改动" },
+  ]);
+  assert.throws(() => cleanScopedCommands([{ name: "bad name", description: "", prompt: "x" }], true), /不合规/);
+  assert.throws(
+    () => cleanScopedCommands([{ name: "发布", description: "", prompt: "1" }, { name: "发布", description: "", prompt: "2" }], true),
+    /重复/,
+  );
+
+  // Bot 展开
+  assert.equal(expandScopedCommand("/status", cleaned), "汇报当前进度");
+  assert.equal(expandScopedCommand("／发布 desktop-v0.1.41", cleaned), "按规范发布：desktop-v0.1.41");
+  assert.equal(expandScopedCommand("/review-pr auth.ts", cleaned), "审查改动\n\nauth.ts");
+  assert.equal(expandScopedCommand("/unknown", cleaned), null);
+
+  // 群组展开：同时支持纯指令与前置 @提及 + 指令
+  assert.equal(expandChannelCommand("/发布 v0.2.272", cleaned), "按规范发布：v0.2.272");
+  assert.equal(expandChannelCommand("@马文 /review-pr 登录页", cleaned), "@马文 审查改动\n\n登录页");
+  assert.equal(expandChannelCommand("@全体 ／status", cleaned), "@全体 汇报当前进度");
+  assert.equal(expandChannelCommand("请 @马文 看下 /status", cleaned), null);
+
+  // 命令目录仅包含专属指令，带 $ARGUMENTS 的不可一键直发
+  const catalog = buildScopedCatalog(cleaned);
+  assert.deepEqual(
+    catalog.map((c) => ({ name: c.name, args: c.args, runnable: c.runnable, source: c.source })),
+    [
+      { name: "status", args: undefined, runnable: true, source: "custom" },
+      { name: "发布", args: "<参数>", runnable: false, source: "custom" },
+      { name: "review-pr", args: undefined, runnable: true, source: "custom" },
+    ],
+  );
 });

@@ -370,6 +370,21 @@ export function database(): DatabaseSync {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
   }
+  if (!botColumns.some((c) => c.name === "commands_json")) {
+    try {
+      opened.exec("ALTER TABLE bots ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]'");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  const botChannelColumns = opened.prepare("PRAGMA table_info(bot_channels)").all() as { name: string }[];
+  if (botChannelColumns.length > 0 && !botChannelColumns.some((c) => c.name === "commands_json")) {
+    try {
+      opened.exec("ALTER TABLE bot_channels ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]'");
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
   const botMemberColumns = opened.prepare("PRAGMA table_info(bot_members)").all() as { name: string }[];
   if (!botMemberColumns.some((c) => c.name === "tools_cfg")) {
     try {

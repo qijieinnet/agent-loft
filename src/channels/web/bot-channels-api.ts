@@ -242,6 +242,7 @@ export function buildChannelSummary(
     autoRoute: channel.autoRoute,
     ...(channel.feishuChatId ? { feishuChatId: channel.feishuChatId } : {}),
     ...(channel.feishuBotId ? { feishuBotId: channel.feishuBotId } : {}),
+    commands: channel.commands,
     ...(channel.archivedAt ? { archivedAt: channel.archivedAt } : {}),
     isOwner: membership.role === "owner",
     isShared: users.length > 1,
@@ -485,6 +486,7 @@ export async function handleBotChannelsApi(
         ...(body.autoRoute !== undefined ? { autoRoute: body.autoRoute === true } : {}),
         ...(body.feishuChatId !== undefined ? { feishuChatId: body.feishuChatId === null ? null : String(body.feishuChatId) } : {}),
         ...(body.feishuBotId !== undefined ? { feishuBotId: body.feishuBotId === null ? null : String(body.feishuBotId) } : {}),
+        ...(body.commands !== undefined ? { commands: body.commands } : {}),
       });
       sendJson(res, 200, buildChannelDetail(user, channelId));
     } catch (err) {

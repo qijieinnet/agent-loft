@@ -380,7 +380,7 @@
 html.in-desktop #app[inert] :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
 html.in-desktop:has(dialog[open]) #app :is(.sidebar, .topbar, .side-top, .side-switch, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
 html.in-desktop.shell-all-remote #app :is(.main, .settings-view, .topbar, .memo-list-bar, .memo-bar, .memo-home-bar, .settings-header),
-.in-desktop :is(.server-frames, .server-frame),
+.in-desktop :is(.server-frames, .server-frame, .srv-pill),
 .in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask),
 .in-desktop :is(dialog, .diagram-viewer, .sheet-create-layer, .settings-sheet, .overlay, .menu, .selection-actions, .quick-ask) :is(button, a, input, select, textarea, label, header) {
   -webkit-app-region: no-drag;
@@ -423,6 +423,10 @@ html.desktop-frameless.desktop-mac .auth {
 
 html.desktop-frameless.desktop-mac .auth-switch {
   top: calc(var(--mac-tl-h) + 8px);
+}
+
+html.desktop-frameless.desktop-mac .srv-pill {
+  top: calc(var(--mac-tl-h) + 10px);
 }
 
 /* 全屏图片/图表预览在 macOS 无顶栏窗口贴着左上角时，顶部避让红绿灯；宽屏全部模式远端 iframe 位于侧栏右侧，无需额外下移 */

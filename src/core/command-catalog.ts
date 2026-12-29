@@ -69,6 +69,10 @@ export type CustomCommand = { name: string; description: string; prompt: string 
 /** 自定义命令名：和飞书指令同样的规则（小写字母、数字、- _，最长 32），这样能原样同步到飞书 */
 export const CUSTOM_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
+/** Bot / 群组专属快捷指令名：支持中英文、数字、- _，最长 32 个字符，不受引擎内置命令名限制 */
+export const SCOPED_COMMAND_NAME = /^[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,31}$/;
+const MAX_SCOPED_COMMANDS = 100;
+
 export type CommandEntry = {
   name: string;
   args?: string;
@@ -141,6 +145,87 @@ export function expandCustomCommand(raw: string, custom: CustomCommand[] | undef
   const args = (m[2] ?? "").trim();
   if (cmd.prompt.includes("$ARGUMENTS")) return cmd.prompt.split("$ARGUMENTS").join(args).trim();
   return args ? `${cmd.prompt.trim()}\n\n${args}` : cmd.prompt.trim();
+}
+
+/** 整理 Bot / 群组专属快捷指令列表（允许中英文与任意不重名指令，不与引擎内置命令耦合）。 */
+export function cleanScopedCommands(list: unknown, strict = false): CustomCommand[] {
+  const fail = (msg: string) => {
+    if (strict) throw new Error(msg);
+  };
+  if (!Array.isArray(list)) {
+    fail("快捷指令格式不对");
+    return [];
+  }
+  if (list.length > MAX_SCOPED_COMMANDS) {
+    fail(`最多支持 ${MAX_SCOPED_COMMANDS} 条快捷指令`);
+    if (strict) return [];
+  }
+  const out: CustomCommand[] = [];
+  for (const raw of list.slice(0, MAX_SCOPED_COMMANDS) as Partial<CustomCommand>[]) {
+    const name = typeof raw?.name === "string" ? raw.name.trim().replace(/^[/／]+/, "").toLowerCase() : "";
+    const prompt = typeof raw?.prompt === "string" ? raw.prompt.trim() : "";
+    const description = typeof raw?.description === "string" ? raw.description.trim().slice(0, 200) : "";
+    if (!SCOPED_COMMAND_NAME.test(name)) {
+      fail(`指令名「${name || "（空）"}」不合规：支持中文、小写字母、数字、- 和 _，最长 32 个字符`);
+      continue;
+    }
+    if (out.some((c) => c.name === name)) {
+      fail(`/${name} 重复了`);
+      continue;
+    }
+    if (!prompt) {
+      fail(`/${name} 的提示词不能为空`);
+      continue;
+    }
+    if (prompt.length > 20000) {
+      fail(`/${name} 的提示词太长（最多 20000 字）`);
+      continue;
+    }
+    out.push({ name, description, prompt });
+  }
+  return out;
+}
+
+/** 展开 Bot 专属快捷指令（整条单行消息以 / 或 ／ 开头时匹配）。 */
+export function expandScopedCommand(raw: string, commands: CustomCommand[] | undefined): string | null {
+  return expandCustomCommand(raw, commands);
+}
+
+/**
+ * 展开群组专属快捷指令：
+ * - 支持直接输入「/指令 [参数]」；
+ * - 支持开头先 @ 点名再输入指令，如「@马文 /review 刚才的改动」，展开后保留前置 @ 提及以维持精准路由。
+ */
+export function expandChannelCommand(raw: string, commands: CustomCommand[] | undefined): string | null {
+  if (!commands?.length) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\n")) return null;
+  const direct = expandCustomCommand(trimmed, commands);
+  if (direct !== null) return direct;
+  const mentionPrefix = /^((?:@[^\s@]+\s+)+)([/／][\s\S]+)$/.exec(trimmed);
+  if (!mentionPrefix) return null;
+  const expanded = expandCustomCommand(mentionPrefix[2]!, commands);
+  if (expanded === null) return null;
+  return `${mentionPrefix[1]!.trimEnd()} ${expanded}`;
+}
+
+/** 将 Bot / 群组专属快捷指令转为统一的命令表结构（不含任何引擎内置命令）。 */
+export function buildScopedCatalog(commands: CustomCommand[] | undefined): CommandEntry[] {
+  const out: CommandEntry[] = [];
+  for (const c of commands ?? []) {
+    if (!SCOPED_COMMAND_NAME.test(c.name) || !c.prompt) continue;
+    const hasArgs = c.prompt.includes("$ARGUMENTS");
+    out.push({
+      name: c.name,
+      ...(hasArgs ? { args: "<参数>" } : {}),
+      description: c.description,
+      source: "custom",
+      prompt: c.prompt,
+      runnable: !hasArgs,
+      hidden: false,
+    });
+  }
+  return out;
 }
 
 /** 参数里有必填项（尖括号）就不能一键执行 */

@@ -4,6 +4,7 @@ import { S, ui } from "../state.js";
 import { agentLabel } from "./sidebar.js";
 import { currentCwd, usableAgents } from "./topbar.js";
 import { autosize, hideKeyboardForMenu, saveComposerDraft, sendMessage, updateSendBtn } from "./composer.js";
+import { matchScopedCommands, scopedCommandEntries } from "./scoped-commands.js";
 
 // ---------- 斜杠命令补全 ----------
 //
@@ -25,6 +26,12 @@ export function oneLine(text, max = 80) {
 export function currentAgentId() {
   const c = S.current ? S.convs.get(S.current) : null;
   return c?.agent ?? S.draftAgent ?? usableAgents()[0]?.id ?? "claude";
+}
+
+function currentBot() {
+  const c = S.current ? S.convs.get(S.current) : null;
+  if (!c?.botId) return null;
+  return (S.bots ?? []).find((b) => b.id === c.botId) ?? null;
 }
 
 function commandContext(agent = currentAgentId()) {
@@ -69,8 +76,12 @@ function loadCommands(agent) {
   return request;
 }
 
-/** 后台预加载，不阻塞页面；输入 / 时复用同一份进行中的请求 */
+/** 后台预加载，不阻塞页面；输入 / 时复用同一份进行中的请求（Bot 对话只用自身快捷指令，不拉引擎命令） */
 export function preloadCommands() {
+  if (currentBot()) {
+    if (slash.open) void updateSlashMenu();
+    return;
+  }
   const agent = currentAgentId();
   if (!usableAgents().some((a) => a.id === agent)) return;
   void loadCommands(agent).catch(() => {});
@@ -110,6 +121,29 @@ function matchCommands(list, q) {
 export async function updateSlashMenu() {
   const q = slashQuery();
   if (q === null) return closeSlashMenu();
+  const bot = currentBot();
+  if (bot) {
+    slash.token++;
+    slash.contextKey = `bot:${bot.id}`;
+    const all = scopedCommandEntries(bot.commands);
+    if (!all.length) {
+      if (q !== "") return closeSlashMenu();
+      slash.items = [];
+      slash.index = 0;
+      renderBotEmptySlash(bot);
+      return;
+    }
+    const items = matchScopedCommands(all, q);
+    if (!items.length) return closeSlashMenu();
+    slash.items = items;
+    slash.index = Math.min(slash.index, items.length - 1);
+    renderSlashMenu(items);
+    if (!slash.shown) {
+      slash.shown = true;
+      hideKeyboardForMenu();
+    }
+    return;
+  }
   const token = ++slash.token;
   const contextKey = commandContext().cacheKey;
   slash.contextKey = contextKey;
@@ -132,6 +166,33 @@ export async function updateSlashMenu() {
     slash.shown = true;
     hideKeyboardForMenu();
   }
+}
+
+function renderBotEmptySlash(bot) {
+  slash.open = true;
+  delete ui.slashMenu.dataset.mode;
+  ui.slashMenu.hidden = false;
+  if (!bot.isOwner) {
+    fill(ui.slashMenu, h("div", { class: "slash-empty" }, "该 Bot 尚未配置快捷指令"));
+    return;
+  }
+  fill(
+    ui.slashMenu,
+    h(
+      "button",
+      {
+        type: "button",
+        class: "slash-empty-btn",
+        onmousedown: (e) => {
+          e.preventDefault();
+          closeSlashMenu();
+          document.dispatchEvent(new CustomEvent("aim:open-bot-drawer", { detail: { botId: bot.id, tab: "commands" } }));
+        },
+      },
+      h("span", {}, "暂无快捷指令"),
+      h("span", { class: "slash-empty-act" }, "去 Bot 设置添加 →"),
+    ),
+  );
 }
 
 function renderSlashMenu(items, error) {

@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { accountBoundEngine, config, resolveWorkspacePath } from "./config.js";
+import { cleanScopedCommands, type CustomCommand } from "./command-catalog.js";
 import { sql, transaction } from "./db.js";
 import { purgeBotMemory } from "./memory.js";
 import { unbindAllBindingsForEntity } from "./memory-sync-scopes.js";
@@ -98,6 +99,7 @@ export type Bot = {
   heartbeat: BotHeartbeatConfig;
   autoRollover: BotAutoRolloverConfig;
   automation: BotAutomationConfig;
+  commands: CustomCommand[];
   archivedAt?: number;
   createdAt: number;
   updatedAt: number;
@@ -185,6 +187,7 @@ type BotRow = {
   heartbeat_cfg: string;
   auto_rollover_cfg?: string | null;
   automation_cfg?: string | null;
+  commands_json?: string | null;
   archived_at: number | null;
   created_at: number;
   updated_at: number;
@@ -300,6 +303,7 @@ function rowToBot(row: BotRow): Bot {
     heartbeat: normalizeHeartbeat(safeJson(row.heartbeat_cfg, DEFAULT_HEARTBEAT)),
     autoRollover: normalizeAutoRollover(safeJson(row.auto_rollover_cfg, DEFAULT_AUTO_ROLLOVER)),
     automation: normalizeAutomation(safeJson(row.automation_cfg, DEFAULT_AUTOMATION)),
+    commands: cleanScopedCommands(safeJson<unknown>(row.commands_json, []), false),
     ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -776,6 +780,7 @@ export type UpdateBotInput = {
   heartbeat?: unknown;
   autoRollover?: unknown;
   automation?: unknown;
+  commands?: unknown;
 };
 
 export function updateBot(actorId: string, botId: string, patch: UpdateBotInput, enabledAgents?: readonly string[]): Bot {
@@ -786,7 +791,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
 
   // 普通成员可修改自己的个人通知/安静时段策略，以及仅作用于本人私聊的工具配置（技能与 MCP）
   if (membership.role !== "owner") {
-    const ownerOnlyKeys = ["engine", "expertId", "name", "description", "avatar", "soul", "cwd", "isPrimary", "scoutAgent", "scoutModel", "heartbeat", "autoRollover", "automation"] as const;
+    const ownerOnlyKeys = ["engine", "expertId", "name", "description", "avatar", "soul", "cwd", "isPrimary", "scoutAgent", "scoutModel", "heartbeat", "autoRollover", "automation", "commands"] as const;
     if (ownerOnlyKeys.some((k) => patch[k] !== undefined)) {
       throw new Error("只有 Bot 所有者可以修改该设置");
     }
@@ -865,6 +870,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
   const nextHeartbeat = patch.heartbeat !== undefined ? normalizeHeartbeat(patch.heartbeat, bot.heartbeat) : bot.heartbeat;
   const nextAutoRollover = patch.autoRollover !== undefined ? normalizeAutoRollover(patch.autoRollover, bot.autoRollover) : bot.autoRollover;
   const nextAutomation = patch.automation !== undefined ? normalizeAutomation(patch.automation, bot.automation) : bot.automation;
+  const nextCommands = patch.commands !== undefined ? cleanScopedCommands(patch.commands, true) : bot.commands;
 
   const tools = patch.tools === undefined ? bot.tools : patch.tools === null ? null : validateToolSelection(actorId, patch.tools);
   if (tools && !isBuiltin(nextExpertId)) throw new Error("请先为 Bot 选择引擎");
@@ -907,7 +913,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
       UPDATE bots
       SET expert_id = ?, engine = ?, tools_cfg = ?, name = ?, description = ?, avatar = ?, soul = ?, is_primary = ?,
           scout_agent = ?, scout_model = ?, notify_policy = ?, heartbeat_cfg = ?,
-          auto_rollover_cfg = ?, automation_cfg = ?, updated_at = ?
+          auto_rollover_cfg = ?, automation_cfg = ?, commands_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       nextExpertId,
@@ -924,6 +930,7 @@ export function updateBot(actorId: string, botId: string, patch: UpdateBotInput,
       JSON.stringify(nextHeartbeat),
       JSON.stringify(nextAutoRollover),
       JSON.stringify(nextAutomation),
+      JSON.stringify(nextCommands),
       now,
       botId,
     );

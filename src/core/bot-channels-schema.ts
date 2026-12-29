@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS bot_channels (
   auto_route INTEGER NOT NULL DEFAULT 1,
   feishu_chat_id TEXT,
   feishu_bot_id TEXT,
+  commands_json TEXT NOT NULL DEFAULT '[]',
   archived_at INTEGER,
   reset_seq INTEGER NOT NULL DEFAULT 0,
   summary_text TEXT NOT NULL DEFAULT '',

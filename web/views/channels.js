@@ -42,6 +42,7 @@ import { cancelVoice, SpeechRec, toggleVoice } from "./voice.js";
 import { draftIndicator, drafts, inputDraftState, replaceDraftUpload, restoreDraftInput, uploadDraftFiles } from "./drafts.js";
 
 import { focusSheetPage, leaveSheet, openCreationSheet, sheetBackdrop, sheetField, sheetForm, sheetGroup, sheetHeader, sheetKeydown, sheetRow, syncAutoSizeTextareas } from "./settings-sheet.js";
+import { matchScopedCommands, renderScopedCommandsPanel, scopedCommandEntries, summarizeScopedCommands } from "./scoped-commands.js";
 import { openEvidenceDrawer } from "../settings/memory-evidence.js";
 import { closeProfileSelection, renderColdStartBanner, renderProfileView } from "../settings/memory-profile-view.js";
 
@@ -63,6 +64,7 @@ const C = {
   selectedBots: new Set(),
   uploads: [],
   mentionState: null, // { start, query, items, index }
+  slashState: null, // { start, query, items, index, empty }
   el: null,
   timelineEl: null,
   timelineInnerEl: null,
@@ -566,6 +568,7 @@ function cleanupChannelDom() {
   C.textareaEl = null;
   C.mentionPopEl = null;
   C.mentionState = null;
+  C.slashState = null;
   C.drawerOpen = false;
   C.msgViews.clear();
   C.dirtyMsgs.clear();
@@ -2301,6 +2304,7 @@ function mountChannelComposer() {
       autosizeChannelInput();
       saveChannelDraft();
       updateMentionMenu();
+      updateChannelSlashMenu();
       syncChannelModelButton();
       syncChannelSendBtn();
     },
@@ -2310,6 +2314,7 @@ function mountChannelComposer() {
       setTimeout(() => {
         if (document.activeElement === C.textareaEl) return;
         closeMentionMenu();
+        closeChannelSlashMenu();
       }, 150),
     onkeydown: (e) => {
       if (C.mentionState) {
@@ -2334,6 +2339,37 @@ function mountChannelComposer() {
           e.preventDefault();
           closeMentionMenu();
           return;
+        }
+      }
+      if (C.slashState) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeChannelSlashMenu();
+          return;
+        }
+        if (C.slashState.items.length && !e.isComposing) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            C.slashState.index = (C.slashState.index + 1) % C.slashState.items.length;
+            renderChannelSlashPopup();
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            C.slashState.index = (C.slashState.index - 1 + C.slashState.items.length) % C.slashState.items.length;
+            renderChannelSlashPopup();
+            return;
+          }
+          if (e.key === "Tab") {
+            e.preventDefault();
+            void applyChannelSlashChoice(C.slashState.items[C.slashState.index], true);
+            return;
+          }
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            void applyChannelSlashChoice(C.slashState.items[C.slashState.index], false);
+            return;
+          }
         }
       }
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch) {
@@ -2485,6 +2521,7 @@ function updateMentionMenu() {
     ...bots.map((b) => ({ id: b.botId, name: b.name, sub: b.isLead ? "负责人" : (b.roleNote || ""), insert: `@${b.name} ` })),
   ].filter((x) => !query || x.name.toLowerCase().includes(query));
   if (!items.length) return closeMentionMenu();
+  C.slashState = null;
   C.mentionState = { start: pos - m[1].length - 1, query, items, index: 0 };
   renderMentionPopup();
 }
@@ -2492,8 +2529,10 @@ function updateMentionMenu() {
 function renderMentionPopup() {
   if (!C.mentionPopEl) return;
   if (!C.mentionState) {
-    C.mentionPopEl.hidden = true;
-    fill(C.mentionPopEl);
+    if (!C.slashState) {
+      C.mentionPopEl.hidden = true;
+      fill(C.mentionPopEl);
+    }
     return;
   }
   C.mentionPopEl.hidden = false;
@@ -2534,7 +2573,126 @@ function applyMentionChoice(item) {
 
 function closeMentionMenu() {
   C.mentionState = null;
-  if (C.mentionPopEl) {
+  if (C.mentionPopEl && !C.slashState) {
+    C.mentionPopEl.hidden = true;
+    fill(C.mentionPopEl);
+  }
+}
+
+function updateChannelSlashMenu() {
+  const ta = C.textareaEl;
+  const ch = C.detail?.channel;
+  if (!ta || !ch || C.mentionState || ta.value.includes("\n")) return closeChannelSlashMenu();
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos);
+  const after = ta.value.slice(pos);
+  if (after.trim()) return closeChannelSlashMenu();
+  const m = /^((?:@[^\s@]+\s+)*)[/／]([^\s]*)$/.exec(before);
+  if (!m) return closeChannelSlashMenu();
+  const start = m[1].length;
+  const query = m[2].toLowerCase();
+  const all = scopedCommandEntries(ch.commands);
+  if (!all.length) {
+    if (query !== "") return closeChannelSlashMenu();
+    C.slashState = { start, query, items: [], index: 0, empty: true };
+    renderChannelSlashPopup();
+    return;
+  }
+  const items = matchScopedCommands(all, query);
+  if (!items.length) return closeChannelSlashMenu();
+  C.slashState = { start, query, items, index: Math.min(C.slashState?.index ?? 0, items.length - 1), empty: false };
+  renderChannelSlashPopup();
+}
+
+function renderChannelSlashPopup() {
+  if (!C.mentionPopEl) return;
+  if (!C.slashState) {
+    if (!C.mentionState) {
+      C.mentionPopEl.hidden = true;
+      fill(C.mentionPopEl);
+    }
+    return;
+  }
+  C.mentionPopEl.hidden = false;
+  if (C.slashState.empty) {
+    const ch = C.detail?.channel;
+    if (!ch?.isOwner) {
+      fill(C.mentionPopEl, h("div", { class: "slash-empty" }, "本群尚未配置快捷指令"));
+      return;
+    }
+    fill(
+      C.mentionPopEl,
+      h(
+        "button",
+        {
+          type: "button",
+          class: "slash-empty-btn",
+          onmousedown: (e) => {
+            e.preventDefault();
+            closeChannelSlashMenu();
+            toggleChannelDrawer(true, "commands");
+          },
+        },
+        h("span", {}, "暂无快捷指令"),
+        h("span", { class: "slash-empty-act" }, "去群设置添加 →"),
+      ),
+    );
+    return;
+  }
+  fill(
+    C.mentionPopEl,
+    ...C.slashState.items.map((c, idx) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `slash-item${idx === C.slashState.index ? " on" : ""}`,
+          onmousedown: (e) => {
+            e.preventDefault();
+            void applyChannelSlashChoice(c, false);
+          },
+          onmousemove: () => {
+            if (C.slashState && C.slashState.index !== idx) {
+              C.slashState.index = idx;
+              C.mentionPopEl.querySelectorAll(".slash-item").forEach((el, i) => el.classList.toggle("on", i === idx));
+            }
+          },
+        },
+        h(
+          "div",
+          { class: "slash-head" },
+          h("span", { class: "slash-name" }, `/${c.name}`),
+          c.args ? h("span", { class: "slash-args" }, c.args) : null,
+        ),
+        h("div", { class: "slash-desc" }, c.description || "（无说明）"),
+      ),
+    ),
+  );
+  C.mentionPopEl.querySelector(".slash-item.on")?.scrollIntoView({ block: "nearest" });
+}
+
+async function applyChannelSlashChoice(c, fillOnly) {
+  if (!c || !C.textareaEl || !C.slashState) return;
+  const ta = C.textareaEl;
+  const prefix = ta.value.slice(0, C.slashState.start);
+  const needsArgs = !c.runnable;
+  ta.value = `${prefix}/${c.name}${fillOnly || needsArgs ? (c.args ? " " : "") : ""}`;
+  closeChannelSlashMenu();
+  autosizeChannelInput();
+  saveChannelDraft();
+  syncChannelSendBtn();
+  if (fillOnly || needsArgs) {
+    const pos = ta.value.length;
+    ta.setSelectionRange(pos, pos);
+    ta.focus();
+    return;
+  }
+  await sendCurrentChannelMessage();
+}
+
+function closeChannelSlashMenu() {
+  C.slashState = null;
+  if (C.mentionPopEl && !C.mentionState) {
     C.mentionPopEl.hidden = true;
     fill(C.mentionPopEl);
   }
@@ -2626,7 +2784,7 @@ async function sendChannelActionMessage(text, replyToId, targetBotIds) {
 
 const channelPages = {
   settings: "群组信息", bots: "成员 Bot", members: "共享成员", memory: "状态本与记忆", tasks: "定时与任务",
-  rules: "协作规则", folders: "工作目录", feishu: "飞书群聊绑定", history: "会话与历史",
+  commands: "快捷指令", rules: "协作规则", folders: "工作目录", feishu: "飞书群聊绑定", history: "会话与历史",
 };
 
 function renderChannelDrawer() {
@@ -2637,8 +2795,8 @@ function renderChannelDrawer() {
   }
   const pages = {
     settings: renderDrawerSettings, bots: renderDrawerBots, members: renderDrawerMembers,
-    memory: renderDrawerMemory, tasks: renderDrawerTasks, folders: channelFolders,
-    rules: channelRules, feishu: channelFeishu, history: channelHistory,
+    memory: renderDrawerMemory, tasks: renderDrawerTasks, commands: channelCommands,
+    folders: channelFolders, rules: channelRules, feishu: channelFeishu, history: channelHistory,
   };
   const close = () => toggleChannelDrawer(false);
   const back = C.drawerTab === "settings" ? null : () => toggleChannelDrawer(true, "settings");
@@ -2678,12 +2836,29 @@ function renderDrawerSettings() {
     profile,
     sheetGroup("协作", row("bots", "spark", `${ch.botCount} 个 Bot`), row("members", "chat", `${ch.userCount} 位成员`),
       row("tasks", "clock"), row("memory", "notebook")),
-    sheetGroup("规则", row("rules", "shield", ch.autoRoute ? "自动路由已开启" : "自动路由已关闭"),
+    sheetGroup("规则", row("commands", "bolt", summarizeScopedCommands(ch.commands)),
+      row("rules", "shield", ch.autoRoute ? "自动路由已开启" : "自动路由已关闭"),
       row("folders", "folder", ch.cwd || "工作区默认目录"),
       C.detail.feishuBots?.length ? row("feishu", "plug", ch.feishuChatId ? "已绑定群聊" : "未绑定") : null),
     sheetGroup(null, row("history", "outline")),
     ch.isOwner ? sheetGroup(null, sheetRow("删除群组", "trash", null, () => deleteChannel(ch), true)) : null,
   ];
+}
+
+function channelCommands() {
+  const ch = C.detail.channel;
+  return renderScopedCommandsPanel({
+    commands: ch.commands,
+    readOnly: !ch.isOwner,
+    scopeLabel: "群组",
+    onSave: async (next) => {
+      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "PATCH", body: { commands: next } });
+      const saved = res?.channel?.commands ?? next;
+      if (C.id === ch.id && C.detail?.channel) C.detail.channel.commands = saved;
+      await reloadBotChannels(ch.id);
+      return saved;
+    },
+  });
 }
 
 function channelRules() {

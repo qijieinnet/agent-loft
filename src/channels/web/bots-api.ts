@@ -161,6 +161,7 @@ export function buildBotSummary(
     heartbeat: bot.heartbeat,
     autoRollover: bot.autoRollover,
     automation: bot.automation,
+    commands: bot.commands,
     members: members.map((m) => {
       const u = getUser(m.userId);
       return {
@@ -410,6 +411,7 @@ export async function handleBotsApi(req: IncomingMessage, res: ServerResponse, u
           ...(body.heartbeat !== undefined ? { heartbeat: body.heartbeat } : {}),
           ...(body.autoRollover !== undefined ? { autoRollover: body.autoRollover } : {}),
           ...(body.automation !== undefined ? { automation: body.automation } : {}),
+          ...(body.commands !== undefined ? { commands: body.commands } : {}),
         },
         enabled,
       );

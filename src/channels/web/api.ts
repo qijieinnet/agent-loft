@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { AGENT_IDS, accountBoundEngine, config, listWorkspaceDirs, resolveWorkspacePath, saveConfig, type AppConfig } from "../../core/config.js";
 import { dataDir } from "../../home.js";
 import { expandHomePath } from "../../core/paths.js";
-import { cleanCustomCommands } from "../../core/command-catalog.js";
+import { buildScopedCatalog, cleanCustomCommands } from "../../core/command-catalog.js";
 import { quickAskApi } from "./quick-ask.js";
 import { hub } from "../../core/hub.js";
 import { interactions } from "../../core/interactions.js";
@@ -2298,6 +2298,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }
       const found = getConversation(url.searchParams.get("key") ?? "");
       const conv = found && visible(found) ? found : undefined;
+      if (conv?.botId && conv.botRole !== "channel") {
+        sendJson(res, 200, { commands: buildScopedCatalog(getBot(conv.botId)?.commands) });
+        return;
+      }
       const draftCwd = !conv && url.searchParams.get("cwd");
       const cwd = conv?.cwd ?? (draftCwd ? resolveWorkspacePath(draftCwd) : undefined);
       // 草稿的专家目录可能要到首次发送时才创建，此时先列通用命令。

@@ -788,9 +788,9 @@ function handleClientMessage(client: Client, raw: string): void {
         }
         const attachments = takeUploads(key, msg.uploads);
         if (!text.trim() && attachments.length === 0) return ack(false, { error: "空消息" });
-        // 和飞书一致：整条消息是 agent-loft 命令就由 hub 执行，结果随 ack 回给发命令的这个页面，
-        // 不进会话记录。带附件的或来自 OpenUI 交互回传（skipCommand）的一律当普通聊天处理，防止命令注入。
-        const command = attachments.length > 0 || msg.skipCommand === true ? null : parseCommand(text);
+        // Bot 对话只走该 Bot 自己的斜杠快捷指令（不走引擎内置命令）；普通会话继续按 parseCommand 拦截内置命令。
+        const isBotConv = !!conversation.botId;
+        const command = isBotConv || attachments.length > 0 || msg.skipCommand === true ? null : parseCommand(text);
         if (command && command.kind !== "chat") {
           const allowedAgents = hub.enabledAgents().map((d) => d.id);
           void hub
@@ -813,7 +813,13 @@ function handleClientMessage(client: Client, raw: string): void {
         const curConv = getConversation(key);
         const isSharedBot = curConv?.botRole === "shared";
         const sendText = isSharedBot && text.trim() ? `【${user.name}】${text}` : text;
-        hub.send(key, { text: sendText, attachments }, { channel: "web", channelId: "web", name: isSharedBot ? user.name : "Web" });
+        hub.send(
+          key,
+          { text: sendText, attachments },
+          { channel: "web", channelId: "web", name: isSharedBot ? user.name : "Web" },
+          undefined,
+          { skipCommand: msg.skipCommand === true },
+        );
         return ack(true);
       }
 

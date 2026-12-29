@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS bots (
   heartbeat_cfg TEXT NOT NULL DEFAULT '{}',
   auto_rollover_cfg TEXT NOT NULL DEFAULT '{}',
   automation_cfg TEXT NOT NULL DEFAULT '{}',
+  commands_json TEXT NOT NULL DEFAULT '[]',
   archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL

@@ -79,7 +79,7 @@ import type {
   TurnChanges,
   UserInput,
 } from "./types.js";
-import { buildCatalog, expandCustomCommand, type AgentCommand, type CommandEntry, type CommandPrefs } from "./command-catalog.js";
+import { buildCatalog, buildScopedCatalog, expandCustomCommand, expandScopedCommand, type AgentCommand, type CommandEntry, type CommandPrefs } from "./command-catalog.js";
 import { helpText, type ParsedCommand } from "./commands.js";
 import { listScheduled } from "./scheduled.js";
 import { expertSystemPrompt, searchLabel, stripContext, VOICE_MARK, wrapContext } from "./expert-prompt.js";
@@ -1526,14 +1526,19 @@ class Hub extends EventEmitter<{
    * gen：这条消息是在哪个停止代次下收到的。渠道自己还要先做点异步的事（飞书下载附件）
    * 才调到这里时必须传：下载期间点了停止，这条消息就不该再发出去。
    */
-  send(key: string, input: UserInput, origin: Origin, gen?: InputGen, opts: { task?: TaskTurn; canDispatch?: () => boolean } = {}): void {
+  send(key: string, input: UserInput, origin: Origin, gen?: InputGen, opts: { task?: TaskTurn; canDispatch?: () => boolean; skipCommand?: boolean } = {}): void {
     if (this.rewinding.has(key)) throw new Error("会话正在回退，请稍后发送");
     const conv = getConversation(key);
     if (!conv) throw new Error(`会话不存在：${key}`);
     const task = opts.task;
-    // 用户自定义命令（设置 → 命令）：展开成预设的提示词再发，界面上和 agent 收到的都是展开后的内容
-    const custom = (config().commands as Record<string, CommandPrefs | undefined>)[conv.agent]?.custom;
-    const expanded = expandCustomCommand(input.text, custom);
+    // Bot 对话仅使用该 Bot 自己的快捷指令（不继承引擎命令）；群组对话已在编排层按群指令展开；普通会话沿用引擎自定义命令
+    const expanded = opts.skipCommand
+      ? null
+      : conv.botId
+        ? conv.botRole === "channel"
+          ? null
+          : expandScopedCommand(input.text, getBot(conv.botId)?.commands)
+        : expandCustomCommand(input.text, (config().commands as Record<string, CommandPrefs | undefined>)[conv.agent]?.custom);
     if (expanded !== null) input = { ...input, text: expanded };
     const g = gen ?? this.generation(key);
     const cancelled = () => {
@@ -3353,6 +3358,9 @@ class Hub extends EventEmitter<{
         return text(helpText(ctx.allowedAgents, channel));
       case "commands": {
         const conv = getConversation(key)!;
+        if (conv.botId && conv.botRole !== "channel") {
+          return { type: "commands", agent: conv.agent, commands: buildScopedCatalog(getBot(conv.botId)?.commands) };
+        }
         const owner = memoryOwnerOf(conv);
         const all = await this.commandCatalog(conv.agent, {
           owner: conv.owner, cwd: conv.cwd,

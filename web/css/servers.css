@@ -190,21 +190,21 @@
   flex-wrap: wrap;
 }
 
-/* iframe 或入口页还没就绪时浮在右上角的切换按钮：不遮挡中间开屏动画，手机/桌面随时可切 */
+/* iframe 或入口页还没就绪时浮在左上角的切换按钮：位置与样式对齐侧边栏，不遮挡中间开屏动画 */
 .srv-pill {
   position: absolute;
   top: calc(env(safe-area-inset-top) + 10px);
-  right: calc(env(safe-area-inset-right) + 12px);
-  left: auto;
+  left: calc(env(safe-area-inset-left) + 10px);
+  right: auto;
   z-index: 2;
-  max-width: min(260px, calc(100vw - 24px));
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
+  max-width: min(260px, calc(100vw - 20px));
 }
 
-/* 入口连接中：保持底层 .boot 居中动画无缝续播，仅在右上角浮出服务器切换入口 */
+.srv-pill .server-switch {
+  padding: 7px 10px;
+}
+
+/* 入口连接中：保持底层 .boot 居中动画无缝续播，仅在左上角浮出服务器切换入口 */
 .shell-connecting {
   position: absolute;
   inset: 0;
