@@ -21,10 +21,14 @@ import {
   directorySyncRuntime,
   dispose,
   inheritRemoteCookies,
+  monitoredServer,
+  monitoredServers,
   openLocalNetworkPrivacy,
   pageOwner,
   pageWantsQuota,
+  primaryDirectoryRuntime,
   probe,
+  pruneNonPrimaryViews,
   publicState,
   refreshAll,
   refreshMetrics,
@@ -34,9 +38,11 @@ import {
   refreshServerVersion,
   rt,
   servers,
+  setMonitoredContext,
   setPageQuota,
   setPageState,
   syncDirectory,
+  syncPrimaryDirectory,
   trustCert,
   upgradeServer,
   viewFor,
@@ -62,6 +68,7 @@ import {
   createTray,
   defaultTrayBounds,
   detailPopoverWebContents,
+  disposeTrayPopovers,
   hideMetricDetail,
   hidePopover,
   isWindowsTaskbarDark,
@@ -95,7 +102,9 @@ const isWin = process.platform === "win32";
 const THIS_PC = isMac ? "这台 Mac" : "这台电脑";
 
 // 按最近获得焦点的顺序排列。主窗口直接铺满主入口 Web 界面；⌘N 窗口共享登录 session、各自独立浏览。
-/** @typedef {{ win: BaseWindow, shellView: WebContentsView, isPrimary: boolean,
+// shellView（本地兜底页/向导）按需创建，一旦切入正常 Web 页面则延迟自动销毁，避免常驻多余 Chromium 渲染进程。
+/** @typedef {{ win: BaseWindow, shellView: WebContentsView | null, shellReleaseTimer: ReturnType<typeof setTimeout> | null,
+ * isPrimary: boolean, shown: boolean, initialShowTimer: ReturnType<typeof setTimeout> | null, allowAutoShow: boolean,
  * extraView: WebContentsView | null, extraServerId: string | null,
  * pageView: WebContentsView | null, viewBounds: Electron.Rectangle | null,
  * showingPage: boolean }} AppWindow */
@@ -105,7 +114,7 @@ const windows = [];
 /** @type {{ win: BaseWindow, shellView: WebContentsView, panel: "manage" | "usage" } | null} */
 let utilityWin = null;
 
-const windowForShell = (wc) => windows.find((w) => w.shellView.webContents === wc);
+const windowForShell = (wc) => windows.find((w) => w.shellView && !w.shellView.webContents.isDestroyed() && w.shellView.webContents === wc);
 const windowForPage = (wc) => windows.find((w) => w.pageView?.webContents === wc || w.extraView?.webContents === wc);
 const focusCoord = createFocusCoordinator({
   getCurrent: () => windows[0] ?? null,
@@ -237,23 +246,76 @@ function pushDirectoryToWindows() {
   }
 }
 
-function triggerDirectorySync() {
+function triggerDirectorySync({ force = false } = {}) {
+  const pid = primaryServerId();
+  if (pid && store.server(pid)) {
+    void syncPrimaryDirectory(pid, { force });
+  }
   const hubId = store.prefs().directoryHubId;
   const localId = localServerId();
   if (!hubId || !localId || hubId === localId || !store.server(hubId)) return;
-  void syncDirectory(hubId, { primaryId: primaryServerId(), localId });
+  void syncDirectory(hubId, { primaryId: pid, localId });
+}
+
+/** 同步完整监控列表（主入口 + 主入口目录/中心目录同步出来的远端服务器） */
+function syncMonitoredList({ probeNew = false } = {}) {
+  const pid = primaryServerId();
+  const ds = effectiveSyncedDirectory();
+  const list = setMonitoredContext({
+    primaryId: pid,
+    syncedDirectory: ds.active ? ds.transposed : null,
+  });
+  if (probeNew) {
+    for (const s of list) {
+      if (s.id !== pid && rt(s.id).status === "unknown") void probe(s.id);
+    }
+  }
+  return list;
+}
+
+function primaryDirectoryState() {
+  const pid = primaryServerId();
+  const cache = pid ? store.directoryCache(pid) : null;
+  const runtime = primaryDirectoryRuntime();
+  const status = runtime.primaryId === pid && runtime.status !== "idle"
+    ? runtime.status
+    : cache?.fetchedAt
+      ? "cached"
+      : "idle";
+  return {
+    primaryId: pid,
+    status,
+    syncing: runtime.primaryId === pid && runtime.syncing,
+    error: runtime.primaryId === pid ? runtime.error : null,
+    fetchedAt: cache?.fetchedAt ?? 0,
+    count: cache?.list?.length ?? 0,
+  };
 }
 
 function snapshot(wc = null) {
+  const list = syncMonitoredList();
   return {
-    servers: store.servers().map((s) => ({
+    servers: list.map((s) => ({
+      id: s.id,
+      name: s.name,
+      icon: s.icon ?? null,
+      url: s.url,
+      source: s.source,
+      isPrimary: !!s.isPrimary,
+      remoteId: s.remoteId ?? null,
+      trusted: !!s.certFingerprint,
+      authDomains: s.authDomains ?? [],
+      // Secret 不出主进程，界面只知道有没有配
+      serviceTokenId: s.serviceToken?.clientId ?? null,
+      ...publicState(s.id),
+    })),
+    storedServers: store.servers().map((s) => ({
       id: s.id,
       name: s.name,
       icon: s.icon ?? null,
       url: s.url,
       trusted: !!s.certFingerprint,
       authDomains: s.authDomains ?? [],
-      // Secret 不出主进程，界面只知道有没有配
       serviceTokenId: s.serviceToken?.clientId ?? null,
       ...publicState(s.id),
     })),
@@ -262,6 +324,7 @@ function snapshot(wc = null) {
     version: app.getVersion(),
     onboarded: store.onboarded(),
     localId: localServerId(),
+    primaryDirectory: primaryDirectoryState(),
     directorySync: effectiveSyncedDirectory(),
     system: systemState(),
     awake: awake?.state() ?? null,
@@ -307,7 +370,7 @@ function disposePrimaryAndReload(id) {
     }
   }
   if (store.server(id)) {
-    viewFor(id);
+    if (primaryServerId() === id) viewFor(id);
     void probe(id);
   }
   broadcast();
@@ -319,7 +382,8 @@ function ensureLocalServer() {
   if (existing) return existing;
   const server = store.addServer("本机", localUrl(), "💻");
   if (!store.lastActive()) store.setLastActive(server.id);
-  viewFor(server.id);
+  syncMonitoredList();
+  if (primaryServerId() === server.id) viewFor(server.id);
   broadcast();
   return server.id;
 }
@@ -362,8 +426,8 @@ function broadcast() {
   awake?.evaluate();
   const base = snapshot();
   for (const group of windows) {
-    const wc = group.shellView.webContents;
-    if (!wc.isDestroyed()) wc.send("shell:state", { ...base, ...shellWindowState(wc) });
+    const wc = group.shellView && !group.shellView.webContents.isDestroyed() ? group.shellView.webContents : null;
+    if (wc) wc.send("shell:state", { ...base, ...shellWindowState(wc) });
     layout(group);
   }
   if (utilityWin && !utilityWin.shellView.webContents.isDestroyed()) {
@@ -383,8 +447,16 @@ function broadcast() {
 }
 
 servers.on("change", broadcast);
-servers.on("directory-change", pushDirectoryToWindows);
-servers.on("auth-popup-closed", () => triggerDirectorySync());
+servers.on("primary-directory-change", () => {
+  syncMonitoredList({ probeNew: true });
+  broadcast();
+});
+servers.on("directory-change", () => {
+  syncMonitoredList({ probeNew: true });
+  pushDirectoryToWindows();
+  broadcast();
+});
+servers.on("auth-popup-closed", () => triggerDirectorySync({ force: true }));
 servers.on("metrics", () => {
   const state = snapshot();
   updateTray(state);
@@ -397,7 +469,7 @@ system.on("change", broadcast);
 system.on("show-update", () => showManage("update"));
 
 servers.on("access-expired", (id) => {
-  const server = store.server(id);
+  const server = monitoredServer(id);
   if (!server || !Notification.isSupported()) return;
   const kind = rt(id).access?.kind === "cloudflare" ? "Cloudflare Access" : "登录网关";
   const note = new Notification({
@@ -445,6 +517,70 @@ function visibleWorkAreas() {
   return [primary, ...others];
 }
 
+function revealInitialWindow(group) {
+  clearTimeout(group.initialShowTimer);
+  group.initialShowTimer = null;
+  if (group.shown || group.win.isDestroyed()) return;
+  group.shown = true;
+  if (!group.allowAutoShow) return;
+  makeCurrent(group);
+  layout(group);
+  group.win.show();
+}
+
+function cancelShellRelease(group) {
+  if (!group?.shellReleaseTimer) return;
+  clearTimeout(group.shellReleaseTimer);
+  group.shellReleaseTimer = null;
+}
+
+function releaseShellView(group) {
+  cancelShellRelease(group);
+  const sv = group?.shellView;
+  if (!sv) return;
+  group.shellView = null;
+  if (!group.win.isDestroyed() && group.win.contentView.children.includes(sv)) {
+    group.win.contentView.removeChildView(sv);
+  }
+  if (!sv.webContents.isDestroyed()) sv.webContents.close();
+}
+
+/** 窗口切入正常 Web 视图后延迟释放隐藏的本地兜底页，释放一个常驻 Chromium 渲染进程 */
+function scheduleShellRelease(group) {
+  if (!group?.shellView || group.shellReleaseTimer) return;
+  group.shellReleaseTimer = setTimeout(() => {
+    group.shellReleaseTimer = null;
+    if (!group.win.isDestroyed() && group.showingPage && group.shellView) {
+      releaseShellView(group);
+    }
+  }, 2000);
+}
+
+function ensureShellView(group) {
+  cancelShellRelease(group);
+  if (group.shellView && !group.shellView.webContents.isDestroyed()) return group.shellView;
+  const shellView = new WebContentsView({
+    webPreferences: {
+      preload: path.join(here, "preload-shell.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      ...(isMac ? { transparent: true } : {}),
+    },
+  });
+  group.shellView = shellView;
+  shellView.webContents.setZoomMode("isolated");
+  shellView.setBackgroundColor(isMac ? "#00000000" : nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#ffffff");
+  shellView.webContents.once("did-finish-load", () => {
+    if (!shellView.webContents.isDestroyed()) {
+      shellView.webContents.send("shell:state", snapshot(shellView.webContents));
+    }
+    revealInitialWindow(group);
+  });
+  void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "fallback" } });
+  return shellView;
+}
+
 function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   const saved = clampBoundsToWorkAreas(bounds ?? store.bounds(), visibleWorkAreas(), { minWidth: 760, minHeight: 500 });
   const win = new BaseWindow({
@@ -470,20 +606,15 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
         }),
   });
 
-  const shellView = new WebContentsView({
-    webPreferences: {
-      preload: path.join(here, "preload-shell.cjs"),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      ...(isMac ? { transparent: true } : {}),
-    },
-  });
   /** @type {AppWindow} */
   const group = {
     win,
-    shellView,
+    shellView: null,
+    shellReleaseTimer: null,
     isPrimary,
+    shown: false,
+    initialShowTimer: null,
+    allowAutoShow: Boolean(bounds || !isPrimary || !openedAtLogin()),
     extraView: null,
     extraServerId: null,
     pageView: null,
@@ -491,18 +622,6 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
     showingPage: false,
   };
   windows.push(group);
-  shellView.webContents.setZoomMode("isolated");
-  shellView.setBackgroundColor(isMac ? "#00000000" : nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#ffffff");
-  void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "fallback" } });
-
-  const showWhenReady = () => {
-    if (!win.isDestroyed() && (bounds || !isPrimary || !openedAtLogin())) {
-      makeCurrent(group);
-      layout(group);
-      win.show();
-    }
-  };
-  shellView.webContents.once("did-finish-load", showWhenReady);
 
   win.on("resize", () => layout(group));
   for (const ev of ["enter-full-screen", "leave-full-screen"]) {
@@ -531,6 +650,7 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   }
   for (const ev of ["show", "restore"]) {
     win.on(ev, () => {
+      group.shown = true;
       if (isWin) win.flashFrame(false);
       layout(group, { force: isWin });
     });
@@ -546,9 +666,11 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   });
   win.on("closed", () => {
     focusCoord.cancel(group);
+    clearTimeout(group.initialShowTimer);
+    group.initialShowTimer = null;
     const index = windows.indexOf(group);
     if (index >= 0) windows.splice(index, 1);
-    if (!shellView.webContents.isDestroyed()) shellView.webContents.close();
+    releaseShellView(group);
     if (group.extraView && !group.extraView.webContents.isDestroyed()) {
       group.extraView.webContents.close();
       group.extraView = null;
@@ -561,6 +683,10 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
     rebuildMenu();
   });
   layout(group);
+  if (!group.shown) {
+    // 兜底：无论主入口 Web 页还是兜底页，最迟 450ms 显示窗口
+    group.initialShowTimer = setTimeout(() => revealInitialWindow(group), 450);
+  }
   return group;
 }
 
@@ -595,10 +721,10 @@ function saveBounds(group) {
   }, 500);
 }
 
-/** 全窗口布局：正常在线时 Web 视图从 y=0 占满 100%，仅在引导或离线故障时显示本地兜底页 */
+/** 全窗口布局：正常在线时 Web 视图从 y=0 占满 100%，仅在引导或离线故障时按需创建本地兜底页 */
 function layout(group, { force = false } = {}) {
-  const { win, shellView } = group;
-  if (win.isDestroyed() || shellView.webContents.isDestroyed()) return;
+  const { win } = group;
+  if (win.isDestroyed()) return;
   if (win.isMinimized()) return;
   const { width, height } = win.getContentBounds();
   const fullBounds = { x: 0, y: 0, width, height };
@@ -622,12 +748,20 @@ function layout(group, { force = false } = {}) {
     }
   }
 
-  const activeView = want ?? shellView;
+  const activeView = want ?? ensureShellView(group);
   for (const child of win.contentView.children) {
     if (child !== activeView) win.contentView.removeChildView(child);
   }
   const added = !win.contentView.children.includes(activeView);
   if (added) win.contentView.addChildView(activeView);
+
+  if (want) {
+    scheduleShellRelease(group);
+    if (!group.shown && !want.webContents.isDestroyed()) {
+      if (!want.webContents.isLoading()) revealInitialWindow(group);
+      else want.webContents.once("dom-ready", () => revealInitialWindow(group));
+    }
+  }
 
   if (force || added || group.showingPage !== !!want || group.pageView !== want || !sameBounds(group.viewBounds, fullBounds)) {
     group.viewBounds = fullBounds;
@@ -641,7 +775,7 @@ function layout(group, { force = false } = {}) {
 function targetWebContents(group) {
   if (!group) return null;
   const view = group.showingPage && group.pageView ? group.pageView : group.shellView;
-  return view?.webContents ?? null;
+  return view && !view.webContents.isDestroyed() ? view.webContents : null;
 }
 
 function showWindow(group) {
@@ -764,25 +898,28 @@ function showUsage() {
   return openUtilityWindow("usage");
 }
 
-function selectPrimary(id) {
+function selectPrimary(id, { focusMain = true } = {}) {
   if (!id || !store.server(id)) return;
   store.setLastActive(id);
   clearUnread(id);
+  // 切换主入口后立即销毁旧主入口的后台页面视图，避免残留隐藏渲染进程
+  pruneNonPrimaryViews(id);
+  syncMonitoredList();
   void inheritRemoteCookies(id);
   if (rt(id).status !== "online") void probe(id);
   viewFor(id);
   pushDirectoryToWindows();
-  triggerDirectorySync();
+  triggerDirectorySync({ force: true });
   broadcast();
-  showMain();
+  if (focusMain) showMain();
 }
 
-/** 所有服务器某段时间的用量 */
+/** 所有已监控服务器（主入口 + 自动同步远端）某段时间的用量 */
 async function usageOfAll(from, to) {
   const day = /^\d{4}-\d{2}-\d{2}$/;
   if (!day.test(String(from)) || !day.test(String(to))) throw new Error("日期格式不对");
   return Promise.all(
-    store.servers().map(async (s) => {
+    monitoredServers().map(async (s) => {
       const status = rt(s.id).status;
       if (status !== "online") return { id: s.id, status };
       try {
@@ -800,8 +937,8 @@ async function usageOfAll(from, to) {
 function openTarget(id, key = "", extra = null) {
   hidePopover();
   const pid = primaryServerId();
-  const target = id ? store.server(id) : null;
-  if (!pid && target) {
+  const target = id ? monitoredServer(id) : null;
+  if (!pid && target && store.server(target.id)) {
     store.setLastActive(target.id);
     broadcast();
   }
@@ -812,7 +949,9 @@ function openTarget(id, key = "", extra = null) {
   if (id) clearUnread(id);
   const wc = front.pageView?.webContents ?? viewFor(curPrimary).webContents;
   if (!wc || wc.isDestroyed()) return;
-  const openExtra = extra ?? (target && target.id !== curPrimary ? { url: target.url } : null);
+  const openExtra = extra ?? (target && target.id !== curPrimary
+    ? { ...(target.remoteId ? { server: target.remoteId } : {}), url: target.url }
+    : null);
   if (key || openExtra) wc.send("page:open", String(key || ""), openExtra);
 }
 
@@ -1169,10 +1308,76 @@ const calls = {
     if (store.servers().length === 1 || !store.lastActive()) {
       store.setLastActive(server.id);
     }
-    viewFor(server.id);
+    syncMonitoredList();
+    // 仅为当前主入口创建页面视图，避免给非主入口创建隐藏 Chromium 渲染进程
+    if (primaryServerId() === server.id) {
+      pruneNonPrimaryViews(server.id);
+      viewFor(server.id);
+    }
     void probe(server.id);
     broadcast();
     return server.id;
+  },
+  /** 单主入口配置：新建或更新桌面端唯一主入口（本机或远端），自动清理旧主入口视图并同步目录 */
+  setPrimaryEndpoint(values, auth) {
+    const pid = primaryServerId();
+    const localId = localServerId();
+    const current = pid ? store.server(pid) : null;
+    const rawUrl = String(values?.url ?? "").trim();
+    let targetId = null;
+
+    // 先查是否已存在同地址的持久化条目，避免重复添加
+    let existingByUrl = null;
+    if (rawUrl) {
+      try {
+        const norm = new URL(/^[a-z]+:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`).origin;
+        existingByUrl = store.servers().find((s) => s.url === norm) ?? null;
+      } catch {
+        // 交给 store 抛出规范的格式错误
+      }
+    }
+
+    if (existingByUrl) {
+      const { urlChanged } = store.updateServer(existingByUrl.id, { name: values?.name, url: values?.url, icon: values?.icon });
+      const authChanged = auth ? store.updateAuth(existingByUrl.id, auth) : false;
+      targetId = existingByUrl.id;
+      if (urlChanged) disposePrimaryAndReload(targetId);
+      else if (authChanged) void applyAuth(targetId);
+    } else if (current && current.id !== localId) {
+      const { urlChanged } = store.updateServer(current.id, { name: values?.name, url: values?.url, icon: values?.icon });
+      const authChanged = auth ? store.updateAuth(current.id, auth) : false;
+      targetId = current.id;
+      if (urlChanged) disposePrimaryAndReload(targetId);
+      else if (authChanged) void applyAuth(targetId);
+    } else {
+      const created = store.addServer(values?.name, values?.url, values?.icon);
+      if (auth) {
+        try {
+          store.updateAuth(created.id, auth);
+        } catch (err) {
+          store.removeServer(created.id);
+          throw err;
+        }
+      }
+      targetId = created.id;
+    }
+
+    store.setLastActive(targetId);
+    pruneNonPrimaryViews(targetId);
+    syncMonitoredList();
+    void inheritRemoteCookies(targetId);
+    viewFor(targetId);
+    void probe(targetId);
+    pushDirectoryToWindows();
+    triggerDirectorySync({ force: true });
+    broadcast();
+    return targetId;
+  },
+  /** 一键切换回本机服务端作为主入口 */
+  useLocalPrimary() {
+    const id = ensureLocalServer();
+    selectPrimary(id, { focusMain: false });
+    return id;
   },
   updateServer: (id, values, auth) => {
     const { urlChanged } = store.updateServer(id, { name: values?.name, url: values?.url, icon: values?.icon });
@@ -1209,8 +1414,10 @@ const calls = {
     }
     store.removeServer(id);
     const nextPrimary = primaryServerId();
+    syncMonitoredList();
     if (nextPrimary) {
       store.setLastActive(nextPrimary);
+      pruneNonPrimaryViews(nextPrimary);
       viewFor(nextPrimary);
     }
     broadcast();
@@ -1227,17 +1434,19 @@ const calls = {
     store.setPref("directoryHubId", next);
     if (next && localId && primaryServerId() !== localId) {
       store.setLastActive(localId);
+      pruneNonPrimaryViews(localId);
       void inheritRemoteCookies(localId);
       viewFor(localId);
     } else if (next && localId) {
       void inheritRemoteCookies(localId);
     }
+    syncMonitoredList();
     pushDirectoryToWindows();
     broadcast();
-    if (next) triggerDirectorySync();
+    if (next) triggerDirectorySync({ force: true });
   },
   refreshDirectory: () => {
-    triggerDirectorySync();
+    triggerDirectorySync({ force: true });
   },
   setDirectoryLocalMatch: (matchId) => {
     const hubId = store.prefs().directoryHubId;
@@ -1386,7 +1595,7 @@ const calls = {
 
   popoverResize: (height) => popoverResize(Number(height) || 0),
   showMetricDetail: (id, anchor) => {
-    const serverId = typeof id === "string" && store.server(id) ? id : null;
+    const serverId = typeof id === "string" && monitoredServer(id) ? id : null;
     if (!serverId) return;
     showMetricDetail(serverId, anchor, { ...snapshot(), metricDetailId: serverId });
   },
@@ -1419,7 +1628,7 @@ function scheduleQuota() {
 
 function manualRefresh() {
   refreshAll({ quota: true, metrics: true });
-  triggerDirectorySync();
+  triggerDirectorySync({ force: true });
 }
 
 let popoverOpen = false;
@@ -1474,6 +1683,7 @@ if (hasSingleInstanceLock) {
     quitting = true;
     focusCoord.dispose();
     destroyWinWidget();
+    disposeTrayPopovers();
     scheduleMetrics([]);
   });
   app.on("will-quit", () => local.stopWithDesktop());
@@ -1550,7 +1760,7 @@ if (hasSingleInstanceLock) {
         const state = snapshot();
         popoverWebContents()?.send("shell:state", state);
         scheduleMetrics(state.servers, true);
-        const stale = store.servers().filter((s) => {
+        const stale = monitoredServers().filter((s) => {
           const r = rt(s.id);
           return r.status === "online" && Date.now() - (r.quotaAt ?? 0) > 60_000;
         });
@@ -1560,9 +1770,11 @@ if (hasSingleInstanceLock) {
 
     // 仅为主入口预加载页面视图；先同步其他已登录服务器分区的 Cookie 再创建视图，避免远端 iframe 重过网关
     const pid = primaryServerId();
+    syncMonitoredList();
     if (pid) {
       await inheritRemoteCookies(pid).catch(() => {});
       if (store.server(pid)) viewFor(pid);
+      pruneNonPrimaryViews(pid);
     }
     createWindow({ isPrimary: true });
     broadcast();

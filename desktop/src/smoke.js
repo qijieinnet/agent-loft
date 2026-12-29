@@ -87,14 +87,14 @@ export async function runSmoke({ openPopover }) {
     await until(() => fb(`!document.querySelector(".dialog")`), "弹窗提交后关闭");
     await until(() => fb(`document.getElementById("panel").innerText.includes("冒烟测试")`), "主窗口离线兜底页显示主入口名称");
 
-    // 2. 通过系统菜单（⌘,）打开独立「桌面端设置」原生窗口
+    // 2. 通过系统菜单（⌘,）打开独立「桌面端设置」原生窗口（单主入口 + 自动同步远端）
     clickMenu("desktop-settings");
     const utilWc = await until(
       () => webContents.getAllWebContents().find((w) => w.getURL().includes("shell/index.html?mode=utility")),
       "独立桌面端设置窗口",
     );
     const ut = (code) => utilWc.executeJavaScript(code);
-    await until(() => ut(`!document.getElementById("utility-nav").hidden && document.querySelectorAll(".server-list > .server-item").length === 1`), "独立设置窗口渲染完成");
+    await until(() => ut(`!document.getElementById("utility-nav").hidden && document.querySelectorAll(".primary-card .primary-item").length === 1`), "独立设置窗口主入口卡片渲染完成");
     junk = junkIn(await ut(`document.getElementById("panel").innerText`));
     if (junk) return fail(`设置窗口里有渲染残渣：「${junk}」`);
 
@@ -111,25 +111,9 @@ export async function runSmoke({ openPopover }) {
       await ut(`window.loft.call("setPref", "awakeMode", "system")`);
     }
 
-    // 切回「服务器」页添加更多服务器并测试拖动排序
+    // 切回「服务器」页，确认不再提供手动多服添加按钮，改为单主入口切换器
     await ut(`document.querySelector('.nav-item[data-tab="servers"]').click()`);
-    await ut(`window.loft.call("addServer", "排序二", "127.0.0.1:10", null, "🐢").then(() => window.loft.call("addServer", "排序三", "127.0.0.1:11", null, "🦊"))`);
-    await until(() => ut(`document.querySelectorAll(".server-list > .server-item").length === 3`), "三台服务器");
-    const names = () => ut(`window.loft.state().then((s) => s.servers.map((x) => x.name).join(","))`);
-    const center = (sel) => ut(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
-    const drag = async ([x0, y0], [x1, y1], wc = utilWc) => {
-      wc.sendInputEvent({ type: "mouseDown", x: Math.round(x0), y: Math.round(y0), button: "left", clickCount: 1 });
-      for (let i = 1; i <= 12; i++) {
-        const x = Math.round(x0 + ((x1 - x0) * i) / 12);
-        const y = Math.round(y0 + ((y1 - y0) * i) / 12);
-        wc.sendInputEvent({ type: "mouseMove", x, y, modifiers: ["leftButtonDown"] });
-        await sleep(16);
-      }
-      wc.sendInputEvent({ type: "mouseUp", x: Math.round(x1), y: Math.round(y1), button: "left", clickCount: 1 });
-      await sleep(300);
-    };
-    await drag(await center(".server-list > .server-item:nth-child(1) .name"), await center(".server-list > .server-item:nth-child(3) .sub"));
-    await until(async () => (await names()) === "排序二,排序三,冒烟测试", `列表拖动后的顺序（现在是 ${await names()}）`, 3000);
+    await until(() => ut(`document.querySelectorAll(".seg-switch .seg-btn").length === 2 && !document.getElementById("panel").innerText.includes("添加服务器")`), "单主入口模式切换器");
 
     // 3. 切换到用量汇总（系统菜单 & 左侧导航）
     clickMenu("usage-summary");
@@ -175,6 +159,10 @@ export async function runSmoke({ openPopover }) {
       if (!image || image.isEmpty()) return fail("菜单栏圆环和设备资源图标没有画出来");
       const splitImages = await renderQuotaImages(allBars);
       if (!splitImages || splitImages.length !== allBars.length) return fail("菜单栏独立圆环数量不对");
+      // 瘦身断言：纯 JS 光栅化后不应创建任何 data:text/html 离屏画图窗口
+      if (webContents.getAllWebContents().some((w) => w.getURL().startsWith("data:text/html"))) {
+        return fail("检测到残留的离屏画图 BrowserWindow");
+      }
       if (isMac) {
         await setTrayQuota(demo, ["qnap:codex"], "remaining", ["qnap:cpu"]);
         if (trayStateForTest().items.length !== 2) return fail("独立菜单栏图标数量不对");
@@ -209,6 +197,12 @@ export async function runSmoke({ openPopover }) {
           process: { rssBytes: 180 * 1024 ** 2, heapUsedBytes: 60 * 1024 ** 2, uptimeSec: 120 },
           history: [],
         }));
+      } else if (req.url === "/api/servers/directory") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          self: { id: "home", name: "启动重试测试", icon: "🚀" },
+          list: [{ id: "nas", name: "自动同步NAS", icon: "🗄️", url: "http://127.0.0.1:19" }],
+        }));
       } else if (req.url.startsWith("/api/")) {
         res.setHeader("Content-Type", "application/json");
         const windows = ["G 5h", "G 7d", "3P 5h", "3P 7d"].map((short, i) => ({ short, label: short, id: String(i), percent: i * 10 }));
@@ -222,10 +216,14 @@ export async function runSmoke({ openPopover }) {
     const delayedPort = delayed.address().port;
     await new Promise((resolve) => delayed.close(resolve));
     const delayedUrl = `http://127.0.0.1:${delayedPort}`;
-    const delayedId = await ut(`window.loft.call("addServer", "启动重试测试", ${JSON.stringify(delayedUrl)})`);
-    await ut(`window.loft.call("setPrimary", ${JSON.stringify(delayedId)})`);
+    const delayedId = await ut(`window.loft.call("setPrimaryEndpoint", { name: "启动重试测试", url: ${JSON.stringify(delayedUrl)}, icon: "🚀" })`);
     const connection = () => ut(`window.loft.state().then((s) => s.servers.find((x) => x.id === ${JSON.stringify(delayedId)}))`);
-    await until(() => fb(`document.getElementById("panel").innerText.includes("正在连接「启动重试测试」")`), "服务未启动时的连接中提示");
+    const fbLive = async (code) => {
+      const wc = webContents.getAllWebContents().find((w) => !w.isDestroyed() && w.getURL().includes("shell/index.html?mode=fallback"));
+      if (!wc) return false;
+      return wc.executeJavaScript(code);
+    };
+    await until(() => fbLive(`document.getElementById("panel").innerText.includes("正在连接「启动重试测试」")`), "服务未启动时的连接中提示");
     await sleep(2500);
     const waiting = await connection();
     if (!waiting.connecting || waiting.loadFailed || waiting.status === "offline") return fail("服务启动前提前显示了连接失败");
@@ -269,12 +267,23 @@ export async function runSmoke({ openPopover }) {
     await until(() => secondWin.isDestroyed(), "关闭第二窗口");
     if (loaded.isDestroyed()) return fail("关闭第二窗口不应影响主窗口页面");
 
-    // 7. 托盘资源轮询与权限隔离
+    // 瘦身断言：切入正常 Web 页面后，延迟释放本地兜底页 shellView
+    await until(
+      () => !webContents.getAllWebContents().some((w) => !w.isDestroyed() && w.getURL().includes("shell/index.html?mode=fallback")),
+      "切入正常页面后自动回收兜底 shellView",
+      5000,
+    );
+
+    // 7. 托盘资源轮询、自动同步主入口目录与权限隔离
     signedIn = true;
     role = "admin";
     await probe(delayedId);
+    await until(
+      () => ut(`window.loft.state().then((s) => s.servers.some((x) => x.name === "自动同步NAS" && x.source === "directory"))`),
+      "主入口目录自动同步远端服务器",
+    );
     openPopover(true);
-    await until(() => pop.executeJavaScript('document.querySelectorAll(".metric-cell").length === 3'), "菜单栏面板显示设备资源条");
+    await until(() => pop.executeJavaScript('document.body.innerText.includes("自动同步NAS") && document.querySelectorAll(".metric-cell").length === 3'), "菜单栏面板显示自动同步远端与设备资源条");
     await pop.executeJavaScript('document.querySelector(".metrics-bar").dispatchEvent(new MouseEvent("mouseenter"))');
     await until(() => metricDetailForTest().visible && metricDetailForTest().serverId === delayedId, "悬停设备资源条弹出详情");
     hidePopover();

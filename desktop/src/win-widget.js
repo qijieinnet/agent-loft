@@ -76,7 +76,6 @@ function ensureWidget() {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
     },
   });
   widgetWin.removeMenu();
@@ -157,7 +156,11 @@ export function syncWinWidget({ servers, prefs, dark, trayBounds = null, suppres
   }
 
   const bars = [...quotaBars(servers, prefs.trayItems, prefs.trayBarMode), ...metricBars(servers, prefs.trayMetricItems)];
-  if (!bars.length || suppressed) {
+  if (!bars.length) {
+    destroyWinWidget();
+    return;
+  }
+  if (suppressed) {
     stopTimers();
     lastOptions = { ...(lastOptions ?? {}), visible: false };
     if (widgetWin && !widgetWin.isDestroyed() && widgetWin.isVisible()) widgetWin.hide();

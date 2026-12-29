@@ -135,7 +135,7 @@ function renderPanel() {
         h(
           "div",
           { class: "actions" },
-          h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "添加服务器"),
+          h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "连接主入口"),
           h("button", { class: "btn", onclick: () => call("manage") }, "桌面端设置"),
         ),
       ),
@@ -284,14 +284,9 @@ function buildTab(tab) {
   manage = {};
   if (tab === "servers") {
     manage.head = h("div", { class: "page-head" });
+    manage.primaryCard = h("div", { class: "card primary-card" });
+    manage.syncedHead = h("div", { class: "section-head" });
     manage.list = h("div", { class: "card server-list" });
-    sortable(manage.list, {
-      axis: "y",
-      item: ".server-item",
-      ignore: "button, a, input, select, textarea",
-      onDrop: (id, to) => void call("moveServer", id, to),
-      onEnd: flushRender,
-    });
     manage.syncLabel = h("div", { class: "section-label" }, "跨服目录同步");
     manage.sync = h("div", { class: "card" });
     manage.local = h("div", { class: "card" });
@@ -300,6 +295,8 @@ function buildTab(tab) {
         "div",
         { class: "panel-inner" },
         manage.head,
+        manage.primaryCard,
+        manage.syncedHead,
         manage.list,
         manage.syncLabel,
         manage.sync,
@@ -380,24 +377,139 @@ function renderManage() {
 
 function renderTab(tab) {
   if (tab === "servers") {
-    const empty = state.servers.length === 0;
-    manage.head.replaceChildren(
-      h("h1", {}, "服务器"),
-      h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "添加服务器"),
+    const primary = state.servers.find((s) => s.id === state.primaryId) ?? state.servers[0] ?? null;
+    const remotes = state.servers.filter((s) => !primary || s.id !== primary.id);
+    const localRunning = !!state.system.local?.running;
+    const isLocalPrimary = !!primary && primary.id === state.localId;
+    const storedRemote = (state.storedServers ?? []).find((s) => s.id !== state.localId) ?? null;
+
+    const modeSwitch = h(
+      "div",
+      { class: "seg-switch", role: "group", "aria-label": "主入口模式" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: `seg-btn${isLocalPrimary ? " on" : ""}`,
+          disabled: !isLocalPrimary && !localRunning && !state.localId,
+          title: localRunning || state.localId ? "使用本机服务端作为主入口" : "请先安装并启动本机服务端",
+          onclick: () => {
+            if (!isLocalPrimary) void call("useLocalPrimary");
+          },
+        },
+        "本机",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: `seg-btn${primary && !isLocalPrimary ? " on" : ""}`,
+          onclick: () => {
+            if (primary && !isLocalPrimary) return;
+            if (storedRemote) void call("setPrimary", storedRemote.id);
+            else void openServerDialog(null);
+          },
+        },
+        "远端",
+      ),
     );
+
+    manage.head.replaceChildren(h("h1", {}, "服务器"), modeSwitch);
+
+    if (!primary) {
+      manage.primaryCard.replaceChildren(
+        h(
+          "div",
+          { class: "row" },
+          h("div", { class: "grow muted" }, "尚未连接主入口服务器"),
+          h("button", { class: "btn primary", onclick: () => openServerDialog(null) }, "连接主入口"),
+        ),
+      );
+    } else {
+      manage.primaryCard.replaceChildren(
+        h(
+          "div",
+          { class: "server-item primary-item", "data-id": primary.id },
+          h(
+            "div",
+            { class: "row" },
+            serverIcon(primary, "mini-avatar"),
+            h(
+              "div",
+              { class: "grow" },
+              h("div", { class: "name" }, primary.name, h("span", { class: "primary-badge" }, "主入口")),
+              h(
+                "div",
+                { class: "sub" },
+                h("span", { class: `dot ${primary.status}`, style: { marginRight: "6px", verticalAlign: "0" } }),
+                [
+                  STATUS_TEXT[primary.status] ?? primary.status,
+                  primary.url,
+                  primary.trusted ? "已信任证书" : "",
+                  primary.serviceTokenId ? "CF Token" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              ),
+              serverVersionLine(primary),
+            ),
+            h(
+              "div",
+              { class: "actions" },
+              serverUpgradeButton(primary),
+              h("button", { class: "btn", onclick: () => openServerDialog(primary) }, "编辑"),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const pd = state.primaryDirectory ?? { status: "idle", syncing: false, count: 0 };
+    const syncBadge = pd.syncing
+      ? h("span", { class: "status-pill" }, "同步中…")
+      : remotes.length > 0
+        ? h("span", { class: "status-pill ok" }, `${remotes.length} 台`)
+        : pd.status === "login"
+          ? h("span", { class: "status-pill warn" }, "待登录")
+          : null;
+
+    manage.syncedHead.replaceChildren(
+      h("div", { class: "section-head-title" }, h("span", { class: "section-label" }, "已同步的远端"), syncBadge),
+      h(
+        "div",
+        { class: "actions" },
+        primary
+          ? h(
+              "button",
+              { class: "btn", disabled: !!pd.syncing, onclick: () => call("refreshDirectory") },
+              pd.syncing ? "同步中" : "同步",
+            )
+          : null,
+        primary ? h("button", { class: "btn", onclick: () => call("showMain") }, "在主窗口管理") : null,
+      ),
+    );
+
     manage.list.hidden = false;
-    if (empty) {
+    if (!remotes.length) {
       manage.list.replaceChildren(
         h(
           "div",
           { class: "row" },
-          h("div", { class: "grow muted" }, "暂无服务器，点右上角添加"),
+          h(
+            "div",
+            { class: "grow muted" },
+            pd.status === "login"
+              ? "在主窗口登录主入口后，将自动同步远端服务器到托盘与用量汇总"
+              : "在主窗口 Web 端添加的远端服务器会自动同步到这里",
+          ),
+          primary ? h("button", { class: "btn", onclick: () => call("showMain") }, "打开主窗口") : null,
         ),
       );
     } else {
       manage.list.replaceChildren(
-        ...state.servers.map((s) =>
-          h(
+        ...remotes.map((s) => {
+          const needAuth = s.status === "login" || s.status === "access" || s.status === "setup";
+          return h(
             "div",
             { class: "server-item", "data-id": s.id },
             h(
@@ -407,7 +519,7 @@ function renderTab(tab) {
               h(
                 "div",
                 { class: "grow" },
-                h("div", { class: "name" }, s.name, s.id === state.primaryId ? h("span", { class: "primary-badge" }, "主入口") : null),
+                h("div", { class: "name" }, s.name),
                 h(
                   "div",
                   { class: "sub" },
@@ -426,13 +538,12 @@ function renderTab(tab) {
               h(
                 "div",
                 { class: "actions" },
-                s.id !== state.primaryId ? h("button", { class: "btn", onclick: () => call("setPrimary", s.id) }, "设为主入口") : null,
                 serverUpgradeButton(s),
-                h("button", { class: "btn", onclick: () => openServerDialog(s) }, "编辑"),
+                h("button", { class: "btn", onclick: () => call("open", s.id) }, needAuth ? "去登录" : "打开"),
               ),
             ),
-          ),
-        ),
+          );
+        }),
       );
     }
     renderDirectorySyncCard(manage.syncLabel, manage.sync);
@@ -461,7 +572,8 @@ function renderTab(tab) {
 }
 
 function renderDirectorySyncCard(labelEl, card) {
-  const remotes = state.servers.filter((s) => s.id !== state.localId);
+  const stored = state.storedServers ?? state.servers;
+  const remotes = stored.filter((s) => s.id !== state.localId);
   const show = !!state.localId && remotes.length > 0;
   labelEl.hidden = !show;
   card.hidden = !show;
@@ -721,7 +833,7 @@ function metricPicker(items) {
       "div",
       { class: "grow" },
       h("div", { class: "name" }, "监控指标"),
-      rows.length ? h("div", { class: "tray-pick" }, rows) : h("div", { class: "sub", style: { marginTop: "6px" } }, "添加服务器后可选"),
+      rows.length ? h("div", { class: "tray-pick" }, rows) : h("div", { class: "sub", style: { marginTop: "6px" } }, "连接主入口后可选"),
     ),
   );
 }

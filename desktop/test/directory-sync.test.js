@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeShellDirectories, normalizeDirectoryPayload, resolveLocalMatch, transposeDirectory } from "../src/directory-sync.js";
+import { buildMonitoredServers, mergeShellDirectories, normalizeDirectoryPayload, resolveLocalMatch, transposeDirectory } from "../src/directory-sync.js";
 
 test("normalizeDirectoryPayload：清洗非法条目并按 ID 与 URL 去重", () => {
   const dir = normalizeDirectoryPayload({
@@ -125,4 +125,37 @@ test("mergeShellDirectories：同步目录优先，保留本机额外自配的�
     "https://nas.fewero.com",
     "http://192.168.1.99:8800",
   ]);
+});
+
+test("buildMonitoredServers：主入口居首，自动并入目录远端并复用历史凭证与 ID", () => {
+  const primary = { id: "s_main", name: "本机", icon: "💻", url: "http://127.0.0.1:8800" };
+  const storedServers = [
+    primary,
+    { id: "old_nas", name: "旧NAS名", url: "https://nas.fewero.com", certFingerprint: "sha256:abc", authDomains: ["sso.fewero.com"] },
+  ];
+  const primaryDirectory = {
+    self: { id: "home", name: "本机", icon: "💻" },
+    list: [
+      { id: "nas", name: "群晖 NAS", icon: "🗄️", url: "https://nas.fewero.com/" },
+      { id: "mini", name: "Mac mini", icon: "🖥️", url: "https://mini.fewero.com" },
+      { id: "self_dup", name: "本机重复", url: "http://127.0.0.1:8800" },
+    ],
+  };
+  const list = buildMonitoredServers({ primary, primaryDirectory, storedServers });
+  assert.equal(list.length, 3);
+  assert.equal(list[0].id, "s_main");
+  assert.equal(list[0].source, "primary");
+  assert.equal(list[0].isPrimary, true);
+  // 同 URL 的历史条目复用其 id 与证书/网关凭证，但沿用目录中的最新名称与图标
+  assert.equal(list[1].id, "old_nas");
+  assert.equal(list[1].name, "群晖 NAS");
+  assert.equal(list[1].icon, "🗄️");
+  assert.equal(list[1].certFingerprint, "sha256:abc");
+  assert.deepEqual(list[1].authDomains, ["sso.fewero.com"]);
+  assert.equal(list[1].remoteId, "nas");
+  assert.equal(list[1].source, "directory");
+  // 新发现的目录远端分配稳定 dir_<id>
+  assert.equal(list[2].id, "dir_mini");
+  assert.equal(list[2].remoteId, "mini");
+  assert.equal(list[2].source, "directory");
 });

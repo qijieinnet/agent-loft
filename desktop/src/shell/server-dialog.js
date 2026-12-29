@@ -80,7 +80,7 @@ async function openServerDialog(s) {
     h("div", { class: "hint" }, `配了 Service Token 就不用邮箱验证，也不会过期（Access 策略里要加一条 Service Auth 规则）。Secret 用${KEYCHAIN}加密保存；清空 Client ID 再保存即删除。`),
   );
   const error = h("div", { class: "error-text" });
-  const submit = h("button", { class: "btn primary", type: "submit" }, s ? "保存" : "添加");
+  const submit = h("button", { class: "btn primary", type: "submit" }, s ? "保存" : "连接");
 
   const close = () => {
     backdrop.remove();
@@ -101,8 +101,8 @@ async function openServerDialog(s) {
         submit.disabled = true;
         try {
           const auth = { authDomains: domains.value, serviceToken: { clientId: tokenId.value, secret: tokenSecret.value } };
-          if (s) await call("updateServer", s.id, { name: name.value, url: url.value, icon }, auth);
-          else await call("addServer", name.value, url.value, auth, icon);
+          if (s && !s.isPrimary) await call("updateServer", s.id, { name: name.value, url: url.value, icon }, auth);
+          else await call("setPrimaryEndpoint", { name: name.value, url: url.value, icon }, auth);
           close();
         } catch (err) {
           error.textContent = errText(err);
@@ -110,7 +110,7 @@ async function openServerDialog(s) {
         }
       },
     },
-    h("h2", { class: "dialog-title" }, s ? `编辑「${s.name}」` : "添加服务器"),
+    h("h2", { class: "dialog-title" }, s ? `编辑主入口「${s.name}」` : "连接主入口服务器"),
     h(
       "div",
       { class: "field" },
@@ -118,13 +118,13 @@ async function openServerDialog(s) {
       h("div", { class: "icon-pick" }, preview, h("div", { class: "icon-side" }, grid, custom)),
     ),
     h("div", { class: "field" }, h("label", { for: "d-url" }, "地址"), url),
-    h("div", { class: "field" }, h("label", { for: "d-name" }, "名称（可选，显示在顶栏上）"), name),
+    h("div", { class: "field" }, h("label", { for: "d-name" }, "名称（可选）"), name),
     advanced,
     error,
     h(
       "div",
       { class: "dialog-actions" },
-      s
+      s && !s.isPrimary
         ? h(
             "button",
             {
@@ -134,7 +134,7 @@ async function openServerDialog(s) {
                 if (await call("removeServer", s.id)) close();
               },
             },
-            "移除这台服务器",
+            "移除",
           )
         : null,
       h("span", { class: "grow" }),

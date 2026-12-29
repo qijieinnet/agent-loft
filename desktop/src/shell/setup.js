@@ -335,7 +335,9 @@ function renderLocalCard(el) {
     dot = "unknown";
     actions = [h("button", { class: "btn primary", disabled: !!busy, onclick: () => installFromSettings() }, "一键安装")];
   }
-  if (L?.running && !localServer) actions.unshift(h("button", { class: "btn primary", disabled: !!busy, onclick: () => call("localConnect").catch(() => {}) }, "添加到列表"));
+  if (L?.running && state.primaryId !== state.localId) {
+    actions.unshift(h("button", { class: "btn primary", disabled: !!busy, onclick: () => call("useLocalPrimary").catch(() => {}) }, "设为主入口"));
+  }
   const rows = [
     h("div", { class: "row" }, h("span", { class: `dot ${dot}` }), h("div", { class: "grow" }, h("div", { class: "name" }, title), h("div", { class: "sub wrap" }, sub)), h("div", { class: "actions" }, actions)),
   ];

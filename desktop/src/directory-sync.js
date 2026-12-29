@@ -174,3 +174,82 @@ export function mergeShellDirectories(synced, base) {
   }
   return { self: synced.self, list };
 }
+
+/**
+ * 组合桌面端需要监控的完整服务器清单（主入口 + 自动从主入口同步的远端服务器）：
+ * - 首位始终是当前主入口（source: "primary"）；
+ * - 随后按顺序合并主入口自身 `/api/servers/directory` 与（若启用方案 A+）中心转置目录中的远端服务器（source: "directory"）；
+ * - 按 URL 去重；若旧持久化列表 `storedServers` 里已有同 URL 的配置，复用其 id 与凭证字段，保留老用户勾选与证书信任。
+ *
+ * @param {{
+ *   primary: { id: string, name: string, icon?: string, url: string, certFingerprint?: string, authDomains?: string[], serviceToken?: { clientId: string, secret: string } } | null,
+ *   primaryDirectory?: { self?: { name?: string, icon?: string }, list?: { id: string, name: string, icon?: string, url: string }[] } | null,
+ *   syncedDirectory?: { self?: { name?: string, icon?: string }, list?: { id: string, name: string, icon?: string, url: string }[] } | null,
+ *   storedServers?: { id: string, name: string, icon?: string, url: string, certFingerprint?: string, authDomains?: string[], serviceToken?: { clientId: string, secret: string } }[],
+ *   hubServer?: { id: string, name: string, icon?: string, url: string, certFingerprint?: string, authDomains?: string[], serviceToken?: { clientId: string, secret: string } } | null,
+ * }} args
+ */
+export function buildMonitoredServers({ primary, primaryDirectory = null, syncedDirectory = null, storedServers = [], hubServer = null } = {}) {
+  if (!primary) return [];
+  const primaryOrigin = normalizeOrigin(primary.url);
+  if (!primaryOrigin) return [];
+
+  const storedByUrl = new Map();
+  for (const s of storedServers) {
+    const o = normalizeOrigin(s?.url);
+    if (o && !storedByUrl.has(o)) storedByUrl.set(o, s);
+  }
+
+  const out = [
+    {
+      ...primary,
+      url: primaryOrigin,
+      source: "primary",
+      isPrimary: true,
+      remoteId: null,
+    },
+  ];
+  const seenUrls = new Set([primaryOrigin]);
+  const seenIds = new Set([primary.id]);
+
+  const appendRemote = (item, fallbackSource = "directory") => {
+    const origin = normalizeOrigin(item?.url);
+    if (!origin || seenUrls.has(origin)) return;
+    seenUrls.add(origin);
+    const stored = storedByUrl.get(origin);
+    const remoteId = typeof item?.id === "string" && VALID_ID.test(item.id) ? item.id : null;
+    let id = stored?.id ?? (remoteId ? `dir_${remoteId}` : `dir_${out.length}`);
+    if (seenIds.has(id)) {
+      let n = 2;
+      while (seenIds.has(`${id}_${n}`)) n++;
+      id = `${id}_${n}`;
+    }
+    seenIds.add(id);
+    out.push({
+      id,
+      name: String(item?.name || stored?.name || new URL(origin).hostname).trim(),
+      icon: String(item?.icon ?? stored?.icon ?? "").trim() || undefined,
+      url: origin,
+      ...(stored?.certFingerprint ? { certFingerprint: stored.certFingerprint } : {}),
+      ...(stored?.authDomains?.length ? { authDomains: stored.authDomains } : {}),
+      ...(stored?.serviceToken ? { serviceToken: stored.serviceToken } : {}),
+      source: fallbackSource,
+      isPrimary: false,
+      remoteId,
+    });
+  };
+
+  // 方案 A+ 同步目录优先，其次主入口自身的服务器目录
+  for (const item of syncedDirectory?.list ?? []) appendRemote(item, "directory");
+  for (const item of primaryDirectory?.list ?? []) appendRemote(item, "directory");
+
+  // 若启用了中心目录源但尚未拉回列表，仍保证中心服可见，方便登录/查看状态
+  if (hubServer && hubServer.id !== primary.id) {
+    appendRemote(
+      { id: hubServer.id, name: hubServer.name, icon: hubServer.icon, url: hubServer.url },
+      "hub",
+    );
+  }
+
+  return out;
+}

@@ -31,6 +31,9 @@ const DETAIL_GAP = 8;
 const PEEK_DELAY = 150;
 const LEAVE_DELAY = 300;
 const DETAIL_HIDE_DELAY = 160;
+/** 隐藏后闲置一段时间自动销毁渲染进程，避免常驻占用内存 */
+const POPOVER_IDLE_DESTROY_MS = 45_000;
+const DETAIL_IDLE_DESTROY_MS = 10_000;
 
 /** @type {Tray | null} 默认图标（macOS 无圆环图标时兜底；Windows / Linux 唯一的托盘图标） */
 let defaultTray = null;
@@ -48,11 +51,15 @@ let winTaskbarDark = nativeTheme.shouldUseDarkColors;
 let popover = null;
 /** @type {BrowserWindow | null} 悬停设备资源条时在旁弹出的详情面板 */
 let detailPopover = null;
+let detailReady = false;
+let pendingDetailState = null;
 let detailServerId = null;
 let detailAnchor = null;
 let detailHeight = 200;
 let detailHideTimer = null;
 let detailWatchTimer = null;
+let popoverIdleTimer = null;
+let detailIdleTimer = null;
 let actions = null;
 /** 面板是鼠标悬停弹出来的（还没点过）：鼠标一离开就收 */
 let peeking = false;
@@ -406,7 +413,45 @@ export function defaultTrayBounds() {
   return t ? t.getBounds() : null;
 }
 
+function cancelPopoverIdleDestroy() {
+  clearTimeout(popoverIdleTimer);
+  popoverIdleTimer = null;
+}
+
+function schedulePopoverIdleDestroy() {
+  cancelPopoverIdleDestroy();
+  if (!popover || popover.isDestroyed()) return;
+  popoverIdleTimer = setTimeout(() => {
+    popoverIdleTimer = null;
+    if (!popover || popover.isDestroyed() || popover.isVisible() || pendingPopoverShow) return;
+    const win = popover;
+    popover = null;
+    popoverReady = false;
+    win.destroy();
+  }, POPOVER_IDLE_DESTROY_MS);
+}
+
+function cancelDetailIdleDestroy() {
+  clearTimeout(detailIdleTimer);
+  detailIdleTimer = null;
+}
+
+function scheduleDetailIdleDestroy() {
+  cancelDetailIdleDestroy();
+  if (!detailPopover || detailPopover.isDestroyed()) return;
+  detailIdleTimer = setTimeout(() => {
+    detailIdleTimer = null;
+    if (!detailPopover || detailPopover.isDestroyed() || detailPopover.isVisible()) return;
+    const win = detailPopover;
+    detailPopover = null;
+    detailReady = false;
+    pendingDetailState = null;
+    win.destroy();
+  }, DETAIL_IDLE_DESTROY_MS);
+}
+
 function ensurePopover() {
+  cancelPopoverIdleDestroy();
   if (popover && !popover.isDestroyed()) return popover;
   popoverReady = false;
   pendingPopoverShow = null;
@@ -479,11 +524,14 @@ function ensurePopover() {
     clearTimeout(blurTimer);
     blurTimer = null;
     hideMetricDetail(true);
+    schedulePopoverIdleDestroy();
     actions?.onPopoverHidden?.();
   });
   popover.on("closed", () => {
     clearTimeout(blurTimer);
     blurTimer = null;
+    cancelPopoverIdleDestroy();
+    popover = null;
     popoverReady = false;
     pendingPopoverShow = null;
     hideMetricDetail(true);
@@ -536,7 +584,9 @@ function place(win) {
 }
 
 function ensureDetailPopover() {
+  cancelDetailIdleDestroy();
   if (detailPopover && !detailPopover.isDestroyed()) return detailPopover;
+  detailReady = false;
   detailPopover = new BrowserWindow({
     ...(MAC
       ? {
@@ -572,6 +622,18 @@ function ensureDetailPopover() {
   });
   if (MAC) detailPopover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   else detailPopover.removeMenu();
+  detailPopover.webContents.once("did-finish-load", () => {
+    detailReady = true;
+    if (pendingDetailState && detailPopover && !detailPopover.isDestroyed()) {
+      detailPopover.webContents.send("shell:state", pendingDetailState);
+    }
+  });
+  detailPopover.on("closed", () => {
+    cancelDetailIdleDestroy();
+    detailPopover = null;
+    detailReady = false;
+    pendingDetailState = null;
+  });
   void detailPopover.loadFile(path.join(here, "shell/metric-detail.html"));
   return detailPopover;
 }
@@ -601,13 +663,17 @@ function clearDetailTimers() {
 export function showMetricDetail(serverId, anchor, state) {
   if (!popover || popover.isDestroyed() || !popover.isVisible() || !serverId) return;
   clearDetailTimers();
+  cancelDetailIdleDestroy();
   detailServerId = String(serverId);
   if (anchor && Number.isFinite(anchor.top)) {
     detailAnchor = { top: anchor.top, height: Number.isFinite(anchor.height) ? anchor.height : 28 };
   }
   const win = ensureDetailPopover();
   placeDetail();
-  if (state) win.webContents.send("shell:state", state);
+  if (state) {
+    pendingDetailState = state;
+    if (detailReady) win.webContents.send("shell:state", state);
+  }
   if (!win.isVisible()) win.showInactive();
 }
 
@@ -615,12 +681,15 @@ export function hideMetricDetail(immediate = false) {
   clearDetailTimers();
   if (!detailPopover || detailPopover.isDestroyed()) {
     detailServerId = null;
+    pendingDetailState = null;
     return;
   }
   const closeNow = () => {
     clearDetailTimers();
     detailServerId = null;
+    pendingDetailState = null;
     if (detailPopover && !detailPopover.isDestroyed() && detailPopover.isVisible()) detailPopover.hide();
+    scheduleDetailIdleDestroy();
   };
   if (immediate || !detailPopover.isVisible()) return closeNow();
   detailHideTimer = setTimeout(() => {
@@ -762,8 +831,27 @@ export function hidePopover() {
   if (popover && !popover.isDestroyed() && popover.isVisible()) {
     popover.hide();
   }
+  schedulePopoverIdleDestroy();
   // macOS 的 NSPanel 调用 hide() 后不一定触发 hide 事件。
   actions?.onPopoverHidden?.();
+}
+
+/** 退出前清理托盘弹窗与闲置回收定时器 */
+export function disposeTrayPopovers() {
+  cancelPopoverIdleDestroy();
+  cancelDetailIdleDestroy();
+  clearDetailTimers();
+  clearInterval(watchTimer);
+  clearTimeout(blurTimer);
+  clearTimeout(peekTimer);
+  if (detailPopover && !detailPopover.isDestroyed()) detailPopover.destroy();
+  detailPopover = null;
+  detailReady = false;
+  pendingDetailState = null;
+  if (popover && !popover.isDestroyed()) popover.destroy();
+  popover = null;
+  popoverReady = false;
+  pendingPopoverShow = null;
 }
 
 /** 面板内容高度变了：窗口跟着变，顶边不动 */

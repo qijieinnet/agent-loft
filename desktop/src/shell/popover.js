@@ -26,7 +26,7 @@ function render() {
       refreshBtn,
     ),
     // 打开主窗口：双击菜单栏图标；设置、退出：右键菜单 / 主窗口里
-    h("div", { class: "servers" }, state.servers.length ? state.servers.map((s) => serverBlock(s, dup)) : h("div", { class: "empty" }, "还没有添加服务器")),
+    h("div", { class: "servers" }, state.servers.length ? state.servers.map((s) => serverBlock(s, dup)) : h("div", { class: "empty" }, "尚未连接服务器")),
   );
   document.body.scrollTop = scrollTop;
   reportSize();

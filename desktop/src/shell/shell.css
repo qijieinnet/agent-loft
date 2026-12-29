@@ -241,6 +241,58 @@ html.os-darwin body:not(.fullscreen) .utility-nav {
   vertical-align: 1px;
 }
 
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 22px 2px 8px;
+}
+.section-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.section-head .section-label {
+  margin: 0;
+}
+
+.seg-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--chip-bg);
+  border: 1px solid var(--line);
+}
+.seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.seg-btn:hover:not(:disabled) {
+  color: var(--fg);
+}
+.seg-btn.on {
+  background: var(--card-bg);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.seg-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 /* ---------- 菜单栏可视化预览条 ---------- */
 .menubar-preview {
   display: flex;

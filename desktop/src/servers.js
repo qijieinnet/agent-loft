@@ -18,7 +18,7 @@ import { canReadMetrics } from "./metric-selection.js";
 import { createPageLoader } from "./page-loader.js";
 import { attachLoadErrorHandler, LOCAL_NETWORK_PRIVACY_URL } from "./load-error.js";
 import { rewriteEmbedHeaders } from "./cookie-rewrite.js";
-import { normalizeDirectoryPayload, resolveLocalMatch } from "./directory-sync.js";
+import { buildMonitoredServers, normalizeDirectoryPayload, resolveLocalMatch } from "./directory-sync.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PAGE_PRELOAD = path.join(here, "preload-page.cjs");
@@ -63,6 +63,63 @@ const runtimes = new Map();
 const viewOwner = new Map();
 const configuredSessions = new WeakSet();
 const pageLoaders = new WeakMap();
+
+/** 当前主入口 id 与自动合并后的完整监控列表（主入口 + 自动同步的远端服务器） */
+let activePrimaryId = null;
+/** @type {Array<{ id: string, name: string, icon?: string, url: string, certFingerprint?: string, authDomains?: string[], serviceToken?: { clientId: string, secret: string }, source: "primary" | "directory" | "hub", isPrimary: boolean, remoteId: string | null }>} */
+let monitoredList = [];
+/** @type {Map<string, any>} */
+let monitoredById = new Map();
+
+/** 同步桌面端当前监控的服务器清单（由 main.js 在主入口或目录变化时刷新） */
+export function setMonitoredContext({ primaryId = null, syncedDirectory = null } = {}) {
+  activePrimaryId = primaryId ?? null;
+  const primary = primaryId ? store.server(primaryId) ?? null : null;
+  const primaryDirectory = primaryId ? store.directoryCache(primaryId) : null;
+  const hubId = store.prefs().directoryHubId;
+  const hubServer = hubId ? store.server(hubId) ?? null : null;
+  const next = buildMonitoredServers({
+    primary,
+    primaryDirectory,
+    syncedDirectory,
+    storedServers: store.servers(),
+    hubServer,
+  });
+  const prevIds = new Set(monitoredList.map((s) => s.id));
+  const nextIds = new Set(next.map((s) => s.id));
+  monitoredList = next;
+  monitoredById = new Map(next.map((s) => [s.id, s]));
+
+  // 清理已从目录中移除的纯目录远端运行时（保留仍存在的持久化服务器）
+  for (const id of prevIds) {
+    if (!nextIds.has(id) && !store.server(id)) {
+      dispose(id);
+    }
+  }
+  return monitoredList;
+}
+
+export function monitoredServers() {
+  if (monitoredList.length) return monitoredList;
+  const stored = store.servers();
+  return stored.map((s, i) => ({ ...s, source: i === 0 ? "primary" : "stored", isPrimary: i === 0, remoteId: null }));
+}
+
+export function monitoredServer(id) {
+  if (!id) return undefined;
+  return monitoredById.get(id) ?? store.server(id);
+}
+
+/** 查 API / 探活使用的 Electron Session：目录同步远端直接复用主入口的 Session（共享 Web 端登录态，不新建额外分区） */
+function apiSessionFor(id) {
+  const srv = monitoredServer(id);
+  if (srv && !srv.isPrimary && srv.source === "directory" && activePrimaryId && store.server(activePrimaryId)) {
+    return sessionFor(activePrimaryId);
+  }
+  if (store.server(id)) return sessionFor(id);
+  if (activePrimaryId && store.server(activePrimaryId)) return sessionFor(activePrimaryId);
+  return sessionFor(id);
+}
 
 let changeQueued = false;
 function changed() {
@@ -124,7 +181,7 @@ export function pageOwner(e) {
 function isAuthHost(id, hostname) {
   if (CF_LOGIN_HOST.test(hostname)) return true;
   const host = hostname.toLowerCase();
-  return (store.server(id)?.authDomains ?? []).some((d) => host === d || host.endsWith(`.${d}`));
+  return (monitoredServer(id)?.authDomains ?? []).some((d) => host === d || host.endsWith(`.${d}`));
 }
 
 /**
@@ -160,8 +217,9 @@ function partitionOf(id) {
 function installCertVerifier(id, ses) {
   ses.setCertificateVerifyProc((req, callback) => {
     if (req.errorCode !== 0) {
-      // 主入口或已配置在列表里的任意远端服务器，只要已信任指纹即放行（兼容融合模式内嵌远端 iframe）
-      const matched = store.servers().find((s) => sameHost(s.url, req.hostname));
+      // 主入口或已配置/已同步的任意远端服务器，只要已信任指纹即放行（兼容融合模式内嵌远端 iframe）
+      const all = [...store.servers(), ...monitoredServers()];
+      const matched = all.find((s) => sameHost(s.url, req.hostname));
       if (matched) {
         if (matched.certFingerprint && matched.certFingerprint === req.certificate.fingerprint) return callback(0);
         if (matched.id === id) {
@@ -183,9 +241,14 @@ function installCertVerifier(id, ses) {
 function allowedRemoteOrigins() {
   const set = new Set();
   for (const s of store.servers()) set.add(s.url);
+  for (const s of monitoredServers()) set.add(s.url);
   const hubId = store.prefs().directoryHubId;
   const cached = hubId ? store.directoryCache(hubId) : null;
   for (const item of cached?.list ?? []) {
+    if (item?.url) set.add(item.url);
+  }
+  const primaryCache = activePrimaryId ? store.directoryCache(activePrimaryId) : null;
+  for (const item of primaryCache?.list ?? []) {
     if (item?.url) set.add(item.url);
   }
   return set;
@@ -197,9 +260,23 @@ function sessionFor(id) {
   configuredSessions.add(ses);
   ses.cookies.on("changed", (_event, cookie) => {
     if (cookie.name !== "aim_session" || !store.server(id) || ses !== session.fromPartition(partitionOf(id))) return;
-    clearQuota(id);
-    patch(id, { isAdmin: false });
-    void probe(id);
+    const cookieHost = String(cookie.domain ?? "").replace(/^\./, "").toLowerCase();
+    const own = store.server(id);
+    if (own && sameHost(own.url, cookieHost)) {
+      clearQuota(id);
+      patch(id, { isAdmin: false });
+      void probe(id);
+      return;
+    }
+    // 主入口分区下，用户在融合 Web 界面里登录了某台目录同步远端：同步触发该远端探活与额度刷新
+    if (id === activePrimaryId && cookieHost) {
+      for (const remote of monitoredServers()) {
+        if (remote.id === id || !sameHost(remote.url, cookieHost)) continue;
+        clearQuota(remote.id);
+        patch(remote.id, { isAdmin: false });
+        void probe(remote.id);
+      }
+    }
   });
   ses.setUserAgent(plainUserAgent(ses.getUserAgent()));
 
@@ -225,13 +302,13 @@ function sessionFor(id) {
   });
 
   // 融合模式与方案 A+ 响应头适配：
-  // - 主入口放行授权远端 frame-src（开启目录同步时同时允许动态新增的 HTTPS 远端）
+  // - 主入口放行授权远端 frame-src（支持主入口与目录同步动态新增的 HTTPS 远端）
   // - 授权远端自动放行本机主入口嵌入（frame-ancestors / X-Frame-Options）+ 跨站 HTTPS Cookie 升级
   ses.webRequest.onHeadersReceived((details, callback) => {
     const own = store.server(id)?.url;
     const patched = rewriteEmbedHeaders(details.url, own, details.responseHeaders, {
       allowedRemoteOrigins: allowedRemoteOrigins(),
-      allowDynamicRemoteFrames: !!store.prefs().directoryHubId,
+      allowDynamicRemoteFrames: true,
     });
     callback(patched ? { responseHeaders: patched } : {});
   });
@@ -497,10 +574,25 @@ export function refreshPage(id) {
   wc.reloadIgnoringCache();
 }
 
+/** 仅销毁页面视图释放渲染进程，保留运行时状态与登录 session 分区 */
+export function disposeView(id) {
+  const r = runtimes.get(id);
+  if (!r?.view) return;
+  if (!r.view.webContents.isDestroyed()) r.view.webContents.close();
+  r.view = undefined;
+}
+
+/** 释放所有非当前主入口的常驻 WebContentsView，避免后台僵尸渲染进程占内存 */
+export function pruneNonPrimaryViews(primaryId) {
+  for (const [id, r] of runtimes) {
+    if (id === primaryId || !r.view) continue;
+    disposeView(id);
+  }
+}
+
 /** 地址改了 / 删除服务器：页面销毁，下次用到时重建 */
 export function dispose(id, { clearData = false } = {}) {
-  const r = runtimes.get(id);
-  if (r?.view && !r.view.webContents.isDestroyed()) r.view.webContents.close();
+  disposeView(id);
   runtimes.delete(id);
   if (clearData) void session.fromPartition(partitionOf(id)).clearData();
   changed();
@@ -644,9 +736,9 @@ function rawRequest(ses, fullUrl, timeoutMs, { method = "GET", body } = {}) {
 }
 
 function apiRequest(id, apiPath, timeoutMs, options = {}) {
-  const server = store.server(id);
+  const server = monitoredServer(id);
   if (!server) return Promise.reject(new Error("服务器不存在"));
-  return rawRequest(sessionFor(id), `${server.url}${apiPath}`, timeoutMs, options);
+  return rawRequest(apiSessionFor(id), `${server.url}${apiPath}`, timeoutMs, options);
 }
 
 /**
@@ -656,7 +748,8 @@ function apiRequest(id, apiPath, timeoutMs, options = {}) {
  * @returns {{ kind: "cloudflare" | "gateway", url: string } | null}
  */
 function gateOf(id, res) {
-  const server = store.server(id);
+  const server = monitoredServer(id);
+  if (!server) return null;
   if (res.redirect) {
     let target;
     try {
@@ -759,7 +852,7 @@ function gated(id, gate) {
 
 /** 看看服务器在不在、登没登录。只用公开的 /api/me。 */
 export async function probe(id) {
-  if (!store.server(id)) return;
+  if (!monitoredServer(id)) return;
   const r = rt(id);
   const request = Symbol();
   probes.set(r, request);
@@ -778,6 +871,8 @@ export async function probe(id) {
     // 服务端版本：上线时、以及每 6 小时看一次有没有新版
     const info = rt(id).server;
     if (status === "online" && !rt(id).upgrading && (!info || Date.now() - info.at > 6 * 3600_000)) void refreshServerVersion(id);
+    // 主入口在线时自动同步其 Web 端配置的服务器目录，供托盘额度、设备监控与用量汇总自动复用
+    if (status === "online" && id === activePrimaryId) void syncPrimaryDirectory(id);
   } catch (err) {
     // 页面仍在自动重试时保留「连接中」，避免并行探测抢先显示「连不上」。
     if (!current() || r.connecting) return;
@@ -798,7 +893,7 @@ function clearMetrics(r) {
 
 async function fetchMetrics(id) {
   const r = runtimes.get(id);
-  if (!r || !store.server(id) || !canReadMetrics(r) || metricsLoading.has(r)) return;
+  if (!r || !monitoredServer(id) || !canReadMetrics(r) || metricsLoading.has(r)) return;
   const request = Symbol();
   metricsLoading.set(r, request);
   const current = () => runtimes.get(id) === r && metricsLoading.get(r) === request;
@@ -827,7 +922,7 @@ async function fetchMetrics(id) {
   }
 }
 
-export async function refreshMetrics(ids = store.servers().map(s => s.id)) {
+export async function refreshMetrics(ids = monitoredServers().map(s => s.id)) {
   await Promise.all(ids.map(fetchMetrics));
 }
 
@@ -885,7 +980,7 @@ function mergeAgents(old, fresh, agents) {
 function shareQuota(from, fresh, at) {
   const byAccount = new Map(fresh.map((q) => [accountOf(q), q]).filter(([k]) => k));
   if (byAccount.size === 0) return;
-  for (const server of store.servers()) {
+  for (const server of monitoredServers()) {
     if (server.id === from) continue;
     const r = rt(server.id);
     if (!r.quotas?.length) continue;
@@ -904,13 +999,13 @@ function shareQuota(from, fresh, at) {
 
 /** 查一台的额度。agents 给了就只问这几个 agent，不给就全问。 */
 async function fetchQuota(id, agents) {
-  if (quotaLoading.has(id) || !store.server(id)) return;
+  if (quotaLoading.has(id) || !monitoredServer(id)) return;
   const request = Symbol();
   quotaLoading.set(id, request);
   try {
     const query = agents ? `?agent=${agents.map(encodeURIComponent).join(",")}` : "";
     const result = await getJson(id, `/api/quota${query}`, 30_000);
-    if (quotaLoading.get(id) !== request || !store.server(id)) return;
+    if (quotaLoading.get(id) !== request || !monitoredServer(id)) return;
     if (result.gate) return gated(id, result.gate);
     if (result.unauthorized) {
       clearQuota(id);
@@ -936,7 +1031,7 @@ async function fetchQuota(id, agents) {
  * 刚跑完一轮的那台：就是要它自己的最新数）。
  */
 export async function refreshQuota(ids, { full = false } = {}) {
-  const targets = (ids ?? store.servers().filter((s) => rt(s.id).status === "online").map((s) => s.id)).filter((id) => store.server(id));
+  const targets = (ids ?? monitoredServers().filter((s) => rt(s.id).status === "online").map((s) => s.id)).filter((id) => monitoredServer(id));
   const now = Date.now();
   const needFull = (id) => full || !rt(id).quotas || now - (rt(id).quotaFullAt ?? 0) > FULL_EVERY;
   /** @type {[string, string[] | undefined][]} */
@@ -981,7 +1076,7 @@ export function pageWantsQuota(id) {
 }
 
 export function refreshAll({ quota = false, metrics = false } = {}) {
-  for (const { id } of store.servers()) {
+  for (const { id } of monitoredServers()) {
     void probe(id).then(() => {
       if (metrics) void refreshMetrics([id]);
     });
@@ -1030,6 +1125,76 @@ export function publicState(id) {
 }
 
 // ---------- 方案 A+：中心目录同步与本机进程自证 ----------
+
+/** @type {{ syncing: boolean, primaryId: string | null, status: "idle" | "synced" | "cached" | "login" | "offline", error: string | null, lastAttemptAt: number }} */
+const primaryDirSync = { syncing: false, primaryId: null, status: "idle", error: null, lastAttemptAt: 0 };
+let primarySyncJob = null;
+
+export function primaryDirectoryRuntime() {
+  return { ...primaryDirSync };
+}
+
+/**
+ * 从主入口拉取其 Web 端配置的服务器目录，持久化缓存并通知主进程更新托盘/监控/用量列表。
+ */
+export async function syncPrimaryDirectory(primaryId, { force = false } = {}) {
+  const primary = primaryId ? store.server(primaryId) : null;
+  if (!primary) {
+    Object.assign(primaryDirSync, { syncing: false, primaryId: null, status: "idle", error: null });
+    return null;
+  }
+  if (primarySyncJob && primaryDirSync.primaryId === primaryId) return primarySyncJob;
+  if (!force && primaryDirSync.primaryId === primaryId && Date.now() - primaryDirSync.lastAttemptAt < 5_000) {
+    return store.directoryCache(primaryId);
+  }
+
+  const job = (async () => {
+    Object.assign(primaryDirSync, { syncing: true, primaryId, error: null, lastAttemptAt: Date.now() });
+    try {
+      const ses = sessionFor(primaryId);
+      const result = await fetchDirectoryFromSession(ses, primary);
+      if (result?.dir) {
+        const prev = store.directoryCache(primaryId);
+        const prevKey = JSON.stringify(prev?.list ?? []);
+        const nextKey = JSON.stringify(result.dir.list);
+        const saved = store.setDirectoryCache(primaryId, {
+          hubUrl: primary.url,
+          fetchedAt: Date.now(),
+          self: result.dir.self,
+          list: result.dir.list,
+        });
+        Object.assign(primaryDirSync, { syncing: false, status: "synced", error: null });
+        servers.emit("primary-directory-change", { primaryId, changed: prevKey !== nextKey });
+        changed();
+        return saved;
+      }
+      const hasCache = !!store.directoryCache(primaryId)?.fetchedAt;
+      if (result?.unauthorized || result?.gate) {
+        Object.assign(primaryDirSync, {
+          syncing: false,
+          status: hasCache ? "cached" : "login",
+          error: result.gate ? "主入口需完成网关验证" : "请先登录主入口以同步服务器",
+        });
+      }
+      changed();
+      return store.directoryCache(primaryId);
+    } catch (err) {
+      const hasCache = !!store.directoryCache(primaryId)?.fetchedAt;
+      Object.assign(primaryDirSync, {
+        syncing: false,
+        status: hasCache ? "cached" : "offline",
+        error: err instanceof Error ? err.message : "无法读取主入口目录",
+      });
+      changed();
+      return store.directoryCache(primaryId);
+    } finally {
+      if (primarySyncJob === job) primarySyncJob = null;
+    }
+  })();
+
+  primarySyncJob = job;
+  return job;
+}
 
 /** @type {{ syncing: boolean, hubId: string | null, status: "idle" | "synced" | "cached" | "login" | "offline", error: string | null, lastAttemptAt: number }} */
 const dirSync = { syncing: false, hubId: null, status: "idle", error: null, lastAttemptAt: 0 };
