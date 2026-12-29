@@ -311,6 +311,7 @@ function buildTab(tab) {
   }
 
   if (tab === "menubar") {
+    manage.winDock = IS_WIN ? h("div", { class: "card" }) : null;
     manage.quota = h("div", { class: "card" });
     manage.metrics = h("div", { class: "card" });
     $panel.replaceChildren(
@@ -318,6 +319,8 @@ function buildTab(tab) {
         "div",
         { class: "panel-inner" },
         h("div", { class: "page-head" }, h("h1", {}, IS_MAC ? "菜单栏" : "托盘与监控")),
+        IS_WIN ? h("div", { class: "section-label" }, "底部工具栏") : null,
+        manage.winDock,
         h("div", { class: "section-label" }, "账号额度"),
         manage.quota,
         h("div", { class: "section-label" }, "设备资源"),
@@ -723,10 +726,133 @@ function metricPicker(items) {
   );
 }
 
+function winTaskbarPreview(p) {
+  if (!IS_WIN) return null;
+  const qCount = quotaSelection.expandItems(p.trayItems).length;
+  const mCount = p.trayMetricItems.length;
+  const total = qCount + mCount;
+  const samplePct = p.trayBarMode === "used" ? 32 : 68;
+  const dots = [];
+  for (let i = 0; i < Math.min(qCount, 3); i++) dots.push(miniRingSvg(samplePct, "var(--accent)"));
+  for (let i = 0; i < Math.min(mCount, 3); i++) dots.push(miniRingSvg(42, "var(--accent-2)"));
+  if (!dots.length) dots.push(h("span", { class: "wt-empty-dot" }));
+
+  const mode = p.winWidgetMode ?? "dock";
+  const corner = p.winWidgetCorner ?? "bottom-left";
+  const leftOn = mode === "dock" && corner === "bottom-left";
+  const rightOn = mode === "dock" && corner === "bottom-right";
+  const trayOn = mode === "tray";
+
+  const applyDock = (nextCorner) => {
+    if (p.winWidgetMode !== "dock") void call("setPref", "winWidgetMode", "dock");
+    if (p.winWidgetCorner !== nextCorner) void call("setPref", "winWidgetCorner", nextCorner);
+  };
+
+  return h(
+    "div",
+    { class: "wt-stage" },
+    h(
+      "div",
+      { class: "wt-bar", role: "group", "aria-label": "Windows 任务栏布局预览" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: `wt-slot wt-left${leftOn ? " on" : ""}`,
+          title: "贴边状态条 · 左下角",
+          onclick: () => applyDock("bottom-left"),
+        },
+        leftOn ? dots : h("span", { class: "wt-ghost" }, "左下"),
+      ),
+      h(
+        "div",
+        { class: "wt-center", "aria-hidden": "true" },
+        h("span", { class: "wt-win-logo" }),
+        h("span", { class: "wt-app" }),
+        h("span", { class: "wt-app" }),
+        h("span", { class: "wt-app" }),
+      ),
+      h(
+        "div",
+        { class: "wt-right-group" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: `wt-slot wt-right${rightOn ? " on" : ""}`,
+            title: "贴边状态条 · 右下角",
+            onclick: () => applyDock("bottom-right"),
+          },
+          rightOn ? dots : h("span", { class: "wt-ghost" }, "右下"),
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: `wt-slot wt-tray${trayOn ? " on" : ""}`,
+            title: "右下角原生托盘圆环（首次从 ^ 拖出固定）",
+            onclick: () => call("setPref", "winWidgetMode", "tray"),
+          },
+          h("span", { class: "wt-chev", "aria-hidden": "true" }, "⌃"),
+          trayOn ? dots : h("span", { class: "wt-tray-dot" }),
+        ),
+        h("span", { class: "wt-clock", "aria-hidden": "true" }, "09:41"),
+      ),
+    ),
+    trayOn
+      ? h("div", { class: "wt-hint-chip" }, "⌃ 溢出区拖出图标即可永久固定")
+      : total === 0 && mode !== "off"
+        ? h("div", { class: "wt-hint-chip" }, "在下方勾选至少一项额度或资源")
+        : null,
+  );
+}
+
 function renderMenubarTab() {
   const p = state.prefs;
   const editing = document.activeElement;
   if ([manage.quota, manage.metrics].some((card) => card?.contains(editing)) && editing?.type === "number") return;
+
+  if (IS_WIN && manage.winDock) {
+    const mode = p.winWidgetMode ?? "dock";
+    const corner = p.winWidgetCorner ?? "bottom-left";
+    fill(
+      manage.winDock,
+      winTaskbarPreview(p),
+      h(
+        "div",
+        { class: "row" },
+        h("div", { class: "grow" }, "显示方式"),
+        h(
+          "div",
+          { class: "pick" },
+          [
+            ["dock", "贴边状态条"],
+            ["tray", "原生托盘"],
+            ["off", "关闭"],
+          ].map(([key, name]) =>
+            h("button", { class: mode === key ? "on" : "", "aria-pressed": String(mode === key), onclick: () => call("setPref", "winWidgetMode", key) }, name),
+          ),
+        ),
+      ),
+      mode === "dock"
+        ? h(
+            "div",
+            { class: "row" },
+            h("div", { class: "grow" }, "停靠位置"),
+            h(
+              "div",
+              { class: "pick" },
+              [
+                ["bottom-left", "左下角"],
+                ["bottom-right", "右下角"],
+              ].map(([key, name]) =>
+                h("button", { class: corner === key ? "on" : "", "aria-pressed": String(corner === key), onclick: () => call("setPref", "winWidgetCorner", key) }, name),
+              ),
+            ),
+          )
+        : null,
+    );
+  }
 
   const quotaInterval = h("input", {
     class: "num",
@@ -740,11 +866,13 @@ function renderMenubarTab() {
     },
   });
 
+  const showBarSettings = IS_MAC || IS_WIN;
+
   fill(
     manage.quota,
     menubarPreviewStrip(p),
-    IS_MAC ? trayPicker(p.trayItems) : null,
-    IS_MAC
+    showBarSettings ? trayPicker(p.trayItems) : null,
+    showBarSettings
       ? h(
           "div",
           { class: "row" },
@@ -766,7 +894,7 @@ function renderMenubarTab() {
 
   fill(
     manage.metrics,
-    IS_MAC ? metricPicker(p.trayMetricItems) : null,
+    showBarSettings ? metricPicker(p.trayMetricItems) : null,
     h(
       "div",
       { class: "row" },

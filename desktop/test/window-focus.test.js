@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import {
   bringWindowToFront,
   centeredBoundsOnArea,
+  clampBoundsToWorkAreas,
   createFocusCoordinator,
   demoteWindow,
+  isValidContentBounds,
   sameBounds,
   shouldRestoreOnActivate,
+  shouldSaveWindowBounds,
 } from "../src/window-focus.js";
 
-function fakeWin({ visible = true, minimized = false, focused = false, destroyed = false } = {}) {
+function fakeWin({ visible = true, minimized = false, focused = false, destroyed = false, fullscreen = false, alwaysOnTop = false } = {}) {
   const calls = [];
   return {
     calls,
@@ -17,15 +20,22 @@ function fakeWin({ visible = true, minimized = false, focused = false, destroyed
     isVisible: () => visible,
     isMinimized: () => minimized,
     isFocused: () => focused,
+    isFullScreen: () => fullscreen,
+    isAlwaysOnTop: () => alwaysOnTop,
     setState(patch) {
       if ("visible" in patch) visible = patch.visible;
       if ("minimized" in patch) minimized = patch.minimized;
       if ("focused" in patch) focused = patch.focused;
       if ("destroyed" in patch) destroyed = patch.destroyed;
+      if ("fullscreen" in patch) fullscreen = patch.fullscreen;
+      if ("alwaysOnTop" in patch) alwaysOnTop = patch.alwaysOnTop;
     },
     restore() { calls.push("restore"); minimized = false; visible = true; },
     show() { calls.push("show"); visible = true; focused = true; },
     focus() { calls.push("focus"); focused = true; },
+    moveTop() { calls.push("moveTop"); },
+    flashFrame(flag) { calls.push(`flashFrame:${flag}`); },
+    setAlwaysOnTop(flag) { calls.push(`alwaysOnTop:${flag}`); alwaysOnTop = flag; },
   };
 }
 
@@ -206,4 +216,79 @@ test("centeredBoundsOnArea：在主窗口所在副屏居中打开并夹紧在工
     centeredBoundsOnArea(secondScreen, { width: 900, height: 640 }, nearEdge),
     { x: 1920, y: 25, width: 900, height: 640 },
   );
+});
+
+test("bringWindowToFront：Windows 隐藏/最小化窗口恢复时清闪烁并短暂置顶拉回前台，不残留置顶态", () => {
+  const hidden = fakeWin({ visible: false, focused: false });
+  assert.equal(bringWindowToFront(hidden, { isWin: true }), true);
+  assert.deepEqual(hidden.calls, [
+    "flashFrame:false",
+    "show",
+    "alwaysOnTop:true",
+    "moveTop",
+    "focus",
+    "alwaysOnTop:false",
+    "flashFrame:false",
+  ]);
+  assert.equal(hidden.isAlwaysOnTop(), false);
+
+  // 已可见且已聚焦：幂等跳过，不触发置顶闪烁
+  hidden.calls.length = 0;
+  assert.equal(bringWindowToFront(hidden, { isWin: true }), false);
+  assert.deepEqual(hidden.calls, ["flashFrame:false"]);
+
+  // 最小化窗口：先 restore，再置顶聚焦并恢复非置顶
+  const minimized = fakeWin({ visible: true, minimized: true, focused: false });
+  assert.equal(bringWindowToFront(minimized, { isWin: true }), true);
+  assert.deepEqual(minimized.calls, [
+    "restore",
+    "flashFrame:false",
+    "alwaysOnTop:true",
+    "moveTop",
+    "focus",
+    "alwaysOnTop:false",
+    "flashFrame:false",
+  ]);
+
+  // 原先已是置顶窗口时，不误关置顶状态
+  const pinned = fakeWin({ visible: false, focused: false, alwaysOnTop: true });
+  assert.equal(bringWindowToFront(pinned, { isWin: true }), true);
+  assert.equal(pinned.isAlwaysOnTop(), true);
+  assert.equal(pinned.calls.includes("alwaysOnTop:false"), false);
+});
+
+test("shouldSaveWindowBounds 与 isValidContentBounds：过滤隐藏/最小化及 Windows -32000 异常坐标", () => {
+  const okBounds = { x: 120, y: 80, width: 1280, height: 820 };
+  assert.equal(shouldSaveWindowBounds(fakeWin({ visible: true }), okBounds), true);
+  assert.equal(shouldSaveWindowBounds(fakeWin({ visible: false }), okBounds), false);
+  assert.equal(shouldSaveWindowBounds(fakeWin({ minimized: true }), okBounds), false);
+  assert.equal(shouldSaveWindowBounds(fakeWin({ fullscreen: true }), okBounds), false);
+  assert.equal(shouldSaveWindowBounds(fakeWin({ visible: true }), { x: -32000, y: -32000, width: 1280, height: 820 }), false);
+  assert.equal(shouldSaveWindowBounds(fakeWin({ visible: true }), { x: 0, y: 0, width: 0, height: 0 }), false);
+
+  assert.equal(isValidContentBounds({ width: 1280, height: 820 }), true);
+  assert.equal(isValidContentBounds({ width: 0, height: 820 }), false);
+  assert.equal(isValidContentBounds({ width: 1280, height: 0 }), false);
+  assert.equal(isValidContentBounds(null), false);
+});
+
+test("clampBoundsToWorkAreas：正常多屏位置保持不变，离线副屏或 -32000 坐标拉回主屏居中", () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1040 };
+  const secondary = { x: 1920, y: 0, width: 2560, height: 1400 };
+
+  // 正常落在副屏：原样保留
+  const onSecondary = { x: 2200, y: 120, width: 1280, height: 820 };
+  assert.deepEqual(clampBoundsToWorkAreas(onSecondary, [primary, secondary]), onSecondary);
+
+  // 副屏拔掉后只剩主屏：自动拉回主屏居中
+  assert.deepEqual(clampBoundsToWorkAreas(onSecondary, [primary]), { x: 320, y: 110, width: 1280, height: 820 });
+
+  // Windows -32000 异常坐标：自动拉回主屏居中
+  assert.deepEqual(
+    clampBoundsToWorkAreas({ x: -32000, y: -32000, width: 1280, height: 820 }, [primary]),
+    { x: 320, y: 110, width: 1280, height: 820 },
+  );
+
+  // 无效宽高返回 null，交由调用方回退默认尺寸
+  assert.equal(clampBoundsToWorkAreas({ x: 100, y: 100, width: 0, height: 0 }, [primary]), null);
 });

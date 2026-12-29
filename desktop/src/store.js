@@ -29,10 +29,12 @@ import { defaultWindow, normalizeWindows } from "./awake.js";
  *   trayBarMode: "remaining" | "used",
  *   localWithDesktop: boolean,
  * }} Prefs
- *   trayItems：macOS 菜单栏的快捷额度，每项是「服务器 id:agent:窗口」，
+ *   trayItems：macOS 菜单栏 / Windows 底部监控栏的快捷额度，每项是「服务器 id:agent:窗口」，
  *     服务器 id 是 * 表示所有服务器合起来取最高。
  *   trayMetricItems：每项是「服务器 id:cpu / mem / disk」，不能跨服务器合并。
  *   trayBarMode：额度条的实心部分是剩余额度（remaining，像电池）还是已用额度（used）。
+ *   winWidgetMode：Windows 底部监控图标展示方式：dock（任务栏贴边状态条）/ tray（右下角原生多托盘圆环）/ off（关闭）。
+ *   winWidgetCorner：Windows 贴边状态条停靠角：bottom-left（左下角）/ bottom-right（右下角）。
  *   keepAwake：本机服务端有会话在跑（或在等授权 / 回答）时不让这台 Mac 休眠；只管本机，不管远程服务器。
  *   awakeMode / sleepWindows / sleepRequireLocked：防休眠模式和定时休眠的时段，见 awake.js。
  *   localWithDesktop：本机服务端不开机自启，打开桌面端时启动、退出桌面端时停止，见 system.js。
@@ -52,6 +54,8 @@ const DEFAULT_PREFS = {
   trayBarMode: "remaining",
   trayMetricItems: [],
   metricsRefreshSec: 10,
+  winWidgetMode: "dock",
+  winWidgetCorner: "bottom-left",
   localWithDesktop: false,
   directoryHubId: null,
 };
@@ -96,6 +100,8 @@ export function loadStore() {
     data = { ...data, ...raw, prefs: { ...DEFAULT_PREFS, ...raw.prefs } };
     data.prefs.trayMetricItems = metricItems(data.prefs.trayMetricItems);
     data.prefs.metricsRefreshSec = metricInterval(data.prefs.metricsRefreshSec);
+    if (!["dock", "tray", "off"].includes(data.prefs.winWidgetMode)) data.prefs.winWidgetMode = DEFAULT_PREFS.winWidgetMode;
+    if (!["bottom-left", "bottom-right"].includes(data.prefs.winWidgetCorner)) data.prefs.winWidgetCorner = DEFAULT_PREFS.winWidgetCorner;
     if (typeof data.prefs.directoryHubId !== "string" || !data.prefs.directoryHubId) data.prefs.directoryHubId = null;
     if (!data.directoryCache || typeof data.directoryCache !== "object" || Array.isArray(data.directoryCache)) data.directoryCache = {};
   } catch {
@@ -306,6 +312,8 @@ export const store = {
     if (key === "trayMetricItems") value = metricItems(value);
     if (key === "metricsRefreshSec") value = metricInterval(value);
     if (key === "trayBarMode" && !["remaining", "used"].includes(value)) throw new Error("未知的额度条显示方式");
+    if (key === "winWidgetMode" && !["dock", "tray", "off"].includes(value)) throw new Error("未知的 Windows 监控栏模式");
+    if (key === "winWidgetCorner" && !["bottom-left", "bottom-right"].includes(value)) throw new Error("未知的 Windows 监控栏停靠位置");
     if (key === "awakeMode" && !["system", "always", "scheduled"].includes(value)) throw new Error("未知的防休眠模式");
     if (key === "sleepWindows") value = normalizeWindows(value);
     if (key === "quotaRefreshMin") value = Math.max(1, Math.min(1440, Math.round(value)));

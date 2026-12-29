@@ -5,6 +5,7 @@
 // <html> 上挂 os-darwin / os-win32 / os-linux，样式按它区分；说法用下面这几个常量。
 const PLATFORM = window.loft?.platform ?? "darwin";
 const IS_MAC = PLATFORM === "darwin";
+const IS_WIN = PLATFORM === "win32";
 document.documentElement.classList.add(`os-${PLATFORM}`);
 /** 「这台 Mac」/「这台电脑」 */
 const THIS_PC = IS_MAC ? "这台 Mac" : "这台电脑";

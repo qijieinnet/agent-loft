@@ -46,32 +46,51 @@ import { metricTargets } from "./metric-selection.js";
 import {
   bringWindowToFront,
   centeredBoundsOnArea,
+  clampBoundsToWorkAreas,
   createFocusCoordinator,
   demoteWindow,
   isUsableWindow,
+  isValidContentBounds,
   sameBounds,
   shouldRestoreOnActivate,
+  shouldSaveWindowBounds,
 } from "./window-focus.js";
 import { loadStore, store } from "./store.js";
 import { applyUpdate, checkUpdates, local, loginAgent, refreshLocal, scheduleUpdates, system, systemState } from "./system.js";
 import { runSmoke, prepareSmoke, smoke } from "./smoke.js";
 import {
   createTray,
+  defaultTrayBounds,
   detailPopoverWebContents,
   hideMetricDetail,
   hidePopover,
+  isWindowsTaskbarDark,
   metricDetailId,
   metricDetailResize,
   openPopoverForTest,
   popoverResize,
   popoverWebContents,
+  refreshWindowsTaskbarTheme,
   setTrayQuota,
   setTrayUnread,
   showMetricDetail,
+  showPopoverAtRect,
 } from "./tray.js";
+import {
+  destroyWinWidget,
+  initWinWidget,
+  syncWinWidget,
+  winWidgetClick,
+  winWidgetContextMenu,
+  winWidgetEnter,
+  winWidgetLeave,
+  winWidgetSnapshot,
+  winWidgetWebContents,
+} from "./win-widget.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const isMac = process.platform === "darwin";
+const isWin = process.platform === "win32";
 /** 「这台 Mac」/「这台电脑」 */
 const THIS_PC = isMac ? "这台 Mac" : "这台电脑";
 
@@ -99,9 +118,13 @@ let quitting = false;
 if (process.env.AGENT_LOFT_DESKTOP_HOME) app.setPath("userData", path.resolve(process.env.AGENT_LOFT_DESKTOP_HOME));
 if (smoke) prepareSmoke();
 
-if (!app.requestSingleInstanceLock()) app.quit();
-// Windows 的通知要认 AppUserModelID，和安装程序建的快捷方式一致（package.json 的 build.appId）
-if (process.platform === "win32") app.setAppUserModelId("com.qijieinnet.agentloft");
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else if (isWin) {
+  // Windows 的通知要认 AppUserModelID，和安装程序建的快捷方式一致（package.json 的 build.appId）
+  app.setAppUserModelId("com.qijieinnet.agentloft");
+}
 
 // ---------- 状态 ----------
 
@@ -314,9 +337,25 @@ let awake = null;
 /** @type {ReturnType<typeof createApple> | null} 连接苹果应用（见 apple.js），只有 macOS */
 let apple = null;
 
+function anyWindowFullscreen() {
+  const mainFs = windows.some((g) => !g.win.isDestroyed() && g.win.isFullScreen());
+  const utilFs = !!utilityWin && !utilityWin.win.isDestroyed() && utilityWin.win.isFullScreen();
+  return mainFs || utilFs;
+}
+
 function updateTray(state) {
-  const { trayItems, trayBarMode, trayMetricItems } = state.prefs;
-  void setTrayQuota(state.servers, trayItems, trayBarMode, trayMetricItems);
+  const { trayItems, trayBarMode, trayMetricItems, winWidgetMode } = state.prefs;
+  const useBarTrays = isMac || (isWin && winWidgetMode === "tray");
+  void setTrayQuota(state.servers, trayItems, trayBarMode, trayMetricItems, { enabled: useBarTrays });
+  if (isWin) {
+    syncWinWidget({
+      servers: state.servers,
+      prefs: state.prefs,
+      dark: isWindowsTaskbarDark(),
+      trayBounds: defaultTrayBounds(),
+      suppressed: quitting || suspended || locked || anyWindowFullscreen(),
+    });
+  }
 }
 
 function broadcast() {
@@ -397,8 +436,17 @@ function sendFullscreen(group) {
   if (wc && !wc.isDestroyed()) wc.send("page:fullscreen", fs);
 }
 
+function visibleWorkAreas() {
+  const primary = screen.getPrimaryDisplay().workArea;
+  const others = screen
+    .getAllDisplays()
+    .map((d) => d.workArea)
+    .filter((a) => !sameBounds(a, primary));
+  return [primary, ...others];
+}
+
 function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
-  const saved = bounds ?? store.bounds();
+  const saved = clampBoundsToWorkAreas(bounds ?? store.bounds(), visibleWorkAreas(), { minWidth: 760, minHeight: 500 });
   const win = new BaseWindow({
     width: saved?.width ?? 1280,
     height: saved?.height ?? 820,
@@ -428,7 +476,7 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      transparent: true,
+      ...(isMac ? { transparent: true } : {}),
     },
   });
   /** @type {AppWindow} */
@@ -444,7 +492,7 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   };
   windows.push(group);
   shellView.webContents.setZoomMode("isolated");
-  shellView.setBackgroundColor("#00000000");
+  shellView.setBackgroundColor(isMac ? "#00000000" : nativeTheme.shouldUseDarkColors ? "#1c1c1e" : "#ffffff");
   void shellView.webContents.loadFile(path.join(here, "shell/index.html"), { query: { mode: "fallback" } });
 
   const showWhenReady = () => {
@@ -476,7 +524,15 @@ function createWindow({ isPrimary = windows.length === 0, bounds } = {}) {
   for (const ev of ["minimize", "hide"]) {
     win.on(ev, () => {
       focusCoord.cancel(group);
+      // 隐藏或最小化后清空缓存尺寸，确保 Windows 下重新 show/restore 时必定重设子视图 bounds 触发重绘
+      group.viewBounds = null;
       if (demoteWindow(windows, group)) focusCoord.scheduleMenuSync();
+    });
+  }
+  for (const ev of ["show", "restore"]) {
+    win.on(ev, () => {
+      if (isWin) win.flashFrame(false);
+      layout(group, { force: isWin });
     });
   }
   win.on("close", (e) => {
@@ -533,16 +589,20 @@ function saveBounds(group) {
   clearTimeout(boundsTimer);
   boundsTimer = setTimeout(() => {
     const { win } = group;
-    if (windows.length === 1 && !win.isDestroyed() && !win.isFullScreen()) store.setBounds(win.getNormalBounds());
+    if (windows.length !== 1 || !win || win.isDestroyed()) return;
+    const next = win.getNormalBounds();
+    if (shouldSaveWindowBounds(win, next)) store.setBounds(next);
   }, 500);
 }
 
 /** 全窗口布局：正常在线时 Web 视图从 y=0 占满 100%，仅在引导或离线故障时显示本地兜底页 */
-function layout(group) {
+function layout(group, { force = false } = {}) {
   const { win, shellView } = group;
   if (win.isDestroyed() || shellView.webContents.isDestroyed()) return;
+  if (win.isMinimized()) return;
   const { width, height } = win.getContentBounds();
   const fullBounds = { x: 0, y: 0, width, height };
+  if (!isValidContentBounds(fullBounds)) return;
   const pid = primaryServerId();
   const server = pid ? store.server(pid) : null;
   const r = pid ? rt(pid) : null;
@@ -569,7 +629,7 @@ function layout(group) {
   const added = !win.contentView.children.includes(activeView);
   if (added) win.contentView.addChildView(activeView);
 
-  if (added || group.showingPage !== !!want || group.pageView !== want || !sameBounds(group.viewBounds, fullBounds)) {
+  if (force || added || group.showingPage !== !!want || group.pageView !== want || !sameBounds(group.viewBounds, fullBounds)) {
     group.viewBounds = fullBounds;
     group.pageView = want;
     group.showingPage = !!want;
@@ -588,11 +648,18 @@ function showWindow(group) {
   if (!group || group.win.isDestroyed()) return;
   focusCoord.cancel();
   makeCurrent(group);
+  if (!group.win.isMinimized() && !group.win.isMaximized() && !group.win.isFullScreen()) {
+    const cur = group.win.getBounds();
+    const clamped = clampBoundsToWorkAreas(cur, visibleWorkAreas(), { minWidth: 760, minHeight: 500 });
+    if (clamped && !sameBounds(cur, clamped)) group.win.setBounds(clamped);
+  }
   bringWindowToFront(group.win, {
     isMac,
+    isWin,
     appHidden: isMac ? () => app.isHidden() : undefined,
     appShow: isMac ? () => app.show() : undefined,
   });
+  layout(group, { force: isWin });
 }
 
 function showMain() {
@@ -630,6 +697,7 @@ function openUtilityWindow(panel = "manage", showWhat = null) {
     if (showWhat) utilityWin.shellView.webContents.send("shell:show", showWhat);
     bringWindowToFront(utilityWin.win, {
       isMac,
+      isWin,
       appHidden: isMac ? () => app.isHidden() : undefined,
       appShow: isMac ? () => app.show() : undefined,
     });
@@ -1046,7 +1114,11 @@ function fromShell(e) {
   return (
     e.senderFrame === wc.mainFrame &&
     e.senderFrame?.url.startsWith("file://") &&
-    (!!windowForShell(wc) || utilityWin?.shellView.webContents === wc || wc === popoverWebContents() || wc === detailPopoverWebContents())
+    (!!windowForShell(wc) ||
+      utilityWin?.shellView.webContents === wc ||
+      wc === popoverWebContents() ||
+      wc === detailPopoverWebContents() ||
+      wc === winWidgetWebContents())
   );
 }
 
@@ -1320,10 +1392,18 @@ const calls = {
   },
   hideMetricDetail: (immediate) => hideMetricDetail(!!immediate),
   metricDetailResize: (height) => metricDetailResize(Number(height) || 0),
+  winWidgetEnter: () => winWidgetEnter(),
+  winWidgetLeave: () => winWidgetLeave(),
+  winWidgetClick: () => winWidgetClick(),
+  winWidgetContextMenu: () => winWidgetContextMenu(),
   quit: () => quit(),
 };
 
-ipcMain.handle("shell:state", (e) => (fromShell(e) ? snapshot(e.sender) : null));
+ipcMain.handle("shell:state", (e) => {
+  if (!fromShell(e)) return null;
+  if (e.sender === winWidgetWebContents()) return winWidgetSnapshot();
+  return snapshot(e.sender);
+});
 ipcMain.handle("shell:call", async (e, method, ...args) => {
   if (!fromShell(e) || !Object.hasOwn(calls, method)) throw new Error("不支持的操作");
   return calls[method].apply(ownerDialogWindow(e.sender), args);
@@ -1350,8 +1430,9 @@ let metricsInterval = 0;
 let pollingIds = new Set();
 
 function scheduleMetrics(list, opening = false) {
-  const { trayMetricItems, metricsRefreshSec } = store.prefs();
-  const items = isMac ? trayMetricItems : [];
+  const { trayMetricItems, metricsRefreshSec, winWidgetMode } = store.prefs();
+  const barIconsEnabled = isMac || (isWin && winWidgetMode !== "off");
+  const items = barIconsEnabled ? trayMetricItems : [];
   const active = !quitting && !suspended && !locked && (popoverOpen || items.length);
   const targets = active ? metricTargets(list, items, popoverOpen) : [];
   const stale = targets.filter((s) => (opening || !pollingIds.has(s.id)) && Date.now() - (s.metricsAt ?? 0) > 3000);
@@ -1388,86 +1469,113 @@ function quit() {
   app.quit();
 }
 
-app.on("before-quit", () => {
-  quitting = true;
-  focusCoord.dispose();
-  scheduleMetrics([]);
-});
-app.on("will-quit", () => local.stopWithDesktop());
-app.on("second-instance", showMain);
-app.on("activate", (_event, hasVisibleWindows) => {
-  const action = shouldRestoreOnActivate(windows, hasVisibleWindows);
-  if (action === "show-main") showMain();
-  else if (action === "unhide-app" && isMac) app.show();
-});
-app.on("window-all-closed", () => {});
-
-app.whenReady().then(async () => {
-  app.setName("Agent Loft");
-  registerMacAppIcon();
-  loadStore();
-  syncOpenAtLogin(store.prefs().openAtLogin);
-  void refreshLocal().then(() => local.startWithDesktop());
-  awake = createAwake({
-    prefs: () => store.prefs(),
-    sessionActive: localSessionActive,
-    handled: () => store.sleepHandled(),
-    setHandled: (id, due) => store.setSleepHandled(id, due),
-    lidLifted: () => store.lidLifted(),
-    setLidLifted: (on) => store.setLidLifted(on),
-    onChange: () => broadcast(),
+if (hasSingleInstanceLock) {
+  app.on("before-quit", () => {
+    quitting = true;
+    focusCoord.dispose();
+    destroyWinWidget();
+    scheduleMetrics([]);
   });
-  apple = isMac ? createApple({ onChange: () => broadcast() }) : null;
+  app.on("will-quit", () => local.stopWithDesktop());
+  app.on("second-instance", () => showMain());
+  app.on("activate", (_event, hasVisibleWindows) => {
+    const action = shouldRestoreOnActivate(windows, hasVisibleWindows);
+    if (action === "show-main") showMain();
+    else if (action === "unhide-app" && isMac) app.show();
+  });
+  app.on("window-all-closed", () => {});
 
-  for (const event of ["suspend", "resume", "lock-screen", "unlock-screen"]) {
-    powerMonitor.on(event, () => {
-      if (event === "suspend" || event === "resume") suspended = event === "suspend";
-      else locked = event === "lock-screen";
-      scheduleMetrics(snapshot().servers);
+  app.whenReady().then(async () => {
+    app.setName("Agent Loft");
+    registerMacAppIcon();
+    loadStore();
+    syncOpenAtLogin(store.prefs().openAtLogin);
+    void refreshLocal().then(() => local.startWithDesktop());
+    awake = createAwake({
+      prefs: () => store.prefs(),
+      sessionActive: localSessionActive,
+      handled: () => store.sleepHandled(),
+      setHandled: (id, due) => store.setSleepHandled(id, due),
+      lidLifted: () => store.lidLifted(),
+      setLidLifted: (on) => store.setLidLifted(on),
+      onChange: () => broadcast(),
     });
-  }
+    apple = isMac ? createApple({ onChange: () => broadcast() }) : null;
 
-  createTray({
-    showMain,
-    newWindow: openNewWindow,
-    openSettings: () => showManage(),
-    refresh: manualRefresh,
-    quit,
-    onPopoverHidden: () => {
-      if (!popoverOpen) return;
-      popoverOpen = false;
-      scheduleMetrics(snapshot().servers);
-    },
-    onPopoverShown: () => {
-      popoverOpen = true;
-      const state = snapshot();
-      popoverWebContents()?.send("shell:state", state);
-      scheduleMetrics(state.servers, true);
-      const stale = store.servers().filter((s) => {
-        const r = rt(s.id);
-        return r.status === "online" && Date.now() - (r.quotaAt ?? 0) > 60_000;
+    for (const event of ["suspend", "resume", "lock-screen", "unlock-screen"]) {
+      powerMonitor.on(event, () => {
+        if (event === "suspend" || event === "resume") suspended = event === "suspend";
+        else locked = event === "lock-screen";
+        const state = snapshot();
+        scheduleMetrics(state.servers);
+        if (isWin) updateTray(state);
       });
-      if (stale.length) void refreshQuota(stale.map((s) => s.id));
-    },
-  });
+    }
 
-  // 仅为主入口预加载页面视图；先同步其他已登录服务器分区的 Cookie 再创建视图，避免远端 iframe 重过网关
-  const pid = primaryServerId();
-  if (pid) {
-    await inheritRemoteCookies(pid).catch(() => {});
-    if (store.server(pid)) viewFor(pid);
-  }
-  createWindow({ isPrimary: true });
-  broadcast();
-  refreshAll();
-  triggerDirectorySync();
-  scheduleQuota();
-  setInterval(() => {
-    followLocalPort();
+    if (isWin) {
+      refreshWindowsTaskbarTheme(() => broadcast());
+      nativeTheme.on("updated", () => refreshWindowsTaskbarTheme(() => broadcast()));
+      initWinWidget({
+        showMain,
+        openSettings: () => showManage(),
+        refresh: manualRefresh,
+        showPopoverAtRect,
+        hidePopover,
+        getTrayBounds: defaultTrayBounds,
+        isSuppressed: () => quitting || suspended || locked || anyWindowFullscreen(),
+        setMode: (mode) => {
+          store.setPref("winWidgetMode", mode);
+          broadcast();
+        },
+        setCorner: (corner) => {
+          store.setPref("winWidgetCorner", corner);
+          broadcast();
+        },
+      });
+    }
+
+    createTray({
+      showMain,
+      newWindow: openNewWindow,
+      openSettings: () => showManage(),
+      refresh: manualRefresh,
+      quit,
+      onPopoverHidden: () => {
+        if (!popoverOpen) return;
+        popoverOpen = false;
+        scheduleMetrics(snapshot().servers);
+      },
+      onPopoverShown: () => {
+        popoverOpen = true;
+        const state = snapshot();
+        popoverWebContents()?.send("shell:state", state);
+        scheduleMetrics(state.servers, true);
+        const stale = store.servers().filter((s) => {
+          const r = rt(s.id);
+          return r.status === "online" && Date.now() - (r.quotaAt ?? 0) > 60_000;
+        });
+        if (stale.length) void refreshQuota(stale.map((s) => s.id));
+      },
+    });
+
+    // 仅为主入口预加载页面视图；先同步其他已登录服务器分区的 Cookie 再创建视图，避免远端 iframe 重过网关
+    const pid = primaryServerId();
+    if (pid) {
+      await inheritRemoteCookies(pid).catch(() => {});
+      if (store.server(pid)) viewFor(pid);
+    }
+    createWindow({ isPrimary: true });
+    broadcast();
     refreshAll();
     triggerDirectorySync();
-  }, 60_000);
-  scheduleUpdates();
-  if (app.isPackaged && store.prefs().autoUpdate && !smoke) setTimeout(() => void checkUpdates(), 15_000);
-  if (smoke) void runSmoke({ openPopover: openPopoverForTest });
-});
+    scheduleQuota();
+    setInterval(() => {
+      followLocalPort();
+      refreshAll();
+      triggerDirectorySync();
+    }, 60_000);
+    scheduleUpdates();
+    if (app.isPackaged && store.prefs().autoUpdate && !smoke) setTimeout(() => void checkUpdates(), 15_000);
+    if (smoke) void runSmoke({ openPopover: openPopoverForTest });
+  });
+}

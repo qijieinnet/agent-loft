@@ -32,13 +32,33 @@ export function demoteWindow(windows, group) {
 }
 
 /**
- * 将目标窗口带到前台：按当前状态只执行一次必要的原生激活调用，
- * 避免 macOS 上对已可见窗口连续调用 show() + focus() 引发重复 activateIgnoringOtherApps。
+ * 将目标窗口带到前台：
+ * - macOS：按当前状态只执行一次必要的原生激活调用，避免对已可见窗口连续调用 show() + focus()
+ *   引发重复 activateIgnoringOtherApps；
+ * - Windows：隐藏到托盘或由 second-instance / 通知唤起时，系统前台焦点锁可能把 focus() 降级为
+ *   任务栏橙色闪烁而不抬升窗口；先 restore/show、清除闪烁，再通过短暂置顶 + moveTop + focus
+ *   确保窗口真正回到前台，避免任务栏一直闪却打不开。
  */
-export function bringWindowToFront(win, { isMac = false, appHidden, appShow } = {}) {
+export function bringWindowToFront(win, { isMac = false, isWin = false, appHidden, appShow } = {}) {
   if (!win || win.isDestroyed()) return false;
   if (isMac && appHidden?.()) appShow?.();
-  if (win.isMinimized()) win.restore();
+  const wasMinimized = !!win.isMinimized();
+  const wasVisible = !!win.isVisible();
+  if (wasMinimized) win.restore();
+  if (isWin) {
+    win.flashFrame?.(false);
+    if (!win.isVisible()) win.show();
+    if (wasMinimized || !wasVisible || !win.isFocused()) {
+      const wasTop = typeof win.isAlwaysOnTop === "function" ? win.isAlwaysOnTop() : false;
+      if (!wasTop && typeof win.setAlwaysOnTop === "function") win.setAlwaysOnTop(true);
+      win.moveTop?.();
+      win.focus();
+      if (!wasTop && typeof win.setAlwaysOnTop === "function") win.setAlwaysOnTop(false);
+      win.flashFrame?.(false);
+      return true;
+    }
+    return false;
+  }
   if (!win.isVisible()) {
     win.show();
     if (!isMac && !win.isFocused()) win.focus();
@@ -53,6 +73,71 @@ export function bringWindowToFront(win, { isMac = false, appHidden, appShow } = 
 
 export function sameBounds(a, b) {
   return !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+export function isValidContentBounds(bounds) {
+  return !!bounds && Number.isFinite(bounds.width) && Number.isFinite(bounds.height) && bounds.width > 0 && bounds.height > 0;
+}
+
+/** 仅在窗口处于正常可见且坐标合法时保存 bounds，避免最小化/隐藏态或 Windows -32000 坐标污染配置。 */
+export function shouldSaveWindowBounds(win, bounds) {
+  if (!win || win.isDestroyed()) return false;
+  if (typeof win.isVisible === "function" && !win.isVisible()) return false;
+  if (typeof win.isMinimized === "function" && win.isMinimized()) return false;
+  if (typeof win.isFullScreen === "function" && win.isFullScreen()) return false;
+  if (!bounds) return false;
+  const { x, y, width, height } = bounds;
+  if (![x, y, width, height].every(Number.isFinite)) return false;
+  if (width < 200 || height < 200) return false;
+  if (x <= -10000 || y <= -10000) return false;
+  return true;
+}
+
+/**
+ * 校验窗口位置是否落在当前可用屏幕工作区内：
+ * - 已在某块屏幕可视区域内（且标题栏可触达）：保留原位置，仅在超出该屏工作区尺寸时收缩宽高；
+ * - 落在所有屏幕外（如拔掉外接屏、异常坐标）：回收到首块屏幕（主屏）工作区居中。
+ */
+export function clampBoundsToWorkAreas(bounds, workAreas, { minWidth = 760, minHeight = 500, minVisible = 120 } = {}) {
+  if (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)) return null;
+  if (bounds.width < 100 || bounds.height < 100) return null;
+  if (!Array.isArray(workAreas) || !workAreas.length) return null;
+
+  let bestArea = null;
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestOverlap = -1;
+  for (const area of workAreas) {
+    if (!area || ![area.x, area.y, area.width, area.height].every(Number.isFinite)) continue;
+    const dx = Math.max(0, Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x));
+    const dy = Math.max(0, Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y));
+    const overlap = dx * dy;
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap;
+      bestArea = area;
+      bestDx = dx;
+      bestDy = dy;
+    }
+  }
+  if (!bestArea) return null;
+
+  const reachable =
+    bestDx >= Math.min(minVisible, bounds.width) &&
+    bestDy >= Math.min(80, bounds.height) &&
+    bounds.y >= bestArea.y - 40 &&
+    bounds.y <= bestArea.y + bestArea.height - 40;
+  if (reachable) {
+    return {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.round(Math.min(bounds.width, bestArea.width)),
+      height: Math.round(Math.min(bounds.height, bestArea.height)),
+    };
+  }
+  return centeredBoundsOnArea(workAreas[0], {
+    width: Math.max(minWidth, Math.round(bounds.width)),
+    height: Math.max(minHeight, Math.round(bounds.height)),
+  });
 }
 
 /**
