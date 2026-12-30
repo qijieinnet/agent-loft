@@ -539,4 +539,54 @@ func localServerManagerHelpers() throws {
 
     #expect(LocalServerManager.configuredPort(serverHome: home.path) == 9911)
     #expect(LocalServerManager.readSetupToken(serverHome: home.path) == "setup-token-abc123")
+    #expect(LocalServerManager.buildUpgradeScript().contains("agent-loft@latest"))
+}
+
+@MainActor
+@Test("Gateway cookies persist per server in Keychain, restore into isolated URLSession, and clear on removeServer")
+func gatewayCookiePersistenceAndIsolation() async throws {
+    let creds = InMemoryCredentialStore()
+    let db = try LoftDatabase(path: ":memory:")
+    let store = FleetStore(credentialStore: creds, database: db)
+
+    let profile = ServerProfile(
+        id: "srv-cf-mac",
+        serverId: "legacy:agents-m.fewero.com",
+        trustedFingerprint: "legacy-unverified",
+        name: "Mac",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://agents-m.fewero.com")!)]
+    )
+    try await db.upsertServerProfile(profile)
+
+    // sanitizeLegacyProfiles must strip stale `legacy:` serverId so upgraded v0.2.273+ servers never hit identity mismatch
+    let sanitized = await store.sanitizeLegacyProfiles([profile], in: db)
+    #expect(sanitized.first?.serverId == nil)
+    #expect(sanitized.first?.trustedFingerprint == nil)
+
+    let cfCookie = try #require(HTTPCookie(properties: [
+        .name: "CF_Authorization",
+        .value: "jwt-token-xyz",
+        .domain: "agents-m.fewero.com",
+        .path: "/",
+        .secure: "TRUE",
+        .expires: Date().addingTimeInterval(3600)
+    ]))
+    let expiredCookie = try #require(HTTPCookie(properties: [
+        .name: "CF_Expired",
+        .value: "old",
+        .domain: "agents-m.fewero.com",
+        .path: "/",
+        .secure: "TRUE",
+        .expires: Date().addingTimeInterval(-60)
+    ]))
+
+    store.persistGatewayCookies([cfCookie, expiredCookie], forProfileId: profile.id)
+    let session = store.sessionFor(profile: sanitized[0])
+    let restored = session.configuration.httpCookieStorage?.cookies(for: URL(string: "https://agents-m.fewero.com/api/me")!) ?? []
+    #expect(restored.contains(where: { $0.name == "CF_Authorization" && $0.value == "jwt-token-xyz" }))
+    #expect(!restored.contains(where: { $0.name == "CF_Expired" }))
+
+    store.profiles = sanitized
+    await store.removeServer(sanitized[0])
+    #expect((try? creds.loadSecret(account: "gateway-cookies:\(profile.id)")) == nil)
 }

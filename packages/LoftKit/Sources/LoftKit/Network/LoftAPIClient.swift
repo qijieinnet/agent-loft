@@ -120,6 +120,41 @@ public actor LoftAPIClient {
         ) as Envelope
     }
 
+    /// Logs into a pre-v0.2.273 server via legacy cookie `/api/login` and triggers background self-upgrade
+    /// via `POST /api/server/upgrade?background=1` so the server upgrades to v0.2.273+ automatically.
+    public func legacyLoginAndTriggerUpgrade(name: String?, password: String) async throws -> String {
+        struct LegacyLoginBody: Encodable {
+            let name: String?
+            let password: String
+        }
+        struct OkResp: Decodable { let ok: Bool? }
+        struct UpgradeStatusResp: Decodable {
+            let state: String?
+            let upgrading: Bool?
+            let error: String?
+            let targetVersion: String?
+            let to: String?
+        }
+
+        _ = try await sendJSON(
+            segments: ["api", "login"],
+            method: "POST",
+            body: LegacyLoginBody(name: (name?.isEmpty == true) ? nil : name, password: password),
+            authenticated: false
+        ) as OkResp
+
+        let resp: UpgradeStatusResp = try await sendJSON(
+            segments: ["api", "server", "upgrade"],
+            query: [URLQueryItem(name: "background", value: "1")],
+            method: "POST",
+            authenticated: false
+        )
+        if let err = resp.error, !err.isEmpty {
+            throw LoftAPIError.serverError(statusCode: 400, message: err)
+        }
+        return resp.targetVersion ?? resp.to ?? "latest"
+    }
+
     public func fetchAgentsHealth(refresh: Bool = false) async throws -> [AgentHealthItem] {
         let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
         let resp: AgentHealthResponse = try await sendJSON(
@@ -1352,9 +1387,8 @@ public actor LoftAPIClient {
             throw LoftAPIError.invalidResponse
         }
         if let ct = http.value(forHTTPHeaderField: "Content-Type"),
-           ct.lowercased().contains("text/html"),
-           let finalURL = http.url {
-            throw LoftAPIError.gatewayLoginRequired(finalURL)
+           ct.lowercased().contains("text/html") {
+            throw LoftAPIError.gatewayLoginRequired(baseURL)
         }
         if http.statusCode == 401 {
             throw LoftAPIError.unauthorized

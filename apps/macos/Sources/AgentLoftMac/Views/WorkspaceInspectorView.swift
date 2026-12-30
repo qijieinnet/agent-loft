@@ -375,6 +375,12 @@ struct WorkspaceInspectorView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                        } else if case .serverUpgradeRequired = fleet.statuses[profile.id] {
+                            Button("升级服务端") {
+                                fleet.pendingServerUpgradeProfile = profile
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         } else if case .authRequired = fleet.statuses[profile.id] {
                             Button("重新登录") {
                                 fleet.editingServerProfile = profile

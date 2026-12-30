@@ -215,6 +215,24 @@ struct MainShellView: View {
         .sheet(isPresented: $fleet.showLegacyImportSheet) {
             LegacyDesktopImportSheet(fleet: fleet)
         }
+        .sheet(item: $fleet.pendingGatewayLogin) { pending in
+            GatewayLoginSheet(
+                serverName: pending.profile.name,
+                serverIcon: pending.profile.icon,
+                startURL: pending.startURL,
+                trustedCertPins: pending.profile.trustedTLSCertFingerprints,
+                onUseServiceToken: {
+                    fleet.editingServerProfile = pending.profile
+                    fleet.showAddServerSheet = true
+                },
+                onCookiesCaptured: { cookies in
+                    Task { await fleet.applyGatewayCookies(cookies, for: pending.profile) }
+                }
+            )
+        }
+        .sheet(item: $fleet.pendingServerUpgradeProfile) { profile in
+            LegacyServerUpgradeSheet(fleet: fleet, profile: profile)
+        }
         .sheet(isPresented: $fleet.showNewConversationSheet) {
             NewConversationSheet(fleet: fleet)
         }
@@ -534,7 +552,7 @@ private struct SidebarView: View {
     private func statusColor(_ status: ServerConnectionStatus?) -> Color {
         switch status {
         case .connected: return .green
-        case .probing, .connecting, .setupRequired: return .orange
+        case .probing, .connecting, .setupRequired, .serverUpgradeRequired: return .orange
         case .authRequired, .gatewayAuthRequired: return .yellow
         case .error: return .red
         case .offline, .none: return .secondary
@@ -1301,6 +1319,8 @@ private struct EmptyCanvasView: View {
                         Button {
                             if case .setupRequired = fleet.statuses[profile.id] {
                                 fleet.showLocalSetupSheet = true
+                            } else if case .serverUpgradeRequired = fleet.statuses[profile.id] {
+                                fleet.pendingServerUpgradeProfile = profile
                             } else if case .authRequired = fleet.statuses[profile.id] {
                                 fleet.editingServerProfile = profile
                                 fleet.showAddServerSheet = true
@@ -1462,7 +1482,7 @@ private struct EmptyCanvasView: View {
     private func pillColor(_ status: ServerConnectionStatus?) -> Color {
         switch status {
         case .connected: return .green
-        case .probing, .connecting, .setupRequired: return .orange
+        case .probing, .connecting, .setupRequired, .serverUpgradeRequired: return .orange
         case .authRequired, .gatewayAuthRequired: return .yellow
         case .error: return .red
         case .offline, .none: return .secondary
@@ -1472,6 +1492,7 @@ private struct EmptyCanvasView: View {
     private func pillHint(_ status: ServerConnectionStatus?) -> String? {
         switch status {
         case .setupRequired: return "设置密码"
+        case .serverUpgradeRequired: return "需升级服务端"
         case .authRequired: return "点击登录"
         case .gatewayAuthRequired: return "网关登录"
         case .error: return "重试"

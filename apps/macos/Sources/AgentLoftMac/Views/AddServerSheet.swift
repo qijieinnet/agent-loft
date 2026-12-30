@@ -100,6 +100,9 @@ struct AddServerSheet: View {
     @ViewState private var errorMessage: String? = nil
     @ViewState private var pendingCertPin: (host: String, fingerprint: String)? = nil
     @ViewState private var trustedCertPins: [String: String] = [:]
+    @ViewState private var gatewayLoginURL: URL? = nil
+    @ViewState private var capturedGatewayCookies: [HTTPCookie] = []
+    @ViewState private var showGatewayWebSheet: Bool = false
     @ViewState private var working: Bool = false
     @ViewState private var loaded = false
 
@@ -181,6 +184,53 @@ struct AddServerSheet: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
                 }
 
+                if let identity = probedIdentity, identity.protocolVersion < 1 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("检测到旧版服务端（低于 v0.2.273）", systemImage: "arrow.up.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("原生客户端需要服务端 v0.2.273+ 的原生协议接口，可一键升级后自动连接。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if let existing = editingProfile {
+                            Button("一键升级服务端") {
+                                dismiss()
+                                DispatchQueue.main.async {
+                                    fleet.pendingServerUpgradeProfile = existing
+                                }
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                }
+
+                if let gwURL = gatewayLoginURL {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("需要完成网关登录（如 Cloudflare Access）", systemImage: "person.badge.shield.checkmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        HStack(spacing: 8) {
+                            Button("打开网关登录窗口") {
+                                showGatewayWebSheet = true
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            Button("或填写 Service Token") {
+                                showGatewayOptions = true
+                            }
+                            .controlSize(.small)
+                        }
+                        Text(gwURL.absoluteString)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                }
+
                 if let errorMessage {
                     Text(errorMessage)
                         .font(.caption)
@@ -210,6 +260,32 @@ struct AddServerSheet: View {
             .padding()
         }
         .frame(width: 480)
+        .sheet(isPresented: $showGatewayWebSheet) {
+            if let gwURL = gatewayLoginURL {
+                GatewayLoginSheet(
+                    serverName: name.isEmpty ? (gwURL.host() ?? "服务器") : name,
+                    serverIcon: icon,
+                    startURL: gwURL,
+                    trustedCertPins: trustedCertPins,
+                    onUseServiceToken: {
+                        showGatewayOptions = true
+                    },
+                    onCookiesCaptured: { cookies in
+                        capturedGatewayCookies = cookies
+                        gatewayLoginURL = nil
+                        errorMessage = nil
+                        if let existing = editingProfile {
+                            Task {
+                                await fleet.applyGatewayCookies(cookies, for: existing)
+                                await probePrimary()
+                            }
+                        } else {
+                            Task { await probePrimary() }
+                        }
+                    }
+                )
+            }
+        }
         .onAppear {
             guard !loaded else { return }
             loaded = true
@@ -260,7 +336,14 @@ struct AddServerSheet: View {
             allowInsecureRemoteHTTP: allowInsecureLANHTTP
         )
         let delegate = TOFUTrustDelegate(pinnedHostFingerprints: trustedCertPins)
-        let probeSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let cfg = URLSessionConfiguration.ephemeral
+        if let existingId = editingProfile?.id {
+            fleet.restoreGatewayCookies(forProfileId: existingId, into: cfg.httpCookieStorage)
+        }
+        for cookie in capturedGatewayCookies {
+            cfg.httpCookieStorage?.setCookie(cookie)
+        }
+        let probeSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { probeSession.invalidateAndCancel() }
         do {
             let resolved = try await EndpointRaceRouter(prober: URLEndpointProber(session: probeSession)).resolve(
@@ -268,6 +351,7 @@ struct AddServerSheet: View {
                 cfAccessClientSecret: cfClientSecret.isEmpty ? nil : cfClientSecret
             )
             pendingCertPin = nil
+            gatewayLoginURL = nil
             probedIdentity = resolved.identity
             if name.isEmpty, let serverName = resolved.identity.name {
                 name = serverName
@@ -275,6 +359,9 @@ struct AddServerSheet: View {
             if let serverIcon = resolved.identity.icon, !serverIcon.isEmpty {
                 icon = serverIcon
             }
+        } catch EndpointProbeError.gatewayLoginRequired(let gwURL) {
+            gatewayLoginURL = gwURL
+            errorMessage = nil
         } catch {
             for ep in endpoints where ep.isHTTPS {
                 if let host = ep.url.host(),
@@ -305,10 +392,14 @@ struct AddServerSheet: View {
                 allowedGatewayOrigins: allowedGatewayOrigins(),
                 trustedTLSCertFingerprints: trustedCertPins,
                 allowInsecureRemoteHTTP: allowInsecureLANHTTP,
+                initialGatewayCookies: capturedGatewayCookies,
                 username: username,
                 password: password
             )
             dismiss()
+        } catch EndpointProbeError.gatewayLoginRequired(let gwURL) {
+            gatewayLoginURL = gwURL
+            errorMessage = nil
         } catch let tlsErr as LoftTLSUntrustedError {
             pendingCertPin = (host: tlsErr.host, fingerprint: tlsErr.fingerprint)
             errorMessage = tlsErr.localizedDescription

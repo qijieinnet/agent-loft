@@ -73,11 +73,13 @@ public final class URLEndpointProber: EndpointProber, Sendable {
             throw EndpointProbeError.invalidResponse(-1)
         }
         if let contentType = http.value(forHTTPHeaderField: "Content-Type"),
-           contentType.lowercased().contains("text/html"),
-           let finalURL = http.url {
-            throw EndpointProbeError.gatewayLoginRequired(finalURL)
+           contentType.lowercased().contains("text/html") {
+            // Always return the server's own origin URL, NEVER the already-consumed Cloudflare Access
+            // redirect URL (`cloudflareaccess.com/cdn-cgi/access/login/...`), which fails with "Invalid login session".
+            throw EndpointProbeError.gatewayLoginRequired(endpoint.url)
         }
-        if http.statusCode == 404 {
+        // Pre-v0.2.273 servers do not expose `/api/server/identity` and return 401 (unauthenticated catch-all) or 404.
+        if http.statusCode == 404 || http.statusCode == 401 {
             return try await probeLegacyMe(endpoint: endpoint, headers: headers, timeout: timeout)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -99,6 +101,7 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         guard let meURL = components.url else { throw EndpointProbeError.invalidResponse(-1) }
         var request = URLRequest(url: meURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }
@@ -106,9 +109,15 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         let (data, response) = try await session.data(for: request)
         let elapsed = ContinuousClock.now - start
         let latencyMs = max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw EndpointProbeError.invalidResponse(code)
+        guard let http = response as? HTTPURLResponse else {
+            throw EndpointProbeError.invalidResponse(-1)
+        }
+        if let contentType = http.value(forHTTPHeaderField: "Content-Type"),
+           contentType.lowercased().contains("text/html") {
+            throw EndpointProbeError.gatewayLoginRequired(endpoint.url)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw EndpointProbeError.invalidResponse(http.statusCode)
         }
         let me = try JSONDecoder().decode(MeResponse.self, from: data)
         if let id = me.serverIdentity {

@@ -126,6 +126,7 @@ struct MenuBarView: View {
         case .probing: return "选路中"
         case .connecting: return "连接中"
         case .setupRequired: return "需设密码"
+        case .serverUpgradeRequired: return "需升级服务端"
         case .authRequired: return "需登录"
         case .gatewayAuthRequired: return "需网关认证"
         case .error: return "不可达"
@@ -193,6 +194,18 @@ struct SettingsView: View {
                             if case .setupRequired = fleet.statuses[profile.id] {
                                 Button("设密码") {
                                     showSettingsLocalSetup = true
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                            } else if case .serverUpgradeRequired = fleet.statuses[profile.id] {
+                                Button("升级服务端") {
+                                    fleet.pendingServerUpgradeProfile = profile
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                            } else if case .gatewayAuthRequired(let url) = fleet.statuses[profile.id] {
+                                Button("网关登录") {
+                                    Task { await fleet.launchGatewayAuth(for: profile, url: url) }
                                 }
                                 .controlSize(.small)
                                 .buttonStyle(.borderedProminent)
@@ -291,7 +304,7 @@ struct SettingsView: View {
     private func serverDotColor(_ status: ServerConnectionStatus?) -> Color {
         switch status {
         case .connected: return .green
-        case .probing, .connecting, .setupRequired: return .orange
+        case .probing, .connecting, .setupRequired, .serverUpgradeRequired: return .orange
         case .authRequired, .gatewayAuthRequired: return .yellow
         case .error: return .red
         case .offline, .none: return .secondary
@@ -512,7 +525,7 @@ private struct AboutAndUpdatesTab: View {
     @ViewState private var availableUpdate: ReleaseUpdateInfo? = nil
 
     private var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
     }
 
     var body: some View {

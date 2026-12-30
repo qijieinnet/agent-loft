@@ -55,6 +55,46 @@ struct PendingTLSTrustPrompt: Identifiable, Equatable {
     let fingerprint: String
 }
 
+/// Serializable gateway cookie persisted per-server in Keychain so Cloudflare Access / SSO sessions
+/// survive app restarts without leaking across servers.
+struct StoredGatewayCookie: Codable, Sendable, Equatable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String
+    let expiresAt: TimeInterval?
+    let isSecure: Bool
+
+    init?(cookie: HTTPCookie) {
+        guard !cookie.name.isEmpty, !cookie.domain.isEmpty else { return nil }
+        self.name = cookie.name
+        self.value = cookie.value
+        self.domain = cookie.domain
+        self.path = cookie.path.isEmpty ? "/" : cookie.path
+        self.expiresAt = cookie.expiresDate?.timeIntervalSince1970
+        self.isSecure = cookie.isSecure
+    }
+
+    func toHTTPCookie(now: Date = Date()) -> HTTPCookie? {
+        if let expiresAt, Date(timeIntervalSince1970: expiresAt) <= now {
+            return nil
+        }
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: value,
+            .domain: domain,
+            .path: path
+        ]
+        if let expiresAt {
+            props[.expires] = Date(timeIntervalSince1970: expiresAt)
+        }
+        if isSecure {
+            props[.secure] = "TRUE"
+        }
+        return HTTPCookie(properties: props)
+    }
+}
+
 @MainActor
 @Observable
 final class FleetStore {
@@ -104,6 +144,8 @@ final class FleetStore {
     var showCreateChannelSheet: Bool = false
     var lastActionError: String? = nil
     var pendingTLSTrustPrompt: PendingTLSTrustPrompt? = nil
+    var pendingGatewayLogin: PendingGatewayLogin? = nil
+    var pendingServerUpgradeProfile: ServerProfile? = nil
     var networkSnapshot: NetworkSnapshot = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
     var localServerSnapshot: LocalServerSnapshot? = nil
     var localServerAction: LocalServerAction? = nil
@@ -416,6 +458,7 @@ final class FleetStore {
         allowedGatewayOrigins: [String],
         trustedTLSCertFingerprints: [String: String] = [:],
         allowInsecureRemoteHTTP: Bool,
+        initialGatewayCookies: [HTTPCookie] = [],
         username: String?,
         password: String
     ) async throws {
@@ -477,6 +520,12 @@ final class FleetStore {
         let runtimeProfile = profile.withRuntimeScopedGateway()
         let storedSecret = loadBoundCFSecret(for: runtimeProfile)
         let session = sessionFor(profile: runtimeProfile)
+        if !initialGatewayCookies.isEmpty {
+            for cookie in initialGatewayCookies {
+                session.configuration.httpCookieStorage?.setCookie(cookie)
+            }
+            persistGatewayCookies(initialGatewayCookies, forProfileId: profile.id)
+        }
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
         let resolved: ResolvedEndpoint
         do {
@@ -516,8 +565,10 @@ final class FleetStore {
                 pendingTLSTrustPrompt = nil
             }
         }
-        profile.serverId = resolved.identity.serverId
-        profile.trustedFingerprint = resolved.identity.fingerprint
+        if resolved.identity.protocolVersion >= 1 {
+            profile.serverId = resolved.identity.serverId
+            profile.trustedFingerprint = resolved.identity.fingerprint
+        }
         profile.updatedAt = Date()
 
         let scopedHeaders = profile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: storedSecret)
@@ -528,6 +579,19 @@ final class FleetStore {
             gatewayHeaders: scopedHeaders,
             session: session
         )
+
+        if resolved.identity.protocolVersion < 1 {
+            try await database?.upsertServerProfile(profile)
+            profiles.removeAll { $0.id == profile.id }
+            profiles.insert(profile, at: 0)
+            resolvedEndpoints[profile.id] = resolved
+            apiClients[profile.id] = api
+            statuses[profile.id] = .serverUpgradeRequired(currentVersion: resolved.identity.version)
+            throw LoftAPIError.serverError(
+                statusCode: 426,
+                message: "该服务端版本低于 v0.2.273，暂不支持原生协议。请点击「升级服务端」完成升级后再连接。"
+            )
+        }
 
         if !password.isEmpty {
             let deviceName = Host.current().localizedName ?? "Mac"
@@ -575,9 +639,18 @@ final class FleetStore {
     func sanitizeLegacyProfiles(_ loaded: [ServerProfile], in db: LoftDatabase?) async -> [ServerProfile] {
         var result: [ServerProfile] = []
         for var p in loaded {
+            var changed = false
             let scoped = p.runtimeScopedGateway()
             if p.gateway.allowedOrigins != scoped.allowedOrigins {
                 p.gateway = scoped
+                changed = true
+            }
+            if p.serverId?.hasPrefix("legacy:") == true {
+                p.serverId = nil
+                p.trustedFingerprint = nil
+                changed = true
+            }
+            if changed {
                 try? await db?.upsertServerProfile(p)
             }
             result.append(p)
@@ -655,39 +728,113 @@ final class FleetStore {
         serverEpochByProfile.removeValue(forKey: profile.id)
         openTabs.removeAll { $0.serverProfileId == profile.id }
         if activeTab?.serverProfileId == profile.id { activeTab = openTabs.last }
-        // Clean device credentials, CF secret, origin binding, and cascade-delete SQLite cache (fixes P1-06)
+        // Clean device credentials, CF secret, origin binding, gateway cookies, and cascade-delete SQLite cache (fixes P1-06)
         try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
         try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
         try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profile.id)")
+        try? credentialStore.deleteSecret(account: "gateway-cookies:\(profile.id)")
         try? await database?.deleteServerProfile(id: profile.id)
     }
 
     func launchGatewayAuth(for profile: ServerProfile, url: URL) async {
-        let authSession = GatewayAuthSession()
-        do {
-            let callbackURL = try await authSession.authenticate(url: url)
-            // Extract any token/cookie returned via callback query parameters and persist into this server's cookie jar (fixes P1-08)
-            if let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
-               let items = components.queryItems {
-                let targetHost = profile.endpoints.first(where: { $0.kind == .wan })?.url.host() ?? url.host() ?? ""
-                if let cfCookie = items.first(where: { $0.name == "CF_Authorization" || $0.name == "cf_authorization" })?.value,
-                   !cfCookie.isEmpty, !targetHost.isEmpty {
-                    let cookie = HTTPCookie(properties: [
-                        .domain: targetHost,
-                        .path: "/",
-                        .name: "CF_Authorization",
-                        .value: cfCookie,
-                        .secure: "TRUE"
-                    ])
-                    if let cookie {
-                        sessionFor(profile: profile).configuration.httpCookieStorage?.setCookie(cookie)
-                    }
-                }
-            }
-            await connectServer(profile)
-        } catch {
-            lastActionError = "网关登录未完成：\(error.localizedDescription)"
+        // Always open the server's canonical HTTPS origin URL (NEVER an expired Cloudflare redirect URL).
+        let startURL: URL
+        if let wan = profile.primaryHTTPSWANEndpoint?.url {
+            startURL = wan
+        } else if let originURL = URL(string: ServerEndpoint.originString(for: url)) {
+            startURL = originURL
+        } else {
+            startURL = url
         }
+        lastActionError = nil
+        pendingGatewayLogin = PendingGatewayLogin(profile: profile, startURL: startURL)
+    }
+
+    func applyGatewayCookies(_ cookies: [HTTPCookie], for profile: ServerProfile) async {
+        let session = sessionFor(profile: profile)
+        for cookie in cookies {
+            session.configuration.httpCookieStorage?.setCookie(cookie)
+        }
+        persistGatewayCookies(cookies, forProfileId: profile.id)
+        lastActionError = nil
+        await connectServer(profile)
+    }
+
+    func persistGatewayCookies(_ cookies: [HTTPCookie], forProfileId profileId: String) {
+        let stored = cookies.compactMap(StoredGatewayCookie.init(cookie:))
+        guard !stored.isEmpty,
+              let data = try? JSONEncoder().encode(stored),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? credentialStore.saveSecret(json, account: "gateway-cookies:\(profileId)")
+    }
+
+    func restoreGatewayCookies(forProfileId profileId: String, into storage: HTTPCookieStorage?) {
+        guard let storage,
+              let json = try? credentialStore.loadSecret(account: "gateway-cookies:\(profileId)"),
+              let data = json.data(using: .utf8),
+              let stored = try? JSONDecoder().decode([StoredGatewayCookie].self, from: data) else {
+            return
+        }
+        for item in stored {
+            if let cookie = item.toHTTPCookie() {
+                storage.setCookie(cookie)
+            }
+        }
+    }
+
+    func upgradeLegacyServerOnline(
+        profile: ServerProfile,
+        username: String?,
+        password: String,
+        onProgress: @MainActor (String) -> Void
+    ) async throws {
+        let runtimeProfile = profile.withRuntimeScopedGateway()
+        let cfSecret = loadBoundCFSecret(for: runtimeProfile)
+        let session = sessionFor(profile: runtimeProfile)
+        let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
+        let resolved = try await router.resolve(profile: runtimeProfile, cfAccessClientSecret: cfSecret)
+        let scopedHeaders = runtimeProfile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: cfSecret)
+        let api = LoftAPIClient(
+            profileId: profile.id,
+            baseURL: resolved.endpoint.url,
+            credentialStore: credentialStore,
+            gatewayHeaders: scopedHeaders,
+            session: session
+        )
+        let target = try await api.legacyLoginAndTriggerUpgrade(name: username, password: password)
+        onProgress("已触发服务端升级至 \(target)，正在等待服务端重启…")
+
+        let deadline = Date().addingTimeInterval(120)
+        while Date() < deadline {
+            try await Task.sleep(for: .seconds(2))
+            if let next = try? await router.resolve(profile: runtimeProfile, cfAccessClientSecret: cfSecret),
+               next.identity.protocolVersion >= 1 {
+                onProgress("服务端已升级到 v\(next.identity.version ?? target)，正在自动登录…")
+                let deviceName = Host.current().localizedName ?? "Mac"
+                _ = try? await api.deviceLogin(
+                    name: (username?.isEmpty == true) ? nil : username,
+                    password: password,
+                    deviceName: deviceName,
+                    platform: "macos",
+                    deviceId: nil
+                )
+                await connectServer(profile)
+                return
+            }
+        }
+        throw LoftAPIError.serverError(
+            statusCode: 504,
+            message: "服务端升级耗时较长或需要手动重启，请稍后点击重试。"
+        )
+    }
+
+    func upgradeLocalServerInTerminal() async throws {
+        try await LocalServerManager.upgradeInTerminal()
+        await refreshLocalServerStatus()
+        let profile = await ensureLocalServerProfile()
+        await connectServer(profile)
     }
 
     func trustObservedTLSCertificate(_ prompt: PendingTLSTrustPrompt) async {
@@ -739,6 +886,10 @@ final class FleetStore {
             resolvedEndpoints[profile.id] = resolved
 
             var updatedProfile = runtimeProfile
+            if resolved.identity.protocolVersion < 1 {
+                statuses[profile.id] = .serverUpgradeRequired(currentVersion: resolved.identity.version)
+                return
+            }
             if updatedProfile.serverId == nil {
                 updatedProfile.serverId = resolved.identity.serverId
                 updatedProfile.trustedFingerprint = resolved.identity.fingerprint
@@ -2731,6 +2882,7 @@ final class FleetStore {
         trustDelegatesByServer[profile.id] = delegate
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
+        restoreGatewayCookies(forProfileId: profile.id, into: config.httpCookieStorage)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         sessionsByServer[profile.id] = session
         return session

@@ -294,6 +294,71 @@ enum LocalServerManager {
         """
     }
 
+    /// Upgrades the local `~/.local` `agent-loft` installation to `@latest` in Terminal and restarts the service.
+    static func buildUpgradeScript() -> String {
+        """
+        INSTALL_PREFIX="$HOME/.local"
+        export PATH="$INSTALL_PREFIX/bin:$PATH"
+        echo "正在升级 agent-loft 到最新版本…"; echo
+        npm install -g --prefix "$INSTALL_PREFIX" agent-loft@latest || {
+          echo
+          echo "升级失败，请查看上面的 npm 错误。"
+          exit 1
+        }
+        echo; echo "正在重启本机服务…"; echo
+        if [ -f "$HOME/Library/LaunchAgents/\(label).plist" ]; then
+          launchctl kickstart -k "gui/$(id -u)/\(label)" || "$INSTALL_PREFIX/bin/agent-loft" service install || exit 1
+        else
+          "$INSTALL_PREFIX/bin/agent-loft" service install || exit 1
+        fi
+        """
+    }
+
+    static func upgradeInTerminal(timeoutSeconds: TimeInterval = 10 * 60) async throws {
+        let uid = getuid()
+        _ = runLaunchctl(["enable", "gui/\(uid)/\(label)"])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agent-loft-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let resultFile = tempDir.appendingPathComponent("result")
+        let tracked = buildTrackedScript(resultFilePath: resultFile.path, script: buildUpgradeScript())
+        try launchCommandInTerminal(name: "upgrade-server", script: tracked)
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var exitCode: Int? = nil
+        while Date() < deadline {
+            try Task.checkCancellation()
+            if let raw = try? String(contentsOf: resultFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               let parsed = Int(raw) {
+                exitCode = parsed
+                break
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+
+        guard let code = exitCode else {
+            throw LocalServerError.installTimedOut
+        }
+        guard code == 0 else {
+            throw LocalServerError.installFailed("本机服务端升级失败（退出码 \(code)），请查看终端输出后重试。")
+        }
+
+        let url = URL(string: "http://127.0.0.1:\(configuredPort())")!
+        let up = await waitUntilUp(url: url, timeoutSeconds: 60)
+        guard up else {
+            throw LocalServerError.serverDidNotStart
+        }
+
+        if runWithDesktopOnly {
+            try? setAutostart(false)
+        }
+    }
+
     /// Launches Terminal.app with the install script, waits for the script exit status (up to 15 min),
     /// then waits up to 60s for the local server HTTP endpoint to respond.
     static func installInTerminal(timeoutSeconds: TimeInterval = 15 * 60) async throws {

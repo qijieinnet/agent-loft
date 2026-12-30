@@ -90,6 +90,13 @@ public actor LoftWebSocketClient {
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }
+        // Forward per-server gateway cookies (e.g. Cloudflare Access `CF_Authorization`) explicitly on wss:// upgrade.
+        if let cookies = session.configuration.httpCookieStorage?.cookies(for: baseURL), !cookies.isEmpty {
+            let cookieHeaders = HTTPCookie.requestHeaderFields(with: cookies)
+            for (k, v) in cookieHeaders where request.value(forHTTPHeaderField: k) == nil {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+        }
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task

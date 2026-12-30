@@ -952,3 +952,66 @@ func testLiveAdminCenterAPIs() async throws {
         }
     }
 }
+
+private final class ProbeMockURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Test("URLEndpointProber falls back to /api/me on legacy 401 and returns canonical origin on CF Access HTML redirect")
+func urlEndpointProberLegacy401AndCFOrigin() async throws {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.protocolClasses = [ProbeMockURLProtocol.self]
+    let session = URLSession(configuration: cfg)
+    defer { session.invalidateAndCancel() }
+    let prober = URLEndpointProber(session: session)
+
+    // 1. Pre-v0.2.273 server returns 401 on /api/server/identity and 200 on /api/me
+    ProbeMockURLProtocol.handler = { req in
+        let url = req.url!
+        if url.path == "/api/server/identity" {
+            let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data("{\"error\":\"请先登录\"}".utf8))
+        }
+        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        return (resp, Data("{\"authed\":false,\"needsSetup\":false,\"multiUser\":false}".utf8))
+    }
+    let localEp = ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)
+    let (legacyIdentity, _) = try await prober.probe(endpoint: localEp, headers: [:], timeout: 3)
+    #expect(legacyIdentity.protocolVersion == 0)
+
+    // 2. Cloudflare Access returns text/html from a redirected cloudflareaccess.com login URL;
+    // prober MUST report `endpoint.url` (canonical server origin), NEVER the stale redirected login URL!
+    let serverOrigin = URL(string: "https://agents-m.example.com")!
+    let cfRedirectURL = URL(string: "https://myteam.cloudflareaccess.com/cdn-cgi/access/login/agents-m.example.com?nonce=expired")!
+    ProbeMockURLProtocol.handler = { _ in
+        let resp = HTTPURLResponse(url: cfRedirectURL, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html; charset=utf-8"])!
+        return (resp, Data("<html>Cloudflare Access</html>".utf8))
+    }
+    let wanEp = ServerEndpoint(kind: .wan, url: serverOrigin)
+    do {
+        _ = try await prober.probe(endpoint: wanEp, headers: [:], timeout: 3)
+        Issue.record("Expected gatewayLoginRequired error")
+    } catch EndpointProbeError.gatewayLoginRequired(let returnedURL) {
+        #expect(returnedURL == serverOrigin)
+    }
+}
