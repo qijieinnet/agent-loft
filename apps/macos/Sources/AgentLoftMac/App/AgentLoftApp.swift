@@ -67,6 +67,16 @@ struct AgentLoftApp: App {
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
 
+                Button("快速提问…") {
+                    fleet.openQuickAsk()
+                }
+                .keyboardShortcut("q", modifiers: [.command, .shift])
+
+                Button("管理中心（Bots / Skills / MCP）…") {
+                    fleet.showAdminCenterSheet = true
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("添加服务器…") {

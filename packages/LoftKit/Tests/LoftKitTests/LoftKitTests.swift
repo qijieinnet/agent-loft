@@ -831,3 +831,90 @@ func liveM0IntegrationIfConfigured() async throws {
     #expect((try? store.loadCredentials(forServerProfileId: profile.id)) == nil)
     await ws.disconnect()
 }
+
+@Test("ReleaseUpdater verifies SHA-256 and parses SHA256SUMS manifest")
+func testReleaseUpdaterSHA256AndManifest() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loft-sha-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fileURL = dir.appendingPathComponent("Agent-Loft-0.2.0-arm64.zip")
+    try Data("hello-agent-loft".utf8).write(to: fileURL)
+
+    let digest = try ReleaseUpdater.verifySHA256(fileURL: fileURL, expectedHex: nil)
+    #expect(digest.count == 64)
+    #expect(try ReleaseUpdater.verifySHA256(fileURL: fileURL, expectedHex: digest.uppercased()) == digest)
+
+    do {
+        _ = try ReleaseUpdater.verifySHA256(fileURL: fileURL, expectedHex: String(repeating: "0", count: 64))
+        Issue.record("Expected checksumMismatch error")
+    } catch let err as ReleaseUpdateError {
+        if case .checksumMismatch = err {
+            // expected
+        } else {
+            Issue.record("Unexpected error: \(err)")
+        }
+    }
+
+    let manifest = """
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Agent-Loft-0.2.0-arm64.dmg
+    \(digest)  dist/Agent-Loft-0.2.0-arm64.zip
+    """
+    #expect(ReleaseUpdater.parseChecksum(fromManifest: manifest, fileName: "Agent-Loft-0.2.0-arm64.zip") == digest)
+    #expect(ReleaseUpdater.parseChecksum(fromManifest: manifest, fileName: "missing.zip") == nil)
+}
+
+@Test("Live Admin Center APIs: Bot update/delete, Skills, MCP CRUD, Channel reset/compact, System metrics & Version")
+func testLiveAdminCenterAPIs() async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let baseURLString = env["LOFT_LIVE_TEST_URL"],
+          let baseURL = URL(string: baseURLString),
+          let password = env["LOFT_LIVE_TEST_PASSWORD"] else {
+        return
+    }
+    let username = env["LOFT_LIVE_TEST_USER"]
+
+    let store = InMemoryCredentialStore()
+    let api = LoftAPIClient(profileId: "e2e-admin", baseURL: baseURL, credentialStore: store)
+    _ = try await api.deviceLogin(name: username, password: password, deviceName: "E2E Admin", platform: "macos")
+
+    // 1. Skills list
+    let skillsResp = try await api.fetchSkills()
+    #expect(skillsResp.skills.count >= 0)
+
+    // 2. MCP CRUD (create HTTP MCP -> list -> delete)
+    let mcpName = "e2e_mcp_\(Int.random(in: 1000...9999))"
+    let createdMcp = try await api.createMcpServer(name: mcpName, type: "http", url: "https://example.invalid/mcp", description: "E2E MCP")
+    #expect(createdMcp.name == mcpName)
+    let mcpList = try await api.fetchMcpServers()
+    #expect(mcpList.servers.contains(where: { $0.id == createdMcp.id }))
+    try await api.deleteMcpServer(id: createdMcp.id)
+
+    // 3. Bot create -> update -> delete
+    let createdBot = try await api.createBot(name: "E2E-EditBot", engine: "claude", description: "before")
+    let updatedBot = try await api.updateBot(id: createdBot.id, name: "E2E-EditBot-V2", description: "after")
+    #expect(updatedBot.name == "E2E-EditBot-V2")
+    #expect(updatedBot.description == "after")
+    try await api.deleteBot(id: createdBot.id)
+
+    // 4. Channel reset & compact (empty channel compact returns 400 "暂无可压缩的新对话记录")
+    let botForCh = try await api.createBot(name: "E2E-ChBot", engine: "claude", description: "ch")
+    let ch = try await api.createChannel(name: "E2E-ResetCh", botIds: [botForCh.id], leadBotId: botForCh.id)
+    try await api.resetChannel(channelId: ch.id)
+    do {
+        try await api.compactChannel(channelId: ch.id)
+    } catch let err as LoftAPIError {
+        if case .serverError(let code, _) = err {
+            #expect(code == 400)
+        } else {
+            throw err
+        }
+    }
+
+    // 5. System metrics & Server version
+    let metrics = try await api.fetchSystemMetrics()
+    #expect(!metrics.hostname.isEmpty)
+    #expect(metrics.cpu.cores >= 1)
+    let ver = try await api.fetchServerVersion(refresh: false)
+    #expect(!ver.version.isEmpty)
+}

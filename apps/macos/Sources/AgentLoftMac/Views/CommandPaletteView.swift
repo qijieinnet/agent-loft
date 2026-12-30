@@ -48,6 +48,21 @@ struct CommandPaletteSheet: View {
             CommandPaletteItem(id: "act:desktop", icon: "display", title: "打开原生远程桌面", subtitle: "RFB 3.8 Tight-JPEG 原生画面控制", badge: "工具") {
                 onOpenDesktop()
             },
+            CommandPaletteItem(id: "act:quickask", icon: "bolt.circle", title: "打开快速提问浮窗", subtitle: "轻量级划词/随手问答（⌘⇧Q）", badge: "工具") {
+                fleet.openQuickAsk()
+            },
+            CommandPaletteItem(id: "act:admin", icon: "slider.horizontal.3", title: "打开管理中心", subtitle: "管理 Bots、Skills、MCP 与远端服务端（⌘⇧M）", badge: "管理") {
+                fleet.showAdminCenterSheet = true
+            },
+            CommandPaletteItem(
+                id: "act:awake",
+                icon: AwakeManager.shared.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer",
+                title: AwakeManager.shared.isEnabled ? "关闭防休眠模式" : "开启防休眠（保持唤醒）",
+                subtitle: "防止 macOS 空闲休眠中断后台长任务",
+                badge: "系统"
+            ) {
+                AwakeManager.shared.toggle()
+            },
             CommandPaletteItem(id: "act:tasks", icon: "brain", title: "定时任务与长期记忆", subtitle: "管理自动化任务与记忆条目", badge: "工具") {
                 onOpenTasksMemory()
             },

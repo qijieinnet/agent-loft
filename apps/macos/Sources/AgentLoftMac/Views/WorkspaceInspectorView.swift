@@ -4,6 +4,7 @@ import SwiftUI
 
 enum InspectorTab: String, CaseIterable {
     case files = "文件"
+    case search = "搜索"
     case git = "Git"
     case network = "网络"
 }
@@ -13,6 +14,11 @@ struct WorkspaceInspectorView: View {
     @ViewState private var selectedTab: InspectorTab = .files
     @ViewState private var currentDir: String = ""
     @ViewState private var treeEntries: [WorkspaceEntry] = []
+    @ViewState private var searchQuery: String = ""
+    @ViewState private var searchMode: String = "content"
+    @ViewState private var searchHits: [RepoSearchHit] = []
+    @ViewState private var searchTruncated: Bool = false
+    @ViewState private var searching: Bool = false
     @ViewState private var gitStatus: GitStatusResponse? = nil
     @ViewState private var previewTitle: String? = nil
     @ViewState private var previewContent: String? = nil
@@ -55,6 +61,8 @@ struct WorkspaceInspectorView: View {
             switch selectedTab {
             case .files:
                 filesPane
+            case .search:
+                searchPane
             case .git:
                 gitPane
             case .network:
@@ -388,10 +396,108 @@ struct WorkspaceInspectorView: View {
         }
     }
 
+    @ViewBuilder
+    private var searchPane: some View {
+        if let conv = fleet.activeConversation {
+            VStack(spacing: 0) {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        TextField("搜索仓库代码或文件名…", text: $searchQuery)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { Task { await runRepoSearch(conv: conv) } }
+                        Button {
+                            Task { await runRepoSearch(conv: conv) }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .disabled(searching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    Picker("", selection: $searchMode) {
+                        Text("代码内容").tag("content")
+                        Text("文件路径").tag("path")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+                .padding(8)
+
+                Divider()
+
+                if searching {
+                    ProgressView("正在检索仓库…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if searchHits.isEmpty {
+                    ContentUnavailableView(
+                        searchQuery.isEmpty ? "工作区全文搜索" : "未找到匹配项",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text(searchQuery.isEmpty ? "输入关键字按回车搜索 Git 仓库内容或路径" : "尝试更换关键字或切换路径模式")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    if searchTruncated {
+                        Text("结果超过 100 条，仅展示前 100 条")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    }
+                    List(searchHits) { hit in
+                        Button {
+                            Task { await openFile(conv: conv, path: hit.path) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 4) {
+                                    Text(hit.path)
+                                        .font(.caption.monospaced().weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    if let line = hit.line {
+                                        Text(":\(line)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let match = hit.match, !match.isEmpty {
+                                    (Text(hit.before ?? "").foregroundColor(.secondary)
+                                     + Text(match).foregroundColor(.accentColor).bold()
+                                     + Text(hit.after ?? "").foregroundColor(.secondary))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .lineLimit(2)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.inset)
+                }
+            }
+        } else {
+            ContentUnavailableView("选择会话进行搜索", systemImage: "magnifyingglass")
+        }
+    }
+
+    private func runRepoSearch(conv: ConversationSummary) async {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        searching = true
+        errorMessage = nil
+        defer { searching = false }
+        do {
+            let resp = try await fleet.searchRepo(conv: conv, query: q, mode: searchMode)
+            searchHits = resp.hits
+            searchTruncated = resp.truncated ?? false
+        } catch {
+            errorMessage = error.localizedDescription
+            searchHits = []
+        }
+    }
+
     private func refreshActivePane() async {
         guard let conv = fleet.activeConversation else { return }
         switch selectedTab {
         case .files: await loadTree(conv: conv)
+        case .search: break
         case .git: await loadGit(conv: conv)
         case .network: break
         }

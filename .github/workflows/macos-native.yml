@@ -57,6 +57,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## 安装说明（Apple Silicon 专版 · macOS 14.0+）
+
+            本应用采用 ad-hoc 本地签名（无需付费 Apple 开发者账号）。
+            - **首次通过浏览器下载 DMG 安装**：拖入「应用程序」后，若 macOS 提示无法验证或已损坏，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行一次：
+              ```bash
+              xattr -dr com.apple.quarantine "/Applications/Agent Loft.app"
+              ```
+            - **后续版本更新**：直接在 App 内「设置 → 关于与更新」点击「一键下载并原地更新」，自动校验 SHA-256 并替换重启，不再触发 Gatekeeper 拦截。
           files: |
             apps/macos/dist/*.zip
             apps/macos/dist/*.dmg

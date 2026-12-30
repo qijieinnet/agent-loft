@@ -219,6 +219,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let name: String
     public let description: String?
     public let engine: String?
+    public let cwd: String?
     public let expert: BotExpertBadge?
     public let mainConvKey: String?
     public let dmConvKey: String?

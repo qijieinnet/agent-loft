@@ -165,6 +165,22 @@ struct MainShellView: View {
                 .disabled(activeServerIdForTerminal == nil)
 
                 Button {
+                    fleet.openQuickAsk()
+                } label: {
+                    Label("快速提问", systemImage: "bolt.circle")
+                }
+                .help("轻量级快速提问浮窗（⌘⇧Q）")
+                .disabled(activeServerIdForTerminal == nil)
+
+                Button {
+                    fleet.showAdminCenterSheet = true
+                } label: {
+                    Label("管理中心", systemImage: "slider.horizontal.3")
+                }
+                .help("管理 Bots、Skills、MCP 与服务端状态（⌘⇧M）")
+                .disabled(activeServerIdForTerminal == nil)
+
+                Button {
                     fleet.editingServerProfile = nil
                     fleet.showAddServerSheet = true
                 } label: {
@@ -200,6 +216,14 @@ struct MainShellView: View {
         .sheet(isPresented: $showDesktopSheet) {
             if let srvId = activeServerIdForTerminal {
                 RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
+            }
+        }
+        .sheet(isPresented: $fleet.showQuickAskSheet) {
+            QuickAskSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $fleet.showAdminCenterSheet) {
+            if let srvId = activeServerIdForTerminal {
+                AdminCenterSheet(serverProfileId: srvId, fleet: fleet)
             }
         }
         .sheet(isPresented: $showBotKnowledgeSheet) {
@@ -1039,6 +1063,16 @@ private struct MessageBubbleView: View {
                         }
                         .buttonStyle(.plain)
                         .help("引用此消息")
+
+                        Button {
+                            fleet.openQuickAsk(withSeed: message.text)
+                        } label: {
+                            Image(systemName: "bolt.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("基于此消息快速提问")
                     }
                 }
             }

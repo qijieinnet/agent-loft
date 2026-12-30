@@ -5,6 +5,7 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var fleet: FleetStore
     @Environment(\.openWindow) private var openWindow
+    private var awake: AwakeManager { AwakeManager.shared }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -12,6 +13,22 @@ struct MenuBarView: View {
                 Label("Agent Loft", systemImage: "sparkles")
                     .font(.headline)
                 Spacer()
+                Button {
+                    awake.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: awake.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
+                            .font(.caption2)
+                        Text(awake.isEnabled ? "防休眠" : "休眠默认")
+                            .font(.caption2)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(awake.isEnabled ? Color.green.opacity(0.2) : Color.secondary.opacity(0.12)))
+                    .foregroundStyle(awake.isEnabled ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("开启后阻止 macOS 空闲休眠，保障后台长任务持续运行")
                 if fleet.totalPendingApprovals > 0 {
                     Text("\(fleet.totalPendingApprovals) 待审批")
                         .font(.caption2.weight(.semibold))
@@ -288,6 +305,7 @@ private struct ResourcesAndCacheTab: View {
 private struct AboutAndUpdatesTab: View {
     @ViewState private var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
     @ViewState private var checkingUpdate: Bool = false
+    @ViewState private var installingUpdate: Bool = false
     @ViewState private var updateStatus: String = ""
     @ViewState private var availableUpdate: ReleaseUpdateInfo? = nil
 
@@ -306,14 +324,18 @@ private struct AboutAndUpdatesTab: View {
                             launchAtLogin = LaunchAtLoginManager.isEnabled
                         }
                     }
+                Toggle("保持唤醒（防止 macOS 空闲休眠）", isOn: Binding(
+                    get: { AwakeManager.shared.isEnabled },
+                    set: { AwakeManager.shared.setEnabled($0) }
+                ))
             }
 
-            Section("更新") {
+            Section("更新（支持无开发者账号 App 内一键原地更新）") {
                 HStack {
                     Button(checkingUpdate ? "检查中…" : "检查更新") {
                         Task { await checkNow() }
                     }
-                    .disabled(checkingUpdate)
+                    .disabled(checkingUpdate || installingUpdate)
                     if !updateStatus.isEmpty {
                         Text(updateStatus).font(.caption).foregroundStyle(.secondary)
                     }
@@ -326,10 +348,18 @@ private struct AboutAndUpdatesTab: View {
                             Text(update.notes).font(.caption).foregroundStyle(.secondary).lineLimit(4)
                         }
                         HStack {
+                            if update.zipURL != nil {
+                                Button(installingUpdate ? "更新中…" : "一键下载并原地更新") {
+                                    Task { await installInPlace(update) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(installingUpdate)
+                            }
                             if let dmg = update.dmgURL {
                                 Button("下载 DMG") { NSWorkspace.shared.open(dmg) }
-                                    .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
+                                    .disabled(installingUpdate)
                             }
                             Button("查看发布页") { NSWorkspace.shared.open(update.htmlURL) }
                                 .controlSize(.small)
@@ -339,6 +369,18 @@ private struct AboutAndUpdatesTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func installInPlace(_ update: ReleaseUpdateInfo) async {
+        installingUpdate = true
+        defer { installingUpdate = false }
+        do {
+            try await AppSelfUpdater.downloadAndInstall(update: update) { progress in
+                updateStatus = progress
+            }
+        } catch {
+            updateStatus = "自动更新失败：\(error.localizedDescription)"
+        }
     }
 
     private func checkNow() async {

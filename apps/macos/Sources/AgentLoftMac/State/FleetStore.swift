@@ -93,6 +93,9 @@ final class FleetStore {
     var inspectorVisible: Bool = false
     var showAddServerSheet: Bool = false
     var editingServerProfile: ServerProfile? = nil
+    var showQuickAskSheet: Bool = false
+    var quickAskSeedText: String = ""
+    var showAdminCenterSheet: Bool = false
     var showNewConversationSheet: Bool = false
     var showCommandPalette: Bool = false
     var showCreateBotSheet: Bool = false
@@ -2250,6 +2253,138 @@ final class FleetStore {
 
     func sampleResourceMetrics() -> AppResourceMetrics {
         AppResourceMetrics.sample(dbURL: try? Self.defaultDatabaseURL(), stagingURL: Self.stagingRootDirectory())
+    }
+
+    // MARK: - Repo Search, Quick Ask, Channel Context & Admin Center
+
+    func searchRepo(conv: ConversationSummary, query: String, mode: String = "content") async throws -> RepoSearchResponse {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.searchRepo(convKey: conv.key, query: query, mode: mode)
+    }
+
+    func quickAskStream(
+        serverProfileId: String,
+        selectedText: String,
+        question: String,
+        history: [QuickAskHistoryItem] = [],
+        convKey: String? = nil,
+        channelId: String? = nil
+    ) async throws -> AsyncThrowingStream<QuickAskEvent, Error> {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return await api.quickAskStream(
+            selectedText: selectedText,
+            question: question,
+            history: history,
+            convKey: convKey,
+            channelId: channelId
+        )
+    }
+
+    func openQuickAsk(withSeed text: String = "") {
+        quickAskSeedText = text
+        showQuickAskSheet = true
+    }
+
+    func resetChannel(serverProfileId: String, channelId: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        do {
+            try await api.resetChannel(channelId: channelId)
+            await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"])
+        } catch {
+            lastActionError = "插入新对话分隔线失败：\(error.localizedDescription)"
+        }
+    }
+
+    func compactChannel(serverProfileId: String, channelId: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        do {
+            try await api.compactChannel(channelId: channelId)
+            await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"])
+        } catch {
+            lastActionError = "压缩群组上下文失败：\(error.localizedDescription)"
+        }
+    }
+
+    func deleteChannelMessage(serverProfileId: String, channelId: String, messageId: String, topicId: String?) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        do {
+            try await api.deleteChannelMessage(channelId: channelId, messageId: messageId)
+            let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+            channelMessagesById[bucket]?.removeAll { $0.id == messageId }
+        } catch {
+            lastActionError = "删除群组消息失败：\(error.localizedDescription)"
+        }
+    }
+
+    func updateBot(
+        serverProfileId: String,
+        botId: String,
+        name: String? = nil,
+        description: String? = nil,
+        soul: String? = nil,
+        engine: String? = nil,
+        cwd: String? = nil
+    ) async throws -> BotSummary {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let updated = try await api.updateBot(id: botId, name: name, description: description, soul: soul, engine: engine, cwd: cwd)
+        await refreshBootstrap(for: serverProfileId)
+        return updated
+    }
+
+    func deleteBot(serverProfileId: String, botId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteBot(id: botId)
+        await refreshBootstrap(for: serverProfileId)
+    }
+
+    func fetchSkills(serverProfileId: String) async throws -> SkillsListResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchSkills()
+    }
+
+    func setSkillEnabled(serverProfileId: String, skillId: String, on: Bool) async throws -> SkillItemDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.setSkillEnabled(id: skillId, on: on)
+    }
+
+    func installSkill(serverProfileId: String, skillId: String, on: Bool) async throws -> SkillItemDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.installSkill(id: skillId, on: on)
+    }
+
+    func deleteSkill(serverProfileId: String, skillId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteSkill(id: skillId)
+    }
+
+    func fetchMcpServers(serverProfileId: String) async throws -> McpListResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchMcpServers()
+    }
+
+    func createMcpServer(serverProfileId: String, name: String, type: String, url: String, description: String) async throws -> McpServerDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.createMcpServer(name: name, type: type, url: url, description: description)
+    }
+
+    func deleteMcpServer(serverProfileId: String, mcpId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteMcpServer(id: mcpId)
+    }
+
+    func fetchSystemMetrics(serverProfileId: String) async throws -> SystemMetricsDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchSystemMetrics()
+    }
+
+    func fetchServerVersion(serverProfileId: String, refresh: Bool) async throws -> ServerVersionInfoDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchServerVersion(refresh: refresh)
+    }
+
+    func triggerServerUpgrade(serverProfileId: String) async throws -> ServerUpgradeStatusDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.triggerServerUpgrade()
     }
 
     /// Active URLSession count (internal for lifecycle regression tests).

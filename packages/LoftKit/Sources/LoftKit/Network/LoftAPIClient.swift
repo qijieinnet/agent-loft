@@ -836,6 +836,248 @@ public actor LoftAPIClient {
         let _: EmptyResponse = try await sendJSON(segments: ["api", "account", "memory", "items", id], method: "DELETE", authenticated: true)
     }
 
+    // MARK: - Workspace Repo Search
+
+    public func searchRepo(convKey: String, query: String, mode: String = "content") async throws -> RepoSearchResponse {
+        try await sendJSON(
+            segments: ["api", "conversations", convKey, "git-search"],
+            query: [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "mode", value: mode),
+            ],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    // MARK: - Quick Ask SSE Stream (/api/quick-ask)
+
+    public func quickAskStream(
+        selectedText: String,
+        surroundingText: String = "",
+        question: String,
+        history: [QuickAskHistoryItem] = [],
+        convKey: String? = nil,
+        channelId: String? = nil
+    ) -> AsyncThrowingStream<QuickAskEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    struct Payload: Encodable {
+                        let selectedText: String
+                        let surroundingText: String
+                        let question: String
+                        let history: [QuickAskHistoryItem]
+                        let convKey: String?
+                        let channelId: String?
+                    }
+                    let bodyData = try JSONEncoder().encode(Payload(
+                        selectedText: selectedText,
+                        surroundingText: surroundingText,
+                        question: question,
+                        history: history,
+                        convKey: convKey,
+                        channelId: channelId
+                    ))
+                    guard let url = LoftURLBuilder.buildURL(baseURL: self.baseURL, segments: ["api", "quick-ask"], query: []) else {
+                        throw LoftAPIError.invalidResponse
+                    }
+
+                    func openStream(token: String) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+                        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 130)
+                        request.httpMethod = "POST"
+                        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                        for (k, v) in self.gatewayHeaders {
+                            request.setValue(v, forHTTPHeaderField: k)
+                        }
+                        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                        request.httpBody = bodyData
+                        let (bytes, response) = try await self.session.bytes(for: request)
+                        guard let http = response as? HTTPURLResponse else {
+                            throw LoftAPIError.invalidResponse
+                        }
+                        return (bytes, http)
+                    }
+
+                    let token = try await self.validAccessToken()
+                    var (bytes, http) = try await openStream(token: token)
+                    if http.statusCode == 401 {
+                        let refreshed = try await self.refreshCredentials(failedAccessToken: token)
+                        (bytes, http) = try await openStream(token: refreshed.accessToken)
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        var errBytes = Data()
+                        for try await b in bytes { errBytes.append(b) }
+                        let env = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: errBytes)
+                        throw LoftAPIError.serverError(statusCode: http.statusCode, message: env?.error ?? env?.message ?? "HTTP \(http.statusCode)")
+                    }
+
+                    var currentEvent = ""
+                    for try await rawLine in bytes.lines {
+                        let line = rawLine.trimmingCharacters(in: CharacterSet.newlines)
+                        if line.hasPrefix("event:") {
+                            currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                        } else if line.hasPrefix("data:") {
+                            let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                            guard let data = jsonStr.data(using: .utf8),
+                                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                                continue
+                            }
+                            switch currentEvent {
+                            case "delta":
+                                if let delta = obj["delta"] as? String {
+                                    continuation.yield(.delta(delta))
+                                }
+                            case "done":
+                                let text = obj["text"] as? String ?? ""
+                                let by = obj["by"] as? String
+                                continuation.yield(.done(text: text, by: by))
+                            case "error":
+                                let msg = obj["error"] as? String ?? "快速提问失败"
+                                continuation.yield(.error(msg))
+                            default:
+                                break
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - Channel Context Management
+
+    public func resetChannel(channelId: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "reset"], method: "POST", authenticated: true)
+    }
+
+    public func compactChannel(channelId: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "compact"], method: "POST", authenticated: true)
+    }
+
+    public func deleteChannelMessage(channelId: String, messageId: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "messages", messageId], method: "DELETE", authenticated: true)
+    }
+
+    // MARK: - Bot Management
+
+    public func updateBot(
+        id: String,
+        name: String? = nil,
+        description: String? = nil,
+        soul: String? = nil,
+        engine: String? = nil,
+        cwd: String? = nil
+    ) async throws -> BotSummary {
+        struct Payload: Encodable {
+            let name: String?
+            let description: String?
+            let soul: String?
+            let engine: String?
+            let cwd: String?
+        }
+        let resp: BotUpdateResponse = try await sendJSON(
+            segments: ["api", "bots", id],
+            method: "PATCH",
+            body: Payload(name: name, description: description, soul: soul, engine: engine, cwd: cwd),
+            authenticated: true
+        )
+        return resp.bot
+    }
+
+    public func deleteBot(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "bots", id], method: "DELETE", authenticated: true)
+    }
+
+    // MARK: - Skills Management
+
+    public func fetchSkills() async throws -> SkillsListResponse {
+        try await sendJSON(segments: ["api", "skills"], method: "GET", authenticated: true)
+    }
+
+    public func setSkillEnabled(id: String, on: Bool) async throws -> SkillItemDTO {
+        struct Payload: Encodable { let on: Bool }
+        return try await sendJSON(segments: ["api", "skills", id, "enable"], method: "POST", body: Payload(on: on), authenticated: true)
+    }
+
+    public func installSkill(id: String, on: Bool) async throws -> SkillItemDTO {
+        struct Payload: Encodable { let on: Bool }
+        return try await sendJSON(segments: ["api", "skills", id, "install"], method: "POST", body: Payload(on: on), authenticated: true)
+    }
+
+    public func deleteSkill(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "skills", id], method: "DELETE", authenticated: true)
+    }
+
+    // MARK: - MCP Server Management
+
+    public func fetchMcpServers() async throws -> McpListResponse {
+        try await sendJSON(segments: ["api", "mcp"], method: "GET", authenticated: true)
+    }
+
+    public func createMcpServer(
+        name: String,
+        type: String,
+        url: String,
+        description: String = "",
+        ask: Bool = false,
+        shared: Bool = false
+    ) async throws -> McpServerDTO {
+        struct Payload: Encodable {
+            let name: String
+            let type: String
+            let url: String
+            let description: String
+            let ask: Bool
+            let shared: Bool
+        }
+        return try await sendJSON(
+            segments: ["api", "mcp"],
+            method: "POST",
+            body: Payload(name: name, type: type, url: url, description: description, ask: ask, shared: shared),
+            authenticated: true
+        )
+    }
+
+    public func deleteMcpServer(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "mcp", id], method: "DELETE", authenticated: true)
+    }
+
+    // MARK: - Server System Metrics & Upgrade
+
+    public func fetchSystemMetrics() async throws -> SystemMetricsDTO {
+        try await sendJSON(segments: ["api", "system", "metrics"], method: "GET", authenticated: true)
+    }
+
+    public func fetchServerVersion(refresh: Bool = false) async throws -> ServerVersionInfoDTO {
+        try await sendJSON(
+            segments: ["api", "server", "version"],
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func triggerServerUpgrade() async throws -> ServerUpgradeStatusDTO {
+        try await sendJSON(
+            segments: ["api", "server", "upgrade"],
+            query: [URLQueryItem(name: "background", value: "1")],
+            method: "POST",
+            authenticated: true
+        )
+    }
+
     // MARK: - Internal Request Pipeline
 
     /// Single-flight refresh guarded against stale-token double rotation:

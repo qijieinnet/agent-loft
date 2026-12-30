@@ -65,6 +65,21 @@ struct ChannelDetailView: View {
                 .controlSize(.small)
                 .help("查看或编辑群组共享工作状态本与长期记忆")
 
+                Menu {
+                    Button("开始新对话（插入分隔线）") {
+                        Task { await fleet.resetChannel(serverProfileId: serverProfileId, channelId: channel.id) }
+                    }
+                    Button("压缩群组上下文") {
+                        Task { await fleet.compactChannel(serverProfileId: serverProfileId, channelId: channel.id) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.callout)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 24)
+                .help("群组上下文操作")
+
                 if channel.busy == true {
                     Button {
                         Task { await fleet.stopChannel(serverProfileId: serverProfileId, channelId: channel.id) }
@@ -130,6 +145,17 @@ struct ChannelDetailView: View {
                             ChannelMessageBubble(
                                 message: msg,
                                 onQuote: { fleet.quoteByChannelBucket[messageBucketKey] = msg },
+                                onQuickAsk: { fleet.openQuickAsk(withSeed: msg.text) },
+                                onDelete: {
+                                    Task {
+                                        await fleet.deleteChannelMessage(
+                                            serverProfileId: serverProfileId,
+                                            channelId: channel.id,
+                                            messageId: msg.id,
+                                            topicId: activeTopicId
+                                        )
+                                    }
+                                },
                                 onToAssistant: { prompt, payload in
                                     let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
                                     Task {
@@ -368,6 +394,8 @@ private struct TopicPill: View {
 private struct ChannelMessageBubble: View {
     let message: ChannelMessage
     let onQuote: () -> Void
+    let onQuickAsk: () -> Void
+    let onDelete: () -> Void
     let onToAssistant: (String, [String: String]) -> Void
 
     private var isUser: Bool { message.authorKind == "user" }
@@ -406,6 +434,26 @@ private struct ChannelMessageBubble: View {
                         }
                         .buttonStyle(.plain)
                         .help("引用此消息")
+
+                        Button {
+                            onQuickAsk()
+                        } label: {
+                            Image(systemName: "bolt.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("基于此消息快速提问")
+
+                        Button(role: .destructive) {
+                            onDelete()
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除此消息")
                     }
 
                     if let quote = message.quoteText, !quote.isEmpty {

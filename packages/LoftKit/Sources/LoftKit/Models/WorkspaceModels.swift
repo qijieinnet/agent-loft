@@ -238,3 +238,185 @@ public struct OfflineSearchHit: Sendable, Hashable, Identifiable {
     public let snippet: String
     public let ts: Int64
 }
+
+// MARK: - Workspace Full-Text Search (/api/conversations/:key/git-search)
+
+public struct RepoSearchHit: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(path):\(line ?? 0):\(column ?? 0)" }
+    public let path: String
+    public let line: Int?
+    public let column: Int?
+    public let before: String?
+    public let match: String?
+    public let after: String?
+}
+
+public struct RepoSearchResponse: Codable, Sendable {
+    public let hits: [RepoSearchHit]
+    public let truncated: Bool?
+    public let largeFiles: Int?
+}
+
+// MARK: - Quick Ask (/api/quick-ask SSE)
+
+public struct QuickAskHistoryItem: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let role: String // "user" | "assistant"
+    public let text: String
+
+    public init(id: String = UUID().uuidString, role: String, text: String) {
+        self.id = id
+        self.role = role
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey { case role, text }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = UUID().uuidString
+        self.role = try c.decode(String.self, forKey: .role)
+        self.text = try c.decode(String.self, forKey: .text)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(role, forKey: .role)
+        try c.encode(text, forKey: .text)
+    }
+}
+
+public enum QuickAskEvent: Sendable {
+    case delta(String)
+    case done(text: String, by: String?)
+    case error(String)
+}
+
+// MARK: - Skills (/api/skills)
+
+public struct SkillItemDTO: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let owner: String?
+    public let ownerName: String?
+    public let mine: Bool?
+    public let visibility: String?
+    public let installed: Bool?
+    public let canInstall: Bool?
+    public let enabled: Bool?
+    public let canDelete: Bool?
+    public let updatePending: Bool?
+    public let updatedAt: Int64?
+}
+
+public struct MachineSkillDTO: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { name }
+    public let name: String
+    public let description: String?
+    public let dir: String?
+    public let agents: [String]?
+}
+
+public struct SkillsListResponse: Codable, Sendable {
+    public let skills: [SkillItemDTO]
+    public let machine: [MachineSkillDTO]?
+}
+
+// MARK: - MCP Servers (/api/mcp)
+
+public struct McpPairDTO: Codable, Sendable, Hashable {
+    public let name: String
+    public let value: String?
+    public let secret: Bool?
+    public let set: Bool?
+}
+
+public struct McpServerDTO: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let type: String
+    public let command: String?
+    public let args: [String]?
+    public let url: String?
+    public let ask: Bool?
+    public let shared: Bool?
+    public let mine: Bool?
+    public let ownerName: String?
+    public let runnable: Bool?
+    public let usedBy: [String]?
+    public let updatedAt: Int64?
+}
+
+public struct McpListResponse: Codable, Sendable {
+    public let servers: [McpServerDTO]
+    public let stdio: Bool?
+}
+
+// MARK: - Bot Update & Server System/Upgrade
+
+public struct BotUpdateResponse: Codable, Sendable {
+    public let bot: BotSummary
+}
+
+public struct ServerVersionInfoDTO: Codable, Sendable {
+    public let version: String
+    public let latest: String?
+    public let latestError: String?
+    public let updateAvailable: Bool?
+    public let installKind: String?
+    public let service: String?
+    public let canUpgrade: Bool?
+    public let reason: String?
+    public let upgrading: Bool?
+    public let pendingVersion: String?
+    public let upgradeError: String?
+}
+
+public struct ServerUpgradeStatusDTO: Codable, Sendable {
+    public let version: String?
+    public let upgrading: Bool?
+    public let pendingVersion: String?
+    public let error: String?
+}
+
+public struct SystemCpuMetricsDTO: Codable, Sendable {
+    public let percent: Double
+    public let cores: Int
+    public let model: String?
+    public let loadAvg: [Double]?
+}
+
+public struct SystemMemoryMetricsDTO: Codable, Sendable {
+    public let totalBytes: Int64
+    public let usedBytes: Int64
+    public let availableBytes: Int64
+    public let percent: Double
+    public let source: String?
+}
+
+public struct SystemProcessMetricsDTO: Codable, Sendable {
+    public let rssBytes: Int64
+    public let heapUsedBytes: Int64
+    public let uptimeSec: Double
+}
+
+public struct SystemDiskMetricsDTO: Codable, Sendable {
+    public let path: String
+    public let totalBytes: Int64
+    public let usedBytes: Int64
+    public let availableBytes: Int64
+    public let percent: Double
+}
+
+public struct SystemMetricsDTO: Codable, Sendable {
+    public let at: Int64
+    public let hostname: String
+    public let platform: String
+    public let arch: String
+    public let cpu: SystemCpuMetricsDTO
+    public let memory: SystemMemoryMetricsDTO
+    public let process: SystemProcessMetricsDTO
+    public let disk: SystemDiskMetricsDTO?
+}
