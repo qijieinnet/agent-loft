@@ -570,6 +570,20 @@ public enum OutboxKind: String, Codable, Sendable, Hashable {
     case channel
 }
 
+public struct OutboxAttachment: Codable, Sendable, Hashable {
+    public var uploadId: String?
+    public var localPath: String?
+    public var filename: String
+    public var mimeType: String?
+
+    public init(uploadId: String? = nil, localPath: String? = nil, filename: String, mimeType: String? = nil) {
+        self.uploadId = uploadId
+        self.localPath = localPath
+        self.filename = filename
+        self.mimeType = mimeType
+    }
+}
+
 public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
     public var id: String { clientMsgId }
     public let clientMsgId: String
@@ -583,11 +597,31 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
     public let uploadIds: [String]
     /// Local staging file paths kept for offline re-upload recovery if server-side upload tokens expire.
     public let localFilePaths: [String]
+    /// Structured per-attachment metadata ensuring exact attachment count integrity during offline recovery.
+    public let attachments: [OutboxAttachment]
     public let replyToId: String?
     public let quoteText: String?
     public let createdAt: Int64
     public var attempts: Int
     public var lastError: String?
+
+    /// Total required attachment count (prevents partial attachment silent sends).
+    public var expectedAttachmentCount: Int {
+        if !attachments.isEmpty { return attachments.count }
+        return max(uploadIds.count, localFilePaths.count)
+    }
+
+    /// All local staging file paths associated with this entry.
+    public var allLocalFilePaths: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for p in attachments.compactMap(\.localPath) + localFilePaths {
+            if !p.isEmpty && seen.insert(p).inserted {
+                result.append(p)
+            }
+        }
+        return result
+    }
 
     /// Backend idempotency records live 24 hours; older entries require explicit confirmation before auto-retry.
     public var isPastIdempotencyWindow: Bool {
@@ -605,6 +639,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         targetBotIds: [String] = [],
         uploadIds: [String] = [],
         localFilePaths: [String] = [],
+        attachments: [OutboxAttachment] = [],
         replyToId: String? = nil,
         quoteText: String? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
@@ -620,6 +655,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         self.targetBotIds = targetBotIds
         self.uploadIds = uploadIds
         self.localFilePaths = localFilePaths
+        self.attachments = attachments
         self.replyToId = replyToId
         self.quoteText = quoteText
         self.createdAt = createdAt

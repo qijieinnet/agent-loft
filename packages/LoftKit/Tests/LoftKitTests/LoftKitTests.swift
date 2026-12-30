@@ -79,6 +79,10 @@ func endpointRaceScopesGatewayHeadersStrictly() async throws {
     #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .lan, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
     #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .overlay, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
     #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .local, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
+
+    // Empty allowedOrigins MUST deny even on HTTPS WAN (fixes P0-01)
+    let emptyAllowed = GatewayAuthConfig(cfAccessClientId: "cf-id", allowedOrigins: [])
+    #expect(emptyAllowed.scopedHeaders(for: ServerEndpoint(kind: .wan, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
 }
 
 @Test("P0-01: TOFUTrustDelegate blocks cross-origin redirects for body-bearing/POST requests and strips GET headers")
@@ -459,6 +463,8 @@ func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.1.0", than: "0.1.0-alpha.1") == true)
     #expect(ReleaseUpdater.isNewer("0.1.0-beta.1", than: "0.1.0-alpha.1") == true)
     #expect(ReleaseUpdater.isNewer("0.1.0-alpha.2", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("1.0.0-10000000000000000000", than: "1.0.0-9999999999999999999") == true)
+    #expect(ReleaseUpdater.isNewer("1.0.0-9999999999999999999", than: "1.0.0-10000000000000000000") == false)
     #expect(ReleaseUpdater.isNewer("0.1.0-alpha.1", than: "0.1.0") == false)
     #expect(ReleaseUpdater.isNewer("0.2.0", than: "0.2.0") == false)
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)

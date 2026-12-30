@@ -178,7 +178,39 @@ struct ChannelDetailView: View {
 
             Divider()
 
+            let channelOutbox = fleet.outboxForChannel(serverProfileId: serverProfileId, channelId: channel.id, topicId: activeTopicId)
             VStack(spacing: 6) {
+                if !channelOutbox.isEmpty {
+                    let expired = channelOutbox.filter(\.isPastIdempotencyWindow)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath").font(.caption2)
+                            Text("\(channelOutbox.count) 条群消息待发（联网自动幂等补发）").font(.caption2)
+                            Spacer()
+                        }
+                        .foregroundStyle(.orange)
+                        ForEach(expired) { entry in
+                            HStack(spacing: 8) {
+                                Text("超过 24h 幂等期：\(entry.text.prefix(28))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("确认重发") {
+                                    Task { await fleet.confirmResendExpiredOutbox(entry) }
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                Button("放弃") {
+                                    Task { await fleet.discardOutboxEntry(entry) }
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+
                 if let quote = fleet.quoteByChannelBucket[messageBucketKey] {
                     HStack(spacing: 6) {
                         Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
@@ -253,14 +285,16 @@ struct ChannelDetailView: View {
     }
 
     private func sendChannelDraft() {
-        // Capture full immutable send target BEFORE creating async Task (fixes P1-07 & P1-03)
+        // Capture full immutable send target & draft snapshot BEFORE creating async Task (fixes P1-07 & P1-03)
         let capturedServerId = serverProfileId
         let capturedChannelId = channel.id
         let capturedTopicId = activeTopicId
         let bucket = fleet.channelMessageBucketKey(serverProfileId: capturedServerId, channelId: capturedChannelId, topicId: capturedTopicId)
-        let trimmed = (fleet.draftTextByChannelBucket[bucket] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawOriginal = fleet.draftTextByChannelBucket[bucket] ?? ""
+        let trimmed = rawOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let targets = Array(fleet.mentionedBotIdsByChannelBucket[bucket] ?? [])
+        let capturedMentions = fleet.mentionedBotIdsByChannelBucket[bucket] ?? []
+        let targets = Array(capturedMentions)
         let quote = fleet.quoteByChannelBucket[bucket]
         Task {
             let enqueued = await fleet.sendChannelMessage(
@@ -272,11 +306,17 @@ struct ChannelDetailView: View {
                 replyToId: quote?.id,
                 quoteText: quote.map { String($0.text.prefix(160)) }
             )
-            // Only clear draft/quote/mentions AFTER SQLite outbox persistence succeeds (fixes P1-03)
+            // Only clear draft/quote/mentions AFTER SQLite outbox persistence succeeds AND ONLY if user hasn't typed a new draft (fixes P1-03)
             if enqueued {
-                fleet.draftTextByChannelBucket[bucket] = ""
-                fleet.quoteByChannelBucket.removeValue(forKey: bucket)
-                fleet.mentionedBotIdsByChannelBucket.removeValue(forKey: bucket)
+                if fleet.draftTextByChannelBucket[bucket] == rawOriginal {
+                    fleet.draftTextByChannelBucket[bucket] = ""
+                }
+                if fleet.quoteByChannelBucket[bucket]?.id == quote?.id {
+                    fleet.quoteByChannelBucket.removeValue(forKey: bucket)
+                }
+                if fleet.mentionedBotIdsByChannelBucket[bucket] == capturedMentions {
+                    fleet.mentionedBotIdsByChannelBucket.removeValue(forKey: bucket)
+                }
             }
         }
     }

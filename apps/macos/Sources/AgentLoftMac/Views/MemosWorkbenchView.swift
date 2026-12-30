@@ -272,9 +272,15 @@ struct MemosWorkbenchView: View {
         guard !capturedSource.isEmpty else { return }
         loadGeneration += 1
         let capturedGen = loadGeneration
+        let capturedActivePath = activeFilePath
+        let capturedEditRev = editRevision
         if let file = await fleet.readMemoFile(serverProfileId: serverProfileId, sourceId: capturedSource, path: path),
            capturedSource == selectedSourceId,
            capturedGen == loadGeneration {
+            // Never clobber concurrent edits made to the currently open note while awaiting network read (fixes P1-09)
+            if activeFilePath == capturedActivePath && editRevision != capturedEditRev {
+                return
+            }
             activeFilePath = path
             editorText = file.text
             fileVersion = file.version
@@ -321,20 +327,31 @@ struct MemosWorkbenchView: View {
 
     private func createNewNote() async {
         var name = newNoteName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !selectedSourceId.isEmpty else { return }
+        let capturedSource = selectedSourceId
+        guard !name.isEmpty, !capturedSource.isEmpty else { return }
         if !name.lowercased().hasSuffix(".md") && !name.lowercased().hasSuffix(".txt") {
             name += ".md"
         }
+        loadGeneration += 1
+        let capturedGen = loadGeneration
+        let capturedActivePath = activeFilePath
+        let capturedEditRev = editRevision
         let target = currentDir.isEmpty ? name : "\(currentDir)/\(name)"
         let initialBody = "# \(name.replacingOccurrences(of: ".md", with: ""))\n\n"
         do {
             let saved = try await fleet.saveMemoFile(
                 serverProfileId: serverProfileId,
-                sourceId: selectedSourceId,
+                sourceId: capturedSource,
                 path: target,
                 text: initialBody,
                 version: nil
             )
+            // Guard against source switch or concurrent edits during create (fixes P1-09)
+            guard capturedSource == selectedSourceId, capturedGen == loadGeneration else { return }
+            if activeFilePath == capturedActivePath && editRevision != capturedEditRev {
+                await loadTree()
+                return
+            }
             activeFilePath = target
             editorText = initialBody
             fileVersion = saved.version
@@ -343,7 +360,9 @@ struct MemosWorkbenchView: View {
             conflictMessage = nil
             await loadTree()
         } catch {
-            statusText = "创建失败：\(error.localizedDescription)"
+            if capturedSource == selectedSourceId {
+                statusText = "创建失败：\(error.localizedDescription)"
+            }
         }
     }
 }

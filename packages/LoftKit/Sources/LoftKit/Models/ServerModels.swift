@@ -150,14 +150,12 @@ public struct GatewayAuthConfig: Codable, Sendable, Hashable {
     /// Returns gateway headers ONLY when ALL three conditions hold:
     /// 1) `endpoint.kind == .wan`
     /// 2) `endpoint.isHTTPS`
-    /// 3) `allowedOrigins` explicitly contains `endpoint.canonicalOrigin` (or is empty for legacy WAN-only configs).
-    /// LAN, local, overlay, and non-HTTPS endpoints NEVER receive gateway secrets even if sharing an origin.
+    /// 3) `allowedOrigins` is NON-EMPTY and explicitly contains `endpoint.canonicalOrigin`.
+    /// Empty `allowedOrigins`, `.lan`, `.local`, `.overlay`, and non-HTTPS endpoints NEVER receive gateway secrets.
     public func scopedHeaders(for endpoint: ServerEndpoint, cfAccessClientSecret: String?) -> [String: String] {
-        guard endpoint.kind == .wan, endpoint.isHTTPS else { return [:] }
+        guard endpoint.kind == .wan, endpoint.isHTTPS, !allowedOrigins.isEmpty else { return [:] }
         let origin = endpoint.canonicalOrigin
-        if !allowedOrigins.isEmpty {
-            guard allowedOrigins.contains(where: { $0.lowercased() == origin }) else { return [:] }
-        }
+        guard allowedOrigins.contains(where: { $0.lowercased() == origin }) else { return [:] }
         var headers = customHeaders
         if let clientId = cfAccessClientId, !clientId.isEmpty {
             headers["CF-Access-Client-Id"] = clientId

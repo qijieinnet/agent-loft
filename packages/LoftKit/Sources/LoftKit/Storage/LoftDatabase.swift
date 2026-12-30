@@ -103,6 +103,7 @@ public actor LoftDatabase {
             target_bot_ids_json TEXT,
             uploads_json TEXT,
             local_file_paths_json TEXT,
+            attachments_json TEXT,
             reply_to_id TEXT,
             quote_text TEXT,
             created_at INTEGER NOT NULL,
@@ -122,6 +123,7 @@ public actor LoftDatabase {
         try addColumnIfMissing(on: handle, table: "outbox", column: "target_bot_ids_json", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "uploads_json", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "local_file_paths_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "attachments_json", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "reply_to_id", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "quote_text", def: "TEXT")
     }
@@ -437,9 +439,9 @@ public actor LoftDatabase {
         let sql = """
         INSERT OR IGNORE INTO outbox (
             client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
-            target_bot_ids_json, uploads_json, local_file_paths_json, reply_to_id, quote_text,
+            target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text,
             created_at, attempts, last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -452,14 +454,16 @@ public actor LoftDatabase {
         let botsJSON = entry.targetBotIds.isEmpty ? nil : (try? String(data: encoder.encode(entry.targetBotIds), encoding: .utf8))
         let uploadsJSON = entry.uploadIds.isEmpty ? nil : (try? String(data: encoder.encode(entry.uploadIds), encoding: .utf8))
         let pathsJSON = entry.localFilePaths.isEmpty ? nil : (try? String(data: encoder.encode(entry.localFilePaths), encoding: .utf8))
+        let attachmentsJSON = entry.attachments.isEmpty ? nil : (try? String(data: encoder.encode(entry.attachments), encoding: .utf8))
         bindOptionalText(stmt, 7, botsJSON)
         bindOptionalText(stmt, 8, uploadsJSON)
         bindOptionalText(stmt, 9, pathsJSON)
-        bindOptionalText(stmt, 10, entry.replyToId)
-        bindOptionalText(stmt, 11, entry.quoteText)
-        sqlite3_bind_int64(stmt, 12, entry.createdAt)
-        sqlite3_bind_int(stmt, 13, Int32(entry.attempts))
-        bindOptionalText(stmt, 14, entry.lastError)
+        bindOptionalText(stmt, 10, attachmentsJSON)
+        bindOptionalText(stmt, 11, entry.replyToId)
+        bindOptionalText(stmt, 12, entry.quoteText)
+        sqlite3_bind_int64(stmt, 13, entry.createdAt)
+        sqlite3_bind_int(stmt, 14, Int32(entry.attempts))
+        bindOptionalText(stmt, 15, entry.lastError)
         try stepDone(stmt)
     }
 
@@ -467,12 +471,12 @@ public actor LoftDatabase {
         let sql = serverProfileId == nil
             ? """
               SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
-                     target_bot_ids_json, uploads_json, local_file_paths_json, reply_to_id, quote_text, created_at, attempts, last_error
+                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text, created_at, attempts, last_error
               FROM outbox ORDER BY created_at ASC;
               """
             : """
               SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
-                     target_bot_ids_json, uploads_json, local_file_paths_json, reply_to_id, quote_text, created_at, attempts, last_error
+                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text, created_at, attempts, last_error
               FROM outbox WHERE server_profile_id = ? ORDER BY created_at ASC;
               """
         let stmt = try prepare(sql)
@@ -487,6 +491,7 @@ public actor LoftDatabase {
             let bots = readText(stmt, 6).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
             let uploads = readText(stmt, 7).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
             let localPaths = readText(stmt, 8).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
+            let attachments = readText(stmt, 9).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([OutboxAttachment].self, from: $0) } ?? []
             rows.append(OutboxEntry(
                 clientMsgId: readText(stmt, 0) ?? "",
                 kind: kind,
@@ -497,22 +502,26 @@ public actor LoftDatabase {
                 targetBotIds: bots,
                 uploadIds: uploads,
                 localFilePaths: localPaths,
-                replyToId: readText(stmt, 9),
-                quoteText: readText(stmt, 10),
-                createdAt: sqlite3_column_int64(stmt, 11),
-                attempts: Int(sqlite3_column_int(stmt, 12)),
-                lastError: readText(stmt, 13)
+                attachments: attachments,
+                replyToId: readText(stmt, 10),
+                quoteText: readText(stmt, 11),
+                createdAt: sqlite3_column_int64(stmt, 12),
+                attempts: Int(sqlite3_column_int(stmt, 13)),
+                lastError: readText(stmt, 14)
             ))
         }
         return rows
     }
 
-    public func updateOutboxUploadIds(clientMsgId: String, uploadIds: [String]) throws {
-        let uploadsJSON = uploadIds.isEmpty ? nil : (try? String(data: JSONEncoder().encode(uploadIds), encoding: .utf8))
-        let stmt = try prepare("UPDATE outbox SET uploads_json = ? WHERE client_msg_id = ?;")
+    public func updateOutboxAttachments(clientMsgId: String, uploadIds: [String], attachments: [OutboxAttachment]) throws {
+        let encoder = JSONEncoder()
+        let uploadsJSON = uploadIds.isEmpty ? nil : (try? String(data: encoder.encode(uploadIds), encoding: .utf8))
+        let attJSON = attachments.isEmpty ? nil : (try? String(data: encoder.encode(attachments), encoding: .utf8))
+        let stmt = try prepare("UPDATE outbox SET uploads_json = ?, attachments_json = ? WHERE client_msg_id = ?;")
         defer { sqlite3_finalize(stmt) }
         bindOptionalText(stmt, 1, uploadsJSON)
-        bindText(stmt, 2, clientMsgId)
+        bindOptionalText(stmt, 2, attJSON)
+        bindText(stmt, 3, clientMsgId)
         try stepDone(stmt)
     }
 

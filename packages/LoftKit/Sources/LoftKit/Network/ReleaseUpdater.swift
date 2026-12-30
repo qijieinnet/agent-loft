@@ -55,15 +55,32 @@ public enum ReleaseUpdater {
                 let pa = a.prerelease[i]
                 let pb = b.prerelease[i]
                 if pa == pb { continue }
-                switch (Int(pa), Int(pb)) {
-                case (let na?, let nb?): return na > nb
-                case (_?, nil): return false // numeric < alphanumeric per SemVer 2.0.0
-                case (nil, _?): return true
-                case (nil, nil): return pa > pb
+                let aNum = isAllASCIIUnsignedDigits(pa)
+                let bNum = isAllASCIIUnsignedDigits(pb)
+                switch (aNum, bNum) {
+                case (true, true):
+                    let cmp = compareUnsignedDecimalStrings(pa, pb)
+                    if cmp != 0 { return cmp > 0 }
+                case (true, false): return false // numeric < alphanumeric per SemVer 2.0.0
+                case (false, true): return true
+                case (false, false): return pa > pb
                 }
             }
             return a.prerelease.count > b.prerelease.count
         }
+    }
+
+    private static func isAllASCIIUnsignedDigits(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+    }
+
+    /// Arbitrary-precision comparison of unsigned decimal strings (handles > Int64.max identifiers).
+    private static func compareUnsignedDecimalStrings(_ a: String, _ b: String) -> Int {
+        let sa = String(a.drop { $0 == "0" })
+        let sb = String(b.drop { $0 == "0" })
+        if sa.count != sb.count { return sa.count > sb.count ? 1 : -1 }
+        if sa == sb { return 0 }
+        return sa > sb ? 1 : -1
     }
 
     private static func parseSemver(_ raw: String) -> (core: [Int], prerelease: [String]) {

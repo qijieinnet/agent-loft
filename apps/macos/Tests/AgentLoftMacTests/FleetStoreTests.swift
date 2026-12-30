@@ -4,26 +4,71 @@ import Testing
 @testable import LoftKit
 
 @MainActor
-@Test("P1-03: FleetStore preserves drafts and refuses optimistic message when SQLite outbox write fails")
-func fleetStorePreservesDraftsWhenOutboxFails() async throws {
-    // FleetStore initialized with nil database simulates unavailable/failing outbox persistence
-    let store = FleetStore(credentialStore: InMemoryCredentialStore(), database: nil)
+@Test("P0-01: FleetStore refuses unbound CF secrets and isolates Cookie storage per profile")
+func fleetStoreGatewayBindingAndIsolatedCookies() throws {
+    let creds = InMemoryCredentialStore()
+    let store = FleetStore(credentialStore: creds, database: try LoftDatabase(path: ":memory:"))
+
+    let pA = ServerProfile(
+        id: "srv-cookie-a",
+        name: "Server A",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://loft-a.example.com")!)],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cf-a", allowedOrigins: ["https://loft-a.example.com"])
+    )
+    let pB = ServerProfile(
+        id: "srv-cookie-b",
+        name: "Server B",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://loft-b.example.com")!)],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cf-b", allowedOrigins: ["https://loft-b.example.com"])
+    )
+
+    // Missing cf-secret-origins binding MUST return nil even if cf-secret exists
+    try creds.saveSecret("legacy-secret", account: "cf-secret:\(pA.id)")
+    #expect(store.loadBoundCFSecret(for: pA) == nil)
+
+    // Mismatched origin binding MUST return nil
+    try creds.saveSecret("https://other.example.com", account: "cf-secret-origins:\(pA.id)")
+    #expect(store.loadBoundCFSecret(for: pA) == nil)
+
+    // Matching origin binding returns secret
+    try creds.saveSecret("https://loft-a.example.com", account: "cf-secret-origins:\(pA.id)")
+    #expect(store.loadBoundCFSecret(for: pA) == "legacy-secret")
+
+    // Empty allowedOrigins refuses secret even if binding exists
+    var pEmpty = pA
+    pEmpty.gateway.allowedOrigins = []
+    #expect(store.loadBoundCFSecret(for: pEmpty) == nil)
+
+    // Isolated per-profile URLSession Cookie Storage (never shared across profiles or HTTPCookieStorage.shared)
+    let sessA = store.sessionFor(profile: pA)
+    let sessB = store.sessionFor(profile: pB)
+    #expect(sessA.configuration.httpCookieStorage !== HTTPCookieStorage.shared)
+    #expect(sessB.configuration.httpCookieStorage !== HTTPCookieStorage.shared)
+    #expect(sessA.configuration.httpCookieStorage !== sessB.configuration.httpCookieStorage)
+    sessA.invalidateAndCancel()
+    sessB.invalidateAndCancel()
+}
+
+@MainActor
+@Test("P1-03: FleetStore preserves drafts when SQLite fails, surfaces group expired outbox, and refuses partial missing attachments")
+func fleetStoreOutboxIntegrityAndDraftProtection() async throws {
+    // 1. Nil DB simulates write failure: drafts & staged uploads must remain untouched
+    let nilStore = FleetStore(credentialStore: InMemoryCredentialStore(), database: nil)
     let conv = ConversationSummary(serverProfileId: "srv1", key: "web:c1", title: "Test")
-    store.conversations = [conv]
-    store.draftTextByConv[conv.id] = "important unsent draft"
-    store.quoteByConv[conv.id] = ChatMessage(id: "m0", convKey: "web:c1", seq: 1, role: .assistant, text: "quoted", ts: 1000)
-    store.stagedUploadsByConv[conv.id] = [StagedUpload(id: "up1", name: "a.png", kind: "image", size: 123)]
+    nilStore.conversations = [conv]
+    nilStore.draftTextByConv[conv.id] = "important unsent draft"
+    nilStore.quoteByConv[conv.id] = ChatMessage(id: "m0", convKey: "web:c1", seq: 1, role: .assistant, text: "quoted", ts: 1000)
+    nilStore.stagedUploadsByConv[conv.id] = [StagedUpload(id: "up1", name: "a.png", kind: "image", size: 123)]
 
-    let ok = await store.sendDraft(for: conv)
+    let ok = await nilStore.sendDraft(for: conv)
     #expect(ok == false)
-    #expect(store.draftTextByConv[conv.id] == "important unsent draft")
-    #expect(store.quoteByConv[conv.id]?.id == "m0")
-    #expect(store.stagedUploadsByConv[conv.id]?.count == 1)
-    #expect((store.messagesByConv[conv.id] ?? []).isEmpty)
-    #expect(store.lastActionError != nil)
+    #expect(nilStore.draftTextByConv[conv.id] == "important unsent draft")
+    #expect(nilStore.quoteByConv[conv.id]?.id == "m0")
+    #expect(nilStore.stagedUploadsByConv[conv.id]?.count == 1)
+    #expect((nilStore.messagesByConv[conv.id] ?? []).isEmpty)
+    #expect(nilStore.lastActionError != nil)
 
-    // Channel send must also return false when DB is unavailable
-    let chOk = await store.sendChannelMessage(
+    let chOk = await nilStore.sendChannelMessage(
         serverProfileId: "srv1",
         channelId: "ch_1",
         text: "channel draft",
@@ -31,23 +76,86 @@ func fleetStorePreservesDraftsWhenOutboxFails() async throws {
         targetBotIds: []
     )
     #expect(chOk == false)
+
+    // 2. Group expired outbox MUST be exposed via outboxForChannel
+    let db = try LoftDatabase(path: ":memory:")
+    let store = FleetStore(credentialStore: InMemoryCredentialStore(), database: db)
+    let oldTs = Int64(Date().timeIntervalSince1970 * 1000) - (25 * 60 * 60 * 1000)
+    let expiredChannelEntry = OutboxEntry(
+        clientMsgId: "chmsg_expired_1",
+        kind: .channel,
+        serverProfileId: "srv1",
+        convKey: "ch_1",
+        text: "old channel msg",
+        topicId: nil,
+        createdAt: oldTs
+    )
+    try await db.enqueueOutbox(expiredChannelEntry)
+    await store.flushOutbox(forServerProfileId: "srv1")
+    let visibleGroupOutbox = store.outboxForChannel(serverProfileId: "srv1", channelId: "ch_1", topicId: nil)
+    #expect(visibleGroupOutbox.count == 1)
+    #expect(visibleGroupOutbox[0].isPastIdempotencyWindow == true)
+
+    // 3. Partial missing attachment (2 expected, only 1 local file exists) MUST NOT send or remove from outbox!
+    let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("loft-att-ok-\(UUID().uuidString).txt")
+    try Data("hello".utf8).write(to: tmpFile)
+    defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+    let partialEntry = OutboxEntry(
+        clientMsgId: "msg_partial_att_1",
+        kind: .conv,
+        serverProfileId: "srv1",
+        convKey: "web:c1",
+        text: "two attachments",
+        uploadIds: [],
+        localFilePaths: [tmpFile.path],
+        attachments: [
+            OutboxAttachment(uploadId: nil, localPath: tmpFile.path, filename: "ok.txt"),
+            OutboxAttachment(uploadId: nil, localPath: "/nonexistent/missing-file.txt", filename: "missing.txt")
+        ]
+    )
+    try await db.enqueueOutbox(partialEntry)
+    await store.flushOutbox(forServerProfileId: "srv1")
+    let stillQueued = try await db.pendingOutbox(serverProfileId: "srv1")
+    let foundPartial = stillQueued.first(where: { $0.clientMsgId == "msg_partial_att_1" })
+    #expect(foundPartial != nil)
+    #expect(foundPartial?.lastError?.contains("附件") == true)
 }
 
 @MainActor
-@Test("P1-06: FleetStore.removeServer purges all memory dicts, Keychain secrets, and SQLite cache")
-func fleetStoreRemoveServerPurgesAllState() async throws {
+@Test("P1-06: FleetStore.removeServer purges memory dicts, Keychain secrets, SQLite cache, AND managed staging files")
+func fleetStoreRemoveServerPurgesAllStateAndStagingFiles() async throws {
     let creds = InMemoryCredentialStore()
     let db = try LoftDatabase(path: ":memory:")
     let store = FleetStore(credentialStore: creds, database: db)
 
     let profile = ServerProfile(
-        id: "srv-remove-1",
+        id: "srv-remove-\(UUID().uuidString.prefix(8))",
         name: "Temp Server",
         endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:19999")!)]
     )
     try await db.upsertServerProfile(profile)
     try creds.saveSecret("cf-secret-val", account: "cf-secret:\(profile.id)")
     try creds.saveSecret("https://loft.example.com", account: "cf-secret-origins:\(profile.id)")
+
+    // Create a real managed staging file for this server inside staging/<profile.id>/
+    let stagingRoot = try #require(FleetStore.stagingRootDirectory())
+    let srvStagingDir = stagingRoot.appendingPathComponent(profile.id, isDirectory: true)
+    try FileManager.default.createDirectory(at: srvStagingDir, withIntermediateDirectories: true)
+    let stagedFile = srvStagingDir.appendingPathComponent("secret-upload.txt")
+    try Data("sensitive attachment".utf8).write(to: stagedFile)
+    #expect(FileManager.default.fileExists(atPath: stagedFile.path))
+
+    let outboxWithStaging = OutboxEntry(
+        clientMsgId: "msg_staged_rm",
+        kind: .conv,
+        serverProfileId: profile.id,
+        convKey: "web:c1",
+        text: "with file",
+        localFilePaths: [stagedFile.path],
+        attachments: [OutboxAttachment(uploadId: nil, localPath: stagedFile.path, filename: "secret-upload.txt")]
+    )
+    try await db.enqueueOutbox(outboxWithStaging)
 
     store.profiles = [profile]
     let chBucket = store.channelMessageBucketKey(serverProfileId: profile.id, channelId: "ch_1", topicId: nil)
@@ -76,10 +184,12 @@ func fleetStoreRemoveServerPurgesAllState() async throws {
     #expect((try? creds.loadSecret(account: "cf-secret:\(profile.id)")) == nil)
     #expect((try? creds.loadSecret(account: "cf-secret-origins:\(profile.id)")) == nil)
     #expect(try await db.listServerProfiles().isEmpty)
+    // Managed staging file MUST be deleted on removeServer (fixes P1-06)
+    #expect(!FileManager.default.fileExists(atPath: stagedFile.path))
 }
 
 @MainActor
-@Test("Live FleetStore E2E: auto-reconnect without self-cancel, 5005-msg pagination, and stopConversation with expectedTurnId")
+@Test("Live FleetStore E2E: auto-reconnect, 5005-msg pagination, group in-place reconnect recovery, and strict stopConversation")
 func liveFleetStoreEndToEnd() async throws {
     let env = ProcessInfo.processInfo.environment
     guard let rawURL = env["LOFT_LIVE_TEST_URL"], let baseURL = URL(string: rawURL),
@@ -106,7 +216,6 @@ func liveFleetStoreEndToEnd() async throws {
     )
 
     let profile = try #require(store.profiles.first)
-    // Wait up to 3s for WS hello -> .connected
     for _ in 0..<60 {
         if case .connected = store.statuses[profile.id] { break }
         try? await Task.sleep(for: .milliseconds(50))
@@ -123,24 +232,53 @@ func liveFleetStoreEndToEnd() async throws {
         #expect(synced.count >= 5005)
     }
 
-    // 3. P2-02: Start a real slow turn and stop it via FleetStore.stopConversation (verifying expectedTurnId)
+    // 3. P1-04: Group in-place update recovery on reconnect!
+    // Server has seq 1 (main) and seq 3 (updated in-place to "FINAL-INPLACE-BODY", status "completed") + seq 4 ("NEXT-AFTER-FINAL")
+    if let channelId = env["LOFT_LIVE_TEST_CHANNEL_ID"],
+       let inplaceMsgId = env["LOFT_LIVE_TEST_INPLACE_MSG_ID"],
+       let inplaceSeqStr = env["LOFT_LIVE_TEST_INPLACE_SEQ"],
+       let inplaceSeq = Int64(inplaceSeqStr) {
+        let bucket = store.channelMessageBucketKey(serverProfileId: profile.id, channelId: channelId, topicId: nil)
+        // Simulate stale local streaming state before reconnect
+        store.channelMessagesById[bucket] = [
+            ChannelMessage(
+                id: inplaceMsgId,
+                channelId: channelId,
+                seq: inplaceSeq,
+                authorKind: "bot",
+                authorId: "bot_1",
+                authorName: "Bot",
+                text: "STALE-BOUND",
+                status: "streaming",
+                topicId: nil,
+                createdAt: 1700000000000,
+                isStreaming: true
+            )
+        ]
+        await store.syncChannelDelta(serverProfileId: profile.id, channelId: channelId, topicId: nil, refreshRecentTail: true)
+        let syncedMsgs = store.channelMessagesById[bucket] ?? []
+        let updated = syncedMsgs.first(where: { $0.id == inplaceMsgId })
+        #expect(updated?.text == "FINAL-INPLACE-BODY")
+        #expect(updated?.isStreaming == false)
+        #expect(syncedMsgs.contains(where: { $0.text == "NEXT-AFTER-FINAL" }))
+    }
+
+    // 4. P2-02: Start a real slow turn and verify stopConversation with real expectedTurnId
     try await store.createAndOpenConversation(serverProfileId: profile.id, agent: "claude", cwd: "demo-repo", worktree: false)
     let activeConv = try #require(store.activeConversation)
     store.draftTextByConv[activeConv.id] = "SLOW_TURN"
     let sent = await store.sendDraft(for: activeConv)
     #expect(sent == true)
 
-    // Give fake driver a moment to enter active turn
     try? await Task.sleep(for: .milliseconds(150))
     store.lastActionError = nil
     await store.stopConversation(activeConv)
     #expect(store.lastActionError == nil)
 
-    // 4. P1-02: Simulate Token Refresh rotation -> WS 4401 -> FleetStore MUST auto-recover to .connected without self-cancel!
+    // 5. P1-02: Refresh token rotation -> WS 4401 -> FleetStore auto-recovers to .connected
     let api = LoftAPIClient(profileId: profile.id, baseURL: baseURL, credentialStore: creds)
     let oldCreds = try #require(try creds.loadCredentials(forServerProfileId: profile.id))
-    // Perform an external refresh on the same device (server rotates access token and closes old WS with 4401)
-    let _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: oldCreds.accessToken)
+    _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: oldCreds.accessToken)
 
     var recovered = false
     for _ in 0..<80 {
@@ -155,15 +293,13 @@ func liveFleetStoreEndToEnd() async throws {
     }
     #expect(recovered == true)
 
-    // 5. P1-02: Auto-reconnect from an initially unreachable endpoint swapped to reachable MUST NOT self-cancel!
+    // 6. P1-02: Auto-reconnect from unreachable endpoint swapped to reachable MUST NOT self-cancel
     let deadPort = URL(string: "http://127.0.0.1:1")!
     var failingProfile = profile
     failingProfile.endpoints = [ServerEndpoint(kind: .local, url: deadPort)]
     store.profiles[0] = failingProfile
     await store.connectServer(failingProfile)
-    // Should enter error & schedule automatic reconnect
     if case .error = store.statuses[profile.id] {
-        // Restore working endpoint before the scheduled auto-reconnect fires (~50ms)
         store.profiles[0] = profile
         var autoReconnected = false
         for _ in 0..<60 {

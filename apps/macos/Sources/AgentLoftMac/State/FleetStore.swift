@@ -27,13 +27,23 @@ struct StagedUpload: Identifiable, Hashable {
     let kind: String
     let size: Int64?
     let localPath: String?
+    let isPendingUpload: Bool
 
-    init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil) {
+    init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil, isPendingUpload: Bool = false) {
         self.id = id
         self.name = name
         self.kind = kind
         self.size = size
         self.localPath = localPath
+        self.isPendingUpload = isPendingUpload
+    }
+}
+
+struct LoftTLSUntrustedError: Error, LocalizedError, Equatable {
+    let host: String
+    let fingerprint: String
+    var errorDescription: String? {
+        "证书尚未受信任（\(host)），请确认指纹：\(fingerprint.prefix(16))…"
     }
 }
 
@@ -181,6 +191,11 @@ final class FleetStore {
     var activeOutbox: [OutboxEntry] {
         guard let conv = activeConversation else { return [] }
         return outboxByConv[conv.id] ?? []
+    }
+
+    func outboxForChannel(serverProfileId: String, channelId: String, topicId: String?) -> [OutboxEntry] {
+        let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        return outboxByConv[bucket] ?? []
     }
 
     var totalPendingApprovals: Int {
@@ -379,6 +394,7 @@ final class FleetStore {
         cfAccessClientId: String?,
         cfAccessClientSecret: String?,
         allowedGatewayOrigins: [String],
+        trustedTLSCertFingerprints: [String: String] = [:],
         allowInsecureRemoteHTTP: Bool,
         username: String?,
         password: String
@@ -390,11 +406,19 @@ final class FleetStore {
         let oldAllowedOrigins = Set((existing?.gateway.allowedOrigins ?? []).map { $0.lowercased() })
         let wanOriginChanged = (existing != nil) && !normalizedNewOrigins.isEmpty && (normalizedNewOrigins != oldAllowedOrigins)
 
-        // Security P0-01: if the WAN origin changed during edit, NEVER silently reuse an old CF secret against the new origin!
+        // Security P0-01: save secret & origin binding atomically; never silently ignore origin-binding failures!
         if let secret = cfAccessClientSecret, !secret.isEmpty {
-            try credentialStore.saveSecret(secret, account: "cf-secret:\(profileId)")
+            guard !normalizedNewOrigins.isEmpty else {
+                throw EndpointProbeError.invalidResponse(400)
+            }
             let bound = normalizedNewOrigins.sorted().joined(separator: ",")
-            try? credentialStore.saveSecret(bound, account: "cf-secret-origins:\(profileId)")
+            try credentialStore.saveSecret(secret, account: "cf-secret:\(profileId)")
+            do {
+                try credentialStore.saveSecret(bound, account: "cf-secret-origins:\(profileId)")
+            } catch {
+                try? credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
+                throw error
+            }
         } else if cfAccessClientId?.isEmpty == true || wanOriginChanged {
             try? credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
             try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profileId)")
@@ -405,6 +429,11 @@ final class FleetStore {
             effectiveAllowedOrigins = []
         } else {
             effectiveAllowedOrigins = Array(normalizedNewOrigins).sorted()
+        }
+
+        var mergedPins = existing?.trustedTLSCertFingerprints ?? [:]
+        for (host, fp) in trustedTLSCertFingerprints {
+            mergedPins[host.lowercased()] = fp.lowercased()
         }
 
         var profile = ServerProfile(
@@ -419,7 +448,7 @@ final class FleetStore {
                 allowedOrigins: effectiveAllowedOrigins,
                 customHeaders: existing?.gateway.customHeaders ?? [:]
             ),
-            trustedTLSCertFingerprints: existing?.trustedTLSCertFingerprints ?? [:],
+            trustedTLSCertFingerprints: mergedPins,
             allowInsecureRemoteHTTP: allowInsecureRemoteHTTP,
             createdAt: existing?.createdAt ?? Date(),
             updatedAt: Date()
@@ -428,7 +457,28 @@ final class FleetStore {
         let storedSecret = loadBoundCFSecret(for: profile)
         let session = sessionFor(profile: profile)
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
-        let resolved = try await router.resolve(profile: profile, cfAccessClientSecret: storedSecret)
+        let resolved: ResolvedEndpoint
+        do {
+            resolved = try await router.resolve(profile: profile, cfAccessClientSecret: storedSecret)
+        } catch {
+            // Surface first-time self-signed TLS cert fingerprint immediately on initial add (fixes P1-08)
+            if let delegate = trustDelegatesByServer[profile.id] {
+                for ep in profile.endpoints where ep.isHTTPS {
+                    if let host = ep.url.host(),
+                       let observedFP = delegate.lastObservedFingerprint(forHost: host),
+                       profile.trustedTLSCertFingerprints[host.lowercased()] != observedFP.lowercased() {
+                        pendingTLSTrustPrompt = PendingTLSTrustPrompt(
+                            serverProfileId: profile.id,
+                            serverName: profile.name,
+                            host: host,
+                            fingerprint: observedFP
+                        )
+                        throw LoftTLSUntrustedError(host: host, fingerprint: observedFP)
+                    }
+                }
+            }
+            throw error
+        }
         profile.serverId = resolved.identity.serverId
         profile.trustedFingerprint = resolved.identity.fingerprint
         profile.updatedAt = Date()
@@ -462,17 +512,20 @@ final class FleetStore {
         await connectServer(profile)
     }
 
-    /// Loads stored Cloudflare Access secret ONLY if its bound origins still match the profile's authorized origins (fixes P0-01).
-    private func loadBoundCFSecret(for profile: ServerProfile) -> String? {
+    /// Loads stored Cloudflare Access secret ONLY when a non-empty origin binding exists and matches `allowedOrigins` (fixes P0-01).
+    func loadBoundCFSecret(for profile: ServerProfile) -> String? {
+        guard !profile.gateway.allowedOrigins.isEmpty else { return nil }
         guard let secret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)"), !secret.isEmpty else {
             return nil
         }
-        if let boundRaw = try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty {
-            let boundSet = Set(boundRaw.split(separator: ",").map { $0.lowercased() })
-            let currentSet = Set(profile.gateway.allowedOrigins.map { $0.lowercased() })
-            guard !currentSet.isEmpty, currentSet.isSubset(of: boundSet) else {
-                return nil
-            }
+        guard let boundRaw = try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty else {
+            // Missing or unreadable origin binding MUST refuse to return the secret!
+            return nil
+        }
+        let boundSet = Set(boundRaw.split(separator: ",").map { $0.lowercased() })
+        let currentSet = Set(profile.gateway.allowedOrigins.map { $0.lowercased() })
+        guard !currentSet.isEmpty, currentSet.isSubset(of: boundSet) else {
+            return nil
         }
         return secret
     }
@@ -499,6 +552,23 @@ final class FleetStore {
         if pendingTLSTrustPrompt?.serverProfileId == profile.id {
             pendingTLSTrustPrompt = nil
         }
+
+        // Collect & remove ALL managed staging files belonging to this server before deleting DB rows (fixes P1-06)
+        let prefix = "\(profile.id)::"
+        var stagingPathsToRemove: [String] = []
+        for (key, uploads) in stagedUploadsByConv where key.hasPrefix(prefix) {
+            stagingPathsToRemove.append(contentsOf: uploads.compactMap(\.localPath))
+        }
+        if let db = database, let queued = try? await db.pendingOutbox(serverProfileId: profile.id) {
+            for entry in queued {
+                stagingPathsToRemove.append(contentsOf: entry.allLocalFilePaths)
+            }
+        }
+        for path in stagingPathsToRemove {
+            Self.removeManagedStagingFileIfOwned(path)
+        }
+        Self.removeServerStagingDirectory(serverProfileId: profile.id)
+
         statuses.removeValue(forKey: profile.id)
         resolvedEndpoints.removeValue(forKey: profile.id)
         agentsByServer.removeValue(forKey: profile.id)
@@ -509,7 +579,6 @@ final class FleetStore {
         devicesByServer.removeValue(forKey: profile.id)
         profiles.removeAll { $0.id == profile.id }
         conversations.removeAll { $0.serverProfileId == profile.id }
-        let prefix = "\(profile.id)::"
         messagesByConv = messagesByConv.filter { !$0.key.hasPrefix(prefix) }
         channelMessagesById = channelMessagesById.filter { !$0.key.hasPrefix(prefix) }
         channelTopicIdByKey = channelTopicIdByKey.filter { !$0.key.hasPrefix(prefix) }
@@ -737,11 +806,13 @@ final class FleetStore {
 
     @discardableResult
     func sendDraft(for conv: ConversationSummary) async -> Bool {
-        let rawTrimmed = (draftTextByConv[conv.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawOriginal = draftTextByConv[conv.id] ?? ""
+        let rawTrimmed = rawOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = stagedUploadsByConv[conv.id] ?? []
+        let capturedQuote = quoteByConv[conv.id]
         guard !rawTrimmed.isEmpty || !staged.isEmpty else { return false }
 
-        let quotePrefix = quoteByConv[conv.id].map { "> \($0.text.prefix(120))\n\n" } ?? ""
+        let quotePrefix = capturedQuote.map { "> \($0.text.prefix(120))\n\n" } ?? ""
         let trimmed = quotePrefix + rawTrimmed
 
         // Always persist into the unified idempotent outbox FIRST; NEVER clear draft if DB fails (fixes P1-03)
@@ -749,13 +820,22 @@ final class FleetStore {
             lastActionError = "本地发送队列未就绪，草稿已保留"
             return false
         }
+        let structuredAttachments = staged.map { item in
+            OutboxAttachment(
+                uploadId: item.isPendingUpload ? nil : item.id,
+                localPath: item.localPath,
+                filename: item.name,
+                mimeType: item.kind == "image" ? "image/png" : nil
+            )
+        }
         let entry = OutboxEntry(
             kind: .conv,
             serverProfileId: conv.serverProfileId,
             convKey: conv.key,
             text: trimmed,
-            uploadIds: staged.map(\.id),
-            localFilePaths: staged.compactMap(\.localPath)
+            uploadIds: staged.filter { !$0.isPendingUpload }.map(\.id),
+            localFilePaths: staged.compactMap(\.localPath),
+            attachments: structuredAttachments
         )
         do {
             try await db.enqueueOutbox(entry)
@@ -764,9 +844,16 @@ final class FleetStore {
             return false
         }
 
-        draftTextByConv[conv.id] = ""
-        quoteByConv.removeValue(forKey: conv.id)
-        stagedUploadsByConv[conv.id] = []
+        // Only clear draft/quote/uploads if the user did NOT type a newer draft while awaiting DB write (fixes P1-03)
+        if draftTextByConv[conv.id] == rawOriginal {
+            draftTextByConv[conv.id] = ""
+        }
+        if quoteByConv[conv.id]?.id == capturedQuote?.id {
+            quoteByConv.removeValue(forKey: conv.id)
+        }
+        if stagedUploadsByConv[conv.id] == staged {
+            stagedUploadsByConv[conv.id] = []
+        }
         await reloadOutbox()
 
         let optimistic = ChatMessage(
@@ -803,24 +890,35 @@ final class FleetStore {
     }
 
     func stageFileURLs(_ urls: [URL], for conv: ConversationSummary) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? Data(contentsOf: url) else { continue }
-            let localCopy = Self.persistStagingCopy(data: data, filename: url.lastPathComponent)
-            do {
-                let uploaded = try await api.uploadConversationAttachment(
-                    convKey: conv.key,
-                    data: data,
-                    filename: url.lastPathComponent
-                )
+            let filename = url.lastPathComponent
+            let kind = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased()) ? "image" : "file"
+            let localCopy = Self.persistStagingCopy(serverProfileId: conv.serverProfileId, data: data, filename: filename)
+            if let api = apiClients[conv.serverProfileId] {
+                do {
+                    let uploaded = try await api.uploadConversationAttachment(
+                        convKey: conv.key,
+                        data: data,
+                        filename: filename
+                    )
+                    stagedUploadsByConv[conv.id, default: []].append(
+                        StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy, isPendingUpload: false)
+                    )
+                    continue
+                } catch {
+                    lastActionError = "当前离线，附件已暂存待联网重传：\(error.localizedDescription)"
+                }
+            }
+            // Offline fallback: keep in stagedUploadsByConv so sending queues local file for automatic upload on reconnect (fixes P1-03)
+            if let localCopy {
                 stagedUploadsByConv[conv.id, default: []].append(
-                    StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy)
+                    StagedUpload(id: "local_\(UUID().uuidString)", name: filename, kind: kind, size: Int64(data.count), localPath: localCopy, isPendingUpload: true)
                 )
-            } catch {
-                // Even if offline right now, keep local staged copy so it can upload on reconnect if user sends
-                lastActionError = "附件上传失败：\(error.localizedDescription)"
+            } else {
+                lastActionError = "附件暂存失败：无法写入本地副本"
             }
         }
     }
@@ -828,13 +926,12 @@ final class FleetStore {
     func removeStagedUpload(id: String, for conv: ConversationSummary) {
         if let removed = stagedUploadsByConv[conv.id]?.first(where: { $0.id == id }),
            let path = removed.localPath {
-            try? FileManager.default.removeItem(atPath: path)
+            Self.removeManagedStagingFileIfOwned(path)
         }
         stagedUploadsByConv[conv.id]?.removeAll { $0.id == id }
     }
 
     func pasteClipboardImage(for conv: ConversationSummary) async -> Bool {
-        guard let api = apiClients[conv.serverProfileId] else { return false }
         let pb = NSPasteboard.general
         guard let img = NSImage(pasteboard: pb),
               let tiff = img.tiffRepresentation,
@@ -843,22 +940,30 @@ final class FleetStore {
             return false
         }
         let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
-        let localCopy = Self.persistStagingCopy(data: png, filename: filename)
-        do {
-            let uploaded = try await api.uploadConversationAttachment(
-                convKey: conv.key,
-                data: png,
-                filename: filename,
-                mimeType: "image/png"
-            )
+        let localCopy = Self.persistStagingCopy(serverProfileId: conv.serverProfileId, data: png, filename: filename)
+        if let api = apiClients[conv.serverProfileId] {
+            do {
+                let uploaded = try await api.uploadConversationAttachment(
+                    convKey: conv.key,
+                    data: png,
+                    filename: filename,
+                    mimeType: "image/png"
+                )
+                stagedUploadsByConv[conv.id, default: []].append(
+                    StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy, isPendingUpload: false)
+                )
+                return true
+            } catch {
+                lastActionError = "当前离线，粘贴图片已暂存待联网重传：\(error.localizedDescription)"
+            }
+        }
+        if let localCopy {
             stagedUploadsByConv[conv.id, default: []].append(
-                StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy)
+                StagedUpload(id: "local_\(UUID().uuidString)", name: filename, kind: "image", size: Int64(png.count), localPath: localCopy, isPendingUpload: true)
             )
             return true
-        } catch {
-            lastActionError = "粘贴图片上传失败：\(error.localizedDescription)"
-            return false
         }
+        return false
     }
 
     func renameConversation(_ conv: ConversationSummary, title: String) async {
@@ -962,15 +1067,13 @@ final class FleetStore {
         do {
             try await api.performConversationAction(convKey: conv.key, action: "stop", expectedTurnId: turnId)
             activeTurnIdByConv.removeValue(forKey: conv.id)
-        } catch LoftAPIError.conflict {
-            // Turn changed just before stop: refresh live turnId once and retry
-            do {
-                let freshTurnId = try await api.fetchConversationTurnId(convKey: conv.key)
-                try await api.performConversationAction(convKey: conv.key, action: "stop", expectedTurnId: freshTurnId)
-                activeTurnIdByConv.removeValue(forKey: conv.id)
-            } catch {
-                lastActionError = "停止执行失败：\(error.localizedDescription)"
+        } catch LoftAPIError.conflict(let msg) {
+            // NEVER auto-retry stop with a newer turnId! Refresh live state and notify user (fixes P2-02)
+            activeTurnIdByConv.removeValue(forKey: conv.id)
+            if let liveTurn = try? await api.fetchConversationTurnId(convKey: conv.key), !liveTurn.isEmpty {
+                activeTurnIdByConv[conv.id] = liveTurn
             }
+            lastActionError = msg.isEmpty ? "当前执行轮次已变化，未中断新任务，请确认后再停止" : msg
         } catch {
             lastActionError = "停止执行失败：\(error.localizedDescription)"
         }
@@ -1028,8 +1131,8 @@ final class FleetStore {
 
     func discardOutboxEntry(_ entry: OutboxEntry) async {
         guard let db = database else { return }
-        for path in entry.localFilePaths {
-            try? FileManager.default.removeItem(atPath: path)
+        for path in entry.allLocalFilePaths {
+            Self.removeManagedStagingFileIfOwned(path)
         }
         try? await db.removeOutbox(clientMsgId: entry.clientMsgId)
         await reloadOutbox()
@@ -1399,7 +1502,7 @@ final class FleetStore {
                         case .channel(_, let chId):
                             try? await ws.subscribeChannel(channelId: chId)
                             let activeTopic = self.channelTopicIdByKey["\(profileId)::ch::\(chId)"]
-                            await self.syncChannelDelta(serverProfileId: profileId, channelId: chId, topicId: activeTopic)
+                            await self.syncChannelDelta(serverProfileId: profileId, channelId: chId, topicId: activeTopic, refreshRecentTail: true)
                         }
                     }
                     await self.flushOutbox(forServerProfileId: profileId)
@@ -1710,12 +1813,15 @@ final class FleetStore {
         }
     }
 
-    /// Paginates through ALL available `hasMore` channel delta pages with explicit topic isolation (fixes P1-04 & P1-05).
-    func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil) async {
+    /// Paginates through ALL available `hasMore` channel delta pages with explicit topic isolation.
+    /// Rewinds cursor before any unfinished/streaming messages (or recent tail on reconnect) so in-place server updates
+    /// to existing `seq` rows are faithfully restored (fixes P1-04 & P1-05).
+    func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil, refreshRecentTail: Bool = false) async {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
-        var afterSeq = channelMessagesById[bucket]?.last?.seq ?? 0
-        if afterSeq == 0 {
+        let existingList = channelMessagesById[bucket] ?? []
+        let lastSeq = existingList.last?.seq ?? 0
+        if lastSeq == 0 {
             if let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: nil, limit: 60) {
                 for m in page.messages {
                     channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(m.id)"] = m.topicId
@@ -1726,7 +1832,16 @@ final class FleetStore {
             }
         }
 
-        var list = channelMessagesById[bucket] ?? []
+        // Rewind cursor before the oldest streaming message (and tail window on reconnect) to recover in-place updates
+        var afterSeq = lastSeq
+        if let oldestStreamingSeq = existingList.first(where: { $0.isStreaming == true || $0.status == "streaming" })?.seq {
+            afterSeq = min(afterSeq, max(0, oldestStreamingSeq - 1))
+        }
+        if refreshRecentTail {
+            afterSeq = min(afterSeq, max(0, lastSeq - 20))
+        }
+
+        var list = existingList
         while true {
             guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId, limit: 200) else {
                 break
@@ -1758,44 +1873,48 @@ final class FleetStore {
                 try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: "已超过 24 小时幂等期，请手动确认是否重发")
                 continue
             }
-            var effectiveUploadIds = entry.uploadIds
+
+            let expectedCount = entry.expectedAttachmentCount
+            // If any attachment is offline-staged (missing uploadId), upload missing ones FIRST and require ALL attachments
+            var currentUploadIds = entry.uploadIds
+            if expectedCount > 0 && currentUploadIds.count < expectedCount {
+                guard let reuploaded = await recoverAllAttachments(for: entry, profileId: profileId, db: db) else {
+                    try? await db.markOutboxAttempt(
+                        clientMsgId: entry.clientMsgId,
+                        error: "附件缺失或无法上传（需 \(expectedCount) 个），已暂停发送以防少发附件"
+                    )
+                    continue
+                }
+                currentUploadIds = reuploaded
+            }
+
             do {
-                try await deliverOutboxEntry(entry, profileId: profileId, uploadIds: effectiveUploadIds)
-                for path in entry.localFilePaths {
-                    try? FileManager.default.removeItem(atPath: path)
+                try await deliverOutboxEntry(entry, profileId: profileId, uploadIds: currentUploadIds)
+                for path in entry.allLocalFilePaths {
+                    Self.removeManagedStagingFileIfOwned(path)
                 }
                 try await db.removeOutbox(clientMsgId: entry.clientMsgId)
             } catch {
-                // If upload token expired (> 1h or server restarted) and we kept local copies, re-upload & retry once (fixes P1-03)
-                if !entry.localFilePaths.isEmpty, let api = apiClients[profileId] {
-                    var reuploaded: [String] = []
-                    var allOk = true
-                    for path in entry.localFilePaths {
-                        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
-                            allOk = false
-                            break
-                        }
-                        let filename = URL(fileURLWithPath: path).lastPathComponent
+                // If send failed and entry has attachments, attempt FULL re-upload; NEVER send partial attachments! (fixes P1-03)
+                if expectedCount > 0 {
+                    if let reuploaded = await recoverAllAttachments(for: entry, profileId: profileId, db: db) {
                         do {
-                            let res = entry.kind == .conv
-                                ? try await api.uploadConversationAttachment(convKey: entry.convKey, data: data, filename: filename)
-                                : try await api.uploadChannelAttachment(channelId: entry.convKey, data: data, filename: filename)
-                            reuploaded.append(res.id)
-                        } catch {
-                            allOk = false
-                            break
-                        }
-                    }
-                    if allOk && !reuploaded.isEmpty {
-                        effectiveUploadIds = reuploaded
-                        try? await db.updateOutboxUploadIds(clientMsgId: entry.clientMsgId, uploadIds: reuploaded)
-                        if (try? await deliverOutboxEntry(entry, profileId: profileId, uploadIds: effectiveUploadIds)) != nil {
-                            for path in entry.localFilePaths {
-                                try? FileManager.default.removeItem(atPath: path)
+                            try await deliverOutboxEntry(entry, profileId: profileId, uploadIds: reuploaded)
+                            for path in entry.allLocalFilePaths {
+                                Self.removeManagedStagingFileIfOwned(path)
                             }
-                            try? await db.removeOutbox(clientMsgId: entry.clientMsgId)
+                            try await db.removeOutbox(clientMsgId: entry.clientMsgId)
+                            continue
+                        } catch {
+                            try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: error.localizedDescription)
                             continue
                         }
+                    } else {
+                        try? await db.markOutboxAttempt(
+                            clientMsgId: entry.clientMsgId,
+                            error: "部分附件副本缺失或重传失败（需 \(expectedCount) 个），已暂停发送以防少发附件"
+                        )
+                        continue
                     }
                 }
                 try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: error.localizedDescription)
@@ -1805,7 +1924,53 @@ final class FleetStore {
         await reloadOutbox()
     }
 
+    /// Re-uploads ALL required attachments for an outbox entry. Returns `nil` unless ALL `expectedAttachmentCount` succeed (fixes P1-03).
+    private func recoverAllAttachments(for entry: OutboxEntry, profileId: String, db: LoftDatabase) async -> [String]? {
+        guard let api = apiClients[profileId] else { return nil }
+        let expectedCount = entry.expectedAttachmentCount
+        guard expectedCount > 0 else { return [] }
+
+        let specs: [OutboxAttachment]
+        if !entry.attachments.isEmpty {
+            specs = entry.attachments
+        } else {
+            guard entry.localFilePaths.count == expectedCount else { return nil }
+            specs = entry.localFilePaths.map { path in
+                OutboxAttachment(uploadId: nil, localPath: path, filename: URL(fileURLWithPath: path).lastPathComponent, mimeType: nil)
+            }
+        }
+        guard specs.count == expectedCount else { return nil }
+
+        var updatedSpecs: [OutboxAttachment] = []
+        var uploadIds: [String] = []
+        for spec in specs {
+            guard let path = spec.localPath,
+                  !path.isEmpty,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                return nil
+            }
+            let mime = spec.mimeType ?? "application/octet-stream"
+            do {
+                let res = entry.kind == .conv
+                    ? try await api.uploadConversationAttachment(convKey: entry.convKey, data: data, filename: spec.filename, mimeType: mime)
+                    : try await api.uploadChannelAttachment(channelId: entry.convKey, data: data, filename: spec.filename, mimeType: mime)
+                uploadIds.append(res.id)
+                updatedSpecs.append(OutboxAttachment(uploadId: res.id, localPath: path, filename: spec.filename, mimeType: spec.mimeType))
+            } catch {
+                return nil
+            }
+        }
+
+        guard uploadIds.count == expectedCount else { return nil }
+        try? await db.updateOutboxAttachments(clientMsgId: entry.clientMsgId, uploadIds: uploadIds, attachments: updatedSpecs)
+        return uploadIds
+    }
+
     private func deliverOutboxEntry(_ entry: OutboxEntry, profileId: String, uploadIds: [String]) async throws {
+        // Double-check invariant: never transmit fewer uploadIds than expectedAttachmentCount
+        if entry.expectedAttachmentCount > 0 && uploadIds.count != entry.expectedAttachmentCount {
+            throw LoftWSError.serverRejected("附件不完整（需 \(entry.expectedAttachmentCount) 个，实际 \(uploadIds.count) 个）")
+        }
         switch entry.kind {
         case .conv:
             guard let ws = wsClients[profileId] else { throw LoftWSError.notConnected }
@@ -1842,26 +2007,39 @@ final class FleetStore {
         outboxByConv = grouped
     }
 
-    /// Reuses a single URLSession & TOFUTrustDelegate per server profile (invalidated on removeServer).
-    private func sessionFor(profile: ServerProfile) -> URLSession {
+    /// Reuses a single isolated URLSession (private ephemeral cookie jar!) & TOFUTrustDelegate per server profile (fixes P0-01).
+    func sessionFor(profile: ServerProfile) -> URLSession {
         if let existing = sessionsByServer[profile.id] {
+            if let delegate = trustDelegatesByServer[profile.id] {
+                for (host, fp) in profile.trustedTLSCertFingerprints {
+                    delegate.updatePinnedFingerprint(fp, forHost: host)
+                }
+            }
             return existing
         }
         let delegate = TOFUTrustDelegate(pinnedHostFingerprints: profile.trustedTLSCertFingerprints)
         trustDelegatesByServer[profile.id] = delegate
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         sessionsByServer[profile.id] = session
         return session
     }
 
-    private static func persistStagingCopy(data: Data, filename: String) -> String? {
+    static func stagingRootDirectory() -> URL? {
         guard let base = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         ) else { return nil }
-        let dir = base.appendingPathComponent("AgentLoftMac/staging", isDirectory: true)
+        return base.appendingPathComponent("AgentLoftMac/staging", isDirectory: true)
+    }
+
+    private static func persistStagingCopy(serverProfileId: String, data: Data, filename: String) -> String? {
+        guard let root = stagingRootDirectory() else { return nil }
+        let safeSrv = serverProfileId.replacingOccurrences(of: "/", with: "_")
+        let dir = root.appendingPathComponent(safeSrv, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let safeName = "\(UUID().uuidString)-\(filename.replacingOccurrences(of: "/", with: "_"))"
         let dest = dir.appendingPathComponent(safeName)
@@ -1871,6 +2049,21 @@ final class FleetStore {
         } catch {
             return nil
         }
+    }
+
+    private static func removeManagedStagingFileIfOwned(_ path: String) {
+        guard let root = stagingRootDirectory() else { return }
+        let stdRoot = root.standardizedFileURL.path
+        let stdTarget = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard stdTarget.hasPrefix(stdRoot + "/") else { return }
+        try? FileManager.default.removeItem(atPath: stdTarget)
+    }
+
+    private static func removeServerStagingDirectory(serverProfileId: String) {
+        guard let root = stagingRootDirectory() else { return }
+        let safeSrv = serverProfileId.replacingOccurrences(of: "/", with: "_")
+        let dir = root.appendingPathComponent(safeSrv, isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
     }
 
     private static func defaultDatabaseURL() throws -> URL {

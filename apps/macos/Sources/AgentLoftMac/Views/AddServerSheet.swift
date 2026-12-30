@@ -18,6 +18,8 @@ struct AddServerSheet: View {
     @ViewState private var showGatewayOptions: Bool = false
     @ViewState private var probedIdentity: ServerIdentity? = nil
     @ViewState private var errorMessage: String? = nil
+    @ViewState private var pendingCertPin: (host: String, fingerprint: String)? = nil
+    @ViewState private var trustedCertPins: [String: String] = [:]
     @ViewState private var working: Bool = false
     @ViewState private var loaded = false
 
@@ -54,6 +56,27 @@ struct AddServerSheet: View {
                 DisclosureGroup("网关认证（仅发送至公网 HTTPS 主地址）", isExpanded: $showGatewayOptions) {
                     TextField("CF-Access-Client-Id", text: $cfClientId)
                     SecureField("CF-Access-Client-Secret", text: $cfClientSecret)
+                }
+
+                if let pin = pendingCertPin {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("检测到未受信任的 TLS 证书（\(pin.host)）", systemImage: "lock.shield")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("SHA-256：\(pin.fingerprint)")
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                        Button("信任此指纹并继续") {
+                            trustedCertPins[pin.host.lowercased()] = pin.fingerprint.lowercased()
+                            pendingCertPin = nil
+                            errorMessage = nil
+                            Task { await probePrimary() }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
                 }
 
                 if let errorMessage {
@@ -99,6 +122,7 @@ struct AddServerSheet: View {
                 }
                 allowInsecureLANHTTP = existing.allowInsecureRemoteHTTP
                 cfClientId = existing.gateway.cfAccessClientId ?? ""
+                trustedCertPins = existing.trustedTLSCertFingerprints
                 showGatewayOptions = !cfClientId.isEmpty
             }
         }
@@ -109,22 +133,43 @@ struct AddServerSheet: View {
     }
 
     private func parsedEndpoints() -> [ServerEndpoint] {
+        let primaryURL = normalizedURL(primaryURLText)
+        let lanURL = normalizedURL(lanURLText)
+
+        // When editing an existing profile, update primary & first LAN in-place while preserving ALL labels, priorities, and extra endpoints (fixes P1-08)
+        if let existing = editingProfile {
+            var updated = existing.endpoints
+            let primaryIndex = updated.firstIndex(where: { $0.kind == .wan || $0.kind == .local }) ?? updated.indices.first
+            if let primaryURL {
+                let kind: EndpointKind = isLoopback(primaryURL) ? .local : .wan
+                if let idx = primaryIndex {
+                    let prev = updated[idx]
+                    updated[idx] = ServerEndpoint(id: prev.id, kind: kind, url: primaryURL, label: prev.label, priority: prev.priority)
+                } else {
+                    updated.insert(ServerEndpoint(kind: kind, url: primaryURL), at: 0)
+                }
+            }
+            let lanIndex = updated.firstIndex(where: { $0.kind == .lan })
+            if let lanURL {
+                if let idx = lanIndex {
+                    let prev = updated[idx]
+                    updated[idx] = ServerEndpoint(id: prev.id, kind: .lan, url: lanURL, label: prev.label, priority: prev.priority)
+                } else {
+                    updated.append(ServerEndpoint(kind: .lan, url: lanURL))
+                }
+            } else if let idx = lanIndex, updated.filter({ $0.kind == .lan }).count == 1 {
+                updated.remove(at: idx)
+            }
+            return updated
+        }
+
         var list: [ServerEndpoint] = []
-        if let url = normalizedURL(primaryURLText) {
+        if let url = primaryURL {
             let kind: EndpointKind = isLoopback(url) ? .local : .wan
             list.append(ServerEndpoint(kind: kind, url: url))
         }
-        if let lan = normalizedURL(lanURLText) {
+        if let lan = lanURL {
             list.append(ServerEndpoint(kind: .lan, url: lan))
-        }
-        // Preserve any extra endpoints (e.g., overlay / Tailscale / additional LANs) from the existing profile (fixes P1-08)
-        if let existing = editingProfile {
-            let existingURLs = Set(list.map { $0.url.absoluteString.lowercased() })
-            for ep in existing.endpoints where ep.kind == .overlay || (ep.kind != .wan && ep.kind != .local && ep.kind != .lan) {
-                if !existingURLs.contains(ep.url.absoluteString.lowercased()) {
-                    list.append(ep)
-                }
-            }
         }
         return list
     }
@@ -161,7 +206,7 @@ struct AddServerSheet: View {
             ),
             allowInsecureRemoteHTTP: allowInsecureLANHTTP
         )
-        let delegate = TOFUTrustDelegate(pinnedHostFingerprints: editingProfile?.trustedTLSCertFingerprints ?? [:])
+        let delegate = TOFUTrustDelegate(pinnedHostFingerprints: trustedCertPins)
         let probeSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { probeSession.invalidateAndCancel() }
         do {
@@ -169,6 +214,7 @@ struct AddServerSheet: View {
                 profile: tempProfile,
                 cfAccessClientSecret: cfClientSecret.isEmpty ? nil : cfClientSecret
             )
+            pendingCertPin = nil
             probedIdentity = resolved.identity
             if name.isEmpty, let serverName = resolved.identity.name {
                 name = serverName
@@ -177,6 +223,14 @@ struct AddServerSheet: View {
                 icon = serverIcon
             }
         } catch {
+            for ep in endpoints where ep.isHTTPS {
+                if let host = ep.url.host(),
+                   let fp = delegate.lastObservedFingerprint(forHost: host),
+                   trustedCertPins[host.lowercased()] != fp.lowercased() {
+                    pendingCertPin = (host: host, fingerprint: fp)
+                    break
+                }
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -196,11 +250,15 @@ struct AddServerSheet: View {
                 cfAccessClientId: cfClientId,
                 cfAccessClientSecret: cfClientSecret,
                 allowedGatewayOrigins: allowedGatewayOrigins(from: endpoints),
+                trustedTLSCertFingerprints: trustedCertPins,
                 allowInsecureRemoteHTTP: allowInsecureLANHTTP,
                 username: username,
                 password: password
             )
             dismiss()
+        } catch let tlsErr as LoftTLSUntrustedError {
+            pendingCertPin = (host: tlsErr.host, fingerprint: tlsErr.fingerprint)
+            errorMessage = tlsErr.localizedDescription
         } catch {
             errorMessage = error.localizedDescription
         }
