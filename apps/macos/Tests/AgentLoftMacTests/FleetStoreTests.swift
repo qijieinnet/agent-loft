@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 @Test("P0-01: FleetStore refuses unbound CF secrets and isolates Cookie storage per profile")
-func fleetStoreGatewayBindingAndIsolatedCookies() throws {
+func fleetStoreGatewayBindingAndIsolatedCookies() async throws {
     let creds = InMemoryCredentialStore()
     let store = FleetStore(credentialStore: creds, database: try LoftDatabase(path: ":memory:"))
 
@@ -38,6 +38,38 @@ func fleetStoreGatewayBindingAndIsolatedCookies() throws {
     var pEmpty = pA
     pEmpty.gateway.allowedOrigins = []
     #expect(store.loadBoundCFSecret(for: pEmpty) == nil)
+
+    // Legacy Round-4 dual-WAN SQLite config upgrade MUST refuse secret & narrow allowedOrigins to []!
+    let db = try LoftDatabase(path: ":memory:")
+    let legacyDual = ServerProfile(
+        id: "srv-legacy-dual",
+        name: "Legacy Dual WAN",
+        endpoints: [
+            ServerEndpoint(kind: .wan, url: URL(string: "https://s0.invalid")!, priority: 10),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://s2.invalid")!, priority: 20)
+        ],
+        gateway: GatewayAuthConfig(
+            cfAccessClientId: "cf-legacy",
+            allowedOrigins: ["https://s0.invalid", "https://s2.invalid"]
+        )
+    )
+    try await db.upsertServerProfile(legacyDual)
+    try creds.saveSecret("legacy-dual-sec", account: "cf-secret:\(legacyDual.id)")
+    try creds.saveSecret("https://s0.invalid,https://s2.invalid", account: "cf-secret-origins:\(legacyDual.id)")
+
+    let reloadedRaw = try await db.listServerProfiles()
+    #expect(reloadedRaw.first?.gateway.allowedOrigins.count == 2)
+    // Even BEFORE sanitization, loadBoundCFSecret MUST refuse legacy multi-origin config
+    #expect(store.loadBoundCFSecret(for: legacyDual) == nil)
+
+    let sanitized = await store.sanitizeLegacyProfiles(reloadedRaw, in: db)
+    #expect(sanitized.first?.gateway.allowedOrigins.isEmpty == true)
+    // And sanitized narrowing is persisted back into SQLite
+    let reloadedAfter = try await db.listServerProfiles()
+    #expect(reloadedAfter.first?.gateway.allowedOrigins.isEmpty == true)
+    for ep in legacyDual.endpoints {
+        #expect(sanitized[0].runtimeScopedGateway().scopedHeaders(for: ep, cfAccessClientSecret: "legacy-dual-sec").isEmpty)
+    }
 
     // Isolated per-profile URLSession Cookie Storage (never shared across profiles or HTTPCookieStorage.shared)
     let sessA = store.sessionFor(profile: pA)

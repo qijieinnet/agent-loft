@@ -180,6 +180,39 @@ public struct ServerProfile: Codable, Sendable, Hashable, Identifiable {
     public var createdAt: Date
     public var updatedAt: Date
 
+    /// Explicit primary HTTPS WAN endpoint eligible for gateway authentication.
+    public var primaryHTTPSWANEndpoint: ServerEndpoint? {
+        endpoints.first(where: { $0.kind == .wan && $0.isHTTPS })
+    }
+
+    /// Computes the safe runtime gateway configuration (fixes P0-01 legacy multi-origin upgrade):
+    /// - Only a single, unambiguous `allowedOrigins` entry matching `primaryHTTPSWANEndpoint` is honored.
+    /// - Legacy over-broad multi-origin lists (`allowedOrigins.count > 1`) or mismatched/empty lists are narrowed
+    ///   to `[]` so NO gateway secret is ever sent automatically until the user explicitly re-confirms.
+    public func runtimeScopedGateway() -> GatewayAuthConfig {
+        guard gateway.allowedOrigins.count == 1,
+              let primary = primaryHTTPSWANEndpoint,
+              gateway.allowedOrigins[0].lowercased() == primary.canonicalOrigin else {
+            return GatewayAuthConfig(
+                cfAccessClientId: gateway.cfAccessClientId,
+                allowedOrigins: [],
+                customHeaders: gateway.customHeaders
+            )
+        }
+        return GatewayAuthConfig(
+            cfAccessClientId: gateway.cfAccessClientId,
+            allowedOrigins: [primary.canonicalOrigin],
+            customHeaders: gateway.customHeaders
+        )
+    }
+
+    /// Returns a copy of this profile with its gateway config narrowed to the safe runtime scope.
+    public func withRuntimeScopedGateway() -> ServerProfile {
+        var copy = self
+        copy.gateway = runtimeScopedGateway()
+        return copy
+    }
+
     public init(
         id: String = UUID().uuidString,
         serverId: String? = nil,

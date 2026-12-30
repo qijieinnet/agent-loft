@@ -157,7 +157,7 @@ public struct EndpointRaceRouter: Sendable {
         let expectedServerId = profile.serverId
         let expectedFingerprint = profile.trustedFingerprint
         let allowInsecureHTTP = profile.allowInsecureRemoteHTTP
-        let gateway = profile.gateway
+        let gateway = profile.runtimeScopedGateway()
 
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             for endpoint in profile.endpoints {

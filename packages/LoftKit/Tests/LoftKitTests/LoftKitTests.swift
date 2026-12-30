@@ -113,6 +113,25 @@ func endpointRaceScopesGatewayHeadersStrictly() async throws {
     let dualCaptured = await dualRecorder.snapshot()
     #expect(dualCaptured[.wan]?.count == 2)
     #expect((dualCaptured[.overlay] ?? [:]).isEmpty)
+
+    // Legacy multi-origin dual-WAN profile loaded from disk MUST send 0 gateway headers to BOTH endpoints until re-confirmed!
+    var legacyDualProfile = dualProfile
+    legacyDualProfile.gateway.allowedOrigins = ["https://primary.example.com", "https://backup.example.com"]
+    let legacyRecorder = HeaderRecorder()
+    let legacyProber = MockProber { endpoint, headers in
+        if endpoint.url == primaryWAN {
+            await legacyRecorder.record(kind: .wan, headers: headers)
+            throw URLError(.cannotConnectToHost)
+        } else {
+            await legacyRecorder.record(kind: .overlay, headers: headers)
+            return (ServerIdentity(serverId: "srv_expected_01", fingerprint: "sha256:trusted-fp"), 20)
+        }
+    }
+    let legacyResolved = try await EndpointRaceRouter(prober: legacyProber).resolve(profile: legacyDualProfile, cfAccessClientSecret: "sec")
+    #expect(legacyResolved.endpoint.url == backupWAN)
+    let legacyCaptured = await legacyRecorder.snapshot()
+    #expect((legacyCaptured[.wan] ?? [:]).isEmpty)
+    #expect((legacyCaptured[.overlay] ?? [:]).isEmpty)
 }
 
 @Test("P0-01: TOFUTrustDelegate blocks cross-origin redirects for body-bearing/POST requests and strips GET headers")

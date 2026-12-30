@@ -266,7 +266,8 @@ final class FleetStore {
             let dbURL = try Self.defaultDatabaseURL()
             let db = try LoftDatabase(path: dbURL.path)
             self.database = db
-            self.profiles = try await db.listServerProfiles()
+            let loadedProfiles = try await db.listServerProfiles()
+            self.profiles = await sanitizeLegacyProfiles(loadedProfiles, in: db)
             self.conversations = try await db.listConversations()
             await reloadOutbox()
         } catch {
@@ -454,12 +455,13 @@ final class FleetStore {
             updatedAt: Date()
         )
 
-        let storedSecret = loadBoundCFSecret(for: profile)
-        let session = sessionFor(profile: profile)
+        let runtimeProfile = profile.withRuntimeScopedGateway()
+        let storedSecret = loadBoundCFSecret(for: runtimeProfile)
+        let session = sessionFor(profile: runtimeProfile)
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
         let resolved: ResolvedEndpoint
         do {
-            resolved = try await router.resolve(profile: profile, cfAccessClientSecret: storedSecret)
+            resolved = try await router.resolve(profile: runtimeProfile, cfAccessClientSecret: storedSecret)
         } catch {
             // Capture any observed untrusted TLS fingerprint before cleaning up temporary session on brand-new failed add (fixes P1-08)
             var tlsUntrusted: LoftTLSUntrustedError? = nil
@@ -499,7 +501,7 @@ final class FleetStore {
         profile.trustedFingerprint = resolved.identity.fingerprint
         profile.updatedAt = Date()
 
-        let scopedHeaders = profile.gateway.scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: storedSecret)
+        let scopedHeaders = profile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: storedSecret)
         let api = LoftAPIClient(
             profileId: profile.id,
             baseURL: resolved.endpoint.url,
@@ -528,22 +530,40 @@ final class FleetStore {
         await connectServer(profile)
     }
 
-    /// Loads stored Cloudflare Access secret ONLY when a non-empty origin binding exists and matches `allowedOrigins` (fixes P0-01).
+    /// Loads stored Cloudflare Access secret ONLY when BOTH runtime gateway scope AND Keychain origin binding
+    /// contain the exact same single primary HTTPS WAN origin (blocks legacy multi-origin configs, fixes P0-01).
     func loadBoundCFSecret(for profile: ServerProfile) -> String? {
-        guard !profile.gateway.allowedOrigins.isEmpty else { return nil }
+        let effectiveGateway = profile.runtimeScopedGateway()
+        guard effectiveGateway.allowedOrigins.count == 1,
+              let targetOrigin = effectiveGateway.allowedOrigins.first?.lowercased() else {
+            return nil
+        }
         guard let secret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)"), !secret.isEmpty else {
             return nil
         }
         guard let boundRaw = try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty else {
-            // Missing or unreadable origin binding MUST refuse to return the secret!
             return nil
         }
-        let boundSet = Set(boundRaw.split(separator: ",").map { $0.lowercased() })
-        let currentSet = Set(profile.gateway.allowedOrigins.map { $0.lowercased() })
-        guard !currentSet.isEmpty, currentSet.isSubset(of: boundSet) else {
+        let boundList = boundRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        // Legacy multi-origin Keychain bindings (> 1 origin) are strictly refused until user explicitly re-confirms.
+        guard boundList.count == 1, boundList[0] == targetOrigin else {
             return nil
         }
         return secret
+    }
+
+    /// Narrows any legacy multi-origin persisted profiles on startup so historical dual-WAN configs never leak secrets on auto-reconnect.
+    func sanitizeLegacyProfiles(_ loaded: [ServerProfile], in db: LoftDatabase?) async -> [ServerProfile] {
+        var result: [ServerProfile] = []
+        for var p in loaded {
+            let scoped = p.runtimeScopedGateway()
+            if p.gateway.allowedOrigins != scoped.allowedOrigins {
+                p.gateway = scoped
+                try? await db?.upsertServerProfile(p)
+            }
+            result.append(p)
+        }
+        return result
     }
 
     func removeServer(_ profile: ServerProfile) async {
@@ -689,16 +709,17 @@ final class FleetStore {
         }
 
         statuses[profile.id] = .probing
-        let cfSecret = loadBoundCFSecret(for: profile)
-        let session = sessionFor(profile: profile)
+        let runtimeProfile = profile.withRuntimeScopedGateway()
+        let cfSecret = loadBoundCFSecret(for: runtimeProfile)
+        let session = sessionFor(profile: runtimeProfile)
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
 
         do {
-            let resolved = try await router.resolve(profile: profile, cfAccessClientSecret: cfSecret)
+            let resolved = try await router.resolve(profile: runtimeProfile, cfAccessClientSecret: cfSecret)
             guard connectionGenerations[profile.id] == gen else { return }
             resolvedEndpoints[profile.id] = resolved
 
-            var updatedProfile = profile
+            var updatedProfile = runtimeProfile
             if updatedProfile.serverId == nil {
                 updatedProfile.serverId = resolved.identity.serverId
                 updatedProfile.trustedFingerprint = resolved.identity.fingerprint
@@ -708,7 +729,7 @@ final class FleetStore {
                 }
             }
 
-            let scopedHeaders = updatedProfile.gateway.scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: cfSecret)
+            let scopedHeaders = updatedProfile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: cfSecret)
             let api: LoftAPIClient
             if let existing = apiClients[profile.id] {
                 await existing.updateBaseURL(resolved.endpoint.url)
