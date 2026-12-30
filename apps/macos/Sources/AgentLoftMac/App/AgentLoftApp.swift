@@ -22,6 +22,13 @@ struct ViewState<Value>: DynamicProperty {
     }
 }
 
+/// Payload identifying a conversation or channel opened in an independent macOS window.
+struct DetachedWindowTarget: Codable, Hashable {
+    let kind: String // "conversation" | "channel"
+    let serverProfileId: String
+    let targetId: String
+}
+
 @main
 struct AgentLoftApp: App {
     @ViewState private var fleet = FleetStore()
@@ -77,6 +84,11 @@ struct AgentLoftApp: App {
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
 
+                Button("资料库与相册…") {
+                    fleet.showLibrarySheet = true
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("添加服务器…") {
@@ -89,6 +101,28 @@ struct AgentLoftApp: App {
                     Task { await fleet.reconnectAll() }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+            }
+        }
+
+        WindowGroup("独立会话", id: "detached-workspace", for: DetachedWindowTarget.self) { $target in
+            Group {
+                if let target {
+                    if target.kind == "channel",
+                       let ch = (fleet.channelsByServer[target.serverProfileId] ?? []).first(where: { $0.id == target.targetId }) {
+                        ChannelDetailView(serverProfileId: target.serverProfileId, channel: ch, fleet: fleet)
+                    } else if target.kind == "conversation",
+                              let conv = fleet.conversations.first(where: { $0.serverProfileId == target.serverProfileId && $0.key == target.targetId }) {
+                        ConversationDetailView(fleet: fleet, conversation: conv)
+                    } else {
+                        ContentUnavailableView("会话已关闭或不可用", systemImage: "macwindow")
+                    }
+                } else {
+                    ContentUnavailableView("未指定会话", systemImage: "macwindow")
+                }
+            }
+            .frame(minWidth: 680, minHeight: 500)
+            .task {
+                await fleet.bootstrapIfNeeded()
             }
         }
 

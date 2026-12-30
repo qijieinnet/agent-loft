@@ -1078,6 +1078,122 @@ public actor LoftAPIClient {
         )
     }
 
+    // MARK: - Library & Albums
+
+    public func fetchLibrary(
+        kind: String? = nil,
+        query: String = "",
+        beforeAt: Int64? = nil,
+        beforeId: String? = nil,
+        limit: Int = 60
+    ) async throws -> LibraryListResponse {
+        var items: [URLQueryItem] = [URLQueryItem(name: "limit", value: String(limit))]
+        if let kind, !kind.isEmpty { items.append(URLQueryItem(name: "kind", value: kind)) }
+        if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if let beforeAt, let beforeId {
+            items.append(URLQueryItem(name: "beforeAt", value: String(beforeAt)))
+            items.append(URLQueryItem(name: "beforeId", value: beforeId))
+        }
+        return try await sendJSON(segments: ["api", "library"], query: items, method: "GET", authenticated: true)
+    }
+
+    public func deleteLibraryFiles(ids: [String]) async throws -> LibraryDeleteResponse {
+        struct Payload: Encodable { let ids: [String] }
+        return try await sendJSON(segments: ["api", "library", "delete"], method: "POST", body: Payload(ids: ids), authenticated: true)
+    }
+
+    public func attachLibraryFiles(convKey: String, ids: [String]) async throws -> [AttachmentUploadResponse] {
+        struct Payload: Encodable { let ids: [String] }
+        let resp: AttachFromLibraryResponse = try await sendJSON(
+            segments: ["api", "conversations", convKey, "attach"],
+            method: "POST",
+            body: Payload(ids: ids),
+            authenticated: true
+        )
+        return resp.uploads
+    }
+
+    // MARK: - Users, Password & Channel Bindings (Feishu / Weixin)
+
+    public func fetchUsers() async throws -> UsersListResponse {
+        try await sendJSON(segments: ["api", "users"], method: "GET", authenticated: true)
+    }
+
+    public func createUser(name: String, password: String, role: String = "member") async throws -> UserAccountDTO {
+        struct Payload: Encodable { let name: String; let password: String; let role: String }
+        return try await sendJSON(segments: ["api", "users"], method: "POST", body: Payload(name: name, password: password, role: role), authenticated: true)
+    }
+
+    public func updateUser(id: String, role: String? = nil, disabled: Bool? = nil, password: String? = nil) async throws -> UserAccountDTO {
+        struct Payload: Encodable { let role: String?; let disabled: Bool?; let password: String? }
+        return try await sendJSON(segments: ["api", "users", id], method: "PATCH", body: Payload(role: role, disabled: disabled, password: password), authenticated: true)
+    }
+
+    public func deleteUser(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "users", id], method: "DELETE", authenticated: true)
+    }
+
+    public func changePassword(current: String, next: String) async throws {
+        struct Payload: Encodable { let old: String; let password: String }
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "password"], method: "POST", body: Payload(old: current, password: next), authenticated: true)
+    }
+
+    public func fetchFeishuAccount() async throws -> FeishuAccountResponse {
+        try await sendJSON(segments: ["api", "account", "feishu"], method: "GET", authenticated: true)
+    }
+
+    public func createFeishuLinkCode() async throws -> FeishuLinkCodeResponse {
+        try await sendJSON(segments: ["api", "account", "feishu", "code"], method: "POST", authenticated: true)
+    }
+
+    public func unlinkFeishu(botId: String, openId: String) async throws -> FeishuAccountResponse {
+        struct Payload: Encodable { let botId: String; let openId: String }
+        return try await sendJSON(segments: ["api", "account", "feishu"], method: "DELETE", body: Payload(botId: botId, openId: openId), authenticated: true)
+    }
+
+    public func fetchWeixinAccount() async throws -> WeixinAccountResponse {
+        try await sendJSON(segments: ["api", "account", "weixin"], method: "GET", authenticated: true)
+    }
+
+    public func unlinkWeixin() async throws -> WeixinAccountResponse {
+        try await sendJSON(segments: ["api", "account", "weixin"], method: "DELETE", authenticated: true)
+    }
+
+    // MARK: - Rewind & Scheduled Send
+
+    public func rewindConversation(convKey: String, id: String? = nil, anchor: String? = nil) async throws -> RewindResponse {
+        struct Payload: Encodable { let id: String?; let anchor: String? }
+        return try await sendJSON(
+            segments: ["api", "conversations", convKey, "rewind"],
+            method: "POST",
+            body: Payload(id: id, anchor: anchor),
+            authenticated: true
+        )
+    }
+
+    public func scheduleMessage(convKey: String, text: String, atMs: Int64) async throws -> [ScheduledMessageDTO] {
+        struct Payload: Encodable { let text: String; let at: Int64 }
+        let info: ConversationScheduledInfoDTO = try await sendJSON(
+            segments: ["api", "conversations", convKey, "scheduled"],
+            method: "POST",
+            body: Payload(text: text, at: atMs),
+            authenticated: true
+        )
+        return info.scheduled ?? []
+    }
+
+    public func cancelScheduledMessage(convKey: String, scheduledId: String) async throws -> [ScheduledMessageDTO] {
+        let info: ConversationScheduledInfoDTO = try await sendJSON(
+            segments: ["api", "conversations", convKey, "scheduled"],
+            query: [URLQueryItem(name: "id", value: scheduledId)],
+            method: "DELETE",
+            authenticated: true
+        )
+        return info.scheduled ?? []
+    }
+
     // MARK: - Internal Request Pipeline
 
     /// Single-flight refresh guarded against stale-token double rotation:

@@ -420,3 +420,120 @@ public struct SystemMetricsDTO: Codable, Sendable {
     public let process: SystemProcessMetricsDTO
     public let disk: SystemDiskMetricsDTO?
 }
+
+// MARK: - Library & Albums (/api/library)
+
+public struct LibraryConvRefDTO: Codable, Sendable, Hashable {
+    public let key: String
+    public let title: String
+    public let hidden: Bool?
+}
+
+public struct LibraryFileDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: String // "image" | "file" | "media"
+    public let size: Int64
+    public let source: String?
+    public let createdAt: Int64
+    public let url: String
+    public let conv: LibraryConvRefDTO?
+}
+
+public struct LibrarySummaryDTO: Codable, Sendable {
+    public let count: Int?
+    public let bytes: Int64?
+}
+
+public struct LibraryListResponse: Codable, Sendable {
+    public let files: [LibraryFileDTO]
+    public let more: Bool?
+    public let summary: LibrarySummaryDTO?
+}
+
+public struct LibraryDeleteResponse: Codable, Sendable {
+    public let deleted: Int
+}
+
+public struct AttachFromLibraryResponse: Codable, Sendable {
+    public let uploads: [AttachmentUploadResponse]
+}
+
+// MARK: - Users, Feishu & Weixin Account Bindings
+
+public struct UserAccountDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let role: String
+    public let disabled: Bool?
+    public let devices: Int?
+    public let feishuLinks: Int?
+    public let createdAt: Int64?
+}
+
+public struct UsersListResponse: Codable, Sendable {
+    public let users: [UserAccountDTO]
+    public let me: String?
+}
+
+public struct FeishuLinkDTO: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(botId)::\(openId)" }
+    public let botId: String
+    public let botName: String?
+    public let openId: String
+    public let linkedAt: Int64?
+}
+
+public struct FeishuBotRefDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+}
+
+public struct FeishuAccountResponse: Codable, Sendable {
+    public let links: [FeishuLinkDTO]
+    public let bots: [FeishuBotRefDTO]?
+}
+
+public struct FeishuLinkCodeResponse: Codable, Sendable {
+    public let code: String
+    public let expiresAt: Int64
+}
+
+public struct WeixinStatusDTO: Codable, Sendable {
+    public let state: String?
+    public let since: Int64?
+    public let error: String?
+}
+
+public struct WeixinAccountResponse: Codable, Sendable {
+    public let linked: Bool
+    public let wechatShort: String?
+    public let boundAt: Int64?
+    public let lastInboundAt: Int64?
+    public let status: WeixinStatusDTO?
+    public let expert: String?
+    public let boundBotId: String?
+    public let boundBotName: String?
+    public let boundBotUnavailable: String?
+}
+
+// MARK: - Rewind & Scheduled Send
+
+public struct ScheduledMessageDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let text: String
+    public let at: Int64
+}
+
+public struct ConversationScheduledInfoDTO: Codable, Sendable {
+    public let scheduled: [ScheduledMessageDTO]?
+}
+
+public struct RewindDraftDTO: Codable, Sendable {
+    public let text: String?
+}
+
+public struct RewindResponse: Codable, Sendable {
+    public let draft: RewindDraftDTO?
+    public let queued: Bool?
+}

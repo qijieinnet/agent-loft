@@ -96,6 +96,8 @@ final class FleetStore {
     var showQuickAskSheet: Bool = false
     var quickAskSeedText: String = ""
     var showAdminCenterSheet: Bool = false
+    var showLibrarySheet: Bool = false
+    var scheduledByConv: [String: [ScheduledMessageDTO]] = [:]
     var showNewConversationSheet: Bool = false
     var showCommandPalette: Bool = false
     var showCreateBotSheet: Bool = false
@@ -2385,6 +2387,121 @@ final class FleetStore {
     func triggerServerUpgrade(serverProfileId: String) async throws -> ServerUpgradeStatusDTO {
         guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
         return try await api.triggerServerUpgrade()
+    }
+
+    // MARK: - Library, Users, Channel Bindings, Rewind & Scheduled Send
+
+    func fetchLibrary(
+        serverProfileId: String,
+        kind: String? = nil,
+        query: String = "",
+        beforeAt: Int64? = nil,
+        beforeId: String? = nil
+    ) async throws -> LibraryListResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchLibrary(kind: kind, query: query, beforeAt: beforeAt, beforeId: beforeId)
+    }
+
+    func deleteLibraryFiles(serverProfileId: String, ids: [String]) async throws -> LibraryDeleteResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.deleteLibraryFiles(ids: ids)
+    }
+
+    func attachLibraryFiles(conv: ConversationSummary, fileIds: [String]) async throws {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let uploads = try await api.attachLibraryFiles(convKey: conv.key, ids: fileIds)
+        var existing = stagedUploadsByConv[conv.id] ?? []
+        for u in uploads {
+            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size))
+        }
+        stagedUploadsByConv[conv.id] = existing
+    }
+
+    func downloadAuthorizedFile(serverProfileId: String, path: String) async throws -> Data {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.downloadFileData(path: path)
+    }
+
+    func fetchUsers(serverProfileId: String) async throws -> UsersListResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchUsers()
+    }
+
+    func createUser(serverProfileId: String, name: String, password: String, role: String) async throws -> UserAccountDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.createUser(name: name, password: password, role: role)
+    }
+
+    func updateUser(serverProfileId: String, userId: String, role: String? = nil, disabled: Bool? = nil, password: String? = nil) async throws -> UserAccountDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.updateUser(id: userId, role: role, disabled: disabled, password: password)
+    }
+
+    func deleteUser(serverProfileId: String, userId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteUser(id: userId)
+    }
+
+    func changePassword(serverProfileId: String, current: String, next: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.changePassword(current: current, next: next)
+    }
+
+    func fetchFeishuAccount(serverProfileId: String) async throws -> FeishuAccountResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchFeishuAccount()
+    }
+
+    func createFeishuLinkCode(serverProfileId: String) async throws -> FeishuLinkCodeResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.createFeishuLinkCode()
+    }
+
+    func unlinkFeishu(serverProfileId: String, botId: String, openId: String) async throws -> FeishuAccountResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.unlinkFeishu(botId: botId, openId: openId)
+    }
+
+    func fetchWeixinAccount(serverProfileId: String) async throws -> WeixinAccountResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchWeixinAccount()
+    }
+
+    func unlinkWeixin(serverProfileId: String) async throws -> WeixinAccountResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.unlinkWeixin()
+    }
+
+    func rewindMessage(conv: ConversationSummary, message: ChatMessage) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        do {
+            let resp = try await api.rewindConversation(convKey: conv.key, id: message.id)
+            if let text = resp.draft?.text, !text.isEmpty {
+                draftTextByConv[conv.id] = text
+            } else if !message.text.isEmpty {
+                draftTextByConv[conv.id] = message.text
+            }
+            await syncConversationDelta(serverProfileId: conv.serverProfileId, convKey: conv.key)
+        } catch {
+            lastActionError = "回退消息失败：\(error.localizedDescription)"
+        }
+    }
+
+    func scheduleMessage(conv: ConversationSummary, text: String, at: Date) async throws {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let atMs = Int64(at.timeIntervalSince1970 * 1000)
+        let list = try await api.scheduleMessage(convKey: conv.key, text: text, atMs: atMs)
+        scheduledByConv[conv.id] = list
+    }
+
+    func cancelScheduledMessage(conv: ConversationSummary, scheduledId: String) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        do {
+            let list = try await api.cancelScheduledMessage(convKey: conv.key, scheduledId: scheduledId)
+            scheduledByConv[conv.id] = list
+        } catch {
+            lastActionError = "取消定时消息失败：\(error.localizedDescription)"
+        }
     }
 
     /// Active URLSession count (internal for lifecycle regression tests).

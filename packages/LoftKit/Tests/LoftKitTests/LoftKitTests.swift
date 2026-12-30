@@ -917,4 +917,38 @@ func testLiveAdminCenterAPIs() async throws {
     #expect(metrics.cpu.cores >= 1)
     let ver = try await api.fetchServerVersion(refresh: false)
     #expect(!ver.version.isEmpty)
+
+    // 6. Library list
+    let lib = try await api.fetchLibrary(limit: 20)
+    #expect(lib.files.count >= 0)
+
+    // 7. Users CRUD (list -> create member -> disable -> delete)
+    let usersBefore = try await api.fetchUsers()
+    #expect(!usersBefore.users.isEmpty)
+    let memberName = "e2e_member_\(Int.random(in: 1000...9999))"
+    let createdMember = try await api.createUser(name: memberName, password: "TestPassword123!", role: "member")
+    #expect(createdMember.name == memberName)
+    let disabledMember = try await api.updateUser(id: createdMember.id, disabled: true)
+    #expect(disabledMember.disabled == true)
+    try await api.deleteUser(id: createdMember.id)
+
+    // 8. Feishu & Weixin account bindings
+    let feishu = try await api.fetchFeishuAccount()
+    #expect(feishu.links.count >= 0)
+    let linkCode = try await api.createFeishuLinkCode()
+    #expect(!linkCode.code.isEmpty)
+    let weixin = try await api.fetchWeixinAccount()
+    #expect(weixin.linked == false)
+
+    // 9. Conversation scheduled send (create -> cancel)
+    let bootstrap = try await api.fetchBootstrap()
+    if let firstConv = bootstrap.conversations.first(where: { $0.botRole != "channel" }) {
+        let futureMs = Int64(Date().timeIntervalSince1970 * 1000) + 600_000
+        let scheduled = try await api.scheduleMessage(convKey: firstConv.key, text: "E2E scheduled hello", atMs: futureMs)
+        #expect(scheduled.contains(where: { $0.text == "E2E scheduled hello" }))
+        if let item = scheduled.first(where: { $0.text == "E2E scheduled hello" }) {
+            let afterCancel = try await api.cancelScheduledMessage(convKey: firstConv.key, scheduledId: item.id)
+            #expect(!afterCancel.contains(where: { $0.id == item.id }))
+        }
+    }
 }

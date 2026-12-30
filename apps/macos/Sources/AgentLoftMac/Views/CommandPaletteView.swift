@@ -51,8 +51,11 @@ struct CommandPaletteSheet: View {
             CommandPaletteItem(id: "act:quickask", icon: "bolt.circle", title: "打开快速提问浮窗", subtitle: "轻量级划词/随手问答（⌘⇧Q）", badge: "工具") {
                 fleet.openQuickAsk()
             },
-            CommandPaletteItem(id: "act:admin", icon: "slider.horizontal.3", title: "打开管理中心", subtitle: "管理 Bots、Skills、MCP 与远端服务端（⌘⇧M）", badge: "管理") {
+            CommandPaletteItem(id: "act:admin", icon: "slider.horizontal.3", title: "打开管理中心", subtitle: "管理 Bots、Skills、MCP、用户与微信飞书（⌘⇧M）", badge: "管理") {
                 fleet.showAdminCenterSheet = true
+            },
+            CommandPaletteItem(id: "act:library", icon: "photo.on.rectangle.angled", title: "打开资料库与相册", subtitle: "浏览历史图片、文档并一键附加到对话（⌘⇧L）", badge: "工具") {
+                fleet.showLibrarySheet = true
             },
             CommandPaletteItem(
                 id: "act:awake",

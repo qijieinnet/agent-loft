@@ -18,7 +18,56 @@ struct MemosWorkbenchView: View {
     @ViewState private var saving: Bool = false
     @ViewState private var conflictMessage: String? = nil
     @ViewState private var showPreview: Bool = true
+    @ViewState private var showOutline: Bool = false
+    @ViewState private var showFindBar: Bool = false
+    @ViewState private var findQuery: String = ""
+    @ViewState private var replaceQuery: String = ""
     @ViewState private var statusText: String = ""
+
+    private struct OutlineHeading: Identifiable {
+        let id: Int
+        let level: Int
+        let title: String
+        let line: Int
+    }
+
+    private var outlineHeadings: [OutlineHeading] {
+        var result: [OutlineHeading] = []
+        var inCodeFence = false
+        for (idx, rawLine) in editorText.components(separatedBy: "\n").enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+                continue
+            }
+            if inCodeFence { continue }
+            var level = 0
+            for ch in trimmed {
+                if ch == "#" { level += 1 } else { break }
+            }
+            if level >= 1 && level <= 4 {
+                let rest = trimmed.dropFirst(level)
+                if rest.first == " " {
+                    let title = rest.trimmingCharacters(in: .whitespaces)
+                    if !title.isEmpty {
+                        result.append(OutlineHeading(id: idx, level: level, title: title, line: idx + 1))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private var findMatchCount: Int {
+        guard !findQuery.isEmpty else { return 0 }
+        var count = 0
+        var searchRange = editorText.startIndex..<editorText.endIndex
+        while let found = editorText.range(of: findQuery, options: .caseInsensitive, range: searchRange) {
+            count += 1
+            searchRange = found.upperBound..<editorText.endIndex
+        }
+        return count
+    }
     @ViewState private var showNewNotePrompt: Bool = false
     @ViewState private var newNoteName: String = ""
     @ViewState private var pendingNavigationAction: (() -> Void)? = nil
@@ -67,6 +116,32 @@ struct MemosWorkbenchView: View {
                 if !statusText.isEmpty {
                     Text(statusText).font(.caption).foregroundStyle(.secondary)
                 }
+
+                Button {
+                    showFindBar.toggle()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .controlSize(.small)
+                .keyboardShortcut("f", modifiers: [.command])
+                .disabled(activeFilePath == nil)
+                .help("文内查找与替换（⌘F）")
+
+                Button {
+                    showOutline.toggle()
+                } label: {
+                    Image(systemName: "list.bullet.indent")
+                }
+                .controlSize(.small)
+                .disabled(activeFilePath == nil)
+                .help("显示/隐藏 Markdown 大纲")
+
+                Button("发送到对话") {
+                    sendNoteToActiveChat()
+                }
+                .controlSize(.small)
+                .disabled(activeFilePath == nil || (fleet.activeConversation == nil && fleet.activeChannel == nil))
+                .help("将当前笔记内容填入当前会话输入框")
 
                 Toggle("预览", isOn: $showPreview)
                     .toggleStyle(.switch)
@@ -175,6 +250,36 @@ struct MemosWorkbenchView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
+                            if showFindBar {
+                                Divider()
+                                HStack(spacing: 6) {
+                                    TextField("查找…", text: $findQuery)
+                                        .textFieldStyle(.roundedBorder)
+                                        .controlSize(.small)
+                                    Text("\(findMatchCount) 处")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 38)
+                                    TextField("替换为…", text: $replaceQuery)
+                                        .textFieldStyle(.roundedBorder)
+                                        .controlSize(.small)
+                                    Button("全部替换") {
+                                        guard !findQuery.isEmpty, findMatchCount > 0 else { return }
+                                        editorText = editorText.replacingOccurrences(of: findQuery, with: replaceQuery, options: .caseInsensitive)
+                                        editRevision += 1
+                                        statusText = "已替换全部匹配项"
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(findQuery.isEmpty || findMatchCount == 0)
+                                    Button { showFindBar = false } label: {
+                                        Image(systemName: "xmark.circle.fill").font(.caption)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.03))
+                            }
                             Divider()
                             TextEditor(text: Binding(
                                 get: { editorText },
@@ -194,7 +299,46 @@ struct MemosWorkbenchView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(14)
                             }
-                            .frame(minWidth: 260)
+                            .frame(minWidth: 240)
+                        }
+
+                        if showOutline {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text("大纲（\(outlineHeadings.count)）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                Divider()
+                                if outlineHeadings.isEmpty {
+                                    Text("未检测到 Markdown 标题")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                        .padding(10)
+                                    Spacer()
+                                } else {
+                                    List(outlineHeadings) { heading in
+                                        Button {
+                                            findQuery = heading.title
+                                            showFindBar = true
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(heading.title)
+                                                    .font(.caption)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text("L\(heading.line)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .padding(.leading, CGFloat((heading.level - 1) * 10))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .listStyle(.inset)
+                                }
+                            }
+                            .frame(minWidth: 170, idealWidth: 190, maxWidth: 230)
                         }
                     }
                 } else {
@@ -234,6 +378,22 @@ struct MemosWorkbenchView: View {
             pendingNavigationAction = proceed
         } else {
             proceed()
+        }
+    }
+
+    private func sendNoteToActiveChat() {
+        guard let path = activeFilePath else { return }
+        let snippet = "【备忘录：\(path)】\n\(editorText.prefix(4000))"
+        if let conv = fleet.activeConversation {
+            let existing = fleet.draftTextByConv[conv.id] ?? ""
+            fleet.draftTextByConv[conv.id] = existing.isEmpty ? snippet : "\(existing)\n\n\(snippet)"
+            dismiss()
+        } else if let ch = fleet.activeChannel {
+            let topicId = fleet.channelTopicIdByKey["\(ch.serverProfileId)::ch::\(ch.channel.id)"]
+            let bucket = fleet.channelMessageBucketKey(serverProfileId: ch.serverProfileId, channelId: ch.channel.id, topicId: topicId)
+            let existing = fleet.draftTextByChannelBucket[bucket] ?? ""
+            fleet.draftTextByChannelBucket[bucket] = existing.isEmpty ? snippet : "\(existing)\n\n\(snippet)"
+            dismiss()
         }
     }
 

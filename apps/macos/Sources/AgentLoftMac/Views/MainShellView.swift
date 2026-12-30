@@ -116,6 +116,14 @@ struct MainShellView: View {
                 .disabled(activeServerIdForTerminal == nil)
 
                 Button {
+                    fleet.showLibrarySheet = true
+                } label: {
+                    Label("资料库", systemImage: "photo.on.rectangle.angled")
+                }
+                .help("浏览图片相册与历史文件（⌘⇧L）")
+                .disabled(activeServerIdForTerminal == nil)
+
+                Button {
                     showTasksMemorySheet = true
                 } label: {
                     Label("任务与记忆", systemImage: "brain")
@@ -226,6 +234,11 @@ struct MainShellView: View {
                 AdminCenterSheet(serverProfileId: srvId, fleet: fleet)
             }
         }
+        .sheet(isPresented: $fleet.showLibrarySheet) {
+            if let srvId = activeServerIdForTerminal {
+                LibrarySheet(serverProfileId: srvId, fleet: fleet)
+            }
+        }
         .sheet(isPresented: $showBotKnowledgeSheet) {
             if let active = activeBotForConversation {
                 BotKnowledgeSheet(fleet: fleet, serverProfileId: active.serverProfileId, bot: active.bot, convKey: active.convKey)
@@ -284,6 +297,7 @@ struct MainShellView: View {
 
 private struct SidebarView: View {
     @Bindable var fleet: FleetStore
+    @Environment(\.openWindow) private var openWindow
     @ViewState private var renamingConv: ConversationSummary? = nil
     @ViewState private var renameText: String = ""
 
@@ -433,6 +447,12 @@ private struct SidebarView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("在独立新窗口打开") {
+                                    Task { await fleet.openChannel(serverProfileId: item.serverProfileId, channelId: item.channel.id) }
+                                    openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "channel", serverProfileId: item.serverProfileId, targetId: item.channel.id))
+                                }
+                            }
                         }
                     }
                 }
@@ -453,6 +473,11 @@ private struct SidebarView: View {
                             }
                             .buttonStyle(.plain)
                             .contextMenu {
+                                Button("在独立新窗口打开") {
+                                    Task { await fleet.openConversation(serverProfileId: conv.serverProfileId, convKey: conv.key) }
+                                    openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "conversation", serverProfileId: conv.serverProfileId, targetId: conv.key))
+                                }
+                                Divider()
                                 Button("重命名…") {
                                     renamingConv = conv
                                     renameText = conv.title
@@ -596,6 +621,7 @@ private struct ConversationRow: View {
 
 private struct SessionTabStrip: View {
     @Bindable var fleet: FleetStore
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -627,6 +653,19 @@ private struct SessionTabStrip: View {
                     .onTapGesture {
                         fleet.activeTab = tab
                     }
+                    .contextMenu {
+                        Button("在独立新窗口打开") {
+                            switch tab {
+                            case .conversation(let srv, let key):
+                                openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "conversation", serverProfileId: srv, targetId: key))
+                            case .channel(let srv, let chId):
+                                openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "channel", serverProfileId: srv, targetId: chId))
+                            }
+                        }
+                        Button("关闭标签") {
+                            fleet.closeTab(tab)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -636,11 +675,13 @@ private struct SessionTabStrip: View {
     }
 }
 
-private struct ConversationDetailView: View {
+struct ConversationDetailView: View {
     @Bindable var fleet: FleetStore
     let conversation: ConversationSummary
     @ViewState private var showModelPopover = false
     @ViewState private var showFileImporter = false
+    @ViewState private var showSchedulePopover = false
+    @ViewState private var scheduleDate: Date = Date().addingTimeInterval(600)
     @ViewState private var isDropTargeted = false
 
     private static let builtinSlashCommands: [CustomSlashCommand] = [
@@ -845,6 +886,67 @@ private struct ConversationDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .help("粘贴剪贴板截图为附件")
+
+                    Button {
+                        scheduleDate = Date().addingTimeInterval(600)
+                        showSchedulePopover.toggle()
+                    } label: {
+                        Image(systemName: "clock.badge.checkmark")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.plain)
+                    .help("定时发送当前草稿")
+                    .popover(isPresented: $showSchedulePopover) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("定时发送消息").font(.headline)
+                            DatePicker("发送时间", selection: $scheduleDate, in: Date().addingTimeInterval(60)...Date().addingTimeInterval(30 * 86400))
+                                .datePickerStyle(.compact)
+                            HStack(spacing: 6) {
+                                ForEach([("5分钟", 300.0), ("15分钟", 900.0), ("1小时", 3600.0)], id: \.0) { label, sec in
+                                    Button(label) {
+                                        scheduleDate = Date().addingTimeInterval(sec)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                            let pendingList = fleet.scheduledByConv[conversation.id] ?? []
+                            if !pendingList.isEmpty {
+                                Divider()
+                                Text("待发送（\(pendingList.count)）").font(.caption).foregroundStyle(.secondary)
+                                ForEach(pendingList) { item in
+                                    HStack {
+                                        Text(item.text).font(.caption).lineLimit(1)
+                                        Spacer()
+                                        Button("取消", role: .destructive) {
+                                            Task { await fleet.cancelScheduledMessage(conv: conversation, scheduledId: item.id) }
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                            HStack {
+                                Spacer()
+                                Button("取消") { showSchedulePopover = false }
+                                Button("排程发送") {
+                                    let text = (fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !text.isEmpty else { return }
+                                    Task {
+                                        do {
+                                            try await fleet.scheduleMessage(conv: conversation, text: text, at: scheduleDate)
+                                            fleet.draftTextByConv[conversation.id] = ""
+                                            showSchedulePopover = false
+                                        } catch {
+                                            fleet.lastActionError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled((fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: 300)
+                    }
 
                     Spacer()
 
@@ -1073,6 +1175,42 @@ private struct MessageBubbleView: View {
                         }
                         .buttonStyle(.plain)
                         .help("基于此消息快速提问")
+
+                        if message.role == .user,
+                           let conv = fleet.conversations.first(where: { $0.serverProfileId == serverProfileId && $0.key == message.convKey }) {
+                            Button {
+                                Task { await fleet.rewindMessage(conv: conv, message: message) }
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("回退到此消息并重新编辑")
+                        }
+                    }
+                } else if message.role == .user,
+                          let conv = fleet.conversations.first(where: { $0.serverProfileId == serverProfileId && $0.key == message.convKey }) {
+                    HStack {
+                        Spacer(minLength: 8)
+                        Button {
+                            fleet.quoteByConv["\(serverProfileId)::\(message.convKey)"] = message
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("引用此消息")
+                        Button {
+                            Task { await fleet.rewindMessage(conv: conv, message: message) }
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("回退到此消息并重新编辑")
                     }
                 }
             }

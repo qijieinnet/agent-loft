@@ -1,7 +1,8 @@
+import AppKit
 import LoftKit
 import SwiftUI
 
-/// Native server management workbench: Bots Editor, Skills, MCP Servers, and Remote Server System/Upgrade.
+/// Native server management workbench: Bots Editor, Skills, MCP Servers, Users/Password, Weixin/Feishu Channels, and System/Upgrade.
 struct AdminCenterSheet: View {
     let serverProfileId: String
     @Bindable var fleet: FleetStore
@@ -9,9 +10,11 @@ struct AdminCenterSheet: View {
 
     enum Tab: String, CaseIterable {
         case bots = "Bots"
-        case skills = "Skills 技能"
-        case mcp = "MCP 服务"
-        case system = "服务端与升级"
+        case skills = "Skills"
+        case mcp = "MCP"
+        case users = "用户"
+        case channels = "微信/飞书"
+        case system = "服务端"
     }
 
     @ViewState private var tab: Tab = .bots
@@ -47,6 +50,23 @@ struct AdminCenterSheet: View {
     @ViewState private var versionInfo: ServerVersionInfoDTO? = nil
     @ViewState private var loadingSystem: Bool = false
 
+    // Users & password state
+    @ViewState private var users: [UserAccountDTO] = []
+    @ViewState private var currentUserId: String? = nil
+    @ViewState private var loadingUsers: Bool = false
+    @ViewState private var showAddUser: Bool = false
+    @ViewState private var newUserName: String = ""
+    @ViewState private var newUserPassword: String = ""
+    @ViewState private var newUserRole: String = "member"
+    @ViewState private var oldPassword: String = ""
+    @ViewState private var nextPassword: String = ""
+
+    // Weixin & Feishu bindings state
+    @ViewState private var feishuAccount: FeishuAccountResponse? = nil
+    @ViewState private var feishuCode: FeishuLinkCodeResponse? = nil
+    @ViewState private var weixinAccount: WeixinAccountResponse? = nil
+    @ViewState private var loadingChannels: Bool = false
+
     private var serverBots: [BotSummary] {
         fleet.botsByServer[serverProfileId] ?? []
     }
@@ -72,7 +92,7 @@ struct AdminCenterSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 380)
+                .frame(width: 440)
 
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -106,11 +126,15 @@ struct AdminCenterSheet: View {
                 skillsPane
             case .mcp:
                 mcpPane
+            case .users:
+                usersPane
+            case .channels:
+                channelsPane
             case .system:
                 systemPane
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(width: 820, height: 580)
         .task(id: tab) {
             errorBanner = nil
             statusBanner = nil
@@ -123,12 +147,19 @@ struct AdminCenterSheet: View {
                 await loadSkills()
             case .mcp:
                 await loadMcp()
+            case .users:
+                await loadUsers()
+            case .channels:
+                await loadChannelBindings()
             case .system:
                 await loadSystem(refreshVersion: false)
             }
         }
         .sheet(isPresented: $showAddMcp) {
             addMcpSheet
+        }
+        .sheet(isPresented: $showAddUser) {
+            addUserSheet
         }
     }
 
@@ -503,6 +534,277 @@ struct AdminCenterSheet: View {
             try await fleet.deleteMcpServer(serverProfileId: serverProfileId, mcpId: srv.id)
             mcpServers.removeAll { $0.id == srv.id }
             statusBanner = "已删除 MCP：\(srv.name)"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Users & Password Pane
+
+    private var usersPane: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("服务器账号与权限（\(users.count)）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("刷新") { Task { await loadUsers() } }
+                    .controlSize(.small)
+                Button("添加成员…") {
+                    newUserName = ""
+                    newUserPassword = ""
+                    newUserRole = "member"
+                    showAddUser = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(10)
+            Divider()
+
+            Form {
+                if loadingUsers && users.isEmpty {
+                    ProgressView("加载用户列表…").controlSize(.small)
+                } else if !users.isEmpty {
+                    Section("成员列表（管理员可见）") {
+                        ForEach(users) { user in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(user.name).font(.callout.weight(.semibold))
+                                        Text(user.role == "admin" ? "管理员" : "成员")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(user.role == "admin" ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.14)))
+                                        if user.id == currentUserId {
+                                            Text("当前账号").font(.caption2).foregroundStyle(.green)
+                                        }
+                                        if user.disabled == true {
+                                            Text("已停用").font(.caption2).foregroundStyle(.red)
+                                        }
+                                    }
+                                    Text("设备 \(user.devices ?? 0) · 飞书绑定 \(user.feishuLinks ?? 0)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if user.id != currentUserId {
+                                    Button(user.disabled == true ? "启用" : "停用") {
+                                        Task { await toggleUserDisabled(user) }
+                                    }
+                                    .controlSize(.small)
+                                    Button(role: .destructive) {
+                                        Task { await removeUser(user) }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("修改当前账号密码") {
+                    SecureField("当前密码", text: $oldPassword)
+                    SecureField("新密码", text: $nextPassword)
+                    Button("更新密码") {
+                        Task { await submitPasswordChange() }
+                    }
+                    .disabled(oldPassword.isEmpty || nextPassword.isEmpty)
+                }
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    private var addUserSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("添加服务器成员").font(.headline)
+            Form {
+                TextField("用户名", text: $newUserName)
+                SecureField("初始密码", text: $newUserPassword)
+                Picker("角色", selection: $newUserRole) {
+                    Text("成员").tag("member")
+                    Text("管理员").tag("admin")
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("取消") { showAddUser = false }
+                Button("创建") {
+                    Task {
+                        do {
+                            let created = try await fleet.createUser(
+                                serverProfileId: serverProfileId,
+                                name: newUserName.trimmingCharacters(in: .whitespacesAndNewlines),
+                                password: newUserPassword,
+                                role: newUserRole
+                            )
+                            users.append(created)
+                            showAddUser = false
+                            statusBanner = "已创建用户：\(created.name)"
+                        } catch {
+                            errorBanner = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newUserName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newUserPassword.isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 400, height: 260)
+    }
+
+    private func loadUsers() async {
+        loadingUsers = true
+        defer { loadingUsers = false }
+        do {
+            let resp = try await fleet.fetchUsers(serverProfileId: serverProfileId)
+            users = resp.users
+            currentUserId = resp.me
+        } catch {
+            // Non-admin accounts still have access to the password form below
+            users = []
+        }
+    }
+
+    private func toggleUserDisabled(_ user: UserAccountDTO) async {
+        do {
+            let updated = try await fleet.updateUser(serverProfileId: serverProfileId, userId: user.id, disabled: !(user.disabled ?? false))
+            if let idx = users.firstIndex(where: { $0.id == user.id }) { users[idx] = updated }
+            statusBanner = "\(user.name) 已\(updated.disabled == true ? "停用" : "启用")"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func removeUser(_ user: UserAccountDTO) async {
+        do {
+            try await fleet.deleteUser(serverProfileId: serverProfileId, userId: user.id)
+            users.removeAll { $0.id == user.id }
+            statusBanner = "已删除用户：\(user.name)"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func submitPasswordChange() async {
+        do {
+            try await fleet.changePassword(serverProfileId: serverProfileId, current: oldPassword, next: nextPassword)
+            oldPassword = ""
+            nextPassword = ""
+            statusBanner = "密码已更新（其他设备已自动下线）"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Weixin & Feishu Channel Bindings Pane
+
+    private var channelsPane: some View {
+        Form {
+            Section("微信 ClawBot 绑定") {
+                if let wx = weixinAccount {
+                    LabeledContent("连接状态", value: wx.linked ? "已连接（\(wx.wechatShort ?? "微信")）" : "未连接")
+                    if wx.linked {
+                        if let botName = wx.boundBotName, !botName.isEmpty {
+                            LabeledContent("当前绑定 Bot", value: botName)
+                        }
+                        if let st = wx.status?.state {
+                            LabeledContent("运行状态", value: st)
+                        }
+                        Button("解除微信绑定", role: .destructive) {
+                            Task { await unlinkWeixinNow() }
+                        }
+                    } else {
+                        Text("微信首次扫码绑定请在网页端扫码，原生端可实时查看状态与一键解绑。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if loadingChannels {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            Section("飞书账号绑定") {
+                if let fs = feishuAccount {
+                    if fs.links.isEmpty {
+                        Text("尚未绑定飞书账号").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(fs.links) { link in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(link.botName ?? link.botId).font(.callout.weight(.medium))
+                                    Text(link.openId).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("解绑", role: .destructive) {
+                                    Task { await unlinkFeishuNow(link) }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        Button("生成飞书 /bind 绑定码") {
+                            Task { await generateFeishuCode() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        if let code = feishuCode {
+                            Text("/bind \(code.code)")
+                                .font(.callout.monospaced().weight(.semibold))
+                                .textSelection(.enabled)
+                            Button("复制命令") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("/bind \(code.code)", forType: .string)
+                                statusBanner = "已复制飞书绑定命令"
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func loadChannelBindings() async {
+        loadingChannels = true
+        defer { loadingChannels = false }
+        async let wx = try? fleet.fetchWeixinAccount(serverProfileId: serverProfileId)
+        async let fs = try? fleet.fetchFeishuAccount(serverProfileId: serverProfileId)
+        weixinAccount = await wx
+        feishuAccount = await fs
+    }
+
+    private func generateFeishuCode() async {
+        do {
+            feishuCode = try await fleet.createFeishuLinkCode(serverProfileId: serverProfileId)
+            statusBanner = "已生成飞书绑定码，请在飞书私聊机器人发送 /bind 命令"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func unlinkFeishuNow(_ link: FeishuLinkDTO) async {
+        do {
+            feishuAccount = try await fleet.unlinkFeishu(serverProfileId: serverProfileId, botId: link.botId, openId: link.openId)
+            statusBanner = "已解除飞书绑定"
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func unlinkWeixinNow() async {
+        do {
+            weixinAccount = try await fleet.unlinkWeixin(serverProfileId: serverProfileId)
+            statusBanner = "已解除微信绑定"
         } catch {
             errorBanner = error.localizedDescription
         }
