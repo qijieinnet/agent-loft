@@ -113,6 +113,7 @@ enum NativeMarkdownParser {
 
 struct MarkdownBlocksView: View {
     let text: String
+    var onToAssistant: ((String, [String: String]) -> Void)? = nil
 
     var body: some View {
         let blocks = NativeMarkdownParser.parse(text)
@@ -145,7 +146,7 @@ struct MarkdownBlocksView: View {
 
                 case .code(_, let language, let code):
                     if language.lowercased() == "openui" {
-                        OpenUIRendererView(source: code)
+                        OpenUIRendererView(source: code, onToAssistant: onToAssistant)
                     } else {
                         CodeBlockCard(language: language, code: code)
                     }
@@ -215,7 +216,7 @@ private struct CodeBlockCard: View {
             Divider()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
+                Text(NativeSyntaxHighlighter.highlight(code: code, language: language))
                     .font(.system(size: 12, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(10)

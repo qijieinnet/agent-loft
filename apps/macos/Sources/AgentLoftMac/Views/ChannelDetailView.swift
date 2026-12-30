@@ -8,15 +8,24 @@ struct ChannelDetailView: View {
 
     @ViewState private var draftText: String = ""
     @ViewState private var mentionedBotIds: Set<String> = []
+    @ViewState private var quoteMessage: ChannelMessage? = nil
 
-    private var channelFullId: String { "\(serverProfileId)::ch::\(channel.id)" }
+    private var activeTopicId: String? {
+        fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
+    }
+
+    private var messageBucketKey: String {
+        fleet.channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channel.id, topicId: activeTopicId)
+    }
 
     var body: some View {
-        let messages = fleet.channelMessagesById[channelFullId] ?? []
+        let messages = fleet.channelMessagesById[messageBucketKey] ?? []
+        let hasMore = fleet.channelHasMoreById[messageBucketKey] ?? false
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
+        let schedule = fleet.channelScheduleById["\(serverProfileId)::ch::\(channel.id)"] ?? []
 
         VStack(spacing: 0) {
-            // Compact group header bar
+            // Header bar: title + live bot badges + stop
             HStack(spacing: 10) {
                 Text(channel.displayIcon).font(.title3)
                 Text(channel.displayTitle).font(.headline)
@@ -53,14 +62,69 @@ struct ChannelDetailView: View {
             .padding(.vertical, 10)
             .background(.bar)
 
+            // Multi-topic pill bar
+            if let topics = channel.topics, !topics.isEmpty {
+                Divider()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        TopicPill(title: "主话题", isReadOnly: false, unread: 0, selected: activeTopicId == nil) {
+                            Task { await fleet.selectChannelTopic(serverProfileId: serverProfileId, channelId: channel.id, topicId: nil) }
+                        }
+                        ForEach(topics) { topic in
+                            TopicPill(
+                                title: topic.title,
+                                isReadOnly: topic.isReadOnly,
+                                unread: topic.unreadCount ?? 0,
+                                selected: activeTopicId == topic.id
+                            ) {
+                                Task { await fleet.selectChannelTopic(serverProfileId: serverProfileId, channelId: channel.id, topicId: topic.id) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                }
+                .background(.bar.opacity(0.7))
+            }
+
             Divider()
 
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
+                        if hasMore {
+                            Button("加载更早消息") {
+                                Task {
+                                    await fleet.loadEarlierChannelMessages(
+                                        serverProfileId: serverProfileId,
+                                        channelId: channel.id,
+                                        topicId: activeTopicId
+                                    )
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
+                        }
+
                         ForEach(messages) { msg in
-                            ChannelMessageBubble(message: msg)
-                                .id(msg.id)
+                            ChannelMessageBubble(
+                                message: msg,
+                                onQuote: { quoteMessage = msg },
+                                onToAssistant: { prompt, payload in
+                                    let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+                                    Task {
+                                        await fleet.sendChannelMessage(
+                                            serverProfileId: serverProfileId,
+                                            channelId: channel.id,
+                                            text: prompt + extra,
+                                            topicId: activeTopicId,
+                                            targetBotIds: []
+                                        )
+                                    }
+                                }
+                            )
+                            .id(msg.id)
                         }
                     }
                     .padding(16)
@@ -74,11 +138,54 @@ struct ChannelDetailView: View {
                 }
             }
 
+            // Live task schedule strip
+            if !schedule.isEmpty {
+                Divider()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        ForEach(schedule) { item in
+                            HStack(spacing: 4) {
+                                Text(item.botName ?? item.botId ?? "Bot")
+                                    .font(.caption2.weight(.semibold))
+                                if let state = item.state {
+                                    Text(state).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                }
+                .background(Color.orange.opacity(0.05))
+            }
+
             InteractionCardsView(serverProfileId: serverProfileId, interactions: pending, fleet: fleet)
 
             Divider()
 
             VStack(spacing: 6) {
+                if let quote = quoteMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
+                        Text("引用 \(quote.authorName)：\(quote.text)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            quoteMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                }
+
                 if let bots = channel.bots, !bots.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -136,51 +243,122 @@ struct ChannelDetailView: View {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let targets = Array(mentionedBotIds)
+        let prefix = quoteMessage.map { "> \($0.authorName): \($0.text.prefix(80))\n\n" } ?? ""
         draftText = ""
         mentionedBotIds.removeAll()
+        quoteMessage = nil
         Task {
             await fleet.sendChannelMessage(
                 serverProfileId: serverProfileId,
                 channelId: channel.id,
-                text: trimmed,
+                text: prefix + trimmed,
+                topicId: activeTopicId,
                 targetBotIds: targets
             )
         }
     }
 }
 
-private struct ChannelMessageBubble: View {
-    let message: ChannelMessage
-
-    private var isUser: Bool { message.senderType == "user" }
+private struct TopicPill: View {
+    let title: String
+    let isReadOnly: Bool
+    let unread: Int
+    let selected: Bool
+    let action: () -> Void
 
     var body: some View {
-        HStack(alignment: .top) {
-            if isUser { Spacer(minLength: 48) }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(message.senderName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isUser ? Color.accentColor : .primary)
-                    if let model = message.model, !model.isEmpty {
-                        Text(model)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if isReadOnly {
+                    Image(systemName: "lock.fill").font(.system(size: 9))
+                }
+                Text(title).font(.caption.weight(selected ? .semibold : .regular))
+                if unread > 0 {
+                    Text("\(unread)")
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 5)
+                        .background(Capsule().fill(Color.accentColor))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ChannelMessageBubble: View {
+    let message: ChannelMessage
+    let onQuote: () -> Void
+    let onToAssistant: (String, [String: String]) -> Void
+
+    private var isUser: Bool { message.authorKind == "user" }
+    private var isSystem: Bool { message.authorKind == "system" }
+
+    var body: some View {
+        if isSystem {
+            Text(message.text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 2)
+        } else {
+            HStack(alignment: .top) {
+                if isUser { Spacer(minLength: 48) }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(message.authorName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isUser ? Color.accentColor : .primary)
+                        if let model = message.model, !model.isEmpty {
+                            Text(model)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        if message.isStreaming == true {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            onQuote()
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("引用此消息")
                     }
-                    if message.isStreaming == true {
-                        ProgressView()
-                            .controlSize(.mini)
+
+                    if let quote = message.quoteText, !quote.isEmpty {
+                        Text(quote)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                    }
+
+                    if !message.steps.isEmpty {
+                        CollapsibleStepsView(steps: message.steps.map(\.text))
+                    }
+
+                    MarkdownBlocksView(text: message.text, onToAssistant: onToAssistant)
+
+                    if let footer = message.footer, !footer.isEmpty {
+                        Text(footer).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                MarkdownBlocksView(text: message.text)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(isUser ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+                )
+                if !isUser { Spacer(minLength: 48) }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(isUser ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
-            )
-            if !isUser { Spacer(minLength: 48) }
         }
     }
 }

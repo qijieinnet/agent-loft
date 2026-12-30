@@ -166,6 +166,21 @@ struct MainShellView: View {
 
 private struct SidebarView: View {
     @Bindable var fleet: FleetStore
+    @ViewState private var renamingConv: ConversationSummary? = nil
+    @ViewState private var renameText: String = ""
+
+    private var groupedConversationsByDir: [(dirName: String, items: [ConversationSummary])] {
+        let grouped = Dictionary(grouping: fleet.filteredConversations) { conv -> String in
+            guard let cwd = conv.cwd, !cwd.isEmpty else { return "常规会话" }
+            let base = (cwd as NSString).lastPathComponent
+            return base.isEmpty ? cwd : base
+        }
+        return grouped
+            .map { (dirName: $0.key, items: $0.value) }
+            .sorted { lhs, rhs in
+                (lhs.items.first?.updatedAt ?? 0) > (rhs.items.first?.updatedAt ?? 0)
+            }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -216,33 +231,58 @@ private struct SidebarView: View {
                 if !fleet.filteredBots.isEmpty {
                     Section("Bots") {
                         ForEach(fleet.filteredBots, id: \.bot.id) { item in
-                            Button {
-                                if let key = item.bot.primaryConvKey {
-                                    Task { await fleet.openConversation(serverProfileId: item.serverProfileId, convKey: key) }
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(item.bot.displayEmoji).font(.callout)
-                                    Text(item.bot.name)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if item.bot.busy == true {
-                                        ProgressView().controlSize(.mini)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Button {
+                                    if let key = item.bot.primaryConvKey {
+                                        Task { await fleet.openConversation(serverProfileId: item.serverProfileId, convKey: key) }
                                     }
-                                    if let pending = item.bot.pending, pending > 0 {
-                                        Text("\(pending)")
-                                            .font(.caption2.monospacedDigit().weight(.semibold))
-                                            .padding(.horizontal, 6)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(item.bot.displayEmoji).font(.callout)
+                                        Text(item.bot.name)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if item.bot.busy == true {
+                                            ProgressView().controlSize(.mini)
+                                        }
+                                        if let pending = item.bot.pending, pending > 0 {
+                                            Text("\(pending)")
+                                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.orange))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if let threads = item.bot.threads, threads.count > 1 {
+                                    ForEach(threads.prefix(4)) { thread in
+                                        Button {
+                                            Task { await fleet.openConversation(serverProfileId: item.serverProfileId, convKey: thread.key) }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Circle()
+                                                    .fill(thread.busy == true ? Color.orange : (thread.unread == true ? Color.accentColor : Color.secondary.opacity(0.35)))
+                                                    .frame(width: 5, height: 5)
+                                                Text(thread.title?.isEmpty == false ? thread.title! : thread.key)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                            }
+                                            .padding(.leading, 22)
                                             .padding(.vertical, 1)
-                                            .background(Capsule().fill(Color.orange))
-                                            .foregroundStyle(.white)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
                                 }
-                                .padding(.vertical, 2)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -279,24 +319,66 @@ private struct SidebarView: View {
                     }
                 }
 
-                Section("会话") {
-                    ForEach(fleet.filteredConversations) { conv in
-                        let selected = fleet.activeTab == .conversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
-                        Button {
-                            Task { await fleet.openConversation(serverProfileId: conv.serverProfileId, convKey: conv.key) }
-                        } label: {
-                            ConversationRow(
-                                conv: conv,
-                                serverName: fleet.profiles.first(where: { $0.id == conv.serverProfileId })?.name,
-                                selected: selected
-                            )
-                            .contentShape(Rectangle())
+                ForEach(groupedConversationsByDir, id: \.dirName) { group in
+                    Section(group.dirName) {
+                        ForEach(group.items) { conv in
+                            let selected = fleet.activeTab == .conversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
+                            Button {
+                                Task { await fleet.openConversation(serverProfileId: conv.serverProfileId, convKey: conv.key) }
+                            } label: {
+                                ConversationRow(
+                                    conv: conv,
+                                    serverName: fleet.profiles.first(where: { $0.id == conv.serverProfileId })?.name,
+                                    selected: selected
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("重命名…") {
+                                    renamingConv = conv
+                                    renameText = conv.title
+                                }
+                                Button("分叉为新会话") {
+                                    Task { await fleet.forkConversation(conv) }
+                                }
+                                if let cwd = conv.cwd, !cwd.isEmpty {
+                                    Button("复制项目路径") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(cwd, forType: .string)
+                                    }
+                                }
+                                if conv.busy {
+                                    Button("停止执行") {
+                                        Task { await fleet.stopConversation(conv) }
+                                    }
+                                }
+                                Divider()
+                                Button("删除会话", role: .destructive) {
+                                    Task { await fleet.deleteConversation(conv) }
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
             .listStyle(.sidebar)
+            .alert("重命名会话", isPresented: Binding(
+                get: { renamingConv != nil },
+                set: { if !$0 { renamingConv = nil } }
+            )) {
+                TextField("会话标题", text: $renameText)
+                Button("取消", role: .cancel) { renamingConv = nil }
+                Button("保存") {
+                    if let target = renamingConv {
+                        let newTitle = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !newTitle.isEmpty {
+                            Task { await fleet.renameConversation(target, title: newTitle) }
+                        }
+                    }
+                    renamingConv = nil
+                }
+            }
         }
     }
 
@@ -441,6 +523,27 @@ private struct ConversationDetailView: View {
     let conversation: ConversationSummary
     @ViewState private var showModelPopover = false
     @ViewState private var showFileImporter = false
+    @ViewState private var isDropTargeted = false
+
+    private static let builtinSlashCommands: [CustomSlashCommand] = [
+        CustomSlashCommand(name: "new", description: "开启新会话"),
+        CustomSlashCommand(name: "compact", description: "压缩上下文"),
+        CustomSlashCommand(name: "status", description: "查看会话状态"),
+        CustomSlashCommand(name: "fork", description: "分叉当前会话"),
+        CustomSlashCommand(name: "stop", description: "停止当前回复")
+    ]
+
+    private var matchingSlashCommands: [CustomSlashCommand] {
+        let text = fleet.composerText
+        guard text.hasPrefix("/"), !text.contains("\n") else { return [] }
+        let query = String(text.dropFirst()).lowercased()
+        var pool = Self.builtinSlashCommands
+        if let botId = conversation.botId,
+           let custom = fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })?.commands {
+            pool = custom + pool
+        }
+        return pool.filter { query.isEmpty || $0.name.lowercased().hasPrefix(query) }
+    }
 
     var body: some View {
         let pending = fleet.pendingInteractionsForConversation(serverProfileId: conversation.serverProfileId, convKey: conversation.key)
@@ -516,6 +619,45 @@ private struct ConversationDetailView: View {
                     }
                 }
 
+                if let quote = fleet.quoteMessageForActiveConv {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
+                        Text("引用：\(quote.text)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        Button {
+                            fleet.quoteMessageForActiveConv = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                }
+
+                if !matchingSlashCommands.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(matchingSlashCommands) { cmd in
+                                Button {
+                                    fleet.composerText = "/\(cmd.name) "
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text("/\(cmd.name)").font(.caption.monospaced().weight(.semibold))
+                                        if let desc = cmd.description, !desc.isEmpty {
+                                            Text(desc).font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.12)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+
                 // Engine / Model quick bar + attach + stop
                 HStack(spacing: 8) {
                     Button {
@@ -547,7 +689,16 @@ private struct ConversationDetailView: View {
                             .font(.callout)
                     }
                     .buttonStyle(.plain)
-                    .help("添加附件或图片")
+                    .help("添加附件或图片（支持直接拖入窗口）")
+
+                    Button {
+                        Task { _ = await fleet.pasteClipboardImage(for: conversation) }
+                    } label: {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.plain)
+                    .help("粘贴剪贴板截图为附件")
 
                     Spacer()
 
@@ -599,6 +750,23 @@ private struct ConversationDetailView: View {
             if case .success(let urls) = result {
                 Task { await fleet.stageFileURLs(urls, for: conversation) }
             }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                .padding(8)
+                .opacity(isDropTargeted ? 1 : 0)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            for provider in providers {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    Task { @MainActor in
+                        await fleet.stageFileURLs([url], for: conversation)
+                    }
+                }
+            }
+            return true
         }
     }
 }
@@ -667,9 +835,26 @@ private struct EngineModelPopover: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 12)
             }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Text("思考").font(.caption).foregroundStyle(.secondary)
+                ForEach(["low", "medium", "high", "xhigh"], id: \.self) { level in
+                    let active = (modelsResp?.effort ?? conversation.effort) == level
+                    Button(level) {
+                        Task {
+                            await fleet.switchEngine(for: conversation, agent: conversation.agent, model: conversation.model, effort: level)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(active ? .accentColor : .secondary)
+                    .controlSize(.mini)
+                }
+            }
         }
         .padding(12)
-        .frame(width: 300)
+        .frame(width: 310)
     }
 }
 
@@ -687,7 +872,9 @@ private struct MessageBubbleView: View {
                 }
 
                 if !message.text.isEmpty {
-                    MarkdownBlocksView(text: message.text)
+                    MarkdownBlocksView(text: message.text) { prompt, payload in
+                        Task { await fleet.sendOpenUIAssistantPrompt(prompt: prompt, payload: payload) }
+                    }
                 } else if message.isStreaming {
                     ProgressView().controlSize(.small)
                 }
@@ -709,9 +896,21 @@ private struct MessageBubbleView: View {
                 }
 
                 if let footer = message.footer, !footer.isEmpty {
-                    Text(footer)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(footer)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button {
+                            fleet.quoteMessageForActiveConv = message
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("引用此消息")
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -731,6 +930,7 @@ private struct RemoteImageThumb: View {
     let name: String
     @Bindable var fleet: FleetStore
     @ViewState private var image: NSImage? = nil
+    @ViewState private var showLightbox = false
 
     var body: some View {
         Group {
@@ -740,6 +940,27 @@ private struct RemoteImageThumb: View {
                     .scaledToFit()
                     .frame(maxWidth: 260, maxHeight: 180)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onTapGesture { showLightbox = true }
+                    .help("点击查看大图")
+                    .sheet(isPresented: $showLightbox) {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Text(name).font(.headline)
+                                Spacer()
+                                Button("关闭") { showLightbox = false }
+                                    .keyboardShortcut(.cancelAction)
+                            }
+                            .padding(12)
+                            Divider()
+                            ScrollView([.horizontal, .vertical]) {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .padding(16)
+                            }
+                        }
+                        .frame(minWidth: 720, minHeight: 520)
+                    }
             } else {
                 Label(name, systemImage: "photo")
                     .font(.caption2)

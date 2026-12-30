@@ -251,6 +251,116 @@ struct OpenUIRendererView: View {
             )
             return AnyView(Toggle(label, isOn: binding).toggleStyle(.switch).controlSize(.small))
 
+        case "Checkbox":
+            let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "check"
+            let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
+            let stateKey = (args.count > 2) ? stateKeyOf(args[2], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let binding = Binding<Bool>(
+                get: { reactiveState[stateKey]?.boolValue ?? false },
+                set: { reactiveState[stateKey] = .bool($0) }
+            )
+            return AnyView(Toggle(label, isOn: binding).toggleStyle(.checkbox).controlSize(.small))
+
+        case "Input":
+            let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "input"
+            let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
+            let placeholder = args.count > 2 ? (eval(args[2], in: doc).stringValue ?? "") : ""
+            let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let binding = Binding<String>(
+                get: { reactiveState[stateKey]?.stringValue ?? "" },
+                set: { reactiveState[stateKey] = .string($0) }
+            )
+            return AnyView(
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                    TextField(placeholder, text: binding)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+            )
+
+        case "TextArea":
+            let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "textarea"
+            let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
+            let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let binding = Binding<String>(
+                get: { reactiveState[stateKey]?.stringValue ?? "" },
+                set: { reactiveState[stateKey] = .string($0) }
+            )
+            return AnyView(
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: binding)
+                        .font(.callout)
+                        .frame(minHeight: 68)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.14)))
+                }
+            )
+
+        case "Select", "RadioGroup":
+            let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "select"
+            let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
+            let options = (args.count > 2 ? (eval(args[2], in: doc).arrayValue ?? []) : []).compactMap { eval($0, in: doc).stringValue }
+            let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let fallback = options.first ?? ""
+            let binding = Binding<String>(
+                get: { reactiveState[stateKey]?.stringValue ?? fallback },
+                set: { reactiveState[stateKey] = .string($0) }
+            )
+            return AnyView(
+                HStack {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker(label, selection: binding) {
+                        ForEach(options, id: \.self) { opt in
+                            Text(opt).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+            )
+
+        case "Slider":
+            let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "slider"
+            let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
+            let minVal = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 0) : 0
+            let maxVal = args.count > 3 ? (eval(args[3], in: doc).doubleValue ?? 100) : 100
+            let stateKey = (args.count > 5) ? stateKeyOf(args[5], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let binding = Binding<Double>(
+                get: { reactiveState[stateKey]?.doubleValue ?? minVal },
+                set: { reactiveState[stateKey] = .number($0) }
+            )
+            return AnyView(
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(label).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int(binding.wrappedValue))").font(.caption.monospacedDigit())
+                    }
+                    Slider(value: binding, in: minVal...max(minVal + 1, maxVal))
+                }
+            )
+
+        case "Form":
+            let children = args.count > 1 ? (eval(args[1], in: doc).arrayValue ?? []) : []
+            let submitLabel = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
+            let actionExpr = args.count > 3 ? doc.resolve(args[3]) : .null
+            return AnyView(
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc)
+                    }
+                    if let submitLabel, !submitLabel.isEmpty {
+                        Button(submitLabel) {
+                            executeAction(actionExpr, in: doc)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            )
+
         case "ButtonRow":
             let buttons = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
             return AnyView(

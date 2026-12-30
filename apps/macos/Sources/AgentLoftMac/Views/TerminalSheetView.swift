@@ -9,7 +9,7 @@ struct TerminalSheetView: View {
 
     @ViewState private var terminals: [TerminalInfo] = []
     @ViewState private var activeTerminalId: String? = nil
-    @ViewState private var outputBuffer: String = ""
+    @ViewState private var rawOutputBuffer: String = ""
     @ViewState private var commandInput: String = ""
     @ViewState private var statusText: String = "未连接"
     @ViewState private var terminalClient: LoftTerminalClient? = nil
@@ -62,23 +62,22 @@ struct TerminalSheetView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(outputBuffer.isEmpty ? "等待终端输出…" : outputBuffer)
+                    Text(rawOutputBuffer.isEmpty ? AttributedString("等待终端输出…") : ANSIRenderer.render(rawOutputBuffer))
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.green)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
                         .textSelection(.enabled)
                         .id("term-bottom")
                 }
-                .background(Color.black.opacity(0.88))
-                .onChange(of: outputBuffer.count) { _, _ in
+                .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+                .onChange(of: rawOutputBuffer.count) { _, _ in
                     proxy.scrollTo("term-bottom", anchor: .bottom)
                 }
             }
 
             Divider()
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 TextField("输入命令回车执行…", text: $commandInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: .monospaced))
@@ -90,14 +89,18 @@ struct TerminalSheetView: View {
                         Task { await terminalClient?.sendInput(cmd + "\n") }
                     }
 
-                Button("Ctrl+C") {
-                    Task { await terminalClient?.sendInput("\u{03}") }
-                }
-                .controlSize(.small)
+                Button("Tab") { Task { await terminalClient?.sendInput("\t") } }.controlSize(.small)
+                Button("↑") { Task { await terminalClient?.sendInput("\u{1B}[A") } }.controlSize(.small)
+                Button("↓") { Task { await terminalClient?.sendInput("\u{1B}[B") } }.controlSize(.small)
+                Button("Ctrl+C") { Task { await terminalClient?.sendInput("\u{03}") } }.controlSize(.small)
+                Button("清屏") {
+                    rawOutputBuffer = ""
+                    Task { await terminalClient?.sendInput("\u{0C}") }
+                }.controlSize(.small)
             }
             .padding(10)
         }
-        .frame(minWidth: 720, minHeight: 460)
+        .frame(minWidth: 760, minHeight: 480)
         .task {
             await loadTerminals()
         }
@@ -134,7 +137,7 @@ struct TerminalSheetView: View {
         guard let client = fleet.makeTerminalClient(serverProfileId: serverProfileId) else { return }
         terminalClient = client
         activeTerminalId = id
-        outputBuffer = ""
+        rawOutputBuffer = ""
         statusText = "已连接 \(id)"
 
         let stream = await client.events()
@@ -149,12 +152,11 @@ struct TerminalSheetView: View {
             for await event in stream {
                 switch event {
                 case .snapshot(let text, let reset, _):
-                    let clean = stripANSI(text)
-                    outputBuffer = reset ? clean : (outputBuffer + clean)
+                    rawOutputBuffer = reset ? text : (rawOutputBuffer + text)
                 case .output(let chunk):
-                    outputBuffer += stripANSI(chunk)
-                    if outputBuffer.count > 120_000 {
-                        outputBuffer = String(outputBuffer.suffix(100_000))
+                    rawOutputBuffer += chunk
+                    if rawOutputBuffer.count > 120_000 {
+                        rawOutputBuffer = String(rawOutputBuffer.suffix(100_000))
                     }
                 case .exited(let code, let reason):
                     statusText = "已退出 (\(code ?? 0)) \(reason ?? "")"
@@ -173,13 +175,65 @@ struct TerminalSheetView: View {
         if let next = activeTerminalId {
             await attachTo(next)
         } else {
-            outputBuffer = ""
+            rawOutputBuffer = ""
             statusText = "终端已关闭"
         }
     }
+}
 
-    private func stripANSI(_ raw: String) -> String {
-        raw.replacingOccurrences(of: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+/// Renders basic ANSI SGR 16-color + bold escape codes into a native AttributedString.
+private enum ANSIRenderer {
+    static func render(_ input: String) -> AttributedString {
+        // Strip OSC sequences (\e]...\a) and non-SGR CSI sequences cleanly while preserving SGR (\e[...m)
+        let cleaned = input
             .replacingOccurrences(of: #"\u{001B}\][^\u{0007}]*\u{0007}"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        var out = AttributedString()
+        var currentColor: Color = Color(white: 0.9)
+        var isBold = false
+
+        let parts = cleaned.split(separator: "\u{001B}", omittingEmptySubsequences: false)
+        for (idx, part) in parts.enumerated() {
+            var text = String(part)
+            if idx > 0 && text.hasPrefix("[") {
+                if let endIdx = text.firstIndex(where: { $0.isLetter }) {
+                    let cmd = text[endIdx]
+                    let paramStr = String(text[text.index(after: text.startIndex)..<endIdx])
+                    text = String(text[text.index(after: endIdx)...])
+                    if cmd == "m" {
+                        let codes = paramStr.split(separator: ";").compactMap { Int($0) }
+                        if codes.isEmpty {
+                            currentColor = Color(white: 0.9)
+                            isBold = false
+                        }
+                        for code in codes {
+                            switch code {
+                            case 0: currentColor = Color(white: 0.9); isBold = false
+                            case 1: isBold = true
+                            case 22: isBold = false
+                            case 30, 90: currentColor = Color(white: 0.55)
+                            case 31, 91: currentColor = Color(red: 1.0, green: 0.42, blue: 0.42)
+                            case 32, 92: currentColor = Color(red: 0.45, green: 0.9, blue: 0.55)
+                            case 33, 93: currentColor = Color(red: 0.98, green: 0.82, blue: 0.36)
+                            case 34, 94: currentColor = Color(red: 0.48, green: 0.72, blue: 1.0)
+                            case 35, 95: currentColor = Color(red: 0.84, green: 0.56, blue: 0.98)
+                            case 36, 96: currentColor = Color(red: 0.4, green: 0.88, blue: 0.92)
+                            case 37, 97, 39: currentColor = Color(white: 0.92)
+                            default: break
+                            }
+                        }
+                    }
+                }
+            }
+            if !text.isEmpty {
+                var attr = AttributedString(text)
+                attr.foregroundColor = currentColor
+                if isBold { attr.font = .system(size: 12, weight: .bold, design: .monospaced) }
+                out.append(attr)
+            }
+        }
+        return out
     }
 }

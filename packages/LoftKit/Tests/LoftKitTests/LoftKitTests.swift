@@ -177,6 +177,20 @@ func releaseUpdaterSemverComparison() {
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)
 }
 
+@Test("ChannelMessage decodes backend BotChannelMessage authorKind/authorName/steps")
+func channelMessageDecodesBackendWireFormat() throws {
+    let json = """
+    {"id":"cmsg_1","channelId":"ch_1","seq":5,"authorKind":"bot","authorId":"bot_1","authorName":"莫斯","text":"已完成","steps":[{"kind":"tool","text":"npm test"}],"attachments":[],"status":"completed","topicId":"read_1","quoteText":"原话","createdAt":1700000}
+    """
+    let msg = try JSONDecoder().decode(ChannelMessage.self, from: Data(json.utf8))
+    #expect(msg.authorKind == "bot")
+    #expect(msg.authorName == "莫斯")
+    #expect(msg.steps.count == 1)
+    #expect(msg.topicId == "read_1")
+    #expect(msg.quoteText == "原话")
+    #expect(msg.isStreaming == false)
+}
+
 @Test("Live M0 backend <-> LoftKit end-to-end handshake (when LOFT_LIVE_TEST_URL is set)")
 func liveM0IntegrationIfConfigured() async throws {
     let env = ProcessInfo.processInfo.environment

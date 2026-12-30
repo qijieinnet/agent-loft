@@ -15,6 +15,7 @@ public enum LoftWSEvent: Sendable {
     case channelMessage(channelId: String, message: ChannelMessage)
     case channelDelta(channelId: String, messageId: String, botId: String, delta: String)
     case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String)
+    case channelSchedule(channelId: String, items: [ChannelScheduleItem])
     case channelsChanged(channelId: String?)
     case botsChanged(botId: String?)
     case notice(title: String, body: String, convKey: String)
@@ -399,6 +400,17 @@ public actor LoftWebSocketClient {
                let kind = object["kind"] as? String,
                let text = object["text"] as? String {
                 continuation?.yield(.channelStep(channelId: channelId, messageId: messageId, botId: botId, kind: kind, text: text))
+            }
+
+        case "ch-schedule":
+            if let channelId = object["channelId"] as? String {
+                var items: [ChannelScheduleItem] = []
+                if let raw = object["schedule"],
+                   let sData = try? JSONSerialization.data(withJSONObject: raw),
+                   let decoded = try? decoder.decode([ChannelScheduleItem].self, from: sData) {
+                    items = decoded
+                }
+                continuation?.yield(.channelSchedule(channelId: channelId, items: items))
             }
 
         case "channels":

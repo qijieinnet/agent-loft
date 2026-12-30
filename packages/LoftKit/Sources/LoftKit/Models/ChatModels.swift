@@ -201,6 +201,19 @@ public struct BotExpertBadge: Codable, Sendable, Hashable {
     public let color: String?
 }
 
+public struct CustomSlashCommand: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let description: String?
+    public let prompt: String?
+
+    public init(name: String, description: String? = nil, prompt: String? = nil) {
+        self.name = name
+        self.description = description
+        self.prompt = prompt
+    }
+}
+
 public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
@@ -213,6 +226,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let busy: Bool?
     public let pending: Int?
     public let threads: [BotThreadSummary]?
+    public let commands: [CustomSlashCommand]?
 
     public var primaryConvKey: String? {
         defaultConvKey ?? mainConvKey ?? dmConvKey ?? threads?.first?.key
@@ -221,6 +235,54 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public var displayEmoji: String {
         if let icon = expert?.icon, !icon.isEmpty { return icon }
         return "🤖"
+    }
+}
+
+public struct ChannelTopicItem: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let mode: String?
+    public let readOnly: Bool?
+    public let busy: Bool?
+    public let unreadCount: Int?
+    public let pendingCount: Int?
+
+    public var isReadOnly: Bool {
+        readOnly == true || id.hasPrefix("read_") || id.hasPrefix("ask_")
+    }
+}
+
+public struct ChannelScheduleItem: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { taskId ?? "\(botId ?? "")-\(state ?? "")" }
+    public let taskId: String?
+    public let botId: String?
+    public let botName: String?
+    public let state: String?
+    public let topicId: String?
+    public let label: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, taskId, botId, botName, name, state, status, topicId, label
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? c.decodeIfPresent(String.self, forKey: .id)
+        self.botId = try c.decodeIfPresent(String.self, forKey: .botId)
+        self.botName = try c.decodeIfPresent(String.self, forKey: .botName) ?? c.decodeIfPresent(String.self, forKey: .name)
+        self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? c.decodeIfPresent(String.self, forKey: .status)
+        self.topicId = try c.decodeIfPresent(String.self, forKey: .topicId)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(taskId, forKey: .taskId)
+        try c.encodeIfPresent(botId, forKey: .botId)
+        try c.encodeIfPresent(botName, forKey: .botName)
+        try c.encodeIfPresent(state, forKey: .state)
+        try c.encodeIfPresent(topicId, forKey: .topicId)
+        try c.encodeIfPresent(label, forKey: .label)
     }
 }
 
@@ -244,6 +306,8 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let unreadCount: Int?
     public let pendingCount: Int?
     public let bots: [ChannelBotItem]?
+    public let topics: [ChannelTopicItem]?
+    public let commands: [CustomSlashCommand]?
 
     public var displayTitle: String {
         if let title, !title.isEmpty { return title }
@@ -256,31 +320,58 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct ChannelMessageStep: Codable, Sendable, Hashable {
+    public let kind: String
+    public let text: String
+
+    public init(kind: String, text: String) {
+        self.kind = kind
+        self.text = text
+    }
+}
+
 public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let channelId: String
     public let seq: Int64
-    public let senderType: String // "user" | "bot" | "system"
-    public let senderId: String
-    public let senderName: String
+    public let authorKind: String // "user" | "bot" | "system" | "task"
+    public let authorId: String
+    public let authorName: String
     public var text: String
+    public var steps: [ChannelMessageStep]
+    public var attachments: [AttachmentInfo]
     public let status: String?
     public let topicId: String?
+    public let replyToId: String?
+    public let quoteText: String?
+    public let footer: String?
     public let engine: String?
     public let model: String?
     public let createdAt: Int64
     public var isStreaming: Bool?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, channelId, seq
+        case authorKind, authorId, authorName
+        case senderType, senderId, senderName
+        case text, steps, attachments, status, topicId, replyToId, quoteText, footer, engine, model, createdAt, isStreaming
+    }
+
     public init(
         id: String,
         channelId: String,
         seq: Int64,
-        senderType: String,
-        senderId: String,
-        senderName: String,
+        authorKind: String,
+        authorId: String,
+        authorName: String,
         text: String,
+        steps: [ChannelMessageStep] = [],
+        attachments: [AttachmentInfo] = [],
         status: String? = nil,
         topicId: String? = nil,
+        replyToId: String? = nil,
+        quoteText: String? = nil,
+        footer: String? = nil,
         engine: String? = nil,
         model: String? = nil,
         createdAt: Int64,
@@ -289,17 +380,77 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         self.id = id
         self.channelId = channelId
         self.seq = seq
-        self.senderType = senderType
-        self.senderId = senderId
-        self.senderName = senderName
+        self.authorKind = authorKind
+        self.authorId = authorId
+        self.authorName = authorName
         self.text = text
+        self.steps = steps
+        self.attachments = attachments
         self.status = status
         self.topicId = topicId
+        self.replyToId = replyToId
+        self.quoteText = quoteText
+        self.footer = footer
         self.engine = engine
         self.model = model
         self.createdAt = createdAt
         self.isStreaming = isStreaming
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.channelId = try c.decodeIfPresent(String.self, forKey: .channelId) ?? ""
+        self.seq = try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
+        self.authorKind = try c.decodeIfPresent(String.self, forKey: .authorKind)
+            ?? c.decodeIfPresent(String.self, forKey: .senderType)
+            ?? "bot"
+        self.authorId = try c.decodeIfPresent(String.self, forKey: .authorId)
+            ?? c.decodeIfPresent(String.self, forKey: .senderId)
+            ?? ""
+        self.authorName = try c.decodeIfPresent(String.self, forKey: .authorName)
+            ?? c.decodeIfPresent(String.self, forKey: .senderName)
+            ?? "Bot"
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.steps = try c.decodeIfPresent([ChannelMessageStep].self, forKey: .steps) ?? []
+        self.attachments = try c.decodeIfPresent([AttachmentInfo].self, forKey: .attachments) ?? []
+        self.status = try c.decodeIfPresent(String.self, forKey: .status)
+        self.topicId = try c.decodeIfPresent(String.self, forKey: .topicId)
+        self.replyToId = try c.decodeIfPresent(String.self, forKey: .replyToId)
+        self.quoteText = try c.decodeIfPresent(String.self, forKey: .quoteText)
+        self.footer = try c.decodeIfPresent(String.self, forKey: .footer)
+        self.engine = try c.decodeIfPresent(String.self, forKey: .engine)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+        self.isStreaming = try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? (self.status == "streaming")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(channelId, forKey: .channelId)
+        try c.encode(seq, forKey: .seq)
+        try c.encode(authorKind, forKey: .authorKind)
+        try c.encode(authorId, forKey: .authorId)
+        try c.encode(authorName, forKey: .authorName)
+        try c.encode(text, forKey: .text)
+        try c.encode(steps, forKey: .steps)
+        try c.encode(attachments, forKey: .attachments)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(topicId, forKey: .topicId)
+        try c.encodeIfPresent(replyToId, forKey: .replyToId)
+        try c.encodeIfPresent(quoteText, forKey: .quoteText)
+        try c.encodeIfPresent(footer, forKey: .footer)
+        try c.encodeIfPresent(engine, forKey: .engine)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(isStreaming, forKey: .isStreaming)
+    }
+}
+
+public struct ChannelMessagesPageResponse: Codable, Sendable {
+    public let messages: [ChannelMessage]
+    public let hasMore: Bool
 }
 
 public struct ChannelDeltaResponse: Codable, Sendable {

@@ -44,10 +44,14 @@ final class FleetStore {
     var conversations: [ConversationSummary] = []
     var messagesByConv: [String: [ChatMessage]] = [:]
     var channelMessagesById: [String: [ChannelMessage]] = [:]
+    var channelTopicIdByKey: [String: String] = [:]
+    var channelHasMoreById: [String: Bool] = [:]
+    var channelScheduleById: [String: [ChannelScheduleItem]] = [:]
     var outboxByConv: [String: [OutboxEntry]] = [:]
     var liveStatusByConv: [String: String] = [:]
     var modelsByConv: [String: ConversationModelsResponse] = [:]
     var stagedUploadsByConv: [String: [StagedUpload]] = [:]
+    var quoteMessageForActiveConv: ChatMessage? = nil
 
     var selectedServerFilterId: String? = nil // nil = 全部融合视图
     var sidebarSearch: String = ""
@@ -243,17 +247,55 @@ final class FleetStore {
         await syncConversationDelta(serverProfileId: serverProfileId, convKey: convKey)
     }
 
+    func channelMessageBucketKey(serverProfileId: String, channelId: String, topicId: String?) -> String {
+        "\(serverProfileId)::ch::\(channelId)::\(topicId ?? "main")"
+    }
+
     func openChannel(serverProfileId: String, channelId: String) async {
         let tab = WorkspaceTab.channel(serverProfileId: serverProfileId, channelId: channelId)
         activeTab = tab
         if !openTabs.contains(tab) {
             openTabs.append(tab)
         }
+        let topicId = channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"]
         if let ws = wsClients[serverProfileId] {
             try? await ws.subscribeChannel(channelId: channelId)
-            await ws.sendPresence(visible: true, foreground: true, viewingKey: "channel/\(channelId)")
+            let viewing = topicId.map { "channel/\(channelId)/\($0)" } ?? "channel/\(channelId)"
+            await ws.sendPresence(visible: true, foreground: true, viewingKey: viewing)
         }
-        await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId)
+        await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        if let api = apiClients[serverProfileId] {
+            try? await api.markChannelRead(channelId: channelId, topicId: topicId)
+        }
+    }
+
+    func selectChannelTopic(serverProfileId: String, channelId: String, topicId: String?) async {
+        let key = "\(serverProfileId)::ch::\(channelId)"
+        if let topicId {
+            channelTopicIdByKey[key] = topicId
+        } else {
+            channelTopicIdByKey.removeValue(forKey: key)
+        }
+        await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        if let api = apiClients[serverProfileId] {
+            try? await api.markChannelRead(channelId: channelId, topicId: topicId)
+        }
+    }
+
+    func loadEarlierChannelMessages(serverProfileId: String, channelId: String, topicId: String?) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        let firstSeq = channelMessagesById[bucket]?.first?.seq
+        guard let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: firstSeq, limit: 50) else {
+            return
+        }
+        var existing = channelMessagesById[bucket] ?? []
+        let existingIds = Set(existing.map(\.id))
+        let older = page.messages.filter { !existingIds.contains($0.id) }
+        existing.insert(contentsOf: older, at: 0)
+        existing.sort { $0.seq < $1.seq }
+        channelMessagesById[bucket] = existing
+        channelHasMoreById[bucket] = page.hasMore
     }
 
     func closeTab(_ tab: WorkspaceTab) {
@@ -460,12 +502,16 @@ final class FleetStore {
     // MARK: - Messaging, Attachments, Engine Switch, Interactions
 
     func sendCurrentDraft() async {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTrimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let conv = activeConversation else { return }
         let staged = stagedUploadsByConv[conv.id] ?? []
-        guard !trimmed.isEmpty || !staged.isEmpty else { return }
+        guard !rawTrimmed.isEmpty || !staged.isEmpty else { return }
+
+        let quotePrefix = quoteMessageForActiveConv.map { "> \($0.text.prefix(120))\n\n" } ?? ""
+        let trimmed = quotePrefix + rawTrimmed
 
         composerText = ""
+        quoteMessageForActiveConv = nil
         stagedUploadsByConv[conv.id] = []
 
         if !staged.isEmpty, let ws = wsClients[conv.serverProfileId] {
@@ -524,6 +570,74 @@ final class FleetStore {
         stagedUploadsByConv[conv.id]?.removeAll { $0.id == id }
     }
 
+    func pasteClipboardImage(for conv: ConversationSummary) async -> Bool {
+        guard let api = apiClients[conv.serverProfileId] else { return false }
+        let pb = NSPasteboard.general
+        guard let img = NSImage(pasteboard: pb),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            return false
+        }
+        let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+        if let uploaded = try? await api.uploadConversationAttachment(
+            convKey: conv.key,
+            data: png,
+            filename: filename,
+            mimeType: "image/png"
+        ) {
+            stagedUploadsByConv[conv.id, default: []].append(
+                StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size)
+            )
+            return true
+        }
+        return false
+    }
+
+    func renameConversation(_ conv: ConversationSummary, title: String) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        try? await api.renameConversation(convKey: conv.key, title: title)
+        if let idx = conversations.firstIndex(where: { $0.id == conv.id }) {
+            conversations[idx].title = title
+        }
+    }
+
+    func deleteConversation(_ conv: ConversationSummary) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        try? await api.deleteConversation(convKey: conv.key)
+        conversations.removeAll { $0.id == conv.id }
+        let tab = WorkspaceTab.conversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
+        closeTab(tab)
+    }
+
+    func forkConversation(_ conv: ConversationSummary) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        guard let dto = try? await api.forkConversation(convKey: conv.key) else { return }
+        let summary = ConversationSummary(
+            serverProfileId: conv.serverProfileId,
+            key: dto.key,
+            title: dto.title ?? dto.key,
+            agent: dto.agent ?? conv.agent,
+            model: dto.model,
+            effort: dto.effort,
+            cwd: dto.cwd,
+            botId: dto.botId,
+            botRole: dto.botRole,
+            busy: dto.busy ?? false,
+            unreadCount: 0,
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            syncedSeq: 0
+        )
+        conversations.insert(summary, at: 0)
+        await openConversation(serverProfileId: conv.serverProfileId, convKey: summary.key)
+    }
+
+    func sendOpenUIAssistantPrompt(prompt: String, payload: [String: String]) async {
+        let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+        composerText = prompt + extra
+        await sendCurrentDraft()
+    }
+
     func fetchAttachmentImage(serverProfileId: String, path: String) async -> NSImage? {
         guard let api = apiClients[serverProfileId],
               let data = try? await api.downloadFileData(path: path) else {
@@ -555,13 +669,14 @@ final class FleetStore {
         try? await api.performConversationAction(convKey: conv.key, action: "stop")
     }
 
-    func sendChannelMessage(serverProfileId: String, channelId: String, text: String, targetBotIds: [String]) async {
+    func sendChannelMessage(serverProfileId: String, channelId: String, text: String, topicId: String? = nil, targetBotIds: [String]) async {
         guard let api = apiClients[serverProfileId] else { return }
         let clientMsgId = "chmsg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
         try? await api.sendChannelMessage(
             channelId: channelId,
             text: text,
             clientMsgId: clientMsgId,
+            topicId: topicId,
             targetBotIds: targetBotIds
         )
     }
@@ -988,19 +1103,20 @@ final class FleetStore {
                     self.pendingInteractionsByServer[profileId] = list.filter { $0.settled == nil }
 
                 case .channelMessage(let channelId, let msg):
-                    let fullChId = "\(profileId)::ch::\(channelId)"
-                    var list = self.channelMessagesById[fullChId] ?? []
+                    let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: msg.topicId)
+                    var list = self.channelMessagesById[bucket] ?? []
                     if let idx = list.firstIndex(where: { $0.id == msg.id }) {
                         list[idx] = msg
                     } else {
                         list.append(msg)
                         list.sort { $0.seq < $1.seq }
                     }
-                    self.channelMessagesById[fullChId] = list
+                    self.channelMessagesById[bucket] = list
 
                 case .channelDelta(let channelId, let messageId, let botId, let delta):
-                    let fullChId = "\(profileId)::ch::\(channelId)"
-                    var list = self.channelMessagesById[fullChId] ?? []
+                    let activeTopic = self.channelTopicIdByKey["\(profileId)::ch::\(channelId)"]
+                    let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: activeTopic)
+                    var list = self.channelMessagesById[bucket] ?? []
                     if let idx = list.firstIndex(where: { $0.id == messageId }) {
                         list[idx].text += delta
                         list[idx].isStreaming = true
@@ -1012,18 +1128,28 @@ final class FleetStore {
                             id: messageId,
                             channelId: channelId,
                             seq: (list.last?.seq ?? 0) + 1,
-                            senderType: "bot",
-                            senderId: botId,
-                            senderName: botName,
+                            authorKind: "bot",
+                            authorId: botId,
+                            authorName: botName,
                             text: delta,
+                            topicId: activeTopic,
                             createdAt: Int64(Date().timeIntervalSince1970 * 1000),
                             isStreaming: true
                         ))
                     }
-                    self.channelMessagesById[fullChId] = list
+                    self.channelMessagesById[bucket] = list
 
-                case .channelStep:
-                    break
+                case .channelStep(let channelId, let messageId, _, let kind, let text):
+                    let activeTopic = self.channelTopicIdByKey["\(profileId)::ch::\(channelId)"]
+                    let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: activeTopic)
+                    if var list = self.channelMessagesById[bucket],
+                       let idx = list.firstIndex(where: { $0.id == messageId }) {
+                        list[idx].steps.append(ChannelMessageStep(kind: kind, text: text))
+                        self.channelMessagesById[bucket] = list
+                    }
+
+                case .channelSchedule(let channelId, let items):
+                    self.channelScheduleById["\(profileId)::ch::\(channelId)"] = items
 
                 case .channelsChanged, .botsChanged:
                     await self.refreshBootstrap(for: profileId)
@@ -1084,12 +1210,19 @@ final class FleetStore {
         }
     }
 
-    private func syncChannelDelta(serverProfileId: String, channelId: String) async {
+    private func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil) async {
         guard let api = apiClients[serverProfileId] else { return }
-        let fullChId = "\(serverProfileId)::ch::\(channelId)"
-        let afterSeq = channelMessagesById[fullChId]?.last?.seq ?? 0
-        guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq) else { return }
-        var list = channelMessagesById[fullChId] ?? []
+        let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        let afterSeq = channelMessagesById[bucket]?.last?.seq ?? 0
+        if afterSeq == 0 {
+            if let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: nil, limit: 60) {
+                channelMessagesById[bucket] = page.messages.sorted { $0.seq < $1.seq }
+                channelHasMoreById[bucket] = page.hasMore
+                return
+            }
+        }
+        guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId) else { return }
+        var list = channelMessagesById[bucket] ?? []
         for msg in delta.messages {
             if let idx = list.firstIndex(where: { $0.id == msg.id }) {
                 list[idx] = msg
@@ -1098,7 +1231,7 @@ final class FleetStore {
             }
         }
         list.sort { $0.seq < $1.seq }
-        channelMessagesById[fullChId] = list
+        channelMessagesById[bucket] = list
     }
 
     private func flushOutbox(forServerProfileId profileId: String) async {

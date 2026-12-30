@@ -209,6 +209,46 @@ public actor LoftAPIClient {
         let _: EmptyResponse = try await sendJSON(path: "/api/channels/\(encoded)/stop", method: "POST", authenticated: true)
     }
 
+    public func fetchChannelMessagesPage(
+        channelId: String,
+        topicId: String? = nil,
+        beforeSeq: Int64? = nil,
+        limit: Int = 50
+    ) async throws -> ChannelMessagesPageResponse {
+        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let topicId, !topicId.isEmpty { query.append(URLQueryItem(name: "topicId", value: topicId)) }
+        if let beforeSeq, beforeSeq > 0 { query.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq))) }
+        return try await sendJSON(path: "/api/channels/\(encoded)/messages", query: query, method: "GET", authenticated: true)
+    }
+
+    public func markChannelRead(channelId: String, topicId: String? = nil) async throws {
+        struct Payload: Encodable { let topicId: String? }
+        struct EmptyResponse: Decodable {}
+        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
+        let _: EmptyResponse = try await sendJSON(path: "/api/channels/\(encoded)/read", method: "POST", body: Payload(topicId: topicId), authenticated: true)
+    }
+
+    public func renameConversation(convKey: String, title: String) async throws {
+        struct Payload: Encodable { let title: String }
+        struct EmptyResponse: Decodable {}
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        let _: EmptyResponse = try await sendJSON(path: "/api/conversations/\(encoded)", method: "PATCH", body: Payload(title: title), authenticated: true)
+    }
+
+    public func deleteConversation(convKey: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        let _: EmptyResponse = try await sendJSON(path: "/api/conversations/\(encoded)", method: "DELETE", authenticated: true)
+    }
+
+    public func forkConversation(convKey: String) async throws -> BootstrapConversationDTO {
+        struct Envelope: Decodable { let info: BootstrapConversationDTO }
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        let res: Envelope = try await sendJSON(path: "/api/conversations/\(encoded)/fork", method: "POST", body: [String: String](), authenticated: true)
+        return res.info
+    }
+
     public func fetchConversationModels(convKey: String) async throws -> ConversationModelsResponse {
         let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         return try await sendJSON(path: "/api/conversations/\(encoded)/models", method: "GET", authenticated: true)
