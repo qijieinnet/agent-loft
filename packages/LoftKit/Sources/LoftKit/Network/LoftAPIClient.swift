@@ -316,6 +316,82 @@ public actor LoftAPIClient {
         )
     }
 
+    // MARK: - Workspace, Git & Terminals
+
+    public func fetchWorkspaceTree(convKey: String, path subPath: String = "") async throws -> WorkspaceTreeResponse {
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        var query: [URLQueryItem] = []
+        if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
+        return try await sendJSON(path: "/api/conversations/\(encoded)/workspace-tree", query: query, method: "GET", authenticated: true)
+    }
+
+    public func fetchWorkspaceText(convKey: String, path filePath: String) async throws -> WorkspaceTextResponse {
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        return try await sendJSON(
+            path: "/api/conversations/\(encoded)/workspace-text",
+            query: [URLQueryItem(name: "path", value: filePath)],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func fetchGitStatus(convKey: String) async throws -> GitStatusResponse {
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        return try await sendJSON(path: "/api/conversations/\(encoded)/git-status", method: "GET", authenticated: true)
+    }
+
+    public func fetchGitDiff(convKey: String, path filePath: String, staged: Bool = false) async throws -> GitDiffResponse {
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        return try await sendJSON(
+            path: "/api/conversations/\(encoded)/git-diff",
+            query: [
+                URLQueryItem(name: "path", value: filePath),
+                URLQueryItem(name: "staged", value: staged ? "1" : "0")
+            ],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func gitStage(convKey: String, path filePath: String) async throws {
+        struct Payload: Encodable { let path: String }
+        struct EmptyResponse: Decodable {}
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        let _: EmptyResponse = try await sendJSON(
+            path: "/api/conversations/\(encoded)/git-stage",
+            method: "POST",
+            body: Payload(path: filePath),
+            authenticated: true
+        )
+    }
+
+    public func gitUnstage(convKey: String, path filePath: String) async throws {
+        struct Payload: Encodable { let path: String }
+        struct EmptyResponse: Decodable {}
+        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
+        let _: EmptyResponse = try await sendJSON(
+            path: "/api/conversations/\(encoded)/git-unstage",
+            method: "POST",
+            body: Payload(path: filePath),
+            authenticated: true
+        )
+    }
+
+    public func listTerminals() async throws -> TerminalsListResponse {
+        try await sendJSON(path: "/api/terminals", method: "GET", authenticated: true)
+    }
+
+    public func createTerminal(cwd: String? = nil, cols: Int = 100, rows: Int = 30) async throws -> TerminalInfo {
+        struct Payload: Encodable { let cwd: String?; let cols: Int; let rows: Int }
+        return try await sendJSON(path: "/api/terminals", method: "POST", body: Payload(cwd: cwd, cols: cols, rows: rows), authenticated: true)
+    }
+
+    public func killTerminal(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: EmptyResponse = try await sendJSON(path: "/api/terminals/\(encoded)", method: "DELETE", authenticated: true)
+    }
+
     // MARK: - Internal Request Pipeline
 
     private func refreshCredentials(using current: DeviceCredentials) async throws -> DeviceCredentials {

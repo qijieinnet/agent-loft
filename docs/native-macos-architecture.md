@@ -1,7 +1,7 @@
 # Agent Loft macOS 原生重写架构与协议规范（v1）
 
 > 状态：已拍板（2026-12-30）
-> 最低系统版本：**macOS 14.0 Sonoma**（Apple Silicon + Intel，Swift 6 / SwiftPM）
+> 最低系统版本：**macOS 14.0 Sonoma**（Apple Silicon `arm64` 专版，Swift 6 / SwiftPM）
 > 核心原则：**App 内零浏览器内核** · **复用并增强现有 Node.js/TS 后端** · **原生 OS 网络栈优先** · **离线优先与弱网可靠**
 
 ---

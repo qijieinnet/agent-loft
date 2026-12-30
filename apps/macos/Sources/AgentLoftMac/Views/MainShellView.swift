@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
+    @ViewState private var showTerminalSheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -29,8 +30,8 @@ struct MainShellView: View {
                 }
             }
             .inspector(isPresented: $fleet.inspectorVisible) {
-                RouteInspectorView(fleet: fleet)
-                    .inspectorColumnWidth(min: 250, ideal: 290, max: 360)
+                WorkspaceInspectorView(fleet: fleet)
+                    .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
             }
         }
         .toolbar {
@@ -48,6 +49,14 @@ struct MainShellView: View {
                 }
 
                 Button {
+                    showTerminalSheet = true
+                } label: {
+                    Label("终端", systemImage: "terminal")
+                }
+                .help("打开当前服务器的交互式原生终端")
+                .disabled(activeServerIdForTerminal == nil)
+
+                Button {
                     fleet.showAddServerSheet = true
                 } label: {
                     Label("添加服务器", systemImage: "plus.circle")
@@ -57,14 +66,23 @@ struct MainShellView: View {
                 Button {
                     fleet.inspectorVisible.toggle()
                 } label: {
-                    Label("网络诊断", systemImage: "network")
+                    Label("工作区", systemImage: "sidebar.right")
                 }
-                .help("查看多路径选路与延迟状态")
+                .help("展开文件、Git Diff 与网络路由面板")
             }
         }
         .sheet(isPresented: $fleet.showAddServerSheet) {
             AddServerSheet(fleet: fleet)
         }
+        .sheet(isPresented: $showTerminalSheet) {
+            if let srvId = activeServerIdForTerminal {
+                TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.cwd)
+            }
+        }
+    }
+
+    private var activeServerIdForTerminal: String? {
+        fleet.activeTab?.serverProfileId ?? fleet.selectedServerFilterId ?? fleet.profiles.first?.id
     }
 }
 
@@ -694,47 +712,5 @@ private struct EmptyCanvasView: View {
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct RouteInspectorView: View {
-    @Bindable var fleet: FleetStore
-
-    var body: some View {
-        List {
-            Section("本机网络") {
-                LabeledContent("状态", value: fleet.networkSnapshot.isSatisfied ? "在线" : "离线")
-                LabeledContent("接口", value: fleet.networkSnapshot.interfaceKind.rawValue)
-            }
-            Section("服务器路由") {
-                ForEach(fleet.profiles) { profile in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(profile.icon) \(profile.name)").fontWeight(.medium)
-                            Spacer()
-                            if let resolved = fleet.resolvedEndpoints[profile.id] {
-                                Text("\(resolved.endpoint.kind.displayLabel) \(resolved.latencyMs)ms")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                        if case .gatewayAuthRequired(let url) = fleet.statuses[profile.id] {
-                            Button("完成网关登录") {
-                                Task { await fleet.launchGatewayAuth(for: profile, url: url) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                        if let serverId = profile.serverId {
-                            Text(serverId)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        }
     }
 }

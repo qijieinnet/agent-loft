@@ -145,6 +145,30 @@ func interactionBatchabilityClassification() throws {
     #expect(highRisk.isBatchableApproval == false)
 }
 
+@Test("OpenUIParser parses forward references, reactive state, charts, and tables")
+func openUIParserHandlesFullDocument() throws {
+    let src = """
+    $dryRun = true
+    root = Stack([stats, chart, table])
+    stats = Grid([Metric("体积", "2.2 MB", "-99%", "success")], 2)
+    chart = Chart("pie", [{name: "占比", data: [{name: "A", value: 60}, {name: "B", value: 40}]}], "分布")
+    table = Table(["项", "状态"], [["M0", "完成"]])
+    """
+    let doc = try #require(OpenUIParser.parse(src))
+    #expect(doc.initialState["$dryRun"] == .bool(true))
+    guard case .component("Stack", let args) = doc.root,
+          let children = args.first?.arrayValue else {
+        Issue.record("Expected Stack root")
+        return
+    }
+    #expect(children.count == 3)
+    if case .component("Chart", let cArgs) = doc.resolve(children[1]) {
+        #expect(cArgs.first?.stringValue == "pie")
+    } else {
+        Issue.record("Expected forward-referenced Chart component")
+    }
+}
+
 @Test("Live M0 backend <-> LoftKit end-to-end handshake (when LOFT_LIVE_TEST_URL is set)")
 func liveM0IntegrationIfConfigured() async throws {
     let env = ProcessInfo.processInfo.environment

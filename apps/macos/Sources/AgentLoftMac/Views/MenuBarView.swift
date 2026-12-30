@@ -187,9 +187,9 @@ struct SettingsView: View {
             .tabItem { Label("设备", systemImage: "laptopcomputer") }
 
             VStack(spacing: 8) {
-                Label("纯原生 macOS 14+ 客户端（Universal）", systemImage: "macwindow")
+                Label("纯原生 macOS 14+ 客户端（Apple Silicon）", systemImage: "macwindow")
                     .font(.headline)
-                Text("零浏览器内核 · Apple Silicon + Intel 通用 · 原生 URLSession / NWPathMonitor / SQLite3")
+                Text("零浏览器内核 · Apple Silicon (arm64) 专版 · 原生 URLSession / NWPathMonitor / SQLite3 / Swift Charts")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

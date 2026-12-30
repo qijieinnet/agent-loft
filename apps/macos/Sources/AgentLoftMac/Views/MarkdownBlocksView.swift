@@ -144,7 +144,11 @@ struct MarkdownBlocksView: View {
                     Divider().padding(.vertical, 2)
 
                 case .code(_, let language, let code):
-                    CodeBlockCard(language: language, code: code)
+                    if language.lowercased() == "openui" {
+                        OpenUIRendererView(source: code)
+                    } else {
+                        CodeBlockCard(language: language, code: code)
+                    }
                 }
             }
         }

@@ -621,6 +621,61 @@ final class FleetStore {
         await refreshDevices(for: profileId)
     }
 
+    // MARK: - Workspace, Git & Terminals
+
+    func fetchWorkspaceTree(conv: ConversationSummary, path: String = "") async -> WorkspaceTreeResponse? {
+        guard let api = apiClients[conv.serverProfileId] else { return nil }
+        return try? await api.fetchWorkspaceTree(convKey: conv.key, path: path)
+    }
+
+    func fetchWorkspaceText(conv: ConversationSummary, path: String) async -> WorkspaceTextResponse? {
+        guard let api = apiClients[conv.serverProfileId] else { return nil }
+        return try? await api.fetchWorkspaceText(convKey: conv.key, path: path)
+    }
+
+    func fetchGitStatus(conv: ConversationSummary) async -> GitStatusResponse? {
+        guard let api = apiClients[conv.serverProfileId] else { return nil }
+        return try? await api.fetchGitStatus(convKey: conv.key)
+    }
+
+    func fetchGitDiff(conv: ConversationSummary, path: String, staged: Bool) async -> GitDiffResponse? {
+        guard let api = apiClients[conv.serverProfileId] else { return nil }
+        return try? await api.fetchGitDiff(convKey: conv.key, path: path, staged: staged)
+    }
+
+    func gitStage(conv: ConversationSummary, path: String) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        try? await api.gitStage(convKey: conv.key, path: path)
+    }
+
+    func gitUnstage(conv: ConversationSummary, path: String) async {
+        guard let api = apiClients[conv.serverProfileId] else { return }
+        try? await api.gitUnstage(convKey: conv.key, path: path)
+    }
+
+    func listTerminals(serverProfileId: String) async -> TerminalsListResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.listTerminals()
+    }
+
+    func createTerminal(serverProfileId: String, cwd: String?) async -> TerminalInfo? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.createTerminal(cwd: cwd)
+    }
+
+    func killTerminal(serverProfileId: String, id: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.killTerminal(id: id)
+    }
+
+    func makeTerminalClient(serverProfileId: String) -> LoftTerminalClient? {
+        guard let api = apiClients[serverProfileId],
+              let profile = profiles.first(where: { $0.id == serverProfileId }) else {
+            return nil
+        }
+        return LoftTerminalClient(apiClient: api, session: makeSession(for: profile))
+    }
+
     // MARK: - Background Watchers & WS Dispatch
 
     private func startNetworkWatcher() {

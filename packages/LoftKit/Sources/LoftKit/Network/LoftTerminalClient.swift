@@ -1,0 +1,128 @@
+import Foundation
+
+public enum TerminalStreamEvent: Sendable {
+    case snapshot(text: String, reset: Bool, total: Int)
+    case output(String)
+    case exited(code: Int?, reason: String?)
+    case disconnected(String)
+}
+
+/// Native `/ws/term` client over URLSessionWebSocketTask + Bearer authentication.
+public actor LoftTerminalClient {
+    private let apiClient: LoftAPIClient
+    private let session: URLSession
+    private var socketTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var continuation: AsyncStream<TerminalStreamEvent>.Continuation?
+
+    public init(apiClient: LoftAPIClient, session: URLSession = .shared) {
+        self.apiClient = apiClient
+        self.session = session
+    }
+
+    public func events() -> AsyncStream<TerminalStreamEvent> {
+        AsyncStream { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    public func attach(terminalId: String, since: Int = -1) async throws {
+        disconnect()
+        let baseURL = await apiClient.currentBaseURL()
+        let token = try await apiClient.validAccessToken()
+        let headers = await apiClient.currentGatewayHeaders()
+
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw LoftWSError.notConnected
+        }
+        components.scheme = (components.scheme == "https") ? "wss" : "ws"
+        components.path = "/ws/term"
+        components.queryItems = [
+            URLQueryItem(name: "id", value: terminalId),
+            URLQueryItem(name: "since", value: String(since))
+        ]
+        guard let wsURL = components.url else { throw LoftWSError.notConnected }
+
+        var request = URLRequest(url: wsURL, timeoutInterval: 15)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+
+        let task = session.webSocketTask(with: request)
+        self.socketTask = task
+        task.resume()
+
+        receiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    guard let self else { return }
+                    if case .string(let text) = message, let data = text.data(using: .utf8) {
+                        await self.handleFrame(data)
+                    }
+                } catch {
+                    await self?.continuation?.yield(.disconnected(error.localizedDescription))
+                    return
+                }
+            }
+        }
+
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !Task.isCancelled else { return }
+                await self.sendRaw(["t": "ping"])
+            }
+        }
+    }
+
+    public func sendInput(_ text: String) async {
+        await sendRaw(["t": "i", "d": text])
+    }
+
+    public func resize(cols: Int, rows: Int) async {
+        await sendRaw(["t": "r", "c": cols, "r": rows])
+    }
+
+    public func disconnect() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        socketTask?.cancel(with: .goingAway, reason: nil)
+        socketTask = nil
+    }
+
+    private func sendRaw(_ dict: [String: Any]) async {
+        guard let task = socketTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await task.send(.string(text))
+    }
+
+    private func handleFrame(_ data: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["t"] as? String else {
+            return
+        }
+        switch type {
+        case "a":
+            let reset = obj["reset"] as? Bool ?? false
+            let text = obj["d"] as? String ?? ""
+            let total = (obj["total"] as? NSNumber)?.intValue ?? text.count
+            continuation?.yield(.snapshot(text: text, reset: reset, total: total))
+        case "o":
+            if let text = obj["d"] as? String {
+                continuation?.yield(.output(text))
+            }
+        case "x":
+            let code = (obj["code"] as? NSNumber)?.intValue
+            let reason = obj["reason"] as? String
+            continuation?.yield(.exited(code: code, reason: reason))
+        default:
+            break
+        }
+    }
+}
