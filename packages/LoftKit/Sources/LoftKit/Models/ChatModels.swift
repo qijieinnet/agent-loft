@@ -530,16 +530,20 @@ public struct InteractionRecord: Codable, Sendable, Hashable, Identifiable {
 // MARK: - Quotas
 
 public struct QuotaWindowDTO: Codable, Sendable, Hashable, Identifiable {
-    public var id: String { label ?? name ?? UUID().uuidString }
+    public var id: String { label ?? short ?? name ?? UUID().uuidString }
     public let name: String?
     public let label: String?
+    public let short: String?
+    public let percent: Double?
     public let usedPercent: Double?
     public let remainingPercent: Double?
+    public let resetsAt: Int64?
     public let resetText: String?
 
     public var displayPercentUsed: Double {
-        if let usedPercent { return min(max(usedPercent, 0), 100) }
-        if let remainingPercent { return min(max(100 - remainingPercent, 0), 100) }
+        if let percent, percent.isFinite { return min(max(percent, 0), 100) }
+        if let usedPercent, usedPercent.isFinite { return min(max(usedPercent, 0), 100) }
+        if let remainingPercent, remainingPercent.isFinite { return min(max(100 - remainingPercent, 0), 100) }
         return 0
     }
 }
@@ -561,29 +565,59 @@ public struct QuotaResponse: Codable, Sendable {
 
 // MARK: - Outbox & Sync DTOs
 
+public enum OutboxKind: String, Codable, Sendable, Hashable {
+    case conv
+    case channel
+}
+
 public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
     public var id: String { clientMsgId }
     public let clientMsgId: String
+    public let kind: OutboxKind
     public let serverProfileId: String
+    /// Conversation key (for `.conv`) or channelId (for `.channel`)
     public let convKey: String
     public let text: String
+    public let topicId: String?
+    public let targetBotIds: [String]
+    public let uploadIds: [String]
+    public let replyToId: String?
+    public let quoteText: String?
     public let createdAt: Int64
     public var attempts: Int
     public var lastError: String?
 
+    /// Backend idempotency records live 24 hours; older entries require explicit confirmation before auto-retry.
+    public var isPastIdempotencyWindow: Bool {
+        let ageMs = Int64(Date().timeIntervalSince1970 * 1000) - createdAt
+        return ageMs > 23 * 60 * 60 * 1000
+    }
+
     public init(
         clientMsgId: String = "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())",
+        kind: OutboxKind = .conv,
         serverProfileId: String,
         convKey: String,
         text: String,
+        topicId: String? = nil,
+        targetBotIds: [String] = [],
+        uploadIds: [String] = [],
+        replyToId: String? = nil,
+        quoteText: String? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         attempts: Int = 0,
         lastError: String? = nil
     ) {
         self.clientMsgId = clientMsgId
+        self.kind = kind
         self.serverProfileId = serverProfileId
         self.convKey = convKey
         self.text = text
+        self.topicId = topicId
+        self.targetBotIds = targetBotIds
+        self.uploadIds = uploadIds
+        self.replyToId = replyToId
+        self.quoteText = quoteText
         self.createdAt = createdAt
         self.attempts = attempts
         self.lastError = lastError

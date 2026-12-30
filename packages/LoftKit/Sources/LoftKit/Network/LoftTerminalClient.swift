@@ -22,13 +22,14 @@ public actor LoftTerminalClient {
     }
 
     public func events() -> AsyncStream<TerminalStreamEvent> {
-        AsyncStream { continuation in
+        continuation?.finish()
+        return AsyncStream { continuation in
             self.continuation = continuation
         }
     }
 
     public func attach(terminalId: String, since: Int = -1) async throws {
-        disconnect()
+        tearDownSocketOnly()
         let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
         let headers = await apiClient.currentGatewayHeaders()
@@ -61,7 +62,7 @@ public actor LoftTerminalClient {
                         await self.handleFrame(data)
                     }
                 } catch {
-                    await self?.continuation?.yield(.disconnected(error.localizedDescription))
+                    await self?.handleDisconnect(for: task, reason: error.localizedDescription)
                     return
                 }
             }
@@ -85,12 +86,24 @@ public actor LoftTerminalClient {
     }
 
     public func disconnect() {
+        tearDownSocketOnly()
+        continuation?.finish()
+        continuation = nil
+    }
+
+    private func tearDownSocketOnly() {
         receiveTask?.cancel()
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
+    }
+
+    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String) {
+        guard socketTask === task else { return }
+        tearDownSocketOnly()
+        continuation?.yield(.disconnected(reason))
     }
 
     private func sendRaw(_ dict: [String: Any]) async {

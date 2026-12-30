@@ -2,20 +2,32 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Supports standard system CA validation plus TOFU (Trust On First Use) SHA-256 pinning
-/// for self-signed LAN / NAS HTTPS endpoints.
-public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+/// Strict TLS trust delegate with TOFU (Trust On First Use) SHA-256 certificate pinning
+/// and cross-origin redirect credential stripping.
+///
+/// Security guarantee: if a host has a pinned SHA-256 fingerprint, a mismatched certificate
+/// is STRICTLY REJECTED (never falls back to system default trust).
+public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var pinnedHostFingerprints: [String: String]
+    private var observedUntrustedFingerprints: [String: String] = [:]
 
     public init(pinnedHostFingerprints: [String: String] = [:]) {
-        self.pinnedHostFingerprints = pinnedHostFingerprints
+        var normalized: [String: String] = [:]
+        for (host, fp) in pinnedHostFingerprints {
+            normalized[host.lowercased()] = fp.lowercased()
+        }
+        self.pinnedHostFingerprints = normalized
     }
 
     public func updatePinnedFingerprint(_ sha256Hex: String, forHost host: String) {
         lock.withLock {
             pinnedHostFingerprints[host.lowercased()] = sha256Hex.lowercased()
         }
+    }
+
+    public func lastObservedFingerprint(forHost host: String) -> String? {
+        lock.withLock { observedUntrustedFingerprints[host.lowercased()] }
     }
 
     public static func leafCertificateSHA256(from serverTrust: SecTrust) -> String? {
@@ -40,14 +52,51 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, @unchecked S
         }
 
         let host = challenge.protectionSpace.host.lowercased()
+        let actual = Self.leafCertificateSHA256(from: serverTrust)
         let pinned = lock.withLock { pinnedHostFingerprints[host] }
-        if let pinned,
-           let actual = Self.leafCertificateSHA256(from: serverTrust),
-           actual == pinned {
-            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+
+        if let pinned {
+            if let actual, actual == pinned {
+                completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            } else {
+                if let actual {
+                    lock.withLock { observedUntrustedFingerprints[host] = actual }
+                }
+                // Strict pin violation: NEVER fall back to default CA validation.
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
             return
         }
 
+        if let actual {
+            lock.withLock { observedUntrustedFingerprints[host] = actual }
+        }
         completionHandler(.performDefaultHandling, nil)
+    }
+
+    /// Strips Authorization and Cloudflare Access headers if an HTTP redirect crosses origins.
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let oldURL = task.originalRequest?.url, let newURL = request.url else {
+            completionHandler(request)
+            return
+        }
+        let oldOrigin = ServerEndpoint.originString(for: oldURL)
+        let newOrigin = ServerEndpoint.originString(for: newURL)
+        if oldOrigin != newOrigin {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "CF-Access-Client-Id")
+            sanitized.setValue(nil, forHTTPHeaderField: "CF-Access-Client-Secret")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
     }
 }

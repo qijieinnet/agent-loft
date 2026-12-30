@@ -2,8 +2,9 @@ import Foundation
 
 public enum LoftWSEvent: Sendable {
     case connected(epoch: String, seq: Int64, version: String?)
-    case disconnected(reason: String, authRevoked: Bool)
+    case disconnected(reason: String, authRevoked: Bool, failedAccessToken: String?)
     case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool, pending: [InteractionRecord])
+    case hubSeq(convKey: String, seq: Int64)
     case streamDelta(convKey: String, text: String)
     case streamStep(convKey: String, kind: String, text: String)
     case streamStatus(convKey: String, text: String)
@@ -50,6 +51,7 @@ public actor LoftWebSocketClient {
     private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
     private var continuation: AsyncStream<LoftWSEvent>.Continuation?
     private var stopped = false
+    private var activeAccessToken: String?
     public private(set) var currentEpoch: String?
 
     public init(apiClient: LoftAPIClient, session: URLSession = .shared) {
@@ -58,7 +60,8 @@ public actor LoftWebSocketClient {
     }
 
     public func events() -> AsyncStream<LoftWSEvent> {
-        AsyncStream { continuation in
+        continuation?.finish()
+        return AsyncStream { continuation in
             self.continuation = continuation
         }
     }
@@ -70,6 +73,7 @@ public actor LoftWebSocketClient {
         let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
         let headers = await apiClient.currentGatewayHeaders()
+        self.activeAccessToken = token
 
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw LoftWSError.notConnected
@@ -97,6 +101,8 @@ public actor LoftWebSocketClient {
     public func disconnect() {
         stopped = true
         tearDownSocketOnly()
+        continuation?.finish()
+        continuation = nil
     }
 
     public func subscribe(convKey: String, since: Int64) async throws {
@@ -271,9 +277,10 @@ public actor LoftWebSocketClient {
 
     private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String, authRevoked: Bool) {
         guard socketTask === task else { return }
+        let usedToken = activeAccessToken
         tearDownSocketOnly()
         if !stopped {
-            continuation?.yield(.disconnected(reason: reason, authRevoked: authRevoked))
+            continuation?.yield(.disconnected(reason: reason, authRevoked: authRevoked, failedAccessToken: usedToken))
         }
     }
 
@@ -322,40 +329,27 @@ public actor LoftWebSocketClient {
                 pendingList = decoded
             }
             continuation?.yield(.replay(convKey: convKey, reset: reset, latestConvSeq: latestConvSeq, seq: seq, busy: busy, pending: pendingList))
+            if let events = object["events"] as? [[String: Any]] {
+                for env in events {
+                    if let evSeq = (env["seq"] as? NSNumber)?.int64Value {
+                        continuation?.yield(.hubSeq(convKey: convKey, seq: evSeq))
+                    }
+                    if let ev = env["ev"] as? [String: Any] {
+                        emitLiveEvent(convKey: convKey, ev: ev, rawData: data)
+                    }
+                }
+            }
 
         case "ev":
             guard let convKey = object["key"] as? String,
-                  let ev = object["ev"] as? [String: Any],
-                  let evType = ev["type"] as? String else {
+                  let ev = object["ev"] as? [String: Any] else {
                 continuation?.yield(.rawFrame(type: type, payload: data))
                 return
             }
-            switch evType {
-            case "delta":
-                if let delta = ev["text"] as? String {
-                    continuation?.yield(.streamDelta(convKey: convKey, text: delta))
-                }
-            case "step":
-                let kind = ev["kind"] as? String ?? "tool"
-                let text = ev["text"] as? String ?? ""
-                continuation?.yield(.streamStep(convKey: convKey, kind: kind, text: text))
-            case "status":
-                let text = ev["text"] as? String ?? ""
-                continuation?.yield(.streamStatus(convKey: convKey, text: text))
-            case "result":
-                let text = ev["text"] as? String ?? ""
-                let footer = ev["footer"] as? String
-                continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer))
-            case "error":
-                let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
-                continuation?.yield(.streamError(convKey: convKey, message: msg))
-            case "user":
-                if let text = ev["text"] as? String {
-                    continuation?.yield(.streamUser(convKey: convKey, text: text))
-                }
-            default:
-                continuation?.yield(.rawFrame(type: type, payload: data))
+            if let evSeq = (object["seq"] as? NSNumber)?.int64Value {
+                continuation?.yield(.hubSeq(convKey: convKey, seq: evSeq))
             }
+            emitLiveEvent(convKey: convKey, ev: ev, rawData: data)
 
         case "conv":
             if let info = object["info"] as? [String: Any],
@@ -437,6 +431,43 @@ public actor LoftWebSocketClient {
 
         default:
             continuation?.yield(.rawFrame(type: type, payload: data))
+        }
+    }
+
+    private func emitLiveEvent(convKey: String, ev: [String: Any], rawData: Data) {
+        guard let evType = ev["type"] as? String else {
+            continuation?.yield(.rawFrame(type: "ev", payload: rawData))
+            return
+        }
+        switch evType {
+        case "delta":
+            if let delta = ev["text"] as? String {
+                continuation?.yield(.streamDelta(convKey: convKey, text: delta))
+            }
+        case "text":
+            if let text = ev["text"] as? String, !text.isEmpty {
+                continuation?.yield(.streamDelta(convKey: convKey, text: text))
+            }
+        case "step":
+            let kind = ev["kind"] as? String ?? "tool"
+            let text = ev["text"] as? String ?? ""
+            continuation?.yield(.streamStep(convKey: convKey, kind: kind, text: text))
+        case "status":
+            let text = ev["text"] as? String ?? ""
+            continuation?.yield(.streamStatus(convKey: convKey, text: text))
+        case "result":
+            let text = ev["text"] as? String ?? ""
+            let footer = ev["footer"] as? String
+            continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer))
+        case "error":
+            let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
+            continuation?.yield(.streamError(convKey: convKey, message: msg))
+        case "user":
+            if let text = ev["text"] as? String {
+                continuation?.yield(.streamUser(convKey: convKey, text: text))
+            }
+        default:
+            continuation?.yield(.rawFrame(type: "ev:\(evType)", payload: rawData))
         }
     }
 

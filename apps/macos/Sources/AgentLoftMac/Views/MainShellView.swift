@@ -15,6 +15,23 @@ struct MainShellView: View {
                 .navigationSplitViewColumnWidth(min: 240, ideal: 274, max: 350)
         } detail: {
             VStack(spacing: 0) {
+                if let err = fleet.lastActionError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.caption)
+                        Text(err).font(.caption).lineLimit(2)
+                        Spacer()
+                        Button {
+                            fleet.lastActionError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.red.opacity(0.1))
+                    Divider()
+                }
                 if !fleet.openTabs.isEmpty {
                     SessionTabStrip(fleet: fleet)
                     Divider()
@@ -122,6 +139,7 @@ struct MainShellView: View {
                 .disabled(activeServerIdForTerminal == nil)
 
                 Button {
+                    fleet.editingServerProfile = nil
                     fleet.showAddServerSheet = true
                 } label: {
                     Label("添加服务器", systemImage: "plus.circle")
@@ -136,8 +154,10 @@ struct MainShellView: View {
                 .help("展开文件、Git Diff 与网络路由面板")
             }
         }
-        .sheet(isPresented: $fleet.showAddServerSheet) {
-            AddServerSheet(fleet: fleet)
+        .sheet(isPresented: $fleet.showAddServerSheet, onDismiss: {
+            fleet.editingServerProfile = nil
+        }) {
+            AddServerSheet(fleet: fleet, editingProfile: fleet.editingServerProfile)
         }
         .sheet(isPresented: $fleet.showNewConversationSheet) {
             NewConversationSheet(fleet: fleet)
@@ -533,8 +553,15 @@ private struct ConversationDetailView: View {
         CustomSlashCommand(name: "stop", description: "停止当前回复")
     ]
 
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { fleet.draftTextByConv[conversation.id] ?? "" },
+            set: { fleet.draftTextByConv[conversation.id] = $0 }
+        )
+    }
+
     private var matchingSlashCommands: [CustomSlashCommand] {
-        let text = fleet.composerText
+        let text = fleet.draftTextByConv[conversation.id] ?? ""
         guard text.hasPrefix("/"), !text.contains("\n") else { return [] }
         let query = String(text.dropFirst()).lowercased()
         var pool = Self.builtinSlashCommands
@@ -619,13 +646,13 @@ private struct ConversationDetailView: View {
                     }
                 }
 
-                if let quote = fleet.quoteMessageForActiveConv {
+                if let quote = fleet.quoteByConv[conversation.id] {
                     HStack(spacing: 6) {
                         Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
                         Text("引用：\(quote.text)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Button {
-                            fleet.quoteMessageForActiveConv = nil
+                            fleet.quoteByConv.removeValue(forKey: conversation.id)
                         } label: {
                             Image(systemName: "xmark.circle.fill").font(.caption2)
                         }
@@ -639,7 +666,7 @@ private struct ConversationDetailView: View {
                         HStack(spacing: 6) {
                             ForEach(matchingSlashCommands) { cmd in
                                 Button {
-                                    fleet.composerText = "/\(cmd.name) "
+                                    fleet.draftTextByConv[conversation.id] = "/\(cmd.name) "
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text("/\(cmd.name)").font(.caption.monospaced().weight(.semibold))
@@ -717,23 +744,23 @@ private struct ConversationDetailView: View {
                 .padding(.horizontal, 14)
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField("输入消息…", text: $fleet.composerText, axis: .vertical)
+                    TextField("输入消息…", text: draftBinding, axis: .vertical)
                         .lineLimit(1...6)
                         .textFieldStyle(.plain)
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
                         .onSubmit {
-                            Task { await fleet.sendCurrentDraft() }
+                            Task { await fleet.sendDraft(for: conversation) }
                         }
 
                     Button {
-                        Task { await fleet.sendCurrentDraft() }
+                        Task { await fleet.sendDraft(for: conversation) }
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
                     }
                     .buttonStyle(.plain)
-                    .disabled(fleet.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && staged.isEmpty)
+                    .disabled((fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && staged.isEmpty)
                     .keyboardShortcut(.return, modifiers: [.command])
                 }
                 .padding(.horizontal, 14)
@@ -873,7 +900,14 @@ private struct MessageBubbleView: View {
 
                 if !message.text.isEmpty {
                     MarkdownBlocksView(text: message.text) { prompt, payload in
-                        Task { await fleet.sendOpenUIAssistantPrompt(prompt: prompt, payload: payload) }
+                        Task {
+                            await fleet.sendOpenUIAssistantPrompt(
+                                serverProfileId: serverProfileId,
+                                convKey: message.convKey,
+                                prompt: prompt,
+                                payload: payload
+                            )
+                        }
                     }
                 } else if message.isStreaming {
                     ProgressView().controlSize(.small)
@@ -902,7 +936,7 @@ private struct MessageBubbleView: View {
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 8)
                         Button {
-                            fleet.quoteMessageForActiveConv = message
+                            fleet.quoteByConv["\(serverProfileId)::\(message.convKey)"] = message
                         } label: {
                             Image(systemName: "arrowshape.turn.up.left")
                                 .font(.caption2)

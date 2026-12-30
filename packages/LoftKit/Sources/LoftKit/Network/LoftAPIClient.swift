@@ -1,7 +1,8 @@
 import Foundation
 
-public enum LoftAPIError: Error, LocalizedError {
+public enum LoftAPIError: Error, LocalizedError, Equatable {
     case unauthorized
+    case conflict(String)
     case gatewayLoginRequired(URL)
     case serverError(statusCode: Int, message: String)
     case invalidResponse
@@ -11,6 +12,8 @@ public enum LoftAPIError: Error, LocalizedError {
         switch self {
         case .unauthorized:
             return "登录已失效，请重新登录"
+        case .conflict(let message):
+            return message.isEmpty ? "版本冲突，请刷新后重试" : message
         case .gatewayLoginRequired(let url):
             return "需先完成网关登录：\(url.absoluteString)"
         case .serverError(let code, let message):
@@ -26,6 +29,32 @@ public enum LoftAPIError: Error, LocalizedError {
 private struct ServerErrorEnvelope: Decodable {
     let error: String?
     let message: String?
+}
+
+/// Safe single-pass path segment encoder (RFC 3986 unreserved characters only).
+/// Prevents double percent-encoding (`%253A`) when building `URLComponents.percentEncodedPath`.
+public enum LoftURLBuilder {
+    private static let segmentAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    public static func encodeSegment(_ segment: String) -> String {
+        segment.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? segment
+    }
+
+    public static func buildURL(baseURL: URL, segments: [String], query: [URLQueryItem] = []) -> URL? {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let encodedPath = "/" + segments.map(encodeSegment).joined(separator: "/")
+        components.percentEncodedPath = encodedPath
+        if !query.isEmpty {
+            components.queryItems = query
+        }
+        return components.url
+    }
 }
 
 /// Native OS HTTP client (URLSession-backed, respects macOS system proxies, PAC, VPN, and Keychain).
@@ -67,12 +96,16 @@ public actor LoftAPIClient {
         gatewayHeaders
     }
 
+    public func clearStoredCredentials() {
+        try? credentialStore.deleteCredentials(forServerProfileId: profileId)
+    }
+
     public func fetchIdentity() async throws -> ServerIdentity {
-        try await sendJSON(path: "/api/server/identity", method: "GET", authenticated: false)
+        try await sendJSON(segments: ["api", "server", "identity"], method: "GET", authenticated: false)
     }
 
     public func fetchMe() async throws -> MeResponse {
-        try await sendJSON(path: "/api/me", method: "GET", authenticated: false)
+        try await sendJSON(segments: ["api", "me"], method: "GET", authenticated: false)
     }
 
     public func deviceLogin(
@@ -90,7 +123,7 @@ public actor LoftAPIClient {
             deviceId: deviceId
         )
         let response: DeviceLoginResponse = try await sendJSON(
-            path: "/api/auth/device/login",
+            segments: ["api", "auth", "device", "login"],
             method: "POST",
             body: payload,
             authenticated: false
@@ -109,7 +142,7 @@ public actor LoftAPIClient {
 
     public func logoutDevice() async throws {
         struct Envelope: Decodable { let ok: Bool }
-        _ = try? await sendJSON(path: "/api/auth/device/logout", method: "POST", authenticated: true) as Envelope
+        _ = try? await sendJSON(segments: ["api", "auth", "device", "logout"], method: "POST", authenticated: true) as Envelope
         try? credentialStore.deleteCredentials(forServerProfileId: profileId)
     }
 
@@ -118,15 +151,28 @@ public actor LoftAPIClient {
             throw LoftAPIError.missingCredentials
         }
         if creds.isAccessTokenExpiringSoon() {
-            let refreshed = try await refreshCredentials(using: creds)
+            let refreshed = try await refreshCredentials(failedAccessToken: creds.accessToken)
             return refreshed.accessToken
         }
         return creds.accessToken
     }
 
+    /// Explicitly attempts to recover from a WS 4401 by checking if credentials rotated or refreshing once.
+    /// If refresh is rejected (device revoked), deletes stale credentials and throws `.unauthorized`.
+    public func recoverAfterSocketAuthFailure(failedAccessToken: String) async throws -> String {
+        guard let stored = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
+            throw LoftAPIError.unauthorized
+        }
+        if stored.accessToken != failedAccessToken && !stored.isAccessTokenExpiringSoon() {
+            return stored.accessToken
+        }
+        let refreshed = try await refreshCredentials(failedAccessToken: failedAccessToken)
+        return refreshed.accessToken
+    }
+
     public func fetchBootstrap(recent: Int = 30) async throws -> BootstrapResponse {
         try await sendJSON(
-            path: "/api/bootstrap",
+            segments: ["api", "bootstrap"],
             query: [URLQueryItem(name: "recent", value: String(recent))],
             method: "GET",
             authenticated: true
@@ -134,12 +180,12 @@ public actor LoftAPIClient {
     }
 
     public func fetchDirectory() async throws -> DirectoryResponse {
-        try await sendJSON(path: "/api/servers/directory", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "servers", "directory"], method: "GET", authenticated: true)
     }
 
     public func fetchSyncDelta(convKey: String, afterSeq: Int64, limit: Int = 100) async throws -> SyncDeltaResponse {
         try await sendJSON(
-            path: "/api/sync/delta",
+            segments: ["api", "sync", "delta"],
             query: [
                 URLQueryItem(name: "convKey", value: convKey),
                 URLQueryItem(name: "afterSeq", value: String(afterSeq)),
@@ -156,16 +202,34 @@ public actor LoftAPIClient {
         topicId: String? = nil,
         limit: Int = 100
     ) async throws -> ChannelDeltaResponse {
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        var query = [
-            URLQueryItem(name: "afterSeq", value: String(afterSeq)),
-            URLQueryItem(name: "limit", value: String(limit))
-        ]
-        if let topicId, !topicId.isEmpty {
-            query.append(URLQueryItem(name: "topicId", value: topicId))
-        }
+        // Explicit `topicId=main` when nil prevents sub-topic messages from leaking into the main timeline.
+        let effectiveTopic = (topicId?.isEmpty == false) ? topicId! : "main"
         return try await sendJSON(
-            path: "/api/sync/channels/\(encoded)/delta",
+            segments: ["api", "sync", "channels", channelId, "delta"],
+            query: [
+                URLQueryItem(name: "afterSeq", value: String(afterSeq)),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "topicId", value: effectiveTopic)
+            ],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func fetchChannelMessagesPage(
+        channelId: String,
+        topicId: String? = nil,
+        beforeSeq: Int64? = nil,
+        limit: Int = 50
+    ) async throws -> ChannelMessagesPageResponse {
+        let effectiveTopic = (topicId?.isEmpty == false) ? topicId! : "main"
+        var query = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "topicId", value: effectiveTopic)
+        ]
+        if let beforeSeq, beforeSeq > 0 { query.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq))) }
+        return try await sendJSON(
+            segments: ["api", "channels", channelId, "messages"],
             query: query,
             method: "GET",
             authenticated: true
@@ -178,7 +242,9 @@ public actor LoftAPIClient {
         clientMsgId: String,
         topicId: String? = nil,
         targetBotIds: [String] = [],
-        uploads: [String] = []
+        uploads: [String] = [],
+        replyToId: String? = nil,
+        quoteText: String? = nil
     ) async throws {
         struct Payload: Encodable {
             let text: String
@@ -186,18 +252,21 @@ public actor LoftAPIClient {
             let topicId: String?
             let targetBotIds: [String]?
             let uploads: [String]?
+            let replyToId: String?
+            let quoteText: String?
         }
         struct EmptyResponse: Decodable {}
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
         let _: EmptyResponse = try await sendJSON(
-            path: "/api/channels/\(encoded)/messages",
+            segments: ["api", "channels", channelId, "messages"],
             method: "POST",
             body: Payload(
                 text: text,
                 clientMsgId: clientMsgId,
                 topicId: topicId,
                 targetBotIds: targetBotIds.isEmpty ? nil : targetBotIds,
-                uploads: uploads.isEmpty ? nil : uploads
+                uploads: uploads.isEmpty ? nil : uploads,
+                replyToId: replyToId,
+                quoteText: quoteText
             ),
             authenticated: true
         )
@@ -205,53 +274,53 @@ public actor LoftAPIClient {
 
     public func stopChannel(channelId: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        let _: EmptyResponse = try await sendJSON(path: "/api/channels/\(encoded)/stop", method: "POST", authenticated: true)
-    }
-
-    public func fetchChannelMessagesPage(
-        channelId: String,
-        topicId: String? = nil,
-        beforeSeq: Int64? = nil,
-        limit: Int = 50
-    ) async throws -> ChannelMessagesPageResponse {
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        var query = [URLQueryItem(name: "limit", value: String(limit))]
-        if let topicId, !topicId.isEmpty { query.append(URLQueryItem(name: "topicId", value: topicId)) }
-        if let beforeSeq, beforeSeq > 0 { query.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq))) }
-        return try await sendJSON(path: "/api/channels/\(encoded)/messages", query: query, method: "GET", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "stop"], method: "POST", authenticated: true)
     }
 
     public func markChannelRead(channelId: String, topicId: String? = nil) async throws {
         struct Payload: Encodable { let topicId: String? }
         struct EmptyResponse: Decodable {}
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        let _: EmptyResponse = try await sendJSON(path: "/api/channels/\(encoded)/read", method: "POST", body: Payload(topicId: topicId), authenticated: true)
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "channels", channelId, "read"],
+            method: "POST",
+            body: Payload(topicId: topicId),
+            authenticated: true
+        )
     }
 
     public func renameConversation(convKey: String, title: String) async throws {
         struct Payload: Encodable { let title: String }
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        let _: EmptyResponse = try await sendJSON(path: "/api/conversations/\(encoded)", method: "PATCH", body: Payload(title: title), authenticated: true)
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "conversations", convKey],
+            method: "PATCH",
+            body: Payload(title: title),
+            authenticated: true
+        )
     }
 
     public func deleteConversation(convKey: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        let _: EmptyResponse = try await sendJSON(path: "/api/conversations/\(encoded)", method: "DELETE", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "conversations", convKey],
+            method: "DELETE",
+            authenticated: true
+        )
     }
 
     public func forkConversation(convKey: String) async throws -> BootstrapConversationDTO {
         struct Envelope: Decodable { let info: BootstrapConversationDTO }
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        let res: Envelope = try await sendJSON(path: "/api/conversations/\(encoded)/fork", method: "POST", body: [String: String](), authenticated: true)
+        let res: Envelope = try await sendJSON(
+            segments: ["api", "conversations", convKey, "fork"],
+            method: "POST",
+            body: [String: String](),
+            authenticated: true
+        )
         return res.info
     }
 
     public func fetchConversationModels(convKey: String) async throws -> ConversationModelsResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        return try await sendJSON(path: "/api/conversations/\(encoded)/models", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "conversations", convKey, "models"], method: "GET", authenticated: true)
     }
 
     public func switchEngine(convKey: String, agent: String, model: String? = nil, effort: String? = nil) async throws {
@@ -261,26 +330,25 @@ public actor LoftAPIClient {
             let effort: String?
         }
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         let _: EmptyResponse = try await sendJSON(
-            path: "/api/conversations/\(encoded)/engine",
+            segments: ["api", "conversations", convKey, "engine"],
             method: "POST",
             body: Payload(agent: agent, model: model, effort: effort),
             authenticated: true
         )
     }
 
-    public func performConversationAction(convKey: String, action: String, value: String? = nil) async throws {
+    public func performConversationAction(convKey: String, action: String, value: String? = nil, expectedTurnId: String? = nil) async throws {
         struct Payload: Encodable {
             let action: String
             let value: String?
+            let expectedTurnId: String?
         }
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         let _: EmptyResponse = try await sendJSON(
-            path: "/api/conversations/\(encoded)/action",
+            segments: ["api", "conversations", convKey, "action"],
             method: "POST",
-            body: Payload(action: action, value: value),
+            body: Payload(action: action, value: value, expectedTurnId: expectedTurnId),
             authenticated: true
         )
     }
@@ -291,9 +359,8 @@ public actor LoftAPIClient {
         filename: String,
         mimeType: String = "application/octet-stream"
     ) async throws -> AttachmentUploadResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        return try await sendBinaryJSON(
-            path: "/api/conversations/\(encoded)/upload",
+        try await sendBinaryJSON(
+            segments: ["api", "conversations", convKey, "upload"],
             query: [URLQueryItem(name: "name", value: filename)],
             bodyData: data,
             contentType: mimeType
@@ -306,9 +373,8 @@ public actor LoftAPIClient {
         filename: String,
         mimeType: String = "application/octet-stream"
     ) async throws -> AttachmentUploadResponse {
-        let encoded = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        return try await sendBinaryJSON(
-            path: "/api/channels/\(encoded)/upload",
+        try await sendBinaryJSON(
+            segments: ["api", "channels", channelId, "upload"],
             query: [URLQueryItem(name: "name", value: filename)],
             bodyData: data,
             contentType: mimeType
@@ -316,18 +382,18 @@ public actor LoftAPIClient {
     }
 
     public func fetchQuotas() async throws -> QuotaResponse {
-        try await sendJSON(path: "/api/quota", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "quota"], method: "GET", authenticated: true)
     }
 
     public func downloadFileData(path filePath: String) async throws -> Data {
         let token = try await validAccessToken()
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+        guard let url = LoftURLBuilder.buildURL(
+            baseURL: baseURL,
+            segments: ["api", "file"],
+            query: [URLQueryItem(name: "path", value: filePath)]
+        ) else {
             throw LoftAPIError.invalidResponse
         }
-        components.path = "/api/file"
-        components.queryItems = [URLQueryItem(name: "path", value: filePath)]
-        guard let url = components.url else { throw LoftAPIError.invalidResponse }
-
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
         request.httpMethod = "GET"
         for (k, v) in gatewayHeaders { request.setValue(v, forHTTPHeaderField: k) }
@@ -343,14 +409,14 @@ public actor LoftAPIClient {
 
     public func listDevices() async throws -> [DeviceSessionInfo] {
         struct Envelope: Decodable { let devices: [DeviceSessionInfo] }
-        let res: Envelope = try await sendJSON(path: "/api/auth/devices", method: "GET", authenticated: true)
+        let res: Envelope = try await sendJSON(segments: ["api", "auth", "devices"], method: "GET", authenticated: true)
         return res.devices
     }
 
     public func revokeDevice(deviceId: String) async throws {
         struct Envelope: Decodable { let ok: Bool }
         let _: Envelope = try await sendJSON(
-            path: "/api/auth/devices/\(deviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? deviceId)",
+            segments: ["api", "auth", "devices", deviceId],
             method: "DELETE",
             authenticated: true
         )
@@ -359,16 +425,14 @@ public actor LoftAPIClient {
     // MARK: - Workspace, Git & Terminals
 
     public func fetchWorkspaceTree(convKey: String, path subPath: String = "") async throws -> WorkspaceTreeResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         var query: [URLQueryItem] = []
         if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
-        return try await sendJSON(path: "/api/conversations/\(encoded)/workspace-tree", query: query, method: "GET", authenticated: true)
+        return try await sendJSON(segments: ["api", "conversations", convKey, "workspace-tree"], query: query, method: "GET", authenticated: true)
     }
 
     public func fetchWorkspaceText(convKey: String, path filePath: String) async throws -> WorkspaceTextResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        return try await sendJSON(
-            path: "/api/conversations/\(encoded)/workspace-text",
+        try await sendJSON(
+            segments: ["api", "conversations", convKey, "workspace-text"],
             query: [URLQueryItem(name: "path", value: filePath)],
             method: "GET",
             authenticated: true
@@ -376,14 +440,12 @@ public actor LoftAPIClient {
     }
 
     public func fetchGitStatus(convKey: String) async throws -> GitStatusResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        return try await sendJSON(path: "/api/conversations/\(encoded)/git-status", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "conversations", convKey, "git-status"], method: "GET", authenticated: true)
     }
 
     public func fetchGitDiff(convKey: String, path filePath: String, staged: Bool = false) async throws -> GitDiffResponse {
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
-        return try await sendJSON(
-            path: "/api/conversations/\(encoded)/git-diff",
+        try await sendJSON(
+            segments: ["api", "conversations", convKey, "git-diff"],
             query: [
                 URLQueryItem(name: "path", value: filePath),
                 URLQueryItem(name: "staged", value: staged ? "1" : "0")
@@ -393,51 +455,48 @@ public actor LoftAPIClient {
         )
     }
 
-    public func gitStage(convKey: String, path filePath: String) async throws {
-        struct Payload: Encodable { let path: String }
+    public func gitStage(convKey: String, paths: [String]) async throws {
+        struct Payload: Encodable { let paths: [String] }
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         let _: EmptyResponse = try await sendJSON(
-            path: "/api/conversations/\(encoded)/git-stage",
+            segments: ["api", "conversations", convKey, "git-stage"],
             method: "POST",
-            body: Payload(path: filePath),
+            body: Payload(paths: paths),
             authenticated: true
         )
     }
 
-    public func gitUnstage(convKey: String, path filePath: String) async throws {
-        struct Payload: Encodable { let path: String }
+    public func gitUnstage(convKey: String, paths: [String]) async throws {
+        struct Payload: Encodable { let paths: [String] }
         struct EmptyResponse: Decodable {}
-        let encoded = convKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convKey
         let _: EmptyResponse = try await sendJSON(
-            path: "/api/conversations/\(encoded)/git-unstage",
+            segments: ["api", "conversations", convKey, "git-unstage"],
             method: "POST",
-            body: Payload(path: filePath),
+            body: Payload(paths: paths),
             authenticated: true
         )
     }
 
     public func listTerminals() async throws -> TerminalsListResponse {
-        try await sendJSON(path: "/api/terminals", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "terminals"], method: "GET", authenticated: true)
     }
 
     public func createTerminal(cwd: String? = nil, cols: Int = 100, rows: Int = 30) async throws -> TerminalInfo {
         struct Payload: Encodable { let cwd: String?; let cols: Int; let rows: Int }
-        return try await sendJSON(path: "/api/terminals", method: "POST", body: Payload(cwd: cwd, cols: cols, rows: rows), authenticated: true)
+        return try await sendJSON(segments: ["api", "terminals"], method: "POST", body: Payload(cwd: cwd, cols: cols, rows: rows), authenticated: true)
     }
 
     public func killTerminal(id: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let _: EmptyResponse = try await sendJSON(path: "/api/terminals/\(encoded)", method: "DELETE", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "terminals", id], method: "DELETE", authenticated: true)
     }
 
-    // MARK: - New Conversations, Memos & Tasks
+    // MARK: - New Conversations, Memos, Tasks & Memory
 
     public func listDirs(path subPath: String = "") async throws -> WorkspaceDirListing {
         var query: [URLQueryItem] = []
         if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
-        return try await sendJSON(path: "/api/dirs", query: query, method: "GET", authenticated: true)
+        return try await sendJSON(segments: ["api", "dirs"], query: query, method: "GET", authenticated: true)
     }
 
     public func createConversation(agent: String, cwd: String? = nil, worktree: Bool = false) async throws -> BootstrapConversationDTO {
@@ -447,7 +506,7 @@ public actor LoftAPIClient {
             let worktree: Bool?
         }
         return try await sendJSON(
-            path: "/api/conversations",
+            segments: ["api", "conversations"],
             method: "POST",
             body: Payload(agent: agent, cwd: cwd?.isEmpty == true ? nil : cwd, worktree: worktree ? true : nil),
             authenticated: true
@@ -455,18 +514,18 @@ public actor LoftAPIClient {
     }
 
     public func listMemoSources() async throws -> [MemoSourceItem] {
-        try await sendJSON(path: "/api/memos/sources", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "memos", "sources"], method: "GET", authenticated: true)
     }
 
     public func listMemoTree(sourceId: String, path subPath: String = "") async throws -> MemoTreeResponse {
         var query = [URLQueryItem(name: "source", value: sourceId)]
         if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
-        return try await sendJSON(path: "/api/memos/tree", query: query, method: "GET", authenticated: true)
+        return try await sendJSON(segments: ["api", "memos", "tree"], query: query, method: "GET", authenticated: true)
     }
 
     public func readMemoFile(sourceId: String, path filePath: String) async throws -> MemoFileResponse {
         try await sendJSON(
-            path: "/api/memos/file",
+            segments: ["api", "memos", "file"],
             query: [
                 URLQueryItem(name: "source", value: sourceId),
                 URLQueryItem(name: "path", value: filePath)
@@ -492,7 +551,7 @@ public actor LoftAPIClient {
             enum CodingKeys: String, CodingKey { case text, version }
         }
         return try await sendJSON(
-            path: "/api/memos/file",
+            segments: ["api", "memos", "file"],
             query: [
                 URLQueryItem(name: "source", value: sourceId),
                 URLQueryItem(name: "path", value: filePath)
@@ -504,70 +563,81 @@ public actor LoftAPIClient {
     }
 
     public func listTasks() async throws -> TasksListResponse {
-        try await sendJSON(path: "/api/tasks", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "tasks"], method: "GET", authenticated: true)
     }
 
     public func runTaskNow(id: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)/run", method: "POST", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "tasks", id, "run"], method: "POST", authenticated: true)
     }
 
     public func setTaskEnabled(id: String, enabled: Bool) async throws {
         struct Payload: Encodable { let enabled: Bool }
         struct EmptyResponse: Decodable {}
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)", method: "PATCH", body: Payload(enabled: enabled), authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "tasks", id], method: "PATCH", body: Payload(enabled: enabled), authenticated: true)
     }
 
     public func deleteTask(id: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)", method: "DELETE", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "tasks", id], method: "DELETE", authenticated: true)
     }
 
     public func fetchMemoryOverview() async throws -> MemoryOverviewResponse {
-        try await sendJSON(path: "/api/account/memory", method: "GET", authenticated: true)
+        try await sendJSON(segments: ["api", "account", "memory"], method: "GET", authenticated: true)
     }
 
     public func addMemoryItem(text: String, kind: String = "fact", tier: String = "active") async throws {
         struct Payload: Encodable { let text: String; let kind: String; let tier: String }
         struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(path: "/api/account/memory/items", method: "POST", body: Payload(text: text, kind: kind, tier: tier), authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "account", "memory", "items"], method: "POST", body: Payload(text: text, kind: kind, tier: tier), authenticated: true)
     }
 
     public func deleteMemoryItem(id: String) async throws {
         struct EmptyResponse: Decodable {}
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let _: EmptyResponse = try await sendJSON(path: "/api/account/memory/items/\(encoded)", method: "DELETE", authenticated: true)
+        let _: EmptyResponse = try await sendJSON(segments: ["api", "account", "memory", "items", id], method: "DELETE", authenticated: true)
     }
 
     // MARK: - Internal Request Pipeline
 
-    private func refreshCredentials(using current: DeviceCredentials) async throws -> DeviceCredentials {
+    /// Single-flight refresh guarded against stale-token double rotation:
+    /// if another concurrent request already rotated `failedAccessToken` to a newer token, reuses the stored token.
+    private func refreshCredentials(failedAccessToken: String) async throws -> DeviceCredentials {
         if let existing = refreshTask {
             return try await existing.value
         }
+        guard let current = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
+            throw LoftAPIError.unauthorized
+        }
+        if current.accessToken != failedAccessToken && !current.isAccessTokenExpiringSoon() {
+            return current
+        }
+
         let task = Task<DeviceCredentials, Error> {
             struct Payload: Encodable { let refreshToken: String }
-            let refreshed: DeviceRefreshResponse = try await self.sendRawJSON(
-                path: "/api/auth/device/refresh",
-                query: [],
-                method: "POST",
-                bodyData: try JSONEncoder().encode(Payload(refreshToken: current.refreshToken)),
-                contentType: "application/json; charset=utf-8",
-                bearerToken: nil
-            )
-            let updated = DeviceCredentials(
-                deviceId: refreshed.deviceId,
-                accessToken: refreshed.accessToken,
-                refreshToken: refreshed.refreshToken,
-                expiresAt: refreshed.expiresAt,
-                refreshExpiresAt: refreshed.refreshExpiresAt,
-                user: current.user
-            )
-            try self.credentialStore.saveCredentials(updated, forServerProfileId: self.profileId)
-            return updated
+            do {
+                let refreshed: DeviceRefreshResponse = try await self.sendRawJSON(
+                    segments: ["api", "auth", "device", "refresh"],
+                    query: [],
+                    method: "POST",
+                    bodyData: try JSONEncoder().encode(Payload(refreshToken: current.refreshToken)),
+                    contentType: "application/json; charset=utf-8",
+                    bearerToken: nil
+                )
+                let updated = DeviceCredentials(
+                    deviceId: refreshed.deviceId,
+                    accessToken: refreshed.accessToken,
+                    refreshToken: refreshed.refreshToken,
+                    expiresAt: refreshed.expiresAt,
+                    refreshExpiresAt: refreshed.refreshExpiresAt,
+                    user: current.user
+                )
+                try self.credentialStore.saveCredentials(updated, forServerProfileId: self.profileId)
+                return updated
+            } catch LoftAPIError.unauthorized {
+                // Refresh token rejected or revoked: purge local stale credentials immediately.
+                try? self.credentialStore.deleteCredentials(forServerProfileId: self.profileId)
+                throw LoftAPIError.unauthorized
+            }
         }
         refreshTask = task
         defer { refreshTask = nil }
@@ -575,45 +645,42 @@ public actor LoftAPIClient {
     }
 
     private func sendBinaryJSON<Response: Decodable>(
-        path: String,
+        segments: [String],
         query: [URLQueryItem],
         bodyData: Data,
         contentType: String
     ) async throws -> Response {
         let token = try await validAccessToken()
         do {
-            return try await sendRawJSON(path: path, query: query, method: "POST", bodyData: bodyData, contentType: contentType, bearerToken: token)
+            return try await sendRawJSON(segments: segments, query: query, method: "POST", bodyData: bodyData, contentType: contentType, bearerToken: token)
         } catch LoftAPIError.unauthorized {
-            guard let creds = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
-                throw LoftAPIError.unauthorized
-            }
-            let refreshed = try await refreshCredentials(using: creds)
-            return try await sendRawJSON(path: path, query: query, method: "POST", bodyData: bodyData, contentType: contentType, bearerToken: refreshed.accessToken)
+            let refreshed = try await refreshCredentials(failedAccessToken: token)
+            return try await sendRawJSON(segments: segments, query: query, method: "POST", bodyData: bodyData, contentType: contentType, bearerToken: refreshed.accessToken)
         }
     }
 
     private func sendJSON<Response: Decodable>(
-        path: String,
+        segments: [String],
         query: [URLQueryItem] = [],
         method: String,
         authenticated: Bool
     ) async throws -> Response {
-        try await sendJSONWithRetry(path: path, query: query, method: method, bodyData: nil, authenticated: authenticated)
+        try await sendJSONWithRetry(segments: segments, query: query, method: method, bodyData: nil, authenticated: authenticated)
     }
 
     private func sendJSON<Body: Encodable, Response: Decodable>(
-        path: String,
+        segments: [String],
         query: [URLQueryItem] = [],
         method: String,
         body: Body,
         authenticated: Bool
     ) async throws -> Response {
         let data = try JSONEncoder().encode(body)
-        return try await sendJSONWithRetry(path: path, query: query, method: method, bodyData: data, authenticated: authenticated)
+        return try await sendJSONWithRetry(segments: segments, query: query, method: method, bodyData: data, authenticated: authenticated)
     }
 
     private func sendJSONWithRetry<Response: Decodable>(
-        path: String,
+        segments: [String],
         query: [URLQueryItem],
         method: String,
         bodyData: Data?,
@@ -621,36 +688,26 @@ public actor LoftAPIClient {
     ) async throws -> Response {
         let ct = bodyData == nil ? nil : "application/json; charset=utf-8"
         if !authenticated {
-            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: nil)
+            return try await sendRawJSON(segments: segments, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: nil)
         }
         let token = try await validAccessToken()
         do {
-            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: token)
+            return try await sendRawJSON(segments: segments, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: token)
         } catch LoftAPIError.unauthorized {
-            guard let creds = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
-                throw LoftAPIError.unauthorized
-            }
-            let refreshed = try await refreshCredentials(using: creds)
-            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: refreshed.accessToken)
+            let refreshed = try await refreshCredentials(failedAccessToken: token)
+            return try await sendRawJSON(segments: segments, query: query, method: method, bodyData: bodyData, contentType: ct, bearerToken: refreshed.accessToken)
         }
     }
 
     private func sendRawJSON<Response: Decodable>(
-        path: String,
+        segments: [String],
         query: [URLQueryItem],
         method: String,
         bodyData: Data?,
         contentType: String?,
         bearerToken: String?
     ) async throws -> Response {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw LoftAPIError.invalidResponse
-        }
-        components.path = path
-        if !query.isEmpty {
-            components.queryItems = query
-        }
-        guard let url = components.url else {
+        guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
         }
 
@@ -681,6 +738,10 @@ public actor LoftAPIClient {
         }
         if http.statusCode == 401 {
             throw LoftAPIError.unauthorized
+        }
+        if http.statusCode == 409 {
+            let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data)
+            throw LoftAPIError.conflict(envelope?.error ?? envelope?.message ?? "版本冲突")
         }
         guard (200..<300).contains(http.statusCode) else {
             let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data)

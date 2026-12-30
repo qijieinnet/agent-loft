@@ -4,11 +4,13 @@ import SwiftUI
 struct AddServerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
+    var editingProfile: ServerProfile? = nil
 
     @ViewState private var name: String = ""
     @ViewState private var icon: String = "🖥️"
     @ViewState private var primaryURLText: String = "http://127.0.0.1:8800"
     @ViewState private var lanURLText: String = ""
+    @ViewState private var allowInsecureLANHTTP: Bool = false
     @ViewState private var username: String = ""
     @ViewState private var password: String = ""
     @ViewState private var cfClientId: String = ""
@@ -17,11 +19,12 @@ struct AddServerSheet: View {
     @ViewState private var probedIdentity: ServerIdentity? = nil
     @ViewState private var errorMessage: String? = nil
     @ViewState private var working: Bool = false
+    @ViewState private var loaded = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("连接服务器").font(.headline)
+                Text(editingProfile == nil ? "连接服务器" : "编辑 / 重新登录服务器").font(.headline)
                 Spacer()
                 if let identity = probedIdentity {
                     Label(identity.serverId.prefix(14), systemImage: "checkmark.seal.fill")
@@ -34,8 +37,12 @@ struct AddServerSheet: View {
             Divider()
 
             Form {
-                TextField("主地址（本机或公网）", text: $primaryURLText)
+                TextField("主地址（本机或公网 HTTPS）", text: $primaryURLText)
                 TextField("局域网备用地址（可选）", text: $lanURLText)
+                if hasNonLoopbackHTTP {
+                    Toggle("允许非本机明文 HTTP（仅限可信局域网，绝不发送网关密钥）", isOn: $allowInsecureLANHTTP)
+                        .font(.caption)
+                }
                 HStack {
                     TextField("名称", text: $name)
                     TextField("图标", text: $icon)
@@ -44,7 +51,7 @@ struct AddServerSheet: View {
                 TextField("用户名（单用户可留空）", text: $username)
                 SecureField("密码", text: $password)
 
-                DisclosureGroup("网关认证（Cloudflare Access）", isExpanded: $showGatewayOptions) {
+                DisclosureGroup("网关认证（仅发送至公网 HTTPS 主地址）", isExpanded: $showGatewayOptions) {
                     TextField("CF-Access-Client-Id", text: $cfClientId)
                     SecureField("CF-Access-Client-Secret", text: $cfClientSecret)
                 }
@@ -68,7 +75,7 @@ struct AddServerSheet: View {
                 }
                 .disabled(working || parsedEndpoints().isEmpty)
 
-                Button("保存并连接") {
+                Button(editingProfile == nil ? "保存并连接" : "更新并重连") {
                     Task { await saveAndConnect() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -77,7 +84,28 @@ struct AddServerSheet: View {
             }
             .padding()
         }
-        .frame(width: 460)
+        .frame(width: 480)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            if let existing = editingProfile {
+                name = existing.name
+                icon = existing.icon.isEmpty ? "🖥️" : existing.icon
+                if let primary = existing.endpoints.first(where: { $0.kind == .wan || $0.kind == .local }) ?? existing.endpoints.first {
+                    primaryURLText = primary.url.absoluteString
+                }
+                if let lan = existing.endpoints.first(where: { $0.kind == .lan }) {
+                    lanURLText = lan.url.absoluteString
+                }
+                allowInsecureLANHTTP = existing.allowInsecureRemoteHTTP
+                cfClientId = existing.gateway.cfAccessClientId ?? ""
+                showGatewayOptions = !cfClientId.isEmpty
+            }
+        }
+    }
+
+    private var hasNonLoopbackHTTP: Bool {
+        parsedEndpoints().contains { !$0.isLoopback && !$0.isHTTPS }
     }
 
     private func parsedEndpoints() -> [ServerEndpoint] {
@@ -104,17 +132,31 @@ struct AddServerSheet: View {
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
+    private func allowedGatewayOrigins(from endpoints: [ServerEndpoint]) -> [String] {
+        endpoints.filter { $0.kind == .wan && $0.isHTTPS }.map(\.canonicalOrigin)
+    }
+
     private func probePrimary() async {
         working = true
         errorMessage = nil
         defer { working = false }
         let endpoints = parsedEndpoints()
-        let tempProfile = ServerProfile(name: name, endpoints: endpoints)
-        var headers: [String: String] = [:]
-        if !cfClientId.isEmpty { headers["CF-Access-Client-Id"] = cfClientId }
-        if !cfClientSecret.isEmpty { headers["CF-Access-Client-Secret"] = cfClientSecret }
+        let tempProfile = ServerProfile(
+            serverId: editingProfile?.serverId,
+            trustedFingerprint: editingProfile?.trustedFingerprint,
+            name: name,
+            endpoints: endpoints,
+            gateway: GatewayAuthConfig(
+                cfAccessClientId: cfClientId.isEmpty ? nil : cfClientId,
+                allowedOrigins: allowedGatewayOrigins(from: endpoints)
+            ),
+            allowInsecureRemoteHTTP: allowInsecureLANHTTP
+        )
         do {
-            let resolved = try await EndpointRaceRouter().resolve(profile: tempProfile, gatewayHeaders: headers)
+            let resolved = try await EndpointRaceRouter().resolve(
+                profile: tempProfile,
+                cfAccessClientSecret: cfClientSecret.isEmpty ? nil : cfClientSecret
+            )
             probedIdentity = resolved.identity
             if name.isEmpty, let serverName = resolved.identity.name {
                 name = serverName
@@ -131,14 +173,18 @@ struct AddServerSheet: View {
         working = true
         errorMessage = nil
         defer { working = false }
+        let endpoints = parsedEndpoints()
         do {
             try await fleet.addOrUpdateServer(
+                existingProfileId: editingProfile?.id,
                 name: name,
                 icon: icon,
-                endpoints: parsedEndpoints(),
+                endpoints: endpoints,
                 identity: probedIdentity,
                 cfAccessClientId: cfClientId,
                 cfAccessClientSecret: cfClientSecret,
+                allowedGatewayOrigins: allowedGatewayOrigins(from: endpoints),
+                allowInsecureRemoteHTTP: allowInsecureLANHTTP,
                 username: username,
                 password: password
             )

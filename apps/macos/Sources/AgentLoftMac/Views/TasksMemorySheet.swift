@@ -86,7 +86,7 @@ struct TasksMemorySheet: View {
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(task.name?.isEmpty == false ? task.name! : task.id)
+                                Text(task.displayTitle)
                                     .font(.callout.weight(.medium))
                                 if task.running == true {
                                     ProgressView().controlSize(.mini)

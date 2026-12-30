@@ -132,6 +132,11 @@ struct SettingsView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
+                        Button("编辑/重登") {
+                            fleet.editingServerProfile = profile
+                            fleet.showAddServerSheet = true
+                        }
+                        .controlSize(.small)
                         Button("同步目录") {
                             Task { _ = await fleet.syncDirectoryFromServer(profileId: profile.id) }
                         }

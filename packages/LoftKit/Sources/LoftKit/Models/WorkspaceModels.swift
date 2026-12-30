@@ -23,47 +23,67 @@ public struct WorkspaceTextResponse: Codable, Sendable {
     public let truncated: Bool?
 }
 
-public struct GitStatusEntry: Codable, Sendable, Hashable, Identifiable {
-    public var id: String { "\(status):\(path)" }
+/// Matches backend `GitFileChange` (`src/core/git.ts`):
+/// `staged` and `unstaged` are optional `GitFileState` strings ("modified" | "added" | "deleted" | "renamed" | "copied" | "typechange" | "untracked" | "conflicted").
+public struct GitFileChange: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { path }
     public let path: String
-    public let status: String
-    public let staged: Bool?
-    public let origPath: String?
+    public let oldPath: String?
+    public let staged: String?
+    public let unstaged: String?
+    public let sensitive: Bool?
 
-    private enum CodingKeys: String, CodingKey {
-        case path, status, staged, origPath, code, x, y
+    public init(path: String, oldPath: String? = nil, staged: String? = nil, unstaged: String? = nil, sensitive: Bool? = nil) {
+        self.path = path
+        self.oldPath = oldPath
+        self.staged = staged
+        self.unstaged = unstaged
+        self.sensitive = sensitive
     }
 
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.path = try c.decode(String.self, forKey: .path)
-        let x = try c.decodeIfPresent(String.self, forKey: .x) ?? ""
-        let y = try c.decodeIfPresent(String.self, forKey: .y) ?? ""
-        self.status = try c.decodeIfPresent(String.self, forKey: .status)
-            ?? c.decodeIfPresent(String.self, forKey: .code)
-            ?? "\(x)\(y)".trimmingCharacters(in: .whitespaces)
-        self.staged = try c.decodeIfPresent(Bool.self, forKey: .staged)
-        self.origPath = try c.decodeIfPresent(String.self, forKey: .origPath)
-    }
+    public var stagedShortCode: String { Self.shortCode(staged) }
+    public var unstagedShortCode: String { Self.shortCode(unstaged) }
 
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(path, forKey: .path)
-        try c.encode(status, forKey: .status)
-        try c.encodeIfPresent(staged, forKey: .staged)
-        try c.encodeIfPresent(origPath, forKey: .origPath)
+    public static func shortCode(_ state: String?) -> String {
+        switch state {
+        case "added": return "A"
+        case "modified": return "M"
+        case "deleted": return "D"
+        case "renamed": return "R"
+        case "copied": return "C"
+        case "untracked": return "?"
+        case "conflicted": return "!"
+        case "typechange": return "T"
+        default: return ""
+        }
     }
+}
+
+public struct GitDiffStats: Codable, Sendable, Hashable {
+    public let added: Int
+    public let removed: Int
 }
 
 public struct GitStatusResponse: Codable, Sendable {
     public let repo: Bool?
+    public let root: String?
+    public let prefix: String?
     public let branch: String?
+    public let head: String?
+    public let upstream: String?
     public let ahead: Int?
     public let behind: Int?
-    public let staged: [GitStatusEntry]?
-    public let unstaged: [GitStatusEntry]?
-    public let untracked: [String]?
-    public let files: [GitStatusEntry]?
+    public let files: [GitFileChange]
+    public let truncated: Bool?
+    public let stats: GitDiffStats?
+
+    public var stagedFiles: [GitFileChange] {
+        files.filter { $0.staged != nil }
+    }
+
+    public var unstagedFiles: [GitFileChange] {
+        files.filter { $0.unstaged != nil }
+    }
 }
 
 public struct GitDiffResponse: Codable, Sendable {

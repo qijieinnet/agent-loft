@@ -6,9 +6,8 @@ struct ChannelDetailView: View {
     let channel: ChannelSummary
     @Bindable var fleet: FleetStore
 
-    @ViewState private var draftText: String = ""
     @ViewState private var mentionedBotIds: Set<String> = []
-    @ViewState private var quoteMessage: ChannelMessage? = nil
+    @ViewState private var lastTrailingMessageId: String? = nil
 
     private var activeTopicId: String? {
         fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
@@ -16,6 +15,13 @@ struct ChannelDetailView: View {
 
     private var messageBucketKey: String {
         fleet.channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channel.id, topicId: activeTopicId)
+    }
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { fleet.draftTextByChannelBucket[messageBucketKey] ?? "" },
+            set: { fleet.draftTextByChannelBucket[messageBucketKey] = $0 }
+        )
     }
 
     var body: some View {
@@ -110,7 +116,7 @@ struct ChannelDetailView: View {
                         ForEach(messages) { msg in
                             ChannelMessageBubble(
                                 message: msg,
-                                onQuote: { quoteMessage = msg },
+                                onQuote: { fleet.quoteByChannelBucket[messageBucketKey] = msg },
                                 onToAssistant: { prompt, payload in
                                     let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
                                     Task {
@@ -129,10 +135,12 @@ struct ChannelDetailView: View {
                     }
                     .padding(16)
                 }
-                .onChange(of: messages.count) { _, _ in
-                    if let last = messages.last {
+                // Only auto-scroll when the TRAILING (newest) message changes, NOT when prepending earlier history (fixes P2-05)
+                .onChange(of: messages.last?.id) { _, newLastId in
+                    if let newLastId, newLastId != lastTrailingMessageId {
+                        lastTrailingMessageId = newLastId
                         withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                            proxy.scrollTo(newLastId, anchor: .bottom)
                         }
                     }
                 }
@@ -168,7 +176,7 @@ struct ChannelDetailView: View {
             Divider()
 
             VStack(spacing: 6) {
-                if let quote = quoteMessage {
+                if let quote = fleet.quoteByChannelBucket[messageBucketKey] {
                     HStack(spacing: 6) {
                         Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
                         Text("引用 \(quote.authorName)：\(quote.text)")
@@ -177,7 +185,7 @@ struct ChannelDetailView: View {
                             .lineLimit(1)
                         Spacer()
                         Button {
-                            quoteMessage = nil
+                            fleet.quoteByChannelBucket.removeValue(forKey: messageBucketKey)
                         } label: {
                             Image(systemName: "xmark.circle.fill").font(.caption2)
                         }
@@ -212,7 +220,7 @@ struct ChannelDetailView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField("在 #\(channel.displayTitle) 发消息…", text: $draftText, axis: .vertical)
+                    TextField("在 #\(channel.displayTitle) 发消息…", text: draftBinding, axis: .vertical)
                         .lineLimit(1...6)
                         .textFieldStyle(.plain)
                         .padding(10)
@@ -228,7 +236,7 @@ struct ChannelDetailView: View {
                             .font(.title2)
                     }
                     .buttonStyle(.plain)
-                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled((fleet.draftTextByChannelBucket[messageBucketKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .keyboardShortcut(.return, modifiers: [.command])
                 }
                 .padding(.horizontal, 14)
@@ -240,20 +248,23 @@ struct ChannelDetailView: View {
     }
 
     private func sendChannelDraft() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bucket = messageBucketKey
+        let trimmed = (fleet.draftTextByChannelBucket[bucket] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let targets = Array(mentionedBotIds)
-        let prefix = quoteMessage.map { "> \($0.authorName): \($0.text.prefix(80))\n\n" } ?? ""
-        draftText = ""
+        let quote = fleet.quoteByChannelBucket[bucket]
+        fleet.draftTextByChannelBucket[bucket] = ""
+        fleet.quoteByChannelBucket.removeValue(forKey: bucket)
         mentionedBotIds.removeAll()
-        quoteMessage = nil
         Task {
             await fleet.sendChannelMessage(
                 serverProfileId: serverProfileId,
                 channelId: channel.id,
-                text: prefix + trimmed,
+                text: trimmed,
                 topicId: activeTopicId,
-                targetBotIds: targets
+                targetBotIds: targets,
+                replyToId: quote?.id,
+                quoteText: quote.map { String($0.text.prefix(160)) }
             )
         }
     }

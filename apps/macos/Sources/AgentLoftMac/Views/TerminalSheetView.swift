@@ -13,6 +13,7 @@ struct TerminalSheetView: View {
     @ViewState private var commandInput: String = ""
     @ViewState private var statusText: String = "未连接"
     @ViewState private var terminalClient: LoftTerminalClient? = nil
+    @ViewState private var consumerTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,6 +106,8 @@ struct TerminalSheetView: View {
             await loadTerminals()
         }
         .onDisappear {
+            consumerTask?.cancel()
+            consumerTask = nil
             Task { await terminalClient?.disconnect() }
         }
     }
@@ -133,11 +136,13 @@ struct TerminalSheetView: View {
     }
 
     private func attachTo(_ id: String) async {
+        consumerTask?.cancel()
+        consumerTask = nil
         await terminalClient?.disconnect()
         guard let client = fleet.makeTerminalClient(serverProfileId: serverProfileId) else { return }
         terminalClient = client
         activeTerminalId = id
-        rawOutputBuffer = ""
+        outputBufferReset()
         statusText = "已连接 \(id)"
 
         let stream = await client.events()
@@ -148,8 +153,9 @@ struct TerminalSheetView: View {
             return
         }
 
-        Task {
+        consumerTask = Task {
             for await event in stream {
+                if Task.isCancelled { break }
                 switch event {
                 case .snapshot(let text, let reset, _):
                     rawOutputBuffer = reset ? text : (rawOutputBuffer + text)
@@ -165,6 +171,10 @@ struct TerminalSheetView: View {
                 }
             }
         }
+    }
+
+    private func outputBufferReset() {
+        rawOutputBuffer = ""
     }
 
     private func killActive(_ id: String) async {

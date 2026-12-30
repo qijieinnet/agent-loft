@@ -18,6 +18,7 @@ struct WorkspaceInspectorView: View {
     @ViewState private var previewContent: String? = nil
     @ViewState private var previewIsDiff: Bool = false
     @ViewState private var loading: Bool = false
+    @ViewState private var errorMessage: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,6 +33,17 @@ struct WorkspaceInspectorView: View {
 
             Divider()
 
+            if let errorMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption2)
+                    Text(errorMessage).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                Divider()
+            }
+
             switch selectedTab {
             case .files:
                 filesPane
@@ -42,6 +54,8 @@ struct WorkspaceInspectorView: View {
             }
         }
         .task(id: "\(fleet.activeConversation?.id ?? "")-\(selectedTab.rawValue)") {
+            currentDir = ""
+            errorMessage = nil
             await refreshActivePane()
         }
         .sheet(isPresented: Binding(
@@ -129,8 +143,16 @@ struct WorkspaceInspectorView: View {
                     if let branch = gitStatus?.branch, !branch.isEmpty {
                         Label(branch, systemImage: "arrow.triangle.branch")
                             .font(.caption.weight(.medium))
+                    } else if let head = gitStatus?.head, !head.isEmpty {
+                        Label(head, systemImage: "number")
+                            .font(.caption.monospaced())
                     } else {
                         Text("Git 状态").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let stats = gitStatus?.stats {
+                        Text("+\(stats.added) -\(stats.removed)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button {
@@ -145,66 +167,66 @@ struct WorkspaceInspectorView: View {
 
                 Divider()
 
-                List {
-                    if let staged = gitStatus?.staged, !staged.isEmpty {
-                        Section("已暂存 (\(staged.count))") {
-                            ForEach(staged) { file in
-                                gitFileRow(conv: conv, path: file.path, status: file.status, staged: true)
+                let stagedFiles = gitStatus?.stagedFiles ?? []
+                let unstagedFiles = gitStatus?.unstagedFiles ?? []
+                if stagedFiles.isEmpty && unstagedFiles.isEmpty {
+                    ContentUnavailableView("工作区干净", systemImage: "checkmark.circle")
+                } else {
+                    List {
+                        if !stagedFiles.isEmpty {
+                            Section("已暂存 (\(stagedFiles.count))") {
+                                ForEach(stagedFiles) { file in
+                                    gitFileRow(conv: conv, file: file, staged: true)
+                                }
+                            }
+                        }
+                        if !unstagedFiles.isEmpty {
+                            Section("未暂存 (\(unstagedFiles.count))") {
+                                ForEach(unstagedFiles) { file in
+                                    gitFileRow(conv: conv, file: file, staged: false)
+                                }
                             }
                         }
                     }
-                    if let unstaged = gitStatus?.unstaged, !unstaged.isEmpty {
-                        Section("未暂存 (\(unstaged.count))") {
-                            ForEach(unstaged) { file in
-                                gitFileRow(conv: conv, path: file.path, status: file.status, staged: false)
-                            }
-                        }
-                    }
-                    if let untracked = gitStatus?.untracked, !untracked.isEmpty {
-                        Section("未跟踪 (\(untracked.count))") {
-                            ForEach(untracked, id: \.self) { path in
-                                gitFileRow(conv: conv, path: path, status: "?", staged: false)
-                            }
-                        }
-                    }
-                    if let files = gitStatus?.files, !files.isEmpty,
-                       (gitStatus?.staged ?? []).isEmpty && (gitStatus?.unstaged ?? []).isEmpty {
-                        Section("变更 (\(files.count))") {
-                            ForEach(files) { file in
-                                gitFileRow(conv: conv, path: file.path, status: file.status, staged: file.staged == true)
-                            }
-                        }
-                    }
+                    .listStyle(.inset)
                 }
-                .listStyle(.inset)
             }
         } else {
             ContentUnavailableView("选择会话查看 Git", systemImage: "arrow.triangle.branch")
         }
     }
 
-    private func gitFileRow(conv: ConversationSummary, path: String, status: String, staged: Bool) -> some View {
-        HStack(spacing: 6) {
-            Text(status.isEmpty ? "M" : status)
+    private func gitFileRow(conv: ConversationSummary, file: GitFileChange, staged: Bool) -> some View {
+        let code = staged ? file.stagedShortCode : file.unstagedShortCode
+        return HStack(spacing: 6) {
+            Text(code.isEmpty ? "M" : code)
                 .font(.caption2.monospaced().bold())
                 .foregroundStyle(staged ? .green : .orange)
                 .frame(width: 18)
             Button {
-                Task { await openDiff(conv: conv, path: path, staged: staged) }
+                Task { await openDiff(conv: conv, path: file.path, staged: staged) }
             } label: {
-                Text(path)
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(file.path)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let oldPath = file.oldPath, !oldPath.isEmpty {
+                        Text("← \(oldPath)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
             }
             .buttonStyle(.plain)
             Spacer()
             Button {
                 Task {
                     if staged {
-                        await fleet.gitUnstage(conv: conv, path: path)
+                        await fleet.gitUnstage(conv: conv, path: file.path)
                     } else {
-                        await fleet.gitStage(conv: conv, path: path)
+                        await fleet.gitStage(conv: conv, path: file.path)
                     }
                     await loadGit(conv: conv)
                 }
@@ -213,6 +235,7 @@ struct WorkspaceInspectorView: View {
                     .font(.caption)
             }
             .buttonStyle(.borderless)
+            .help(staged ? "取消暂存" : "暂存文件")
         }
     }
 
@@ -234,7 +257,14 @@ struct WorkspaceInspectorView: View {
                                     .foregroundStyle(.green)
                             }
                         }
-                        if case .gatewayAuthRequired(let url) = fleet.statuses[profile.id] {
+                        if case .authRequired = fleet.statuses[profile.id] {
+                            Button("重新登录") {
+                                fleet.editingServerProfile = profile
+                                fleet.showAddServerSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else if case .gatewayAuthRequired(let url) = fleet.statuses[profile.id] {
                             Button("完成网关登录") {
                                 Task { await fleet.launchGatewayAuth(for: profile, url: url) }
                             }
@@ -265,34 +295,49 @@ struct WorkspaceInspectorView: View {
 
     private func loadTree(conv: ConversationSummary) async {
         loading = true
+        errorMessage = nil
         defer { loading = false }
-        if let resp = await fleet.fetchWorkspaceTree(conv: conv, path: currentDir) {
+        do {
+            let resp = try await fleet.fetchWorkspaceTree(conv: conv, path: currentDir)
             treeEntries = resp.entries.sorted { a, b in
                 if a.isDirectory != b.isDirectory { return a.isDirectory }
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
     private func loadGit(conv: ConversationSummary) async {
         loading = true
+        errorMessage = nil
         defer { loading = false }
-        gitStatus = await fleet.fetchGitStatus(conv: conv)
+        do {
+            gitStatus = try await fleet.fetchGitStatus(conv: conv)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func openFile(conv: ConversationSummary, path: String) async {
-        if let text = await fleet.fetchWorkspaceText(conv: conv, path: path) {
+        do {
+            let text = try await fleet.fetchWorkspaceText(conv: conv, path: path)
             previewTitle = path
             previewIsDiff = false
             previewContent = text.content
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
     private func openDiff(conv: ConversationSummary, path: String, staged: Bool) async {
-        if let diff = await fleet.fetchGitDiff(conv: conv, path: path, staged: staged) {
+        do {
+            let diff = try await fleet.fetchGitDiff(conv: conv, path: path, staged: staged)
             previewTitle = "\(staged ? "[Staged] " : "")\(path)"
             previewIsDiff = true
             previewContent = diff.unifiedText.isEmpty ? "（无文本差异或为二进制文件）" : diff.unifiedText
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
@@ -337,7 +382,7 @@ private struct CodeOrDiffSheet: View {
                     .padding(.vertical, 8)
                     .textSelection(.enabled)
                 } else {
-                    Text(content)
+                    Text(NativeSyntaxHighlighter.highlight(code: content, language: (title as NSString).pathExtension))
                         .font(.system(size: 12, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)

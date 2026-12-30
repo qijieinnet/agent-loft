@@ -26,7 +26,12 @@ public indirect enum OpenUIValue: Sendable, Equatable {
         switch self {
         case .string(let s): return s
         case .number(let n):
-            return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int64(n)) : String(n)
+            guard n.isFinite else { return nil }
+            if n.truncatingRemainder(dividingBy: 1) == 0,
+               n >= Double(Int64.min / 2), n <= Double(Int64.max / 2) {
+                return String(Int64(n))
+            }
+            return String(n)
         case .bool(let b): return b ? "true" : "false"
         default: return nil
         }
@@ -34,8 +39,10 @@ public indirect enum OpenUIValue: Sendable, Equatable {
 
     public var doubleValue: Double? {
         switch self {
-        case .number(let n): return n
-        case .string(let s): return Double(s)
+        case .number(let n): return n.isFinite ? n : nil
+        case .string(let s):
+            guard let v = Double(s), v.isFinite else { return nil }
+            return v
         default: return nil
         }
     }
@@ -221,6 +228,9 @@ public enum OpenUIParser {
     private struct Parser {
         let tokens: [Token]
         var pos: Int = 0
+        var nodeCount: Int = 0
+        static let maxDepth = 24
+        static let maxNodes = 600
 
         var current: Token { pos < tokens.count ? tokens[pos] : .eof }
 
@@ -270,7 +280,9 @@ public enum OpenUIParser {
             while current != .newline && current != .eof { pos += 1 }
         }
 
-        mutating func parseExpr() -> OpenUIValue? {
+        mutating func parseExpr(depth: Int = 0) -> OpenUIValue? {
+            guard depth < Self.maxDepth, nodeCount < Self.maxNodes else { return nil }
+            nodeCount += 1
             skipNewlines()
             switch current {
             case .string(let s):
@@ -278,14 +290,14 @@ public enum OpenUIParser {
                 return .string(s)
             case .number(let n):
                 pos += 1
-                return .number(n)
+                return n.isFinite ? .number(n) : .null
             case .stateVar(let name):
                 pos += 1
                 return .stateRef(name)
             case .atAction(let name):
                 pos += 1
                 if current == .lParen {
-                    let args = parseArgList()
+                    let args = parseArgList(depth: depth + 1)
                     return .action(name: name, args: args)
                 }
                 return .action(name: name, args: [])
@@ -295,26 +307,26 @@ public enum OpenUIParser {
                 if name == "false" { return .bool(false) }
                 if name == "null" { return .null }
                 if current == .lParen {
-                    let args = parseArgList()
+                    let args = parseArgList(depth: depth + 1)
                     return .component(name: name, args: args)
                 }
                 return .ref(name)
             case .lBracket:
-                return parseArray()
+                return parseArray(depth: depth + 1)
             case .lBrace:
-                return parseObject()
+                return parseObject(depth: depth + 1)
             default:
                 return nil
             }
         }
 
-        mutating func parseArgList() -> [OpenUIValue] {
-            guard current == .lParen else { return [] }
+        mutating func parseArgList(depth: Int) -> [OpenUIValue] {
+            guard current == .lParen, depth < Self.maxDepth else { return [] }
             pos += 1
             var args: [OpenUIValue] = []
             skipNewlines()
-            while current != .rParen && current != .eof {
-                if let expr = parseExpr() {
+            while current != .rParen && current != .eof && nodeCount < Self.maxNodes {
+                if let expr = parseExpr(depth: depth + 1) {
                     args.append(expr)
                 } else {
                     pos += 1
@@ -329,12 +341,13 @@ public enum OpenUIParser {
             return args
         }
 
-        mutating func parseArray() -> OpenUIValue {
+        mutating func parseArray(depth: Int) -> OpenUIValue {
+            guard depth < Self.maxDepth else { return .array([]) }
             pos += 1 // [
             var items: [OpenUIValue] = []
             skipNewlines()
-            while current != .rBracket && current != .eof {
-                if let expr = parseExpr() {
+            while current != .rBracket && current != .eof && nodeCount < Self.maxNodes {
+                if let expr = parseExpr(depth: depth + 1) {
                     items.append(expr)
                 } else {
                     pos += 1
@@ -349,11 +362,12 @@ public enum OpenUIParser {
             return .array(items)
         }
 
-        mutating func parseObject() -> OpenUIValue {
+        mutating func parseObject(depth: Int) -> OpenUIValue {
+            guard depth < Self.maxDepth else { return .object([]) }
             pos += 1 // {
             var pairs: [OpenUIEntry] = []
             skipNewlines()
-            while current != .rBrace && current != .eof {
+            while current != .rBrace && current != .eof && nodeCount < Self.maxNodes {
                 let key: String
                 switch current {
                 case .ident(let k): key = k; pos += 1
@@ -363,7 +377,7 @@ public enum OpenUIParser {
                 skipNewlines()
                 guard current == .colon else { continue }
                 pos += 1
-                if let val = parseExpr() {
+                if let val = parseExpr(depth: depth + 1) {
                     pairs.append(OpenUIEntry(key: key, value: val))
                 }
                 skipNewlines()

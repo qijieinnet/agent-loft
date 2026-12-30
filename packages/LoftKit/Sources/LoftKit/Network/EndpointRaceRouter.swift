@@ -2,6 +2,7 @@ import Foundation
 
 public enum EndpointProbeError: Error, LocalizedError, Equatable {
     case noEndpointsConfigured
+    case insecureRemoteEndpointBlocked(String)
     case allEndpointsFailed([String])
     case serverIdentityMismatch(expected: String, actual: String)
     case fingerprintMismatch(expected: String, actual: String)
@@ -12,6 +13,8 @@ public enum EndpointProbeError: Error, LocalizedError, Equatable {
         switch self {
         case .noEndpointsConfigured:
             return "未配置任何服务器地址"
+        case .insecureRemoteEndpointBlocked(let url):
+            return "出于安全限制，非本机地址必须使用 HTTPS：\(url)"
         case .allEndpointsFailed(let reasons):
             return "所有地址均不可达：\(reasons.joined(separator: "；"))"
         case .serverIdentityMismatch(let expected, let actual):
@@ -46,7 +49,14 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         headers: [String: String],
         timeout: TimeInterval
     ) async throws -> (identity: ServerIdentity, latencyMs: Int) {
-        let identityURL = endpoint.url.appendingPathComponent("api/server/identity")
+        guard var components = URLComponents(url: endpoint.url, resolvingAgainstBaseURL: false) else {
+            throw EndpointProbeError.invalidResponse(-1)
+        }
+        components.percentEncodedPath = "/api/server/identity"
+        guard let identityURL = components.url else {
+            throw EndpointProbeError.invalidResponse(-1)
+        }
+
         var request = URLRequest(url: identityURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -68,7 +78,6 @@ public final class URLEndpointProber: EndpointProber, Sendable {
             throw EndpointProbeError.gatewayLoginRequired(finalURL)
         }
         if http.statusCode == 404 {
-            // Backward compatibility fallback for servers that haven't upgraded to M0 yet.
             return try await probeLegacyMe(endpoint: endpoint, headers: headers, timeout: timeout)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -83,7 +92,11 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         headers: [String: String],
         timeout: TimeInterval
     ) async throws -> (identity: ServerIdentity, latencyMs: Int) {
-        let meURL = endpoint.url.appendingPathComponent("api/me")
+        guard var components = URLComponents(url: endpoint.url, resolvingAgainstBaseURL: false) else {
+            throw EndpointProbeError.invalidResponse(-1)
+        }
+        components.percentEncodedPath = "/api/me"
+        guard let meURL = components.url else { throw EndpointProbeError.invalidResponse(-1) }
         var request = URLRequest(url: meURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
         for (k, v) in headers {
@@ -114,8 +127,9 @@ public final class URLEndpointProber: EndpointProber, Sendable {
     }
 }
 
-/// Probes all configured endpoints in parallel, validates host identity + TOFU fingerprint,
-/// and chooses the optimal reachable path (priority first, latency tie-breaker).
+/// Probes candidate endpoints in parallel with strict per-endpoint gateway credential scoping,
+/// enforces HTTPS for non-loopback endpoints (unless explicitly opted in), verifies host identity
+/// and TOFU fingerprint, and chooses the optimal reachable path.
 public struct EndpointRaceRouter: Sendable {
     private let prober: EndpointProber
     private let timeout: TimeInterval
@@ -127,7 +141,8 @@ public struct EndpointRaceRouter: Sendable {
 
     public func resolve(
         profile: ServerProfile,
-        gatewayHeaders: [String: String] = [:]
+        cfAccessClientSecret: String? = nil,
+        headersForEndpoint: (@Sendable (ServerEndpoint) -> [String: String])? = nil
     ) async throws -> ResolvedEndpoint {
         guard !profile.endpoints.isEmpty else {
             throw EndpointProbeError.noEndpointsConfigured
@@ -141,14 +156,23 @@ public struct EndpointRaceRouter: Sendable {
 
         let expectedServerId = profile.serverId
         let expectedFingerprint = profile.trustedFingerprint
+        let allowInsecureHTTP = profile.allowInsecureRemoteHTTP
+        let gateway = profile.gateway
 
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             for endpoint in profile.endpoints {
                 group.addTask {
+                    if !endpoint.isLoopback && !endpoint.isHTTPS && !allowInsecureHTTP {
+                        return .failure(EndpointProbeError.insecureRemoteEndpointBlocked(endpoint.url.absoluteString).localizedDescription)
+                    }
+
+                    let scopedHeaders = headersForEndpoint?(endpoint)
+                        ?? gateway.scopedHeaders(for: endpoint, cfAccessClientSecret: cfAccessClientSecret)
+
                     do {
                         let (identity, latencyMs) = try await prober.probe(
                             endpoint: endpoint,
-                            headers: gatewayHeaders,
+                            headers: scopedHeaders,
                             timeout: timeout
                         )
                         if let expectedServerId, !expectedServerId.isEmpty, identity.serverId != expectedServerId {

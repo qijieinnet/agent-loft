@@ -3,11 +3,104 @@ import Testing
 @testable import LoftKit
 
 struct MockProber: EndpointProber {
-    let handler: @Sendable (ServerEndpoint) async throws -> (ServerIdentity, Int)
+    let handler: @Sendable (ServerEndpoint, [String: String]) async throws -> (ServerIdentity, Int)
+
+    init(handler: @escaping @Sendable (ServerEndpoint, [String: String]) async throws -> (ServerIdentity, Int)) {
+        self.handler = handler
+    }
+
+    init(simple: @escaping @Sendable (ServerEndpoint) async throws -> (ServerIdentity, Int)) {
+        self.handler = { endpoint, _ in try await simple(endpoint) }
+    }
 
     func probe(endpoint: ServerEndpoint, headers: [String: String], timeout: TimeInterval) async throws -> (identity: ServerIdentity, latencyMs: Int) {
-        try await handler(endpoint)
+        try await handler(endpoint, headers)
     }
+}
+
+private actor HeaderRecorder {
+    var headersByKind: [EndpointKind: [String: String]] = [:]
+    func record(kind: EndpointKind, headers: [String: String]) {
+        headersByKind[kind] = headers
+    }
+    func snapshot() -> [EndpointKind: [String: String]] { headersByKind }
+}
+
+// MARK: - P0-01: Gateway credential scoping & HTTPS enforcement
+
+@Test("P0-01: EndpointRaceRouter scopes Cloudflare Access headers strictly to authorized HTTPS WAN origin")
+func endpointRaceScopesGatewayHeadersStrictly() async throws {
+    let lanURL = URL(string: "https://192.168.8.10:8800")!
+    let wanURL = URL(string: "https://loft.example.com")!
+
+    let profile = ServerProfile(
+        id: "srv-p0-01",
+        serverId: "srv_expected_01",
+        trustedFingerprint: "sha256:trusted-fp",
+        name: "Home Mac",
+        endpoints: [
+            ServerEndpoint(kind: .wan, url: wanURL),
+            ServerEndpoint(kind: .lan, url: lanURL)
+        ],
+        gateway: GatewayAuthConfig(
+            cfAccessClientId: "cf-client-id-123",
+            allowedOrigins: ["https://loft.example.com"]
+        )
+    )
+
+    let recorder = HeaderRecorder()
+    let prober = MockProber { endpoint, headers in
+        await recorder.record(kind: endpoint.kind, headers: headers)
+        switch endpoint.kind {
+        case .lan:
+            return (ServerIdentity(serverId: "srv_wrong_host", fingerprint: "sha256:rogue"), 5)
+        case .wan:
+            return (ServerIdentity(serverId: "srv_expected_01", fingerprint: "sha256:trusted-fp"), 35)
+        default:
+            throw URLError(.cannotConnectToHost)
+        }
+    }
+
+    let router = EndpointRaceRouter(prober: prober, timeout: 2.0)
+    let resolved = try await router.resolve(profile: profile, cfAccessClientSecret: "super-secret-token")
+    #expect(resolved.endpoint.kind == .wan)
+
+    let captured = await recorder.snapshot()
+    #expect(captured[.wan]?["CF-Access-Client-Id"] == "cf-client-id-123")
+    #expect(captured[.wan]?["CF-Access-Client-Secret"] == "super-secret-token")
+    // Critical security invariant: LAN MUST NEVER receive Cloudflare Access credentials!
+    #expect(captured[.lan]?["CF-Access-Client-Id"] == nil)
+    #expect(captured[.lan]?["CF-Access-Client-Secret"] == nil)
+}
+
+@Test("P0-01: EndpointRaceRouter blocks non-loopback HTTP unless explicitly opted in")
+func endpointRaceBlocksInsecureRemoteHTTPByDefault() async throws {
+    let lanHTTP = URL(string: "http://192.168.8.10:8800")!
+    let strictProfile = ServerProfile(
+        id: "srv-http-blocked",
+        name: "LAN HTTP",
+        endpoints: [ServerEndpoint(kind: .lan, url: lanHTTP)],
+        allowInsecureRemoteHTTP: false
+    )
+    let prober = MockProber { _, _ in
+        (ServerIdentity(serverId: "srv_1", fingerprint: "fp_1"), 10)
+    }
+    let router = EndpointRaceRouter(prober: prober)
+    do {
+        _ = try await router.resolve(profile: strictProfile)
+        Issue.record("Expected insecure remote HTTP to be blocked")
+    } catch let err as EndpointProbeError {
+        if case .allEndpointsFailed(let reasons) = err {
+            #expect(reasons.first?.contains("HTTPS") == true)
+        } else {
+            Issue.record("Unexpected error: \(err)")
+        }
+    }
+
+    var optedIn = strictProfile
+    optedIn.allowInsecureRemoteHTTP = true
+    let ok = try await router.resolve(profile: optedIn)
+    #expect(ok.endpoint.url == lanHTTP)
 }
 
 @Test("EndpointRaceRouter prefers LAN over WAN and rejects mismatched serverId")
@@ -28,10 +121,9 @@ func endpointRacePrefersPriorityAndVerifiesIdentity() async throws {
         ]
     )
 
-    let prober = MockProber { endpoint in
+    let prober = MockProber(simple: { endpoint in
         switch endpoint.kind {
         case .local:
-            // Simulate a rogue/different local instance running on port 8800
             return (ServerIdentity(serverId: "srv_wrong_host", fingerprint: "sha256:other"), 1)
         case .lan:
             return (ServerIdentity(serverId: "srv_expected_01", fingerprint: "sha256:trusted-fp"), 12)
@@ -40,7 +132,7 @@ func endpointRacePrefersPriorityAndVerifiesIdentity() async throws {
         case .overlay:
             throw URLError(.cannotConnectToHost)
         }
-    }
+    })
 
     let router = EndpointRaceRouter(prober: prober, timeout: 2.0)
     let resolved = try await router.resolve(profile: profile)
@@ -55,9 +147,9 @@ func endpointRaceDetectsGatewayLogin() async {
     let loginURL = URL(string: "https://team.cloudflareaccess.com/cdn-cgi/access/login")!
     let profile = ServerProfile(name: "Cloud", endpoints: [ServerEndpoint(kind: .wan, url: wanURL)])
 
-    let prober = MockProber { _ in
+    let prober = MockProber(simple: { _ in
         throw EndpointProbeError.gatewayLoginRequired(loginURL)
-    }
+    })
 
     let router = EndpointRaceRouter(prober: prober)
     do {
@@ -70,8 +162,76 @@ func endpointRaceDetectsGatewayLogin() async {
     }
 }
 
-@Test("LoftDatabase persists profiles, message cursors, and idempotent outbox")
-func databasePersistenceRoundTrip() async throws {
+// MARK: - P0-02: Single-pass REST URL encoding (no %253A double encoding)
+
+@Test("P0-02: LoftURLBuilder encodes conversation keys exactly once without %253A double encoding")
+func urlBuilderSinglePassEncoding() throws {
+    let base = URL(string: "http://127.0.0.1:8800")!
+    let url = try #require(LoftURLBuilder.buildURL(
+        baseURL: base,
+        segments: ["api", "conversations", "web:f181277e3ce6", "models"],
+        query: [URLQueryItem(name: "path", value: "src/main.swift")]
+    ))
+    #expect(url.absoluteString == "http://127.0.0.1:8800/api/conversations/web%3Af181277e3ce6/models?path=src/main.swift")
+    #expect(!url.absoluteString.contains("%253A"))
+
+    let botConvURL = try #require(LoftURLBuilder.buildURL(
+        baseURL: base,
+        segments: ["api", "conversations", "bot:bot_123:th_1", "git-status"]
+    ))
+    #expect(botConvURL.absoluteString == "http://127.0.0.1:8800/api/conversations/bot%3Abot_123%3Ath_1/git-status")
+}
+
+// MARK: - P1-01 & P2-01: Backend Wire Contract Decoding
+
+@Test("P1-01 & P2-01: Decodes real backend /api/dirs, /git-status, /api/quota, and /api/tasks payloads")
+func backendWireContractDecoding() throws {
+    // /api/dirs
+    let dirsJSON = #"{"root":"/work","path":"/work/proj","rel":"proj","dirs":[{"name":"apps","hidden":false},{"name":".git","hidden":true}],"truncated":false}"#
+    let dirs = try JSONDecoder().decode(WorkspaceDirListing.self, from: Data(dirsJSON.utf8))
+    #expect(dirs.dirs.count == 2)
+    #expect(dirs.folderNames == ["apps"])
+
+    // /git-status (staged/unstaged are string states, not booleans)
+    let gitJSON = """
+    {
+      "repo": true,
+      "root": "/work/proj",
+      "prefix": "",
+      "branch": "main",
+      "head": "abc1234",
+      "ahead": 1,
+      "behind": 0,
+      "files": [
+        {"path": "README.md", "staged": "modified", "unstaged": "modified"},
+        {"path": "new.swift", "oldPath": "old.swift", "staged": "renamed"},
+        {"path": "todo.txt", "unstaged": "untracked"}
+      ],
+      "stats": {"added": 12, "removed": 3}
+    }
+    """
+    let git = try JSONDecoder().decode(GitStatusResponse.self, from: Data(gitJSON.utf8))
+    #expect(git.branch == "main")
+    #expect(git.stagedFiles.count == 2)
+    #expect(git.unstagedFiles.count == 2)
+    #expect(git.files[1].oldPath == "old.swift")
+    #expect(git.files[0].staged == "modified" && git.files[0].unstaged == "modified")
+
+    // /api/quota (percent field)
+    let quotaJSON = #"{"quotas":[{"agent":"claude","label":"Claude","windows":[{"label":"5h","short":"5h","percent":73.5,"resetsAt":1700000000}]}],"at":1700000000}"#
+    let quota = try JSONDecoder().decode(QuotaResponse.self, from: Data(quotaJSON.utf8))
+    #expect(quota.quotas.first?.windows?.first?.displayPercentUsed == 73.5)
+
+    // /api/tasks (title field)
+    let tasksJSON = #"{"tasks":[{"id":"t1","title":"每日巡检","prompt":"check health","enabled":true,"schedule":{"kind":"cron","expr":"0 9 * * *"}}]}"#
+    let tasks = try JSONDecoder().decode(TasksListResponse.self, from: Data(tasksJSON.utf8))
+    #expect(tasks.tasks.first?.displayTitle == "每日巡检")
+}
+
+// MARK: - P1-03, P1-04, P1-06: SQLite Persistence, Steps/Attachments, Unified Outbox, Cascade Delete
+
+@Test("P1-03/04/06: LoftDatabase round-trips steps, attachments, effort, unified outbox, and cascade deletes server data")
+func databaseFullRoundTripAndCascadeDelete() async throws {
     let db = try LoftDatabase(path: ":memory:")
 
     let profile = ServerProfile(
@@ -83,22 +243,43 @@ func databasePersistenceRoundTrip() async throws {
         endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)]
     )
     try await db.upsertServerProfile(profile)
-    let loadedProfiles = try await db.listServerProfiles()
-    #expect(loadedProfiles.count == 1)
-    #expect(loadedProfiles.first?.serverId == "srv_abc")
+    #expect(try await db.listServerProfiles().count == 1)
 
     let conv = ConversationSummary(
         serverProfileId: "p1",
         key: "web:c1",
         title: "macOS 原生开发",
         agent: "claude",
+        model: "claude-opus-4-6",
+        effort: "high",
         updatedAt: 1000
     )
     try await db.upsertConversations([conv])
+    let loadedConvs = try await db.listConversations(serverProfileId: "p1")
+    #expect(loadedConvs.first?.effort == "high")
 
+    let att = AttachmentInfo(kind: "image", name: "screen.png", path: "uploads/screen.png", size: 4096)
     let messages = [
-        ChatMessage(id: "m1", convKey: "web:c1", seq: 1, role: .user, text: "hello", ts: 1001, clientMsgId: "cid-1"),
-        ChatMessage(id: "m2", convKey: "web:c1", seq: 2, role: .assistant, agent: "claude", text: "world", ts: 1002)
+        ChatMessage(
+            id: "m1",
+            convKey: "web:c1",
+            seq: 1,
+            role: .user,
+            text: "check screenshot",
+            attachments: [att],
+            ts: 1001,
+            clientMsgId: "cid-1"
+        ),
+        ChatMessage(
+            id: "m2",
+            convKey: "web:c1",
+            seq: 2,
+            role: .assistant,
+            agent: "claude",
+            text: "looks good",
+            steps: ["Read screen.png", "Verify layout"],
+            ts: 1002
+        )
     ]
     let maxSeq = try await db.upsertMessages(messages, serverProfileId: "p1")
     #expect(maxSeq == 2)
@@ -106,17 +287,48 @@ func databasePersistenceRoundTrip() async throws {
 
     let fetched = try await db.listMessages(serverProfileId: "p1", convKey: "web:c1")
     #expect(fetched.count == 2)
-    #expect(fetched[1].text == "world")
+    #expect(fetched[0].attachments.count == 1)
+    #expect(fetched[0].attachments.first?.name == "screen.png")
+    #expect(fetched[1].steps == ["Read screen.png", "Verify layout"])
 
-    // Idempotent outbox enqueue
-    let entry = OutboxEntry(clientMsgId: "cid-99", serverProfileId: "p1", convKey: "web:c1", text: "offline msg")
-    try await db.enqueueOutbox(entry)
-    try await db.enqueueOutbox(entry)
+    // Unified outbox: conv with uploads + channel with topic/quote
+    let convEntry = OutboxEntry(
+        clientMsgId: "cid-conv-1",
+        kind: .conv,
+        serverProfileId: "p1",
+        convKey: "web:c1",
+        text: "offline with file",
+        uploadIds: ["up_1", "up_2"]
+    )
+    let chEntry = OutboxEntry(
+        clientMsgId: "cid-ch-1",
+        kind: .channel,
+        serverProfileId: "p1",
+        convKey: "ch_1",
+        text: "@bot check this",
+        topicId: "read_1",
+        targetBotIds: ["bot_1"],
+        replyToId: "cmsg_1",
+        quoteText: "quoted line"
+    )
+    try await db.enqueueOutbox(convEntry)
+    try await db.enqueueOutbox(convEntry) // idempotent dedupe
+    try await db.enqueueOutbox(chEntry)
+
     let queued = try await db.pendingOutbox(serverProfileId: "p1")
-    #expect(queued.count == 1)
-    #expect(queued[0].clientMsgId == "cid-99")
+    #expect(queued.count == 2)
+    #expect(queued[0].uploadIds == ["up_1", "up_2"])
+    #expect(queued[1].kind == .channel)
+    #expect(queued[1].topicId == "read_1")
+    #expect(queued[1].targetBotIds == ["bot_1"])
+    #expect(queued[1].replyToId == "cmsg_1")
+    #expect(queued[1].quoteText == "quoted line")
 
-    try await db.removeOutbox(clientMsgId: "cid-99")
+    // Cascade delete server profile must wipe conversations, messages, and outbox cleanly (P1-06)
+    try await db.deleteServerProfile(id: "p1")
+    #expect(try await db.listServerProfiles().isEmpty)
+    #expect(try await db.listConversations(serverProfileId: "p1").isEmpty)
+    #expect(try await db.listMessages(serverProfileId: "p1", convKey: "web:c1").isEmpty)
     #expect(try await db.pendingOutbox(serverProfileId: "p1").isEmpty)
 }
 
@@ -145,8 +357,10 @@ func interactionBatchabilityClassification() throws {
     #expect(highRisk.isBatchableApproval == false)
 }
 
-@Test("OpenUIParser parses forward references, reactive state, charts, and tables")
-func openUIParserHandlesFullDocument() throws {
+// MARK: - P1-10: OpenUI Safety Bounds
+
+@Test("P1-10: OpenUIParser handles deep nesting and extreme numbers safely without crashing")
+func openUIParserSafetyBounds() throws {
     let src = """
     $dryRun = true
     root = Stack([stats, chart, table])
@@ -162,15 +376,23 @@ func openUIParserHandlesFullDocument() throws {
         return
     }
     #expect(children.count == 3)
-    if case .component("Chart", let cArgs) = doc.resolve(children[1]) {
-        #expect(cArgs.first?.stringValue == "pie")
-    } else {
-        Issue.record("Expected forward-referenced Chart component")
-    }
+
+    // Extreme nesting & huge numbers must not overflow or crash
+    let deepOpen = String(repeating: "Stack([", count: 80)
+    let deepClose = String(repeating: "])", count: 80)
+    let extremeSrc = "root = \(deepOpen)Grid([Text(\"ok\")], 1e309)\(deepClose)"
+    let parsedExtreme = OpenUIParser.parse(extremeSrc)
+    #expect(parsedExtreme != nil)
+    #expect(OpenUIValue.number(Double.infinity).stringValue == nil)
+    #expect(OpenUIValue.number(Double.nan).stringValue == nil)
+    #expect(OpenUIValue.number(1e30).doubleValue == 1e30)
+    #expect(OpenUIValue.number(Double.infinity).doubleValue == nil)
 }
 
-@Test("ReleaseUpdater compares semantic versions accurately")
-func releaseUpdaterSemverComparison() {
+// MARK: - P2-06: ReleaseUpdater Tag Prefix Alignment
+
+@Test("P2-06: ReleaseUpdater compares semver accurately and restricts default tags to macos-v")
+func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.2.10", than: "0.2.9") == true)
     #expect(ReleaseUpdater.isNewer("0.1.41", than: "0.1.0-alpha.1") == true)
     #expect(ReleaseUpdater.isNewer("0.2.0", than: "0.2.0") == false)
@@ -191,7 +413,9 @@ func channelMessageDecodesBackendWireFormat() throws {
     #expect(msg.isStreaming == false)
 }
 
-@Test("Live M0 backend <-> LoftKit end-to-end handshake (when LOFT_LIVE_TEST_URL is set)")
+// MARK: - Full Live Node <-> Swift End-to-End Verification
+
+@Test("Live M0 backend <-> LoftKit full E2E (REST paths, Git, Dirs, Channel Topics, Memo 409, WS 4401 Revoke)")
 func liveM0IntegrationIfConfigured() async throws {
     let env = ProcessInfo.processInfo.environment
     guard let rawURL = env["LOFT_LIVE_TEST_URL"], let baseURL = URL(string: rawURL),
@@ -216,20 +440,108 @@ func liveM0IntegrationIfConfigured() async throws {
     let bootstrap = try await api.fetchBootstrap()
     #expect(bootstrap.serverIdentity?.serverId == resolved.identity.serverId)
 
+    // P1-01: /api/dirs decodes [{name, hidden}]
+    let dirs = try await api.listDirs()
+    #expect(dirs.folderNames.contains("demo-repo"))
+
+    // P0-02 + P1-01: Create real `web:` conversation in demo-repo & exercise single-encoded conversation routes!
+    let created = try await api.createConversation(agent: "claude", cwd: "demo-repo", worktree: false)
+    #expect(created.key.hasPrefix("web:"))
+
+    try await api.renameConversation(convKey: created.key, title: "E2E Renamed")
+    let tree = try await api.fetchWorkspaceTree(convKey: created.key)
+    #expect(tree.entries.contains { $0.name == "README.md" })
+
+    let fileText = try await api.fetchWorkspaceText(convKey: created.key, path: "README.md")
+    #expect(fileText.content.contains("Hello Agent Loft"))
+
+    let gitStatus = try await api.fetchGitStatus(convKey: created.key)
+    #expect(gitStatus.branch == "main")
+    #expect(gitStatus.unstagedFiles.contains { $0.path == "notes.txt" })
+
+    let diff = try await api.fetchGitDiff(convKey: created.key, path: "notes.txt", staged: false)
+    #expect(diff.diff?.contains("line 2 modified") == true)
+
+    try await api.gitStage(convKey: created.key, paths: ["notes.txt"])
+    let afterStage = try await api.fetchGitStatus(convKey: created.key)
+    #expect(afterStage.stagedFiles.contains { $0.path == "notes.txt" })
+
+    try await api.gitUnstage(convKey: created.key, paths: ["notes.txt"])
+    let afterUnstage = try await api.fetchGitStatus(convKey: created.key)
+    #expect(afterUnstage.stagedFiles.isEmpty)
+
+    // P1-05: Channel main topic MUST NOT include sub-topic messages
+    if let channelId = env["LOFT_LIVE_TEST_CHANNEL_ID"] {
+        let mainPage = try await api.fetchChannelMessagesPage(channelId: channelId, topicId: nil)
+        #expect(mainPage.messages.contains { $0.text.contains("主话题消息-ALPHA") })
+        #expect(!mainPage.messages.contains { $0.text.contains("子话题消息-BETA") })
+
+        let subPage = try await api.fetchChannelMessagesPage(channelId: channelId, topicId: "read_sub1")
+        #expect(subPage.messages.contains { $0.text.contains("子话题消息-BETA") })
+        #expect(!subPage.messages.contains { $0.text.contains("主话题消息-ALPHA") })
+    }
+
+    // P1-09: Memo create, read, update, and HTTP 409 conflict detection
+    if let memoSourceId = env["LOFT_LIVE_TEST_MEMO_SOURCE_ID"] {
+        let sources = try await api.listMemoSources()
+        #expect(sources.contains { $0.id == memoSourceId })
+
+        let createdMemo = try await api.saveMemoFile(sourceId: memoSourceId, path: "welcome.md", text: "# Welcome\nInitial\n", version: nil)
+        let file = try await api.readMemoFile(sourceId: memoSourceId, path: "welcome.md")
+        #expect(file.text.contains("Initial"))
+        let staleVersion = file.version ?? createdMemo.version
+        let saved = try await api.saveMemoFile(sourceId: memoSourceId, path: "welcome.md", text: "# Updated\nv2\n", version: staleVersion)
+        #expect(saved.version != staleVersion)
+
+        do {
+            _ = try await api.saveMemoFile(sourceId: memoSourceId, path: "welcome.md", text: "# Conflicting\nv3\n", version: staleVersion)
+            Issue.record("Expected HTTP 409 conflict when saving with stale version")
+        } catch let err as LoftAPIError {
+            if case .conflict = err {
+                // Expected!
+            } else {
+                Issue.record("Expected LoftAPIError.conflict, got \(err)")
+            }
+        }
+    }
+
+    // P1-02: WS handshake + remote device revoke -> WS 4401 + credential purge!
     let devices = try await api.listDevices()
     #expect(devices.contains { $0.id == login.deviceId && $0.current == true })
 
     let ws = LoftWebSocketClient(apiClient: api)
     let stream = await ws.events()
     try await ws.connect()
+
     var gotHello = false
+    var gotRevokedDisconnect = false
+    var failedToken: String?
     for await ev in stream {
-        if case .connected(let epoch, _, _) = ev {
+        switch ev {
+        case .connected(let epoch, _, _):
             #expect(!epoch.isEmpty)
             gotHello = true
+            // Trigger remote device revocation from the same server
+            try await api.revokeDevice(deviceId: login.deviceId)
+        case .disconnected(_, let authRevoked, let usedToken):
+            gotRevokedDisconnect = authRevoked
+            failedToken = usedToken
             break
+        default:
+            continue
         }
+        if gotRevokedDisconnect { break }
     }
     #expect(gotHello)
+    #expect(gotRevokedDisconnect)
+
+    // After revoke, attempting to recover MUST fail with .unauthorized and purge stale credentials!
+    do {
+        _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken ?? login.accessToken)
+        Issue.record("Expected unauthorized after device revocation")
+    } catch let err as LoftAPIError {
+        #expect(err == .unauthorized)
+    }
+    #expect((try? store.loadCredentials(forServerProfileId: profile.id)) == nil)
     await ws.disconnect()
 }

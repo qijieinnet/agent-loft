@@ -1,14 +1,30 @@
 import Foundation
 
+/// Matches backend `listWorkspaceDirs` (`src/core/config.ts:479`): `dirs: [{ name, hidden }]`.
+public struct WorkspaceDirItem: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let hidden: Bool
+
+    public init(name: String, hidden: Bool = false) {
+        self.name = name
+        self.hidden = hidden
+    }
+}
+
 public struct WorkspaceDirListing: Codable, Sendable {
-    public let path: String?
     public let root: String?
-    public let dirs: [String]?
-    public let entries: [WorkspaceEntry]?
+    public let path: String?
+    public let rel: String?
+    public let dirs: [WorkspaceDirItem]
+    public let truncated: Bool?
 
     public var folderNames: [String] {
-        if let dirs { return dirs }
-        return (entries ?? []).filter(\.isDirectory).map(\.name)
+        dirs.filter { !$0.hidden }.map(\.name)
+    }
+
+    public var allFolderNames: [String] {
+        dirs.map(\.name)
     }
 }
 
@@ -44,12 +60,19 @@ public struct MemoSaveResponse: Codable, Sendable {
 
 public struct ScheduledTaskItem: Codable, Sendable, Hashable, Identifiable {
     public let id: String
+    public let title: String?
     public let name: String?
     public let prompt: String?
     public let enabled: Bool?
     public let running: Bool?
     public let nextRunAt: Int64?
     public let convKey: String?
+
+    public var displayTitle: String {
+        if let title, !title.isEmpty { return title }
+        if let name, !name.isEmpty { return name }
+        return id
+    }
 }
 
 public struct TasksListResponse: Codable, Sendable {

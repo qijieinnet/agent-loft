@@ -24,7 +24,8 @@ private final class SQLiteHandle: @unchecked Sendable {
 }
 
 /// Zero-dependency native SQLite3 persistence layer (WAL mode) for offline-first caching,
-/// server profiles, multi-server federated conversations, incremental message cursors, and idempotent outbox.
+/// server profiles, multi-server federated conversations, complete message payloads (steps & attachments),
+/// incremental cursors, and unified private/group/attachment idempotent outbox.
 public actor LoftDatabase {
     private let handle: SQLiteHandle
     private var db: OpaquePointer { handle.raw }
@@ -62,6 +63,7 @@ public actor LoftDatabase {
             title TEXT NOT NULL,
             agent TEXT NOT NULL,
             model TEXT,
+            effort TEXT,
             cwd TEXT,
             bot_id TEXT,
             bot_role TEXT,
@@ -82,6 +84,8 @@ public actor LoftDatabase {
             agent TEXT,
             model TEXT,
             text TEXT NOT NULL,
+            steps_json TEXT,
+            attachments_json TEXT,
             footer TEXT,
             ts INTEGER NOT NULL,
             client_msg_id TEXT,
@@ -91,9 +95,15 @@ public actor LoftDatabase {
 
         CREATE TABLE IF NOT EXISTS outbox (
             client_msg_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'conv',
             server_profile_id TEXT NOT NULL,
             conv_key TEXT NOT NULL,
             text TEXT NOT NULL,
+            topic_id TEXT,
+            target_bot_ids_json TEXT,
+            uploads_json TEXT,
+            reply_to_id TEXT,
+            quote_text TEXT,
             created_at INTEGER NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT
@@ -101,6 +111,35 @@ public actor LoftDatabase {
         CREATE INDEX IF NOT EXISTS idx_outbox_server_created ON outbox (server_profile_id, created_at ASC);
         """
         try Self.executeRaw(schema, on: handle)
+
+        // Safe idempotent ALTER TABLE migrations for existing local caches
+        try addColumnIfMissing(on: handle, table: "conversations", column: "effort", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "messages", column: "steps_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "messages", column: "attachments_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "kind", def: "TEXT NOT NULL DEFAULT 'conv'")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "topic_id", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "target_bot_ids_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "uploads_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "reply_to_id", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "quote_text", def: "TEXT")
+    }
+
+    private static func addColumnIfMissing(on handle: OpaquePointer, table: String, column: String, def: String) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        var exists = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let namePtr = sqlite3_column_text(stmt, 1), String(cString: namePtr) == column {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            try Self.executeRaw("ALTER TABLE \(table) ADD COLUMN \(column) \(def);", on: handle)
+        }
     }
 
     // MARK: - Server Profiles
@@ -140,11 +179,26 @@ public actor LoftDatabase {
         return profiles
     }
 
+    /// Transactional cascade delete: removes profile AND all cached conversations, messages, and outbox rows.
     public func deleteServerProfile(id: String) throws {
-        let stmt = try prepare("DELETE FROM server_profiles WHERE id = ?;")
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        try stepDone(stmt)
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            for sql in [
+                "DELETE FROM outbox WHERE server_profile_id = ?;",
+                "DELETE FROM messages WHERE server_profile_id = ?;",
+                "DELETE FROM conversations WHERE server_profile_id = ?;",
+                "DELETE FROM server_profiles WHERE id = ?;"
+            ] {
+                let stmt = try prepare(sql)
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, 1, id)
+                try stepDone(stmt)
+            }
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
     }
 
     // MARK: - Conversations & Sync Cursors
@@ -155,13 +209,14 @@ public actor LoftDatabase {
         do {
             let sql = """
             INSERT INTO conversations (
-                server_profile_id, conv_key, title, agent, model, cwd,
+                server_profile_id, conv_key, title, agent, model, effort, cwd,
                 bot_id, bot_role, busy, unread_count, updated_at, synced_seq
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(server_profile_id, conv_key) DO UPDATE SET
                 title = excluded.title,
                 agent = excluded.agent,
                 model = excluded.model,
+                effort = COALESCE(excluded.effort, conversations.effort),
                 cwd = excluded.cwd,
                 bot_id = excluded.bot_id,
                 bot_role = excluded.bot_role,
@@ -180,13 +235,35 @@ public actor LoftDatabase {
                 bindText(stmt, 3, conv.title)
                 bindText(stmt, 4, conv.agent)
                 bindOptionalText(stmt, 5, conv.model)
-                bindOptionalText(stmt, 6, conv.cwd)
-                bindOptionalText(stmt, 7, conv.botId)
-                bindOptionalText(stmt, 8, conv.botRole)
-                sqlite3_bind_int(stmt, 9, conv.busy ? 1 : 0)
-                sqlite3_bind_int(stmt, 10, Int32(conv.unreadCount))
-                sqlite3_bind_int64(stmt, 11, conv.updatedAt)
-                sqlite3_bind_int64(stmt, 12, conv.syncedSeq)
+                bindOptionalText(stmt, 6, conv.effort)
+                bindOptionalText(stmt, 7, conv.cwd)
+                bindOptionalText(stmt, 8, conv.botId)
+                bindOptionalText(stmt, 9, conv.botRole)
+                sqlite3_bind_int(stmt, 10, conv.busy ? 1 : 0)
+                sqlite3_bind_int(stmt, 11, Int32(conv.unreadCount))
+                sqlite3_bind_int64(stmt, 12, conv.updatedAt)
+                sqlite3_bind_int64(stmt, 13, conv.syncedSeq)
+                try stepDone(stmt)
+            }
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    public func deleteConversation(serverProfileId: String, convKey: String) throws {
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            for sql in [
+                "DELETE FROM messages WHERE server_profile_id = ? AND conv_key = ?;",
+                "DELETE FROM outbox WHERE server_profile_id = ? AND conv_key = ?;",
+                "DELETE FROM conversations WHERE server_profile_id = ? AND conv_key = ?;"
+            ] {
+                let stmt = try prepare(sql)
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, 1, serverProfileId)
+                bindText(stmt, 2, convKey)
                 try stepDone(stmt)
             }
             try execute("COMMIT;")
@@ -200,13 +277,13 @@ public actor LoftDatabase {
         let sql: String
         if serverProfileId != nil {
             sql = """
-            SELECT server_profile_id, conv_key, title, agent, model, cwd,
+            SELECT server_profile_id, conv_key, title, agent, model, effort, cwd,
                    bot_id, bot_role, busy, unread_count, updated_at, synced_seq
             FROM conversations WHERE server_profile_id = ? ORDER BY updated_at DESC;
             """
         } else {
             sql = """
-            SELECT server_profile_id, conv_key, title, agent, model, cwd,
+            SELECT server_profile_id, conv_key, title, agent, model, effort, cwd,
                    bot_id, bot_role, busy, unread_count, updated_at, synced_seq
             FROM conversations ORDER BY updated_at DESC;
             """
@@ -224,13 +301,14 @@ public actor LoftDatabase {
                 title: readText(stmt, 2) ?? "",
                 agent: readText(stmt, 3) ?? "claude",
                 model: readText(stmt, 4),
-                cwd: readText(stmt, 5),
-                botId: readText(stmt, 6),
-                botRole: readText(stmt, 7),
-                busy: sqlite3_column_int(stmt, 8) != 0,
-                unreadCount: Int(sqlite3_column_int(stmt, 9)),
-                updatedAt: sqlite3_column_int64(stmt, 10),
-                syncedSeq: sqlite3_column_int64(stmt, 11)
+                effort: readText(stmt, 5),
+                cwd: readText(stmt, 6),
+                botId: readText(stmt, 7),
+                botRole: readText(stmt, 8),
+                busy: sqlite3_column_int(stmt, 9) != 0,
+                unreadCount: Int(sqlite3_column_int(stmt, 10)),
+                updatedAt: sqlite3_column_int64(stmt, 11),
+                syncedSeq: sqlite3_column_int64(stmt, 12)
             ))
         }
         return items
@@ -240,17 +318,21 @@ public actor LoftDatabase {
 
     public func upsertMessages(_ messages: [ChatMessage], serverProfileId: String) throws -> Int64 {
         guard !messages.isEmpty else { return 0 }
+        let encoder = JSONEncoder()
         try execute("BEGIN IMMEDIATE;")
         var maxSeq: Int64 = 0
         do {
             let sql = """
             INSERT INTO messages (
-                server_profile_id, conv_key, msg_id, seq, role, agent, model, text, footer, ts, client_msg_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                server_profile_id, conv_key, msg_id, seq, role, agent, model, text,
+                steps_json, attachments_json, footer, ts, client_msg_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(server_profile_id, conv_key, msg_id) DO UPDATE SET
                 seq = MAX(messages.seq, excluded.seq),
                 text = excluded.text,
-                footer = excluded.footer,
+                steps_json = COALESCE(excluded.steps_json, messages.steps_json),
+                attachments_json = COALESCE(excluded.attachments_json, messages.attachments_json),
+                footer = COALESCE(excluded.footer, messages.footer),
                 model = COALESCE(excluded.model, messages.model);
             """
             let stmt = try prepare(sql)
@@ -267,9 +349,13 @@ public actor LoftDatabase {
                 bindOptionalText(stmt, 6, msg.agent)
                 bindOptionalText(stmt, 7, msg.model)
                 bindText(stmt, 8, msg.text)
-                bindOptionalText(stmt, 9, msg.footer)
-                sqlite3_bind_int64(stmt, 10, msg.ts)
-                bindOptionalText(stmt, 11, msg.clientMsgId)
+                let stepsJSON = msg.steps.isEmpty ? nil : (try? String(data: encoder.encode(msg.steps), encoding: .utf8))
+                let attJSON = msg.attachments.isEmpty ? nil : (try? String(data: encoder.encode(msg.attachments), encoding: .utf8))
+                bindOptionalText(stmt, 9, stepsJSON)
+                bindOptionalText(stmt, 10, attJSON)
+                bindOptionalText(stmt, 11, msg.footer)
+                sqlite3_bind_int64(stmt, 12, msg.ts)
+                bindOptionalText(stmt, 13, msg.clientMsgId)
                 try stepDone(stmt)
                 maxSeq = max(maxSeq, msg.seq)
                 convMax[msg.convKey] = max(convMax[msg.convKey] ?? 0, msg.seq)
@@ -298,7 +384,7 @@ public actor LoftDatabase {
 
     public func listMessages(serverProfileId: String, convKey: String) throws -> [ChatMessage] {
         let sql = """
-        SELECT msg_id, conv_key, seq, role, agent, model, text, footer, ts, client_msg_id
+        SELECT msg_id, conv_key, seq, role, agent, model, text, steps_json, attachments_json, footer, ts, client_msg_id
         FROM messages
         WHERE server_profile_id = ? AND conv_key = ?
         ORDER BY seq ASC, ts ASC;
@@ -307,9 +393,12 @@ public actor LoftDatabase {
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, serverProfileId)
         bindText(stmt, 2, convKey)
+        let decoder = JSONDecoder()
         var result: [ChatMessage] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let role = MessageRole(rawValue: readText(stmt, 3) ?? "assistant") ?? .assistant
+            let steps: [String] = readText(stmt, 7).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
+            let attachments: [AttachmentInfo] = readText(stmt, 8).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([AttachmentInfo].self, from: $0) } ?? []
             result.append(ChatMessage(
                 id: readText(stmt, 0) ?? "",
                 convKey: readText(stmt, 1) ?? convKey,
@@ -318,9 +407,11 @@ public actor LoftDatabase {
                 agent: readText(stmt, 4),
                 model: readText(stmt, 5),
                 text: readText(stmt, 6) ?? "",
-                footer: readText(stmt, 7),
-                ts: sqlite3_column_int64(stmt, 8),
-                clientMsgId: readText(stmt, 9)
+                steps: steps,
+                attachments: attachments,
+                footer: readText(stmt, 9),
+                ts: sqlite3_column_int64(stmt, 10),
+                clientMsgId: readText(stmt, 11)
             ))
         }
         return result
@@ -337,44 +428,74 @@ public actor LoftDatabase {
         return 0
     }
 
-    // MARK: - Outbox (Idempotent Offline Send Queue)
+    // MARK: - Outbox (Unified Private / Group / Attachment Idempotent Queue)
 
     public func enqueueOutbox(_ entry: OutboxEntry) throws {
+        let encoder = JSONEncoder()
         let sql = """
-        INSERT OR IGNORE INTO outbox (client_msg_id, server_profile_id, conv_key, text, created_at, attempts, last_error)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
+        INSERT OR IGNORE INTO outbox (
+            client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
+            target_bot_ids_json, uploads_json, reply_to_id, quote_text,
+            created_at, attempts, last_error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, entry.clientMsgId)
-        bindText(stmt, 2, entry.serverProfileId)
-        bindText(stmt, 3, entry.convKey)
-        bindText(stmt, 4, entry.text)
-        sqlite3_bind_int64(stmt, 5, entry.createdAt)
-        sqlite3_bind_int(stmt, 6, Int32(entry.attempts))
-        bindOptionalText(stmt, 7, entry.lastError)
+        bindText(stmt, 2, entry.kind.rawValue)
+        bindText(stmt, 3, entry.serverProfileId)
+        bindText(stmt, 4, entry.convKey)
+        bindText(stmt, 5, entry.text)
+        bindOptionalText(stmt, 6, entry.topicId)
+        let botsJSON = entry.targetBotIds.isEmpty ? nil : (try? String(data: encoder.encode(entry.targetBotIds), encoding: .utf8))
+        let uploadsJSON = entry.uploadIds.isEmpty ? nil : (try? String(data: encoder.encode(entry.uploadIds), encoding: .utf8))
+        bindOptionalText(stmt, 7, botsJSON)
+        bindOptionalText(stmt, 8, uploadsJSON)
+        bindOptionalText(stmt, 9, entry.replyToId)
+        bindOptionalText(stmt, 10, entry.quoteText)
+        sqlite3_bind_int64(stmt, 11, entry.createdAt)
+        sqlite3_bind_int(stmt, 12, Int32(entry.attempts))
+        bindOptionalText(stmt, 13, entry.lastError)
         try stepDone(stmt)
     }
 
     public func pendingOutbox(serverProfileId: String? = nil) throws -> [OutboxEntry] {
         let sql = serverProfileId == nil
-            ? "SELECT client_msg_id, server_profile_id, conv_key, text, created_at, attempts, last_error FROM outbox ORDER BY created_at ASC;"
-            : "SELECT client_msg_id, server_profile_id, conv_key, text, created_at, attempts, last_error FROM outbox WHERE server_profile_id = ? ORDER BY created_at ASC;"
+            ? """
+              SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
+                     target_bot_ids_json, uploads_json, reply_to_id, quote_text, created_at, attempts, last_error
+              FROM outbox ORDER BY created_at ASC;
+              """
+            : """
+              SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
+                     target_bot_ids_json, uploads_json, reply_to_id, quote_text, created_at, attempts, last_error
+              FROM outbox WHERE server_profile_id = ? ORDER BY created_at ASC;
+              """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         if let serverProfileId {
             bindText(stmt, 1, serverProfileId)
         }
+        let decoder = JSONDecoder()
         var rows: [OutboxEntry] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let kind = OutboxKind(rawValue: readText(stmt, 1) ?? "conv") ?? .conv
+            let bots = readText(stmt, 6).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
+            let uploads = readText(stmt, 7).flatMap { $0.data(using: .utf8) }.flatMap { try? decoder.decode([String].self, from: $0) } ?? []
             rows.append(OutboxEntry(
                 clientMsgId: readText(stmt, 0) ?? "",
-                serverProfileId: readText(stmt, 1) ?? "",
-                convKey: readText(stmt, 2) ?? "",
-                text: readText(stmt, 3) ?? "",
-                createdAt: sqlite3_column_int64(stmt, 4),
-                attempts: Int(sqlite3_column_int(stmt, 5)),
-                lastError: readText(stmt, 6)
+                kind: kind,
+                serverProfileId: readText(stmt, 2) ?? "",
+                convKey: readText(stmt, 3) ?? "",
+                text: readText(stmt, 4) ?? "",
+                topicId: readText(stmt, 5),
+                targetBotIds: bots,
+                uploadIds: uploads,
+                replyToId: readText(stmt, 8),
+                quoteText: readText(stmt, 9),
+                createdAt: sqlite3_column_int64(stmt, 10),
+                attempts: Int(sqlite3_column_int(stmt, 11)),
+                lastError: readText(stmt, 12)
             ))
         }
         return rows

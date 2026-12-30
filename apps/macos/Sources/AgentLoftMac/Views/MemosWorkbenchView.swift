@@ -13,11 +13,17 @@ struct MemosWorkbenchView: View {
     @ViewState private var activeFilePath: String? = nil
     @ViewState private var editorText: String = ""
     @ViewState private var fileVersion: String? = nil
+    @ViewState private var editRevision: Int = 0
+    @ViewState private var savedRevision: Int = 0
+    @ViewState private var saving: Bool = false
+    @ViewState private var conflictMessage: String? = nil
     @ViewState private var showPreview: Bool = true
-    @ViewState private var dirty: Bool = false
     @ViewState private var statusText: String = ""
     @ViewState private var showNewNotePrompt: Bool = false
     @ViewState private var newNoteName: String = ""
+    @ViewState private var pendingNavigationAction: (() -> Void)? = nil
+
+    private var isDirty: Bool { editRevision != savedRevision }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,17 +31,24 @@ struct MemosWorkbenchView: View {
                 Label("备忘录", systemImage: "note.text")
                     .font(.headline)
 
-                Picker("", selection: $selectedSourceId) {
+                Picker("", selection: Binding(
+                    get: { selectedSourceId },
+                    set: { next in
+                        guard next != selectedSourceId else { return }
+                        guardUnsavedChanges {
+                            selectedSourceId = next
+                            currentDir = ""
+                            clearActiveEditor()
+                            Task { await loadTree() }
+                        }
+                    }
+                )) {
                     ForEach(sources) { src in
                         Text(src.name).tag(src.id)
                     }
                 }
                 .labelsHidden()
                 .frame(maxWidth: 180)
-                .onChange(of: selectedSourceId) { _, _ in
-                    currentDir = ""
-                    Task { await loadTree() }
-                }
 
                 Button {
                     newNoteName = ""
@@ -56,19 +69,41 @@ struct MemosWorkbenchView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
 
-                Button("保存") {
+                Button(saving ? "保存中…" : "保存") {
                     Task { await saveCurrent() }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!dirty || activeFilePath == nil)
+                .disabled(!isDirty || saving || activeFilePath == nil)
                 .keyboardShortcut("s", modifiers: [.command])
 
-                Button("关闭") { dismiss() }
-                    .controlSize(.small)
+                Button("关闭") {
+                    guardUnsavedChanges { dismiss() }
+                }
+                .controlSize(.small)
             }
             .padding(12)
             .background(.bar)
+
+            if let conflict = conflictMessage {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("版本冲突（409）：\(conflict) —— 本地草稿已保留")
+                        .font(.caption)
+                    Spacer()
+                    Button("重新加载远端版本") {
+                        if let path = activeFilePath {
+                            conflictMessage = nil
+                            Task { await openNote(path: path) }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.12))
+            }
 
             Divider()
 
@@ -97,7 +132,9 @@ struct MemosWorkbenchView: View {
                                 currentDir = path
                                 Task { await loadTree() }
                             } else {
-                                Task { await openNote(path: path) }
+                                guardUnsavedChanges {
+                                    Task { await openNote(path: path) }
+                                }
                             }
                         } label: {
                             HStack(spacing: 6) {
@@ -105,7 +142,7 @@ struct MemosWorkbenchView: View {
                                     .foregroundStyle(entry.directory ? .blue : .secondary)
                                     .font(.caption)
                                 Text(entry.name)
-                                    .font(.callout)
+                                    .font(.callout.weight(activeFilePath == path ? .semibold : .regular))
                                     .lineLimit(1)
                                 Spacer()
                             }
@@ -122,18 +159,27 @@ struct MemosWorkbenchView: View {
                 if let activeFilePath {
                     HSplitView {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(activeFilePath)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                            Divider()
-                            TextEditor(text: $editorText)
-                                .font(.system(size: 13, design: .monospaced))
-                                .padding(6)
-                                .onChange(of: editorText) { _, _ in
-                                    dirty = true
+                            HStack {
+                                Text(activeFilePath)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                if isDirty {
+                                    Text("· 未保存").font(.caption2).foregroundStyle(.orange)
                                 }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            Divider()
+                            TextEditor(text: Binding(
+                                get: { editorText },
+                                set: { next in
+                                    editorText = next
+                                    editRevision += 1
+                                }
+                            ))
+                            .font(.system(size: 13, design: .monospaced))
+                            .padding(6)
                         }
                         .frame(minWidth: 280)
 
@@ -163,6 +209,37 @@ struct MemosWorkbenchView: View {
                 Task { await createNewNote() }
             }
         }
+        .alert("存在未保存的修改", isPresented: Binding(
+            get: { pendingNavigationAction != nil },
+            set: { if !$0 { pendingNavigationAction = nil } }
+        )) {
+            Button("取消", role: .cancel) { pendingNavigationAction = nil }
+            Button("放弃修改并继续", role: .destructive) {
+                let action = pendingNavigationAction
+                pendingNavigationAction = nil
+                action?()
+            }
+        } message: {
+            Text("当前笔记有尚未保存的更改，切换将丢失这些编辑。")
+        }
+    }
+
+    private func guardUnsavedChanges(_ proceed: @escaping () -> Void) {
+        if isDirty {
+            pendingNavigationAction = proceed
+        } else {
+            proceed()
+        }
+    }
+
+    private func clearActiveEditor() {
+        activeFilePath = nil
+        editorText = ""
+        fileVersion = nil
+        editRevision = 0
+        savedRevision = 0
+        conflictMessage = nil
+        statusText = ""
     }
 
     private func loadSources() async {
@@ -185,31 +262,51 @@ struct MemosWorkbenchView: View {
     }
 
     private func openNote(path: String) async {
-        guard !selectedSourceId.isEmpty else { return }
-        if let file = await fleet.readMemoFile(serverProfileId: serverProfileId, sourceId: selectedSourceId, path: path) {
+        let capturedSource = selectedSourceId
+        guard !capturedSource.isEmpty else { return }
+        if let file = await fleet.readMemoFile(serverProfileId: serverProfileId, sourceId: capturedSource, path: path),
+           capturedSource == selectedSourceId {
             activeFilePath = path
             editorText = file.text
             fileVersion = file.version
-            dirty = false
+            editRevision = 0
+            savedRevision = 0
+            conflictMessage = nil
             statusText = ""
         }
     }
 
     private func saveCurrent() async {
-        guard let activeFilePath, !selectedSourceId.isEmpty else { return }
+        guard let targetPath = activeFilePath, !selectedSourceId.isEmpty else { return }
+        let capturedSource = selectedSourceId
+        let capturedText = editorText
+        let capturedVersion = fileVersion
+        let capturedRev = editRevision
+
+        saving = true
+        conflictMessage = nil
         statusText = "保存中…"
-        if let saved = await fleet.saveMemoFile(
-            serverProfileId: serverProfileId,
-            sourceId: selectedSourceId,
-            path: activeFilePath,
-            text: editorText,
-            version: fileVersion
-        ) {
+        defer { saving = false }
+
+        do {
+            let saved = try await fleet.saveMemoFile(
+                serverProfileId: serverProfileId,
+                sourceId: capturedSource,
+                path: targetPath,
+                text: capturedText,
+                version: capturedVersion
+            )
+            // Only apply saved state if user is still on the exact same source + file.
+            guard selectedSourceId == capturedSource && activeFilePath == targetPath else { return }
             fileVersion = saved.version
-            dirty = false
-            statusText = "已保存"
-        } else {
-            statusText = "保存失败"
+            // If user typed while save was in-flight, keep `isDirty == true`!
+            savedRevision = capturedRev
+            statusText = isDirty ? "已保存旧快照（有新编辑）" : "已保存"
+        } catch LoftAPIError.conflict(let msg) {
+            conflictMessage = msg
+            statusText = "版本冲突"
+        } catch {
+            statusText = "保存失败：\(error.localizedDescription)"
         }
     }
 
@@ -220,18 +317,24 @@ struct MemosWorkbenchView: View {
             name += ".md"
         }
         let target = currentDir.isEmpty ? name : "\(currentDir)/\(name)"
-        if let saved = await fleet.saveMemoFile(
-            serverProfileId: serverProfileId,
-            sourceId: selectedSourceId,
-            path: target,
-            text: "# \(name.replacingOccurrences(of: ".md", with: ""))\n\n",
-            version: nil
-        ) {
+        let initialBody = "# \(name.replacingOccurrences(of: ".md", with: ""))\n\n"
+        do {
+            let saved = try await fleet.saveMemoFile(
+                serverProfileId: serverProfileId,
+                sourceId: selectedSourceId,
+                path: target,
+                text: initialBody,
+                version: nil
+            )
             activeFilePath = target
-            editorText = "# \(name.replacingOccurrences(of: ".md", with: ""))\n\n"
+            editorText = initialBody
             fileVersion = saved.version
-            dirty = false
+            editRevision = 0
+            savedRevision = 0
+            conflictMessage = nil
             await loadTree()
+        } catch {
+            statusText = "创建失败：\(error.localizedDescription)"
         }
     }
 }

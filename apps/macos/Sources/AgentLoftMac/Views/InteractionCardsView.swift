@@ -9,17 +9,22 @@ struct InteractionCardsView: View {
 
     var body: some View {
         let active = interactions.filter { $0.settled == nil }
-        let batchable = active.filter(\.isBatchableApproval)
+        // Group batchable approvals strictly by `convKey` so multi-bot group channels
+        // never mix approvals from distinct Bot conversations into one `decide-batch` call.
+        let batchableByConv = Dictionary(grouping: active.filter(\.isBatchableApproval), by: \.convKey)
+        let sortedBatchGroups = batchableByConv.keys.sorted().compactMap { key in
+            batchableByConv[key]
+        }
         let standaloneApprovals = active.filter { $0.spec.kind == "approval" && !$0.isBatchableApproval }
         let questions = active.filter { $0.spec.kind == "question" }
 
         if !active.isEmpty {
             VStack(spacing: 8) {
-                if batchable.count >= 2 {
-                    BatchApprovalCard(serverProfileId: serverProfileId, items: batchable, fleet: fleet)
-                } else {
-                    ForEach(batchable) { item in
-                        SingleApprovalCard(serverProfileId: serverProfileId, item: item, fleet: fleet)
+                ForEach(Array(sortedBatchGroups.enumerated()), id: \.offset) { _, group in
+                    if group.count >= 2 {
+                        BatchApprovalCard(serverProfileId: serverProfileId, items: group, fleet: fleet)
+                    } else if let only = group.first {
+                        SingleApprovalCard(serverProfileId: serverProfileId, item: only, fleet: fleet)
                     }
                 }
 

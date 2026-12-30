@@ -40,7 +40,19 @@ struct OpenUIRendererView: View {
         return resolved
     }
 
-    private func renderNode(_ raw: OpenUIValue, in doc: OpenUIDocument) -> AnyView {
+    private static let maxRenderDepth = 16
+    private static let maxActionSteps = 16
+
+    private func safeInt(_ value: Double?, default fallback: Int, min lo: Int = Int.min / 2, max hi: Int = Int.max / 2) -> Int {
+        guard let v = value, v.isFinite else { return fallback }
+        let clamped = Swift.min(Swift.max(v, Double(lo)), Double(hi))
+        return Int(clamped)
+    }
+
+    private func renderNode(_ raw: OpenUIValue, in doc: OpenUIDocument, depth: Int = 0) -> AnyView {
+        guard depth < Self.maxRenderDepth else {
+            return AnyView(EmptyView())
+        }
         let node = eval(raw, in: doc)
         guard case .component(let name, let args) = node else {
             if let text = node.stringValue {
@@ -53,33 +65,33 @@ struct OpenUIRendererView: View {
         case "Stack":
             let children = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
             let direction = args.count > 1 ? eval(args[1], in: doc).stringValue ?? "vertical" : "vertical"
-            let gap = CGFloat(args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 10) : 10)
+            let gap = CGFloat(safeInt(args.count > 2 ? eval(args[2], in: doc).doubleValue : nil, default: 10, min: 0, max: 64))
             if direction == "horizontal" || direction == "row" {
                 return AnyView(
                     HStack(alignment: .top, spacing: gap) {
-                        ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                            renderNode(child, in: doc)
+                        ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
+                            renderNode(child, in: doc, depth: depth + 1)
                         }
                     }
                 )
             }
             return AnyView(
                 VStack(alignment: .leading, spacing: gap) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc)
+                    ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc, depth: depth + 1)
                     }
                 }
             )
 
         case "Grid":
             let children = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
-            let cols = max(1, min(6, Int(args.count > 1 ? (eval(args[1], in: doc).doubleValue ?? 2) : 2)))
-            let gap = CGFloat(args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 10) : 10)
+            let cols = safeInt(args.count > 1 ? eval(args[1], in: doc).doubleValue : nil, default: 2, min: 1, max: 6)
+            let gap = CGFloat(safeInt(args.count > 2 ? eval(args[2], in: doc).doubleValue : nil, default: 10, min: 0, max: 48))
             let gridItems = Array(repeating: GridItem(.flexible(), spacing: gap, alignment: .top), count: cols)
             return AnyView(
                 LazyVGrid(columns: gridItems, alignment: .leading, spacing: gap) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc)
+                    ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc, depth: depth + 1)
                     }
                 }
             )
@@ -98,8 +110,8 @@ struct OpenUIRendererView: View {
                             }
                         }
                     }
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc)
+                    ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc, depth: depth + 1)
                     }
                 }
                 .padding(12)
@@ -198,17 +210,21 @@ struct OpenUIRendererView: View {
 
         case "Progress":
             let label = args.first.flatMap { eval($0, in: doc).stringValue } ?? ""
-            let value = args.count > 1 ? (eval(args[1], in: doc).doubleValue ?? 0) : 0
-            let maxVal = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 100) : 100
+            let rawVal = args.count > 1 ? (eval(args[1], in: doc).doubleValue ?? 0) : 0
+            let rawMax = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 100) : 100
+            let safeMax = rawMax.isFinite && rawMax > 0 ? rawMax : 100
+            let safeVal = rawVal.isFinite ? min(max(rawVal, 0), safeMax) : 0
             let tone = args.count > 3 ? eval(args[3], in: doc).stringValue : nil
             return AnyView(
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(label).font(.caption.weight(.medium))
                         Spacer()
-                        Text("\(Int(value))/\(Int(maxVal))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(safeInt(safeVal, default: 0))/\(safeInt(safeMax, default: 100))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
-                    ProgressView(value: min(max(value, 0), maxVal), total: max(maxVal, 1))
+                    ProgressView(value: safeVal, total: safeMax)
                         .tint(toneColor(tone) ?? .accentColor)
                 }
             )
@@ -324,11 +340,18 @@ struct OpenUIRendererView: View {
         case "Slider":
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "slider"
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
-            let minVal = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 0) : 0
-            let maxVal = args.count > 3 ? (eval(args[3], in: doc).doubleValue ?? 100) : 100
+            let minRaw = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 0) : 0
+            let maxRaw = args.count > 3 ? (eval(args[3], in: doc).doubleValue ?? 100) : 100
+            let stepRaw = args.count > 4 ? (eval(args[4], in: doc).doubleValue ?? 1) : 1
+            let minVal = minRaw.isFinite ? minRaw : 0
+            let maxVal = (maxRaw.isFinite && maxRaw > minVal) ? maxRaw : (minVal + 100)
+            let stepVal = (stepRaw.isFinite && stepRaw > 0) ? stepRaw : 1
             let stateKey = (args.count > 5) ? stateKeyOf(args[5], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
             let binding = Binding<Double>(
-                get: { reactiveState[stateKey]?.doubleValue ?? minVal },
+                get: {
+                    let v = reactiveState[stateKey]?.doubleValue ?? minVal
+                    return v.isFinite ? min(max(v, minVal), maxVal) : minVal
+                },
                 set: { reactiveState[stateKey] = .number($0) }
             )
             return AnyView(
@@ -336,9 +359,9 @@ struct OpenUIRendererView: View {
                     HStack {
                         Text(label).font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(Int(binding.wrappedValue))").font(.caption.monospacedDigit())
+                        Text("\(safeInt(binding.wrappedValue, default: 0))").font(.caption.monospacedDigit())
                     }
-                    Slider(value: binding, in: minVal...max(minVal + 1, maxVal))
+                    Slider(value: binding, in: minVal...maxVal, step: stepVal)
                 }
             )
 
@@ -579,7 +602,8 @@ struct OpenUIRendererView: View {
         return nil
     }
 
-    private func executeAction(_ expr: OpenUIValue, in doc: OpenUIDocument) {
+    private func executeAction(_ expr: OpenUIValue, in doc: OpenUIDocument, depth: Int = 0) {
+        guard depth < Self.maxActionSteps else { return }
         switch expr {
         case .action("Set", let args):
             if args.count >= 2, let key = stateKeyOf(args[0], doc: doc) {
@@ -592,7 +616,10 @@ struct OpenUIRendererView: View {
                 }
             }
         case .action("OpenUrl", let args):
-            if let raw = args.first.flatMap({ eval($0, in: doc).stringValue }), let url = URL(string: raw) {
+            if let raw = args.first.flatMap({ eval($0, in: doc).stringValue }),
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
                 NSWorkspace.shared.open(url)
             }
         case .action("ToAssistant", let args):
@@ -606,8 +633,8 @@ struct OpenUIRendererView: View {
             onToAssistant?(prompt, payload)
         case .component("Action", let args):
             let steps = args.first.flatMap { eval($0, in: doc).arrayValue } ?? []
-            for step in steps {
-                executeAction(doc.resolve(step), in: doc)
+            for step in steps.prefix(Self.maxActionSteps) {
+                executeAction(doc.resolve(step), in: doc, depth: depth + 1)
             }
         default:
             break

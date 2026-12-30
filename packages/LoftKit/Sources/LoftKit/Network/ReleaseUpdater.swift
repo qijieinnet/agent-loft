@@ -54,7 +54,7 @@ public enum ReleaseUpdater {
     public static func checkLatest(
         currentVersion: String,
         repo: String = "qijieinnet/agent-loft",
-        tagPrefixes: [String] = ["macos-v", "desktop-v"],
+        tagPrefixes: [String] = ["macos-v"],
         session: URLSession = .shared
     ) async throws -> ReleaseUpdateInfo? {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=20") else {
