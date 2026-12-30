@@ -217,16 +217,83 @@ struct SettingsView: View {
             }
             .tabItem { Label("设备", systemImage: "laptopcomputer") }
 
-            VStack(spacing: 8) {
-                Label("纯原生 macOS 14+ 客户端（Apple Silicon）", systemImage: "macwindow")
-                    .font(.headline)
-                Text("零浏览器内核 · Apple Silicon (arm64) 专版 · 原生 URLSession / NWPathMonitor / SQLite3 / Swift Charts")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .tabItem { Label("关于", systemImage: "info.circle") }
+            AboutAndUpdatesTab()
+                .tabItem { Label("关于与更新", systemImage: "info.circle") }
         }
-        .frame(width: 540, height: 360)
+        .frame(width: 560, height: 380)
+    }
+}
+
+private struct AboutAndUpdatesTab: View {
+    @ViewState private var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
+    @ViewState private var checkingUpdate: Bool = false
+    @ViewState private var updateStatus: String = ""
+    @ViewState private var availableUpdate: ReleaseUpdateInfo? = nil
+
+    private var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0-alpha.1"
+    }
+
+    var body: some View {
+        Form {
+            Section("应用") {
+                LabeledContent("版本", value: "\(currentVersion)（Apple Silicon arm64）")
+                LabeledContent("架构", value: "纯原生 SwiftUI / AppKit · 零浏览器内核")
+                Toggle("开机自动启动", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, next in
+                        if !LaunchAtLoginManager.setEnabled(next) {
+                            launchAtLogin = LaunchAtLoginManager.isEnabled
+                        }
+                    }
+            }
+
+            Section("更新") {
+                HStack {
+                    Button(checkingUpdate ? "检查中…" : "检查更新") {
+                        Task { await checkNow() }
+                    }
+                    .disabled(checkingUpdate)
+                    if !updateStatus.isEmpty {
+                        Text(updateStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if let update = availableUpdate {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("发现新版本 v\(update.version)").font(.callout.weight(.semibold))
+                        if !update.notes.isEmpty {
+                            Text(update.notes).font(.caption).foregroundStyle(.secondary).lineLimit(4)
+                        }
+                        HStack {
+                            if let dmg = update.dmgURL {
+                                Button("下载 DMG") { NSWorkspace.shared.open(dmg) }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                            }
+                            Button("查看发布页") { NSWorkspace.shared.open(update.htmlURL) }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func checkNow() async {
+        checkingUpdate = true
+        updateStatus = ""
+        defer { checkingUpdate = false }
+        do {
+            if let info = try await ReleaseUpdater.checkLatest(currentVersion: currentVersion) {
+                availableUpdate = info
+                updateStatus = "可升级至 v\(info.version)"
+            } else {
+                availableUpdate = nil
+                updateStatus = "已是最新版本"
+            }
+        } catch {
+            updateStatus = "检查失败：\(error.localizedDescription)"
+        }
     }
 }

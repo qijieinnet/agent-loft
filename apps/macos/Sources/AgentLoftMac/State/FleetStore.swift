@@ -809,6 +809,43 @@ final class FleetStore {
         }
     }
 
+    // MARK: - Tasks & Memory
+
+    func listTasks(serverProfileId: String) async -> TasksListResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.listTasks()
+    }
+
+    func runTaskNow(serverProfileId: String, id: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.runTaskNow(id: id)
+    }
+
+    func setTaskEnabled(serverProfileId: String, id: String, enabled: Bool) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.setTaskEnabled(id: id, enabled: enabled)
+    }
+
+    func deleteTask(serverProfileId: String, id: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.deleteTask(id: id)
+    }
+
+    func fetchMemoryOverview(serverProfileId: String) async -> MemoryOverviewResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.fetchMemoryOverview()
+    }
+
+    func addMemoryItem(serverProfileId: String, text: String, tier: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.addMemoryItem(text: text, tier: tier)
+    }
+
+    func deleteMemoryItem(serverProfileId: String, id: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        try? await api.deleteMemoryItem(id: id)
+    }
+
     // MARK: - Background Watchers & WS Dispatch
 
     private func startNetworkWatcher() {

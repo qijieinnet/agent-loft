@@ -7,6 +7,7 @@ struct MainShellView: View {
     @Bindable var fleet: FleetStore
     @ViewState private var showTerminalSheet = false
     @ViewState private var showMemosSheet = false
+    @ViewState private var showTasksMemorySheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -88,6 +89,14 @@ struct MainShellView: View {
                 .help("打开原生备忘录工作台")
                 .disabled(activeServerIdForTerminal == nil)
 
+                Button {
+                    showTasksMemorySheet = true
+                } label: {
+                    Label("任务与记忆", systemImage: "brain")
+                }
+                .help("管理定时任务与长期记忆")
+                .disabled(activeServerIdForTerminal == nil)
+
                 if let conv = fleet.activeConversation {
                     Button {
                         Task {
@@ -136,6 +145,11 @@ struct MainShellView: View {
         .sheet(isPresented: $showMemosSheet) {
             if let srvId = activeServerIdForTerminal {
                 MemosWorkbenchView(fleet: fleet, serverProfileId: srvId)
+            }
+        }
+        .sheet(isPresented: $showTasksMemorySheet) {
+            if let srvId = activeServerIdForTerminal {
+                TasksMemorySheet(fleet: fleet, serverProfileId: srvId)
             }
         }
         .sheet(isPresented: $showTerminalSheet) {

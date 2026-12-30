@@ -56,3 +56,20 @@ public struct TasksListResponse: Codable, Sendable {
     public let tasks: [ScheduledTaskItem]
     public let tz: String?
 }
+
+public struct MemoryItemDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let text: String
+    public let kind: String?
+    public let tier: String?
+    public let source: String?
+    public let createdAt: Int64?
+    public let updatedAt: Int64?
+}
+
+public struct MemoryOverviewResponse: Codable, Sendable {
+    public let enabled: Bool?
+    public let about: String?
+    public let items: [MemoryItemDTO]?
+    public let pending: Int?
+}

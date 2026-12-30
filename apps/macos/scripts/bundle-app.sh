@@ -1,13 +1,16 @@
 #!/bin/zsh
 # Agent Loft macOS 原生客户端打包脚本（Apple Silicon arm64 专版，最低 macOS 14.0）
-# 用法：zsh apps/macos/scripts/bundle-app.sh [release|debug]
+# 用法：
+#   zsh apps/macos/scripts/bundle-app.sh [release|debug] [--dmg]
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
 REPO_ROOT="${ROOT:h:h}"
 CONFIG="${1:-release}"
+MAKE_DMG="${2:-}"
 OUT_DIR="$ROOT/dist"
 APP_BUNDLE="$OUT_DIR/Agent Loft.app"
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist" 2>/dev/null || echo "0.1.0")
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
@@ -60,3 +63,20 @@ fi
 codesign --force --sign - "$APP_BUNDLE"
 echo "[bundle] arch: $(lipo -info "$APP_BUNDLE/Contents/MacOS/AgentLoftMac")"
 echo "[bundle] ready: $APP_BUNDLE ($(du -sh "$APP_BUNDLE" | awk '{print $1}'))"
+
+if [[ "$MAKE_DMG" == "--dmg" ]]; then
+  ZIP_OUT="$OUT_DIR/Agent-Loft-${VERSION}-arm64.zip"
+  DMG_OUT="$OUT_DIR/Agent-Loft-${VERSION}-arm64.dmg"
+  rm -f "$ZIP_OUT" "$DMG_OUT"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_OUT"
+
+  STAGE=$(mktemp -d)
+  cp -R "$APP_BUNDLE" "$STAGE/Agent Loft.app"
+  ln -s /Applications "$STAGE/Applications"
+  hdiutil create -volname "Agent Loft ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
+  rm -rf "$STAGE"
+
+  echo "[bundle] zip: $ZIP_OUT ($(du -sh "$ZIP_OUT" | awk '{print $1}'))"
+  echo "[bundle] dmg: $DMG_OUT ($(du -sh "$DMG_OUT" | awk '{print $1}'))"
+  shasum -a 256 "$ZIP_OUT" "$DMG_OUT"
+fi

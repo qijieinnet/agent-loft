@@ -467,6 +467,41 @@ public actor LoftAPIClient {
         try await sendJSON(path: "/api/tasks", method: "GET", authenticated: true)
     }
 
+    public func runTaskNow(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)/run", method: "POST", authenticated: true)
+    }
+
+    public func setTaskEnabled(id: String, enabled: Bool) async throws {
+        struct Payload: Encodable { let enabled: Bool }
+        struct EmptyResponse: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)", method: "PATCH", body: Payload(enabled: enabled), authenticated: true)
+    }
+
+    public func deleteTask(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: EmptyResponse = try await sendJSON(path: "/api/tasks/\(encoded)", method: "DELETE", authenticated: true)
+    }
+
+    public func fetchMemoryOverview() async throws -> MemoryOverviewResponse {
+        try await sendJSON(path: "/api/account/memory", method: "GET", authenticated: true)
+    }
+
+    public func addMemoryItem(text: String, kind: String = "fact", tier: String = "active") async throws {
+        struct Payload: Encodable { let text: String; let kind: String; let tier: String }
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(path: "/api/account/memory/items", method: "POST", body: Payload(text: text, kind: kind, tier: tier), authenticated: true)
+    }
+
+    public func deleteMemoryItem(id: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: EmptyResponse = try await sendJSON(path: "/api/account/memory/items/\(encoded)", method: "DELETE", authenticated: true)
+    }
+
     // MARK: - Internal Request Pipeline
 
     private func refreshCredentials(using current: DeviceCredentials) async throws -> DeviceCredentials {

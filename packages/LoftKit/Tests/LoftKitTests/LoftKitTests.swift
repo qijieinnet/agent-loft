@@ -169,6 +169,14 @@ func openUIParserHandlesFullDocument() throws {
     }
 }
 
+@Test("ReleaseUpdater compares semantic versions accurately")
+func releaseUpdaterSemverComparison() {
+    #expect(ReleaseUpdater.isNewer("0.2.10", than: "0.2.9") == true)
+    #expect(ReleaseUpdater.isNewer("0.1.41", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("0.2.0", than: "0.2.0") == false)
+    #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)
+}
+
 @Test("Live M0 backend <-> LoftKit end-to-end handshake (when LOFT_LIVE_TEST_URL is set)")
 func liveM0IntegrationIfConfigured() async throws {
     let env = ProcessInfo.processInfo.environment
