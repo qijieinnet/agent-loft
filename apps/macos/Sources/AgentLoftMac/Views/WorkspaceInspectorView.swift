@@ -16,8 +16,15 @@ struct WorkspaceInspectorView: View {
     @ViewState private var gitStatus: GitStatusResponse? = nil
     @ViewState private var previewTitle: String? = nil
     @ViewState private var previewContent: String? = nil
+    @ViewState private var previewBaseHash: String? = nil
+    @ViewState private var previewConv: ConversationSummary? = nil
     @ViewState private var previewIsDiff: Bool = false
     @ViewState private var previewPDFData: Data? = nil
+    @ViewState private var showNewEntrySheet: Bool = false
+    @ViewState private var newEntryType: String = "file"
+    @ViewState private var newEntryName: String = ""
+    @ViewState private var renamingPath: String? = nil
+    @ViewState private var renameText: String = ""
     @ViewState private var loading: Bool = false
     @ViewState private var errorMessage: String? = nil
 
@@ -63,10 +70,53 @@ struct WorkspaceInspectorView: View {
         }
         .sheet(isPresented: Binding(
             get: { previewContent != nil },
-            set: { if !$0 { previewContent = nil; previewTitle = nil } }
+            set: { if !$0 { previewContent = nil; previewTitle = nil; previewBaseHash = nil; previewConv = nil } }
         )) {
             if let title = previewTitle, let content = previewContent {
-                CodeOrDiffSheet(title: title, content: content, isDiff: previewIsDiff)
+                CodeOrDiffSheet(
+                    fleet: fleet,
+                    conv: previewConv,
+                    title: title,
+                    initialContent: content,
+                    initialHash: previewBaseHash,
+                    isDiff: previewIsDiff
+                )
+            }
+        }
+        .alert(newEntryType == "dir" ? "新建文件夹" : "新建文件", isPresented: $showNewEntrySheet) {
+            TextField("名称", text: $newEntryName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let name = newEntryName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, let conv = fleet.activeConversation else { return }
+                Task {
+                    do {
+                        try await fleet.createWorkspaceEntry(conv: conv, dir: currentDir, name: name, type: newEntryType)
+                        await loadTree(conv: conv)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+        .alert("重命名", isPresented: Binding(
+            get: { renamingPath != nil },
+            set: { if !$0 { renamingPath = nil } }
+        )) {
+            TextField("新名称", text: $renameText)
+            Button("取消", role: .cancel) { renamingPath = nil }
+            Button("确定") {
+                let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, let path = renamingPath, let conv = fleet.activeConversation else { return }
+                renamingPath = nil
+                Task {
+                    do {
+                        try await fleet.renameWorkspaceEntry(conv: conv, path: path, name: name)
+                        await loadTree(conv: conv)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
             }
         }
         .sheet(isPresented: Binding(
@@ -99,6 +149,24 @@ struct WorkspaceInspectorView: View {
                         .lineLimit(1)
                         .truncationMode(.head)
                     Spacer()
+                    Menu {
+                        Button("新建文件…") {
+                            newEntryType = "file"
+                            newEntryName = ""
+                            showNewEntrySheet = true
+                        }
+                        Button("新建文件夹…") {
+                            newEntryType = "dir"
+                            newEntryName = ""
+                            showNewEntrySheet = true
+                        }
+                    } label: {
+                        Image(systemName: "plus").font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 20)
+                    .help("在当前目录新建文件或文件夹")
+
                     Button {
                         Task { await loadTree(conv: conv) }
                     } label: {
@@ -115,8 +183,8 @@ struct WorkspaceInspectorView: View {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List(treeEntries) { entry in
+                        let target = currentDir.isEmpty ? entry.name : "\(currentDir)/\(entry.name)"
                         Button {
-                            let target = currentDir.isEmpty ? entry.name : "\(currentDir)/\(entry.name)"
                             if entry.isDirectory {
                                 currentDir = target
                                 Task { await loadTree(conv: conv) }
@@ -125,7 +193,7 @@ struct WorkspaceInspectorView: View {
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: entry.isDirectory ? "folder.fill" : "doc.text")
+                                Image(systemName: entry.isDirectory ? "folder.fill" : (entry.name.lowercased().hasSuffix(".pdf") ? "doc.richtext" : "doc.text"))
                                     .foregroundStyle(entry.isDirectory ? .blue : .secondary)
                                     .font(.caption)
                                 Text(entry.name)
@@ -137,6 +205,27 @@ struct WorkspaceInspectorView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("复制相对路径") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(target, forType: .string)
+                            }
+                            Button("重命名…") {
+                                renamingPath = target
+                                renameText = entry.name
+                            }
+                            Divider()
+                            Button("删除", role: .destructive) {
+                                Task {
+                                    do {
+                                        try await fleet.deleteWorkspaceEntry(conv: conv, path: target)
+                                        await loadTree(conv: conv)
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
+                            }
+                        }
                     }
                     .listStyle(.inset)
                 }
@@ -343,6 +432,8 @@ struct WorkspaceInspectorView: View {
             } else {
                 let text = try await fleet.fetchWorkspaceText(conv: conv, path: path)
                 previewTitle = path
+                previewConv = conv
+                previewBaseHash = text.hash
                 previewIsDiff = false
                 previewContent = text.content
             }
@@ -355,6 +446,8 @@ struct WorkspaceInspectorView: View {
         do {
             let diff = try await fleet.fetchGitDiff(conv: conv, path: path, staged: staged)
             previewTitle = "\(staged ? "[Staged] " : "")\(path)"
+            previewConv = nil
+            previewBaseHash = nil
             previewIsDiff = true
             previewContent = diff.unifiedText.isEmpty ? "（无文本差异或为二进制文件）" : diff.unifiedText
         } catch {
@@ -365,18 +458,57 @@ struct WorkspaceInspectorView: View {
 
 private struct CodeOrDiffSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Bindable var fleet: FleetStore
+    let conv: ConversationSummary?
     let title: String
-    let content: String
+    let initialContent: String
+    let initialHash: String?
     let isDiff: Bool
+
+    @ViewState private var text: String = ""
+    @ViewState private var savedText: String = ""
+    @ViewState private var currentHash: String? = nil
+    @ViewState private var editing: Bool = false
+    @ViewState private var saving: Bool = false
+    @ViewState private var conflictMsg: String? = nil
+    @ViewState private var statusText: String = ""
+    @ViewState private var loaded: Bool = false
+
+    private var canEdit: Bool { !isDiff && conv != nil }
+    private var isDirty: Bool { text != savedText }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(title).font(.headline.monospaced())
+            HStack(spacing: 8) {
+                Text(title).font(.headline.monospaced()).lineLimit(1)
+                if isDirty {
+                    Text("· 未保存").font(.caption2).foregroundStyle(.orange)
+                }
+                if !statusText.isEmpty {
+                    Text(statusText).font(.caption2).foregroundStyle(.secondary)
+                }
                 Spacer()
+                if canEdit {
+                    Picker("", selection: $editing) {
+                        Text("高亮预览").tag(false)
+                        Text("编辑").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 140)
+                    .controlSize(.small)
+
+                    Button(saving ? "保存中…" : "保存") {
+                        Task { await save(force: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!isDirty || saving)
+                    .keyboardShortcut("s", modifiers: [.command])
+                }
                 Button("复制") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(content, forType: .string)
+                    NSPasteboard.general.setString(text, forType: .string)
                 }
                 .controlSize(.small)
                 Button("关闭") { dismiss() }
@@ -385,33 +517,100 @@ private struct CodeOrDiffSheet: View {
             }
             .padding(12)
 
+            if let conflictMsg {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("文件版本冲突（409）：\(conflictMsg)").font(.caption)
+                    Spacer()
+                    Button("重新加载远端") {
+                        Task { await reloadFromServer() }
+                    }
+                    .controlSize(.small)
+                    Button("强制覆盖") {
+                        Task { await save(force: true) }
+                    }
+                    .controlSize(.small)
+                    .tint(.red)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12))
+            }
+
             Divider()
 
-            ScrollView([.vertical, .horizontal]) {
-                if isDiff {
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(content.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, lineSub in
-                            let line = String(lineSub)
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(size: 12, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 8)
-                                .background(diffLineBackground(line))
-                                .foregroundStyle(diffLineForeground(line))
+            if editing && canEdit {
+                TextEditor(text: $text)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .padding(6)
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    if isDiff {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, lineSub in
+                                let line = String(lineSub)
+                                Text(line.isEmpty ? " " : line)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .background(diffLineBackground(line))
+                                    .foregroundStyle(diffLineForeground(line))
+                            }
                         }
-                    }
-                    .padding(.vertical, 8)
-                    .textSelection(.enabled)
-                } else {
-                    Text(NativeSyntaxHighlighter.highlight(code: content, language: (title as NSString).pathExtension))
-                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.vertical, 8)
                         .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
+                    } else {
+                        Text(NativeSyntaxHighlighter.highlight(code: text, language: (title as NSString).pathExtension))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
                 }
             }
         }
-        .frame(minWidth: 680, minHeight: 460)
+        .frame(minWidth: 740, minHeight: 540)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            text = initialContent
+            savedText = initialContent
+            currentHash = initialHash
+        }
+    }
+
+    private func save(force: Bool) async {
+        guard let conv else { return }
+        saving = true
+        conflictMsg = nil
+        statusText = "保存中…"
+        defer { saving = false }
+        do {
+            let res = try await fleet.saveWorkspaceText(conv: conv, path: title, content: text, baseHash: currentHash, force: force)
+            currentHash = res.hash
+            savedText = text
+            statusText = "已保存"
+        } catch LoftAPIError.conflict(let msg) {
+            conflictMsg = msg
+            statusText = "版本冲突"
+        } catch {
+            statusText = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func reloadFromServer() async {
+        guard let conv else { return }
+        do {
+            let latest = try await fleet.fetchWorkspaceText(conv: conv, path: title)
+            text = latest.content
+            savedText = latest.content
+            currentHash = latest.hash
+            conflictMsg = nil
+            statusText = "已加载最新版本"
+        } catch {
+            statusText = "重新加载失败：\(error.localizedDescription)"
+        }
     }
 
     private func diffLineBackground(_ line: String) -> Color {

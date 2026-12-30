@@ -1,0 +1,375 @@
+import Foundation
+
+public enum DesktopStreamEvent: Sendable {
+    case ready(width: Int, height: Int, name: String)
+    case jpegRect(x: Int, y: Int, width: Int, height: Int, jpegData: Data)
+    case rawRect(x: Int, y: Int, width: Int, height: Int, rgbaData: Data)
+    case resized(width: Int, height: Int)
+    case disconnected(String)
+}
+
+/// Pure Swift RFB 3.8 + Tight-JPEG WebSocket client for `/ws/desktop` (zero WebView / zero noVNC JS).
+/// Connects to Agent Loft's transcoded VNC WebSocket (`/ws/desktop?mode=vnc&q=...&screen=...`),
+/// handles RFB 3.8 NoAuth handshake, decodes Tight-JPEG & Raw rects natively, and sends Pointer/Key events.
+public actor LoftDesktopClient {
+    private let apiClient: LoftAPIClient
+    private let session: URLSession
+    private var socketTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var continuation: AsyncStream<DesktopStreamEvent>.Continuation?
+    private var buffer = Data()
+    private var bufferCursor = 0
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var fbWidth: Int = 0
+    private var fbHeight: Int = 0
+    private var closed = false
+
+    public init(apiClient: LoftAPIClient, session: URLSession = .shared) {
+        self.apiClient = apiClient
+        self.session = session
+    }
+
+    public func events() -> AsyncStream<DesktopStreamEvent> {
+        continuation?.finish()
+        return AsyncStream { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    public func connect(quality: String = "standard", screen: Int = 0) async throws {
+        tearDownSocketOnly()
+        closed = false
+        buffer.removeAll(keepingCapacity: false)
+        bufferCursor = 0
+
+        let baseURL = await apiClient.currentBaseURL()
+        let token = try await apiClient.validAccessToken()
+        let headers = await apiClient.currentGatewayHeaders()
+
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw LoftWSError.notConnected
+        }
+        components.scheme = (components.scheme == "https") ? "wss" : "ws"
+        components.percentEncodedPath = "/ws/desktop"
+        components.queryItems = [
+            URLQueryItem(name: "mode", value: "vnc"),
+            URLQueryItem(name: "q", value: quality),
+            URLQueryItem(name: "screen", value: String(max(0, screen)))
+        ]
+        guard let wsURL = components.url else { throw LoftWSError.notConnected }
+
+        var request = URLRequest(url: wsURL, timeoutInterval: 20)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+
+        let task = session.webSocketTask(with: request)
+        self.socketTask = task
+        task.resume()
+
+        // Start binary reader pump
+        receiveTask = Task { [weak self] in
+            await self?.pumpSocket(task: task)
+        }
+
+        // Start RFB protocol loop in background task
+        Task { [weak self] in
+            await self?.runRFBLoop(task: task)
+        }
+    }
+
+    public func disconnect() {
+        closed = true
+        tearDownSocketOnly()
+        continuation?.finish()
+        continuation = nil
+    }
+
+    public func sendPointerEvent(x: Int, y: Int, buttonMask: UInt8) async {
+        guard let task = socketTask, fbWidth > 0, fbHeight > 0 else { return }
+        let cx = UInt16(clamping: min(max(0, x), fbWidth - 1))
+        let cy = UInt16(clamping: min(max(0, y), fbHeight - 1))
+        var pkt = Data(capacity: 6)
+        pkt.append(5) // PointerEvent
+        pkt.append(buttonMask)
+        pkt.append(UInt8((cx >> 8) & 0xff))
+        pkt.append(UInt8(cx & 0xff))
+        pkt.append(UInt8((cy >> 8) & 0xff))
+        pkt.append(UInt8(cy & 0xff))
+        try? await task.send(.data(pkt))
+    }
+
+    public func sendKeyEvent(keysym: UInt32, down: Bool) async {
+        guard let task = socketTask else { return }
+        var pkt = Data(capacity: 8)
+        pkt.append(4) // KeyEvent
+        pkt.append(down ? 1 : 0)
+        pkt.append(0)
+        pkt.append(0)
+        pkt.append(UInt8((keysym >> 24) & 0xff))
+        pkt.append(UInt8((keysym >> 16) & 0xff))
+        pkt.append(UInt8((keysym >> 8) & 0xff))
+        pkt.append(UInt8(keysym & 0xff))
+        try? await task.send(.data(pkt))
+    }
+
+    // MARK: - Tight Compact Length Decoder (Testable Utility)
+
+    /// Decodes RFB Tight encoding's 1..3 byte compact length prefix.
+    public static func decodeTightCompactLength(from bytes: [UInt8]) -> (length: Int, consumed: Int)? {
+        guard !bytes.isEmpty else { return nil }
+        let b0 = Int(bytes[0])
+        var len = b0 & 0x7f
+        if (b0 & 0x80) == 0 {
+            return (len, 1)
+        }
+        guard bytes.count >= 2 else { return nil }
+        let b1 = Int(bytes[1])
+        len |= (b1 & 0x7f) << 7
+        if (b1 & 0x80) == 0 {
+            return (len, 2)
+        }
+        guard bytes.count >= 3 else { return nil }
+        let b2 = Int(bytes[2])
+        len |= b2 << 14
+        return (len, 3)
+    }
+
+    // MARK: - RFB 3.8 Protocol Machine
+
+    private func pumpSocket(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled && socketTask === task {
+            do {
+                let msg = try await task.receive()
+                switch msg {
+                case .data(let data):
+                    appendBuffer(data)
+                case .string(let text):
+                    if let d = text.data(using: .utf8) { appendBuffer(d) }
+                @unknown default:
+                    break
+                }
+            } catch {
+                handleDisconnect(for: task, reason: error.localizedDescription)
+                return
+            }
+        }
+    }
+
+    private func runRFBLoop(task: URLSessionWebSocketTask) async {
+        do {
+            // 1. Server RFB version (12 bytes: "RFB 003.008\n")
+            _ = try await readExact(12)
+            try await sendBinary(Data("RFB 003.008\n".utf8), on: task)
+
+            // 2. Security types (RFB 3.8)
+            let countByte = try await readExact(1)[0]
+            if countByte == 0 {
+                let errLen = readUInt32(try await readExact(4))
+                let errData = try await readExact(min(Int(errLen), 4096))
+                let msg = String(data: errData, encoding: .utf8) ?? "桌面握手失败"
+                throw LoftWSError.serverRejected(msg)
+            }
+            let types = try await readExact(Int(countByte))
+            guard types.contains(1) else {
+                throw LoftWSError.serverRejected("不支持的远程桌面认证类型")
+            }
+            try await sendBinary(Data([1]), on: task) // Select Security Type 1 (None - server already authenticated)
+
+            // 3. SecurityResult (4 bytes == 0)
+            let secResult = readUInt32(try await readExact(4))
+            guard secResult == 0 else {
+                throw LoftWSError.serverRejected("远程桌面认证失败")
+            }
+
+            // 4. ClientInit (shared = 1)
+            try await sendBinary(Data([1]), on: task)
+
+            // 5. ServerInit: width(2), height(2), pixelFormat(16), nameLen(4), name
+            let initHead = try await readExact(24)
+            fbWidth = Int(readUInt16(initHead, at: 0))
+            fbHeight = Int(readUInt16(initHead, at: 2))
+            let nameLen = Int(readUInt32(initHead, at: 20))
+            let nameData = try await readExact(min(nameLen, 1024))
+            let desktopName = String(data: nameData, encoding: .utf8) ?? "Remote Desktop"
+
+            // 6. SetPixelFormat: 32bpp RGBX (matches macOS CGImage RGBA/RGBX natively)
+            var setPF = Data(capacity: 20)
+            setPF.append(contentsOf: [0, 0, 0, 0]) // msg type 0 + 3 padding
+            setPF.append(contentsOf: [32, 24, 0, 1]) // bpp=32, depth=24, bigEndian=0, trueColor=1
+            setPF.append(contentsOf: [0, 255, 0, 255, 0, 255]) // max R, G, B = 255
+            setPF.append(contentsOf: [0, 8, 16, 0, 0, 0]) // shifts R=0, G=8, B=16 + 3 pad
+            try await sendBinary(setPF, on: task)
+
+            // 7. SetEncodings: Tight(7), Raw(0), DesktopSize(-223)
+            let encodings: [Int32] = [7, 0, -223]
+            var setEnc = Data(capacity: 4 + encodings.count * 4)
+            setEnc.append(contentsOf: [2, 0, 0, UInt8(encodings.count)])
+            for enc in encodings {
+                let u = UInt32(bitPattern: enc)
+                setEnc.append(UInt8((u >> 24) & 0xff))
+                setEnc.append(UInt8((u >> 16) & 0xff))
+                setEnc.append(UInt8((u >> 8) & 0xff))
+                setEnc.append(UInt8(u & 0xff))
+            }
+            try await sendBinary(setEnc, on: task)
+
+            continuation?.yield(.ready(width: fbWidth, height: fbHeight, name: desktopName))
+
+            // 8. Request full initial frame
+            try await sendFramebufferUpdateRequest(incremental: false, on: task)
+
+            // 9. Server-to-Client message loop
+            while !Task.isCancelled && socketTask === task {
+                let msgType = try await readExact(1)[0]
+                switch msgType {
+                case 0: // FramebufferUpdate
+                    let head = try await readExact(3) // 1 pad + 2 numRects
+                    let rectCount = Int(readUInt16(head, at: 1))
+                    for _ in 0..<rectCount {
+                        let rHead = try await readExact(12)
+                        let rx = Int(readUInt16(rHead, at: 0))
+                        let ry = Int(readUInt16(rHead, at: 2))
+                        let rw = Int(readUInt16(rHead, at: 4))
+                        let rh = Int(readUInt16(rHead, at: 6))
+                        let enc = Int32(bitPattern: readUInt32(rHead, at: 8))
+                        switch enc {
+                        case -223: // DesktopSize
+                            fbWidth = rw
+                            fbHeight = rh
+                            continuation?.yield(.resized(width: rw, height: rh))
+                        case 0: // Raw (32bpp RGBX)
+                            let rawBytes = try await readExact(rw * rh * 4)
+                            continuation?.yield(.rawRect(x: rx, y: ry, width: rw, height: rh, rgbaData: rawBytes))
+                        case 7: // Tight
+                            let ctrl = try await readExact(1)[0]
+                            let sub = ctrl & 0xf0
+                            if sub == 0x90 { // Tight JPEG
+                                let jpegLen = try await readTightCompactLength()
+                                let jpeg = try await readExact(jpegLen)
+                                continuation?.yield(.jpegRect(x: rx, y: ry, width: rw, height: rh, jpegData: jpeg))
+                            } else if sub == 0x80 { // Tight Fill (3 bytes RGB)
+                                _ = try await readExact(3)
+                            } else {
+                                // Basic Tight: read compact length and skip safely
+                                let len = try await readTightCompactLength()
+                                _ = try await readExact(len)
+                            }
+                        default:
+                            throw LoftWSError.serverRejected("不支持的桌面编码 \(enc)")
+                        }
+                    }
+                    try await sendFramebufferUpdateRequest(incremental: true, on: task)
+
+                case 1: // SetColourMapEntries
+                    let head = try await readExact(5)
+                    let count = Int(readUInt16(head, at: 3))
+                    _ = try await readExact(count * 6)
+
+                case 2: // Bell
+                    break
+
+                case 3: // ServerCutText
+                    let head = try await readExact(7)
+                    let len = Int(readUInt32(head, at: 3))
+                    _ = try await readExact(min(len, 1_048_576))
+
+                default:
+                    break
+                }
+            }
+        } catch {
+            handleDisconnect(for: task, reason: error.localizedDescription)
+        }
+    }
+
+    private func sendFramebufferUpdateRequest(incremental: Bool, on task: URLSessionWebSocketTask) async throws {
+        var pkt = Data(capacity: 10)
+        pkt.append(3) // FramebufferUpdateRequest
+        pkt.append(incremental ? 1 : 0)
+        pkt.append(contentsOf: [0, 0, 0, 0]) // x=0, y=0
+        let w = UInt16(clamping: fbWidth)
+        let h = UInt16(clamping: fbHeight)
+        pkt.append(UInt8((w >> 8) & 0xff))
+        pkt.append(UInt8(w & 0xff))
+        pkt.append(UInt8((h >> 8) & 0xff))
+        pkt.append(UInt8(h & 0xff))
+        try await sendBinary(pkt, on: task)
+    }
+
+    private func readTightCompactLength() async throws -> Int {
+        let b0 = Int(try await readExact(1)[0])
+        var len = b0 & 0x7f
+        if (b0 & 0x80) == 0 { return len }
+        let b1 = Int(try await readExact(1)[0])
+        len |= (b1 & 0x7f) << 7
+        if (b1 & 0x80) == 0 { return len }
+        let b2 = Int(try await readExact(1)[0])
+        len |= b2 << 14
+        return len
+    }
+
+    private func sendBinary(_ data: Data, on task: URLSessionWebSocketTask) async throws {
+        guard socketTask === task else { throw LoftWSError.notConnected }
+        try await task.send(.data(data))
+    }
+
+    private func appendBuffer(_ data: Data) {
+        buffer.append(data)
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.resume() }
+    }
+
+    private func readExact(_ count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
+        while buffer.count - bufferCursor < count {
+            if closed || socketTask == nil {
+                throw LoftWSError.notConnected
+            }
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                waiters.append(cont)
+            }
+        }
+        let start = buffer.index(buffer.startIndex, offsetBy: bufferCursor)
+        let end = buffer.index(start, offsetBy: count)
+        let slice = Data(buffer[start..<end])
+        bufferCursor += count
+        if bufferCursor >= 65_536 && bufferCursor * 2 >= buffer.count {
+            buffer.removeSubrange(buffer.startIndex..<buffer.index(buffer.startIndex, offsetBy: bufferCursor))
+            bufferCursor = 0
+        }
+        return slice
+    }
+
+    private func tearDownSocketOnly() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        socketTask?.cancel(with: .goingAway, reason: nil)
+        socketTask = nil
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.resume(throwing: LoftWSError.notConnected) }
+    }
+
+    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String) {
+        guard socketTask === task else { return }
+        closed = true
+        tearDownSocketOnly()
+        continuation?.yield(.disconnected(reason))
+        continuation?.finish()
+        continuation = nil
+    }
+
+    private func readUInt16(_ d: Data, at offset: Int) -> UInt16 {
+        let i = d.index(d.startIndex, offsetBy: offset)
+        return (UInt16(d[i]) << 8) | UInt16(d[d.index(after: i)])
+    }
+
+    private func readUInt32(_ d: Data, at offset: Int = 0) -> UInt32 {
+        let i = d.index(d.startIndex, offsetBy: offset)
+        return (UInt32(d[i]) << 24)
+            | (UInt32(d[d.index(i, offsetBy: 1)]) << 16)
+            | (UInt32(d[d.index(i, offsetBy: 2)]) << 8)
+            | UInt32(d[d.index(i, offsetBy: 3)])
+    }
+}

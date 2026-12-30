@@ -2054,6 +2054,108 @@ final class FleetStore {
         return try await api.downloadFileData(path: "/api/conversations/\(encodedKey)/workspace-file?path=\(encodedPath)")
     }
 
+    func saveWorkspaceText(conv: ConversationSummary, path: String, content: String, baseHash: String?, force: Bool = false) async throws -> WorkspaceSaveResponse {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.saveWorkspaceText(convKey: conv.key, path: path, content: content, baseHash: baseHash, force: force)
+    }
+
+    func createWorkspaceEntry(conv: ConversationSummary, dir: String, name: String, type: String) async throws {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        _ = try await api.createWorkspaceEntry(convKey: conv.key, dir: dir, name: name, type: type)
+    }
+
+    func renameWorkspaceEntry(conv: ConversationSummary, path: String, name: String) async throws {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.renameWorkspaceEntry(convKey: conv.key, path: path, name: name)
+    }
+
+    func deleteWorkspaceEntry(conv: ConversationSummary, path: String) async throws {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteWorkspaceEntry(convKey: conv.key, path: path)
+    }
+
+    // MARK: - Channel & Bot Knowledge + Rollover
+
+    func fetchChannelDetailKnowledge(serverProfileId: String, channelId: String) async throws -> ChannelDetailKnowledgeDTO {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchChannelDetailKnowledge(channelId: channelId)
+    }
+
+    func updateChannelNotebook(serverProfileId: String, channelId: String, content: String) async throws -> ChannelNotebookResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.updateChannelNotebook(channelId: channelId, content: content)
+    }
+
+    func fetchChannelMemories(serverProfileId: String, channelId: String) async throws -> [MemoryItemDTO] {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchChannelMemories(channelId: channelId).memories
+    }
+
+    func addChannelMemory(serverProfileId: String, channelId: String, text: String, tier: String) async throws -> [MemoryItemDTO] {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.addChannelMemory(channelId: channelId, text: text, tier: tier).memories
+    }
+
+    func deleteChannelMemory(serverProfileId: String, channelId: String, memoryId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteChannelMemory(channelId: channelId, memoryId: memoryId)
+    }
+
+    func fetchBotNotebook(serverProfileId: String, botId: String) async throws -> BotNotebookResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchBotNotebook(botId: botId)
+    }
+
+    func updateBotNotebook(serverProfileId: String, botId: String, content: String, rev: Int?) async throws -> BotNotebookResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.updateBotNotebook(botId: botId, content: content, rev: rev)
+    }
+
+    func fetchBotMemories(serverProfileId: String, botId: String) async throws -> [MemoryItemDTO] {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchBotMemories(botId: botId).items
+    }
+
+    func addBotMemory(serverProfileId: String, botId: String, text: String, tier: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.addBotMemory(botId: botId, text: text, tier: tier)
+    }
+
+    func deleteBotMemory(serverProfileId: String, botId: String, memoryId: String) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        try await api.deleteBotMemory(botId: botId, memoryId: memoryId)
+    }
+
+    func rolloverBotConversation(serverProfileId: String, botId: String, convKey: String) async throws -> BotRolloverResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.rolloverBotConversation(botId: botId, convKey: convKey)
+    }
+
+    // MARK: - Offline Full-Text Search & Remote Desktop
+
+    func searchOfflineMessages(query: String, limit: Int = 20) async -> [OfflineSearchHit] {
+        guard let db = database else { return [] }
+        return (try? await db.searchMessages(query: query, serverProfileId: selectedServerFilterId, limit: limit)) ?? []
+    }
+
+    func prepareDesktopSession(serverProfileId: String, mode: String = "vnc") async throws -> DesktopSessionResponse {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.prepareDesktopSession(mode: mode)
+    }
+
+    func fetchDesktopScreens(serverProfileId: String) async throws -> [DesktopScreenDTO] {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchDesktopScreens().screens
+    }
+
+    func makeDesktopClient(serverProfileId: String) -> LoftDesktopClient? {
+        guard let api = apiClients[serverProfileId],
+              let profile = profiles.first(where: { $0.id == serverProfileId }) else {
+            return nil
+        }
+        return LoftDesktopClient(apiClient: api, session: sessionFor(profile: profile))
+    }
+
     func createAndOpenBot(
         serverProfileId: String,
         name: String,

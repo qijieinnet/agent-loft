@@ -432,6 +432,75 @@ public actor LoftDatabase {
         return 0
     }
 
+    /// Full-text offline search across cached messages in SQLite (instant local results across all servers).
+    public func searchMessages(query: String, serverProfileId: String? = nil, limit: Int = 25) throws -> [OfflineSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let escaped = trimmed
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        let pattern = "%\(escaped)%"
+        let safeLimit = max(1, min(limit, 100))
+
+        let sql = serverProfileId == nil
+            ? """
+              SELECT m.msg_id, m.server_profile_id, m.conv_key, COALESCE(c.title, m.conv_key), m.seq, m.role, m.text, m.ts
+              FROM messages m
+              LEFT JOIN conversations c ON c.server_profile_id = m.server_profile_id AND c.conv_key = m.conv_key
+              WHERE m.text LIKE ? ESCAPE '\\'
+              ORDER BY m.ts DESC
+              LIMIT ?;
+              """
+            : """
+              SELECT m.msg_id, m.server_profile_id, m.conv_key, COALESCE(c.title, m.conv_key), m.seq, m.role, m.text, m.ts
+              FROM messages m
+              LEFT JOIN conversations c ON c.server_profile_id = m.server_profile_id AND c.conv_key = m.conv_key
+              WHERE m.server_profile_id = ? AND m.text LIKE ? ESCAPE '\\'
+              ORDER BY m.ts DESC
+              LIMIT ?;
+              """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        if let serverProfileId {
+            bindText(stmt, 1, serverProfileId)
+            bindText(stmt, 2, pattern)
+            sqlite3_bind_int(stmt, 3, Int32(safeLimit))
+        } else {
+            bindText(stmt, 1, pattern)
+            sqlite3_bind_int(stmt, 2, Int32(safeLimit))
+        }
+
+        var hits: [OfflineSearchHit] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let fullText = readText(stmt, 6) ?? ""
+            let snippet = Self.extractSnippet(from: fullText, matching: trimmed)
+            hits.append(OfflineSearchHit(
+                msgId: readText(stmt, 0) ?? "",
+                serverProfileId: readText(stmt, 1) ?? "",
+                convKey: readText(stmt, 2) ?? "",
+                convTitle: readText(stmt, 3) ?? "",
+                seq: sqlite3_column_int64(stmt, 4),
+                role: MessageRole(rawValue: readText(stmt, 5) ?? "assistant") ?? .assistant,
+                snippet: snippet,
+                ts: sqlite3_column_int64(stmt, 7)
+            ))
+        }
+        return hits
+    }
+
+    private static func extractSnippet(from text: String, matching query: String) -> String {
+        let singleLine = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = singleLine.range(of: query, options: .caseInsensitive) else {
+            return String(singleLine.prefix(120))
+        }
+        let start = singleLine.index(range.lowerBound, offsetBy: -32, limitedBy: singleLine.startIndex) ?? singleLine.startIndex
+        let end = singleLine.index(range.upperBound, offsetBy: 64, limitedBy: singleLine.endIndex) ?? singleLine.endIndex
+        let prefix = start > singleLine.startIndex ? "…" : ""
+        let suffix = end < singleLine.endIndex ? "…" : ""
+        return prefix + String(singleLine[start..<end]) + suffix
+    }
+
     // MARK: - Outbox (Unified Private / Group / Attachment Idempotent Queue)
 
     public func enqueueOutbox(_ entry: OutboxEntry) throws {

@@ -135,3 +135,106 @@ public struct TerminalsListResponse: Codable, Sendable {
     public let reason: String?
     public let terminals: [TerminalInfo]
 }
+
+// MARK: - Workspace Write Operations
+
+public struct WorkspaceSaveResponse: Codable, Sendable {
+    public let hash: String
+    public let size: Int64?
+    public let mtime: Double?
+}
+
+public struct WorkspaceCreateResponse: Codable, Sendable {
+    public let path: String
+    public let type: String
+}
+
+// MARK: - Bot & Channel Notebook / Memories / Rollover
+
+public struct NotebookDTO: Codable, Sendable, Hashable {
+    public let content: String
+    public let rev: Int?
+    public let updatedAt: Int64?
+    public let updatedBy: String?
+
+    public init(content: String, rev: Int? = nil, updatedAt: Int64? = nil, updatedBy: String? = nil) {
+        self.content = content
+        self.rev = rev
+        self.updatedAt = updatedAt
+        self.updatedBy = updatedBy
+    }
+}
+
+public struct ChannelNotebookResponse: Codable, Sendable {
+    public let notebook: NotebookDTO?
+}
+
+public struct ChannelDetailKnowledgeDTO: Codable, Sendable {
+    public let notebook: NotebookDTO?
+    public let memories: [MemoryItemDTO]?
+}
+
+public struct ChannelMemoriesResponse: Codable, Sendable {
+    public let memories: [MemoryItemDTO]
+}
+
+public struct BotNotebookResponse: Codable, Sendable {
+    public let notebook: NotebookDTO?
+}
+
+public struct BotMemoriesResponse: Codable, Sendable {
+    public let items: [MemoryItemDTO]
+}
+
+public struct BotRolloverResponse: Codable, Sendable {
+    public let rolled: Bool
+    public let convKey: String?
+}
+
+// MARK: - Remote Desktop
+
+public struct DesktopScreenDTO: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(index ?? 0)-\(name)" }
+    public let index: Int?
+    public let name: String
+    public let width: Int?
+    public let height: Int?
+}
+
+public struct RemoteDesktopStatusDTO: Codable, Sendable {
+    public let allowed: Bool
+    public let available: Bool
+    public let source: String?
+    public let platform: String?
+    public let nativeAvailable: Bool?
+    public let reason: String?
+}
+
+public struct RemoteStatusResponse: Codable, Sendable {
+    public let allowed: Bool
+    public let desktop: RemoteDesktopStatusDTO?
+}
+
+public struct DesktopSessionResponse: Codable, Sendable {
+    public let source: String?
+    public let accessibility: Bool?
+    public let screens: [DesktopScreenDTO]?
+}
+
+public struct DesktopScreensResponse: Codable, Sendable {
+    public let screens: [DesktopScreenDTO]
+}
+
+// MARK: - Offline Full-Text Search
+
+public struct OfflineSearchHit: Sendable, Hashable, Identifiable {
+    public var id: String { "\(serverProfileId)::\(convKey)::\(msgId)" }
+    public let msgId: String
+    public let serverProfileId: String
+    public let convKey: String
+    public let convTitle: String
+    public let seq: Int64
+    public let role: MessageRole
+    public let snippet: String
+    public let ts: Int64
+}

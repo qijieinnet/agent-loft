@@ -521,6 +521,40 @@ func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)
 }
 
+@Test("LoftDesktopClient decodes RFB Tight 1/2/3-byte compact lengths accurately")
+func desktopTightCompactLengthDecoding() {
+    let one = LoftDesktopClient.decodeTightCompactLength(from: [0x42])
+    #expect(one?.length == 0x42 && one?.consumed == 1)
+
+    let two = LoftDesktopClient.decodeTightCompactLength(from: [0x81, 0x02])
+    #expect(two?.length == (1 | (2 << 7)) && two?.consumed == 2)
+
+    let three = LoftDesktopClient.decodeTightCompactLength(from: [0x85, 0x83, 0x04])
+    #expect(three?.length == (5 | (3 << 7) | (4 << 14)) && three?.consumed == 3)
+}
+
+@Test("LoftDatabase full-text offline search returns contextual snippets and escapes wildcards")
+func databaseOfflineMessageSearch() async throws {
+    let db = try LoftDatabase(path: ":memory:")
+    try await db.upsertConversations([
+        ConversationSummary(serverProfileId: "p1", key: "web:s1", title: "架构评审", agent: "claude", updatedAt: 2000)
+    ])
+    _ = try await db.upsertMessages([
+        ChatMessage(id: "m1", convKey: "web:s1", seq: 1, role: .user, text: "请把 100% 流量切到 Apple Silicon 原生端", ts: 2001),
+        ChatMessage(id: "m2", convKey: "web:s1", seq: 2, role: .assistant, text: "好的，已经完成编译与打包", ts: 2002)
+    ], serverProfileId: "p1")
+
+    let hits = try await db.searchMessages(query: "Apple Silicon", serverProfileId: "p1")
+    #expect(hits.count == 1)
+    #expect(hits[0].convTitle == "架构评审")
+    #expect(hits[0].snippet.contains("Apple Silicon"))
+
+    // Wildcard `%` must be treated literally (not matching every message)
+    let pctHits = try await db.searchMessages(query: "100%", serverProfileId: "p1")
+    #expect(pctHits.count == 1)
+    #expect(pctHits[0].msgId == "m1")
+}
+
 @Test("MermaidParser parses flowchart, sequenceDiagram, and stateDiagram-v2 natively")
 func mermaidParserSupportsCoreDiagramTypes() throws {
     let flow = """
@@ -630,6 +664,29 @@ func liveM0IntegrationIfConfigured() async throws {
     let fileText = try await api.fetchWorkspaceText(convKey: created.key, path: "README.md")
     #expect(fileText.content.contains("Hello Agent Loft"))
 
+    // Workspace CRUD + baseHash 409 conflict E2E
+    let newEntry = try await api.createWorkspaceEntry(convKey: created.key, dir: "", name: "e2e_edit.swift", type: "file")
+    #expect(newEntry.path == "e2e_edit.swift")
+    let initialDoc = try await api.fetchWorkspaceText(convKey: created.key, path: "e2e_edit.swift")
+    let savedDoc = try await api.saveWorkspaceText(convKey: created.key, path: "e2e_edit.swift", content: "let x = 42\n", baseHash: initialDoc.hash)
+    #expect(!savedDoc.hash.isEmpty)
+    do {
+        _ = try await api.saveWorkspaceText(convKey: created.key, path: "e2e_edit.swift", content: "stale", baseHash: initialDoc.hash)
+        Issue.record("Expected HTTP 409 conflict when saving workspace file with stale baseHash")
+    } catch let err as LoftAPIError {
+        if case .conflict = err {
+            // Expected!
+        } else {
+            Issue.record("Expected LoftAPIError.conflict, got \(err)")
+        }
+    }
+    try await api.renameWorkspaceEntry(convKey: created.key, path: "e2e_edit.swift", name: "e2e_renamed.swift")
+    try await api.deleteWorkspaceEntry(convKey: created.key, path: "e2e_renamed.swift")
+
+    // Remote desktop status check
+    let remoteStatus = try await api.fetchRemoteStatus()
+    #expect(remoteStatus.allowed == true)
+
     let gitStatus = try await api.fetchGitStatus(convKey: created.key)
     #expect(gitStatus.branch == "main")
     #expect(gitStatus.unstagedFiles.contains { $0.path == "notes.txt" })
@@ -668,6 +725,19 @@ func liveM0IntegrationIfConfigured() async throws {
     #expect(newBot.name == "NativeE2EBot")
     #expect(newBot.primaryConvKey != nil)
 
+    // Bot Notebook, Memories & Rollover E2E
+    let botNbSaved = try await api.updateBotNotebook(botId: newBot.id, content: "# Bot 状态本\n测试内容", rev: nil)
+    #expect(botNbSaved.notebook?.content.contains("测试内容") == true)
+    let botNbRead = try await api.fetchBotNotebook(botId: newBot.id)
+    #expect(botNbRead.notebook?.content.contains("测试内容") == true)
+    try await api.addBotMemory(botId: newBot.id, text: "记住：保持纯原生", tier: "core")
+    let botMems = try await api.fetchBotMemories(botId: newBot.id)
+    let addedBotMem = try #require(botMems.items.first { $0.text.contains("保持纯原生") })
+    try await api.deleteBotMemory(botId: newBot.id, memoryId: addedBotMem.id)
+    if let primaryKey = newBot.primaryConvKey {
+        _ = try await api.rolloverBotConversation(botId: newBot.id, convKey: primaryKey)
+    }
+
     let newChannel = try await api.createChannel(
         name: "NativeE2EGroup",
         botIds: [newBot.id],
@@ -676,6 +746,15 @@ func liveM0IntegrationIfConfigured() async throws {
         icon: "🚀"
     )
     #expect(newChannel.displayTitle == "NativeE2EGroup")
+
+    // Channel Notebook & Memories E2E
+    let chNbSaved = try await api.updateChannelNotebook(channelId: newChannel.id, content: "# 群状态本\n里程碑进度")
+    #expect(chNbSaved.notebook?.content.contains("里程碑进度") == true)
+    let chDetail = try await api.fetchChannelDetailKnowledge(channelId: newChannel.id)
+    #expect(chDetail.notebook?.content.contains("里程碑进度") == true)
+    let chMemsAfterAdd = try await api.addChannelMemory(channelId: newChannel.id, text: "群约定：零 WebView", tier: "core")
+    let addedChMem = try #require(chMemsAfterAdd.memories.first { $0.text.contains("零 WebView") })
+    try await api.deleteChannelMemory(channelId: newChannel.id, memoryId: addedChMem.id)
 
     // P1-05: Channel main topic MUST NOT include sub-topic messages
     if let channelId = env["LOFT_LIVE_TEST_CHANNEL_ID"] {

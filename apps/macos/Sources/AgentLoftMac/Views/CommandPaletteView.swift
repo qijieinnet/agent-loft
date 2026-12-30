@@ -16,10 +16,12 @@ struct CommandPaletteSheet: View {
     @Bindable var fleet: FleetStore
     var onOpenMemos: () -> Void
     var onOpenTerminal: () -> Void
+    var onOpenDesktop: () -> Void = {}
     var onOpenTasksMemory: () -> Void
 
     @ViewState private var query: String = ""
     @ViewState private var selectedIndex: Int = 0
+    @ViewState private var messageHits: [OfflineSearchHit] = []
     @FocusState private var searchFocused: Bool
 
     private var items: [CommandPaletteItem] {
@@ -42,6 +44,9 @@ struct CommandPaletteSheet: View {
             },
             CommandPaletteItem(id: "act:term", icon: "terminal", title: "打开原生终端", subtitle: "直连服务端交互式 Shell", badge: "工具") {
                 onOpenTerminal()
+            },
+            CommandPaletteItem(id: "act:desktop", icon: "display", title: "打开原生远程桌面", subtitle: "RFB 3.8 Tight-JPEG 原生画面控制", badge: "工具") {
+                onOpenDesktop()
             },
             CommandPaletteItem(id: "act:tasks", icon: "brain", title: "定时任务与长期记忆", subtitle: "管理自动化任务与记忆条目", badge: "工具") {
                 onOpenTasksMemory()
@@ -103,12 +108,24 @@ struct CommandPaletteSheet: View {
             })
         }
 
-        let all = q.isEmpty ? (actions + result) : (result + actions).filter { item in
+        let messageItems: [CommandPaletteItem] = messageHits.map { hit in
+            CommandPaletteItem(
+                id: "msg:\(hit.id)",
+                icon: "text.magnifyingglass",
+                title: hit.snippet,
+                subtitle: "历史消息 · \(hit.convTitle)",
+                badge: "消息"
+            ) {
+                Task { await fleet.openConversation(serverProfileId: hit.serverProfileId, convKey: hit.convKey) }
+            }
+        }
+
+        let all = q.isEmpty ? (actions + result) : ((result + actions).filter { item in
             item.title.lowercased().contains(q)
                 || item.subtitle.lowercased().contains(q)
                 || item.badge.lowercased().contains(q)
-        }
-        return Array(all.prefix(30))
+        } + messageItems)
+        return Array(all.prefix(40))
     }
 
     var body: some View {
@@ -208,8 +225,19 @@ struct CommandPaletteSheet: View {
             searchFocused = true
             selectedIndex = 0
         }
-        .onChange(of: query) { _, _ in
+        .onChange(of: query) { _, next in
             selectedIndex = 0
+            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count >= 2 {
+                Task {
+                    let hits = await fleet.searchOfflineMessages(query: trimmed, limit: 12)
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                        messageHits = hits
+                    }
+                }
+            } else {
+                messageHits = []
+            }
         }
         .onKeyPress(.upArrow) {
             selectedIndex = max(0, selectedIndex - 1)

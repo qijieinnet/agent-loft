@@ -7,6 +7,7 @@ struct ChannelDetailView: View {
     @Bindable var fleet: FleetStore
 
     @ViewState private var lastTrailingMessageId: String? = nil
+    @ViewState private var showKnowledgeSheet: Bool = false
 
     private var activeTopicId: String? {
         fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
@@ -55,6 +56,15 @@ struct ChannelDetailView: View {
                     }
                 }
                 Spacer()
+                Button {
+                    showKnowledgeSheet = true
+                } label: {
+                    Label("状态本与记忆", systemImage: "book.closed")
+                        .font(.caption)
+                }
+                .controlSize(.small)
+                .help("查看或编辑群组共享工作状态本与长期记忆")
+
                 if channel.busy == true {
                     Button {
                         Task { await fleet.stopChannel(serverProfileId: serverProfileId, channelId: channel.id) }
@@ -281,6 +291,9 @@ struct ChannelDetailView: View {
             }
             .padding(.top, 8)
             .background(.ultraThinMaterial)
+        }
+        .sheet(isPresented: $showKnowledgeSheet) {
+            ChannelKnowledgeSheet(fleet: fleet, serverProfileId: serverProfileId, channel: channel)
         }
     }
 

@@ -6,8 +6,10 @@ import UniformTypeIdentifiers
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
     @ViewState private var showTerminalSheet = false
+    @ViewState private var showDesktopSheet = false
     @ViewState private var showMemosSheet = false
     @ViewState private var showTasksMemorySheet = false
+    @ViewState private var showBotKnowledgeSheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -137,12 +139,29 @@ struct MainShellView: View {
                     .help("原生 24kHz 实时语音通话")
                 }
 
+                if let activeBot = activeBotForConversation {
+                    Button {
+                        showBotKnowledgeSheet = true
+                    } label: {
+                        Label("Bot 状态本", systemImage: "book.closed")
+                    }
+                    .help("管理 \(activeBot.bot.name) 的工作状态本、记忆与上下文滚存")
+                }
+
                 Button {
                     showTerminalSheet = true
                 } label: {
                     Label("终端", systemImage: "terminal")
                 }
                 .help("打开当前服务器的交互式原生终端")
+                .disabled(activeServerIdForTerminal == nil)
+
+                Button {
+                    showDesktopSheet = true
+                } label: {
+                    Label("远程桌面", systemImage: "display")
+                }
+                .help("原生 RFB 远程桌面控制（零 WebView）")
                 .disabled(activeServerIdForTerminal == nil)
 
                 Button {
@@ -174,8 +193,19 @@ struct MainShellView: View {
                 fleet: fleet,
                 onOpenMemos: { showMemosSheet = true },
                 onOpenTerminal: { showTerminalSheet = true },
+                onOpenDesktop: { showDesktopSheet = true },
                 onOpenTasksMemory: { showTasksMemorySheet = true }
             )
+        }
+        .sheet(isPresented: $showDesktopSheet) {
+            if let srvId = activeServerIdForTerminal {
+                RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
+            }
+        }
+        .sheet(isPresented: $showBotKnowledgeSheet) {
+            if let active = activeBotForConversation {
+                BotKnowledgeSheet(fleet: fleet, serverProfileId: active.serverProfileId, bot: active.bot, convKey: active.convKey)
+            }
         }
         .sheet(isPresented: $fleet.showCreateBotSheet) {
             CreateBotSheet(fleet: fleet)
@@ -217,6 +247,14 @@ struct MainShellView: View {
 
     private var activeServerIdForTerminal: String? {
         fleet.activeTab?.serverProfileId ?? fleet.selectedServerFilterId ?? fleet.profiles.first?.id
+    }
+
+    private var activeBotForConversation: (serverProfileId: String, bot: BotSummary, convKey: String)? {
+        guard let conv = fleet.activeConversation, let botId = conv.botId,
+              let bot = fleet.botsByServer[conv.serverProfileId]?.first(where: { $0.id == botId }) else {
+            return nil
+        }
+        return (conv.serverProfileId, bot, conv.key)
     }
 }
 

@@ -450,6 +450,169 @@ public actor LoftAPIClient {
         )
     }
 
+    public func saveWorkspaceText(
+        convKey: String,
+        path filePath: String,
+        content: String,
+        baseHash: String?,
+        force: Bool = false
+    ) async throws -> WorkspaceSaveResponse {
+        struct Payload: Encodable {
+            let path: String
+            let content: String
+            let baseHash: String?
+            let force: Bool?
+        }
+        return try await sendJSON(
+            segments: ["api", "conversations", convKey, "workspace-save"],
+            method: "POST",
+            body: Payload(path: filePath, content: content, baseHash: baseHash, force: force ? true : nil),
+            authenticated: true
+        )
+    }
+
+    public func createWorkspaceEntry(convKey: String, dir: String, name: String, type: String) async throws -> WorkspaceCreateResponse {
+        struct Payload: Encodable {
+            let dir: String
+            let name: String
+            let type: String
+        }
+        return try await sendJSON(
+            segments: ["api", "conversations", convKey, "workspace-new"],
+            method: "POST",
+            body: Payload(dir: dir, name: name, type: type),
+            authenticated: true
+        )
+    }
+
+    public func renameWorkspaceEntry(convKey: String, path: String, name: String) async throws {
+        struct Payload: Encodable { let path: String; let name: String }
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "conversations", convKey, "workspace-rename"],
+            method: "POST",
+            body: Payload(path: path, name: name),
+            authenticated: true
+        )
+    }
+
+    public func deleteWorkspaceEntry(convKey: String, path: String) async throws {
+        struct Payload: Encodable { let path: String }
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "conversations", convKey, "workspace-delete"],
+            method: "POST",
+            body: Payload(path: path),
+            authenticated: true
+        )
+    }
+
+    // MARK: - Channel & Bot Knowledge (Notebook, Memories, Rollover)
+
+    public func fetchChannelDetailKnowledge(channelId: String) async throws -> ChannelDetailKnowledgeDTO {
+        try await sendJSON(segments: ["api", "channels", channelId], method: "GET", authenticated: true)
+    }
+
+    public func updateChannelNotebook(channelId: String, content: String) async throws -> ChannelNotebookResponse {
+        struct Payload: Encodable { let content: String }
+        return try await sendJSON(
+            segments: ["api", "channels", channelId, "notebook"],
+            method: "PUT",
+            body: Payload(content: content),
+            authenticated: true
+        )
+    }
+
+    public func fetchChannelMemories(channelId: String) async throws -> ChannelMemoriesResponse {
+        try await sendJSON(segments: ["api", "channels", channelId, "memories"], method: "GET", authenticated: true)
+    }
+
+    public func addChannelMemory(channelId: String, text: String, tier: String = "core") async throws -> ChannelMemoriesResponse {
+        struct Payload: Encodable { let text: String; let tier: String }
+        return try await sendJSON(
+            segments: ["api", "channels", channelId, "memories"],
+            method: "POST",
+            body: Payload(text: text, tier: tier),
+            authenticated: true
+        )
+    }
+
+    public func deleteChannelMemory(channelId: String, memoryId: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "channels", channelId, "memories", memoryId],
+            method: "DELETE",
+            authenticated: true
+        )
+    }
+
+    public func fetchBotNotebook(botId: String) async throws -> BotNotebookResponse {
+        try await sendJSON(segments: ["api", "bots", botId, "notebook"], method: "GET", authenticated: true)
+    }
+
+    public func updateBotNotebook(botId: String, content: String, rev: Int? = nil) async throws -> BotNotebookResponse {
+        struct Payload: Encodable { let content: String; let rev: Int? }
+        return try await sendJSON(
+            segments: ["api", "bots", botId, "notebook"],
+            method: "PUT",
+            body: Payload(content: content, rev: rev),
+            authenticated: true
+        )
+    }
+
+    public func fetchBotMemories(botId: String) async throws -> BotMemoriesResponse {
+        try await sendJSON(segments: ["api", "bots", botId, "memories"], method: "GET", authenticated: true)
+    }
+
+    public func addBotMemory(botId: String, text: String, tier: String = "core") async throws {
+        struct Payload: Encodable { let text: String; let tier: String }
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "bots", botId, "memories"],
+            method: "POST",
+            body: Payload(text: text, tier: tier),
+            authenticated: true
+        )
+    }
+
+    public func deleteBotMemory(botId: String, memoryId: String) async throws {
+        struct EmptyResponse: Decodable {}
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "bots", botId, "memories", memoryId],
+            method: "DELETE",
+            authenticated: true
+        )
+    }
+
+    public func rolloverBotConversation(botId: String, convKey: String, note: String? = nil) async throws -> BotRolloverResponse {
+        struct Payload: Encodable { let convKey: String; let note: String? }
+        return try await sendJSON(
+            segments: ["api", "bots", botId, "rollover"],
+            method: "POST",
+            body: Payload(convKey: convKey, note: note?.isEmpty == true ? nil : note),
+            authenticated: true
+        )
+    }
+
+    // MARK: - Remote Desktop REST
+
+    public func fetchRemoteStatus() async throws -> RemoteStatusResponse {
+        try await sendJSON(segments: ["api", "remote"], method: "GET", authenticated: true)
+    }
+
+    public func prepareDesktopSession(mode: String = "vnc") async throws -> DesktopSessionResponse {
+        try await sendJSON(
+            segments: ["api", "desktop", "session"],
+            query: [URLQueryItem(name: "mode", value: mode)],
+            method: "POST",
+            authenticated: true
+        )
+    }
+
+    public func fetchDesktopScreens() async throws -> DesktopScreensResponse {
+        try await sendJSON(segments: ["api", "desktop", "screens"], method: "GET", authenticated: true)
+    }
+
     public func fetchGitStatus(convKey: String) async throws -> GitStatusResponse {
         try await sendJSON(segments: ["api", "conversations", convKey, "git-status"], method: "GET", authenticated: true)
     }
