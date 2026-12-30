@@ -33,12 +33,44 @@ struct AgentLoftApp: App {
                 .task {
                     await fleet.bootstrapIfNeeded()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+                    // Release non-active message caches when the main window closes while keeping WS & notifications alive
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        let visibleMain = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+                        if !visibleMain {
+                            fleet.trimMemoryForBackgroundWindow()
+                        }
+                    }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .newItem) {
+                Button("快速跳转 / 命令面板…") {
+                    fleet.showCommandPalette = true
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+
+                Button("新建会话…") {
+                    fleet.showNewConversationSheet = true
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+
+                Button("新建 Bot…") {
+                    fleet.showCreateBotSheet = true
+                }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+
+                Button("新建群组…") {
+                    fleet.showCreateChannelSheet = true
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button("添加服务器…") {
+                    fleet.editingServerProfile = nil
                     fleet.showAddServerSheet = true
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])

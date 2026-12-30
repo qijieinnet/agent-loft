@@ -94,6 +94,9 @@ final class FleetStore {
     var showAddServerSheet: Bool = false
     var editingServerProfile: ServerProfile? = nil
     var showNewConversationSheet: Bool = false
+    var showCommandPalette: Bool = false
+    var showCreateBotSheet: Bool = false
+    var showCreateChannelSheet: Bool = false
     var lastActionError: String? = nil
     var pendingTLSTrustPrompt: PendingTLSTrustPrompt? = nil
     var networkSnapshot: NetworkSnapshot = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
@@ -2042,6 +2045,109 @@ final class FleetStore {
             grouped[key, default: []].append(entry)
         }
         outboxByConv = grouped
+    }
+
+    func fetchWorkspaceFileData(conv: ConversationSummary, path: String) async throws -> Data {
+        guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let encodedKey = LoftURLBuilder.encodeSegment(conv.key)
+        let encodedPath = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? path
+        return try await api.downloadFileData(path: "/api/conversations/\(encodedKey)/workspace-file?path=\(encodedPath)")
+    }
+
+    func createAndOpenBot(
+        serverProfileId: String,
+        name: String,
+        engine: String,
+        description: String,
+        soul: String
+    ) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let bot = try await api.createBot(name: name, engine: engine, description: description, soul: soul)
+        await refreshBootstrap(for: serverProfileId)
+        if let key = bot.primaryConvKey {
+            await openConversation(serverProfileId: serverProfileId, convKey: key)
+        }
+    }
+
+    func createAndOpenChannel(
+        serverProfileId: String,
+        name: String,
+        botIds: [String],
+        leadBotId: String?,
+        instructions: String,
+        icon: String
+    ) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let ch = try await api.createChannel(
+            name: name,
+            botIds: botIds,
+            leadBotId: leadBotId,
+            instructions: instructions,
+            icon: icon
+        )
+        await refreshBootstrap(for: serverProfileId)
+        await openChannel(serverProfileId: serverProfileId, channelId: ch.id)
+    }
+
+    /// Evicts in-memory message caches for non-open tabs to minimize menu-bar idle RAM (data stays safely in SQLite).
+    @discardableResult
+    func trimMemoryForBackgroundWindow() -> Int {
+        let openConvIds = Set(openTabs.compactMap { tab -> String? in
+            if case .conversation(let srv, let key) = tab { return "\(srv)::\(key)" }
+            return nil
+        })
+        let openChannelPrefixes = Set(openTabs.compactMap { tab -> String? in
+            if case .channel(let srv, let chId) = tab { return "\(srv)::ch::\(chId)::" }
+            return nil
+        })
+
+        let beforeCount = messagesByConv.count + channelMessagesById.count
+        messagesByConv = messagesByConv.filter { openConvIds.contains($0.key) }
+        channelMessagesById = channelMessagesById.filter { key, _ in
+            openChannelPrefixes.contains { key.hasPrefix($0) }
+        }
+        modelsByConv = modelsByConv.filter { openConvIds.contains($0.key) }
+        let afterCount = messagesByConv.count + channelMessagesById.count
+        return max(0, beforeCount - afterCount)
+    }
+
+    /// Removes orphaned files inside our managed staging directory that are no longer referenced by any active upload or outbox entry.
+    func cleanOrphanStagingFiles() async -> Int {
+        guard let root = Self.stagingRootDirectory(),
+              let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return 0
+        }
+        var referenced = Set<String>()
+        for uploads in stagedUploadsByConv.values {
+            for u in uploads {
+                if let p = u.localPath {
+                    referenced.insert(URL(fileURLWithPath: p).standardizedFileURL.path)
+                }
+            }
+        }
+        if let db = database, let queued = try? await db.pendingOutbox() {
+            for entry in queued {
+                for p in entry.allLocalFilePaths {
+                    referenced.insert(URL(fileURLWithPath: p).standardizedFileURL.path)
+                }
+            }
+        }
+        var removed = 0
+        let allFiles = enumerator.allObjects.compactMap { $0 as? URL }
+        for fileURL in allFiles {
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let stdPath = fileURL.standardizedFileURL.path
+            if !referenced.contains(stdPath) {
+                if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
+    }
+
+    func sampleResourceMetrics() -> AppResourceMetrics {
+        AppResourceMetrics.sample(dbURL: try? Self.defaultDatabaseURL(), stagingURL: Self.stagingRootDirectory())
     }
 
     /// Active URLSession count (internal for lifecycle regression tests).

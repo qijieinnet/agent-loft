@@ -1,0 +1,235 @@
+import LoftKit
+import SwiftUI
+
+struct CommandPaletteItem: Identifiable {
+    let id: String
+    let icon: String
+    let title: String
+    let subtitle: String
+    let badge: String
+    let perform: @MainActor () -> Void
+}
+
+/// Native macOS `⌘K` Quick Switcher & Command Palette across all connected servers.
+struct CommandPaletteSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var fleet: FleetStore
+    var onOpenMemos: () -> Void
+    var onOpenTerminal: () -> Void
+    var onOpenTasksMemory: () -> Void
+
+    @ViewState private var query: String = ""
+    @ViewState private var selectedIndex: Int = 0
+    @FocusState private var searchFocused: Bool
+
+    private var items: [CommandPaletteItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var result: [CommandPaletteItem] = []
+
+        // 1. Quick Actions
+        let actions: [CommandPaletteItem] = [
+            CommandPaletteItem(id: "act:new-conv", icon: "square.and.pencil", title: "新建会话", subtitle: "选择服务器、引擎和项目目录", badge: "动作") {
+                fleet.showNewConversationSheet = true
+            },
+            CommandPaletteItem(id: "act:new-bot", icon: "cpu", title: "新建 Bot", subtitle: "创建常驻专属智能体", badge: "动作") {
+                fleet.showCreateBotSheet = true
+            },
+            CommandPaletteItem(id: "act:new-ch", icon: "bubble.left.and.bubble.right", title: "新建群组", subtitle: "组建多 Bot 协作群组", badge: "动作") {
+                fleet.showCreateChannelSheet = true
+            },
+            CommandPaletteItem(id: "act:memos", icon: "note.text", title: "打开备忘录工作台", subtitle: "原生 Markdown 笔记浏览与编辑", badge: "工具") {
+                onOpenMemos()
+            },
+            CommandPaletteItem(id: "act:term", icon: "terminal", title: "打开原生终端", subtitle: "直连服务端交互式 Shell", badge: "工具") {
+                onOpenTerminal()
+            },
+            CommandPaletteItem(id: "act:tasks", icon: "brain", title: "定时任务与长期记忆", subtitle: "管理自动化任务与记忆条目", badge: "工具") {
+                onOpenTasksMemory()
+            },
+            CommandPaletteItem(id: "act:add-srv", icon: "server.rack", title: "添加或连接服务器", subtitle: "多地址选路与网关配置", badge: "系统") {
+                fleet.editingServerProfile = nil
+                fleet.showAddServerSheet = true
+            },
+            CommandPaletteItem(id: "act:reconnect", icon: "arrow.clockwise", title: "重新选路并同步全部服务器", subtitle: "强制刷新连接与额度", badge: "系统") {
+                Task {
+                    await fleet.reconnectAll()
+                    await fleet.refreshAllQuotas()
+                }
+            }
+        ]
+
+        // 2. Bots across all servers
+        for profile in fleet.profiles {
+            for bot in fleet.botsByServer[profile.id] ?? [] {
+                guard let key = bot.primaryConvKey else { continue }
+                result.append(CommandPaletteItem(
+                    id: "bot:\(profile.id):\(bot.id)",
+                    icon: "sparkles",
+                    title: bot.name,
+                    subtitle: "\(profile.icon) \(profile.name) · \(bot.engine ?? "")",
+                    badge: "Bot"
+                ) {
+                    Task { await fleet.openConversation(serverProfileId: profile.id, convKey: key) }
+                })
+            }
+        }
+
+        // 3. Channels across all servers
+        for profile in fleet.profiles {
+            for ch in fleet.channelsByServer[profile.id] ?? [] {
+                result.append(CommandPaletteItem(
+                    id: "ch:\(profile.id):\(ch.id)",
+                    icon: "number",
+                    title: ch.displayTitle,
+                    subtitle: "\(profile.icon) \(profile.name) · \(ch.bots?.count ?? 0) 个 Bot",
+                    badge: "群组"
+                ) {
+                    Task { await fleet.openChannel(serverProfileId: profile.id, channelId: ch.id) }
+                })
+            }
+        }
+
+        // 4. Conversations across all servers
+        for conv in fleet.conversations.filter({ $0.botRole != "channel" }).sorted(by: { $0.updatedAt > $1.updatedAt }).prefix(60) {
+            let srvName = fleet.profiles.first(where: { $0.id == conv.serverProfileId })?.name ?? ""
+            result.append(CommandPaletteItem(
+                id: "conv:\(conv.id)",
+                icon: "bubble.left",
+                title: conv.title,
+                subtitle: "\(srvName) · \(conv.agent)\(conv.cwd.map { " · \(($0 as NSString).lastPathComponent)" } ?? "")",
+                badge: "会话"
+            ) {
+                Task { await fleet.openConversation(serverProfileId: conv.serverProfileId, convKey: conv.key) }
+            })
+        }
+
+        let all = q.isEmpty ? (actions + result) : (result + actions).filter { item in
+            item.title.lowercased().contains(q)
+                || item.subtitle.lowercased().contains(q)
+                || item.badge.lowercased().contains(q)
+        }
+        return Array(all.prefix(30))
+    }
+
+    var body: some View {
+        let list = items
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .font(.title3)
+                TextField("快速跳转 Bot、群组、会话或命令…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        executeSelected(in: list)
+                    }
+                Text("⌘K")
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+
+            Divider()
+
+            if list.isEmpty {
+                ContentUnavailableView("无匹配项", systemImage: "magnifyingglass")
+                    .frame(height: 220)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
+                                let selected = idx == min(selectedIndex, max(0, list.count - 1))
+                                Button {
+                                    dismiss()
+                                    item.perform()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: item.icon)
+                                            .frame(width: 20)
+                                            .foregroundStyle(selected ? Color.white : Color.accentColor)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.title)
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(selected ? .white : .primary)
+                                                .lineLimit(1)
+                                            Text(item.subtitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Text(item.badge)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(selected ? Color.white.opacity(0.22) : Color.primary.opacity(0.06)))
+                                            .foregroundStyle(selected ? .white : .secondary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Color.accentColor : Color.clear))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id(item.id)
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 340)
+                    .onChange(of: selectedIndex) { _, next in
+                        if next >= 0 && next < list.count {
+                            proxy.scrollTo(list[next].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Text("↑↓ 选择").font(.caption2).foregroundStyle(.secondary)
+                Text("↵ 打开").font(.caption2).foregroundStyle(.secondary)
+                Text("Esc 关闭").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(list.count) 项").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+        }
+        .frame(width: 560)
+        .onAppear {
+            searchFocused = true
+            selectedIndex = 0
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onKeyPress(.upArrow) {
+            selectedIndex = max(0, selectedIndex - 1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            selectedIndex = min(max(0, items.count - 1), selectedIndex + 1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+    }
+
+    private func executeSelected(in list: [CommandPaletteItem]) {
+        guard !list.isEmpty else { return }
+        let idx = min(max(0, selectedIndex), list.count - 1)
+        let target = list[idx]
+        dismiss()
+        target.perform()
+    }
+}

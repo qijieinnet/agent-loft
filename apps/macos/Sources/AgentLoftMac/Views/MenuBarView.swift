@@ -222,10 +222,66 @@ struct SettingsView: View {
             }
             .tabItem { Label("设备", systemImage: "laptopcomputer") }
 
+            ResourcesAndCacheTab(fleet: fleet)
+                .tabItem { Label("资源与缓存", systemImage: "gauge.with.dots.needle.33percent") }
+
             AboutAndUpdatesTab()
                 .tabItem { Label("关于与更新", systemImage: "info.circle") }
         }
-        .frame(width: 560, height: 380)
+        .frame(width: 600, height: 400)
+    }
+}
+
+private struct ResourcesAndCacheTab: View {
+    @Bindable var fleet: FleetStore
+    @ViewState private var metrics: AppResourceMetrics? = nil
+    @ViewState private var actionMessage: String = ""
+
+    var body: some View {
+        Form {
+            Section("实时进程资源（Apple Silicon arm64 · 零浏览器内核）") {
+                if let m = metrics {
+                    LabeledContent("常驻内存 (RSS)", value: String(format: "%.1f MB", m.residentMemoryMB))
+                    LabeledContent("进程线程数", value: "\(m.threadCount)")
+                    LabeledContent("内存中缓存会话", value: "\(fleet.messagesByConv.count) 个私聊 · \(fleet.channelMessagesById.count) 个群话题")
+                    LabeledContent("SQLite 离线缓存", value: formatBytes(m.sqliteCacheBytes))
+                    LabeledContent("附件暂存目录", value: formatBytes(m.stagingBytes))
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            Section("内存与缓存维护") {
+                HStack(spacing: 10) {
+                    Button("释放非活跃会话内存") {
+                        let freed = fleet.trimMemoryForBackgroundWindow()
+                        actionMessage = "已释放 \(freed) 个非活跃会话缓存（仍保存在 SQLite）"
+                        refresh()
+                    }
+                    Button("清理孤立暂存附件") {
+                        Task {
+                            let removed = await fleet.cleanOrphanStagingFiles()
+                            actionMessage = "已清理 \(removed) 个孤立暂存文件"
+                            refresh()
+                        }
+                    }
+                    Button("刷新采样") { refresh() }
+                }
+                if !actionMessage.isEmpty {
+                    Text(actionMessage).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        metrics = fleet.sampleResourceMetrics()
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 

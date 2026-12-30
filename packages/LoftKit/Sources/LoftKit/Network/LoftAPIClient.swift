@@ -528,6 +528,71 @@ public actor LoftAPIClient {
         try await sendJSON(segments: ["api", "memos", "sources"], method: "GET", authenticated: true)
     }
 
+    // MARK: - Bots & Group Channels Creation
+
+    public func createBot(
+        name: String,
+        engine: String,
+        description: String? = nil,
+        soul: String? = nil,
+        cwd: String? = nil
+    ) async throws -> BotSummary {
+        struct Payload: Encodable {
+            let name: String
+            let engine: String
+            let description: String?
+            let soul: String?
+            let cwd: String?
+        }
+        struct Envelope: Decodable { let bot: BotSummary }
+        let res: Envelope = try await sendJSON(
+            segments: ["api", "bots"],
+            method: "POST",
+            body: Payload(
+                name: name,
+                engine: engine,
+                description: description?.isEmpty == true ? nil : description,
+                soul: soul?.isEmpty == true ? nil : soul,
+                cwd: cwd?.isEmpty == true ? nil : cwd
+            ),
+            authenticated: true
+        )
+        return res.bot
+    }
+
+    public func createChannel(
+        name: String,
+        botIds: [String],
+        leadBotId: String? = nil,
+        instructions: String? = nil,
+        icon: String? = nil,
+        cwd: String? = nil
+    ) async throws -> ChannelSummary {
+        struct Payload: Encodable {
+            let name: String
+            let botIds: [String]
+            let leadBotId: String?
+            let instructions: String?
+            let icon: String?
+            let cwd: String?
+        }
+        struct Envelope: Decodable { let channel: ChannelSummary }
+        let res: Envelope = try await sendJSON(
+            segments: ["api", "channels"],
+            method: "POST",
+            body: Payload(
+                name: name,
+                botIds: botIds,
+                leadBotId: leadBotId?.isEmpty == true ? nil : leadBotId,
+                instructions: instructions?.isEmpty == true ? nil : instructions,
+                icon: icon?.isEmpty == true ? nil : icon,
+                cwd: cwd?.isEmpty == true ? nil : cwd
+            ),
+            authenticated: true
+        )
+        return res.channel
+    }
+
     public func listMemoTree(sourceId: String, path subPath: String = "") async throws -> MemoTreeResponse {
         var query = [URLQueryItem(name: "source", value: sourceId)]
         if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }

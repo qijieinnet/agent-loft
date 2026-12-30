@@ -17,6 +17,7 @@ struct WorkspaceInspectorView: View {
     @ViewState private var previewTitle: String? = nil
     @ViewState private var previewContent: String? = nil
     @ViewState private var previewIsDiff: Bool = false
+    @ViewState private var previewPDFData: Data? = nil
     @ViewState private var loading: Bool = false
     @ViewState private var errorMessage: String? = nil
 
@@ -66,6 +67,14 @@ struct WorkspaceInspectorView: View {
         )) {
             if let title = previewTitle, let content = previewContent {
                 CodeOrDiffSheet(title: title, content: content, isDiff: previewIsDiff)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { previewPDFData != nil },
+            set: { if !$0 { previewPDFData = nil; previewTitle = nil } }
+        )) {
+            if let title = previewTitle, let pdfData = previewPDFData {
+                NativePDFPreviewSheet(title: title, data: pdfData)
             }
         }
     }
@@ -327,10 +336,16 @@ struct WorkspaceInspectorView: View {
 
     private func openFile(conv: ConversationSummary, path: String) async {
         do {
-            let text = try await fleet.fetchWorkspaceText(conv: conv, path: path)
-            previewTitle = path
-            previewIsDiff = false
-            previewContent = text.content
+            if path.lowercased().hasSuffix(".pdf") {
+                let data = try await fleet.fetchWorkspaceFileData(conv: conv, path: path)
+                previewTitle = path
+                previewPDFData = data
+            } else {
+                let text = try await fleet.fetchWorkspaceText(conv: conv, path: path)
+                previewTitle = path
+                previewIsDiff = false
+                previewContent = text.content
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

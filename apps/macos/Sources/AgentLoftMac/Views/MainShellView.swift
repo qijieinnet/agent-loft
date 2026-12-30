@@ -99,6 +99,13 @@ struct MainShellView: View {
                 .help("新建项目或专家会话")
 
                 Button {
+                    fleet.showCommandPalette = true
+                } label: {
+                    Label("快速跳转", systemImage: "command")
+                }
+                .help("全局快速跳转与命令面板（⌘K）")
+
+                Button {
                     showMemosSheet = true
                 } label: {
                     Label("备忘录", systemImage: "note.text")
@@ -161,6 +168,20 @@ struct MainShellView: View {
         }
         .sheet(isPresented: $fleet.showNewConversationSheet) {
             NewConversationSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $fleet.showCommandPalette) {
+            CommandPaletteSheet(
+                fleet: fleet,
+                onOpenMemos: { showMemosSheet = true },
+                onOpenTerminal: { showTerminalSheet = true },
+                onOpenTasksMemory: { showTasksMemorySheet = true }
+            )
+        }
+        .sheet(isPresented: $fleet.showCreateBotSheet) {
+            CreateBotSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $fleet.showCreateChannelSheet) {
+            CreateChannelSheet(fleet: fleet)
         }
         .sheet(isPresented: $showMemosSheet) {
             if let srvId = activeServerIdForTerminal {

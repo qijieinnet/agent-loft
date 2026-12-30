@@ -133,6 +133,33 @@ func serverEndpointEditorGatewayScopeAndPreservation() {
 }
 
 @MainActor
+@Test("Window-close memory trimming evicts inactive caches while preserving open tabs, and ProcessMetrics samples live RSS")
+func backgroundMemoryTrimAndProcessMetrics() throws {
+    let store = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    store.openTabs = [
+        .conversation(serverProfileId: "s1", convKey: "web:open"),
+        .channel(serverProfileId: "s1", channelId: "ch_open")
+    ]
+    store.messagesByConv["s1::web:open"] = [ChatMessage(id: "m1", convKey: "web:open", seq: 1, role: .user, text: "keep", ts: 1)]
+    store.messagesByConv["s1::web:closed"] = [ChatMessage(id: "m2", convKey: "web:closed", seq: 1, role: .user, text: "evict", ts: 2)]
+    let openBucket = store.channelMessageBucketKey(serverProfileId: "s1", channelId: "ch_open", topicId: nil)
+    let closedBucket = store.channelMessageBucketKey(serverProfileId: "s1", channelId: "ch_closed", topicId: nil)
+    store.channelMessagesById[openBucket] = []
+    store.channelMessagesById[closedBucket] = []
+
+    let freed = store.trimMemoryForBackgroundWindow()
+    #expect(freed == 2)
+    #expect(store.messagesByConv["s1::web:open"] != nil)
+    #expect(store.messagesByConv["s1::web:closed"] == nil)
+    #expect(store.channelMessagesById[openBucket] != nil)
+    #expect(store.channelMessagesById[closedBucket] == nil)
+
+    let metrics = store.sampleResourceMetrics()
+    #expect(metrics.residentMemoryMB > 0)
+    #expect(metrics.threadCount > 0)
+}
+
+@MainActor
 @Test("P1-03: FleetStore preserves drafts when SQLite fails, surfaces group expired outbox, and refuses partial missing attachments")
 func fleetStoreOutboxIntegrityAndDraftProtection() async throws {
     // 1. Nil DB simulates write failure: drafts & staged uploads must remain untouched

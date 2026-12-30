@@ -147,6 +147,8 @@ struct MarkdownBlocksView: View {
                 case .code(_, let language, let code):
                     if language.lowercased() == "openui" {
                         OpenUIRendererView(source: code, onToAssistant: onToAssistant)
+                    } else if language.lowercased() == "mermaid" {
+                        MermaidRendererView(source: code)
                     } else {
                         CodeBlockCard(language: language, code: code)
                     }

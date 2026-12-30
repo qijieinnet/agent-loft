@@ -521,6 +521,59 @@ func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)
 }
 
+@Test("MermaidParser parses flowchart, sequenceDiagram, and stateDiagram-v2 natively")
+func mermaidParserSupportsCoreDiagramTypes() throws {
+    let flow = """
+    flowchart LR
+        A[SwiftUI] -->|Bearer| B(Node 后端)
+        B -.->|JSON| C{SQLite}
+        C ==> D([完成])
+    """
+    guard case .flowchart(let dir, let nodes, let edges) = MermaidParser.parse(flow) else {
+        Issue.record("Expected flowchart diagram")
+        return
+    }
+    #expect(dir == .lr)
+    #expect(nodes.count == 4)
+    #expect(nodes[0].shape == .rect && nodes[0].label == "SwiftUI")
+    #expect(nodes[1].shape == .rounded)
+    #expect(nodes[2].shape == .diamond)
+    #expect(nodes[3].shape == .stadium)
+    #expect(edges.count == 3)
+    #expect(edges[0].label == "Bearer" && !edges[0].dashed)
+    #expect(edges[1].label == "JSON" && edges[1].dashed)
+
+    let seq = """
+    sequenceDiagram
+        participant C as macOS 客户端
+        participant S as Agent Loft
+        C->>S: POST /api/auth/device/login
+        S-->>C: accessToken + refreshToken
+    """
+    guard case .sequence(let participants, let messages) = MermaidParser.parse(seq) else {
+        Issue.record("Expected sequence diagram")
+        return
+    }
+    #expect(participants == ["macOS 客户端", "Agent Loft"])
+    #expect(messages.count == 2)
+    #expect(messages[0].from == "macOS 客户端" && messages[0].to == "Agent Loft" && !messages[0].dashed)
+    #expect(messages[1].dashed && messages[1].label.contains("refreshToken"))
+
+    let state = """
+    stateDiagram-v2
+        [*] --> Probing
+        Probing --> Connected : hello
+        Connected --> [*]
+    """
+    guard case .state(let stNodes, let stEdges) = MermaidParser.parse(state) else {
+        Issue.record("Expected state diagram")
+        return
+    }
+    #expect(stNodes.count >= 4)
+    #expect(stEdges.count == 3)
+    #expect(stEdges[1].label == "hello")
+}
+
 @Test("ChannelMessage decodes backend BotChannelMessage authorKind/authorName/steps")
 func channelMessageDecodesBackendWireFormat() throws {
     let json = """
@@ -609,6 +662,20 @@ func liveM0IntegrationIfConfigured() async throws {
         }
     }
     #expect(sawDisconnected)
+
+    // Native Bot & Group Channel creation E2E
+    let newBot = try await api.createBot(name: "NativeE2EBot", engine: "claude", description: "created from Swift")
+    #expect(newBot.name == "NativeE2EBot")
+    #expect(newBot.primaryConvKey != nil)
+
+    let newChannel = try await api.createChannel(
+        name: "NativeE2EGroup",
+        botIds: [newBot.id],
+        leadBotId: newBot.id,
+        instructions: "concise replies",
+        icon: "🚀"
+    )
+    #expect(newChannel.displayTitle == "NativeE2EGroup")
 
     // P1-05: Channel main topic MUST NOT include sub-topic messages
     if let channelId = env["LOFT_LIVE_TEST_CHANNEL_ID"] {
