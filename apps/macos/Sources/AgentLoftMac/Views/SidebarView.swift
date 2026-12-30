@@ -158,30 +158,25 @@ private enum BotAvatarImageCache {
     }
 }
 
-private func hexColor(_ hex: String?) -> Color? {
-    guard let hex else { return nil }
-    let clean = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-    guard clean.count == 6, let val = UInt64(clean, radix: 16) else { return nil }
-    let r = Double((val >> 16) & 0xFF) / 255.0
-    let g = Double((val >> 8) & 0xFF) / 255.0
-    let b = Double(val & 0xFF) / 255.0
-    return Color(red: r, green: g, blue: b)
-}
-
 // MARK: - Web-Faithful Native macOS Sidebar
 
 struct WebFaithfulSidebarView: View {
     @Bindable var fleet: FleetStore
     let onOpenMemos: () -> Void
     let onOpenTasks: () -> Void
-    let onOpenTerminal: () -> Void
-    let onOpenDesktop: () -> Void
+    let onOpenTerminal: (String) -> Void
+    let onOpenDesktop: (String) -> Void
 
     @Environment(\.openWindow) private var openWindow
-
-    @ViewState private var foldedSections: Set<String> = []
-    @ViewState private var openProjectDirs: Set<String> = []
-    @ViewState private var recentLimit: Int = 6
+    @Environment(\.openSettings) private var openSettings
+    @ViewState private var editorProfile: ServerProfile? = nil
+    @ViewState private var serverMenu = false
+    @ViewState private var moreMenu = false
+    @ViewState private var remoteMenu = false
+    @ViewState private var dragSession = UUID().uuidString
+    @ViewState private var foldedSections = Set(UserDefaults.standard.stringArray(forKey: "sidebar.folded") ?? [])
+    @ViewState private var openProjectDirs = Set(UserDefaults.standard.stringArray(forKey: "sidebar.open") ?? [])
+    @ViewState private var recentLimit: Int = 0
     @ViewState private var dirLimits: [String: Int] = [:]
     @ViewState private var onlyActiveRecent: Bool = false
     @ViewState private var renamingConv: ConversationSummary? = nil
@@ -199,7 +194,7 @@ struct WebFaithfulSidebarView: View {
     }
 
     private var problemProfiles: [ServerProfile] {
-        fleet.profiles.filter { profile in
+        visibleProfiles.filter { profile in
             switch fleet.statuses[profile.id] {
             case .connected, .probing, .connecting, .none: return false
             default: return true
@@ -211,39 +206,56 @@ struct WebFaithfulSidebarView: View {
         fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
     }
 
+    private var preferenceProfile: ServerProfile? { visibleProfiles.first }
+
+    private var groupOrder: [String] {
+        guard !isAllServerMode, let profile = preferenceProfile else { return ["bots", "recent", "projects", "im"] }
+        return SidebarLayoutHelper.groups(saved: fleet.dirOrderByServer[profile.id] ?? [],
+                                         directories: Set((fleet.sidebarDirsByServer[profile.id] ?? []).map(\.dir)))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            serverSwitcherHeader
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-
-            if !problemProfiles.isEmpty {
-                serverAttentionStrip
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 6)
+            if fleet.profiles.count > 1 {
+                serverSwitcherHeader.padding(.horizontal, 10).padding(.top, 10)
             }
-
             functionalNavSection
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
-
-            Divider()
-                .opacity(0.6)
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    botsAndChannelsSection
-                    recentConversationsSection
-                    projectsSection
-                    imSection
+                VStack(alignment: .leading, spacing: 4) {
+                    if !problemProfiles.isEmpty { serverAttentionStrip.padding(.bottom, 4) }
+                    ForEach(groupOrder, id: \.self) { group in
+                        switch group {
+                        case "bots": botsAndChannelsSection
+                        case "recent": recentConversationsSection
+                        case "projects": projectsSection
+                        default: imSection
+                        }
+                    }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 8)
+                .padding(.bottom, 8)
             }
-
             sidebarBottomFooter
         }
+        .foregroundStyle(SidebarPalette.text)
+        .background(SidebarPalette.background.ignoresSafeArea())
+        .onChange(of: foldedSections) { _, value in UserDefaults.standard.set(Array(value), forKey: "sidebar.folded") }
+        .onChange(of: openProjectDirs) { _, value in UserDefaults.standard.set(Array(value), forKey: "sidebar.open") }
+        .onChange(of: fleet.activeConversation?.id, initial: true) { _, _ in
+            if let current = fleet.activeConversation, current.channel == "web", current.botId == nil,
+               let dir = current.effectiveProjectDir {
+                openProjectDirs.insert("\(current.serverProfileId)::\(dir)")
+            }
+        }
+        .onChange(of: fleet.selectedServerFilterId) { _, _ in
+            onlyActiveRecent = false
+            recentLimit = 0
+        }
+        .sheet(item: $editorProfile) { profile in SidebarEditor(fleet: fleet, profile: profile) }
         .alert("重命名会话", isPresented: Binding(
             get: { renamingConv != nil },
             set: { if !$0 { renamingConv = nil } }
@@ -265,96 +277,46 @@ struct WebFaithfulSidebarView: View {
     // MARK: 1. Server Switcher Header
 
     private var serverSwitcherHeader: some View {
-        Menu {
-            if fleet.profiles.count > 1 {
-                Button {
-                    fleet.selectedServerFilterId = nil
-                } label: {
-                    HStack {
-                        Text("全部服务器（\(fleet.profiles.count)）")
-                        if fleet.selectedServerFilterId == nil {
-                            Image(systemName: "checkmark")
+        SidebarNavRow(icon: "", title: fleet.selectedServerFilterId == nil ? "全部" : preferenceProfile?.name ?? "全部",
+                      isSwitcher: true) { serverMenu.toggle() }
+            .popover(isPresented: $serverMenu, arrowEdge: .trailing) {
+                VStack(alignment: .leading, spacing: 3) {
+                    SidebarNavRow(icon: fleet.selectedServerFilterId == nil ? "checkmark" : "square.stack", title: "全部") {
+                        serverMenu = false
+                        fleet.selectedServerFilterId = nil
+                    }
+                    ForEach(fleet.profiles) { profile in
+                        SidebarNavRow(icon: fleet.selectedServerFilterId == profile.id ? "checkmark" : "server.rack",
+                                      title: profile.name + serverLatencySuffix(profile)) {
+                            serverMenu = false
+                            fleet.selectedServerFilterId = profile.id
                         }
                     }
-                }
-                Divider()
+                    Divider()
+                    serverActions
+                }.padding(6).frame(width: 254)
             }
+    }
 
-            ForEach(fleet.profiles) { profile in
-                Button {
-                    fleet.selectedServerFilterId = profile.id
-                } label: {
-                    HStack {
-                        Text("\(profile.icon.isEmpty ? "🖥️" : profile.icon) \(profile.name)\(serverLatencySuffix(profile))")
-                        if fleet.selectedServerFilterId == profile.id {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Button("添加服务器…") {
-                fleet.editingServerProfile = nil
-                fleet.showAddServerSheet = true
-            }
-            if let plan = fleet.legacyImportPlan, plan.hasImportableServers {
-                Button("从旧版桌面端导入 (\(plan.importableCandidates.count))…") {
-                    fleet.showLegacyImportSheet = true
-                }
-            }
-            Button("重新连接全部") {
-                Task { await fleet.reconnectAll() }
-            }
-        } label: {
-            HStack(spacing: 7) {
-                if let selectedId = fleet.selectedServerFilterId,
-                   let selected = fleet.profiles.first(where: { $0.id == selectedId }) {
-                    Text(selected.icon.isEmpty ? "🖥️" : selected.icon)
-                        .font(.system(size: 13))
-                    Text(selected.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    if let resolved = fleet.resolvedEndpoints[selected.id],
-                       fleet.statuses[selected.id]?.isConnected == true {
-                        Text(resolved.endpoint.kind.displayLabel)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    }
-                } else if fleet.profiles.count == 1, let single = fleet.profiles.first {
-                    Text(single.icon.isEmpty ? "🖥️" : single.icon)
-                        .font(.system(size: 13))
-                    Text(single.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                } else {
-                    Image(systemName: "square.stack.3d.up")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("全部服务器")
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                }
-                Spacer()
-                if !problemProfiles.isEmpty {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+    @ViewBuilder private var serverActions: some View {
+        SidebarNavRow(icon: "plus", title: "添加服务器…") {
+            serverMenu = false
+            moreMenu = false
+            fleet.editingServerProfile = nil
+            fleet.showAddServerSheet = true
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        if let plan = fleet.legacyImportPlan, plan.hasImportableServers {
+            SidebarNavRow(icon: "square.and.arrow.down", title: "从旧版桌面端导入…") {
+                serverMenu = false
+                moreMenu = false
+                fleet.showLegacyImportSheet = true
+            }
+        }
+        SidebarNavRow(icon: "arrow.clockwise", title: "重新连接全部") {
+            serverMenu = false
+            moreMenu = false
+            Task { await fleet.reconnectAll() }
+        }
     }
 
     private func serverLatencySuffix(_ profile: ServerProfile) -> String {
@@ -370,7 +332,7 @@ struct WebFaithfulSidebarView: View {
     }
 
     private var serverAttentionStrip: some View {
-        VStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             ForEach(problemProfiles) { profile in
                 Button {
                     handleProblemServerTap(profile)
@@ -379,17 +341,16 @@ struct WebFaithfulSidebarView: View {
                         Circle()
                             .fill(problemDotColor(fleet.statuses[profile.id]))
                             .frame(width: 6, height: 6)
-                        Text("\(profile.icon) \(profile.name)")
+                        Text(profile.name)
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
-                        Spacer()
                         Text(problemActionLabel(fleet.statuses[profile.id]))
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(SidebarPalette.accent)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.orange.opacity(0.11)))
+                    .overlay(Capsule().stroke(SidebarPalette.border))
                 }
                 .buttonStyle(.plain)
             }
@@ -432,73 +393,108 @@ struct WebFaithfulSidebarView: View {
 
     // MARK: 2. Functional Navigation (Matches Web `sidebar-nav.js`)
 
+    private var commands: [SidebarNavItemDTO] {
+        let saved = preferenceProfile.flatMap { fleet.sidebarNavByServer[$0.id] } ?? []
+        return SidebarLayoutHelper.navigation(saved).filter { item in
+            item.id != "remote" || !remoteTargets.isEmpty
+        }
+    }
+
+    private var remoteTargets: [ServerProfile] {
+        visibleProfiles.filter { profile in
+            guard let access = fleet.sidebarRemoteByServer[profile.id] else { return true }
+            return access.terminal?.allowed == true || access.desktop?.allowed == true
+        }
+    }
+
     private var functionalNavSection: some View {
-        VStack(spacing: 1) {
-            SidebarNavRow(icon: "plus", title: "新建", shortcut: "⌘N") {
-                fleet.openNewConversation()
+        let items = commands
+        return VStack(spacing: 4) {
+            ForEach(items.filter { $0.visible != false }) { item in
+                commandRow(item)
             }
-            SidebarNavRow(icon: "magnifyingglass", title: "搜索", shortcut: "⌘K") {
-                fleet.showCommandPalette = true
-            }
-            SidebarNavRow(icon: "clock", title: "定时任务", disabled: activeServerId == nil) {
-                onOpenTasks()
-            }
-            SidebarNavRow(icon: "photo.on.rectangle.angled", title: "资料库", disabled: activeServerId == nil) {
-                fleet.showLibrarySheet = true
-            }
-            SidebarNavRow(icon: "note.text", title: "备忘录", disabled: activeServerId == nil) {
-                onOpenMemos()
-            }
-            Menu {
-                Button {
-                    onOpenTerminal()
-                } label: {
-                    Label("交互式终端", systemImage: "terminal")
+            SidebarNavRow(icon: "ellipsis", title: "更多") { moreMenu.toggle() }
+                .popover(isPresented: $moreMenu, arrowEdge: .trailing) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(items.filter { $0.visible == false }) { item in
+                            commandRow(item)
+                        }
+                        if let profile = preferenceProfile {
+                            SidebarNavRow(icon: "pencil", title: "编辑侧边栏") {
+                                moreMenu = false
+                                editorProfile = profile
+                            }
+                        }
+                        Divider()
+                        SidebarNavRow(icon: "slider.horizontal.3", title: "管理中心", disabled: activeServerId == nil) {
+                            moreMenu = false
+                            fleet.showAdminCenterSheet = true
+                        }
+                        SidebarNavRow(icon: "bolt.circle", title: "快速提问", disabled: activeServerId == nil) {
+                            moreMenu = false
+                            fleet.openQuickAsk()
+                        }
+                        SidebarNavRow(icon: "cpu", title: "新建 Bot…", disabled: activeServerId == nil) {
+                            moreMenu = false
+                            fleet.showCreateBotSheet = true
+                        }
+                        SidebarNavRow(icon: "bubble.left.and.bubble.right", title: "新建群组…", disabled: activeServerId == nil) {
+                            moreMenu = false
+                            fleet.showCreateChannelSheet = true
+                        }
+                        if fleet.profiles.count < 2 {
+                            Divider()
+                            serverActions
+                        }
+                    }
+                    .padding(6).frame(width: 210)
                 }
-                Button {
-                    onOpenDesktop()
-                } label: {
-                    Label("远程桌面", systemImage: "display")
-                }
-            } label: {
-                SidebarNavRowLabel(icon: "desktopcomputer", title: "远程控制")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .disabled(activeServerId == nil)
+        }
+    }
 
-            Menu {
-                Button {
-                    fleet.showAdminCenterSheet = true
-                } label: {
-                    Label("管理中心（Bots / Skills / MCP）", systemImage: "slider.horizontal.3")
+    @ViewBuilder private func commandRow(_ item: SidebarNavItemDTO) -> some View {
+        if let command = SidebarCommand(rawValue: item.id) {
+            if command == .remote {
+                SidebarNavRow(icon: command.icon, title: command.label) { remoteMenu.toggle() }
+                    .popover(isPresented: $remoteMenu, arrowEdge: .trailing) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(remoteTargets) { profile in
+                                let access = fleet.sidebarRemoteByServer[profile.id]
+                                if isAllServerMode {
+                                    Text(profile.name).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10)
+                                }
+                                if access?.terminal?.allowed != false {
+                                    SidebarNavRow(icon: "terminal", title: "交互式终端") {
+                                        remoteMenu = false
+                                        moreMenu = false
+                                        onOpenTerminal(profile.id)
+                                    }
+                                }
+                                if access?.desktop?.allowed != false {
+                                    SidebarNavRow(icon: "display", title: "远程桌面") {
+                                        remoteMenu = false
+                                        moreMenu = false
+                                        onOpenDesktop(profile.id)
+                                    }
+                                }
+                            }
+                        }.padding(6).frame(width: 190)
+                    }
+            } else {
+                SidebarNavRow(icon: command.icon, title: command.label,
+                              disabled: activeServerId == nil && [.tasks, .library, .memos].contains(command)) {
+                    moreMenu = false
+                    switch command {
+                    case .new: fleet.openNewConversation()
+                    case .search: fleet.showCommandPalette = true
+                    case .tasks: onOpenTasks()
+                    case .library: fleet.showLibrarySheet = true
+                    case .memos: onOpenMemos()
+                    case .settings: openSettings()
+                    case .remote: break
+                    }
                 }
-                .disabled(activeServerId == nil)
-
-                Button {
-                    fleet.openQuickAsk()
-                } label: {
-                    Label("快速提问 (⌘⇧Q)", systemImage: "bolt.circle")
-                }
-                .disabled(activeServerId == nil)
-
-                Divider()
-
-                Button {
-                    fleet.showCreateBotSheet = true
-                } label: {
-                    Label("新建 Bot…", systemImage: "cpu")
-                }
-                Button {
-                    fleet.showCreateChannelSheet = true
-                } label: {
-                    Label("新建群组…", systemImage: "bubble.left.and.bubble.right")
-                }
-            } label: {
-                SidebarNavRowLabel(icon: "ellipsis", title: "更多")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
         }
     }
 
@@ -520,85 +516,69 @@ struct WebFaithfulSidebarView: View {
             return (profile, merged)
         }
 
-        if serverBuckets.count <= 1 {
-            let bucket = serverBuckets.first
-            let items = bucket?.items ?? []
-            let foldKey = "bots"
+        ForEach(serverBuckets, id: \.profile.id) { bucket in
+            let id = bucket.profile.id
+            let foldKey = "bots::\(id)"
             let folded = foldedSections.contains(foldKey)
-            let foldedStatus = folded ? rollupBotAndChannelStatus(items) : .idle
-
             SidebarSectionHeader(
-                title: "Bot",
-                serverBadge: nil,
-                folded: folded,
-                foldedStatus: foldedStatus,
+                title: "Bot", serverBadge: isAllServerMode ? bucket.profile.name : nil,
+                folded: folded, foldedStatus: folded ? rollupBotAndChannelStatus(bucket.items) : .idle,
                 onToggle: { toggleFold(foldKey) },
                 trailingContent: {
                     Menu {
-                        Button("新建 Bot") { fleet.showCreateBotSheet = true }
-                        Button("新建群组") { fleet.showCreateChannelSheet = true }
+                        Button("新建 Bot") {
+                            fleet.sidebarCreationServerId = id
+                            fleet.showCreateBotSheet = true
+                        }
+                        Button("新建群组") {
+                            fleet.sidebarCreationServerId = id
+                            fleet.showCreateChannelSheet = true
+                        }
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
+                        Image(systemName: "plus").frame(width: 24, height: 24)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
+                    .fixedSize()
                     .help("新建 Bot 或群组")
                 }
             )
-
+            .modifier(groupReorder("bots", profile: bucket.profile))
             if !folded {
-                if items.isEmpty {
-                    Text("还没有 Bot 或群组")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(items) { item in
-                        botOrChannelRow(item)
-                    }
-                }
-            }
-        } else {
-            // Multi-server All mode: per-server Bot & Channel groups with folded status rollup
-            ForEach(serverBuckets, id: \.profile.id) { bucket in
-                let foldKey = "bots::\(bucket.profile.id)"
-                let folded = foldedSections.contains(foldKey)
-                let foldedStatus = folded ? rollupBotAndChannelStatus(bucket.items) : .idle
-
-                SidebarSectionHeader(
-                    title: "Bot",
-                    serverBadge: "\(bucket.profile.icon) \(bucket.profile.name)",
-                    folded: folded,
-                    foldedStatus: foldedStatus,
-                    onToggle: { toggleFold(foldKey) },
-                    trailingContent: {
-                        Menu {
-                            Button("新建 Bot") { fleet.showCreateBotSheet = true }
-                            Button("新建群组") { fleet.showCreateChannelSheet = true }
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 20)
-                                .contentShape(Rectangle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                    }
-                )
-
-                if !folded {
-                    ForEach(bucket.items) { item in
-                        botOrChannelRow(item)
-                    }
+                let ids = bucket.items.map(\.orderKey)
+                ForEach(bucket.items) { item in
+                    botOrChannelRow(item)
+                        .modifier(reorder(profile: bucket.profile, category: "bots", id: item.orderKey,
+                                          ids: ids))
                 }
             }
         }
+    }
+
+    private func groupReorder(_ id: String, profile: ServerProfile?) -> some ViewModifier {
+        reorder(profile: profile, category: "groups", id: id, ids: isAllServerMode ? [] : groupOrder)
+    }
+
+    private func reorder(profile: ServerProfile?, category: String, id: String, ids: [String]) -> SidebarReorder {
+        let server = profile?.id ?? ""
+        return SidebarReorder(scope: "\(dragSession):\(category):\(server)", id: id, ids: ids) { from, to, after in
+            let bots = category == "bots"
+            let saved = (bots ? fleet.botItemOrderByServer[server] : fleet.dirOrderByServer[server]) ?? []
+            if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
+                Task { await fleet.saveSidebarOrder(next, for: server, botItems: bots) }
+            }
+        }
+    }
+
+    private func entryKey(_ bot: BotSummary, server: String) -> String? {
+        let keys = Set(bot.allConvKeys)
+        let conversations = fleet.conversations.filter { $0.serverProfileId == server && keys.contains($0.key) }
+        let pending = (fleet.pendingInteractionsByServer[server] ?? []).filter { $0.settled == nil }
+        return SidebarLayoutHelper.entryKey(
+            bot: bot, current: isBotSelected(serverProfileId: server, bot: bot) ? fleet.activeConversation?.key : nil,
+            conversations: Dictionary(uniqueKeysWithValues: conversations.map { ($0.key, $0) }),
+            pending: Set(pending.map(\.convKey))
+        )
     }
 
     @ViewBuilder
@@ -608,24 +588,17 @@ struct WebFaithfulSidebarView: View {
             let active = isBotSelected(serverProfileId: serverProfileId, bot: bot)
             let status = statusForBot(serverProfileId: serverProfileId, bot: bot)
             SidebarSelectableRow(selected: active) {
-                if let key = bot.primaryConvKey {
+                if let key = entryKey(bot, server: serverProfileId) {
                     Task { await fleet.openConversation(serverProfileId: serverProfileId, convKey: key) }
                 }
             } content: {
                 HStack(spacing: 8) {
-                    BotAvatarView(bot: bot, size: 20)
-                    HStack(spacing: 5) {
-                        Text(bot.name)
-                            .font(.system(size: 13, weight: active ? .medium : .regular))
-                            .lineLimit(1)
-                        if let desc = bot.description, !desc.isEmpty {
-                            Text(desc)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
+                    BotAvatarView(bot: bot, size: 18)
+                    SidebarTitle(title: bot.name, detail: bot.description)
                     Spacer(minLength: 4)
+                    if !active, let key = bot.primaryConvKey, !(fleet.draftTextByConv["\(serverProfileId)::\(key)"] ?? "").isEmpty {
+                        Image(systemName: "pencil").foregroundStyle(SidebarPalette.soft).help("有草稿")
+                    }
                     if bot.unavailable != nil {
                         Text("不可用")
                             .font(.system(size: 10))
@@ -637,8 +610,9 @@ struct WebFaithfulSidebarView: View {
                     SidebarStatusIndicator(status: status)
                 }
             }
+            .help([bot.name, bot.description].compactMap { $0 }.joined(separator: "\n"))
             .contextMenu {
-                if let key = bot.primaryConvKey {
+                if let key = entryKey(bot, server: serverProfileId) {
                     Button("在独立新窗口打开") {
                         Task { await fleet.openConversation(serverProfileId: serverProfileId, convKey: key) }
                         openWindow(
@@ -647,8 +621,13 @@ struct WebFaithfulSidebarView: View {
                         )
                     }
                 }
-                if let threads = bot.threads, threads.count > 1 {
+                if let threads = bot.threads, !threads.isEmpty {
                     Menu("并行会话窗口 (\(threads.count))") {
+                        if let primary = bot.primaryConvKey {
+                            Button("主会话") {
+                                Task { await fleet.openConversation(serverProfileId: serverProfileId, convKey: primary) }
+                            }
+                        }
                         ForEach(threads) { thread in
                             Button(thread.title?.isEmpty == false ? thread.title! : thread.key) {
                                 Task { await fleet.openConversation(serverProfileId: serverProfileId, convKey: thread.key) }
@@ -661,29 +640,22 @@ struct WebFaithfulSidebarView: View {
         case .channel(let serverProfileId, let ch):
             let active = fleet.activeTab == .channel(serverProfileId: serverProfileId, channelId: ch.id)
             let status = statusForChannel(serverProfileId: serverProfileId, channel: ch, isActive: active)
-            SidebarSelectableRow(selected: active) {
+            SidebarSelectableRow(selected: active, members: ch.bots ?? []) {
                 Task { await fleet.openChannel(serverProfileId: serverProfileId, channelId: ch.id) }
             } content: {
                 HStack(spacing: 8) {
-                    ChannelBadgeView(channel: ch, size: 20)
-                    HStack(spacing: 5) {
-                        Text(ch.displayTitle)
-                            .font(.system(size: 13, weight: active ? .medium : .regular))
-                            .lineLimit(1)
-                        if let sub = ch.displaySubtitle {
-                            Text(sub)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
+                    ChannelBadgeView(channel: ch, size: 18)
+                    SidebarTitle(title: ch.displayTitle, detail: ch.displaySubtitle)
                     Spacer(minLength: 4)
-                    if let bots = ch.bots, !bots.isEmpty {
-                        ChannelMemberStackView(bots: bots)
+                    let topic = fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(ch.id)"]
+                    let bucket = fleet.channelMessageBucketKey(serverProfileId: serverProfileId, channelId: ch.id, topicId: topic)
+                    if !active && !(fleet.draftTextByChannelBucket[bucket] ?? "").isEmpty {
+                        Image(systemName: "pencil").foregroundStyle(SidebarPalette.soft).help("有草稿")
                     }
-                    SidebarStatusIndicator(status: status)
+                    SidebarStatusIndicator(status: status, channel: true)
                 }
             }
+            .help([ch.displayTitle, ch.displaySubtitle].compactMap { $0 }.joined(separator: " · "))
             .contextMenu {
                 Button("在独立新窗口打开") {
                     Task { await fleet.openChannel(serverProfileId: serverProfileId, channelId: ch.id) }
@@ -708,13 +680,12 @@ struct WebFaithfulSidebarView: View {
     @ViewBuilder
     private var recentConversationsSection: some View {
         let allWebConvs = fleet.webConversations()
-        let filteredWebConvs = onlyActiveRecent
-            ? allWebConvs.filter { convStatus($0) != .idle }
-            : allWebConvs
+        let active = allWebConvs.filter { convStatus($0) != .idle }
+        let filteredWebConvs = isAllServerMode && onlyActiveRecent ? active : allWebConvs
         let foldKey = "recent"
         let folded = foldedSections.contains(foldKey)
         let foldedStatus = folded ? rollupConvStatus(allWebConvs) : .idle
-        let defaultCap = isAllServerMode ? 8 : 5
+        let defaultCap = isAllServerMode ? 10 : 5
         let effectiveCap = max(defaultCap, recentLimit)
 
         SidebarSectionHeader(
@@ -723,19 +694,29 @@ struct WebFaithfulSidebarView: View {
             folded: folded,
             foldedStatus: foldedStatus,
             onToggle: { toggleFold(foldKey) },
+            showAction: true,
             trailingContent: {
-                Button {
-                    onlyActiveRecent.toggle()
-                } label: {
-                    Image(systemName: onlyActiveRecent ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                        .font(.system(size: 11))
-                        .foregroundStyle(onlyActiveRecent ? Color.accentColor : Color.secondary)
-                        .frame(width: 20, height: 20)
+                if isAllServerMode && (!active.isEmpty || onlyActiveRecent) {
+                    Button {
+                        onlyActiveRecent.toggle()
+                        if onlyActiveRecent { foldedSections.remove(foldKey) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(onlyActiveRecent ? SidebarPalette.background : SidebarPalette.accent)
+                                .frame(width: 6, height: 6)
+                            Text("\(active.count)").font(.system(size: 11))
+                        }
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .foregroundStyle(onlyActiveRecent ? SidebarPalette.background : SidebarPalette.soft)
+                        .background(Capsule().fill(onlyActiveRecent ? SidebarPalette.text : SidebarPalette.background))
+                        .overlay(Capsule().stroke(SidebarPalette.border))
+                    }
+                    .buttonStyle(.plain)
+                    .help(onlyActiveRecent ? "显示全部最近会话" : "仅看待处理、运行中或未读")
                 }
-                .buttonStyle(.plain)
-                .help(onlyActiveRecent ? "显示全部最近会话" : "仅显示运行中 / 待处理 / 未读")
             }
         )
+        .modifier(groupReorder("recent", profile: preferenceProfile))
 
         if !folded {
             if filteredWebConvs.isEmpty {
@@ -791,35 +772,17 @@ struct WebFaithfulSidebarView: View {
             return (profile, dirs, byDir)
         }
 
-        if serverDirBuckets.count == 1, let bucket = serverDirBuckets.first {
-            let foldKey = "projects"
+        ForEach(serverDirBuckets, id: \.profile.id) { bucket in
+            let foldKey = "projects::\(bucket.profile.id)"
             let folded = foldedSections.contains(foldKey)
-            let allConvs = bucket.byDir.values.flatMap { $0 }
             SidebarSectionHeader(
-                title: "项目",
-                serverBadge: nil,
-                folded: folded,
-                foldedStatus: folded ? rollupConvStatus(allConvs) : .idle,
+                title: "项目", serverBadge: isAllServerMode ? bucket.profile.name : nil,
+                folded: folded, foldedStatus: folded ? rollupConvStatus(bucket.byDir.values.flatMap { $0 }) : .idle,
                 onToggle: { toggleFold(foldKey) }
             )
+            .modifier(groupReorder("projects", profile: bucket.profile))
             if !folded {
                 projectFolderList(profile: bucket.profile, dirs: bucket.dirs, byDir: bucket.byDir)
-            }
-        } else if serverDirBuckets.count > 1 {
-            ForEach(serverDirBuckets, id: \.profile.id) { bucket in
-                let foldKey = "projects::\(bucket.profile.id)"
-                let folded = foldedSections.contains(foldKey)
-                let allConvs = bucket.byDir.values.flatMap { $0 }
-                SidebarSectionHeader(
-                    title: "项目",
-                    serverBadge: "\(bucket.profile.icon) \(bucket.profile.name)",
-                    folded: folded,
-                    foldedStatus: folded ? rollupConvStatus(allConvs) : .idle,
-                    onToggle: { toggleFold(foldKey) }
-                )
-                if !folded {
-                    projectFolderList(profile: bucket.profile, dirs: bucket.dirs, byDir: bucket.byDir)
-                }
             }
         }
     }
@@ -846,19 +809,23 @@ struct WebFaithfulSidebarView: View {
                         openProjectDirs.remove(dirKey)
                     } else {
                         openProjectDirs.insert(dirKey)
-                        if !fleet.loadedProjectDirs.contains(dirKey) {
-                            Task { await fleet.loadProjectDirectoryPage(serverProfileId: profile.id, dir: dir, limit: 15) }
-                        }
                     }
                 },
                 onCreateNew: {
                     fleet.openNewConversation(serverProfileId: profile.id, cwd: dir)
                 }
             )
+            .modifier(reorder(profile: profile, category: "directories", id: dir, ids: dirs))
+            .task(id: expanded && fleet.statuses[profile.id]?.isConnected == true) {
+                if expanded && !fleet.loadedProjectDirs.contains(dirKey) {
+                    await fleet.loadProjectDirectoryPage(serverProfileId: profile.id, dir: dir)
+                }
+            }
 
             if expanded {
                 let forest = SidebarLayoutHelper.buildForkForest(convs)
-                let cap = dirLimits[dirKey] ?? 5
+                let pageSize = isAllServerMode ? 8 : 5
+                let cap = dirLimits[dirKey] ?? pageSize
                 if forest.isEmpty && fleet.loadingProjectDirs.contains(dirKey) {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
@@ -869,7 +836,7 @@ struct WebFaithfulSidebarView: View {
                 } else {
                     ForEach(forest.prefix(cap)) { node in
                         forkTreeView(node, depth: 0)
-                            .padding(.leading, 18)
+                            .padding(.leading, 26)
                     }
                     if forest.count > cap {
                         Button {
@@ -883,9 +850,9 @@ struct WebFaithfulSidebarView: View {
                                 .padding(.vertical, 3)
                         }
                         .buttonStyle(.plain)
-                    } else if cap > 5 && forest.count > 5 {
+                    } else if cap > pageSize && forest.count > pageSize {
                         Button {
-                            dirLimits[dirKey] = 5
+                            dirLimits[dirKey] = pageSize
                         } label: {
                             Text("收起")
                                 .font(.system(size: 11.5))
@@ -929,150 +896,107 @@ struct WebFaithfulSidebarView: View {
 
     // MARK: 6. IM Section (Only When Feishu / Weixin Present)
 
-    @ViewBuilder
-    private var imSection: some View {
-        let feishuEntries: [(serverProfileId: String, bot: FeishuBotSummary, convs: [ConversationSummary])] = visibleProfiles.flatMap { profile in
-            let bots = fleet.feishuBotsByServer[profile.id] ?? []
-            return bots.compactMap { bot -> (String, FeishuBotSummary, [ConversationSummary])? in
-                let convs = fleet.conversations
-                    .filter { $0.serverProfileId == profile.id && $0.channel == "feishu" && $0.channelId == bot.id }
-                    .sorted { $0.updatedAt > $1.updatedAt }
-                if bot.enabled == false && convs.isEmpty { return nil }
-                return (profile.id, bot, convs)
+    private struct IMEntry: Identifiable {
+        let server: ServerProfile
+        let orderKey: String
+        let title: String
+        let conversations: [ConversationSummary]
+        var id: String { server.id + "::" + orderKey }
+    }
+
+    private var imEntries: [IMEntry] {
+        var entries: [IMEntry] = []
+        for server in visibleProfiles {
+            let chats = fleet.conversations.filter { $0.serverProfileId == server.id }
+            for bot in fleet.feishuBotsByServer[server.id] ?? [] {
+                let matches = chats.filter { $0.channel == "feishu" && $0.channelId == bot.id }
+                if bot.enabled == false && matches.isEmpty { continue }
+                entries.append(IMEntry(server: server, orderKey: "feishu:\(bot.id)", title: bot.name,
+                                       conversations: matches.sorted { $0.updatedAt > $1.updatedAt }))
+            }
+            let groups = Dictionary(grouping: chats.filter { $0.channel == "weixin" }, by: { $0.channelId ?? "" })
+            for (user, messages) in groups {
+                entries.append(IMEntry(server: server, orderKey: "weixin:weixin:\(user)", title: "微信",
+                                       conversations: messages.sorted { $0.updatedAt > $1.updatedAt }))
             }
         }
-        let weixinConvs = fleet.conversations
-            .filter { conv in
-                if let filter = fleet.selectedServerFilterId, conv.serverProfileId != filter { return false }
-                return conv.channel == "weixin"
-            }
-            .sorted { $0.updatedAt > $1.updatedAt }
+        let saved = !isAllServerMode ? (preferenceProfile.flatMap { fleet.dirOrderByServer[$0.id] } ?? []) : []
+        return entries.sorted { a, b in
+            let left = saved.firstIndex(of: a.orderKey) ?? Int.max
+            let right = saved.firstIndex(of: b.orderKey) ?? Int.max
+            if left != right { return left < right }
+            return (a.conversations.first?.updatedAt ?? 0) > (b.conversations.first?.updatedAt ?? 0)
+        }
+    }
 
-        if !feishuEntries.isEmpty || !weixinConvs.isEmpty {
-            let foldKey = "im"
-            let folded = foldedSections.contains(foldKey)
-            let allImConvs = feishuEntries.flatMap(\.convs) + weixinConvs
-
-            SidebarSectionHeader(
-                title: "IM",
-                serverBadge: nil,
-                folded: folded,
-                foldedStatus: folded ? rollupConvStatus(allImConvs) : .idle,
-                onToggle: { toggleFold(foldKey) }
-            )
-
+    @ViewBuilder private var imSection: some View {
+        let entries = imEntries
+        if !entries.isEmpty {
+            let folded = foldedSections.contains("im")
+            SidebarSectionHeader(title: "IM", serverBadge: nil, folded: folded,
+                                 foldedStatus: folded ? rollupConvStatus(entries.flatMap(\.conversations)) : .idle,
+                                 onToggle: { toggleFold("im") })
+                .modifier(groupReorder("im", profile: preferenceProfile))
             if !folded {
-                ForEach(feishuEntries, id: \.bot.id) { entry in
-                    let latest = entry.convs.first
-                    let active = latest.map { fleet.activeTab == .conversation(serverProfileId: entry.serverProfileId, convKey: $0.key) } ?? false
-                    SidebarSelectableRow(selected: active) {
-                        if let target = latest {
-                            Task { await fleet.openConversation(serverProfileId: entry.serverProfileId, convKey: target.key) }
-                        }
-                    } content: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.blue)
-                                .frame(width: 18)
-                            Text(entry.bot.name)
-                                .font(.system(size: 13))
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            SidebarStatusIndicator(status: rollupConvStatus(entry.convs))
-                        }
-                    }
-                }
-                if let wx = weixinConvs.first {
-                    let active = fleet.activeTab == .conversation(serverProfileId: wx.serverProfileId, convKey: wx.key)
-                    SidebarSelectableRow(selected: active) {
-                        Task { await fleet.openConversation(serverProfileId: wx.serverProfileId, convKey: wx.key) }
-                    } content: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "message.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.green)
-                                .frame(width: 18)
-                            Text("微信")
-                                .font(.system(size: 13))
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            SidebarStatusIndicator(status: rollupConvStatus(weixinConvs))
-                        }
-                    }
+                ForEach(entries) { entry in
+                    imRow(entry)
+                        .modifier(reorder(profile: entry.server, category: "im", id: entry.orderKey,
+                                          ids: isAllServerMode ? [] : entries.map(\.orderKey)))
                 }
             }
         }
     }
 
-    // MARK: 7. Bottom Footer (Quota Strip + Account & Settings)
+    private func imRow(_ entry: IMEntry) -> some View {
+        let server = entry.server.id
+        let chats = entry.conversations
+        let current = chats.first { fleet.activeTab == .conversation(serverProfileId: server, convKey: $0.key) }
+        let feishu = entry.orderKey.hasPrefix("feishu:")
+        return SidebarSelectableRow(selected: current != nil) {
+            let pending = chats.first { fleet.hasPendingInteraction(serverProfileId: server, convKey: $0.key) }
+            if let target = current ?? pending ?? chats.first(where: \.busy) ?? chats.first {
+                Task { await fleet.openConversation(serverProfileId: server, convKey: target.key) }
+            }
+        } content: {
+            HStack(spacing: 8) {
+                SidebarTitle(title: entry.title)
+                if isAllServerMode { SidebarServerTag(name: entry.server.name) }
+                Spacer(minLength: 0)
+                SidebarStatusIndicator(status: rollupConvStatus(chats))
+                Image(systemName: feishu ? "paperplane.fill" : "message.fill")
+                    .font(.system(size: 12)).foregroundStyle(feishu ? Color.blue : Color.green)
+            }
+        }.disabled(chats.isEmpty)
+    }
 
-    private var sidebarBottomFooter: some View {
-        let activeQuotas = activeServerId.flatMap { fleet.quotasByServer[$0] } ?? []
-        let userName = activeServerId.flatMap { fleet.currentUserByServer[$0]?.name }
-            ?? fleet.currentUserByServer.values.first?.name
-            ?? NSUserName()
+    // MARK: 7. Resource strip
 
-        return VStack(spacing: 0) {
-            Divider().opacity(0.6)
-
-            if !activeQuotas.isEmpty {
-                VStack(spacing: 5) {
-                    ForEach(activeQuotas.prefix(2)) { quota in
-                        if let win = quota.windows?.first {
-                            HStack(spacing: 6) {
-                                Text(quota.label)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .frame(width: 62, alignment: .leading)
-                                ProgressView(value: win.displayPercentUsed, total: 100)
-                                    .progressViewStyle(.linear)
-                                    .tint(win.displayPercentUsed > 85 ? .red : .accentColor)
-                                Text("\(Int(win.displayPercentUsed))%")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 28, alignment: .trailing)
-                            }
+    @ViewBuilder private var sidebarBottomFooter: some View {
+        let quotas = (activeServerId.flatMap { fleet.quotasByServer[$0] } ?? []).filter { $0.windows?.isEmpty == false }
+        if !quotas.isEmpty {
+            Divider()
+            VStack(spacing: 5) {
+                ForEach(quotas) { quota in
+                    HStack(spacing: 8) {
+                        Text(quota.label).lineLimit(1).frame(maxWidth: 62, alignment: .leading)
+                        ForEach(Array((quota.windows ?? []).prefix(2).enumerated()), id: \.offset) { _, window in
+                            let percent = window.displayPercentUsed
+                            HStack(spacing: 4) {
+                                Text(window.short ?? window.label ?? "").lineLimit(1).foregroundStyle(SidebarPalette.faint)
+                                GeometryReader { geo in
+                                    Capsule().fill(SidebarPalette.faint.opacity(0.22))
+                                    Capsule().fill(percent >= 90 ? Color.red : percent >= 75 ? Color.orange : SidebarPalette.soft)
+                                        .frame(width: geo.size.width * percent / 100)
+                                }.frame(minWidth: 14, maxWidth: .infinity).frame(height: 4)
+                                Text("\(Int(percent))%").monospacedDigit().fixedSize()
+                            }.help(window.resetText ?? window.label ?? quota.label)
                         }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                Divider().opacity(0.4)
             }
-
-            HStack(spacing: 8) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.secondary)
-                Text(userName)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    fleet.showAdminCenterSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .help("管理中心")
-                .disabled(activeServerId == nil)
-
-                SettingsLink {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .help("设置 (⌘,)")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .font(.system(size: 11))
+            .foregroundStyle(SidebarPalette.soft)
+            .padding(.horizontal, 14).padding(.vertical, 10)
         }
     }
 
@@ -1084,7 +1008,7 @@ struct WebFaithfulSidebarView: View {
         showForkMark: Bool
     ) -> some View {
         let selected = fleet.activeTab == .conversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
-        let status = selected ? (conv.busy ? SidebarItemStatus.busy : .idle) : convStatus(conv)
+        let status = convStatus(conv)
         let serverName = showServerTag
             ? fleet.profiles.first(where: { $0.id == conv.serverProfileId })?.name
             : nil
@@ -1098,19 +1022,13 @@ struct WebFaithfulSidebarView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 }
-                Text(conv.title.isEmpty ? "新对话" : conv.title)
-                    .font(.system(size: 13, weight: selected ? .medium : .regular))
-                    .lineLimit(1)
+                SidebarTitle(title: conv.title.isEmpty ? "新对话" : conv.title)
                 Spacer(minLength: 4)
-                if let serverName {
-                    Text(serverName)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.05)))
+                if let serverName { SidebarServerTag(name: serverName) }
+                if !selected && (!(fleet.draftTextByConv[conv.id] ?? "").isEmpty || !(fleet.stagedUploadsByConv[conv.id] ?? []).isEmpty) {
+                    Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(SidebarPalette.soft).help("有草稿")
                 }
-                if conv.taskId != nil {
+                if conv.taskId != nil && status != .busy {
                     Image(systemName: "clock")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
@@ -1119,6 +1037,7 @@ struct WebFaithfulSidebarView: View {
                 SidebarStatusIndicator(status: status)
             }
         }
+        .help(conv.title)
         .contextMenu {
             Button("在独立新窗口打开") {
                 Task { await fleet.openConversation(serverProfileId: conv.serverProfileId, convKey: conv.key) }
@@ -1171,19 +1090,21 @@ struct WebFaithfulSidebarView: View {
             return .pending(1)
         }
         if conv.busy { return .busy }
-        if fleet.hasUnreadConversation(conv) { return .unread(max(1, conv.unreadCount)) }
+        if fleet.activeTab != .conversation(serverProfileId: conv.serverProfileId, convKey: conv.key), fleet.hasUnreadConversation(conv) { return .unread(max(1, conv.unreadCount)) }
         return .idle
     }
 
     private func statusForBot(serverProfileId: String, bot: BotSummary) -> SidebarItemStatus {
         let pendingCount = (bot.pending ?? 0) + (bot.openRequestCount ?? 0)
         if pendingCount > 0 { return .pending(pendingCount) }
+        if bot.threads?.contains(where: { ($0.pending ?? 0) > 0 }) == true { return .pending(1) }
         if bot.allConvKeys.contains(where: { fleet.hasPendingInteraction(serverProfileId: serverProfileId, convKey: $0) }) {
             return .pending(1)
         }
         if bot.busy == true || (bot.threads?.contains(where: { $0.busy == true }) == true) {
             return .busy
         }
+        if isBotSelected(serverProfileId: serverProfileId, bot: bot) { return .idle }
         if bot.threads?.contains(where: { $0.unread == true }) == true {
             return .unread(1)
         }
@@ -1256,49 +1177,45 @@ struct WebFaithfulSidebarView: View {
 private struct SidebarNavRow: View {
     let icon: String
     let title: String
-    var shortcut: String? = nil
-    var disabled: Bool = false
+    var disabled = false
+    var isSwitcher = false
     let action: () -> Void
-
     @ViewState private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            SidebarNavRowLabel(icon: icon, title: title, shortcut: shortcut, hovered: hovered)
+            HStack(spacing: 8) {
+                if !icon.isEmpty {
+                    Image(systemName: icon).font(.system(size: 14)).frame(width: 16)
+                }
+                Text(title).font(.system(size: isSwitcher ? 15 : 14, weight: isSwitcher ? .semibold : .regular))
+                    .lineLimit(1)
+                if isSwitcher {
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(SidebarPalette.soft)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: 32)
+            .padding(.horizontal, 10)
+            .background(hovered ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
         .onHover { hovered = $0 }
     }
 }
 
-private struct SidebarNavRowLabel: View {
-    let icon: String
-    let title: String
-    var shortcut: String? = nil
-    var hovered: Bool = false
-
+private struct SidebarServerTag: View {
+    let name: String
     var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(.secondary)
-                .frame(width: 18, alignment: .center)
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary)
-            Spacer()
-            if let shortcut {
-                Text(shortcut)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(hovered ? Color.primary.opacity(0.06) : Color.clear))
-        .contentShape(Rectangle())
+        Text(name)
+            .font(.system(size: 11))
+            .foregroundStyle(SidebarPalette.faint)
+            .lineLimit(1)
+            .frame(maxWidth: 72, alignment: .leading)
+            .fixedSize()
     }
 }
 
@@ -1308,60 +1225,47 @@ private struct SidebarSectionHeader<Trailing: View>: View {
     let folded: Bool
     let foldedStatus: SidebarItemStatus
     let onToggle: () -> Void
+    var showAction = false
     @ViewBuilder var trailingContent: () -> Trailing
 
-    @ViewState private var hovered = false
-
-    init(
-        title: String,
-        serverBadge: String?,
-        folded: Bool,
-        foldedStatus: SidebarItemStatus,
-        onToggle: @escaping () -> Void,
-        @ViewBuilder trailingContent: @escaping () -> Trailing = { EmptyView() }
-    ) {
+    init(title: String, serverBadge: String?, folded: Bool, foldedStatus: SidebarItemStatus,
+         onToggle: @escaping () -> Void, showAction: Bool = false,
+         @ViewBuilder trailingContent: @escaping () -> Trailing = { EmptyView() }) {
         self.title = title
         self.serverBadge = serverBadge
         self.folded = folded
         self.foldedStatus = foldedStatus
         self.onToggle = onToggle
+        self.showAction = showAction
         self.trailingContent = trailingContent
     }
+    @ViewState private var hovered = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Button(action: onToggle) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    if let serverBadge {
-                        Text(serverBadge)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.05)))
-                    }
-                    Image(systemName: folded ? "chevron.right" : "chevron.down")
+                HStack(spacing: 7) {
+                    Text(title).font(.system(size: 14))
+                    if let serverBadge { SidebarServerTag(name: serverBadge) }
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .opacity(hovered || folded ? 1 : 0.45)
-                    Spacer(minLength: 4)
-                    if folded {
-                        SidebarStatusIndicator(status: foldedStatus)
-                    }
+                        .rotationEffect(.degrees(folded ? 0 : 90))
+                        .animation(.easeOut(duration: 0.15), value: folded)
+                        .foregroundStyle(SidebarPalette.faint)
+                    Spacer(minLength: 0)
+                    if folded { SidebarStatusIndicator(status: foldedStatus) }
                 }
+                .foregroundStyle(hovered ? SidebarPalette.text : SidebarPalette.soft)
+                .padding(.leading, 10)
+                .frame(height: 32)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            trailingContent()
-                .opacity(hovered ? 1 : 0.55)
+            .accessibilityValue(folded ? "已折叠" : "已展开")
+            if hovered || showAction { trailingContent() }
         }
-        .padding(.horizontal, 9)
-        .padding(.top, 10)
-        .padding(.bottom, 3)
+        .padding(.trailing, 6)
+        .background(hovered ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
         .onHover { hovered = $0 }
     }
 }
@@ -1373,180 +1277,195 @@ private struct ProjectFolderRowView: View {
     let status: SidebarItemStatus
     let onToggle: () -> Void
     let onCreateNew: () -> Void
-
     @ViewState private var hovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             Button(action: onToggle) {
-                HStack(spacing: 7) {
-                    Image(systemName: expanded ? "folder.fill" : "folder")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    Text(folderName)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .lineLimit(1)
+                HStack(spacing: 8) {
+                    Image(systemName: expanded ? "folder.open" : "folder").font(.system(size: 14)).frame(width: 18)
+                    Text(folderName).font(.system(size: 14)).lineLimit(1)
                     Spacer(minLength: 4)
-                    if !expanded {
-                        SidebarStatusIndicator(status: status)
-                    }
+                    if !expanded { SidebarStatusIndicator(status: status) }
                 }
+                .foregroundStyle(hovered ? SidebarPalette.text : SidebarPalette.soft)
+                .frame(height: 32)
+                .padding(.leading, 10)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(fullPath)
-
             if hovered {
                 Button(action: onCreateNew) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
+                    Image(systemName: "plus").frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("在 \(folderName) 中新建会话")
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 7).fill(hovered ? Color.primary.opacity(0.05) : Color.clear))
+        .padding(.trailing, hovered ? 4 : 10)
+        .background(hovered ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
         .onHover { hovered = $0 }
+    }
+}
+
+private enum SidebarHoverKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var sidebarHovered: Bool {
+        get { self[SidebarHoverKey.self] }
+        set { self[SidebarHoverKey.self] = newValue }
+    }
+}
+
+/// Only clipped titles need a mask or a scrolling timeline. Match Web's 45 pt/s and 700 ms pauses.
+private struct SidebarTitle: View {
+    let title: String
+    var detail: String? = nil
+    @Environment(\.sidebarHovered) private var hovered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var started = Date()
+    @ViewState private var width: CGFloat = 0
+
+    private var label: some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 14))
+            if let detail, !detail.isEmpty {
+                Text(detail).font(.system(size: 12)).foregroundStyle(SidebarPalette.faint)
+            }
+        }.lineLimit(1).fixedSize()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            label
+            GeometryReader { geo in
+                let distance = max(0, width - geo.size.width)
+                let scrolling = hovered && !reduceMotion && distance > 2
+                TimelineView(.animation(minimumInterval: 1 / 30, paused: !scrolling)) { context in
+                    let run = distance / 45
+                    let t = max(0, context.date.timeIntervalSince(started)).truncatingRemainder(dividingBy: 2 * (0.7 + run))
+                    let x = min(run, max(0, min(t - 0.7, 2 * (run + 0.7) - t))) * 45
+                    label
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                        .offset(x: scrolling ? -x : 0)
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                        .mask {
+                            if scrolling { Rectangle() }
+                            else {
+                                LinearGradient(stops: [.init(color: .black, location: 0.8), .init(color: .clear, location: 1)],
+                                               startPoint: .leading, endPoint: .trailing)
+                            }
+                        }
+                }
+            }
+            .frame(height: 20)
+            .onChange(of: hovered, initial: true) { _, _ in started = Date() }
+        }
     }
 }
 
 private struct SidebarSelectableRow<Content: View>: View {
     let selected: Bool
+    var members: [ChannelBotItem] = []
     let action: () -> Void
     @ViewBuilder let content: () -> Content
-
     @ViewState private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            content()
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(
-                            selected
-                                ? Color.accentColor.opacity(0.14)
-                                : (hovered ? Color.primary.opacity(0.055) : Color.clear)
-                        )
-                )
-                .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                content().environment(\.sidebarHovered, hovered)
+                if hovered && !members.isEmpty { ChannelMemberStackView(bots: members) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .padding(.horizontal, 10)
+            .background(selected || hovered ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
 private struct SidebarStatusIndicator: View {
     let status: SidebarItemStatus
+    var channel = false
 
     var body: some View {
         switch status {
-        case .idle:
-            EmptyView()
+        case .idle: EmptyView()
         case .pending(let count):
-            HStack(spacing: 3) {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 7, height: 7)
-                if count > 1 {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.orange)
-                }
-            }
+            Circle().fill(Color(red: 0.96, green: 0.624, blue: 0)).frame(width: 8, height: 8)
+                .help("\(count) 项待处理").accessibilityLabel("待处理")
         case .busy:
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.75)
+            ProgressView().controlSize(.mini).frame(width: 13, height: 13).help("进行中")
         case .unread(let count):
-            if count > 1 {
+            if channel {
                 Text(count > 99 ? "99+" : "\(count)")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(Color.accentColor))
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                    .background(SidebarPalette.accent, in: Capsule())
                     .foregroundStyle(.white)
             } else {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 7, height: 7)
+                Circle().fill(SidebarPalette.faint).frame(width: 8, height: 8).help("有未读回复")
             }
         }
     }
 }
 
-struct BotAvatarView: View {
-    let bot: BotSummary
-    var size: CGFloat = 20
+private struct SidebarAvatar: View {
+    let source: String?
+    let fallback: String
+    let size: CGFloat
 
     var body: some View {
         Group {
-            if let avatar = bot.avatar, avatar.hasPrefix("data:image/"),
-               let nsImg = BotAvatarImageCache.image(for: avatar) {
-                Image(nsImage: nsImg)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipShape(Circle())
+            if let source, source.hasPrefix("data:image/"), let image = BotAvatarImageCache.image(for: source) {
+                Image(nsImage: image).resizable().scaledToFill().frame(width: size, height: size).clipShape(Circle())
             } else {
-                Text(bot.displayEmoji)
-                    .font(.system(size: size * 0.72))
-                    .frame(width: size, height: size)
-                    .background(
-                        Circle()
-                            .fill((hexColor(bot.expert?.color) ?? Color.primary).opacity(0.08))
-                    )
+                Text(fallback).font(.system(size: size < 18 ? 11 : size * 0.83, weight: fallback == "#" ? .semibold : .regular))
+                    .lineLimit(1).foregroundStyle(SidebarPalette.soft)
             }
-        }
+        }.frame(width: size, height: size).accessibilityHidden(true)
+    }
+}
+
+private struct BotAvatarView: View {
+    let bot: BotSummary
+    let size: CGFloat
+    var body: some View {
+        SidebarAvatar(source: bot.avatar ?? bot.expert?.icon, fallback: bot.displayEmoji, size: size)
     }
 }
 
 struct ChannelBadgeView: View {
     let channel: ChannelSummary
-    var size: CGFloat = 20
-
+    var size: CGFloat = 18
     var body: some View {
-        let tint = hexColor(channel.color) ?? Color.accentColor
-        Text(channel.displayIcon)
-            .font(.system(size: channel.displayIcon == "#" ? size * 0.68 : size * 0.7, weight: .semibold))
-            .foregroundStyle(channel.displayIcon == "#" ? tint : .primary)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.12)))
+        SidebarAvatar(source: channel.avatar, fallback: channel.displayIcon, size: size)
     }
 }
 
 private struct ChannelMemberStackView: View {
     let bots: [ChannelBotItem]
-
     var body: some View {
-        HStack(spacing: -5) {
-            ForEach(bots.prefix(3)) { bot in
-                Group {
-                    if let avatar = bot.avatar, avatar.hasPrefix("data:image/"),
-                       let nsImg = BotAvatarImageCache.image(for: avatar) {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .scaledToFill()
-                    } else if let avatar = bot.avatar, !avatar.isEmpty {
-                        Text(avatar).font(.system(size: 9))
-                    } else {
-                        Text(String(bot.name.prefix(1)))
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 15, height: 15)
-                .background(Circle().fill(Color(nsColor: .controlBackgroundColor)))
-                .clipShape(Circle())
-                .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1))
+        HStack(spacing: -6) {
+            ForEach(bots.prefix(4)) { bot in
+                let source = bot.avatar ?? bot.expert?.icon
+                let fallback = source?.hasPrefix("data:image/") == false ? source : nil
+                SidebarAvatar(source: source, fallback: fallback ?? String(bot.name.prefix(1)), size: 16)
+                    .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                    .overlay(Circle().stroke(SidebarPalette.hover, lineWidth: 1.5))
             }
-        }
+            if bots.count > 4 {
+                Text("+\(bots.count - 4)").font(.system(size: 9, weight: .medium))
+                    .frame(width: 16, height: 16)
+                    .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+            }
+        }.help(bots.map(\.name).joined(separator: "、"))
     }
 }

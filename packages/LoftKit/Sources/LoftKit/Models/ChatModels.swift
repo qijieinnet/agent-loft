@@ -230,6 +230,8 @@ public struct BotThreadSummary: Codable, Sendable, Hashable, Identifiable {
     public let busy: Bool?
     public let pending: Int?
     public let unread: Bool?
+    public let createdAt: Int64?
+    public let activeAt: Int64?
 }
 
 public struct BotExpertBadge: Codable, Sendable, Hashable {
@@ -349,6 +351,7 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
     public let botId: String
     public let name: String
     public let avatar: String?
+    public let expert: BotExpertBadge?
     public let isLead: Bool?
     public let busy: Bool?
     public let agent: String?
@@ -359,6 +362,7 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let title: String?
+    public let avatar: String?
     public let icon: String?
     public let color: String?
     public let cwd: String?
@@ -796,6 +800,19 @@ public struct BootstrapSidebarMeta: Codable, Sendable {
 public struct SidebarNavItemDTO: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let visible: Bool?
+
+    public init(id: String, visible: Bool = true) {
+        self.id = id
+        self.visible = visible
+    }
+}
+
+public struct SidebarRemoteAccess: Codable, Sendable {
+    public struct Capability: Codable, Sendable {
+        public let allowed: Bool?
+    }
+    public let desktop: Capability?
+    public let terminal: Capability?
 }
 
 public struct ConversationsPageResponse: Codable, Sendable {
@@ -831,6 +848,7 @@ public struct BootstrapResponse: Codable, Sendable {
     public let botItemOrder: [String]?
     public let dirOrder: [String]?
     public let sidebarNav: [SidebarNavItemDTO]?
+    public let remote: SidebarRemoteAccess?
     public let sidebar: BootstrapSidebarMeta?
     public let resultReads: [String: Int64]?
     public let pending: [InteractionRecord]?

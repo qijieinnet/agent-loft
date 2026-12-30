@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
+    @ViewState private var remoteServerId: String? = nil
     @ViewState private var showTerminalSheet = false
     @ViewState private var showDesktopSheet = false
     @ViewState private var showMemosSheet = false
@@ -17,10 +18,10 @@ struct MainShellView: View {
                 fleet: fleet,
                 onOpenMemos: { showMemosSheet = true },
                 onOpenTasks: { showTasksMemorySheet = true },
-                onOpenTerminal: { showTerminalSheet = true },
-                onOpenDesktop: { showDesktopSheet = true }
+                onOpenTerminal: { remoteServerId = $0; showTerminalSheet = true },
+                onOpenDesktop: { remoteServerId = $0; showDesktopSheet = true }
             )
-            .navigationSplitViewColumnWidth(min: 236, ideal: 264, max: 360)
+            .navigationSplitViewColumnWidth(min: 236, ideal: 272, max: 420)
         } detail: {
             VStack(spacing: 0) {
                 if let err = fleet.lastActionError {
@@ -173,8 +174,8 @@ struct MainShellView: View {
                 onOpenTasksMemory: { showTasksMemorySheet = true }
             )
         }
-        .sheet(isPresented: $showDesktopSheet) {
-            if let srvId = activeServerIdForTerminal {
+        .sheet(isPresented: $showDesktopSheet, onDismiss: { remoteServerId = nil }) {
+            if let srvId = remoteServerId ?? activeServerIdForTerminal {
                 RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
             }
         }
@@ -196,10 +197,10 @@ struct MainShellView: View {
                 BotKnowledgeSheet(fleet: fleet, serverProfileId: active.serverProfileId, bot: active.bot, convKey: active.convKey)
             }
         }
-        .sheet(isPresented: $fleet.showCreateBotSheet) {
+        .sheet(isPresented: $fleet.showCreateBotSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
             CreateBotSheet(fleet: fleet)
         }
-        .sheet(isPresented: $fleet.showCreateChannelSheet) {
+        .sheet(isPresented: $fleet.showCreateChannelSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
             CreateChannelSheet(fleet: fleet)
         }
         .sheet(isPresented: $showMemosSheet) {
@@ -212,9 +213,9 @@ struct MainShellView: View {
                 TasksMemorySheet(fleet: fleet, serverProfileId: srvId)
             }
         }
-        .sheet(isPresented: $showTerminalSheet) {
-            if let srvId = activeServerIdForTerminal {
-                TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.cwd)
+        .sheet(isPresented: $showTerminalSheet, onDismiss: { remoteServerId = nil }) {
+            if let srvId = remoteServerId ?? activeServerIdForTerminal {
+                TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.serverProfileId == srvId ? fleet.activeConversation?.cwd : nil)
             }
         }
         .alert(
@@ -235,7 +236,7 @@ struct MainShellView: View {
     }
 
     private var activeServerIdForTerminal: String? {
-        fleet.activeTab?.serverProfileId ?? fleet.selectedServerFilterId ?? fleet.profiles.first?.id
+        fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
     }
 
     private var activeBotForConversation: (serverProfileId: String, bot: BotSummary, convKey: String)? {

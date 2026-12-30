@@ -110,6 +110,9 @@ final class FleetStore {
     var sidebarDirsByServer: [String: [SidebarDirMeta]] = [:]
     var resultReadsByServer: [String: [String: Int64]] = [:]
     var currentUserByServer: [String: PublicUser] = [:]
+    var sidebarRemoteByServer: [String: SidebarRemoteAccess] = [:]
+    var sidebarCreationServerId: String?
+    private var savingSidebarOrder: Set<String> = []
     var sidebarNavByServer: [String: [SidebarNavItemDTO]] = [:]
     var loadingProjectDirs: Set<String> = []
     var loadedProjectDirs: Set<String> = []
@@ -276,6 +279,26 @@ final class FleetStore {
         showNewConversationSheet = true
     }
 
+    func saveSidebarNavigation(_ items: [SidebarNavItemDTO], for id: String) async throws {
+        guard let client = apiClients[id] else { throw URLError(.notConnectedToInternet) }
+        let saved = try await client.saveSidebarNavigation(items)
+        if apiClients[id] === client { sidebarNavByServer[id] = saved }
+    }
+
+    func saveSidebarOrder(_ order: [String], for id: String, botItems: Bool) async {
+        guard savingSidebarOrder.insert(id).inserted else { return }
+        defer { savingSidebarOrder.remove(id) }
+        do {
+            guard let client = apiClients[id] else { throw URLError(.notConnectedToInternet) }
+            let saved = try await client.saveSidebarOrder(order, botItems: botItems)
+            guard apiClients[id] === client else { return }
+            if botItems { botItemOrderByServer[id] = saved }
+            else { dirOrderByServer[id] = saved }
+        } catch {
+            lastActionError = "保存侧栏顺序失败：\(error.localizedDescription)"
+        }
+    }
+
     func loadProjectDirectoryPage(serverProfileId: String, dir: String, limit: Int = 15) async {
         let token = "\(serverProfileId)::\(dir)"
         guard !loadingProjectDirs.contains(token), let api = apiClients[serverProfileId] else { return }
@@ -407,13 +430,7 @@ final class FleetStore {
         agentsByServer.removeValue(forKey: profile.id)
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
-        feishuBotsByServer.removeValue(forKey: profile.id)
-        botItemOrderByServer.removeValue(forKey: profile.id)
-        dirOrderByServer.removeValue(forKey: profile.id)
-        sidebarDirsByServer.removeValue(forKey: profile.id)
-        resultReadsByServer.removeValue(forKey: profile.id)
-        currentUserByServer.removeValue(forKey: profile.id)
-        sidebarNavByServer.removeValue(forKey: profile.id)
+        clearSidebarData(for: profile)
         quotasByServer.removeValue(forKey: profile.id)
         pendingInteractionsByServer.removeValue(forKey: profile.id)
         devicesByServer.removeValue(forKey: profile.id)
@@ -856,6 +873,20 @@ final class FleetStore {
         return result
     }
 
+    private func clearSidebarData(for profile: ServerProfile) {
+        feishuBotsByServer.removeValue(forKey: profile.id)
+        botItemOrderByServer.removeValue(forKey: profile.id)
+        dirOrderByServer.removeValue(forKey: profile.id)
+        sidebarDirsByServer.removeValue(forKey: profile.id)
+        resultReadsByServer.removeValue(forKey: profile.id)
+        currentUserByServer.removeValue(forKey: profile.id)
+        sidebarRemoteByServer.removeValue(forKey: profile.id)
+        sidebarNavByServer.removeValue(forKey: profile.id)
+        if selectedServerFilterId == profile.id { selectedServerFilterId = nil }
+        if sidebarCreationServerId == profile.id { sidebarCreationServerId = nil }
+        loadedProjectDirs = loadedProjectDirs.filter { !$0.hasPrefix("\(profile.id)::") }
+    }
+
     func removeServer(_ profile: ServerProfile) async {
         // Invalidate all in-flight async connection/sync tasks immediately (fixes P1-06)
         connectionGenerations[profile.id] = (connectionGenerations[profile.id] ?? 0) &+ 1
@@ -900,6 +931,7 @@ final class FleetStore {
         agentsByServer.removeValue(forKey: profile.id)
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
+        clearSidebarData(for: profile)
         quotasByServer.removeValue(forKey: profile.id)
         pendingInteractionsByServer.removeValue(forKey: profile.id)
         devicesByServer.removeValue(forKey: profile.id)
@@ -1266,6 +1298,7 @@ final class FleetStore {
         if let user = bootstrap.user {
             currentUserByServer[profileId] = user
         }
+        sidebarRemoteByServer[profileId] = bootstrap.remote
         if let nav = bootstrap.sidebarNav {
             sidebarNavByServer[profileId] = nav
         }

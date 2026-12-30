@@ -79,7 +79,7 @@ struct CreateBotSheet: View {
         }
         .frame(width: 460)
         .onAppear {
-            selectedServerId = fleet.selectedServerFilterId ?? fleet.profiles.first?.id ?? ""
+            selectedServerId = fleet.sidebarCreationServerId ?? fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id ?? ""
             engine = availableEngines.first?.id ?? "claude"
         }
     }
@@ -216,7 +216,7 @@ struct CreateChannelSheet: View {
         }
         .frame(width: 480)
         .onAppear {
-            selectedServerId = fleet.selectedServerFilterId ?? fleet.profiles.first?.id ?? ""
+            selectedServerId = fleet.sidebarCreationServerId ?? fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id ?? ""
         }
     }
 

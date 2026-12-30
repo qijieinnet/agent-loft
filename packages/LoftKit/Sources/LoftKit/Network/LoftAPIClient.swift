@@ -237,6 +237,23 @@ public actor LoftAPIClient {
         )
     }
 
+    public func saveSidebarNavigation(_ items: [SidebarNavItemDTO]) async throws -> [SidebarNavItemDTO] {
+        struct Response: Decodable { let items: [SidebarNavItemDTO] }
+        let result: Response = try await sendJSON(
+            segments: ["api", "ui", "sidebar-nav"], method: "PUT", body: ["items": items], authenticated: true
+        )
+        return result.items
+    }
+
+    public func saveSidebarOrder(_ order: [String], botItems: Bool) async throws -> [String] {
+        struct Response: Decodable { let order: [String] }
+        let result: Response = try await sendJSON(
+            segments: ["api", "ui", botItems ? "bot-item-order" : "dir-order"],
+            method: "PUT", body: ["order": order], authenticated: true
+        )
+        return result.order
+    }
+
     public func fetchConversationsPage(
         scope: String,
         dir: String? = nil,
