@@ -108,6 +108,29 @@ public actor LoftAPIClient {
         try await sendJSON(segments: ["api", "me"], method: "GET", authenticated: false)
     }
 
+    /// Initializes the first administrator password using the local `web-setup-token` when `needsSetup == true`.
+    public func setupFirstAdmin(token: String, name: String? = nil, password: String) async throws {
+        struct Envelope: Decodable { let ok: Bool }
+        let payload = SetupFirstAdminRequest(token: token, name: name, password: password)
+        _ = try await sendJSON(
+            segments: ["api", "setup"],
+            method: "POST",
+            body: payload,
+            authenticated: false
+        ) as Envelope
+    }
+
+    public func fetchAgentsHealth(refresh: Bool = false) async throws -> [AgentHealthItem] {
+        let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let resp: AgentHealthResponse = try await sendJSON(
+            segments: ["api", "agents", "health"],
+            query: query,
+            method: "GET",
+            authenticated: true
+        )
+        return resp.agents
+    }
+
     public func deviceLogin(
         name: String?,
         password: String,

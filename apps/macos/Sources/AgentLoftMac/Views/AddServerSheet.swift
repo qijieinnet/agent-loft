@@ -118,6 +118,28 @@ struct AddServerSheet: View {
 
             Divider()
 
+            if editingProfile == nil, let plan = fleet.legacyImportPlan, plan.hasImportableServers {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.arrow.down.on.square.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("检测到旧版桌面端有 \(plan.importableCandidates.count) 台服务器")
+                        .font(.caption)
+                    Spacer()
+                    Button("一键导入") {
+                        dismiss()
+                        DispatchQueue.main.async {
+                            fleet.showLegacyImportSheet = true
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.1))
+                Divider()
+            }
+
             Form {
                 TextField("主地址（本机或公网 HTTPS）", text: $primaryURLText)
                 TextField("局域网备用地址（可选）", text: $lanURLText)

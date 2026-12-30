@@ -426,3 +426,117 @@ func liveFleetStoreEndToEnd() async throws {
 
     await store.removeServer(profile)
 }
+
+@MainActor
+@Test("LegacyDesktopImporter parses Electron config, classifies endpoints, converts SHA-256 cert pins, and deduplicates")
+func legacyDesktopImporterParsingAndImport() async throws {
+    // 32-byte deterministic fingerprint -> base64 for Electron's `sha256/<base64>` format
+    let rawBytes = Data((0..<32).map { UInt8($0) })
+    let expectedHex = rawBytes.map { String(format: "%02x", $0) }.joined()
+    let electronFP = "sha256/\(rawBytes.base64EncodedString())"
+    let colonHexFP = stride(from: 0, to: expectedHex.count, by: 2).map { i -> String in
+        let start = expectedHex.index(expectedHex.startIndex, offsetBy: i)
+        let end = expectedHex.index(start, offsetBy: 2)
+        return String(expectedHex[start..<end]).uppercased()
+    }.joined(separator: ":")
+
+    let json = """
+    {
+      "servers": [
+        { "id": "s1", "name": "本机", "url": "http://127.0.0.1:8800", "icon": "💻" },
+        { "id": "s2", "name": "家庭 NAS", "url": "http://192.168.8.10:8800", "icon": "🏠" },
+        { "id": "s3", "name": "Tailscale", "url": "https://100.64.2.5:8800", "certFingerprint": "\(electronFP)" },
+        { "id": "s4", "name": "公网主机", "url": "https://loft.example.com", "icon": "☁️", "certFingerprint": "\(colonHexFP)", "serviceToken": { "clientId": "cf-id-123", "secret": "encrypted-base64" } },
+        { "id": "s4-dup", "name": "重复项", "url": "https://loft.example.com:443" },
+        { "id": "s5", "name": "损坏指纹", "url": "https://badpin.example.com", "certFingerprint": "not-a-valid-fingerprint" }
+      ],
+      "prefs": { "localWithDesktop": true }
+    }
+    """
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-import-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let configURL = tempDir.appendingPathComponent("config.json")
+    try Data(json.utf8).write(to: configURL)
+
+    // Pre-existing local profile should be marked alreadyExists = true
+    let existingLocal = ServerProfile(
+        id: "local-default",
+        name: "本机",
+        icon: "💻",
+        endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)]
+    )
+
+    let plan = try #require(LegacyDesktopImporter.inspect(existingProfiles: [existingLocal], configURL: configURL))
+    #expect(plan.legacyLocalWithDesktop == true)
+    #expect(plan.candidates.count == 5) // s4-dup deduplicated
+    #expect(plan.importableCandidates.count == 4)
+
+    let c1 = try #require(plan.candidates.first(where: { $0.legacyId == "s1" }))
+    #expect(c1.endpointKind == .local)
+    #expect(c1.alreadyExists == true)
+
+    let c2 = try #require(plan.candidates.first(where: { $0.legacyId == "s2" }))
+    #expect(c2.endpointKind == .lan)
+    #expect(c2.allowInsecureRemoteHTTP == true)
+    #expect(c2.alreadyExists == false)
+
+    let c3 = try #require(plan.candidates.first(where: { $0.legacyId == "s3" }))
+    #expect(c3.endpointKind == .overlay)
+    #expect(c3.normalizedCertSHA256 == expectedHex)
+
+    let c4 = try #require(plan.candidates.first(where: { $0.legacyId == "s4" }))
+    #expect(c4.endpointKind == .wan)
+    #expect(c4.normalizedCertSHA256 == expectedHex)
+    #expect(c4.cfAccessClientId == "cf-id-123")
+    #expect(c4.requiresCFSecretReentry == true)
+    let p4 = c4.toServerProfile()
+    #expect(p4.trustedTLSCertFingerprints["loft.example.com"] == expectedHex)
+    // Security P0-01: imported CF Client ID must keep allowedOrigins empty until secret is re-entered
+    #expect(p4.gateway.allowedOrigins.isEmpty)
+
+    let c5 = try #require(plan.candidates.first(where: { $0.legacyId == "s5" }))
+    #expect(c5.normalizedCertSHA256 == nil)
+
+    // Verify FleetStore.importLegacyDesktopServers persists to SQLite and marks candidates as alreadyExists
+    let db = try LoftDatabase(path: ":memory:")
+    let creds = InMemoryCredentialStore()
+    let store = FleetStore(credentialStore: creds, database: db)
+    store.profiles = [existingLocal]
+    try await db.upsertServerProfile(existingLocal)
+
+    let importedCount = await store.importLegacyDesktopServers([c2, c4], syncDesktopOnlyPref: false, configURL: configURL)
+    #expect(importedCount == 2)
+    #expect(store.profiles.count == 3)
+    let persisted = try await db.listServerProfiles()
+    #expect(persisted.count == 3)
+    #expect(store.legacyImportPlan?.importableCandidates.count == 2) // c3 & c5 remain
+}
+
+@Test("LocalServerManager install script, shell quoting, port and setup token readers")
+func localServerManagerHelpers() throws {
+    let script = LocalServerManager.buildInstallScript()
+    #expect(script.contains("npm install -g --prefix \"$INSTALL_PREFIX\" agent-loft"))
+    #expect(script.contains("\"$INSTALL_PREFIX/bin/agent-loft\" service install"))
+    #expect(script.contains("brew install node"))
+
+    let tracked = LocalServerManager.buildTrackedScript(resultFilePath: "/tmp/a b/it's/result", script: "echo ok")
+    #expect(tracked.contains("trap "))
+    #expect(tracked.contains("EXIT"))
+    #expect(tracked.contains("echo ok"))
+    #expect(LocalServerManager.shellQuote("a'b") == "'a'\\''b'")
+
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("loft-home-test-\(UUID().uuidString)", isDirectory: true)
+    let dataDir = home.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    #expect(LocalServerManager.configuredPort(serverHome: home.path) == 8800)
+    #expect(LocalServerManager.readSetupToken(serverHome: home.path) == nil)
+
+    try Data("{\"web\":{\"port\":9911}}".utf8).write(to: home.appendingPathComponent("config.json"))
+    try Data("  setup-token-abc123 \n".utf8).write(to: dataDir.appendingPathComponent("web-setup-token"))
+
+    #expect(LocalServerManager.configuredPort(serverHome: home.path) == 9911)
+    #expect(LocalServerManager.readSetupToken(serverHome: home.path) == "setup-token-abc123")
+}

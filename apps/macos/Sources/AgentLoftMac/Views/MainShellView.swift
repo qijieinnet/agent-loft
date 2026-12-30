@@ -209,6 +209,12 @@ struct MainShellView: View {
         }) {
             AddServerSheet(fleet: fleet, editingProfile: fleet.editingServerProfile)
         }
+        .sheet(isPresented: $fleet.showLocalSetupSheet) {
+            LocalServerSetupSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $fleet.showLegacyImportSheet) {
+            LegacyDesktopImportSheet(fleet: fleet)
+        }
         .sheet(isPresented: $fleet.showNewConversationSheet) {
             NewConversationSheet(fleet: fleet)
         }
@@ -528,7 +534,7 @@ private struct SidebarView: View {
     private func statusColor(_ status: ServerConnectionStatus?) -> Color {
         switch status {
         case .connected: return .green
-        case .probing, .connecting: return .orange
+        case .probing, .connecting, .setupRequired: return .orange
         case .authRequired, .gatewayAuthRequired: return .yellow
         case .error: return .red
         case .offline, .none: return .secondary
@@ -1278,39 +1284,198 @@ private struct RemoteImageThumb: View {
 private struct EmptyCanvasView: View {
     @Bindable var fleet: FleetStore
 
+    private var hasSetupRequired: Bool {
+        fleet.localServerSnapshot?.needsSetup == true ||
+            fleet.statuses.values.contains { $0 == .setupRequired }
+    }
+
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 18) {
             Image(systemName: "sparkles")
                 .font(.system(size: 36, weight: .light))
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 10) {
-                ForEach(fleet.profiles) { profile in
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(fleet.statuses[profile.id]?.isConnected == true ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text("\(profile.icon) \(profile.name)")
-                            .font(.callout.weight(.medium))
-                        if let resolved = fleet.resolvedEndpoints[profile.id] {
-                            Text("\(resolved.endpoint.kind.displayLabel) · \(resolved.latencyMs)ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+            if !fleet.profiles.isEmpty {
+                HStack(spacing: 10) {
+                    ForEach(fleet.profiles) { profile in
+                        Button {
+                            if case .setupRequired = fleet.statuses[profile.id] {
+                                fleet.showLocalSetupSheet = true
+                            } else if case .authRequired = fleet.statuses[profile.id] {
+                                fleet.editingServerProfile = profile
+                                fleet.showAddServerSheet = true
+                            } else if case .gatewayAuthRequired(let url) = fleet.statuses[profile.id] {
+                                Task { await fleet.launchGatewayAuth(for: profile, url: url) }
+                            } else {
+                                Task { await fleet.connectServer(profile) }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(pillColor(fleet.statuses[profile.id]))
+                                    .frame(width: 7, height: 7)
+                                Text("\(profile.icon) \(profile.name)")
+                                    .font(.callout.weight(.medium))
+                                if let resolved = fleet.resolvedEndpoints[profile.id],
+                                   fleet.statuses[profile.id]?.isConnected == true {
+                                    Text("\(resolved.endpoint.kind.displayLabel) · \(resolved.latencyMs)ms")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                } else if let hint = pillHint(fleet.statuses[profile.id]) {
+                                    Text(hint)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(.quaternary.opacity(0.6)))
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(.quaternary.opacity(0.6)))
                 }
             }
 
-            Button {
-                fleet.showAddServerSheet = true
-            } label: {
-                Label("连接服务器", systemImage: "plus")
+            // Visual action cards (import legacy desktop / local server install or setup / connect remote)
+            VStack(spacing: 10) {
+                if hasSetupRequired {
+                    Button {
+                        fleet.showLocalSetupSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "key.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("完成本机服务端首次密码设置")
+                                    .font(.callout.weight(.semibold))
+                                if let url = fleet.localServerSnapshot?.url.absoluteString {
+                                    Text(url)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(width: 380)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let plan = fleet.legacyImportPlan, plan.hasImportableServers {
+                    Button {
+                        fleet.showLegacyImportSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "square.and.arrow.down.on.square.fill")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("从旧版桌面端导入 \(plan.importableCandidates.count) 台服务器")
+                                    .font(.callout.weight(.semibold))
+                                Text(plan.importableCandidates.prefix(3).map { "\($0.icon) \($0.name)" }.joined(separator: " · "))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(width: 380)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let snap = fleet.localServerSnapshot, !snap.running {
+                    Button {
+                        Task {
+                            if snap.launchAgentInstalled {
+                                await fleet.restartLocalServer()
+                            } else {
+                                await fleet.installLocalServer()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            if fleet.localServerAction != nil {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: snap.launchAgentInstalled ? "play.circle.fill" : "desktopcomputer.and.arrow.down")
+                                    .foregroundStyle(.green)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    fleet.localServerAction?.displayLabel
+                                        ?? (snap.launchAgentInstalled ? "启动本机服务端" : "一键安装本机服务端")
+                                )
+                                .font(.callout.weight(.semibold))
+                                Text(snap.launchAgentInstalled ? snap.url.absoluteString : "~/.local · LaunchAgent 后台运行")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if fleet.localServerAction == nil {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(width: 380)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.1)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(fleet.localServerAction != nil)
+                }
+
+                if let err = fleet.localServerError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: 380)
+                }
             }
-            .buttonStyle(.borderedProminent)
+
+            HStack(spacing: 10) {
+                Button {
+                    fleet.editingServerProfile = nil
+                    fleet.showAddServerSheet = true
+                } label: {
+                    Label("连接服务器", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func pillColor(_ status: ServerConnectionStatus?) -> Color {
+        switch status {
+        case .connected: return .green
+        case .probing, .connecting, .setupRequired: return .orange
+        case .authRequired, .gatewayAuthRequired: return .yellow
+        case .error: return .red
+        case .offline, .none: return .secondary
+        }
+    }
+
+    private func pillHint(_ status: ServerConnectionStatus?) -> String? {
+        switch status {
+        case .setupRequired: return "设置密码"
+        case .authRequired: return "点击登录"
+        case .gatewayAuthRequired: return "网关登录"
+        case .error: return "重试"
+        default: return nil
+        }
     }
 }

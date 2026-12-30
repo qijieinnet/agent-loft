@@ -106,6 +106,14 @@ final class FleetStore {
     var pendingTLSTrustPrompt: PendingTLSTrustPrompt? = nil
     var networkSnapshot: NetworkSnapshot = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
     var localServerSnapshot: LocalServerSnapshot? = nil
+    var localServerAction: LocalServerAction? = nil
+    var localServerError: String? = nil
+    var legacyImportPlan: LegacyDesktopImportPlan? = nil
+    var showLocalSetupSheet: Bool = false
+    var showLegacyImportSheet: Bool = false
+    var localAgentHealth: [AgentHealthItem] = []
+    var loadingLocalAgentHealth: Bool = false
+    var localAgentHealthError: String? = nil
     let voiceCall = VoiceCallManager()
 
     private var database: LoftDatabase?
@@ -282,10 +290,11 @@ final class FleetStore {
             self.database = try? LoftDatabase(path: ":memory:")
         }
 
+        await LocalServerManager.startWithDesktopIfNeeded()
         let localSnap = await LocalServerManager.inspect()
         self.localServerSnapshot = localSnap
 
-        if profiles.isEmpty {
+        if profiles.isEmpty && (localSnap.running || localSnap.launchAgentInstalled) {
             let local = ServerProfile(
                 id: "local-default",
                 name: "本机",
@@ -297,6 +306,8 @@ final class FleetStore {
             profiles = [local]
             try? await database?.upsertServerProfile(local)
         }
+
+        self.legacyImportPlan = LegacyDesktopImporter.inspect(existingProfiles: profiles)
 
         startNetworkWatcher()
         startQuotaPoller()
@@ -768,7 +779,11 @@ final class FleetStore {
         } catch LoftAPIError.gatewayLoginRequired(let url) {
             statuses[profile.id] = .gatewayAuthRequired(url)
         } catch LoftAPIError.missingCredentials, LoftAPIError.unauthorized {
-            statuses[profile.id] = .authRequired
+            if let api = apiClients[profile.id], let me = try? await api.fetchMe(), me.needsSetup {
+                statuses[profile.id] = .setupRequired
+            } else {
+                statuses[profile.id] = .authRequired
+            }
         } catch {
             guard connectionGenerations[profile.id] == gen else { return }
             // Check if a self-signed / unpinned TLS certificate was observed so user can explicitly TOFU-trust it (fixes P1-08)
@@ -1420,17 +1435,212 @@ final class FleetStore {
         localServerSnapshot = await LocalServerManager.inspect()
     }
 
-    func restartLocalServer() async {
-        _ = await LocalServerManager.restartService()
-        try? await Task.sleep(for: .seconds(1.5))
+    var localServerProfile: ServerProfile? {
+        let port = localServerSnapshot?.port ?? LocalServerManager.configuredPort()
+        let expectedOrigin = "http://127.0.0.1:\(port)"
+        return profiles.first { profile in
+            profile.endpoints.contains { ep in
+                ep.kind == .local || ep.canonicalOrigin == expectedOrigin || ep.isLoopback
+            }
+        }
+    }
+
+    @discardableResult
+    func ensureLocalServerProfile() async -> ServerProfile {
+        let snap = await LocalServerManager.inspect()
+        self.localServerSnapshot = snap
+        if let existing = localServerProfile {
+            return existing
+        }
+        let local = ServerProfile(
+            id: "local-default",
+            name: "本机",
+            icon: "💻",
+            endpoints: [
+                ServerEndpoint(kind: .local, url: snap.url, label: "127.0.0.1:\(snap.port)")
+            ]
+        )
+        profiles.insert(local, at: 0)
+        try? await database?.upsertServerProfile(local)
+        refreshLegacyImportPlan()
+        return local
+    }
+
+    func installLocalServer() async {
+        guard localServerAction == nil else { return }
+        localServerAction = .install
+        localServerError = nil
+        defer { localServerAction = nil }
+        do {
+            try await LocalServerManager.installInTerminal()
+            let snap = await LocalServerManager.inspect()
+            self.localServerSnapshot = snap
+            let profile = await ensureLocalServerProfile()
+            if snap.needsSetup {
+                statuses[profile.id] = .setupRequired
+                showLocalSetupSheet = true
+            } else {
+                await connectServer(profile)
+            }
+        } catch {
+            localServerError = error.localizedDescription
+            await refreshLocalServerStatus()
+        }
+    }
+
+    func setupLocalServerPassword(username: String?, password: String, manualToken: String? = nil) async throws {
+        let snap = await LocalServerManager.inspect()
+        self.localServerSnapshot = snap
+        let token = (manualToken?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? LocalServerManager.readSetupToken(serverHome: snap.homeDir)
+        guard let token, !token.isEmpty else {
+            throw LoftAPIError.serverError(
+                statusCode: 400,
+                message: "未找到本机设置码（\(snap.homeDir)/data/web-setup-token），请手动粘贴服务端启动日志里的设置码"
+            )
+        }
+
+        let profile = await ensureLocalServerProfile()
+        let session = sessionFor(profile: profile)
+        let api = LoftAPIClient(
+            profileId: profile.id,
+            baseURL: snap.url,
+            credentialStore: credentialStore,
+            session: session
+        )
+        apiClients[profile.id] = api
+
+        let cleanName = username?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await api.setupFirstAdmin(
+            token: token,
+            name: (cleanName?.isEmpty == true) ? nil : cleanName,
+            password: password
+        )
+
+        let deviceName = Host.current().localizedName ?? "Mac"
+        _ = try await api.deviceLogin(
+            name: (cleanName?.isEmpty == true) ? nil : cleanName,
+            password: password,
+            deviceName: deviceName,
+            platform: "macos",
+            deviceId: nil
+        )
+
         await refreshLocalServerStatus()
-        await reconnectAll()
+        await connectServer(profile)
+        await refreshLocalAgentHealth(refresh: true)
+    }
+
+    func restartLocalServer() async {
+        guard localServerAction == nil else { return }
+        localServerAction = .restart
+        localServerError = nil
+        defer { localServerAction = nil }
+        do {
+            try await LocalServerManager.restartService()
+            await refreshLocalServerStatus()
+            let profile = await ensureLocalServerProfile()
+            await connectServer(profile)
+        } catch {
+            localServerError = error.localizedDescription
+            await refreshLocalServerStatus()
+        }
     }
 
     func stopLocalServer() async {
-        _ = await LocalServerManager.stopService()
-        try? await Task.sleep(for: .seconds(1))
-        await refreshLocalServerStatus()
+        guard localServerAction == nil else { return }
+        localServerAction = .stop
+        localServerError = nil
+        defer { localServerAction = nil }
+        do {
+            try await LocalServerManager.stopService()
+            await refreshLocalServerStatus()
+        } catch {
+            localServerError = error.localizedDescription
+            await refreshLocalServerStatus()
+        }
+    }
+
+    func uninstallLocalServer() async {
+        guard localServerAction == nil else { return }
+        localServerAction = .uninstall
+        localServerError = nil
+        defer { localServerAction = nil }
+        do {
+            try await LocalServerManager.uninstallService()
+            await refreshLocalServerStatus()
+        } catch {
+            localServerError = error.localizedDescription
+            await refreshLocalServerStatus()
+        }
+    }
+
+    func setLocalRunWithDesktopOnly(_ enabled: Bool) {
+        localServerError = nil
+        do {
+            try LocalServerManager.setRunWithDesktopOnly(enabled)
+            Task { await refreshLocalServerStatus() }
+        } catch {
+            localServerError = error.localizedDescription
+        }
+    }
+
+    func refreshLegacyImportPlan(configURL: URL? = nil) {
+        legacyImportPlan = LegacyDesktopImporter.inspect(existingProfiles: profiles, configURL: configURL)
+    }
+
+    @discardableResult
+    func importLegacyDesktopServers(
+        _ candidates: [LegacyServerCandidate],
+        syncDesktopOnlyPref: Bool = false,
+        configURL: URL? = nil
+    ) async -> Int {
+        var existingOrigins = Set(profiles.flatMap { $0.endpoints.map(\.canonicalOrigin) })
+        var imported: [ServerProfile] = []
+        for candidate in candidates {
+            guard !existingOrigins.contains(candidate.canonicalOrigin) else { continue }
+            var profile = candidate.toServerProfile()
+            if profiles.contains(where: { $0.id == profile.id }) {
+                profile.id = "legacy_\(UUID().uuidString.prefix(8))"
+            }
+            existingOrigins.insert(candidate.canonicalOrigin)
+            profiles.append(profile)
+            try? await database?.upsertServerProfile(profile)
+            imported.append(profile)
+        }
+        if syncDesktopOnlyPref, let legacyPref = legacyImportPlan?.legacyLocalWithDesktop {
+            setLocalRunWithDesktopOnly(legacyPref)
+        }
+        refreshLegacyImportPlan(configURL: configURL)
+        for profile in imported {
+            await connectServer(profile)
+        }
+        return imported.count
+    }
+
+    func refreshLocalAgentHealth(refresh: Bool = false) async {
+        guard let localProfile = localServerProfile,
+              let api = apiClients[localProfile.id] else {
+            localAgentHealthError = "请先连接本机服务端"
+            return
+        }
+        loadingLocalAgentHealth = true
+        localAgentHealthError = nil
+        defer { loadingLocalAgentHealth = false }
+        do {
+            localAgentHealth = try await api.fetchAgentsHealth(refresh: refresh)
+        } catch {
+            localAgentHealthError = error.localizedDescription
+        }
+    }
+
+    func openLocalAgentLogin(agentId: String) {
+        localAgentHealthError = nil
+        do {
+            try LocalServerManager.openAgentLoginInTerminal(agentId: agentId)
+        } catch {
+            localAgentHealthError = error.localizedDescription
+        }
     }
 
     func startVoiceCall(for conv: ConversationSummary) async {

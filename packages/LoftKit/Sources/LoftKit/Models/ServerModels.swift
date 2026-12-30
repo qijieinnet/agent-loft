@@ -278,6 +278,7 @@ public enum ServerConnectionStatus: Sendable, Equatable {
     case probing
     case connecting(EndpointKind)
     case connected(EndpointKind, latencyMs: Int)
+    case setupRequired
     case authRequired
     case gatewayAuthRequired(URL)
     case error(String)

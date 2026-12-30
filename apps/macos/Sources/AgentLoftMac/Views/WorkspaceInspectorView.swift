@@ -369,7 +369,13 @@ struct WorkspaceInspectorView: View {
                                     .foregroundStyle(.green)
                             }
                         }
-                        if case .authRequired = fleet.statuses[profile.id] {
+                        if case .setupRequired = fleet.statuses[profile.id] {
+                            Button("设置登录密码") {
+                                fleet.showLocalSetupSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else if case .authRequired = fleet.statuses[profile.id] {
                             Button("重新登录") {
                                 fleet.editingServerProfile = profile
                                 fleet.showAddServerSheet = true

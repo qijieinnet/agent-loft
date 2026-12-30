@@ -94,3 +94,39 @@ public struct MeResponse: Codable, Sendable {
     public let user: PublicUser?
     public let serverIdentity: ServerIdentity?
 }
+
+public struct SetupFirstAdminRequest: Codable, Sendable {
+    public let token: String
+    public let name: String?
+    public let password: String
+
+    public init(token: String, name: String? = nil, password: String) {
+        self.token = token
+        self.name = name
+        self.password = password
+    }
+}
+
+public struct AgentFixDTO: Codable, Sendable, Hashable {
+    public let action: String
+    public let web: Bool?
+    public let title: String
+    public let commands: [String]
+    public let note: String?
+}
+
+public struct AgentHealthItem: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let label: String
+    public let enabled: Bool
+    public let installed: Bool
+    public let version: String?
+    public let loggedIn: Bool?
+    public let account: String?
+    public let problem: String?
+    public let fix: AgentFixDTO?
+}
+
+public struct AgentHealthResponse: Codable, Sendable {
+    public let agents: [AgentHealthItem]
+}

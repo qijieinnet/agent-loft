@@ -40,6 +40,9 @@ struct AgentLoftApp: App {
                 .task {
                     await fleet.bootstrapIfNeeded()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    LocalServerManager.stopWithDesktopSyncIfNeeded()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
                     // Release non-active message caches when the main window closes while keeping WS & notifications alive
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -96,6 +99,11 @@ struct AgentLoftApp: App {
                     fleet.showAddServerSheet = true
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
+
+                Button("从旧版桌面端导入服务器…") {
+                    fleet.refreshLegacyImportPlan()
+                    fleet.showLegacyImportSheet = true
+                }
 
                 Button("重新选路与同步") {
                     Task { await fleet.reconnectAll() }
