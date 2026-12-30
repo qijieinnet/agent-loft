@@ -21,6 +21,13 @@ let package = Package(
             dependencies: [
                 .product(name: "LoftKit", package: "LoftKit")
             ]
+        ),
+        .testTarget(
+            name: "AgentLoftMacTests",
+            dependencies: [
+                "AgentLoftMac",
+                .product(name: "LoftKit", package: "LoftKit")
+            ]
         )
     ]
 )

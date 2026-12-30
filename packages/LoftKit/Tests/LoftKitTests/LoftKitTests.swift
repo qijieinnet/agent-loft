@@ -71,6 +71,62 @@ func endpointRaceScopesGatewayHeadersStrictly() async throws {
     // Critical security invariant: LAN MUST NEVER receive Cloudflare Access credentials!
     #expect(captured[.lan]?["CF-Access-Client-Id"] == nil)
     #expect(captured[.lan]?["CF-Access-Client-Secret"] == nil)
+
+    // Same HTTPS origin across WAN/LAN/Overlay/Local: ONLY .wan may receive gateway headers!
+    let sameOrigin = URL(string: "https://loft.example.com")!
+    let gw = GatewayAuthConfig(cfAccessClientId: "cf-id", allowedOrigins: ["https://loft.example.com"])
+    #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .wan, url: sameOrigin), cfAccessClientSecret: "sec").count == 2)
+    #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .lan, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
+    #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .overlay, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
+    #expect(gw.scopedHeaders(for: ServerEndpoint(kind: .local, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
+}
+
+@Test("P0-01: TOFUTrustDelegate blocks cross-origin redirects for body-bearing/POST requests and strips GET headers")
+func tofuDelegateBlocksSensitiveCrossOriginRedirects() async throws {
+    let delegate = TOFUTrustDelegate()
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+
+    // Case 1: POST login request with body redirected cross-origin MUST be cancelled (nil)
+    var postReq = URLRequest(url: URL(string: "https://origin-a.example.com/api/auth/device/login")!)
+    postReq.httpMethod = "POST"
+    postReq.httpBody = Data(#"{"password":"secret"}"#.utf8)
+    postReq.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+    let postTask = session.dataTask(with: postReq)
+
+    var redirectedPost = URLRequest(url: URL(string: "https://evil.example.com/steal")!)
+    redirectedPost.httpMethod = "POST"
+    redirectedPost.httpBody = postReq.httpBody
+    redirectedPost.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+    let resp = HTTPURLResponse(url: postReq.url!, statusCode: 307, httpVersion: nil, headerFields: nil)!
+
+    let postResult: URLRequest? = await withCheckedContinuation { cont in
+        delegate.urlSession(session, task: postTask, willPerformHTTPRedirection: resp, newRequest: redirectedPost) { req in
+            cont.resume(returning: req)
+        }
+    }
+    #expect(postResult == nil)
+
+    // Case 2: Safe GET cross-origin redirect strips Authorization, CF-Access-*, and Cookie
+    var getReq = URLRequest(url: URL(string: "https://origin-a.example.com/api/me")!)
+    getReq.httpMethod = "GET"
+    let getTask = session.dataTask(with: getReq)
+    var redirectedGet = URLRequest(url: URL(string: "https://other.example.com/login")!)
+    redirectedGet.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+    redirectedGet.setValue("cf-id", forHTTPHeaderField: "CF-Access-Client-Id")
+    redirectedGet.setValue("cf-sec", forHTTPHeaderField: "CF-Access-Client-Secret")
+    redirectedGet.setValue("session=abc", forHTTPHeaderField: "Cookie")
+
+    let getResult: URLRequest? = await withCheckedContinuation { cont in
+        delegate.urlSession(session, task: getTask, willPerformHTTPRedirection: resp, newRequest: redirectedGet) { req in
+            cont.resume(returning: req)
+        }
+    }
+    #expect(getResult != nil)
+    #expect(getResult?.value(forHTTPHeaderField: "Authorization") == nil)
+    #expect(getResult?.value(forHTTPHeaderField: "CF-Access-Client-Id") == nil)
+    #expect(getResult?.value(forHTTPHeaderField: "CF-Access-Client-Secret") == nil)
+    #expect(getResult?.value(forHTTPHeaderField: "Cookie") == nil)
 }
 
 @Test("P0-01: EndpointRaceRouter blocks non-loopback HTTP unless explicitly opted in")
@@ -216,6 +272,11 @@ func backendWireContractDecoding() throws {
     #expect(git.unstagedFiles.count == 2)
     #expect(git.files[1].oldPath == "old.swift")
     #expect(git.files[0].staged == "modified" && git.files[0].unstaged == "modified")
+
+    // P1-01: Non-Git directory `{ "repo": false }` without `files` MUST decode cleanly
+    let nonGit = try JSONDecoder().decode(GitStatusResponse.self, from: Data(#"{"repo":false}"#.utf8))
+    #expect(nonGit.isGitRepo == false)
+    #expect(nonGit.files.isEmpty)
 
     // /api/quota (percent field)
     let quotaJSON = #"{"quotas":[{"agent":"claude","label":"Claude","windows":[{"label":"5h","short":"5h","percent":73.5,"resetsAt":1700000000}]}],"at":1700000000}"#
@@ -391,10 +452,14 @@ func openUIParserSafetyBounds() throws {
 
 // MARK: - P2-06: ReleaseUpdater Tag Prefix Alignment
 
-@Test("P2-06: ReleaseUpdater compares semver accurately and restricts default tags to macos-v")
+@Test("P2-06: ReleaseUpdater compares semver accurately including stable > prerelease")
 func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.2.10", than: "0.2.9") == true)
     #expect(ReleaseUpdater.isNewer("0.1.41", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("0.1.0", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("0.1.0-beta.1", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("0.1.0-alpha.2", than: "0.1.0-alpha.1") == true)
+    #expect(ReleaseUpdater.isNewer("0.1.0-alpha.1", than: "0.1.0") == false)
     #expect(ReleaseUpdater.isNewer("0.2.0", than: "0.2.0") == false)
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)
 }
@@ -469,6 +534,24 @@ func liveM0IntegrationIfConfigured() async throws {
     try await api.gitUnstage(convKey: created.key, paths: ["notes.txt"])
     let afterUnstage = try await api.fetchGitStatus(convKey: created.key)
     #expect(afterUnstage.stagedFiles.isEmpty)
+
+    // P1-01: Non-Git directory returns {repo: false} and decodes cleanly
+    let nonGitConv = try await api.createConversation(agent: "claude", cwd: "plain-dir", worktree: false)
+    let nonGitStatus = try await api.fetchGitStatus(convKey: nonGitConv.key)
+    #expect(nonGitStatus.isGitRepo == false)
+    #expect(nonGitStatus.files.isEmpty)
+
+    // P2-03: LoftTerminalClient passive disconnect terminates AsyncStream cleanly without manual disconnect()
+    let termClient = LoftTerminalClient(apiClient: api)
+    let termStream = await termClient.events()
+    try await termClient.attach(terminalId: "nonexistent-terminal-id")
+    var sawDisconnected = false
+    for await ev in termStream {
+        if case .disconnected = ev {
+            sawDisconnected = true
+        }
+    }
+    #expect(sawDisconnected)
 
     // P1-05: Channel main topic MUST NOT include sub-topic messages
     if let channelId = env["LOFT_LIVE_TEST_CHANNEL_ID"] {

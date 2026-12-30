@@ -6,7 +6,6 @@ struct ChannelDetailView: View {
     let channel: ChannelSummary
     @Bindable var fleet: FleetStore
 
-    @ViewState private var mentionedBotIds: Set<String> = []
     @ViewState private var lastTrailingMessageId: String? = nil
 
     private var activeTopicId: String? {
@@ -15,6 +14,10 @@ struct ChannelDetailView: View {
 
     private var messageBucketKey: String {
         fleet.channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channel.id, topicId: activeTopicId)
+    }
+
+    private var mentionedBotIds: Set<String> {
+        fleet.mentionedBotIdsByChannelBucket[messageBucketKey] ?? []
     }
 
     private var draftBinding: Binding<String> {
@@ -200,11 +203,13 @@ struct ChannelDetailView: View {
                             ForEach(bots) { bot in
                                 let selected = mentionedBotIds.contains(bot.botId)
                                 Button {
+                                    var set = fleet.mentionedBotIdsByChannelBucket[messageBucketKey] ?? []
                                     if selected {
-                                        mentionedBotIds.remove(bot.botId)
+                                        set.remove(bot.botId)
                                     } else {
-                                        mentionedBotIds.insert(bot.botId)
+                                        set.insert(bot.botId)
                                     }
+                                    fleet.mentionedBotIdsByChannelBucket[messageBucketKey] = set
                                 } label: {
                                     Text("@\(bot.name)")
                                         .font(.caption2.weight(selected ? .semibold : .regular))
@@ -248,24 +253,31 @@ struct ChannelDetailView: View {
     }
 
     private func sendChannelDraft() {
-        let bucket = messageBucketKey
+        // Capture full immutable send target BEFORE creating async Task (fixes P1-07 & P1-03)
+        let capturedServerId = serverProfileId
+        let capturedChannelId = channel.id
+        let capturedTopicId = activeTopicId
+        let bucket = fleet.channelMessageBucketKey(serverProfileId: capturedServerId, channelId: capturedChannelId, topicId: capturedTopicId)
         let trimmed = (fleet.draftTextByChannelBucket[bucket] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let targets = Array(mentionedBotIds)
+        let targets = Array(fleet.mentionedBotIdsByChannelBucket[bucket] ?? [])
         let quote = fleet.quoteByChannelBucket[bucket]
-        fleet.draftTextByChannelBucket[bucket] = ""
-        fleet.quoteByChannelBucket.removeValue(forKey: bucket)
-        mentionedBotIds.removeAll()
         Task {
-            await fleet.sendChannelMessage(
-                serverProfileId: serverProfileId,
-                channelId: channel.id,
+            let enqueued = await fleet.sendChannelMessage(
+                serverProfileId: capturedServerId,
+                channelId: capturedChannelId,
                 text: trimmed,
-                topicId: activeTopicId,
+                topicId: capturedTopicId,
                 targetBotIds: targets,
                 replyToId: quote?.id,
                 quoteText: quote.map { String($0.text.prefix(160)) }
             )
+            // Only clear draft/quote/mentions AFTER SQLite outbox persistence succeeds (fixes P1-03)
+            if enqueued {
+                fleet.draftTextByChannelBucket[bucket] = ""
+                fleet.quoteByChannelBucket.removeValue(forKey: bucket)
+                fleet.mentionedBotIdsByChannelBucket.removeValue(forKey: bucket)
+            }
         }
     }
 }

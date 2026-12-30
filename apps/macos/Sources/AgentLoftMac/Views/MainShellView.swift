@@ -177,6 +177,21 @@ struct MainShellView: View {
                 TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.cwd)
             }
         }
+        .alert(
+            "确认信任自签名 TLS 证书",
+            isPresented: Binding(
+                get: { fleet.pendingTLSTrustPrompt != nil },
+                set: { if !$0 { fleet.pendingTLSTrustPrompt = nil } }
+            ),
+            presenting: fleet.pendingTLSTrustPrompt
+        ) { prompt in
+            Button("取消", role: .cancel) { fleet.pendingTLSTrustPrompt = nil }
+            Button("信任此指纹并重连") {
+                Task { await fleet.trustObservedTLSCertificate(prompt) }
+            }
+        } message: { prompt in
+            Text("服务器「\(prompt.serverName)」(\(prompt.host)) 返回了未受系统信任的 TLS 证书。\nSHA-256 指纹：\n\(prompt.fingerprint)")
+        }
     }
 
     private var activeServerIdForTerminal: String? {
@@ -598,10 +613,10 @@ private struct ConversationDetailView: View {
                     }
                     .padding(16)
                 }
-                .onChange(of: fleet.activeMessages.count) { _, _ in
-                    if let last = fleet.activeMessages.last {
+                .onChange(of: fleet.activeMessages.last?.id) { _, newId in
+                    if let newId {
                         withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                            proxy.scrollTo(newId, anchor: .bottom)
                         }
                     }
                 }
@@ -613,12 +628,33 @@ private struct ConversationDetailView: View {
 
             VStack(spacing: 6) {
                 if !fleet.activeOutbox.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.2.circlepath").font(.caption2)
-                        Text("\(fleet.activeOutbox.count) 条待发（联网自动幂等补发）").font(.caption2)
-                        Spacer()
+                    let expired = fleet.activeOutbox.filter(\.isPastIdempotencyWindow)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath").font(.caption2)
+                            Text("\(fleet.activeOutbox.count) 条待发（联网自动幂等补发）").font(.caption2)
+                            Spacer()
+                        }
+                        .foregroundStyle(.orange)
+                        ForEach(expired) { entry in
+                            HStack(spacing: 8) {
+                                Text("超过 24h 幂等期：\(entry.text.prefix(28))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("确认重发") {
+                                    Task { await fleet.confirmResendExpiredOutbox(entry) }
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                Button("放弃") {
+                                    Task { await fleet.discardOutboxEntry(entry) }
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
                     }
-                    .foregroundStyle(.orange)
                     .padding(.horizontal, 14)
                 }
 

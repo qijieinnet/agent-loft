@@ -1113,19 +1113,19 @@ export async function startWeb(): Promise<void> {
       else send(client, { t: "channels", channelId });
     }
   };
-  const broadcastChannelDelta = (channelId: string, messageId: string, botId: string, delta: string) => {
+  const broadcastChannelDelta = (channelId: string, messageId: string, botId: string, delta: string, topicId?: string) => {
     const allowed = new Set(channelUserIds(channelId));
     for (const client of clients) {
       if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
-        send(client, { t: "ch-delta", channelId, messageId, botId, delta });
+        send(client, { t: "ch-delta", channelId, messageId, botId, delta, ...(topicId ? { topicId } : {}) });
       }
     }
   };
-  const broadcastChannelStep = (channelId: string, messageId: string, botId: string, kind: string, text: string) => {
+  const broadcastChannelStep = (channelId: string, messageId: string, botId: string, kind: string, text: string, topicId?: string) => {
     const allowed = new Set(channelUserIds(channelId));
     for (const client of clients) {
       if (allowed.has(client.user.id) && client.channelSubs.has(channelId)) {
-        send(client, { t: "ch-step", channelId, messageId, botId, kind, text });
+        send(client, { t: "ch-step", channelId, messageId, botId, kind, text, ...(topicId ? { topicId } : {}) });
       }
     }
   };

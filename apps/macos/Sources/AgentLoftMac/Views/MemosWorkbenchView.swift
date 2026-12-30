@@ -22,6 +22,7 @@ struct MemosWorkbenchView: View {
     @ViewState private var showNewNotePrompt: Bool = false
     @ViewState private var newNoteName: String = ""
     @ViewState private var pendingNavigationAction: (() -> Void)? = nil
+    @ViewState private var loadGeneration: Int = 0
 
     private var isDirty: Bool { editRevision != savedRevision }
 
@@ -51,8 +52,10 @@ struct MemosWorkbenchView: View {
                 .frame(maxWidth: 180)
 
                 Button {
-                    newNoteName = ""
-                    showNewNotePrompt = true
+                    guardUnsavedChanges {
+                        newNoteName = ""
+                        showNewNotePrompt = true
+                    }
                 } label: {
                     Label("新建笔记", systemImage: "plus")
                 }
@@ -94,8 +97,10 @@ struct MemosWorkbenchView: View {
                     Spacer()
                     Button("重新加载远端版本") {
                         if let path = activeFilePath {
-                            conflictMessage = nil
-                            Task { await openNote(path: path) }
+                            guardUnsavedChanges {
+                                conflictMessage = nil
+                                Task { await openNote(path: path) }
+                            }
                         }
                     }
                     .controlSize(.small)
@@ -233,6 +238,7 @@ struct MemosWorkbenchView: View {
     }
 
     private func clearActiveEditor() {
+        loadGeneration += 1
         activeFilePath = nil
         editorText = ""
         fileVersion = nil
@@ -264,8 +270,11 @@ struct MemosWorkbenchView: View {
     private func openNote(path: String) async {
         let capturedSource = selectedSourceId
         guard !capturedSource.isEmpty else { return }
+        loadGeneration += 1
+        let capturedGen = loadGeneration
         if let file = await fleet.readMemoFile(serverProfileId: serverProfileId, sourceId: capturedSource, path: path),
-           capturedSource == selectedSourceId {
+           capturedSource == selectedSourceId,
+           capturedGen == loadGeneration {
             activeFilePath = path
             editorText = file.text
             fileVersion = file.version

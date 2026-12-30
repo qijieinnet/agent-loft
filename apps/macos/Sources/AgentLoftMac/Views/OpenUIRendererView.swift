@@ -12,10 +12,21 @@ struct OpenUIRendererView: View {
     @ViewState private var activeTabs: [String: String] = [:]
     @ViewState private var initialized = false
 
+    private final class RenderBudget {
+        var remaining: Int
+        init(limit: Int) { self.remaining = limit }
+        func consume() -> Bool {
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
     var body: some View {
         if let doc = OpenUIParser.parse(source) {
+            let budget = RenderBudget(limit: Self.maxTotalNodes)
             VStack(alignment: .leading, spacing: 10) {
-                renderNode(doc.root, in: doc)
+                renderNode(doc.root, in: doc, depth: 0, budget: budget)
             }
             .onAppear {
                 if !initialized {
@@ -41,6 +52,7 @@ struct OpenUIRendererView: View {
     }
 
     private static let maxRenderDepth = 16
+    private static let maxTotalNodes = 256
     private static let maxActionSteps = 16
 
     private func safeInt(_ value: Double?, default fallback: Int, min lo: Int = Int.min / 2, max hi: Int = Int.max / 2) -> Int {
@@ -49,8 +61,8 @@ struct OpenUIRendererView: View {
         return Int(clamped)
     }
 
-    private func renderNode(_ raw: OpenUIValue, in doc: OpenUIDocument, depth: Int = 0) -> AnyView {
-        guard depth < Self.maxRenderDepth else {
+    private func renderNode(_ raw: OpenUIValue, in doc: OpenUIDocument, depth: Int, budget: RenderBudget) -> AnyView {
+        guard depth < Self.maxRenderDepth, budget.consume() else {
             return AnyView(EmptyView())
         }
         let node = eval(raw, in: doc)
@@ -70,7 +82,7 @@ struct OpenUIRendererView: View {
                 return AnyView(
                     HStack(alignment: .top, spacing: gap) {
                         ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
-                            renderNode(child, in: doc, depth: depth + 1)
+                            renderNode(child, in: doc, depth: depth + 1, budget: budget)
                         }
                     }
                 )
@@ -78,7 +90,7 @@ struct OpenUIRendererView: View {
             return AnyView(
                 VStack(alignment: .leading, spacing: gap) {
                     ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc, depth: depth + 1)
+                        renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
                 }
             )
@@ -91,7 +103,7 @@ struct OpenUIRendererView: View {
             return AnyView(
                 LazyVGrid(columns: gridItems, alignment: .leading, spacing: gap) {
                     ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc, depth: depth + 1)
+                        renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
                 }
             )
@@ -111,7 +123,7 @@ struct OpenUIRendererView: View {
                         }
                     }
                     ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc, depth: depth + 1)
+                        renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
                 }
                 .padding(12)
@@ -252,10 +264,10 @@ struct OpenUIRendererView: View {
             return renderChart(args: args, in: doc)
 
         case "Tabs":
-            return renderTabs(args: args, in: doc)
+            return renderTabs(args: args, in: doc, depth: depth + 1, budget: budget)
 
         case "Accordion":
-            return renderAccordion(args: args, in: doc)
+            return renderAccordion(args: args, in: doc, depth: depth + 1, budget: budget)
 
         case "Switch":
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "switch"
@@ -371,12 +383,12 @@ struct OpenUIRendererView: View {
             let actionExpr = args.count > 3 ? doc.resolve(args[3]) : .null
             return AnyView(
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc)
+                    ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
                     if let submitLabel, !submitLabel.isEmpty {
                         Button(submitLabel) {
-                            executeAction(actionExpr, in: doc)
+                            runAction(actionExpr, in: doc)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -388,8 +400,8 @@ struct OpenUIRendererView: View {
             let buttons = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
             return AnyView(
                 HStack(spacing: 8) {
-                    ForEach(Array(buttons.enumerated()), id: \.offset) { _, btn in
-                        renderNode(btn, in: doc)
+                    ForEach(Array(buttons.prefix(16).enumerated()), id: \.offset) { _, btn in
+                        renderNode(btn, in: doc, depth: depth + 1, budget: budget)
                     }
                 }
             )
@@ -400,7 +412,7 @@ struct OpenUIRendererView: View {
             let variant = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
             return AnyView(
                 Button(label) {
-                    executeAction(actionExpr, in: doc)
+                    runAction(actionExpr, in: doc)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(variant == "ghost" ? .secondary : .accentColor)
@@ -535,9 +547,9 @@ struct OpenUIRendererView: View {
         )
     }
 
-    private func renderTabs(args: [OpenUIValue], in doc: OpenUIDocument) -> AnyView {
+    private func renderTabs(args: [OpenUIValue], in doc: OpenUIDocument, depth: Int, budget: RenderBudget) -> AnyView {
         let rawItems = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
-        let parsedTabs: [(id: String, label: String, children: [OpenUIValue])] = rawItems.compactMap { item in
+        let parsedTabs: [(id: String, label: String, children: [OpenUIValue])] = rawItems.prefix(16).compactMap { item in
             guard case .component("TabItem", let tArgs) = eval(item, in: doc) else { return nil }
             let id = tArgs.first.flatMap { eval($0, in: doc).stringValue } ?? UUID().uuidString
             let label = tArgs.count > 1 ? (eval(tArgs[1], in: doc).stringValue ?? id) : id
@@ -563,17 +575,17 @@ struct OpenUIRendererView: View {
                 .labelsHidden()
 
                 if let active = parsedTabs.first(where: { $0.id == selectedId }) ?? parsedTabs.first {
-                    ForEach(Array(active.children.enumerated()), id: \.offset) { _, child in
-                        renderNode(child, in: doc)
+                    ForEach(Array(active.children.prefix(64).enumerated()), id: \.offset) { _, child in
+                        renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
                 }
             }
         )
     }
 
-    private func renderAccordion(args: [OpenUIValue], in doc: OpenUIDocument) -> AnyView {
+    private func renderAccordion(args: [OpenUIValue], in doc: OpenUIDocument, depth: Int, budget: RenderBudget) -> AnyView {
         let rawItems = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
-        let items: [(title: String, children: [OpenUIValue])] = rawItems.compactMap { item in
+        let items: [(title: String, children: [OpenUIValue])] = rawItems.prefix(32).compactMap { item in
             guard case .component("AccordionItem", let aArgs) = eval(item, in: doc) else { return nil }
             let title = aArgs.first.flatMap { eval($0, in: doc).stringValue } ?? ""
             let children = aArgs.count > 1 ? (eval(aArgs[1], in: doc).arrayValue ?? []) : []
@@ -584,8 +596,8 @@ struct OpenUIRendererView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     DisclosureGroup(item.title) {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(item.children.enumerated()), id: \.offset) { _, child in
-                                renderNode(child, in: doc)
+                            ForEach(Array(item.children.prefix(64).enumerated()), id: \.offset) { _, child in
+                                renderNode(child, in: doc, depth: depth + 1, budget: budget)
                             }
                         }
                         .padding(.top, 4)
@@ -602,8 +614,14 @@ struct OpenUIRendererView: View {
         return nil
     }
 
-    private func executeAction(_ expr: OpenUIValue, in doc: OpenUIDocument, depth: Int = 0) {
-        guard depth < Self.maxActionSteps else { return }
+    private func runAction(_ expr: OpenUIValue, in doc: OpenUIDocument) {
+        var remaining = Self.maxActionSteps
+        executeAction(expr, in: doc, depth: 0, remainingSteps: &remaining)
+    }
+
+    private func executeAction(_ expr: OpenUIValue, in doc: OpenUIDocument, depth: Int, remainingSteps: inout Int) {
+        guard depth < Self.maxActionSteps, remainingSteps > 0 else { return }
+        remainingSteps -= 1
         switch expr {
         case .action("Set", let args):
             if args.count >= 2, let key = stateKeyOf(args[0], doc: doc) {
@@ -633,8 +651,9 @@ struct OpenUIRendererView: View {
             onToAssistant?(prompt, payload)
         case .component("Action", let args):
             let steps = args.first.flatMap { eval($0, in: doc).arrayValue } ?? []
-            for step in steps.prefix(Self.maxActionSteps) {
-                executeAction(doc.resolve(step), in: doc, depth: depth + 1)
+            for step in steps {
+                guard remainingSteps > 0 else { break }
+                executeAction(doc.resolve(step), in: doc, depth: depth + 1, remainingSteps: &remainingSteps)
             }
         default:
             break

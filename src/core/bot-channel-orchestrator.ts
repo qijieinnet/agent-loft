@@ -2213,7 +2213,7 @@ function onHubEvent(env: EventEnvelope): void {
     }
     run.steps.push({ kind: ev.kind, text: ev.text });
     if (run.steps.length > 80) run.steps = run.steps.slice(-80);
-    botChannelEvents.emit("step", channelId, run.messageId, botId, ev.kind, ev.text);
+    botChannelEvents.emit("step", channelId, run.messageId, botId, ev.kind, ev.text, run.topicId);
     return;
   }
 
@@ -2226,7 +2226,7 @@ function onHubEvent(env: EventEnvelope): void {
       publishSchedule(channelId);
     }
     run.text += ev.text;
-    botChannelEvents.emit("delta", channelId, run.messageId, botId, ev.text);
+    botChannelEvents.emit("delta", channelId, run.messageId, botId, ev.text, run.topicId);
     return;
   }
 

@@ -117,6 +117,15 @@ struct AddServerSheet: View {
         if let lan = normalizedURL(lanURLText) {
             list.append(ServerEndpoint(kind: .lan, url: lan))
         }
+        // Preserve any extra endpoints (e.g., overlay / Tailscale / additional LANs) from the existing profile (fixes P1-08)
+        if let existing = editingProfile {
+            let existingURLs = Set(list.map { $0.url.absoluteString.lowercased() })
+            for ep in existing.endpoints where ep.kind == .overlay || (ep.kind != .wan && ep.kind != .local && ep.kind != .lan) {
+                if !existingURLs.contains(ep.url.absoluteString.lowercased()) {
+                    list.append(ep)
+                }
+            }
+        }
         return list
     }
 
@@ -152,8 +161,11 @@ struct AddServerSheet: View {
             ),
             allowInsecureRemoteHTTP: allowInsecureLANHTTP
         )
+        let delegate = TOFUTrustDelegate(pinnedHostFingerprints: editingProfile?.trustedTLSCertFingerprints ?? [:])
+        let probeSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { probeSession.invalidateAndCancel() }
         do {
-            let resolved = try await EndpointRaceRouter().resolve(
+            let resolved = try await EndpointRaceRouter(prober: URLEndpointProber(session: probeSession)).resolve(
                 profile: tempProfile,
                 cfAccessClientSecret: cfClientSecret.isEmpty ? nil : cfClientSecret
             )

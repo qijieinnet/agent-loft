@@ -104,6 +104,8 @@ public actor LoftTerminalClient {
         guard socketTask === task else { return }
         tearDownSocketOnly()
         continuation?.yield(.disconnected(reason))
+        continuation?.finish()
+        continuation = nil
     }
 
     private func sendRaw(_ dict: [String: Any]) async {

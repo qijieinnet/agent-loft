@@ -241,8 +241,8 @@ export const botChannelEvents = new EventEmitter<{
   /** 仅动态上下文（工作状态本、群记忆、综合文档）变化：前端刷新，但不强杀群内活进程、不破坏前缀缓存 */
   dynamicContextChanged: [channelId: string];
   message: [channelId: string, message: BotChannelMessage];
-  delta: [channelId: string, messageId: string, botId: string, delta: string];
-  step: [channelId: string, messageId: string, botId: string, kind: string, text: string];
+  delta: [channelId: string, messageId: string, botId: string, delta: string, topicId?: string];
+  step: [channelId: string, messageId: string, botId: string, kind: string, text: string, topicId?: string];
   schedule: [channelId: string];
   alert: [channelId: string, payload: { title: string; body: string; tag: string; convKey: string }];
   retireTopic: [channelId: string, topicId: string];

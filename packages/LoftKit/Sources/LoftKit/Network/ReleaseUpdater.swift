@@ -35,20 +35,45 @@ private struct GitHubReleaseDTO: Decodable {
 
 /// Checks GitHub Releases (`desktop-v*` / `macos-v*`) for newer Apple Silicon builds.
 public enum ReleaseUpdater {
+    /// Standard SemVer 2.0.0 precedence comparison (handles release > prerelease, e.g. `0.1.0` > `0.1.0-alpha.1`).
     public static func isNewer(_ candidate: String, than current: String) -> Bool {
         let a = parseSemver(candidate)
         let b = parseSemver(current)
-        for i in 0..<max(a.count, b.count) {
-            let av = i < a.count ? a[i] : 0
-            let bv = i < b.count ? b[i] : 0
+        for i in 0..<max(a.core.count, b.core.count) {
+            let av = i < a.core.count ? a.core[i] : 0
+            let bv = i < b.core.count ? b.core[i] : 0
             if av != bv { return av > bv }
         }
-        return false
+        // Core versions are equal: stable release outranks prerelease
+        switch (a.prerelease.isEmpty, b.prerelease.isEmpty) {
+        case (true, true): return false
+        case (true, false): return true
+        case (false, true): return false
+        case (false, false):
+            let count = min(a.prerelease.count, b.prerelease.count)
+            for i in 0..<count {
+                let pa = a.prerelease[i]
+                let pb = b.prerelease[i]
+                if pa == pb { continue }
+                switch (Int(pa), Int(pb)) {
+                case (let na?, let nb?): return na > nb
+                case (_?, nil): return false // numeric < alphanumeric per SemVer 2.0.0
+                case (nil, _?): return true
+                case (nil, nil): return pa > pb
+                }
+            }
+            return a.prerelease.count > b.prerelease.count
+        }
     }
 
-    private static func parseSemver(_ raw: String) -> [Int] {
-        let core = raw.split(separator: "-").first.map(String.init) ?? raw
-        return core.split(separator: ".").map { Int($0) ?? 0 }
+    private static func parseSemver(_ raw: String) -> (core: [Int], prerelease: [String]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutBuild = trimmed.split(separator: "+", maxSplits: 1).first.map(String.init) ?? trimmed
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1)
+        let coreStr = parts.first.map(String.init) ?? withoutBuild
+        let core = coreStr.split(separator: ".").map { Int($0) ?? 0 }
+        let pre = parts.count > 1 ? parts[1].split(separator: ".").map(String.init) : []
+        return (core, pre)
     }
 
     public static func checkLatest(

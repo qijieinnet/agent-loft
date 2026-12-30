@@ -74,7 +74,8 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTa
         completionHandler(.performDefaultHandling, nil)
     }
 
-    /// Strips Authorization and Cloudflare Access headers if an HTTP redirect crosses origins.
+    /// Blocks cross-origin redirects for requests carrying sensitive bodies or non-safe HTTP methods
+    /// (preventing password / refresh token leakage), and strips auth headers on safe GET/HEAD redirects.
     public func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -89,6 +90,16 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTa
         let oldOrigin = ServerEndpoint.originString(for: oldURL)
         let newOrigin = ServerEndpoint.originString(for: newURL)
         if oldOrigin != newOrigin {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let hasBody = (task.originalRequest?.httpBody?.isEmpty == false)
+                || (task.originalRequest?.httpBodyStream != nil)
+                || (request.httpBody?.isEmpty == false)
+                || (request.httpBodyStream != nil)
+            if hasBody || (origMethod != "GET" && origMethod != "HEAD") {
+                // Strictly refuse to forward non-safe / body-bearing requests across origins.
+                completionHandler(nil)
+                return
+            }
             var sanitized = request
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "CF-Access-Client-Id")

@@ -12,10 +12,11 @@ public enum LoftWSEvent: Sendable {
     case streamError(convKey: String, message: String)
     case streamUser(convKey: String, text: String)
     case conversationUpdated(convKey: String, title: String?, busy: Bool?, agent: String?, model: String?, effort: String?)
+    case turnUpdated(convKey: String, turnId: String?)
     case interactionUpdated(InteractionRecord)
     case channelMessage(channelId: String, message: ChannelMessage)
-    case channelDelta(channelId: String, messageId: String, botId: String, delta: String)
-    case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String)
+    case channelDelta(channelId: String, messageId: String, botId: String, delta: String, topicId: String?)
+    case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String, topicId: String?)
     case channelSchedule(channelId: String, items: [ChannelScheduleItem])
     case channelsChanged(channelId: String?)
     case botsChanged(botId: String?)
@@ -384,7 +385,8 @@ public actor LoftWebSocketClient {
                let messageId = object["messageId"] as? String,
                let botId = object["botId"] as? String,
                let delta = object["delta"] as? String {
-                continuation?.yield(.channelDelta(channelId: channelId, messageId: messageId, botId: botId, delta: delta))
+                let topicId = object["topicId"] as? String
+                continuation?.yield(.channelDelta(channelId: channelId, messageId: messageId, botId: botId, delta: delta, topicId: topicId))
             }
 
         case "ch-step":
@@ -393,7 +395,8 @@ public actor LoftWebSocketClient {
                let botId = object["botId"] as? String,
                let kind = object["kind"] as? String,
                let text = object["text"] as? String {
-                continuation?.yield(.channelStep(channelId: channelId, messageId: messageId, botId: botId, kind: kind, text: text))
+                let topicId = object["topicId"] as? String
+                continuation?.yield(.channelStep(channelId: channelId, messageId: messageId, botId: botId, kind: kind, text: text, topicId: topicId))
             }
 
         case "ch-schedule":
@@ -458,13 +461,22 @@ public actor LoftWebSocketClient {
         case "result":
             let text = ev["text"] as? String ?? ""
             let footer = ev["footer"] as? String
+            continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
             continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer))
         case "error":
             let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
+            continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
             continuation?.yield(.streamError(convKey: convKey, message: msg))
         case "user":
+            if let turnId = ev["id"] as? String, !turnId.isEmpty {
+                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId))
+            }
             if let text = ev["text"] as? String {
                 continuation?.yield(.streamUser(convKey: convKey, text: text))
+            }
+        case "turn_start":
+            if let turnId = (ev["id"] as? String) ?? (ev["turnId"] as? String), !turnId.isEmpty {
+                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId))
             }
         default:
             continuation?.yield(.rawFrame(type: "ev:\(evType)", payload: rawData))

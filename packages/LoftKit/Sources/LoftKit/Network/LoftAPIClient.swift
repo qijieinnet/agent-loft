@@ -338,6 +338,17 @@ public actor LoftAPIClient {
         )
     }
 
+    public func fetchConversationTurnId(convKey: String) async throws -> String? {
+        struct TurnEnvelope: Decodable { let turnId: String? }
+        let res: TurnEnvelope = try await sendJSON(
+            segments: ["api", "conversations", convKey, "history"],
+            query: [URLQueryItem(name: "limit", value: "1")],
+            method: "GET",
+            authenticated: true
+        )
+        return res.turnId
+    }
+
     public func performConversationAction(convKey: String, action: String, value: String? = nil, expectedTurnId: String? = nil) async throws {
         struct Payload: Encodable {
             let action: String

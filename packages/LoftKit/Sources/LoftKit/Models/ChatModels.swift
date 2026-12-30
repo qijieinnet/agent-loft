@@ -581,6 +581,8 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
     public let topicId: String?
     public let targetBotIds: [String]
     public let uploadIds: [String]
+    /// Local staging file paths kept for offline re-upload recovery if server-side upload tokens expire.
+    public let localFilePaths: [String]
     public let replyToId: String?
     public let quoteText: String?
     public let createdAt: Int64
@@ -602,6 +604,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         topicId: String? = nil,
         targetBotIds: [String] = [],
         uploadIds: [String] = [],
+        localFilePaths: [String] = [],
         replyToId: String? = nil,
         quoteText: String? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
@@ -616,6 +619,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         self.topicId = topicId
         self.targetBotIds = targetBotIds
         self.uploadIds = uploadIds
+        self.localFilePaths = localFilePaths
         self.replyToId = replyToId
         self.quoteText = quoteText
         self.createdAt = createdAt

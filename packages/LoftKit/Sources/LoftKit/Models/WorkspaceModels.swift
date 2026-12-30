@@ -77,6 +77,27 @@ public struct GitStatusResponse: Codable, Sendable {
     public let truncated: Bool?
     public let stats: GitDiffStats?
 
+    public var isGitRepo: Bool { repo != false }
+
+    private enum CodingKeys: String, CodingKey {
+        case repo, root, prefix, branch, head, upstream, ahead, behind, files, truncated, stats
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.repo = try c.decodeIfPresent(Bool.self, forKey: .repo)
+        self.root = try c.decodeIfPresent(String.self, forKey: .root)
+        self.prefix = try c.decodeIfPresent(String.self, forKey: .prefix)
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        self.head = try c.decodeIfPresent(String.self, forKey: .head)
+        self.upstream = try c.decodeIfPresent(String.self, forKey: .upstream)
+        self.ahead = try c.decodeIfPresent(Int.self, forKey: .ahead)
+        self.behind = try c.decodeIfPresent(Int.self, forKey: .behind)
+        self.files = try c.decodeIfPresent([GitFileChange].self, forKey: .files) ?? []
+        self.truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+        self.stats = try c.decodeIfPresent(GitDiffStats.self, forKey: .stats)
+    }
+
     public var stagedFiles: [GitFileChange] {
         files.filter { $0.staged != nil }
     }

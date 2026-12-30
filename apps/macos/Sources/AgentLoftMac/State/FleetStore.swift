@@ -26,6 +26,23 @@ struct StagedUpload: Identifiable, Hashable {
     let name: String
     let kind: String
     let size: Int64?
+    let localPath: String?
+
+    init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.localPath = localPath
+    }
+}
+
+struct PendingTLSTrustPrompt: Identifiable, Equatable {
+    var id: String { "\(serverProfileId)::\(host)::\(fingerprint)" }
+    let serverProfileId: String
+    let serverName: String
+    let host: String
+    let fingerprint: String
 }
 
 @MainActor
@@ -52,11 +69,12 @@ final class FleetStore {
     var modelsByConv: [String: ConversationModelsResponse] = [:]
     var stagedUploadsByConv: [String: [StagedUpload]] = [:]
 
-    // Per-conversation & per-channel-topic isolated drafts & quotes (fixes P1-07)
+    // Per-conversation & per-channel-topic isolated drafts, quotes, and mentions (fixes P1-07)
     var draftTextByConv: [String: String] = [:]
     var quoteByConv: [String: ChatMessage] = [:]
     var draftTextByChannelBucket: [String: String] = [:]
     var quoteByChannelBucket: [String: ChannelMessage] = [:]
+    var mentionedBotIdsByChannelBucket: [String: Set<String>] = [:]
 
     var selectedServerFilterId: String? = nil // nil = 全部融合视图
     var sidebarSearch: String = ""
@@ -67,12 +85,14 @@ final class FleetStore {
     var editingServerProfile: ServerProfile? = nil
     var showNewConversationSheet: Bool = false
     var lastActionError: String? = nil
+    var pendingTLSTrustPrompt: PendingTLSTrustPrompt? = nil
     var networkSnapshot: NetworkSnapshot = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
     var localServerSnapshot: LocalServerSnapshot? = nil
     let voiceCall = VoiceCallManager()
 
     private var database: LoftDatabase?
-    private let credentialStore: CredentialStore = KeychainCredentialStore()
+    private let credentialStore: CredentialStore
+    private let reconnectBaseDelaySeconds: Double
     private let networkObserver = NetworkPathObserver()
     private var apiClients: [String: LoftAPIClient] = [:]
     private var wsClients: [String: LoftWebSocketClient] = [:]
@@ -81,13 +101,27 @@ final class FleetStore {
     private var reconnectAttempts: [String: Int] = [:]
     private var connectionGenerations: [String: UInt64] = [:]
     private var sessionsByServer: [String: URLSession] = [:]
+    private var trustDelegatesByServer: [String: TOFUTrustDelegate] = [:]
     private var serverEpochByProfile: [String: String] = [:]
     private var lastHubSeqByConv: [String: Int64] = [:]
+    private var activeTurnIdByConv: [String: String] = [:]
     /// Maps `(serverProfileId, channelId, messageId)` -> original `topicId` so mid-stream topic switch never leaks deltas (fixes P1-05).
     private var channelMessageTopicMap: [String: String?] = [:]
+    /// Buffers streaming deltas/steps for unmapped messages until authoritative topicId arrives (fixes P1-05).
+    private var pendingChannelDeltas: [String: (botId: String, text: String, steps: [ChannelMessageStep])] = [:]
     private var netMonitorTask: Task<Void, Never>?
     private var quotaTimerTask: Task<Void, Never>?
     private var bootstrapped = false
+
+    init(
+        credentialStore: CredentialStore = KeychainCredentialStore(),
+        database: LoftDatabase? = nil,
+        reconnectBaseDelaySeconds: Double = 1.0
+    ) {
+        self.credentialStore = credentialStore
+        self.database = database
+        self.reconnectBaseDelaySeconds = reconnectBaseDelaySeconds
+    }
 
     // MARK: - Derived Projections
 
@@ -352,6 +386,27 @@ final class FleetStore {
         let existing = existingProfileId.flatMap { id in profiles.first(where: { $0.id == id }) }
         let profileId = existing?.id ?? UUID().uuidString
 
+        let normalizedNewOrigins = Set(allowedGatewayOrigins.map { $0.lowercased() })
+        let oldAllowedOrigins = Set((existing?.gateway.allowedOrigins ?? []).map { $0.lowercased() })
+        let wanOriginChanged = (existing != nil) && !normalizedNewOrigins.isEmpty && (normalizedNewOrigins != oldAllowedOrigins)
+
+        // Security P0-01: if the WAN origin changed during edit, NEVER silently reuse an old CF secret against the new origin!
+        if let secret = cfAccessClientSecret, !secret.isEmpty {
+            try credentialStore.saveSecret(secret, account: "cf-secret:\(profileId)")
+            let bound = normalizedNewOrigins.sorted().joined(separator: ",")
+            try? credentialStore.saveSecret(bound, account: "cf-secret-origins:\(profileId)")
+        } else if cfAccessClientId?.isEmpty == true || wanOriginChanged {
+            try? credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
+            try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profileId)")
+        }
+
+        let effectiveAllowedOrigins: [String]
+        if wanOriginChanged && (cfAccessClientSecret?.isEmpty != false) {
+            effectiveAllowedOrigins = []
+        } else {
+            effectiveAllowedOrigins = Array(normalizedNewOrigins).sorted()
+        }
+
         var profile = ServerProfile(
             id: profileId,
             serverId: identity?.serverId ?? existing?.serverId,
@@ -360,8 +415,8 @@ final class FleetStore {
             icon: icon.isEmpty ? (identity?.icon ?? existing?.icon ?? "🖥️") : icon,
             endpoints: endpoints,
             gateway: GatewayAuthConfig(
-                cfAccessClientId: cfAccessClientId?.isEmpty == true ? nil : cfAccessClientId,
-                allowedOrigins: allowedGatewayOrigins,
+                cfAccessClientId: (cfAccessClientId?.isEmpty == true || (wanOriginChanged && cfAccessClientSecret?.isEmpty != false)) ? nil : cfAccessClientId,
+                allowedOrigins: effectiveAllowedOrigins,
                 customHeaders: existing?.gateway.customHeaders ?? [:]
             ),
             trustedTLSCertFingerprints: existing?.trustedTLSCertFingerprints ?? [:],
@@ -369,13 +424,8 @@ final class FleetStore {
             createdAt: existing?.createdAt ?? Date(),
             updatedAt: Date()
         )
-        if let secret = cfAccessClientSecret, !secret.isEmpty {
-            try credentialStore.saveSecret(secret, account: "cf-secret:\(profile.id)")
-        } else if cfAccessClientId?.isEmpty == true {
-            try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
-        }
 
-        let storedSecret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)")
+        let storedSecret = loadBoundCFSecret(for: profile)
         let session = sessionFor(profile: profile)
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
         let resolved = try await router.resolve(profile: profile, cfAccessClientSecret: storedSecret)
@@ -412,11 +462,27 @@ final class FleetStore {
         await connectServer(profile)
     }
 
+    /// Loads stored Cloudflare Access secret ONLY if its bound origins still match the profile's authorized origins (fixes P0-01).
+    private func loadBoundCFSecret(for profile: ServerProfile) -> String? {
+        guard let secret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)"), !secret.isEmpty else {
+            return nil
+        }
+        if let boundRaw = try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty {
+            let boundSet = Set(boundRaw.split(separator: ",").map { $0.lowercased() })
+            let currentSet = Set(profile.gateway.allowedOrigins.map { $0.lowercased() })
+            guard !currentSet.isEmpty, currentSet.isSubset(of: boundSet) else {
+                return nil
+            }
+        }
+        return secret
+    }
+
     func removeServer(_ profile: ServerProfile) async {
-        reconnectTasks[profile.id]?.cancel()
-        reconnectTasks.removeValue(forKey: profile.id)
-        wsTasks[profile.id]?.cancel()
-        wsTasks.removeValue(forKey: profile.id)
+        // Invalidate all in-flight async connection/sync tasks immediately (fixes P1-06)
+        connectionGenerations[profile.id] = (connectionGenerations[profile.id] ?? 0) &+ 1
+        reconnectTasks.removeValue(forKey: profile.id)?.cancel()
+        reconnectAttempts.removeValue(forKey: profile.id)
+        wsTasks.removeValue(forKey: profile.id)?.cancel()
         if let ws = wsClients.removeValue(forKey: profile.id) {
             await ws.disconnect()
         }
@@ -429,35 +495,85 @@ final class FleetStore {
         if let session = sessionsByServer.removeValue(forKey: profile.id) {
             session.invalidateAndCancel()
         }
+        trustDelegatesByServer.removeValue(forKey: profile.id)
+        if pendingTLSTrustPrompt?.serverProfileId == profile.id {
+            pendingTLSTrustPrompt = nil
+        }
         statuses.removeValue(forKey: profile.id)
         resolvedEndpoints.removeValue(forKey: profile.id)
+        agentsByServer.removeValue(forKey: profile.id)
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
         quotasByServer.removeValue(forKey: profile.id)
         pendingInteractionsByServer.removeValue(forKey: profile.id)
+        devicesByServer.removeValue(forKey: profile.id)
         profiles.removeAll { $0.id == profile.id }
         conversations.removeAll { $0.serverProfileId == profile.id }
-        messagesByConv = messagesByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        channelMessagesById = channelMessagesById.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        draftTextByConv = draftTextByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        quoteByConv = quoteByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        stagedUploadsByConv = stagedUploadsByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        outboxByConv = outboxByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        lastHubSeqByConv = lastHubSeqByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
-        channelMessageTopicMap = channelMessageTopicMap.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        let prefix = "\(profile.id)::"
+        messagesByConv = messagesByConv.filter { !$0.key.hasPrefix(prefix) }
+        channelMessagesById = channelMessagesById.filter { !$0.key.hasPrefix(prefix) }
+        channelTopicIdByKey = channelTopicIdByKey.filter { !$0.key.hasPrefix(prefix) }
+        channelHasMoreById = channelHasMoreById.filter { !$0.key.hasPrefix(prefix) }
+        channelScheduleById = channelScheduleById.filter { !$0.key.hasPrefix(prefix) }
+        draftTextByConv = draftTextByConv.filter { !$0.key.hasPrefix(prefix) }
+        quoteByConv = quoteByConv.filter { !$0.key.hasPrefix(prefix) }
+        draftTextByChannelBucket = draftTextByChannelBucket.filter { !$0.key.hasPrefix(prefix) }
+        quoteByChannelBucket = quoteByChannelBucket.filter { !$0.key.hasPrefix(prefix) }
+        mentionedBotIdsByChannelBucket = mentionedBotIdsByChannelBucket.filter { !$0.key.hasPrefix(prefix) }
+        stagedUploadsByConv = stagedUploadsByConv.filter { !$0.key.hasPrefix(prefix) }
+        outboxByConv = outboxByConv.filter { !$0.key.hasPrefix(prefix) }
+        liveStatusByConv = liveStatusByConv.filter { !$0.key.hasPrefix(prefix) }
+        modelsByConv = modelsByConv.filter { !$0.key.hasPrefix(prefix) }
+        activeTurnIdByConv = activeTurnIdByConv.filter { !$0.key.hasPrefix(prefix) }
+        lastHubSeqByConv = lastHubSeqByConv.filter { !$0.key.hasPrefix(prefix) }
+        channelMessageTopicMap = channelMessageTopicMap.filter { !$0.key.hasPrefix(prefix) }
+        pendingChannelDeltas = pendingChannelDeltas.filter { !$0.key.hasPrefix(prefix) }
         serverEpochByProfile.removeValue(forKey: profile.id)
         openTabs.removeAll { $0.serverProfileId == profile.id }
         if activeTab?.serverProfileId == profile.id { activeTab = openTabs.last }
-        // Clean BOTH device credentials AND Cloudflare Access secret + cascade-delete SQLite cache (fixes P1-06)
+        // Clean device credentials, CF secret, origin binding, and cascade-delete SQLite cache (fixes P1-06)
         try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
         try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
+        try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profile.id)")
         try? await database?.deleteServerProfile(id: profile.id)
     }
 
     func launchGatewayAuth(for profile: ServerProfile, url: URL) async {
-        let session = GatewayAuthSession()
-        _ = try? await session.authenticate(url: url)
-        await connectServer(profile)
+        let authSession = GatewayAuthSession()
+        do {
+            let callbackURL = try await authSession.authenticate(url: url)
+            // Extract any token/cookie returned via callback query parameters and persist into this server's cookie jar (fixes P1-08)
+            if let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+               let items = components.queryItems {
+                let targetHost = profile.endpoints.first(where: { $0.kind == .wan })?.url.host() ?? url.host() ?? ""
+                if let cfCookie = items.first(where: { $0.name == "CF_Authorization" || $0.name == "cf_authorization" })?.value,
+                   !cfCookie.isEmpty, !targetHost.isEmpty {
+                    let cookie = HTTPCookie(properties: [
+                        .domain: targetHost,
+                        .path: "/",
+                        .name: "CF_Authorization",
+                        .value: cfCookie,
+                        .secure: "TRUE"
+                    ])
+                    if let cookie {
+                        sessionFor(profile: profile).configuration.httpCookieStorage?.setCookie(cookie)
+                    }
+                }
+            }
+            await connectServer(profile)
+        } catch {
+            lastActionError = "网关登录未完成：\(error.localizedDescription)"
+        }
+    }
+
+    func trustObservedTLSCertificate(_ prompt: PendingTLSTrustPrompt) async {
+        pendingTLSTrustPrompt = nil
+        guard let idx = profiles.firstIndex(where: { $0.id == prompt.serverProfileId }) else { return }
+        profiles[idx].trustedTLSCertFingerprints[prompt.host.lowercased()] = prompt.fingerprint.lowercased()
+        profiles[idx].updatedAt = Date()
+        trustDelegatesByServer[prompt.serverProfileId]?.updatePinnedFingerprint(prompt.fingerprint, forHost: prompt.host)
+        try? await database?.upsertServerProfile(profiles[idx])
+        await connectServer(profiles[idx])
     }
 
     func reconnectAll() async {
@@ -470,21 +586,25 @@ final class FleetStore {
     }
 
     func connectServer(_ profile: ServerProfile) async {
-        reconnectTasks[profile.id]?.cancel()
-        reconnectTasks.removeValue(forKey: profile.id)
+        // Cancel any OTHER pending reconnect timer (scheduled reconnect removes itself before calling connectServer, so it NEVER cancels itself! fixes P1-02)
+        reconnectTasks.removeValue(forKey: profile.id)?.cancel()
 
         let gen = (connectionGenerations[profile.id] ?? 0) &+ 1
         connectionGenerations[profile.id] = gen
 
+        // Stop any active voice call bound to this server BEFORE replacing WS (fixes P2-04)
+        if voiceCall.activeServerProfileId == profile.id {
+            voiceCall.stop()
+        }
+
         // Cleanly close any existing WS before reconnecting (fixes P1-02)
-        wsTasks[profile.id]?.cancel()
-        wsTasks.removeValue(forKey: profile.id)
+        wsTasks.removeValue(forKey: profile.id)?.cancel()
         if let oldWS = wsClients.removeValue(forKey: profile.id) {
             await oldWS.disconnect()
         }
 
         statuses[profile.id] = .probing
-        let cfSecret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)")
+        let cfSecret = loadBoundCFSecret(for: profile)
         let session = sessionFor(profile: profile)
         let router = EndpointRaceRouter(prober: URLEndpointProber(session: session))
 
@@ -536,19 +656,43 @@ final class FleetStore {
         } catch LoftAPIError.missingCredentials, LoftAPIError.unauthorized {
             statuses[profile.id] = .authRequired
         } catch {
+            guard connectionGenerations[profile.id] == gen else { return }
+            // Check if a self-signed / unpinned TLS certificate was observed so user can explicitly TOFU-trust it (fixes P1-08)
+            if let delegate = trustDelegatesByServer[profile.id] {
+                for ep in profile.endpoints where ep.isHTTPS {
+                    if let host = ep.url.host(),
+                       let observedFP = delegate.lastObservedFingerprint(forHost: host),
+                       profile.trustedTLSCertFingerprints[host.lowercased()] != observedFP.lowercased() {
+                        pendingTLSTrustPrompt = PendingTLSTrustPrompt(
+                            serverProfileId: profile.id,
+                            serverName: profile.name,
+                            host: host,
+                            fingerprint: observedFP
+                        )
+                        statuses[profile.id] = .error("证书尚未受信任（\(host)），请确认指纹")
+                        return
+                    }
+                }
+            }
             statuses[profile.id] = .error(error.localizedDescription)
             scheduleReconnect(profileId: profile.id)
         }
     }
 
-    private func scheduleReconnect(profileId: String) {
-        reconnectTasks[profileId]?.cancel()
+    private func scheduleReconnect(profileId: String, immediate: Bool = false) {
+        reconnectTasks.removeValue(forKey: profileId)?.cancel()
         let attempt = (reconnectAttempts[profileId] ?? 0) + 1
         reconnectAttempts[profileId] = attempt
-        let delaySec = min(15.0, pow(2.0, Double(min(attempt - 1, 4))))
+        let delaySec = immediate ? 0.05 : min(15.0, reconnectBaseDelaySeconds * pow(2.0, Double(min(attempt - 1, 4))))
+        let taskId = UUID()
         reconnectTasks[profileId] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delaySec))
+            if delaySec > 0 {
+                try? await Task.sleep(for: .seconds(delaySec))
+            }
             guard let self, !Task.isCancelled else { return }
+            // Detach self from `reconnectTasks` BEFORE invoking `connectServer` so it NEVER cancels itself! (fixes P1-02)
+            _ = taskId
+            self.reconnectTasks.removeValue(forKey: profileId)
             guard let profile = self.profiles.first(where: { $0.id == profileId }) else { return }
             await self.connectServer(profile)
         }
@@ -591,27 +735,38 @@ final class FleetStore {
 
     // MARK: - Messaging, Unified Outbox (P1-03), Attachments, Engine Switch, Interactions
 
-    func sendDraft(for conv: ConversationSummary) async {
+    @discardableResult
+    func sendDraft(for conv: ConversationSummary) async -> Bool {
         let rawTrimmed = (draftTextByConv[conv.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = stagedUploadsByConv[conv.id] ?? []
-        guard !rawTrimmed.isEmpty || !staged.isEmpty else { return }
+        guard !rawTrimmed.isEmpty || !staged.isEmpty else { return false }
 
         let quotePrefix = quoteByConv[conv.id].map { "> \($0.text.prefix(120))\n\n" } ?? ""
         let trimmed = quotePrefix + rawTrimmed
 
-        draftTextByConv[conv.id] = ""
-        quoteByConv.removeValue(forKey: conv.id)
-        stagedUploadsByConv[conv.id] = []
-
-        // Always persist into the unified idempotent outbox FIRST (including attachments!) (fixes P1-03)
+        // Always persist into the unified idempotent outbox FIRST; NEVER clear draft if DB fails (fixes P1-03)
+        guard let db = database else {
+            lastActionError = "本地发送队列未就绪，草稿已保留"
+            return false
+        }
         let entry = OutboxEntry(
             kind: .conv,
             serverProfileId: conv.serverProfileId,
             convKey: conv.key,
             text: trimmed,
-            uploadIds: staged.map(\.id)
+            uploadIds: staged.map(\.id),
+            localFilePaths: staged.compactMap(\.localPath)
         )
-        try? await database?.enqueueOutbox(entry)
+        do {
+            try await db.enqueueOutbox(entry)
+        } catch {
+            lastActionError = "消息入队失败，草稿已保留：\(error.localizedDescription)"
+            return false
+        }
+
+        draftTextByConv[conv.id] = ""
+        quoteByConv.removeValue(forKey: conv.id)
+        stagedUploadsByConv[conv.id] = []
         await reloadOutbox()
 
         let optimistic = ChatMessage(
@@ -626,17 +781,25 @@ final class FleetStore {
         messagesByConv[conv.id, default: []].append(optimistic)
 
         await flushOutbox(forServerProfileId: conv.serverProfileId)
+        return true
     }
 
     func sendOpenUIAssistantPrompt(serverProfileId: String, convKey: String, prompt: String, payload: [String: String]) async {
         let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
         let text = (prompt + extra).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        // Sends directly to the bound conversation without touching the user's composer draft (fixes P1-07)
+        guard let db = database else {
+            lastActionError = "本地发送队列未就绪"
+            return
+        }
         let entry = OutboxEntry(kind: .conv, serverProfileId: serverProfileId, convKey: convKey, text: text)
-        try? await database?.enqueueOutbox(entry)
-        await reloadOutbox()
-        await flushOutbox(forServerProfileId: serverProfileId)
+        do {
+            try await db.enqueueOutbox(entry)
+            await reloadOutbox()
+            await flushOutbox(forServerProfileId: serverProfileId)
+        } catch {
+            lastActionError = "交互提交失败：\(error.localizedDescription)"
+        }
     }
 
     func stageFileURLs(_ urls: [URL], for conv: ConversationSummary) async {
@@ -645,6 +808,7 @@ final class FleetStore {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? Data(contentsOf: url) else { continue }
+            let localCopy = Self.persistStagingCopy(data: data, filename: url.lastPathComponent)
             do {
                 let uploaded = try await api.uploadConversationAttachment(
                     convKey: conv.key,
@@ -652,15 +816,20 @@ final class FleetStore {
                     filename: url.lastPathComponent
                 )
                 stagedUploadsByConv[conv.id, default: []].append(
-                    StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size)
+                    StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy)
                 )
             } catch {
+                // Even if offline right now, keep local staged copy so it can upload on reconnect if user sends
                 lastActionError = "附件上传失败：\(error.localizedDescription)"
             }
         }
     }
 
     func removeStagedUpload(id: String, for conv: ConversationSummary) {
+        if let removed = stagedUploadsByConv[conv.id]?.first(where: { $0.id == id }),
+           let path = removed.localPath {
+            try? FileManager.default.removeItem(atPath: path)
+        }
         stagedUploadsByConv[conv.id]?.removeAll { $0.id == id }
     }
 
@@ -674,6 +843,7 @@ final class FleetStore {
             return false
         }
         let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+        let localCopy = Self.persistStagingCopy(data: png, filename: filename)
         do {
             let uploaded = try await api.uploadConversationAttachment(
                 convKey: conv.key,
@@ -682,7 +852,7 @@ final class FleetStore {
                 mimeType: "image/png"
             )
             stagedUploadsByConv[conv.id, default: []].append(
-                StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size)
+                StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy)
             )
             return true
         } catch {
@@ -782,13 +952,31 @@ final class FleetStore {
 
     func stopConversation(_ conv: ConversationSummary) async {
         guard let api = apiClients[conv.serverProfileId] else { return }
+        // Resolve authoritative current `expectedTurnId` from WS or `/history?limit=1` (fixes P2-02)
+        let turnId: String?
+        if let cached = activeTurnIdByConv[conv.id], !cached.isEmpty {
+            turnId = cached
+        } else {
+            turnId = try? await api.fetchConversationTurnId(convKey: conv.key)
+        }
         do {
-            try await api.performConversationAction(convKey: conv.key, action: "stop")
+            try await api.performConversationAction(convKey: conv.key, action: "stop", expectedTurnId: turnId)
+            activeTurnIdByConv.removeValue(forKey: conv.id)
+        } catch LoftAPIError.conflict {
+            // Turn changed just before stop: refresh live turnId once and retry
+            do {
+                let freshTurnId = try await api.fetchConversationTurnId(convKey: conv.key)
+                try await api.performConversationAction(convKey: conv.key, action: "stop", expectedTurnId: freshTurnId)
+                activeTurnIdByConv.removeValue(forKey: conv.id)
+            } catch {
+                lastActionError = "停止执行失败：\(error.localizedDescription)"
+            }
         } catch {
             lastActionError = "停止执行失败：\(error.localizedDescription)"
         }
     }
 
+    @discardableResult
     func sendChannelMessage(
         serverProfileId: String,
         channelId: String,
@@ -797,9 +985,13 @@ final class FleetStore {
         targetBotIds: [String],
         replyToId: String? = nil,
         quoteText: String? = nil
-    ) async {
+    ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
+        guard let db = database else {
+            lastActionError = "本地发送队列未就绪，草稿已保留"
+            return false
+        }
         let entry = OutboxEntry(
             clientMsgId: "chmsg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())",
             kind: .channel,
@@ -811,9 +1003,36 @@ final class FleetStore {
             replyToId: replyToId,
             quoteText: quoteText
         )
-        try? await database?.enqueueOutbox(entry)
+        do {
+            try await db.enqueueOutbox(entry)
+        } catch {
+            lastActionError = "群组消息入队失败，草稿已保留：\(error.localizedDescription)"
+            return false
+        }
         await reloadOutbox()
         await flushOutbox(forServerProfileId: serverProfileId)
+        return true
+    }
+
+    func confirmResendExpiredOutbox(_ entry: OutboxEntry) async {
+        guard let db = database else { return }
+        let newId = (entry.kind == .channel ? "chmsg_" : "msg_") + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        do {
+            try await db.rearmExpiredOutbox(oldClientMsgId: entry.clientMsgId, newClientMsgId: newId)
+            await reloadOutbox()
+            await flushOutbox(forServerProfileId: entry.serverProfileId)
+        } catch {
+            lastActionError = "重发失败：\(error.localizedDescription)"
+        }
+    }
+
+    func discardOutboxEntry(_ entry: OutboxEntry) async {
+        guard let db = database else { return }
+        for path in entry.localFilePaths {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        try? await db.removeOutbox(clientMsgId: entry.clientMsgId)
+        await reloadOutbox()
     }
 
     func stopChannel(serverProfileId: String, channelId: String) async {
@@ -1179,6 +1398,8 @@ final class FleetStore {
                             try? await ws.subscribe(convKey: key, since: since)
                         case .channel(_, let chId):
                             try? await ws.subscribeChannel(channelId: chId)
+                            let activeTopic = self.channelTopicIdByKey["\(profileId)::ch::\(chId)"]
+                            await self.syncChannelDelta(serverProfileId: profileId, channelId: chId, topicId: activeTopic)
                         }
                     }
                     await self.flushOutbox(forServerProfileId: profileId)
@@ -1189,11 +1410,20 @@ final class FleetStore {
                         self.voiceCall.stop()
                     }
                     if revoked {
-                        if let api = self.apiClients[profileId],
-                           let failedToken,
-                           (try? await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)) != nil,
-                           let profile = self.profiles.first(where: { $0.id == profileId }) {
-                            await self.connectServer(profile)
+                        if let api = self.apiClients[profileId], let failedToken {
+                            do {
+                                _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
+                                // Refresh / rotation succeeded! Reconnect in an INDEPENDENT task so we NEVER cancel our own listener task (fixes P1-02)
+                                self.reconnectAttempts[profileId] = 0
+                                self.scheduleReconnect(profileId: profileId, immediate: true)
+                            } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                                await api.clearStoredCredentials()
+                                self.statuses[profileId] = .authRequired
+                            } catch {
+                                // Transient network error during refresh: keep credentials and backoff reconnect!
+                                self.statuses[profileId] = .error(error.localizedDescription)
+                                self.scheduleReconnect(profileId: profileId)
+                            }
                         } else {
                             await self.apiClients[profileId]?.clearStoredCredentials()
                             self.statuses[profileId] = .authRequired
@@ -1266,6 +1496,14 @@ final class FleetStore {
                         if let effort { self.conversations[idx].effort = effort }
                     }
 
+                case .turnUpdated(let convKey, let turnId):
+                    let fullId = "\(profileId)::\(convKey)"
+                    if let turnId, !turnId.isEmpty {
+                        self.activeTurnIdByConv[fullId] = turnId
+                    } else {
+                        self.activeTurnIdByConv.removeValue(forKey: fullId)
+                    }
+
                 case .hubSeq(let convKey, let seq):
                     let fullId = "\(profileId)::\(convKey)"
                     if seq > (self.lastHubSeqByConv[fullId] ?? 0) {
@@ -1305,27 +1543,42 @@ final class FleetStore {
                     self.pendingInteractionsByServer[profileId] = list.filter { $0.settled == nil }
 
                 case .channelMessage(let channelId, let msg):
-                    self.channelMessageTopicMap["\(profileId)::\(channelId)::\(msg.id)"] = msg.topicId
+                    let msgKey = "\(profileId)::\(channelId)::\(msg.id)"
+                    self.channelMessageTopicMap[msgKey] = msg.topicId
+                    let buffered = self.pendingChannelDeltas.removeValue(forKey: msgKey)
                     let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: msg.topicId)
                     var list = self.channelMessagesById[bucket] ?? []
-                    if let idx = list.firstIndex(where: { $0.id == msg.id }) {
-                        list[idx] = msg
+                    var mergedMsg = msg
+                    if let buffered, mergedMsg.text.isEmpty && !buffered.text.isEmpty {
+                        mergedMsg.text = buffered.text
+                    }
+                    if let buffered, mergedMsg.steps.isEmpty && !buffered.steps.isEmpty {
+                        mergedMsg.steps = buffered.steps
+                    }
+                    if let idx = list.firstIndex(where: { $0.id == mergedMsg.id }) {
+                        list[idx] = mergedMsg
                     } else {
-                        list.append(msg)
+                        list.append(mergedMsg)
                         list.sort { $0.seq < $1.seq }
                     }
                     self.channelMessagesById[bucket] = list
 
-                case .channelDelta(let channelId, let messageId, let botId, let delta):
-                    // Bind delta strictly to the message's ORIGINAL topic (fixes P1-05)
+                case .channelDelta(let channelId, let messageId, let botId, let delta, let frameTopicId):
+                    // Strict topic binding: NEVER guess current topic for unmapped messages! (fixes P1-05)
                     let msgKey = "\(profileId)::\(channelId)::\(messageId)"
                     let boundTopic: String?
-                    if let mapped = self.channelMessageTopicMap[msgKey] {
-                        boundTopic = mapped
+                    if let frameTopicId {
+                        let normalized = frameTopicId == "main" ? nil : frameTopicId
+                        self.channelMessageTopicMap[msgKey] = normalized
+                        boundTopic = normalized
+                    } else if self.channelMessageTopicMap.keys.contains(msgKey) {
+                        boundTopic = self.channelMessageTopicMap[msgKey] ?? nil
                     } else {
-                        let current = self.channelTopicIdByKey["\(profileId)::ch::\(channelId)"]
-                        self.channelMessageTopicMap[msgKey] = current
-                        boundTopic = current
+                        // Unknown topic: buffer safely until authoritative ch-msg or sync resolves its topic
+                        var pending = self.pendingChannelDeltas[msgKey] ?? (botId: botId, text: "", steps: [])
+                        pending.text += delta
+                        self.pendingChannelDeltas[msgKey] = pending
+                        break
                     }
                     let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: boundTopic)
                     var list = self.channelMessagesById[bucket] ?? []
@@ -1351,9 +1604,21 @@ final class FleetStore {
                     }
                     self.channelMessagesById[bucket] = list
 
-                case .channelStep(let channelId, let messageId, _, let kind, let text):
+                case .channelStep(let channelId, let messageId, let botId, let kind, let text, let frameTopicId):
                     let msgKey = "\(profileId)::\(channelId)::\(messageId)"
-                    let boundTopic = self.channelMessageTopicMap[msgKey] ?? self.channelTopicIdByKey["\(profileId)::ch::\(channelId)"]
+                    let boundTopic: String?
+                    if let frameTopicId {
+                        let normalized = frameTopicId == "main" ? nil : frameTopicId
+                        self.channelMessageTopicMap[msgKey] = normalized
+                        boundTopic = normalized
+                    } else if self.channelMessageTopicMap.keys.contains(msgKey) {
+                        boundTopic = self.channelMessageTopicMap[msgKey] ?? nil
+                    } else {
+                        var pending = self.pendingChannelDeltas[msgKey] ?? (botId: botId, text: "", steps: [])
+                        pending.steps.append(ChannelMessageStep(kind: kind, text: text))
+                        self.pendingChannelDeltas[msgKey] = pending
+                        break
+                    }
                     let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: boundTopic)
                     if var list = self.channelMessagesById[bucket],
                        let idx = list.firstIndex(where: { $0.id == messageId }) {
@@ -1402,14 +1667,14 @@ final class FleetStore {
         pendingInteractionsByServer[profileId] = existing
     }
 
-    /// Paginates through ALL available `hasMore` delta pages (fixes P1-04).
-    private func syncConversationDelta(serverProfileId: String, convKey: String) async {
+    /// Paginates through ALL available `hasMore` delta pages without truncating (guarded by strict cursor progress, fixes P1-04).
+    func syncConversationDelta(serverProfileId: String, convKey: String) async {
         guard let api = apiClients[serverProfileId] else { return }
         var afterSeq = (try? await database?.syncedSeq(serverProfileId: serverProfileId, convKey: convKey)) ?? 0
         var anyUpdated = false
 
-        for _ in 0..<50 {
-            guard let delta = try? await api.fetchSyncDelta(convKey: convKey, afterSeq: afterSeq, limit: 100) else {
+        while true {
+            guard let delta = try? await api.fetchSyncDelta(convKey: convKey, afterSeq: afterSeq, limit: 200) else {
                 break
             }
             let mapped = delta.messages.map { dto in
@@ -1427,12 +1692,13 @@ final class FleetStore {
                     ts: dto.ts
                 )
             }
+            let previousSeq = afterSeq
             if !mapped.isEmpty {
                 let maxSeq = (try? await database?.upsertMessages(mapped, serverProfileId: serverProfileId)) ?? afterSeq
                 afterSeq = max(afterSeq, maxSeq)
                 anyUpdated = true
             }
-            if !delta.hasMore || mapped.isEmpty {
+            if !delta.hasMore || mapped.isEmpty || afterSeq <= previousSeq {
                 break
             }
         }
@@ -1445,7 +1711,7 @@ final class FleetStore {
     }
 
     /// Paginates through ALL available `hasMore` channel delta pages with explicit topic isolation (fixes P1-04 & P1-05).
-    private func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil) async {
+    func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil) async {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
         var afterSeq = channelMessagesById[bucket]?.last?.seq ?? 0
@@ -1461,10 +1727,11 @@ final class FleetStore {
         }
 
         var list = channelMessagesById[bucket] ?? []
-        for _ in 0..<50 {
-            guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId, limit: 100) else {
+        while true {
+            guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId, limit: 200) else {
                 break
             }
+            let previousSeq = afterSeq
             for msg in delta.messages {
                 channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(msg.id)"] = msg.topicId
                 if let idx = list.firstIndex(where: { $0.id == msg.id }) {
@@ -1474,7 +1741,7 @@ final class FleetStore {
                 }
                 afterSeq = max(afterSeq, msg.seq)
             }
-            if !delta.hasMore || delta.messages.isEmpty {
+            if !delta.hasMore || delta.messages.isEmpty || afterSeq <= previousSeq {
                 break
             }
         }
@@ -1482,7 +1749,7 @@ final class FleetStore {
         channelMessagesById[bucket] = list
     }
 
-    private func flushOutbox(forServerProfileId profileId: String) async {
+    func flushOutbox(forServerProfileId profileId: String) async {
         guard let db = database else { return }
         guard let entries = try? await db.pendingOutbox(serverProfileId: profileId), !entries.isEmpty else { return }
         for entry in entries {
@@ -1491,37 +1758,76 @@ final class FleetStore {
                 try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: "已超过 24 小时幂等期，请手动确认是否重发")
                 continue
             }
+            var effectiveUploadIds = entry.uploadIds
             do {
-                switch entry.kind {
-                case .conv:
-                    guard let ws = wsClients[profileId] else { continue }
-                    try await ws.sendMessage(
-                        convKey: entry.convKey,
-                        text: entry.text,
-                        clientMsgId: entry.clientMsgId,
-                        uploads: entry.uploadIds
-                    )
-                case .channel:
-                    guard let api = apiClients[profileId] else { continue }
-                    try await api.sendChannelMessage(
-                        channelId: entry.convKey,
-                        text: entry.text,
-                        clientMsgId: entry.clientMsgId,
-                        topicId: entry.topicId,
-                        targetBotIds: entry.targetBotIds,
-                        uploads: entry.uploadIds,
-                        replyToId: entry.replyToId,
-                        quoteText: entry.quoteText
-                    )
+                try await deliverOutboxEntry(entry, profileId: profileId, uploadIds: effectiveUploadIds)
+                for path in entry.localFilePaths {
+                    try? FileManager.default.removeItem(atPath: path)
                 }
                 try await db.removeOutbox(clientMsgId: entry.clientMsgId)
             } catch {
+                // If upload token expired (> 1h or server restarted) and we kept local copies, re-upload & retry once (fixes P1-03)
+                if !entry.localFilePaths.isEmpty, let api = apiClients[profileId] {
+                    var reuploaded: [String] = []
+                    var allOk = true
+                    for path in entry.localFilePaths {
+                        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                            allOk = false
+                            break
+                        }
+                        let filename = URL(fileURLWithPath: path).lastPathComponent
+                        do {
+                            let res = entry.kind == .conv
+                                ? try await api.uploadConversationAttachment(convKey: entry.convKey, data: data, filename: filename)
+                                : try await api.uploadChannelAttachment(channelId: entry.convKey, data: data, filename: filename)
+                            reuploaded.append(res.id)
+                        } catch {
+                            allOk = false
+                            break
+                        }
+                    }
+                    if allOk && !reuploaded.isEmpty {
+                        effectiveUploadIds = reuploaded
+                        try? await db.updateOutboxUploadIds(clientMsgId: entry.clientMsgId, uploadIds: reuploaded)
+                        if (try? await deliverOutboxEntry(entry, profileId: profileId, uploadIds: effectiveUploadIds)) != nil {
+                            for path in entry.localFilePaths {
+                                try? FileManager.default.removeItem(atPath: path)
+                            }
+                            try? await db.removeOutbox(clientMsgId: entry.clientMsgId)
+                            continue
+                        }
+                    }
+                }
                 try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: error.localizedDescription)
-                // Continue flushing other independent entries rather than head-of-line blocking everything
                 continue
             }
         }
         await reloadOutbox()
+    }
+
+    private func deliverOutboxEntry(_ entry: OutboxEntry, profileId: String, uploadIds: [String]) async throws {
+        switch entry.kind {
+        case .conv:
+            guard let ws = wsClients[profileId] else { throw LoftWSError.notConnected }
+            try await ws.sendMessage(
+                convKey: entry.convKey,
+                text: entry.text,
+                clientMsgId: entry.clientMsgId,
+                uploads: uploadIds
+            )
+        case .channel:
+            guard let api = apiClients[profileId] else { throw LoftWSError.notConnected }
+            try await api.sendChannelMessage(
+                channelId: entry.convKey,
+                text: entry.text,
+                clientMsgId: entry.clientMsgId,
+                topicId: entry.topicId,
+                targetBotIds: entry.targetBotIds,
+                uploads: uploadIds,
+                replyToId: entry.replyToId,
+                quoteText: entry.quoteText
+            )
+        }
     }
 
     private func reloadOutbox() async {
@@ -1536,15 +1842,35 @@ final class FleetStore {
         outboxByConv = grouped
     }
 
-    /// Reuses a single URLSession per server profile (invalidated on removeServer) to prevent session leaks.
+    /// Reuses a single URLSession & TOFUTrustDelegate per server profile (invalidated on removeServer).
     private func sessionFor(profile: ServerProfile) -> URLSession {
         if let existing = sessionsByServer[profile.id] {
             return existing
         }
         let delegate = TOFUTrustDelegate(pinnedHostFingerprints: profile.trustedTLSCertFingerprints)
+        trustDelegatesByServer[profile.id] = delegate
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         sessionsByServer[profile.id] = session
         return session
+    }
+
+    private static func persistStagingCopy(data: Data, filename: String) -> String? {
+        guard let base = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) else { return nil }
+        let dir = base.appendingPathComponent("AgentLoftMac/staging", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeName = "\(UUID().uuidString)-\(filename.replacingOccurrences(of: "/", with: "_"))"
+        let dest = dir.appendingPathComponent(safeName)
+        do {
+            try data.write(to: dest, options: .atomic)
+            return dest.path
+        } catch {
+            return nil
+        }
     }
 
     private static func defaultDatabaseURL() throws -> URL {

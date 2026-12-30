@@ -55,6 +55,8 @@ struct WorkspaceInspectorView: View {
         }
         .task(id: "\(fleet.activeConversation?.id ?? "")-\(selectedTab.rawValue)") {
             currentDir = ""
+            treeEntries = []
+            gitStatus = nil
             errorMessage = nil
             await refreshActivePane()
         }
@@ -167,28 +169,32 @@ struct WorkspaceInspectorView: View {
 
                 Divider()
 
-                let stagedFiles = gitStatus?.stagedFiles ?? []
-                let unstagedFiles = gitStatus?.unstagedFiles ?? []
-                if stagedFiles.isEmpty && unstagedFiles.isEmpty {
-                    ContentUnavailableView("工作区干净", systemImage: "checkmark.circle")
+                if let status = gitStatus, !status.isGitRepo {
+                    ContentUnavailableView("此目录不是 Git 仓库", systemImage: "folder.badge.questionmark")
                 } else {
-                    List {
-                        if !stagedFiles.isEmpty {
-                            Section("已暂存 (\(stagedFiles.count))") {
-                                ForEach(stagedFiles) { file in
-                                    gitFileRow(conv: conv, file: file, staged: true)
+                    let stagedFiles = gitStatus?.stagedFiles ?? []
+                    let unstagedFiles = gitStatus?.unstagedFiles ?? []
+                    if stagedFiles.isEmpty && unstagedFiles.isEmpty {
+                        ContentUnavailableView("工作区干净", systemImage: "checkmark.circle")
+                    } else {
+                        List {
+                            if !stagedFiles.isEmpty {
+                                Section("已暂存 (\(stagedFiles.count))") {
+                                    ForEach(stagedFiles) { file in
+                                        gitFileRow(conv: conv, file: file, staged: true)
+                                    }
+                                }
+                            }
+                            if !unstagedFiles.isEmpty {
+                                Section("未暂存 (\(unstagedFiles.count))") {
+                                    ForEach(unstagedFiles) { file in
+                                        gitFileRow(conv: conv, file: file, staged: false)
+                                    }
                                 }
                             }
                         }
-                        if !unstagedFiles.isEmpty {
-                            Section("未暂存 (\(unstagedFiles.count))") {
-                                ForEach(unstagedFiles) { file in
-                                    gitFileRow(conv: conv, file: file, staged: false)
-                                }
-                            }
-                        }
+                        .listStyle(.inset)
                     }
-                    .listStyle(.inset)
                 }
             }
         } else {
