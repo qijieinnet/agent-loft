@@ -131,6 +131,20 @@ func serverEndpointDecodesWithoutId() throws {
     #expect(endpoints[1].effectivePriority == EndpointKind.wan.defaultPriority)
 }
 
+@Test("InteractionRecord classifies batchable vs high-risk approvals accurately")
+func interactionBatchabilityClassification() throws {
+    let normalJSON = """
+    {"id":"req_1","convKey":"web:c1","createdAt":1000,"spec":{"kind":"approval","title":"Run npm test","detail":"`npm test`"}}
+    """
+    let highRiskJSON = """
+    {"id":"req_2","convKey":"web:c1","createdAt":1001,"spec":{"kind":"approval","title":"Payment","detail":"Transfer","highRisk":true}}
+    """
+    let normal = try JSONDecoder().decode(InteractionRecord.self, from: Data(normalJSON.utf8))
+    let highRisk = try JSONDecoder().decode(InteractionRecord.self, from: Data(highRiskJSON.utf8))
+    #expect(normal.isBatchableApproval == true)
+    #expect(highRisk.isBatchableApproval == false)
+}
+
 @Test("Live M0 backend <-> LoftKit end-to-end handshake (when LOFT_LIVE_TEST_URL is set)")
 func liveM0IntegrationIfConfigured() async throws {
     let env = ProcessInfo.processInfo.environment

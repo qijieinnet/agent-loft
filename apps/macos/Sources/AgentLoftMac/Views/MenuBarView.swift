@@ -12,7 +12,15 @@ struct MenuBarView: View {
                 Label("Agent Loft", systemImage: "sparkles")
                     .font(.headline)
                 Spacer()
-                Text("\(fleet.connectedCount)/\(fleet.profiles.count) 在线")
+                if fleet.totalPendingApprovals > 0 {
+                    Text("\(fleet.totalPendingApprovals) 待审批")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.orange.opacity(0.2)))
+                        .foregroundStyle(.orange)
+                }
+                Text("\(fleet.connectedCount)/\(fleet.profiles.count)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -20,21 +28,45 @@ struct MenuBarView: View {
             Divider()
 
             ForEach(fleet.profiles) { profile in
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(fleet.statuses[profile.id]?.isConnected == true ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text("\(profile.icon) \(profile.name)")
-                        .font(.callout)
-                    Spacer()
-                    if let resolved = fleet.resolvedEndpoints[profile.id] {
-                        Text("\(resolved.endpoint.kind.displayLabel) · \(resolved.latencyMs)ms")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(statusLabel(fleet.statuses[profile.id]))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(fleet.statuses[profile.id]?.isConnected == true ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text("\(profile.icon) \(profile.name)")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        if let resolved = fleet.resolvedEndpoints[profile.id] {
+                            Text("\(resolved.endpoint.kind.displayLabel) · \(resolved.latencyMs)ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(statusLabel(fleet.statuses[profile.id]))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let quotas = fleet.quotasByServer[profile.id], !quotas.isEmpty {
+                        ForEach(quotas) { quota in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(quota.label).font(.caption2.weight(.medium))
+                                    Spacer()
+                                    if let summary = quota.summary {
+                                        Text(summary).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let windows = quota.windows {
+                                    ForEach(windows.prefix(2)) { win in
+                                        ProgressView(value: win.displayPercentUsed, total: 100)
+                                            .progressViewStyle(.linear)
+                                            .tint(win.displayPercentUsed > 85 ? .red : .accentColor)
+                                    }
+                                }
+                            }
+                            .padding(.leading, 14)
+                        }
                     }
                 }
             }
@@ -44,6 +76,7 @@ struct MenuBarView: View {
             HStack {
                 Button("打开主窗口") {
                     NSApp.activate(ignoringOtherApps: true)
+                    NotificationManager.shared.clearAllDelivered()
                     if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
                         win.makeKeyAndOrderFront(nil)
                     } else {
@@ -51,8 +84,11 @@ struct MenuBarView: View {
                     }
                 }
                 Spacer()
-                Button("重连") {
-                    Task { await fleet.reconnectAll() }
+                Button("刷新") {
+                    Task {
+                        await fleet.reconnectAll()
+                        await fleet.refreshAllQuotas()
+                    }
                 }
                 Button("退出") {
                     NSApp.terminate(nil)
@@ -61,7 +97,10 @@ struct MenuBarView: View {
             .buttonStyle(.borderless)
         }
         .padding(12)
-        .frame(width: 280)
+        .frame(width: 300)
+        .task {
+            await fleet.refreshAllQuotas()
+        }
     }
 
     private func statusLabel(_ status: ServerConnectionStatus?) -> String {
@@ -104,16 +143,59 @@ struct SettingsView: View {
             }
             .tabItem { Label("服务器", systemImage: "server.rack") }
 
+            List {
+                ForEach(fleet.profiles) { profile in
+                    Section("\(profile.icon) \(profile.name)") {
+                        let devices = fleet.devicesByServer[profile.id] ?? []
+                        if devices.isEmpty {
+                            Button("加载已登录设备") {
+                                Task { await fleet.refreshDevices(for: profile.id) }
+                            }
+                            .buttonStyle(.borderless)
+                        } else {
+                            ForEach(devices) { dev in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(dev.deviceName).fontWeight(.medium)
+                                            if dev.current == true {
+                                                Text("当前设备")
+                                                    .font(.caption2)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Capsule().fill(Color.green.opacity(0.18)))
+                                                    .foregroundStyle(.green)
+                                            }
+                                        }
+                                        Text("\(dev.platform) · \(dev.ip ?? "")")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if dev.current != true {
+                                        Button("下线") {
+                                            Task { await fleet.revokeDevice(profileId: profile.id, deviceId: dev.id) }
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .tabItem { Label("设备", systemImage: "laptopcomputer") }
+
             VStack(spacing: 8) {
-                Label("纯原生 macOS 14+ 客户端", systemImage: "macwindow")
+                Label("纯原生 macOS 14+ 客户端（Universal）", systemImage: "macwindow")
                     .font(.headline)
-                Text("零浏览器内核 · 原生 URLSession / NWPathMonitor / SQLite3")
+                Text("零浏览器内核 · Apple Silicon + Intel 通用 · 原生 URLSession / NWPathMonitor / SQLite3")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .tabItem { Label("关于", systemImage: "info.circle") }
         }
-        .frame(width: 520, height: 340)
+        .frame(width: 540, height: 360)
     }
 }

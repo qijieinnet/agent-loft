@@ -3,9 +3,21 @@ import Foundation
 public enum LoftWSEvent: Sendable {
     case connected(epoch: String, seq: Int64, version: String?)
     case disconnected(reason: String, authRevoked: Bool)
-    case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool)
+    case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool, pending: [InteractionRecord])
     case streamDelta(convKey: String, text: String)
-    case conversationUpdated(convKey: String, title: String?, busy: Bool?)
+    case streamStep(convKey: String, kind: String, text: String)
+    case streamStatus(convKey: String, text: String)
+    case streamResult(convKey: String, text: String, footer: String?)
+    case streamError(convKey: String, message: String)
+    case streamUser(convKey: String, text: String)
+    case conversationUpdated(convKey: String, title: String?, busy: Bool?, agent: String?, model: String?, effort: String?)
+    case interactionUpdated(InteractionRecord)
+    case channelMessage(channelId: String, message: ChannelMessage)
+    case channelDelta(channelId: String, messageId: String, botId: String, delta: String)
+    case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String)
+    case channelsChanged(channelId: String?)
+    case botsChanged(botId: String?)
+    case notice(title: String, body: String, convKey: String)
     case rawFrame(type: String, payload: Data)
 }
 
@@ -24,7 +36,7 @@ public enum LoftWSError: Error, LocalizedError {
 }
 
 /// Native URLSessionWebSocketTask client with Bearer auth, fast ping liveness,
-/// idempotent `clientMsgId` send, and NWPathMonitor-driven fast reconnect.
+/// idempotent `clientMsgId` send, group channels, and batch approval / question interactions.
 public actor LoftWebSocketClient {
     private let apiClient: LoftAPIClient
     private let session: URLSession
@@ -92,14 +104,70 @@ public actor LoftWebSocketClient {
         try await sendRequest(frame)
     }
 
-    public func sendMessage(convKey: String, text: String, clientMsgId: String) async throws {
-        let frame: [String: Any] = [
+    public func unsubscribe(convKey: String) async {
+        await sendRaw(["t": "unsub", "key": convKey])
+    }
+
+    public func subscribeChannel(channelId: String) async throws {
+        try await sendRequest(["t": "ch-sub", "channelId": channelId])
+    }
+
+    public func unsubscribeChannel(channelId: String) async {
+        await sendRaw(["t": "ch-unsub", "channelId": channelId])
+    }
+
+    public func sendMessage(convKey: String, text: String, clientMsgId: String, uploads: [String] = []) async throws {
+        var frame: [String: Any] = [
             "t": "send",
             "key": convKey,
             "text": text,
             "clientMsgId": clientMsgId
         ]
+        if !uploads.isEmpty {
+            frame["uploads"] = uploads
+        }
         try await sendRequest(frame)
+    }
+
+    public func decideInteraction(id: String, decision: String) async throws {
+        try await sendRequest([
+            "t": "ix",
+            "op": "decide",
+            "id": id,
+            "decision": decision
+        ])
+    }
+
+    public func decideBatchInteractions(ids: [String], decision: String) async throws {
+        try await sendRequest([
+            "t": "ix",
+            "op": "decide-batch",
+            "ids": ids,
+            "decision": decision
+        ])
+    }
+
+    public func selectQuestionOption(id: String, questionIndex: Int, optionIndex: Int, selected: Bool) async throws {
+        try await sendRequest([
+            "t": "ix",
+            "op": "select",
+            "id": id,
+            "q": questionIndex,
+            "o": optionIndex,
+            "v": selected
+        ])
+    }
+
+    public func submitQuestion(id: String) async throws {
+        try await sendRequest(["t": "ix", "op": "submit", "id": id])
+    }
+
+    public func skipQuestion(id: String) async throws {
+        try await sendRequest(["t": "ix", "op": "skip", "id": id])
+    }
+
+    public func answerQuestionText(id: String, text: String) async throws {
+        try await sendRequest(["t": "ix", "op": "text", "id": id, "text": text])
     }
 
     public func sendPresence(visible: Bool, foreground: Bool, viewingKey: String) async {
@@ -196,6 +264,8 @@ public actor LoftWebSocketClient {
             return
         }
 
+        let decoder = JSONDecoder()
+
         switch type {
         case "hello":
             let epoch = object["epoch"] as? String ?? ""
@@ -222,16 +292,45 @@ public actor LoftWebSocketClient {
             let latestConvSeq = (object["latestConvSeq"] as? NSNumber)?.int64Value
             let seq = (object["seq"] as? NSNumber)?.int64Value ?? 0
             let busy = object["busy"] as? Bool ?? false
-            continuation?.yield(.replay(convKey: convKey, reset: reset, latestConvSeq: latestConvSeq, seq: seq, busy: busy))
+            var pendingList: [InteractionRecord] = []
+            if let pendingRaw = object["pending"],
+               let pData = try? JSONSerialization.data(withJSONObject: pendingRaw),
+               let decoded = try? decoder.decode([InteractionRecord].self, from: pData) {
+                pendingList = decoded
+            }
+            continuation?.yield(.replay(convKey: convKey, reset: reset, latestConvSeq: latestConvSeq, seq: seq, busy: busy, pending: pendingList))
 
         case "ev":
-            if let convKey = object["key"] as? String,
-               let ev = object["ev"] as? [String: Any],
-               let evType = ev["type"] as? String,
-               evType == "delta",
-               let delta = ev["text"] as? String {
-                continuation?.yield(.streamDelta(convKey: convKey, text: delta))
-            } else {
+            guard let convKey = object["key"] as? String,
+                  let ev = object["ev"] as? [String: Any],
+                  let evType = ev["type"] as? String else {
+                continuation?.yield(.rawFrame(type: type, payload: data))
+                return
+            }
+            switch evType {
+            case "delta":
+                if let delta = ev["text"] as? String {
+                    continuation?.yield(.streamDelta(convKey: convKey, text: delta))
+                }
+            case "step":
+                let kind = ev["kind"] as? String ?? "tool"
+                let text = ev["text"] as? String ?? ""
+                continuation?.yield(.streamStep(convKey: convKey, kind: kind, text: text))
+            case "status":
+                let text = ev["text"] as? String ?? ""
+                continuation?.yield(.streamStatus(convKey: convKey, text: text))
+            case "result":
+                let text = ev["text"] as? String ?? ""
+                let footer = ev["footer"] as? String
+                continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer))
+            case "error":
+                let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
+                continuation?.yield(.streamError(convKey: convKey, message: msg))
+            case "user":
+                if let text = ev["text"] as? String {
+                    continuation?.yield(.streamUser(convKey: convKey, text: text))
+                }
+            default:
                 continuation?.yield(.rawFrame(type: type, payload: data))
             }
 
@@ -241,8 +340,56 @@ public actor LoftWebSocketClient {
                 continuation?.yield(.conversationUpdated(
                     convKey: key,
                     title: info["title"] as? String,
-                    busy: info["busy"] as? Bool
+                    busy: info["busy"] as? Bool,
+                    agent: info["agent"] as? String,
+                    model: (info["runtimeModel"] as? String) ?? (info["model"] as? String),
+                    effort: (info["runtimeEffort"] as? String) ?? (info["effort"] as? String)
                 ))
+            }
+
+        case "ix":
+            if let ixRaw = object["interaction"],
+               let ixData = try? JSONSerialization.data(withJSONObject: ixRaw),
+               let record = try? decoder.decode(InteractionRecord.self, from: ixData) {
+                continuation?.yield(.interactionUpdated(record))
+            }
+
+        case "ch-msg":
+            if let channelId = object["channelId"] as? String,
+               let msgRaw = object["message"],
+               let msgData = try? JSONSerialization.data(withJSONObject: msgRaw),
+               let msg = try? decoder.decode(ChannelMessage.self, from: msgData) {
+                continuation?.yield(.channelMessage(channelId: channelId, message: msg))
+            }
+
+        case "ch-delta":
+            if let channelId = object["channelId"] as? String,
+               let messageId = object["messageId"] as? String,
+               let botId = object["botId"] as? String,
+               let delta = object["delta"] as? String {
+                continuation?.yield(.channelDelta(channelId: channelId, messageId: messageId, botId: botId, delta: delta))
+            }
+
+        case "ch-step":
+            if let channelId = object["channelId"] as? String,
+               let messageId = object["messageId"] as? String,
+               let botId = object["botId"] as? String,
+               let kind = object["kind"] as? String,
+               let text = object["text"] as? String {
+                continuation?.yield(.channelStep(channelId: channelId, messageId: messageId, botId: botId, kind: kind, text: text))
+            }
+
+        case "channels":
+            continuation?.yield(.channelsChanged(channelId: object["channelId"] as? String))
+
+        case "bots":
+            continuation?.yield(.botsChanged(botId: object["botId"] as? String))
+
+        case "notice":
+            if let title = object["title"] as? String,
+               let body = object["body"] as? String {
+                let key = object["key"] as? String ?? ""
+                continuation?.yield(.notice(title: title, body: body, convKey: key))
             }
 
         default:
