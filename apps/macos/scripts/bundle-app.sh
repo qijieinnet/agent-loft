@@ -10,7 +10,8 @@ CONFIG="${1:-release}"
 MAKE_DMG="${2:-}"
 OUT_DIR="$ROOT/dist"
 APP_BUNDLE="$OUT_DIR/Agent Loft.app"
-VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist" 2>/dev/null || echo "0.1.0")
+PLIST_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist" 2>/dev/null || echo "0.1.0")
+VERSION="${APP_VERSION:-$PLIST_VERSION}"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
@@ -30,6 +31,7 @@ if [[ "$CONFIG" == "release" ]] && command -v strip >/dev/null 2>&1; then
   strip -x "$APP_BUNDLE/Contents/MacOS/AgentLoftMac" || true
 fi
 cp "$ROOT/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_BUNDLE/Contents/Info.plist" >/dev/null 2>&1 || true
 
 ICON_SRC="$REPO_ROOT/desktop/build/icon.png"
 if [[ -f "$ICON_SRC" ]] && command -v iconutil >/dev/null 2>&1; then

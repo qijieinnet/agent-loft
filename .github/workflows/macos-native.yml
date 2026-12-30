@@ -36,7 +36,7 @@ jobs:
           if [ -z "$APP_VERSION" ] && [[ "${GITHUB_REF_NAME}" == macos-v* ]]; then
             APP_VERSION="${GITHUB_REF_NAME#macos-v}"
           fi
-          APP_VERSION="${APP_VERSION:-0.1.0-alpha.1}"
+          APP_VERSION="${APP_VERSION:-0.1.0}"
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           APP_VERSION="$APP_VERSION" zsh apps/macos/scripts/bundle-app.sh release --dmg
           cd apps/macos/dist

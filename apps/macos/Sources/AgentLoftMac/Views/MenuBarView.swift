@@ -310,7 +310,7 @@ private struct AboutAndUpdatesTab: View {
     @ViewState private var availableUpdate: ReleaseUpdateInfo? = nil
 
     private var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0-alpha.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
 
     var body: some View {
