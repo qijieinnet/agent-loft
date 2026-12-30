@@ -24,7 +24,7 @@ import { canUseRemote, isAdmin, type User } from "../../core/users.js";
 import { config } from "../../core/config.js";
 import { ByteReader, serveNoAuth, vncLogin } from "../../core/vnc-auth.js";
 import { isDesktopQuality, loadSharp, transcode, type DesktopQuality } from "../../core/vnc-transcode.js";
-import { sessionUser } from "./auth.js";
+import { bearerSession, socketUser } from "./auth.js";
 import { cookies, HttpError, sendJson } from "./http.js";
 import { terminalStatus } from "./terminal.js";
 
@@ -128,7 +128,7 @@ export async function handleDesktopApi(req: IncomingMessage, res: ServerResponse
   }
   if (p === "/api/desktop/stats" && method === "GET") {
     if (!canUseDesktop(user)) throw new HttpError(403, "你没有使用远程桌面的权限");
-    const token = cookies(req)[SESSION_COOKIE];
+    const token = bearerSession(req)?.token ?? cookies(req)[SESSION_COOKIE];
     let matched: DesktopClient | null = null;
     for (const c of clients) {
       if (token && c.token === token) matched = c;
@@ -189,6 +189,8 @@ type DesktopClient = {
   stats: DesktopStatsRecorder;
 };
 const clients = new Set<DesktopClient>();
+// WebSocket 已升级但正在加载转码器或等待 VNC 握手，此时还没有 DesktopClient。
+const negotiating = new Map<WebSocket, { tcp: net.Socket; token: string }>();
 
 /** 同时连着桌面的页面最多这么多（每个都是一整路画面） */
 const MAX_CLIENTS = 6;
@@ -202,7 +204,7 @@ function drop(client: DesktopClient): void {
 }
 
 function stillAllowed(client: DesktopClient): boolean {
-  const user = sessionUser(client.token);
+  const user = socketUser(client.token);
   if (user && canUseDesktop(user)) return true;
   client.ws.close(user ? 4403 : 4401, user ? "远程桌面权限已被收回" : "登录已失效");
   drop(client);
@@ -222,7 +224,7 @@ function reject(socket: Duplex, status: string): void {
  */
 export function upgradeDesktop(wss: WebSocketServer, req: IncomingMessage, socket: Duplex, head: Buffer, user: User, token: string, url: URL): void {
   if (!canUseDesktop(user)) return reject(socket, "403 Forbidden");
-  if (clients.size >= MAX_CLIENTS) return reject(socket, "429 Too Many Requests");
+  if (clients.size + negotiating.size >= MAX_CLIENTS) return reject(socket, "429 Too Many Requests");
 
   const q = url.searchParams.get("q");
   const screen = Math.max(0, Math.floor(Number(url.searchParams.get("screen")) || 0));
@@ -257,11 +259,23 @@ export function upgradeDesktop(wss: WebSocketServer, req: IncomingMessage, socke
       });
       tcp.once("connect", () => {
         if (socket.destroyed) return void tcp.destroy();
+        const current = socketUser(token);
+        if (!current || !canUseDesktop(current)) {
+          tcp.destroy();
+          return reject(socket, "401 Unauthorized");
+        }
         socket.off("error", onError);
         wss.handleUpgrade(req, socket, head, (ws) => {
-          if (isDesktopQuality(q)) return void transcodeSession(ws, tcp, user.id, token, target, q, screen);
-          if (!target.username) return bridge(ws, tcp, user.id, token);
-          void loginThenBridge(ws, tcp, user.id, token, target.username, target.password);
+          if (!isDesktopQuality(q) && !target.username) return bridge(ws, tcp, user.id, token);
+          negotiating.set(ws, { tcp, token });
+          ws.once("close", () => { if (negotiating.delete(ws)) tcp.destroy(); });
+          const start = isDesktopQuality(q)
+            ? transcodeSession(ws, tcp, user.id, token, target, q, screen)
+            : loginThenBridge(ws, tcp, user.id, token, target.username!, target.password);
+          void start.catch(() => {
+            tcp.destroy();
+            ws.close(1011, "桌面连接失败");
+          }).finally(() => negotiating.delete(ws));
         });
       });
     },
@@ -351,6 +365,12 @@ async function loginThenBridge(ws: WebSocket, tcp: net.Socket, userId: string, t
     ws.off("message", onWs).off("close", onWsEnd);
   }
   if (ws.readyState !== ws.OPEN || tcp.destroyed) return void tcp.destroy();
+  const current = socketUser(token);
+  if (!current || !canUseDesktop(current)) {
+    tcp.destroy();
+    ws.close(current ? 4403 : 4401);
+    return;
+  }
   bridge(ws, tcp, userId, token, fromVnc.rest(), fromPage.rest());
 }
 
@@ -376,14 +396,17 @@ async function transcodeSession(
   try {
     await loadSharp();
   } catch (err) {
+    if (ws.readyState !== ws.OPEN || tcp.destroyed) return void tcp.destroy();
     console.error("[桌面] 加载 sharp 失败，画质设置不起作用，按原画转发:", err instanceof Error ? err.message : err);
     if (!target.username) return bridge(ws, tcp, userId, token);
     return loginThenBridge(ws, tcp, userId, token, target.username, target.password);
   }
+  if (ws.readyState !== ws.OPEN || tcp.destroyed) return void tcp.destroy();
   tcp.removeAllListeners("error");
   tcp.setNoDelay(true);
   const stats = new DesktopStatsRecorder("vnc-transcode", "jpeg", quality);
   const client: DesktopClient = { ws, tcp, userId, token, alive: true, stats };
+  negotiating.delete(ws);
   clients.add(client);
   desktopViewer(1);
   const local = isLoopback(target.host);
@@ -430,6 +453,7 @@ async function transcodeSession(
 function bridge(ws: WebSocket, tcp: net.Socket, userId: string, token: string, pendingVnc?: Buffer, pendingPage?: Buffer): void {
   const stats = new DesktopStatsRecorder("vnc-bridge", "raw", "original");
   const client: DesktopClient = { ws, tcp, userId, token, alive: true, stats };
+  negotiating.delete(ws);
   clients.add(client);
   desktopViewer(1);
   tcp.removeAllListeners("error");
@@ -468,6 +492,13 @@ function bridge(ws: WebSocket, tcp: net.Socket, userId: string, token: string, p
 
 /** 退出登录、被踢、权限收回、设置里关了桌面：把还连着的断开 */
 export function recheckDesktopClients(): void {
+  for (const [ws, { token, tcp }] of negotiating) {
+    const user = socketUser(token);
+    if (user && canUseDesktop(user)) continue;
+    ws.close(user ? 4403 : 4401);
+    tcp.destroy();
+    negotiating.delete(ws);
+  }
   for (const client of [...clients]) stillAllowed(client);
 }
 
@@ -485,6 +516,11 @@ export function pingDesktopClients(): void {
 }
 
 export function closeDesktopClients(): void {
+  for (const [ws, { tcp }] of negotiating) {
+    ws.close(1001, "服务重启");
+    tcp.destroy();
+  }
+  negotiating.clear();
   for (const client of [...clients]) {
     client.ws.close(1001, "服务重启");
     drop(client);

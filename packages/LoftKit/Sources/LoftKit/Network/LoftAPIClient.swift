@@ -1,0 +1,282 @@
+import Foundation
+
+public enum LoftAPIError: Error, LocalizedError {
+    case unauthorized
+    case gatewayLoginRequired(URL)
+    case serverError(statusCode: Int, message: String)
+    case invalidResponse
+    case missingCredentials
+
+    public var errorDescription: String? {
+        switch self {
+        case .unauthorized:
+            return "登录已失效，请重新登录"
+        case .gatewayLoginRequired(let url):
+            return "需先完成网关登录：\(url.absoluteString)"
+        case .serverError(let code, let message):
+            return "请求失败（\(code)）：\(message)"
+        case .invalidResponse:
+            return "服务端响应格式无效"
+        case .missingCredentials:
+            return "尚未登录该服务器"
+        }
+    }
+}
+
+private struct ServerErrorEnvelope: Decodable {
+    let error: String?
+    let message: String?
+}
+
+/// Native OS HTTP client (URLSession-backed, respects macOS system proxies, PAC, VPN, and Keychain).
+public actor LoftAPIClient {
+    private let profileId: String
+    private var baseURL: URL
+    private let session: URLSession
+    private let credentialStore: CredentialStore
+    private var gatewayHeaders: [String: String]
+    private var refreshTask: Task<DeviceCredentials, Error>?
+
+    public init(
+        profileId: String,
+        baseURL: URL,
+        credentialStore: CredentialStore,
+        gatewayHeaders: [String: String] = [:],
+        session: URLSession = .shared
+    ) {
+        self.profileId = profileId
+        self.baseURL = baseURL
+        self.credentialStore = credentialStore
+        self.gatewayHeaders = gatewayHeaders
+        self.session = session
+    }
+
+    public func updateBaseURL(_ url: URL) {
+        self.baseURL = url
+    }
+
+    public func updateGatewayHeaders(_ headers: [String: String]) {
+        self.gatewayHeaders = headers
+    }
+
+    public func currentBaseURL() -> URL {
+        baseURL
+    }
+
+    public func fetchIdentity() async throws -> ServerIdentity {
+        try await sendJSON(path: "/api/server/identity", method: "GET", authenticated: false)
+    }
+
+    public func fetchMe() async throws -> MeResponse {
+        try await sendJSON(path: "/api/me", method: "GET", authenticated: false)
+    }
+
+    public func deviceLogin(
+        name: String?,
+        password: String,
+        deviceName: String,
+        platform: String = "macos",
+        deviceId: String? = nil
+    ) async throws -> DeviceLoginResponse {
+        let payload = DeviceLoginRequest(
+            name: name,
+            password: password,
+            deviceName: deviceName,
+            platform: platform,
+            deviceId: deviceId
+        )
+        let response: DeviceLoginResponse = try await sendJSON(
+            path: "/api/auth/device/login",
+            method: "POST",
+            body: payload,
+            authenticated: false
+        )
+        let creds = DeviceCredentials(
+            deviceId: response.deviceId,
+            accessToken: response.accessToken,
+            refreshToken: response.refreshToken,
+            expiresAt: response.expiresAt,
+            refreshExpiresAt: response.refreshExpiresAt,
+            user: response.user
+        )
+        try credentialStore.saveCredentials(creds, forServerProfileId: profileId)
+        return response
+    }
+
+    public func validAccessToken() async throws -> String {
+        guard let creds = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
+            throw LoftAPIError.missingCredentials
+        }
+        if creds.isAccessTokenExpiringSoon() {
+            let refreshed = try await refreshCredentials(using: creds)
+            return refreshed.accessToken
+        }
+        return creds.accessToken
+    }
+
+    public func fetchBootstrap(recent: Int = 20) async throws -> BootstrapResponse {
+        try await sendJSON(
+            path: "/api/bootstrap",
+            query: [URLQueryItem(name: "recent", value: String(recent))],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func fetchSyncDelta(convKey: String, afterSeq: Int64, limit: Int = 100) async throws -> SyncDeltaResponse {
+        try await sendJSON(
+            path: "/api/sync/delta",
+            query: [
+                URLQueryItem(name: "convKey", value: convKey),
+                URLQueryItem(name: "afterSeq", value: String(afterSeq)),
+                URLQueryItem(name: "limit", value: String(limit))
+            ],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func listDevices() async throws -> [DeviceSessionInfo] {
+        struct Envelope: Decodable { let devices: [DeviceSessionInfo] }
+        let res: Envelope = try await sendJSON(path: "/api/auth/devices", method: "GET", authenticated: true)
+        return res.devices
+    }
+
+    public func revokeDevice(deviceId: String) async throws {
+        struct Envelope: Decodable { let ok: Bool }
+        let _: Envelope = try await sendJSON(
+            path: "/api/auth/devices/\(deviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? deviceId)",
+            method: "DELETE",
+            authenticated: true
+        )
+    }
+
+    public func currentGatewayHeaders() -> [String: String] {
+        gatewayHeaders
+    }
+
+    // MARK: - Internal Request Pipeline
+
+    private func refreshCredentials(using current: DeviceCredentials) async throws -> DeviceCredentials {
+        if let existing = refreshTask {
+            return try await existing.value
+        }
+        let task = Task<DeviceCredentials, Error> {
+            struct Payload: Encodable { let refreshToken: String }
+            let refreshed: DeviceRefreshResponse = try await self.sendRawJSON(
+                path: "/api/auth/device/refresh",
+                query: [],
+                method: "POST",
+                bodyData: try JSONEncoder().encode(Payload(refreshToken: current.refreshToken)),
+                bearerToken: nil
+            )
+            let updated = DeviceCredentials(
+                deviceId: refreshed.deviceId,
+                accessToken: refreshed.accessToken,
+                refreshToken: refreshed.refreshToken,
+                expiresAt: refreshed.expiresAt,
+                refreshExpiresAt: refreshed.refreshExpiresAt,
+                user: current.user
+            )
+            try self.credentialStore.saveCredentials(updated, forServerProfileId: self.profileId)
+            return updated
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        return try await task.value
+    }
+
+    private func sendJSON<Response: Decodable>(
+        path: String,
+        query: [URLQueryItem] = [],
+        method: String,
+        authenticated: Bool
+    ) async throws -> Response {
+        try await sendJSONWithRetry(path: path, query: query, method: method, bodyData: nil, authenticated: authenticated)
+    }
+
+    private func sendJSON<Body: Encodable, Response: Decodable>(
+        path: String,
+        query: [URLQueryItem] = [],
+        method: String,
+        body: Body,
+        authenticated: Bool
+    ) async throws -> Response {
+        let data = try JSONEncoder().encode(body)
+        return try await sendJSONWithRetry(path: path, query: query, method: method, bodyData: data, authenticated: authenticated)
+    }
+
+    private func sendJSONWithRetry<Response: Decodable>(
+        path: String,
+        query: [URLQueryItem],
+        method: String,
+        bodyData: Data?,
+        authenticated: Bool
+    ) async throws -> Response {
+        if !authenticated {
+            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, bearerToken: nil)
+        }
+        let token = try await validAccessToken()
+        do {
+            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, bearerToken: token)
+        } catch LoftAPIError.unauthorized {
+            guard let creds = try credentialStore.loadCredentials(forServerProfileId: profileId) else {
+                throw LoftAPIError.unauthorized
+            }
+            let refreshed = try await refreshCredentials(using: creds)
+            return try await sendRawJSON(path: path, query: query, method: method, bodyData: bodyData, bearerToken: refreshed.accessToken)
+        }
+    }
+
+    private func sendRawJSON<Response: Decodable>(
+        path: String,
+        query: [URLQueryItem],
+        method: String,
+        bodyData: Data?,
+        bearerToken: String?
+    ) async throws -> Response {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw LoftAPIError.invalidResponse
+        }
+        components.path = path
+        if !query.isEmpty {
+            components.queryItems = query
+        }
+        guard let url = components.url else {
+            throw LoftAPIError.invalidResponse
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (k, v) in gatewayHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        if let bearerToken {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let bodyData {
+            request.httpBody = bodyData
+            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw LoftAPIError.invalidResponse
+        }
+        if let ct = http.value(forHTTPHeaderField: "Content-Type"),
+           ct.lowercased().contains("text/html"),
+           let finalURL = http.url {
+            throw LoftAPIError.gatewayLoginRequired(finalURL)
+        }
+        if http.statusCode == 401 {
+            throw LoftAPIError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data)
+            let msg = envelope?.error ?? envelope?.message ?? String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw LoftAPIError.serverError(statusCode: http.statusCode, message: msg)
+        }
+        return try JSONDecoder().decode(Response.self, from: data)
+    }
+}

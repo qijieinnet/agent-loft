@@ -1047,6 +1047,8 @@ function finalizeRun(
 // ---------- 外部 API：向群组发消息 / 停止运行 / 压缩上下文 ----------
 
 export async function sendChannelMessage(params: {
+  /** 消息已落库，从此处起即使后续派发失败也不能释放幂等占位。 */
+  onAccepted?: () => void;
   channelId: string;
   userId: string;
   text: string;
@@ -1137,6 +1139,7 @@ export async function sendChannelMessage(params: {
     targetBotIds: resolved.botIds,
     status: canStartAnyNow ? "completed" : "queued",
   });
+  params.onAccepted?.();
   if (topicId) markChannelTopicRead(userId, channelId, topicId, userMessage.seq);
   else markChannelRead(userId, channelId, userMessage.seq);
 

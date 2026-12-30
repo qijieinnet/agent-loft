@@ -8,7 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { configPath, ensureDirs, readJson, writeJsonAtomic } from "../home.js";
 import { cleanCustomCommands, type CommandPrefs } from "./command-catalog.js";
-import { normalizeOrigin, validServerId } from "./servers.js";
+import { connectionOptions, normalizeOrigin, validServerId, type ServerEndpoint } from "./servers.js";
 import { expandHomePath } from "./paths.js";
 import { defaultBackupConfig, normalizeBackupConfig, type BackupConfig } from "./backup-config.js";
 
@@ -205,7 +205,7 @@ export type AppConfig = {
     selfName: string;
     selfIcon: string;
     /** 左上角能切到的其他服务器，按这个顺序。url 是 origin */
-    list: { id: string; name: string; icon: string; url: string }[];
+    list: { id: string; name: string; icon: string; url: string; serverId?: string; endpoints?: ServerEndpoint[] }[];
     /** 允许把这台的页面嵌进去的地址（origin）：别的 agent-loft 要切到这台，得先在这里 */
     embedders: string[];
   };
@@ -321,7 +321,12 @@ function normalizeServers(cfg: AppConfig): void {
     if (!url || seen.has(url) || !validServerId(s.id) || ids.has(s.id)) return [];
     seen.add(url);
     ids.add(s.id);
-    return [{ id: s.id, name: String(s.name ?? ""), icon: String(s.icon ?? ""), url }];
+    const entry = { id: s.id, name: String(s.name ?? ""), icon: String(s.icon ?? ""), url };
+    try {
+      return [{ ...entry, ...connectionOptions(s) }];
+    } catch {
+      return [entry];
+    }
   });
   cfg.servers.embedders = [...new Set(cfg.servers.embedders.map(origin).filter((o): o is string => !!o))];
 }

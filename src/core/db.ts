@@ -49,6 +49,21 @@ function loadSqlite(): typeof import("node:sqlite") {
 }
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS device_sessions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_name TEXT NOT NULL, platform TEXT NOT NULL,
+  access_token_hash TEXT NOT NULL UNIQUE, refresh_token_hash TEXT NOT NULL UNIQUE,
+  access_expires_at INTEGER NOT NULL, refresh_expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, revoked_at INTEGER, ip TEXT, user_agent TEXT
+);
+CREATE TABLE IF NOT EXISTS device_refresh_history (
+  token_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES device_sessions(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS client_idempotency (
+  user_id TEXT NOT NULL, scope_key TEXT NOT NULL, client_msg_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('accepted', 'completed')), result_json TEXT, created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, scope_key, client_msg_id)
+);
+
 CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS memo_scans (
@@ -278,6 +293,9 @@ export function database(): DatabaseSync {
   opened.exec("CREATE INDEX IF NOT EXISTS history_source_order ON history(user_id,conv_key,coalesce(source_order,id))");
   opened.exec(linksSchema);
   opened.exec(convMessagesSchema);
+  opened.exec("CREATE INDEX IF NOT EXISTS device_sessions_user ON device_sessions(user_id)");
+  opened.exec("CREATE INDEX IF NOT EXISTS device_refresh_history_device ON device_refresh_history(device_id)");
+  opened.exec("CREATE INDEX IF NOT EXISTS client_idempotency_created ON client_idempotency(created_at)");
   opened.exec(botsSchema);
   opened.exec(botChannelsSchema);
   const taskColumns = opened.prepare("PRAGMA table_info(bot_channel_tasks)").all();

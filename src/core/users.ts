@@ -14,7 +14,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, fileStamp, readJson, writeJsonAtomic } from "../home.js";
 import { config } from "./config.js";
-import { transaction } from "./db.js";
+import { sql, transaction } from "./db.js";
 
 export type Role = "admin" | "member";
 export type ResourceKind = "experts" | "agents" | "servers";
@@ -362,6 +362,9 @@ export function updateUser(
       user.passwordHash = hashPassword(patch.password);
     }
     assertAdminLeft(list);
+    if (patch.password !== undefined || patch.disabled === true) {
+      sql("UPDATE device_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").run(Date.now(), id);
+    }
     save(
       list,
       patch.permissions !== undefined ||
@@ -381,6 +384,7 @@ export function removeUser(id: string): PublicUser {
     if (!user) throw new Error("用户不存在");
     const rest = list.filter((u) => u.id !== id);
     assertAdminLeft(rest);
+    sql("UPDATE device_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").run(Date.now(), id);
     persistUsers(rest);
     return publicUser(user);
   });

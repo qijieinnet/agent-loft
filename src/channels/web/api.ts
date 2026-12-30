@@ -110,7 +110,9 @@ import { deleteOmpProvider, discoverOmpModels, readOmpModelsConfig, saveOmpModel
 import { getOmpInstallStatus, startOmpInstall } from "../../agents/omp/install.js";
 import { beginCliUpdate, checkCliUpdate, cliStatus, cliUpdating, type CliEngine } from "../../agents/cli-updates.js";
 import { beginPackage, checkPackages, engineIds, packageStatus, rollbackPackage, type PackageEngine } from "../../agents/engine-packages.js";
-import { beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
+import { serverIdentity } from "../../core/server-identity.js";
+import { syncDelta } from "./native-sync.js";
+import { RUNNING_VERSION, beginUpgrade, serviceManager, installCodex, upgrade, upgradeStatus, useInstalledCodex, versionInfo } from "../../core/upgrade.js";
 import { getSystemMetrics } from "../../core/system-metrics.js";
 import { feishuBots } from "../feishu/index.js";
 import { weixinStatus } from "../weixin/index.js";
@@ -127,6 +129,11 @@ import { fromThisMachine, isLoopbackHost, lanAddresses, listening, rebind } from
 import { beginRegistration, initRegistration, pollRegistration, qrSvg } from "../feishu/register.js";
 import { FeishuClient } from "../feishu/client.js";
 import {
+  bearerSession,
+  createDeviceSession,
+  listDevices,
+  revokeDevice,
+  rotateDeviceSession,
   checkSetupToken,
   clearAttempts,
   createSession,
@@ -672,7 +679,7 @@ export function authed(req: IncomingMessage): boolean {
 
 /** 这个请求是哪个用户的（没登录 / 登录态失效返回 undefined） */
 export function currentUser(req: IncomingMessage): User | undefined {
-  return sessionUser(cookies(req)[COOKIE]);
+  return bearerSession(req)?.user ?? sessionUser(cookies(req)[COOKIE]);
 }
 
 function newSession(req: IncomingMessage, res: ServerResponse, userId: string): void {
@@ -864,6 +871,40 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const user = currentUser(req);
 
   // ----- 无需登录 -----
+  if (p === "/api/server/identity" && method === "GET") {
+    const cfg = config().servers;
+    sendJson(res, 200, { ...serverIdentity(), name: selfName(cfg), icon: cfg.selfIcon, version: RUNNING_VERSION, authModes: ["cookie", "device-token"] });
+    return;
+  }
+  if (p === "/api/auth/device/login" && method === "POST") {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    const name = typeof body?.deviceName === "string" ? body.deviceName.trim() : "";
+    const platform = body?.platform;
+    if (!name || name.length > 128 || typeof platform !== "string" || !["macos", "ios", "windows", "android", "linux"].includes(platform)) {
+      throw new HttpError(400, "设备名或平台无效");
+    }
+    const left = takeAttempt(ip);
+    if (left) throw new HttpError(429, `尝试次数太多，请 ${Math.ceil(left / 60000)} 分钟后再试`);
+    const result = transaction(() => {
+      const owner = verifyLogin(typeof body.name === "string" ? body.name : undefined, typeof body.password === "string" ? body.password : "");
+      if (!owner) throw new HttpError(403, "用户名或密码不对");
+      clearAttempts(ip);
+      const pair = createDeviceSession(owner.id, name, platform, ip, req.headers["user-agent"] ?? "",
+        typeof body.deviceId === "string" ? body.deviceId : undefined);
+      return { ok: true, ...pair, user: publicMe(owner), serverIdentity: serverIdentity() };
+    });
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, result);
+    return;
+  }
+  if (p === "/api/auth/device/refresh" && method === "POST") {
+    const body = await readJsonBody<{ refreshToken?: unknown }>(req);
+    const pair = typeof body?.refreshToken === "string" && rotateDeviceSession(body.refreshToken);
+    if (!pair) throw new HttpError(401, "刷新凭据无效，请重新登录");
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, { ok: true, ...pair });
+    return;
+  }
   if (p === "/api/server/self-probe" && method === "GET") {
     const nonce = url.searchParams.get("nonce") ?? "";
     sendJson(res, 200, { match: matchSelfProbeNonce(nonce) });
@@ -872,6 +913,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (p === "/api/me" && method === "GET") {
     sendJson(res, 200, {
       authed: !!user,
+      serverIdentity: serverIdentity(),
       needsSetup: needsSetup(),
       // 不止一个人能登录：登录页要填用户名
       multiUser: listUsers().filter((u) => !u.disabled && !u.botOnly).length > 1,
@@ -929,13 +971,42 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const admin = isAdmin(user);
   const visible = (c: Parameters<typeof canSeeConv>[1]) => canSeeConv(user, c);
 
+  if (p === "/api/auth/devices" && method === "GET") {
+    const target = url.searchParams.get("userId");
+    if (!admin && target && target !== user.id) throw new HttpError(403, "无权访问其他用户的设备");
+    sendJson(res, 200, { devices: listDevices(admin ? target || undefined : user.id, bearerSession(req)?.deviceId) });
+    return;
+  }
+  const device = /^\/api\/auth\/devices\/([\w-]+)$/.exec(p);
+  if (device && method === "DELETE") {
+    if (!revokeDevice(device[1]!, admin ? undefined : user.id)) throw new HttpError(404, "设备不存在");
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (p === "/api/auth/device/logout" && method === "POST") {
+    const session = bearerSession(req);
+    if (!session) throw new HttpError(401, "需要设备登录");
+    revokeDevice(session.deviceId, user.id);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (p.startsWith("/api/sync/") && method === "GET") {
+    sendJson(res, 200, await syncDelta(url, user, () => currentUser(req)));
+    return;
+  }
+
   // ----- 桌面端目录同步与本机自证 -----
   if (p === "/api/servers/directory" && method === "GET") {
     const cfg = config().servers;
     const info = shellInfo(cfg, user);
     sendJson(res, 200, {
-      self: { id: SELF_ID, name: selfName(cfg), icon: cfg.selfIcon, instanceId: ensureIdentity(user.id) },
-      list: info?.list ?? [],
+      self: {
+        id: SELF_ID, name: selfName(cfg), icon: cfg.selfIcon, instanceId: ensureIdentity(user.id),
+        serverId: serverIdentity().serverId, serverIdentity: serverIdentity(),
+      },
+      list: (info?.list ?? []).map(s => s.endpoints?.length ? s : {
+        ...s, endpoints: [{ kind: "wan", url: s.url }],
+      }),
     });
     return;
   }
@@ -1056,6 +1127,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       defaultPermission: Object.fromEntries(Object.entries(builtinAgentDefaults(user.id)).map(([engine, d]) => [engine, d.permission])),
       pending,
       user: publicMe(user),
+      serverIdentity: serverIdentity(),
       remote: remoteStatus(user),
       // 左上角切换服务器：没加别的服务器是 null
       servers: shellInfo(config().servers, user),
@@ -1089,6 +1161,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
 
   // ----- 系统通知（Web Push） -----
+  if ((p === "/api/push" || p === "/api/push/subscribe") && !cookies(req)[COOKIE]) {
+    throw new HttpError(401, "Web Push 需要网页登录");
+  }
   const pushPurpose = (value: unknown) => {
     if (value != null && value !== "workbench") throw new HttpError(400, "无效的通知入口");
     return "workbench" as const;

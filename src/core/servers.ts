@@ -13,6 +13,13 @@ import os from "node:os";
 import type { AppConfig } from "./config.js";
 import { canUseResource, type User } from "./users.js";
 
+export type ServerEndpoint = {
+  kind: "local" | "lan" | "wan" | "overlay";
+  url: string;
+  label?: string;
+  priority?: number;
+};
+
 export type ServerEntry = AppConfig["servers"]["list"][number];
 
 /** 切换列表里最多几台：每台都是一整个常驻的页面 */
@@ -55,6 +62,34 @@ export function normalizeOrigin(raw: unknown): string {
 
 const clip = (v: unknown, max: number) => [...String(v ?? "").trim()].slice(0, max).join("");
 
+export function connectionOptions(raw: Partial<ServerEntry>): Pick<ServerEntry, "serverId" | "endpoints"> {
+  const options: Pick<ServerEntry, "serverId" | "endpoints"> = {};
+  if (raw.serverId !== undefined) {
+    if (typeof raw.serverId !== "string" || !/^srv_[a-f0-9]{32}$/.test(raw.serverId)) throw new Error("服务器身份格式不对");
+    options.serverId = raw.serverId;
+  }
+  if (raw.endpoints !== undefined) {
+    if (!Array.isArray(raw.endpoints)) throw new Error("端点列表格式不对");
+    if (raw.endpoints.length > MAX_SERVERS) throw new Error(`每台服务器最多配置 ${MAX_SERVERS} 个端点`);
+    const seen = new Set<string>();
+    options.endpoints = raw.endpoints.map(e => {
+      if (!e || !["local", "lan", "wan", "overlay"].includes(e.kind)) throw new Error("端点类型无效");
+      if (typeof e.url !== "string" || !/^https?:\/\//i.test(e.url.trim())) throw new Error("端点需要完整的 HTTP 或 HTTPS 地址");
+      const url = normalizeOrigin(e.url);
+      if (seen.has(url)) throw new Error("端点地址重复");
+      seen.add(url);
+      const endpoint: ServerEndpoint = { kind: e.kind, url };
+      if (e.priority !== undefined) {
+        if (!Number.isSafeInteger(e.priority)) throw new Error("端点优先级必须是整数");
+        endpoint.priority = e.priority;
+      }
+      if (e.label !== undefined) endpoint.label = clip(e.label, MAX_NAME);
+      return endpoint;
+    });
+  }
+  return options;
+}
+
 function newId(taken: Set<string>): string {
   for (;;) {
     const id = crypto.randomBytes(4).toString("hex");
@@ -88,7 +123,9 @@ export function cleanServers(input: unknown, current: AppConfig["servers"], self
       const id = typeof raw?.id === "string" && known.has(raw.id) && !taken.has(raw.id) ? raw.id : newId(new Set([...known, ...taken]));
       taken.add(id);
       const name = clip(raw?.name, MAX_NAME) || new URL(url).hostname.split(".")[0] || url;
-      list.push({ id, name, icon: clip(raw?.icon, MAX_ICON), url });
+      // 旧版设置页不会回传原生字段，同一条目沿用已保存的端点。
+      const old = current.list.find(s => s.id === id && s.url === url);
+      list.push({ id, name, icon: clip(raw?.icon, MAX_ICON), url, ...connectionOptions({ ...old, ...raw }) });
     }
     next.list = list;
   }
@@ -114,7 +151,7 @@ export function shellInfo(cfg: AppConfig["servers"], user?: User) {
   if (list.length === 0) return null;
   return {
     self: { id: SELF_ID, name: selfName(cfg), icon: cfg.selfIcon },
-    list: list.map(({ id, name, icon, url }) => ({ id, name, icon, url })),
+    list: list.map(({ id, name, icon, url, ...options }) => ({ id, name, icon, url, ...connectionOptions(options) })),
   };
 }
 

@@ -91,6 +91,7 @@ import {
 import { botUnavailableReason, getBot, listBotsForUser, setBotDefaultEngine } from "../../core/bots.js";
 import { listConversationToolAllows, revokeConversationToolAllow } from "../../core/approval-policy.js";
 import { config } from "../../core/config.js";
+import { claimMessage } from "../../core/idempotency.js";
 import { hub } from "../../core/hub.js";
 import { getConversation } from "../../core/store.js";
 import { createTask, listChannelScheduledTasks } from "../../core/tasks.js";
@@ -547,7 +548,12 @@ export async function handleBotChannelsApi(
   // POST /api/channels/:id/messages
   if (sub === "messages" && method === "POST") {
     const body = await readJsonBody<Record<string, unknown>>(req);
+    if (body?.clientMsgId !== undefined && !canAccessBotChannel(user, channelId)) throw new HttpError(403, "无权访问此群组");
+    let claim: ReturnType<typeof claimMessage> | undefined;
+    let accepted = false;
     try {
+      claim = claimMessage(user.id, "channel:" + channelId, body.clientMsgId);
+      if (claim.duplicate) return sendJson(res, 200, claim.duplicate);
       if (body.mode !== undefined && !["read", "ask", "queue", "topic"].includes(String(body.mode))) {
         throw new HttpError(400, "未知的消息处理方式");
       }
@@ -556,6 +562,7 @@ export async function handleBotChannelsApi(
       const targetBotIds = Array.isArray(body.targetBotIds) ? body.targetBotIds.map(String).filter(Boolean) : undefined;
       const replyToId = typeof body.replyToId === "string" && body.replyToId.trim() ? body.replyToId.trim() : undefined;
       const resData = await sendChannelMessage({
+        onAccepted: () => { accepted = true; },
         channelId,
         userId: user.id,
         text: String(body.text ?? ""),
@@ -567,8 +574,9 @@ export async function handleBotChannelsApi(
         ...(typeof body.quoteText === "string" ? { quoteText: body.quoteText } : {}),
       });
       if (Array.isArray(body.uploads)) for (const id of body.uploads) channelUploads.delete(id);
-      sendJson(res, 200, resData);
+      sendJson(res, 200, claim.complete(resData));
     } catch (err) {
+      if (!accepted) claim?.cancel();
       mapErr(err);
     }
     return;

@@ -177,10 +177,10 @@ export function listConvMessages(convKey: string): HistoryMessage[] {
   return rows.map(rowToHistoryMessage);
 }
 
-export function listConvMessagesAfter(convKey: string, afterSeq: number, excludeIds?: ReadonlySet<string>): HistoryMessage[] {
-  const rows = sql("SELECT * FROM conv_messages WHERE conv_key = ? AND seq > ? ORDER BY seq ASC").all(
+export function listConvMessagesAfter(convKey: string, afterSeq: number, excludeIds?: ReadonlySet<string>, limit = -1): HistoryMessage[] {
+  const rows = sql("SELECT * FROM conv_messages WHERE conv_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?").all(
     convKey,
-    afterSeq,
+    afterSeq, limit,
   ) as ConvMessageRow[];
   return rows.filter((r) => !excludeIds?.has(r.id)).map(rowToHistoryMessage);
 }

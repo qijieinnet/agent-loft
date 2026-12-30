@@ -21,7 +21,7 @@ import {
   type TermPeer,
 } from "../../core/terminals.js";
 import type { User } from "../../core/users.js";
-import { sessionUser } from "./auth.js";
+import { socketUser } from "./auth.js";
 import { HttpError, readJsonBody, sendJson } from "./http.js";
 
 /** 页面要知道的：能不能用、为什么不能用、空闲多久结束 */
@@ -77,7 +77,7 @@ function drop(client: TermClient): void {
 
 /** 登录态还有效、并且还能用终端；否则断开（4401 让页面回登录页） */
 function stillAllowed(client: TermClient): boolean {
-  const user = sessionUser(client.token);
+  const user = socketUser(client.token);
   if (user && canUseTerminal(user)) return true;
   client.ws.close(user ? 4403 : 4401, user ? "终端权限已被收回" : "登录已失效");
   drop(client);

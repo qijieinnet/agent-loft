@@ -39,7 +39,11 @@ import { RealtimeRelay, RELAY_RATE } from "../../core/realtime-relay.js";
 import type { ApprovalDecision, RealtimeEvent, Settlement } from "../../core/types.js";
 import { getUser, isAdmin, legacyOwnerId, listUsers, userEvents, type User } from "../../core/users.js";
 import { currentUser, handleApi, takeUploads } from "./api.js";
-import { authEvents, ensureSetupToken, sessionUser } from "./auth.js";
+import { latestConvSeq } from "../../core/conv-messages.js";
+import { serverIdentity } from "../../core/server-identity.js";
+import { claimMessage, pruneIdempotency } from "../../core/idempotency.js";
+import { EPOCH } from "./native-sync.js";
+import { authEvents, bearerSession, ensureSetupToken, pruneDeviceSessions, socketUser } from "./auth.js";
 import { canSeeKey, sessionVisibleTo } from "./access.js";
 import { cookies } from "./http.js";
 import { buildCssBundle, webAssets, parseVersioned, stampIndex } from "./assets.js";
@@ -390,12 +394,9 @@ function clientRtSummary(raw: unknown): string | undefined {
   return parts.length ? parts.join(" · ") : undefined;
 }
 
-/** 每次进程启动换一个：客户端发现变了，就知道 seq 已经从头计数，得整页重拉 */
-const EPOCH = Math.random().toString(36).slice(2, 10);
-
 /** 登录态已失效（退出、被踢、用户被停用 / 删除）的连接：断开。客户端收到 4401 会回到登录页 */
 function checkClient(client: Client): User | undefined {
-  const user = sessionUser(client.token);
+  const user = socketUser(client.token);
   if (user) {
     client.user = user;
     // 角色被改了（管理员降成成员）：已经订阅着的、现在看不到的会话，事件不能再推给他
@@ -708,6 +709,7 @@ function handleClientMessage(client: Client, raw: string): void {
   const ack = (ok: boolean, extra: Record<string, unknown> = {}) => send(client, { t: "ack", rid, ok, ...extra });
   const key = typeof msg.key === "string" ? msg.key : "";
 
+  let pending: ReturnType<typeof claimMessage> | undefined;
   try {
     switch (msg.t) {
       case "ping":
@@ -726,6 +728,7 @@ function handleClientMessage(client: Client, raw: string): void {
         send(client, {
           t: "replay",
           epoch: EPOCH,
+          latestConvSeq: latestConvSeq(key),
           key,
           reset: events === null,
           events: events ?? [],
@@ -776,18 +779,34 @@ function handleClientMessage(client: Client, raw: string): void {
       case "send": {
         const conversation = getConversation(key);
         if (!conversation || conversation.botRole === "channel" || !canSeeKey(user, key)) return ack(false, { error: "会话不存在" });
+        const claim = claimMessage(user.id, "conv:" + key, msg.clientMsgId);
+        if (claim.duplicate) return ack(true, claim.duplicate);
+        pending = claim;
+        const reject = (error: string) => {
+          claim.cancel();
+          ack(false, { error });
+        };
+        // 异步指令完成后写回失败，保留 accepted 占位，避免重试重复执行。
+        const finish = (result: Record<string, unknown> = {}) => {
+          try {
+            ack(true, claim.complete(result));
+          } catch (err) {
+            console.error("[web] 消息结果写回失败", err);
+            ack(false, { error: "消息已受理，请稍后核对结果" });
+          }
+        };
         const text = typeof msg.text === "string" ? msg.text : "";
         if (msg.mode === "steer") {
           if (conversation.botRole === "shared" || (Array.isArray(msg.uploads) && msg.uploads.length)) {
-            return ack(false, { error: "仅支持私聊纯文本补充" });
+            return reject("仅支持私聊纯文本补充");
           }
-          if (typeof msg.steerId !== "string" || !msg.steerId) return ack(false, { error: "缺少补充目标" });
+          if (typeof msg.steerId !== "string" || !msg.steerId) return reject("缺少补充目标");
           void hub.steer(key, text, { channel: "web", channelId: "web", name: user.name }, msg.steerId)
-            .then(() => ack(true), err => ack(false, { error: String(err) }));
+            .then(() => finish(), err => reject(String(err)));
           return;
         }
         const attachments = takeUploads(key, msg.uploads);
-        if (!text.trim() && attachments.length === 0) return ack(false, { error: "空消息" });
+        if (!text.trim() && attachments.length === 0) return reject("空消息");
         // Bot 对话只走该 Bot 自己的斜杠快捷指令（不走引擎内置命令）；普通会话继续按 parseCommand 拦截内置命令。
         const isBotConv = !!conversation.botId;
         const command = isBotConv || attachments.length > 0 || msg.skipCommand === true ? null : parseCommand(text);
@@ -806,8 +825,8 @@ function handleClientMessage(client: Client, raw: string): void {
               allowGlobalAlways: isAdmin(user),
               allowFullAccess: isAdmin(user),
             })
-            .then((reply) => ack(true, { reply, info: hub.info(key) }))
-            .catch((err) => ack(false, { error: err instanceof Error ? err.message : String(err) }));
+            .then((reply) => finish({ reply, info: hub.info(key) }),
+              err => reject(err instanceof Error ? err.message : String(err)));
           return;
         }
         const curConv = getConversation(key);
@@ -820,7 +839,8 @@ function handleClientMessage(client: Client, raw: string): void {
           undefined,
           { skipCommand: msg.skipCommand === true },
         );
-        return ack(true);
+        pending = undefined;
+        return finish();
       }
 
       case "rt": {
@@ -927,6 +947,7 @@ function handleClientMessage(client: Client, raw: string): void {
       }
     }
   } catch (err) {
+    pending?.cancel();
     ack(false, { error: err instanceof Error ? err.message : String(err) });
   }
 }
@@ -936,10 +957,17 @@ function handleClientMessage(client: Client, raw: string): void {
 let server: http.Server | null = null;
 let wss: WebSocketServer | null = null;
 let heartbeat: NodeJS.Timeout | null = null;
+let cleanup: NodeJS.Timeout | undefined;
+function pruneNativeState() {
+  pruneIdempotency();
+  pruneDeviceSessions();
+}
 let stopWatchingListen: (() => void) | null = null;
 let stopWatchingRemote: (() => void) | null = null;
 
 export async function startWeb(): Promise<void> {
+  serverIdentity();
+  pruneNativeState();
   const { host, port } = config().web;
 
   server = http.createServer((req, res) => {
@@ -961,7 +989,11 @@ export async function startWeb(): Promise<void> {
       }
       return;
     }
-    if (req.method !== "GET" && !sameOrigin(req)) {
+    // 只有已验证的设备凭据可跨源。隔离混带的 Cookie，且不允许跨源写入网页登录态。
+    const device = bearerSession(req);
+    if (device) delete req.headers.cookie;
+    const cookieRoute = ["/api/setup", "/api/login", "/api/logout"].includes(url.pathname);
+    if (req.method !== "GET" && !sameOrigin(req) && (!device || cookieRoute)) {
       sendJson(res, 403, { error: "跨站请求被拒绝" });
       return;
     }
@@ -978,13 +1010,15 @@ export async function startWeb(): Promise<void> {
   server.on("upgrade", (req, socket, head) => {
     try {
       const url = new URL(req.url ?? "/", "http://local");
-      const user = ["/ws", "/ws/term", "/ws/desktop"].includes(url.pathname) && sameOrigin(req) ? currentUser(req) : undefined;
+      const device = bearerSession(req);
+      const user = ["/ws", "/ws/term", "/ws/desktop"].includes(url.pathname)
+        ? device?.user ?? (sameOrigin(req) ? currentUser(req) : undefined) : undefined;
       if (!user || user.botOnly) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
-      const token = cookies(req)[COOKIE] ?? "";
+      const token = device?.token ?? cookies(req)[COOKIE] ?? "";
       if (url.pathname === "/ws/term") return upgradeTerminal(wss!, req, socket, head, user, token, url);
       if (url.pathname === "/ws/desktop") return upgradeDesktop(wss!, req, socket, head, user, token, url);
       wss!.handleUpgrade(req, socket, head, (ws) => {
@@ -1016,7 +1050,7 @@ export async function startWeb(): Promise<void> {
         const approvalIds = interactions.listPending()
           .filter((i) => i.spec.kind === "approval" && canSeeKey(user, i.convKey) && canHandleInteraction(user.id, i))
           .map((i) => i.id);
-        send(client, { t: "hello", seq: hub.currentSeq(), epoch: EPOCH, version: RUNNING_VERSION, approvalIds });
+        send(client, { t: "hello", seq: hub.currentSeq(), epoch: EPOCH, version: RUNNING_VERSION, serverIdentity: serverIdentity(), approvalIds });
       });
     } catch (err) {
       console.error("[web] WebSocket 握手出错:", err);
@@ -1042,6 +1076,10 @@ export async function startWeb(): Promise<void> {
     pingDesktopClients();
   }, 30_000);
   heartbeat.unref();
+  cleanup = setInterval(() => {
+    try { pruneNativeState(); } catch (err) { console.error("[web] 清理过期原生会话失败", err); }
+  }, 60 * 60_000);
+  cleanup.unref();
 
   hub.on("event", broadcastEvent);
   hub.on("realtime", broadcastRealtime);
@@ -1260,6 +1298,7 @@ export async function stopWeb(): Promise<void> {
   closeDesktopClients();
   stopDesktop();
   if (heartbeat) clearInterval(heartbeat);
+  clearInterval(cleanup);
   for (const client of clients) client.ws.close(1001, "服务重启");
   clients.clear();
   wss?.close();

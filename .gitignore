@@ -7,3 +7,7 @@ web/dist/
 
 # Local icon design explorations and preview renders.
 docs/icon-exploration/
+
+# SwiftPM & native macOS build artifacts
+.build/
+apps/macos/dist/
