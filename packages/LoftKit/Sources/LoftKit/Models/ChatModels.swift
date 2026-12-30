@@ -92,6 +92,16 @@ public struct ConversationModelsResponse: Codable, Sendable {
     public let effort: String?
 }
 
+public struct WorktreeInfoDTO: Codable, Sendable, Hashable {
+    public let projectCwd: String?
+    public let branch: String?
+
+    public init(projectCwd: String? = nil, branch: String? = nil) {
+        self.projectCwd = projectCwd
+        self.branch = branch
+    }
+}
+
 public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
     public var id: String { "\(serverProfileId)::\(key)" }
     public var serverProfileId: String
@@ -103,10 +113,24 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
     public var cwd: String?
     public var botId: String?
     public var botRole: String?
+    public var channel: String
+    public var channelId: String?
+    public var forkOf: String?
+    public var projectCwd: String?
+    public var worktreeBranch: String?
+    public var taskId: String?
+    public var resultAt: Int64?
     public var busy: Bool
     public var unreadCount: Int
     public var updatedAt: Int64
     public var syncedSeq: Int64
+
+    /// Canonical project directory matching Web `projectDirOf(c)` (worktree groups under its parent project).
+    public var effectiveProjectDir: String? {
+        if let projectCwd, !projectCwd.isEmpty { return projectCwd }
+        if let cwd, !cwd.isEmpty { return cwd }
+        return nil
+    }
 
     public init(
         serverProfileId: String = "",
@@ -118,6 +142,13 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
         cwd: String? = nil,
         botId: String? = nil,
         botRole: String? = nil,
+        channel: String = "web",
+        channelId: String? = nil,
+        forkOf: String? = nil,
+        projectCwd: String? = nil,
+        worktreeBranch: String? = nil,
+        taskId: String? = nil,
+        resultAt: Int64? = nil,
         busy: Bool = false,
         unreadCount: Int = 0,
         updatedAt: Int64 = 0,
@@ -132,6 +163,13 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
         self.cwd = cwd
         self.botId = botId
         self.botRole = botRole
+        self.channel = channel
+        self.channelId = channelId
+        self.forkOf = forkOf
+        self.projectCwd = projectCwd
+        self.worktreeBranch = worktreeBranch
+        self.taskId = taskId
+        self.resultAt = resultAt
         self.busy = busy
         self.unreadCount = unreadCount
         self.updatedAt = updatedAt
@@ -218,7 +256,10 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let description: String?
+    public let avatar: String?
+    public let agent: String?
     public let engine: String?
+    public let expertId: String?
     public let cwd: String?
     public let expert: BotExpertBadge?
     public let mainConvKey: String?
@@ -226,6 +267,9 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let defaultConvKey: String?
     public let busy: Bool?
     public let pending: Int?
+    public let openRequestCount: Int?
+    public let isShared: Bool?
+    public let unavailable: String?
     public let threads: [BotThreadSummary]?
     public let commands: [CustomSlashCommand]?
 
@@ -233,7 +277,20 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
         defaultConvKey ?? mainConvKey ?? dmConvKey ?? threads?.first?.key
     }
 
+    public var allConvKeys: [String] {
+        var keys: [String] = []
+        for k in [defaultConvKey, mainConvKey, dmConvKey] + (threads?.map(\.key) ?? []) {
+            if let k, !k.isEmpty, !keys.contains(k) { keys.append(k) }
+        }
+        return keys
+    }
+
+    public var isImageAvatar: Bool {
+        avatar?.hasPrefix("data:image/") == true
+    }
+
     public var displayEmoji: String {
+        if let avatar, !avatar.isEmpty, !avatar.hasPrefix("data:image/") { return avatar }
         if let icon = expert?.icon, !icon.isEmpty { return icon }
         return "🤖"
     }
@@ -291,6 +348,7 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
     public var id: String { botId }
     public let botId: String
     public let name: String
+    public let avatar: String?
     public let isLead: Bool?
     public let busy: Bool?
     public let agent: String?
@@ -303,6 +361,9 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let title: String?
     public let icon: String?
     public let color: String?
+    public let cwd: String?
+    public let archivedAt: Int64?
+    public let botCount: Int?
     public let busy: Bool?
     public let unreadCount: Int?
     public let pendingCount: Int?
@@ -310,9 +371,17 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let topics: [ChannelTopicItem]?
     public let commands: [CustomSlashCommand]?
 
+    /// Matches Web `channels.js`: `name` is the primary channel name (e.g. "Agent Loft"),
+    /// while `title` is the optional secondary subtitle (e.g. "开发群").
     public var displayTitle: String {
+        if !name.isEmpty { return name }
         if let title, !title.isEmpty { return title }
-        return name
+        return id
+    }
+
+    public var displaySubtitle: String? {
+        guard let title, !title.isEmpty, title != name else { return nil }
+        return title
     }
 
     public var displayIcon: String {
@@ -696,10 +765,41 @@ public struct BootstrapConversationDTO: Codable, Sendable {
     public let cwd: String?
     public let botId: String?
     public let botRole: String?
+    public let channel: String?
+    public let channelId: String?
+    public let forkOf: String?
+    public let worktree: WorktreeInfoDTO?
+    public let taskId: String?
+    public let resultAt: Int64?
     public let busy: Bool?
     public let activeAt: Int64?
     public let lastActiveAt: Int64?
     public let updatedAt: Int64?
+}
+
+public struct FeishuBotSummary: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let enabled: Bool?
+}
+
+public struct SidebarDirMeta: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { dir }
+    public let dir: String
+    public let at: Int64
+}
+
+public struct BootstrapSidebarMeta: Codable, Sendable {
+    public let dirs: [SidebarDirMeta]?
+}
+
+public struct SidebarNavItemDTO: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let visible: Bool?
+}
+
+public struct ConversationsPageResponse: Codable, Sendable {
+    public let conversations: [BootstrapConversationDTO]
 }
 
 public struct DirectoryServerItem: Codable, Sendable, Hashable, Identifiable {
@@ -724,9 +824,15 @@ public struct DirectoryResponse: Codable, Sendable {
 
 public struct BootstrapResponse: Codable, Sendable {
     public let agents: [AgentDescriptor]?
+    public let bots: [FeishuBotSummary]?
     public let conversations: [BootstrapConversationDTO]
     public let personalBots: [BotSummary]?
     public let botChannels: [ChannelSummary]?
+    public let botItemOrder: [String]?
+    public let dirOrder: [String]?
+    public let sidebarNav: [SidebarNavItemDTO]?
+    public let sidebar: BootstrapSidebarMeta?
+    public let resultReads: [String: Int64]?
     public let pending: [InteractionRecord]?
     public let user: PublicUser?
     public let serverIdentity: ServerIdentity?

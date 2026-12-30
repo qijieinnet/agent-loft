@@ -590,3 +590,92 @@ func gatewayCookiePersistenceAndIsolation() async throws {
     await store.removeServer(sanitized[0])
     #expect((try? creds.loadSecret(account: "gateway-cookies:\(profile.id)")) == nil)
 }
+
+@MainActor
+@Test("Web-faithful sidebar: same-server deduplication, Channel displayTitle/subtitle, Bot/Channel mixed order, fork forest, and non-Bot filtering")
+func webFaithfulSidebarLogicAndServerDedup() async throws {
+    // 1. ChannelSummary must display `name` as primary title and `title` as secondary subtitle
+    let chJSON = """
+    {"id":"ch_1","name":"Agent Loft","title":"开发群","icon":"#","color":"#3b82f6"}
+    """
+    let ch = try JSONDecoder().decode(ChannelSummary.self, from: Data(chJSON.utf8))
+    #expect(ch.displayTitle == "Agent Loft")
+    #expect(ch.displaySubtitle == "开发群")
+
+    // 2. BotSummary honors real avatar (emoji or data:image/) before falling back to 🤖
+    let botEmojiJSON = """
+    {"id":"b1","name":"莫斯","avatar":"🧠","description":"架构师"}
+    """
+    let botImgJSON = """
+    {"id":"b2","name":"马文","avatar":"data:image/png;base64,iVBORw0KGgo="}
+    """
+    let b1 = try JSONDecoder().decode(BotSummary.self, from: Data(botEmojiJSON.utf8))
+    let b2 = try JSONDecoder().decode(BotSummary.self, from: Data(botImgJSON.utf8))
+    #expect(b1.displayEmoji == "🧠")
+    #expect(!b1.isImageAvatar)
+    #expect(b2.isImageAvatar)
+
+    // 3. Mixed Bot + Channel ordering respects `botItemOrder`
+    let merged = SidebarLayoutHelper.mergeBotsAndChannels(
+        serverProfileId: "srv1",
+        bots: [b1, b2],
+        channels: [ch],
+        order: ["channel:ch_1", "bot:b2"]
+    )
+    #expect(merged.map(\.orderKey) == ["channel:ch_1", "bot:b2", "bot:b1"])
+
+    // 4. Fork forest nests children under parent and sorts by latest subtree activity
+    let rootOld = ConversationSummary(serverProfileId: "srv1", key: "c1", title: "Root 1", updatedAt: 100)
+    let childFresh = ConversationSummary(serverProfileId: "srv1", key: "c2", title: "Fork of Root 1", forkOf: "c1", updatedAt: 500)
+    let rootMid = ConversationSummary(serverProfileId: "srv1", key: "c3", title: "Root 2", updatedAt: 300)
+    let forest = SidebarLayoutHelper.buildForkForest([rootOld, childFresh, rootMid])
+    #expect(forest.map(\.conv.key) == ["c1", "c3"])
+    #expect(forest[0].children.map(\.conv.key) == ["c2"])
+
+    // 5. Same-server deduplication fuses `本机` + `Mac` with identical serverId into one multi-endpoint profile
+    let creds = InMemoryCredentialStore()
+    let db = try LoftDatabase(path: ":memory:")
+    let store = FleetStore(credentialStore: creds, database: db)
+    let localP = ServerProfile(
+        id: "local-default",
+        serverId: "srv_shared_mac",
+        name: "本机",
+        icon: "💻",
+        endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)]
+    )
+    let wanP = ServerProfile(
+        id: "legacy_mac",
+        serverId: "srv_shared_mac",
+        name: "Mac",
+        icon: "🖥️",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://agents-m.example.com")!)]
+    )
+    store.profiles = [localP, wanP]
+    try await db.upsertServerProfile(localP)
+    try await db.upsertServerProfile(wanP)
+    try creds.saveCredentials(
+        DeviceCredentials(deviceId: "d1", accessToken: "a1", refreshToken: "r1", expiresAt: 9999999999999, refreshExpiresAt: 9999999999999),
+        forServerProfileId: localP.id
+    )
+    store.openTabs = [
+        .channel(serverProfileId: localP.id, channelId: "ch_1"),
+        .channel(serverProfileId: wanP.id, channelId: "ch_1")
+    ]
+
+    let didMerge = await store.mergeDuplicateProfilesByServerId()
+    #expect(didMerge == true)
+    #expect(store.profiles.count == 1)
+    #expect(store.profiles[0].id == wanP.id)
+    #expect(store.profiles[0].name == "Mac")
+    #expect(store.profiles[0].endpoints.map(\.kind) == [.local, .wan])
+    #expect((try? creds.loadCredentials(forServerProfileId: wanP.id))?.accessToken == "a1")
+    #expect(store.openTabs.count == 1)
+
+    // 6. webConversations excludes Bot DMs and IM channels
+    store.conversations = [
+        ConversationSummary(serverProfileId: wanP.id, key: "w1", title: "Project chat", cwd: "/repo/a", channel: "web", updatedAt: 200),
+        ConversationSummary(serverProfileId: wanP.id, key: "b1", title: "莫斯", cwd: "/repo/a", botId: "bot_1", channel: "web", updatedAt: 300),
+        ConversationSummary(serverProfileId: wanP.id, key: "f1", title: "Feishu", channel: "feishu", channelId: "fb_1", updatedAt: 400)
+    ]
+    #expect(store.webConversations().map(\.key) == ["w1"])
+}

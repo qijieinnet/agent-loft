@@ -237,6 +237,28 @@ public actor LoftAPIClient {
         )
     }
 
+    public func fetchConversationsPage(
+        scope: String,
+        dir: String? = nil,
+        bot: String? = nil,
+        user: String? = nil,
+        limit: Int = 15
+    ) async throws -> ConversationsPageResponse {
+        var query = [
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let dir, !dir.isEmpty { query.append(URLQueryItem(name: "dir", value: dir)) }
+        if let bot, !bot.isEmpty { query.append(URLQueryItem(name: "bot", value: bot)) }
+        if let user, !user.isEmpty { query.append(URLQueryItem(name: "user", value: user)) }
+        return try await sendJSON(
+            segments: ["api", "conversations", "page"],
+            query: query,
+            method: "GET",
+            authenticated: true
+        )
+    }
+
     public func fetchDirectory() async throws -> DirectoryResponse {
         try await sendJSON(segments: ["api", "servers", "directory"], method: "GET", authenticated: true)
     }

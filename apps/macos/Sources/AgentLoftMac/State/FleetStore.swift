@@ -104,6 +104,15 @@ final class FleetStore {
     var agentsByServer: [String: [AgentDescriptor]] = [:]
     var botsByServer: [String: [BotSummary]] = [:]
     var channelsByServer: [String: [ChannelSummary]] = [:]
+    var feishuBotsByServer: [String: [FeishuBotSummary]] = [:]
+    var botItemOrderByServer: [String: [String]] = [:]
+    var dirOrderByServer: [String: [String]] = [:]
+    var sidebarDirsByServer: [String: [SidebarDirMeta]] = [:]
+    var resultReadsByServer: [String: [String: Int64]] = [:]
+    var currentUserByServer: [String: PublicUser] = [:]
+    var sidebarNavByServer: [String: [SidebarNavItemDTO]] = [:]
+    var loadingProjectDirs: Set<String> = []
+    var loadedProjectDirs: Set<String> = []
     var quotasByServer: [String: [AgentQuotaDTO]] = [:]
     var pendingInteractionsByServer: [String: [InteractionRecord]] = [:]
     var devicesByServer: [String: [DeviceSessionInfo]] = [:]
@@ -139,6 +148,8 @@ final class FleetStore {
     var showLibrarySheet: Bool = false
     var scheduledByConv: [String: [ScheduledMessageDTO]] = [:]
     var showNewConversationSheet: Bool = false
+    var newConversationPresetServerId: String? = nil
+    var newConversationPresetCwd: String? = nil
     var showCommandPalette: Bool = false
     var showCreateBotSheet: Bool = false
     var showCreateChannelSheet: Bool = false
@@ -171,6 +182,7 @@ final class FleetStore {
     private var sessionsByServer: [String: URLSession] = [:]
     private var trustDelegatesByServer: [String: TOFUTrustDelegate] = [:]
     private var serverEpochByProfile: [String: String] = [:]
+    private var convMetadataById: [String: (channel: String, channelId: String?, forkOf: String?, projectCwd: String?, worktreeBranch: String?, taskId: String?, resultAt: Int64?)] = [:]
     private var lastHubSeqByConv: [String: Int64] = [:]
     private var activeTurnIdByConv: [String: String] = [:]
     /// Maps `(serverProfileId, channelId, messageId)` -> original `topicId` so mid-stream topic switch never leaks deltas (fixes P1-05).
@@ -225,6 +237,191 @@ final class FleetStore {
                 return true
             }
             .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Non-Bot Web conversations matching Web `sidebar.js` (`channel === "web" && !botId`),
+    /// used for the「最近」and「项目」sections so Bot DMs never pollute project lists.
+    func webConversations(serverProfileId: String? = nil) -> [ConversationSummary] {
+        let targetFilter = serverProfileId ?? selectedServerFilterId
+        return conversations
+            .filter { conv in
+                if let targetFilter, conv.serverProfileId != targetFilter { return false }
+                guard conv.channel == "web" else { return false }
+                guard conv.botId == nil || conv.botId?.isEmpty == true else { return false }
+                guard conv.botRole != "channel" else { return false }
+                return true
+            }
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.key > rhs.key
+            }
+    }
+
+    func hasPendingInteraction(serverProfileId: String, convKey: String) -> Bool {
+        (pendingInteractionsByServer[serverProfileId] ?? []).contains { $0.convKey == convKey && $0.settled == nil }
+    }
+
+    func hasUnreadConversation(_ conv: ConversationSummary) -> Bool {
+        if conv.unreadCount > 0 { return true }
+        if let resultAt = conv.resultAt, resultAt > 0 {
+            let readAt = resultReadsByServer[conv.serverProfileId]?[conv.key] ?? 0
+            return resultAt > readAt
+        }
+        return false
+    }
+
+    func openNewConversation(serverProfileId: String? = nil, cwd: String? = nil) {
+        newConversationPresetServerId = serverProfileId ?? selectedServerFilterId ?? activeTab?.serverProfileId ?? profiles.first?.id
+        newConversationPresetCwd = cwd
+        showNewConversationSheet = true
+    }
+
+    func loadProjectDirectoryPage(serverProfileId: String, dir: String, limit: Int = 15) async {
+        let token = "\(serverProfileId)::\(dir)"
+        guard !loadingProjectDirs.contains(token), let api = apiClients[serverProfileId] else { return }
+        loadingProjectDirs.insert(token)
+        defer { loadingProjectDirs.remove(token) }
+        do {
+            let page = try await api.fetchConversationsPage(scope: "dir", dir: dir, limit: limit)
+            let mapped = page.conversations.map { mapConversationDTO($0, serverProfileId: serverProfileId) }
+            try? await database?.upsertConversations(mapped)
+            mergeConversationsIntoState(mapped)
+            loadedProjectDirs.insert(token)
+        } catch {
+            // Non-fatal: keep cached items visible
+        }
+    }
+
+    /// Merges duplicate `ServerProfile` entries that resolve to the exact same `serverId`
+    /// (for example `本机` at 127.0.0.1:8800 and `Mac` at https://agents-m.fewero.com) into one multi-endpoint profile
+    /// so Bots, Channels, and Conversations are never duplicated in the sidebar.
+    @discardableResult
+    func mergeDuplicateProfilesByServerId() async -> Bool {
+        var groupsByServerId: [String: [ServerProfile]] = [:]
+        for p in profiles {
+            guard let sid = p.serverId, !sid.isEmpty, !sid.hasPrefix("legacy:") else { continue }
+            groupsByServerId[sid, default: []].append(p)
+        }
+
+        var mergedAny = false
+        for (_, group) in groupsByServerId where group.count > 1 {
+            // Pick canonical: prefer profile with non-local endpoint (preserves WAN name/icon & gateway config),
+            // otherwise prefer profile with stored device credentials.
+            let canonical = group.first(where: { p in
+                p.endpoints.contains { $0.kind != .local }
+            }) ?? group.first(where: { p in
+                (try? credentialStore.loadCredentials(forServerProfileId: p.id)) != nil
+            }) ?? group[0]
+
+            var combined = canonical
+            var seenOrigins = Set(combined.endpoints.map(\.canonicalOrigin))
+            var mergedPins = combined.trustedTLSCertFingerprints
+            var allowInsecure = combined.allowInsecureRemoteHTTP
+
+            let duplicates = group.filter { $0.id != canonical.id }
+            for dup in duplicates {
+                for ep in dup.endpoints {
+                    if seenOrigins.insert(ep.canonicalOrigin).inserted {
+                        combined.endpoints.append(ep)
+                    }
+                }
+                for (host, fp) in dup.trustedTLSCertFingerprints where mergedPins[host] == nil {
+                    mergedPins[host] = fp
+                }
+                if dup.allowInsecureRemoteHTTP { allowInsecure = true }
+
+                // Migrate device credentials if canonical lacks them
+                if (try? credentialStore.loadCredentials(forServerProfileId: combined.id)) == nil,
+                   let dupCreds = try? credentialStore.loadCredentials(forServerProfileId: dup.id) {
+                    try? credentialStore.saveCredentials(dupCreds, forServerProfileId: combined.id)
+                }
+                // Migrate gateway cookies if canonical lacks them
+                if (try? credentialStore.loadSecret(account: "gateway-cookies:\(combined.id)")) == nil,
+                   let dupCookies = try? credentialStore.loadSecret(account: "gateway-cookies:\(dup.id)") {
+                    try? credentialStore.saveSecret(dupCookies, account: "gateway-cookies:\(combined.id)")
+                }
+            }
+
+            combined.endpoints.sort { $0.effectivePriority < $1.effectivePriority }
+            combined.trustedTLSCertFingerprints = mergedPins
+            combined.allowInsecureRemoteHTTP = allowInsecure
+            combined.updatedAt = Date()
+
+            if let idx = profiles.firstIndex(where: { $0.id == combined.id }) {
+                profiles[idx] = combined
+            }
+            try? await database?.upsertServerProfile(combined)
+
+            for dup in duplicates {
+                if selectedServerFilterId == dup.id {
+                    selectedServerFilterId = combined.id
+                }
+                // Remap open tabs pointing to duplicate onto canonical profile (deduplicated)
+                var remappedTabs: [WorkspaceTab] = []
+                for tab in openTabs {
+                    let mapped: WorkspaceTab
+                    switch tab {
+                    case .conversation(let srv, let key) where srv == dup.id:
+                        mapped = .conversation(serverProfileId: combined.id, convKey: key)
+                    case .channel(let srv, let ch) where srv == dup.id:
+                        mapped = .channel(serverProfileId: combined.id, channelId: ch)
+                    default:
+                        mapped = tab
+                    }
+                    if !remappedTabs.contains(mapped) {
+                        remappedTabs.append(mapped)
+                    }
+                }
+                openTabs = remappedTabs
+                if let active = activeTab, active.serverProfileId == dup.id {
+                    switch active {
+                    case .conversation(_, let key):
+                        activeTab = .conversation(serverProfileId: combined.id, convKey: key)
+                    case .channel(_, let ch):
+                        activeTab = .channel(serverProfileId: combined.id, channelId: ch)
+                    }
+                }
+                await detachDuplicateProfileWithoutLogout(dup)
+            }
+            mergedAny = true
+            await connectServer(combined)
+        }
+        return mergedAny
+    }
+
+    private func detachDuplicateProfileWithoutLogout(_ profile: ServerProfile) async {
+        connectionGenerations[profile.id] = (connectionGenerations[profile.id] ?? 0) &+ 1
+        reconnectTasks.removeValue(forKey: profile.id)?.cancel()
+        reconnectAttempts.removeValue(forKey: profile.id)
+        wsTasks.removeValue(forKey: profile.id)?.cancel()
+        if let ws = wsClients.removeValue(forKey: profile.id) {
+            await ws.disconnect()
+        }
+        apiClients.removeValue(forKey: profile.id)
+        sessionsByServer.removeValue(forKey: profile.id)?.invalidateAndCancel()
+        trustDelegatesByServer.removeValue(forKey: profile.id)
+
+        let prefix = "\(profile.id)::"
+        statuses.removeValue(forKey: profile.id)
+        resolvedEndpoints.removeValue(forKey: profile.id)
+        agentsByServer.removeValue(forKey: profile.id)
+        botsByServer.removeValue(forKey: profile.id)
+        channelsByServer.removeValue(forKey: profile.id)
+        feishuBotsByServer.removeValue(forKey: profile.id)
+        botItemOrderByServer.removeValue(forKey: profile.id)
+        dirOrderByServer.removeValue(forKey: profile.id)
+        sidebarDirsByServer.removeValue(forKey: profile.id)
+        resultReadsByServer.removeValue(forKey: profile.id)
+        currentUserByServer.removeValue(forKey: profile.id)
+        sidebarNavByServer.removeValue(forKey: profile.id)
+        quotasByServer.removeValue(forKey: profile.id)
+        pendingInteractionsByServer.removeValue(forKey: profile.id)
+        devicesByServer.removeValue(forKey: profile.id)
+        profiles.removeAll { $0.id == profile.id }
+        conversations.removeAll { $0.serverProfileId == profile.id }
+        messagesByConv = messagesByConv.filter { !$0.key.hasPrefix(prefix) }
+        channelMessagesById = channelMessagesById.filter { !$0.key.hasPrefix(prefix) }
+        try? await database?.deleteServerProfile(id: profile.id)
     }
 
     var activeConversation: ConversationSummary? {
@@ -349,6 +546,7 @@ final class FleetStore {
             try? await database?.upsertServerProfile(local)
         }
 
+        _ = await mergeDuplicateProfilesByServerId()
         self.legacyImportPlan = LegacyDesktopImporter.inspect(existingProfiles: profiles)
 
         startNetworkWatcher()
@@ -897,6 +1095,12 @@ final class FleetStore {
                 if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
                     profiles[idx] = updatedProfile
                 }
+                // If another profile already resolved to this exact serverId (e.g. 本机 + Mac), merge immediately!
+                if profiles.filter({ $0.serverId == resolved.identity.serverId }).count > 1 {
+                    if await mergeDuplicateProfilesByServerId() {
+                        return
+                    }
+                }
             }
 
             let scopedHeaders = updatedProfile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: cfSecret)
@@ -982,34 +1186,97 @@ final class FleetStore {
         try? await refreshBootstrapThrowing(for: profileId, api: api)
     }
 
+    private func mapConversationDTO(_ dto: BootstrapConversationDTO, serverProfileId: String) -> ConversationSummary {
+        let conv = ConversationSummary(
+            serverProfileId: serverProfileId,
+            key: dto.key,
+            title: dto.title ?? dto.key,
+            agent: dto.agent ?? "claude",
+            model: dto.model,
+            effort: dto.effort,
+            cwd: dto.cwd,
+            botId: dto.botId,
+            botRole: dto.botRole,
+            channel: dto.channel ?? "web",
+            channelId: dto.channelId,
+            forkOf: dto.forkOf,
+            projectCwd: dto.worktree?.projectCwd,
+            worktreeBranch: dto.worktree?.branch,
+            taskId: dto.taskId,
+            resultAt: dto.resultAt,
+            busy: dto.busy ?? false,
+            unreadCount: 0,
+            updatedAt: dto.activeAt ?? dto.lastActiveAt ?? dto.updatedAt ?? Int64(Date().timeIntervalSince1970 * 1000),
+            syncedSeq: 0
+        )
+        convMetadataById[conv.id] = (
+            channel: conv.channel,
+            channelId: conv.channelId,
+            forkOf: conv.forkOf,
+            projectCwd: conv.projectCwd,
+            worktreeBranch: conv.worktreeBranch,
+            taskId: conv.taskId,
+            resultAt: conv.resultAt
+        )
+        return conv
+    }
+
+    private func mergeConversationsIntoState(_ incoming: [ConversationSummary]) {
+        var byId = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
+        for conv in incoming {
+            byId[conv.id] = conv
+        }
+        conversations = byId.values
+            .map { enrichConversationMetadata($0) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func enrichConversationMetadata(_ conv: ConversationSummary) -> ConversationSummary {
+        guard let meta = convMetadataById[conv.id] else { return conv }
+        var copy = conv
+        copy.channel = meta.channel
+        copy.channelId = meta.channelId
+        copy.forkOf = meta.forkOf
+        copy.projectCwd = meta.projectCwd
+        copy.worktreeBranch = meta.worktreeBranch
+        copy.taskId = meta.taskId
+        copy.resultAt = meta.resultAt
+        return copy
+    }
+
     private func refreshBootstrapThrowing(for profileId: String, api: LoftAPIClient? = nil) async throws {
         guard let client = api ?? apiClients[profileId] else { return }
         let bootstrap = try await client.fetchBootstrap()
         agentsByServer[profileId] = bootstrap.agents ?? []
         botsByServer[profileId] = bootstrap.personalBots ?? []
         channelsByServer[profileId] = bootstrap.botChannels ?? []
+        feishuBotsByServer[profileId] = bootstrap.bots ?? []
+        if let order = bootstrap.botItemOrder {
+            botItemOrderByServer[profileId] = order
+        }
+        if let dirOrder = bootstrap.dirOrder {
+            dirOrderByServer[profileId] = dirOrder
+        }
+        if let dirs = bootstrap.sidebar?.dirs {
+            sidebarDirsByServer[profileId] = dirs
+        }
+        if let reads = bootstrap.resultReads {
+            resultReadsByServer[profileId] = reads
+        }
+        if let user = bootstrap.user {
+            currentUserByServer[profileId] = user
+        }
+        if let nav = bootstrap.sidebarNav {
+            sidebarNavByServer[profileId] = nav
+        }
         pendingInteractionsByServer[profileId] = bootstrap.pending ?? []
 
-        let mapped = bootstrap.conversations.map { dto in
-            ConversationSummary(
-                serverProfileId: profileId,
-                key: dto.key,
-                title: dto.title ?? dto.key,
-                agent: dto.agent ?? "claude",
-                model: dto.model,
-                effort: dto.effort,
-                cwd: dto.cwd,
-                botId: dto.botId,
-                botRole: dto.botRole,
-                busy: dto.busy ?? false,
-                unreadCount: 0,
-                updatedAt: dto.activeAt ?? dto.lastActiveAt ?? dto.updatedAt ?? Int64(Date().timeIntervalSince1970 * 1000),
-                syncedSeq: 0
-            )
-        }
+        let mapped = bootstrap.conversations.map { mapConversationDTO($0, serverProfileId: profileId) }
         try? await database?.upsertConversations(mapped)
         if let db = database, let all = try? await db.listConversations() {
-            conversations = all
+            conversations = all.map { enrichConversationMetadata($0) }
+        } else {
+            mergeConversationsIntoState(mapped)
         }
     }
 

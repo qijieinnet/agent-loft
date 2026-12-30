@@ -35,10 +35,17 @@ struct ChannelDetailView: View {
         let schedule = fleet.channelScheduleById["\(serverProfileId)::ch::\(channel.id)"] ?? []
 
         VStack(spacing: 0) {
-            // Header bar: title + live bot badges + stop
+            // Header bar: title + subtitle + live bot badges + stop
             HStack(spacing: 10) {
-                Text(channel.displayIcon).font(.title3)
-                Text(channel.displayTitle).font(.headline)
+                ChannelBadgeView(channel: channel, size: 22)
+                HStack(spacing: 6) {
+                    Text(channel.displayTitle).font(.headline)
+                    if let sub = channel.displaySubtitle {
+                        Text(sub)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if let bots = channel.bots, !bots.isEmpty {
                     HStack(spacing: 4) {
                         ForEach(bots) { bot in

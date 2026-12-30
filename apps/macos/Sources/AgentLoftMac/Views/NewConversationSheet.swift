@@ -118,7 +118,10 @@ struct NewConversationSheet: View {
         }
         .frame(width: 460)
         .task {
-            selectedServerId = fleet.selectedServerFilterId ?? fleet.profiles.first?.id ?? ""
+            selectedServerId = fleet.newConversationPresetServerId ?? fleet.selectedServerFilterId ?? fleet.profiles.first?.id ?? ""
+            currentSubPath = fleet.newConversationPresetCwd ?? ""
+            fleet.newConversationPresetServerId = nil
+            fleet.newConversationPresetCwd = nil
             selectedAgent = availableAgents.first?.id ?? "claude"
             await loadFolders()
         }
