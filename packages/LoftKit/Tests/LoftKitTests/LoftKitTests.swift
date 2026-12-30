@@ -1015,3 +1015,86 @@ func urlEndpointProberLegacy401AndCFOrigin() async throws {
         #expect(returnedURL == serverOrigin)
     }
 }
+
+@Test("Legacy filenames do not break mixed message attachment lists or become download paths")
+func mixedChatAttachments() throws {
+    let data = Data(#"["old.jpg",{"kind":"image","name":"new.png","path":"/data/img.png","size":120}]"#.utf8)
+    let items = try JSONDecoder().decode([AttachmentInfo].self, from: data)
+    #expect(items.count == 2)
+    #expect(items[0].name == "old.jpg" && items[0].kind == "file" && items[0].path.isEmpty)
+    #expect(items[1].kind == "image" && items[1].path == "/data/img.png" && items[1].size == 120)
+}
+
+private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        do {
+            guard let url = request.url, url.host == "chat.invalid",
+                  request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture" else {
+                throw URLError(.userAuthenticationRequired)
+            }
+            var body = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 1024)
+                while true {
+                    let n = stream.read(&bytes, maxLength: bytes.count)
+                    guard n > 0 else { break }
+                    body.append(contentsOf: bytes.prefix(n))
+                }
+            }
+            let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let result: String
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/api/agents/codex/models"):
+                result = #"{"models":[{"value":"model-a","label":"A","efforts":["high"]}]}"#
+            case ("POST", "/api/channels/group/bots/b/engine"):
+                guard json?["topicId"] as? String == "ask_1", json?["agent"] as? String == "codex",
+                      json?["model"] as? String == "model-a", json?["effort"] as? String == "high"
+                else { throw URLError(.badURL) }
+                result = #"{"channel":{"id":"group","name":"开发","bots":[{"botId":"b","name":"机器人","topicEngines":{"ask_1":{"agent":"codex","model":"model-a"}}}]}}"#
+            case ("POST", "/api/channels/group/upload"):
+                guard request.value(forHTTPHeaderField: "Content-Type") == "image/png", body == Data([1, 2, 3]),
+                      URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "截图.png"
+                else { throw URLError(.cannotDecodeContentData) }
+                result = #"{"kind":"image","name":"截图.png","id":"cu_1","size":3}"#
+            case ("POST", "/api/channels/group/messages"):
+                guard json?["text"] as? String == "", json?["uploads"] as? [String] == ["cu_1"],
+                      json?["targetBotIds"] as? [String] == ["b"], json?["topicId"] as? String == "ask_1",
+                      json?["replyToId"] as? String == "q" else { throw URLError(.badURL) }
+                result = "{}"
+            default: throw URLError(.unsupportedURL)
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(result.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+}
+
+@Test("Channel composer sends authenticated topic model, photo upload and quote requests")
+func channelComposerRequests() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChatFixtureProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let store = InMemoryCredentialStore()
+    try store.saveCredentials(.init(deviceId: "test", accessToken: "fixture", refreshToken: "unused",
+                                    expiresAt: .max, refreshExpiresAt: .max), forServerProfileId: "chat")
+    let api = LoftAPIClient(profileId: "chat", baseURL: URL(string: "https://chat.invalid")!, credentialStore: store, session: session)
+    let models = try await api.fetchAgentModels(agent: "codex")
+    #expect(models.first?.efforts == ["high"])
+    let channel = try await api.switchChannelEngine(channelId: "group", botId: "b", topicId: "ask_1",
+                                                    agent: "codex", model: models.first?.value, effort: "high")
+    #expect(channel.bots?.first?.topicEngines?["ask_1"]?.model == "model-a")
+    let uploaded = try await api.uploadChannelAttachment(channelId: "group", data: Data([1, 2, 3]), filename: "截图.png", mimeType: "image/png")
+    try await api.sendChannelMessage(channelId: "group", text: "", clientMsgId: "chmsg_test", topicId: "ask_1",
+                                     targetBotIds: ["b"], uploads: [uploaded.id], replyToId: "q")
+}

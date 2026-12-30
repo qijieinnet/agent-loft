@@ -6,6 +6,8 @@ enum MarkdownBlock: Identifiable, Hashable {
     case heading(id: Int, level: Int, text: String)
     case code(id: Int, language: String, code: String)
     case quote(id: Int, text: String)
+    case listItem(id: Int, marker: String, content: String, depth: Int)
+    case table(id: Int, rows: [[String]])
     case divider(id: Int)
 
     var id: Int {
@@ -14,6 +16,8 @@ enum MarkdownBlock: Identifiable, Hashable {
              .heading(let id, _, _),
              .code(let id, _, _),
              .quote(let id, _),
+             .table(let id, _),
+             .listItem(let id, _, _, _),
              .divider(let id):
             return id
         }
@@ -36,6 +40,13 @@ enum NativeMarkdownParser {
                 nextId += 1
             }
             paragraphBuffer.removeAll()
+        }
+
+        func cells(_ line: String) -> [String] {
+            var raw = line.trimmingCharacters(in: .whitespaces)
+            if raw.first == "|" { raw.removeFirst() }
+            if raw.last == "|" { raw.removeLast() }
+            return raw.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         }
 
         while i < lines.count {
@@ -63,6 +74,41 @@ enum NativeMarkdownParser {
                 nextId += 1
                 i += 1
                 continue
+            }
+
+            if trimmed.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|") {
+                let titles = cells(trimmed)
+                let rules = cells(lines[i + 1])
+                if rules.count == titles.count && rules.allSatisfy({ rule in
+                    let dashes = rule.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+                    return dashes.count >= 3 && dashes.allSatisfy { $0 == "-" }
+                }) {
+                    flushParagraph()
+                    var rows = [titles]
+                    i += 2
+                    while i < lines.count && lines[i].contains("|") && !lines[i].hasPrefix("```") {
+                        let row = cells(lines[i])
+                        rows.append(Array((row + Array(repeating: "", count: max(0, titles.count - row.count))).prefix(titles.count)))
+                        i += 1
+                    }
+                    blocks.append(.table(id: nextId, rows: rows))
+                    nextId += 1
+                    continue
+                }
+            }
+
+            if let space = trimmed.firstIndex(of: " ") {
+                let mark = String(trimmed[..<space])
+                let numbered = mark.count > 1 && mark.last == "." && mark.dropLast().allSatisfy(\.isNumber)
+                if numbered || ["-", "*", "+"].contains(mark) {
+                    flushParagraph()
+                    let depth = min(5, line.prefix(while: \.isWhitespace).count / 2)
+                    let item = String(trimmed[trimmed.index(after: space)...])
+                    blocks.append(.listItem(id: nextId, marker: numbered ? mark : "•", content: item, depth: depth))
+                    nextId += 1
+                    i += 1
+                    continue
+                }
             }
 
             if trimmed.hasPrefix("### ") {
@@ -122,13 +168,38 @@ struct MarkdownBlocksView: View {
                 switch block {
                 case .heading(_, let level, let content):
                     inlineMarkdownText(content)
-                        .font(level == 1 ? .title3.bold() : (level == 2 ? .headline : .subheadline.bold()))
-                        .padding(.top, 2)
+                        .font(.system(size: level == 1 ? 21 : (level == 2 ? 18 : 16), weight: .semibold))
+                        .padding(.top, block.id == 0 ? 0 : 8)
 
                 case .paragraph(_, let content):
                     inlineMarkdownText(content)
-                        .font(.system(size: 13.5))
-                        .lineSpacing(3)
+                        .font(.system(size: 15))
+                        .lineSpacing(5)
+
+                case .listItem(_, let marker, let content, let depth):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(marker).frame(minWidth: 14, alignment: .trailing)
+                        inlineMarkdownText(content).lineSpacing(5)
+                    }
+                    .font(.system(size: 15))
+                    .padding(.leading, CGFloat(4 + 18 * depth))
+
+                case .table(_, let rows):
+                    ScrollView(.horizontal) {
+                        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                                GridRow {
+                                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                        inlineMarkdownText(cell).font(.system(size: 14, weight: index == 0 ? .semibold : .regular))
+                                            .frame(maxWidth: 260, alignment: .leading)
+                                            .padding(.horizontal, 12).padding(.vertical, 9)
+                                    }
+                                }
+                                .background(index == 0 ? ChatColor.soft : .clear)
+                                Divider().gridCellUnsizedAxes(.horizontal)
+                            }
+                        }
+                    }
 
                 case .quote(_, let content):
                     HStack(spacing: 8) {
@@ -158,15 +229,19 @@ struct MarkdownBlocksView: View {
         .textSelection(.enabled)
     }
 
-    @ViewBuilder
-    private func inlineMarkdownText(_ raw: String) -> some View {
+    private func inlineMarkdownText(_ raw: String) -> Text {
         if let attr = try? AttributedString(
             markdown: raw,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
-            Text(attr)
+            var styled = attr
+            for run in attr.runs where run.inlinePresentationIntent?.contains(.code) == true {
+                styled[run.range].font = .system(size: 13.5, design: .monospaced)
+                styled[run.range].backgroundColor = SidebarPalette.hover
+            }
+            return Text(styled)
         } else {
-            Text(raw)
+            return Text(raw)
         }
     }
 }
@@ -219,12 +294,13 @@ private struct CodeBlockCard: View {
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(NativeSyntaxHighlighter.highlight(code: code, language: language))
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: 13, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(10)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
+        .background(ChatColor.soft)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1))
     }
 
@@ -239,38 +315,36 @@ private struct CodeBlockCard: View {
 
 struct CollapsibleStepsView: View {
     let steps: [String]
+    var streaming = false
     @ViewState private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2)
-                    Image(systemName: "gearshape.2")
-                        .font(.caption2)
-                    Text("\(steps.count) 个执行步骤")
-                        .font(.caption.weight(.medium))
-                }
-                .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    if streaming { ProgressView().controlSize(.mini) }
+                    Text(streaming ? (steps.last ?? "处理中") : "已完成 \(steps.count) 个步骤")
+                        .lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }.padding(.vertical, 2).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
             if expanded {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                        Text("· \(step)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("\(i + 1)").monospacedDigit().foregroundStyle(SidebarPalette.faint)
+                            Text(verbatim: step).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
-                .padding(.leading, 14)
-                .padding(.top, 2)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Rectangle().fill(SidebarPalette.border).frame(width: 1) }
             }
         }
-        .padding(.vertical, 2)
+        .font(.system(size: 13)).foregroundStyle(SidebarPalette.soft)
     }
 }

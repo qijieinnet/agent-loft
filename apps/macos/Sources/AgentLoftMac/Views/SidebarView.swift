@@ -1417,7 +1417,7 @@ private struct SidebarStatusIndicator: View {
     }
 }
 
-private struct SidebarAvatar: View {
+struct SidebarAvatar: View {
     let source: String?
     let fallback: String
     let size: CGFloat

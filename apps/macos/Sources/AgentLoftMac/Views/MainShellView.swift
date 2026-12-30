@@ -251,6 +251,7 @@ struct MainShellView: View {
 private struct SessionTabStrip: View {
     @Bindable var fleet: FleetStore
     @Environment(\.openWindow) private var openWindow
+    @ViewState private var hoveredTab: WorkspaceTab? = nil
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -258,11 +259,9 @@ private struct SessionTabStrip: View {
                 ForEach(fleet.openTabs) { tab in
                     let active = tab == fleet.activeTab
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(fleet.tabIsBusy(tab) ? Color.orange : (active ? Color.accentColor : Color.secondary.opacity(0.4)))
-                            .frame(width: 6, height: 6)
+                        if fleet.tabIsBusy(tab) { ProgressView().controlSize(.mini) }
                         Text(fleet.tabTitle(for: tab))
-                            .font(.caption.weight(active ? .semibold : .regular))
+                            .font(.system(size: 13, weight: active ? .medium : .regular))
                             .lineLimit(1)
                         Button {
                             fleet.closeTab(tab)
@@ -272,12 +271,15 @@ private struct SessionTabStrip: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .opacity(hoveredTab == tab ? 1 : 0)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: 176, minHeight: 30)
+                    .contentShape(Rectangle())
+                    .onHover { hoveredTab = $0 ? tab : nil }
                     .background(
                         RoundedRectangle(cornerRadius: 7)
-                            .fill(active ? Color.accentColor.opacity(0.14) : Color.clear)
+                            .fill(active || hoveredTab == tab ? SidebarPalette.hover : Color.clear)
                     )
                     .onTapGesture {
                         fleet.activeTab = tab
@@ -300,607 +302,35 @@ private struct SessionTabStrip: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.bar)
+        .background(ChatColor.background)
     }
 }
 
 struct ConversationDetailView: View {
     @Bindable var fleet: FleetStore
     let conversation: ConversationSummary
-    @ViewState private var showModelPopover = false
-    @ViewState private var showFileImporter = false
-    @ViewState private var showSchedulePopover = false
-    @ViewState private var scheduleDate: Date = Date().addingTimeInterval(600)
-    @ViewState private var isDropTargeted = false
-
-    private static let builtinSlashCommands: [CustomSlashCommand] = [
-        CustomSlashCommand(name: "new", description: "开启新会话"),
-        CustomSlashCommand(name: "compact", description: "压缩上下文"),
-        CustomSlashCommand(name: "status", description: "查看会话状态"),
-        CustomSlashCommand(name: "fork", description: "分叉当前会话"),
-        CustomSlashCommand(name: "stop", description: "停止当前回复")
-    ]
-
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { fleet.draftTextByConv[conversation.id] ?? "" },
-            set: { fleet.draftTextByConv[conversation.id] = $0 }
-        )
-    }
-
-    private var matchingSlashCommands: [CustomSlashCommand] {
-        let text = fleet.draftTextByConv[conversation.id] ?? ""
-        guard text.hasPrefix("/"), !text.contains("\n") else { return [] }
-        let query = String(text.dropFirst()).lowercased()
-        var pool = Self.builtinSlashCommands
-        if let botId = conversation.botId,
-           let custom = fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })?.commands {
-            pool = custom + pool
-        }
-        return pool.filter { query.isEmpty || $0.name.lowercased().hasPrefix(query) }
-    }
-
     var body: some View {
-        let pending = fleet.pendingInteractionsForConversation(serverProfileId: conversation.serverProfileId, convKey: conversation.key)
-        let staged = fleet.stagedUploadsByConv[conversation.id] ?? []
-
+        let target = ChatTarget.direct(conversation)
+        let messages = fleet.messagesByConv[conversation.id] ?? []
+        let pending = fleet.pendingInteractionsForConversation(serverProfileId: target.server, convKey: conversation.key)
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(fleet.activeMessages) { message in
-                            MessageBubbleView(
-                                serverProfileId: conversation.serverProfileId,
-                                message: message,
-                                fleet: fleet
-                            )
-                            .id(message.id)
-                        }
-                        if let status = fleet.liveStatusByConv[conversation.id], !status.isEmpty {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.mini)
-                                Text(status).font(.caption).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 4)
-                        }
-                    }
-                    .padding(16)
+            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0) {
+                ForEach(messages) { message in
+                    ChatRow(target: target, fleet: fleet, message: message, group: nil)
                 }
-                .onChange(of: fleet.activeMessages.last?.id) { _, newId in
-                    if let newId {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(newId, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-
-            InteractionCardsView(serverProfileId: conversation.serverProfileId, interactions: pending, fleet: fleet)
-
-            Divider()
-
-            VStack(spacing: 6) {
-                if !fleet.activeOutbox.isEmpty {
-                    let expired = fleet.activeOutbox.filter(\.isPastIdempotencyWindow)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.triangle.2.circlepath").font(.caption2)
-                            Text("\(fleet.activeOutbox.count) 条待发（联网自动幂等补发）").font(.caption2)
-                            Spacer()
-                        }
-                        .foregroundStyle(.orange)
-                        ForEach(expired) { entry in
-                            HStack(spacing: 8) {
-                                Text("超过 24h 幂等期：\(entry.text.prefix(28))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Button("确认重发") {
-                                    Task { await fleet.confirmResendExpiredOutbox(entry) }
-                                }
-                                .controlSize(.mini)
-                                .buttonStyle(.borderedProminent)
-                                Button("放弃") {
-                                    Task { await fleet.discardOutboxEntry(entry) }
-                                }
-                                .controlSize(.mini)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-
-                if !staged.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(staged) { item in
-                                HStack(spacing: 5) {
-                                    Image(systemName: item.kind == "image" ? "photo" : "doc")
-                                        .font(.caption2)
-                                    Text(item.name).font(.caption2).lineLimit(1)
-                                    Button {
-                                        fleet.removeStagedUpload(id: item.id, for: conversation)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill").font(.caption2)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                    }
-                }
-
-                if let quote = fleet.quoteByConv[conversation.id] {
+                if let status = fleet.liveStatusByConv[conversation.id], !status.isEmpty {
                     HStack(spacing: 6) {
-                        Image(systemName: "arrowshape.turn.up.left.fill").font(.caption2).foregroundStyle(Color.accentColor)
-                        Text("引用：\(quote.text)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        Spacer()
-                        Button {
-                            fleet.quoteByConv.removeValue(forKey: conversation.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").font(.caption2)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                }
-
-                if !matchingSlashCommands.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(matchingSlashCommands) { cmd in
-                                Button {
-                                    fleet.draftTextByConv[conversation.id] = "/\(cmd.name) "
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text("/\(cmd.name)").font(.caption.monospaced().weight(.semibold))
-                                        if let desc = cmd.description, !desc.isEmpty {
-                                            Text(desc).font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.12)))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 14)
+                        ProgressView().controlSize(.mini)
+                        Text(status).font(.callout).foregroundStyle(.secondary)
                     }
                 }
-
-                // Engine / Model quick bar + attach + stop
-                HStack(spacing: 8) {
-                    Button {
-                        showModelPopover.toggle()
-                        Task { await fleet.loadModels(for: conversation) }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "cpu").font(.caption2)
-                            Text(conversation.model ?? conversation.agent)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            if let effort = conversation.effort, !effort.isEmpty {
-                                Text("· \(effort)").font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    }
-                    .buttonStyle(.plain)
-                    .popover(isPresented: $showModelPopover) {
-                        EngineModelPopover(fleet: fleet, conversation: conversation, dismiss: { showModelPopover = false })
-                    }
-
-                    Button {
-                        showFileImporter = true
-                    } label: {
-                        Image(systemName: "paperclip")
-                            .font(.callout)
-                    }
-                    .buttonStyle(.plain)
-                    .help("添加附件或图片（支持直接拖入窗口）")
-
-                    Button {
-                        Task { _ = await fleet.pasteClipboardImage(for: conversation) }
-                    } label: {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.callout)
-                    }
-                    .buttonStyle(.plain)
-                    .help("粘贴剪贴板截图为附件")
-
-                    Button {
-                        scheduleDate = Date().addingTimeInterval(600)
-                        showSchedulePopover.toggle()
-                    } label: {
-                        Image(systemName: "clock.badge.checkmark")
-                            .font(.callout)
-                    }
-                    .buttonStyle(.plain)
-                    .help("定时发送当前草稿")
-                    .popover(isPresented: $showSchedulePopover) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("定时发送消息").font(.headline)
-                            DatePicker("发送时间", selection: $scheduleDate, in: Date().addingTimeInterval(60)...Date().addingTimeInterval(30 * 86400))
-                                .datePickerStyle(.compact)
-                            HStack(spacing: 6) {
-                                ForEach([("5分钟", 300.0), ("15分钟", 900.0), ("1小时", 3600.0)], id: \.0) { label, sec in
-                                    Button(label) {
-                                        scheduleDate = Date().addingTimeInterval(sec)
-                                    }
-                                    .controlSize(.mini)
-                                }
-                            }
-                            let pendingList = fleet.scheduledByConv[conversation.id] ?? []
-                            if !pendingList.isEmpty {
-                                Divider()
-                                Text("待发送（\(pendingList.count)）").font(.caption).foregroundStyle(.secondary)
-                                ForEach(pendingList) { item in
-                                    HStack {
-                                        Text(item.text).font(.caption).lineLimit(1)
-                                        Spacer()
-                                        Button("取消", role: .destructive) {
-                                            Task { await fleet.cancelScheduledMessage(conv: conversation, scheduledId: item.id) }
-                                        }
-                                        .controlSize(.mini)
-                                    }
-                                }
-                            }
-                            HStack {
-                                Spacer()
-                                Button("取消") { showSchedulePopover = false }
-                                Button("排程发送") {
-                                    let text = (fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !text.isEmpty else { return }
-                                    Task {
-                                        do {
-                                            try await fleet.scheduleMessage(conv: conversation, text: text, at: scheduleDate)
-                                            fleet.draftTextByConv[conversation.id] = ""
-                                            showSchedulePopover = false
-                                        } catch {
-                                            fleet.lastActionError = error.localizedDescription
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled((fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
-                        .padding(12)
-                        .frame(width: 300)
-                    }
-
-                    Spacer()
-
-                    if conversation.busy {
-                        Button {
-                            Task { await fleet.stopConversation(conversation) }
-                        } label: {
-                            Label("停止", systemImage: "stop.circle.fill")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 14)
-
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField("输入消息…", text: draftBinding, axis: .vertical)
-                        .lineLimit(1...6)
-                        .textFieldStyle(.plain)
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
-                        .onSubmit {
-                            Task { await fleet.sendDraft(for: conversation) }
-                        }
-
-                    Button {
-                        Task { await fleet.sendDraft(for: conversation) }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled((fleet.draftTextByConv[conversation.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && staged.isEmpty)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 10)
             }
-            .padding(.top, 8)
-            .background(.ultraThinMaterial)
+            InteractionCardsView(serverProfileId: target.server, interactions: pending, fleet: fleet)
+                .frame(maxWidth: 820)
+            ChatComposer(target: target, fleet: fleet)
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
-                Task { await fleet.stageFileURLs(urls, for: conversation) }
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
-                .padding(8)
-                .opacity(isDropTargeted ? 1 : 0)
-        )
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            for provider in providers {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        await fleet.stageFileURLs([url], for: conversation)
-                    }
-                }
-            }
-            return true
-        }
-    }
-}
-
-private struct EngineModelPopover: View {
-    @Bindable var fleet: FleetStore
-    let conversation: ConversationSummary
-    let dismiss: () -> Void
-
-    var body: some View {
-        let agents = (fleet.agentsByServer[conversation.serverProfileId] ?? []).filter(\.enabled)
-        let modelsResp = fleet.modelsByConv[conversation.id]
-
-        VStack(alignment: .leading, spacing: 10) {
-            if !agents.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(agents) { agent in
-                        let active = agent.id == conversation.agent
-                        Button(agent.label) {
-                            Task { await fleet.switchEngine(for: conversation, agent: agent.id) }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(active ? .accentColor : .secondary)
-                        .controlSize(.small)
-                    }
-                }
-            }
-
-            Divider()
-
-            if let models = modelsResp?.models, !models.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(models) { item in
-                            let selected = item.value == (modelsResp?.current ?? conversation.model)
-                            Button {
-                                Task {
-                                    await fleet.switchEngine(for: conversation, agent: conversation.agent, model: item.value)
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.label).font(.callout.weight(selected ? .semibold : .regular))
-                                        if let desc = item.description, !desc.isEmpty {
-                                            Text(desc).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if selected {
-                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor.opacity(0.12) : .clear))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 240)
-            } else {
-                ProgressView("加载模型列表…")
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
-            }
-
-            Divider()
-
-            HStack(spacing: 6) {
-                Text("思考").font(.caption).foregroundStyle(.secondary)
-                ForEach(["low", "medium", "high", "xhigh"], id: \.self) { level in
-                    let active = (modelsResp?.effort ?? conversation.effort) == level
-                    Button(level) {
-                        Task {
-                            await fleet.switchEngine(for: conversation, agent: conversation.agent, model: conversation.model, effort: level)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(active ? .accentColor : .secondary)
-                    .controlSize(.mini)
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: 310)
-    }
-}
-
-private struct MessageBubbleView: View {
-    let serverProfileId: String
-    let message: ChatMessage
-    @Bindable var fleet: FleetStore
-
-    var body: some View {
-        HStack {
-            if message.role == .user { Spacer(minLength: 48) }
-            VStack(alignment: .leading, spacing: 6) {
-                if !message.steps.isEmpty {
-                    CollapsibleStepsView(steps: message.steps)
-                }
-
-                if !message.text.isEmpty {
-                    MarkdownBlocksView(text: message.text) { prompt, payload in
-                        Task {
-                            await fleet.sendOpenUIAssistantPrompt(
-                                serverProfileId: serverProfileId,
-                                convKey: message.convKey,
-                                prompt: prompt,
-                                payload: payload
-                            )
-                        }
-                    }
-                } else if message.isStreaming {
-                    ProgressView().controlSize(.small)
-                }
-
-                if !message.attachments.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(message.attachments) { att in
-                            if att.kind == "image" {
-                                RemoteImageThumb(serverProfileId: serverProfileId, path: att.path, name: att.name, fleet: fleet)
-                            } else {
-                                Label(att.name, systemImage: "doc")
-                                    .font(.caption2)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Capsule().fill(Color.primary.opacity(0.06)))
-                            }
-                        }
-                    }
-                }
-
-                if let footer = message.footer, !footer.isEmpty {
-                    HStack {
-                        Text(footer)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
-                        Button {
-                            fleet.quoteByConv["\(serverProfileId)::\(message.convKey)"] = message
-                        } label: {
-                            Image(systemName: "arrowshape.turn.up.left")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("引用此消息")
-
-                        Button {
-                            fleet.openQuickAsk(withSeed: message.text)
-                        } label: {
-                            Image(systemName: "bolt.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("基于此消息快速提问")
-
-                        if message.role == .user,
-                           let conv = fleet.conversations.first(where: { $0.serverProfileId == serverProfileId && $0.key == message.convKey }) {
-                            Button {
-                                Task { await fleet.rewindMessage(conv: conv, message: message) }
-                            } label: {
-                                Image(systemName: "arrow.uturn.backward")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("回退到此消息并重新编辑")
-                        }
-                    }
-                } else if message.role == .user,
-                          let conv = fleet.conversations.first(where: { $0.serverProfileId == serverProfileId && $0.key == message.convKey }) {
-                    HStack {
-                        Spacer(minLength: 8)
-                        Button {
-                            fleet.quoteByConv["\(serverProfileId)::\(message.convKey)"] = message
-                        } label: {
-                            Image(systemName: "arrowshape.turn.up.left")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("引用此消息")
-                        Button {
-                            Task { await fleet.rewindMessage(conv: conv, message: message) }
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("回退到此消息并重新编辑")
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(message.role == .user ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08))
-            )
-            if message.role != .user { Spacer(minLength: 48) }
-        }
-    }
-}
-
-private struct RemoteImageThumb: View {
-    let serverProfileId: String
-    let path: String
-    let name: String
-    @Bindable var fleet: FleetStore
-    @ViewState private var image: NSImage? = nil
-    @ViewState private var showLightbox = false
-
-    var body: some View {
-        Group {
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 260, maxHeight: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .onTapGesture { showLightbox = true }
-                    .help("点击查看大图")
-                    .sheet(isPresented: $showLightbox) {
-                        VStack(spacing: 0) {
-                            HStack {
-                                Text(name).font(.headline)
-                                Spacer()
-                                Button("关闭") { showLightbox = false }
-                                    .keyboardShortcut(.cancelAction)
-                            }
-                            .padding(12)
-                            Divider()
-                            ScrollView([.horizontal, .vertical]) {
-                                Image(nsImage: image)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .padding(16)
-                            }
-                        }
-                        .frame(minWidth: 720, minHeight: 520)
-                    }
-            } else {
-                Label(name, systemImage: "photo")
-                    .font(.caption2)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
-            }
-        }
-        .task(id: path) {
-            image = await fleet.fetchAttachmentImage(serverProfileId: serverProfileId, path: path)
-        }
+        .modifier(ChatDrop(target: target, fleet: fleet))
+        .id(target.bucket)
     }
 }
 

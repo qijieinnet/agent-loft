@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
+import ImageIO
 import LoftKit
 import Observation
+import UniformTypeIdentifiers
 
 enum WorkspaceTab: Hashable, Identifiable {
     case conversation(serverProfileId: String, convKey: String)
@@ -28,6 +30,12 @@ struct StagedUpload: Identifiable, Hashable {
     let size: Int64?
     let localPath: String?
     let isPendingUpload: Bool
+
+    var attachment: OutboxAttachment {
+        let type = UTType(filenameExtension: (name as NSString).pathExtension)
+        return OutboxAttachment(uploadId: isPendingUpload ? nil : id, localPath: localPath,
+                                filename: name, mimeType: type?.preferredMIMEType)
+    }
 
     init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil, isPendingUpload: Bool = false) {
         self.id = id
@@ -109,7 +117,17 @@ final class FleetStore {
     var dirOrderByServer: [String: [String]] = [:]
     var sidebarDirsByServer: [String: [SidebarDirMeta]] = [:]
     var resultReadsByServer: [String: [String: Int64]] = [:]
-    var currentUserByServer: [String: PublicUser] = [:]
+    var currentUserByServer: [String: PublicUser] = [:] {
+        didSet {
+            if oldValue.mapValues(\.id) != currentUserByServer.mapValues(\.id) { thumbnails.removeAllObjects() }
+        }
+    }
+    private let thumbnails: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 32
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
     var sidebarRemoteByServer: [String: SidebarRemoteAccess] = [:]
     var sidebarCreationServerId: String?
     private var savingSidebarOrder: Set<String> = []
@@ -129,6 +147,7 @@ final class FleetStore {
     var outboxByConv: [String: [OutboxEntry]] = [:]
     var liveStatusByConv: [String: String] = [:]
     var modelsByConv: [String: ConversationModelsResponse] = [:]
+    var draftSubmissions: Set<String> = []
     var stagedUploadsByConv: [String: [StagedUpload]] = [:]
 
     // Per-conversation & per-channel-topic isolated drafts, quotes, and mentions (fixes P1-07)
@@ -1331,14 +1350,7 @@ final class FleetStore {
             lastActionError = "本地发送队列未就绪，草稿已保留"
             return false
         }
-        let structuredAttachments = staged.map { item in
-            OutboxAttachment(
-                uploadId: item.isPendingUpload ? nil : item.id,
-                localPath: item.localPath,
-                filename: item.name,
-                mimeType: item.kind == "image" ? "image/png" : nil
-            )
-        }
+        let structuredAttachments = staged.map(\.attachment)
         let entry = OutboxEntry(
             kind: .conv,
             serverProfileId: conv.serverProfileId,
@@ -1362,9 +1374,8 @@ final class FleetStore {
         if quoteByConv[conv.id]?.id == capturedQuote?.id {
             quoteByConv.removeValue(forKey: conv.id)
         }
-        if stagedUploadsByConv[conv.id] == staged {
-            stagedUploadsByConv[conv.id] = []
-        }
+        let sent = Set(staged.map(\.id))
+        stagedUploadsByConv[conv.id]?.removeAll { sent.contains($0.id) }
         await reloadOutbox()
 
         let optimistic = ChatMessage(
@@ -1400,81 +1411,100 @@ final class FleetStore {
         }
     }
 
-    func stageFileURLs(_ urls: [URL], for conv: ConversationSummary) async {
-        for url in urls {
+    /// Keep the local copy until the outbox receives an acknowledgement. The same upload
+    /// pipeline handles online and offline drafts, including channel messages without text.
+    func stageFileURLs(_ urls: [URL], server: String, bucket: String) {
+        for url in urls where url.isFileURL {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let filename = url.lastPathComponent
-            let kind = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased()) ? "image" : "file"
-            let localCopy = Self.persistStagingCopy(serverProfileId: conv.serverProfileId, data: data, filename: filename)
-            if let api = apiClients[conv.serverProfileId] {
-                do {
-                    let uploaded = try await api.uploadConversationAttachment(
-                        convKey: conv.key,
-                        data: data,
-                        filename: filename
-                    )
-                    stagedUploadsByConv[conv.id, default: []].append(
-                        StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy, isPendingUpload: false)
-                    )
-                    continue
-                } catch {
-                    lastActionError = "当前离线，附件已暂存待联网重传：\(error.localizedDescription)"
-                }
+            guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  info.isRegularFile == true else {
+                lastActionError = "无法读取文件 \(url.lastPathComponent)"
+                continue
             }
-            // Offline fallback: keep in stagedUploadsByConv so sending queues local file for automatic upload on reconnect (fixes P1-03)
-            if let localCopy {
-                stagedUploadsByConv[conv.id, default: []].append(
-                    StagedUpload(id: "local_\(UUID().uuidString)", name: filename, kind: kind, size: Int64(data.count), localPath: localCopy, isPendingUpload: true)
-                )
-            } else {
-                lastActionError = "附件暂存失败：无法写入本地副本"
+            guard (info.fileSize ?? 0) <= 50 * 1024 * 1024 else {
+                lastActionError = "\(url.lastPathComponent) 超过 50 MB"
+                continue
             }
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+                lastActionError = "无法读取文件 \(url.lastPathComponent)"
+                continue
+            }
+            stageAttachment(data, name: url.lastPathComponent, server: server, bucket: bucket)
         }
     }
 
-    func removeStagedUpload(id: String, for conv: ConversationSummary) {
-        if let removed = stagedUploadsByConv[conv.id]?.first(where: { $0.id == id }),
-           let path = removed.localPath {
+    func stageAttachment(_ data: Data, name: String, server: String, bucket: String) {
+        guard data.count <= 50 * 1024 * 1024 else {
+            lastActionError = "\(name) 超过 50 MB"
+            return
+        }
+        guard let path = Self.persistStagingCopy(serverProfileId: server, data: data, filename: name) else {
+            lastActionError = "无法暂存 \(name)"
+            return
+        }
+        let isImage = UTType(filenameExtension: (name as NSString).pathExtension)?.conforms(to: .image) == true
+        stagedUploadsByConv[bucket, default: []].append(
+            StagedUpload(id: "local_\(UUID().uuidString)", name: name, kind: isImage ? "image" : "file",
+                         size: Int64(data.count), localPath: path, isPendingUpload: true)
+        )
+    }
+
+    func removeStagedUpload(id: String, bucket: String) {
+        guard !draftSubmissions.contains(bucket) else { return }
+        if let path = stagedUploadsByConv[bucket]?.first(where: { $0.id == id })?.localPath {
             Self.removeManagedStagingFileIfOwned(path)
         }
-        stagedUploadsByConv[conv.id]?.removeAll { $0.id == id }
+        stagedUploadsByConv[bucket]?.removeAll { $0.id == id }
     }
 
-    func pasteClipboardImage(for conv: ConversationSummary) async -> Bool {
-        let pb = NSPasteboard.general
-        guard let img = NSImage(pasteboard: pb),
-              let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
-            return false
+    @discardableResult
+    func submitChatDraft(_ target: ChatTarget) async -> Bool {
+        let key = target.bucket
+        guard draftSubmissions.insert(key).inserted else { return false }
+        defer { draftSubmissions.remove(key) }
+        if let conv = target.conversation { return await sendDraft(for: conv) }
+        guard let channel = target.channel, channel.archivedAt == nil else { return false }
+        let raw = draftTextByChannelBucket[key] ?? ""
+        let quote = quoteByChannelBucket[key]
+        let mentions = mentionedBotIdsByChannelBucket[key] ?? []
+        let staged = stagedUploadsByConv[key] ?? []
+        return await sendChannelMessage(serverProfileId: target.server, channelId: channel.id, text: raw,
+                                          topicId: target.topic, targetBotIds: mentions.sorted(), replyToId: quote?.id,
+                                          quoteText: quote.map { String($0.text.prefix(160)) }, staged: staged) {
+            if self.draftTextByChannelBucket[key] == raw { self.draftTextByChannelBucket[key] = "" }
+            if self.quoteByChannelBucket[key]?.id == quote?.id { self.quoteByChannelBucket.removeValue(forKey: key) }
+            if self.mentionedBotIdsByChannelBucket[key] == mentions { self.mentionedBotIdsByChannelBucket.removeValue(forKey: key) }
+            let sent = Set(staged.map(\.id))
+            self.stagedUploadsByConv[key]?.removeAll { sent.contains($0.id) }
         }
-        let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
-        let localCopy = Self.persistStagingCopy(serverProfileId: conv.serverProfileId, data: png, filename: filename)
-        if let api = apiClients[conv.serverProfileId] {
-            do {
-                let uploaded = try await api.uploadConversationAttachment(
-                    convKey: conv.key,
-                    data: png,
-                    filename: filename,
-                    mimeType: "image/png"
-                )
-                stagedUploadsByConv[conv.id, default: []].append(
-                    StagedUpload(id: uploaded.id, name: uploaded.name, kind: uploaded.kind, size: uploaded.size, localPath: localCopy, isPendingUpload: false)
-                )
-                return true
-            } catch {
-                lastActionError = "当前离线，粘贴图片已暂存待联网重传：\(error.localizedDescription)"
+    }
+
+    func agentModels(server: String, agent: String) async throws -> [ConversationModelItem] {
+        guard let api = apiClients[server] else { throw LoftAPIError.missingCredentials }
+        return try await api.fetchAgentModels(agent: agent)
+    }
+
+    func switchChatModel(_ target: ChatTarget, botId: String?, agent: String, model: String?, effort: String?) async throws {
+        guard let api = apiClients[target.server] else { throw LoftAPIError.missingCredentials }
+        if let conversation = target.conversation {
+            try await api.switchEngine(convKey: conversation.key, agent: agent, model: model, effort: effort)
+            guard let i = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
+            let changed = conversations[i].agent != agent
+            conversations[i].agent = agent
+            if changed || model != nil { conversations[i].model = model }
+            if changed || effort != nil { conversations[i].effort = effort }
+            try? await database?.upsertConversations([conversations[i]])
+            await loadModels(for: conversation)
+        } else if let channel = target.channel, let botId {
+            guard target.permits(agent), channel.bots?.contains(where: { $0.botId == botId && $0.unavailableReason == nil }) == true
+            else { throw LoftAPIError.serverError(statusCode: 400, message: "当前话题或 Bot 不支持该引擎") }
+            let updated = try await api.switchChannelEngine(channelId: channel.id, botId: botId, topicId: target.topic,
+                                                            agent: agent, model: model, effort: effort)
+            if let i = channelsByServer[target.server]?.firstIndex(where: { $0.id == channel.id }) {
+                channelsByServer[target.server]?[i] = updated
             }
         }
-        if let localCopy {
-            stagedUploadsByConv[conv.id, default: []].append(
-                StagedUpload(id: "local_\(UUID().uuidString)", name: filename, kind: "image", size: Int64(png.count), localPath: localCopy, isPendingUpload: true)
-            )
-            return true
-        }
-        return false
     }
 
     func renameConversation(_ conv: ConversationSummary, title: String) async {
@@ -1533,12 +1563,32 @@ final class FleetStore {
         }
     }
 
-    func fetchAttachmentImage(serverProfileId: String, path: String) async -> NSImage? {
+    func cachedThumbnail(server: String, path: String) -> NSImage? {
+        thumbnails.object(forKey: "\(server)\0\(path)" as NSString)
+    }
+
+    func cacheThumbnail(_ image: NSImage, server: String, path: String) {
+        let rep = image.representations.first
+        let cost = max(1, rep?.pixelsWide ?? 0) * max(1, rep?.pixelsHigh ?? 0) * 4
+        thumbnails.setObject(image, forKey: "\(server)\0\(path)" as NSString, cost: cost)
+    }
+
+    func fetchAttachmentImage(serverProfileId: String, path: String, thumbnail: Bool) async -> NSImage? {
+        if thumbnail, let cached = cachedThumbnail(server: serverProfileId, path: path) { return cached }
         guard let api = apiClients[serverProfileId],
-              let data = try? await api.downloadFileData(path: path) else {
-            return nil
-        }
-        return NSImage(data: data)
+              let data = try? await api.downloadFileData(path: path),
+              !Task.isCancelled, apiClients[serverProfileId] === api else { return nil }
+        guard thumbnail else { return NSImage(data: data) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 800
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let image = NSImage(cgImage: bitmap, size: .zero)
+        cacheThumbnail(image, server: serverProfileId, path: path)
+        return image
     }
 
     func loadModels(for conv: ConversationSummary) async {
@@ -1547,22 +1597,6 @@ final class FleetStore {
             modelsByConv[conv.id] = try await api.fetchConversationModels(convKey: conv.key)
         } catch {
             lastActionError = "加载模型列表失败：\(error.localizedDescription)"
-        }
-    }
-
-    func switchEngine(for conv: ConversationSummary, agent: String, model: String? = nil, effort: String? = nil) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
-        do {
-            try await api.switchEngine(convKey: conv.key, agent: agent, model: model, effort: effort)
-            if let idx = conversations.firstIndex(where: { $0.id == conv.id }) {
-                conversations[idx].agent = agent
-                if let model { conversations[idx].model = model }
-                if let effort { conversations[idx].effort = effort }
-                try? await database?.upsertConversations([conversations[idx]])
-            }
-            await loadModels(for: conv)
-        } catch {
-            lastActionError = "切换引擎/模型失败：\(error.localizedDescription)"
         }
     }
 
@@ -1598,10 +1632,12 @@ final class FleetStore {
         topicId: String? = nil,
         targetBotIds: [String],
         replyToId: String? = nil,
-        quoteText: String? = nil
+        quoteText: String? = nil,
+        staged: [StagedUpload] = [],
+        onQueued: () -> Void = {}
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty || !staged.isEmpty else { return false }
         guard let db = database else {
             lastActionError = "本地发送队列未就绪，草稿已保留"
             return false
@@ -1614,6 +1650,9 @@ final class FleetStore {
             text: trimmed,
             topicId: topicId,
             targetBotIds: targetBotIds,
+            uploadIds: staged.filter { !$0.isPendingUpload }.map(\.id),
+            localFilePaths: staged.compactMap(\.localPath),
+            attachments: staged.map(\.attachment),
             replyToId: replyToId,
             quoteText: quoteText
         )
@@ -1623,6 +1662,7 @@ final class FleetStore {
             lastActionError = "群组消息入队失败，草稿已保留：\(error.localizedDescription)"
             return false
         }
+        onQueued()
         await reloadOutbox()
         await flushOutbox(forServerProfileId: serverProfileId)
         return true
@@ -2570,7 +2610,22 @@ final class FleetStore {
         channelMessagesById[bucket] = list
     }
 
+    // Coalesce overlapping sends and reconnects without uploading a local file twice.
+    private var flushingProfiles: Set<String> = []
+    private var flushRequested: Set<String> = []
+
     func flushOutbox(forServerProfileId profileId: String) async {
+        guard flushingProfiles.insert(profileId).inserted else {
+            flushRequested.insert(profileId)
+            return
+        }
+        defer { flushingProfiles.remove(profileId) }
+        repeat {
+            await flushPendingBatch(profileId)
+        } while flushRequested.remove(profileId) != nil
+    }
+
+    private func flushPendingBatch(_ profileId: String) async {
         guard let db = database else { return }
         guard let entries = try? await db.pendingOutbox(serverProfileId: profileId), !entries.isEmpty else { return }
         for entry in entries {
@@ -2650,6 +2705,12 @@ final class FleetStore {
         var updatedSpecs: [OutboxAttachment] = []
         var uploadIds: [String] = []
         for spec in specs {
+            // Server-side library picks have an upload ID but no local copy.
+            if spec.localPath == nil, let existing = spec.uploadId, !existing.isEmpty {
+                uploadIds.append(existing)
+                updatedSpecs.append(spec)
+                continue
+            }
             guard let path = spec.localPath,
                   !path.isEmpty,
                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {

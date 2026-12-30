@@ -14,6 +14,19 @@ public struct AttachmentInfo: Codable, Sendable, Hashable, Identifiable {
     public let path: String
     public let size: Int64?
 
+    public init(from decoder: Decoder) throws {
+        // Older history events only store a display name, never use it as a file path.
+        if let legacyName = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(kind: "file", name: legacyName, path: "")
+            return
+        }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(kind: values.decode(String.self, forKey: .kind),
+                      name: values.decode(String.self, forKey: .name),
+                      path: values.decode(String.self, forKey: .path),
+                      size: values.decodeIfPresent(Int64.self, forKey: .size))
+    }
+
     public init(kind: String, name: String, path: String, size: Int64? = nil) {
         self.kind = kind
         self.name = name
@@ -308,7 +321,7 @@ public struct ChannelTopicItem: Codable, Sendable, Hashable, Identifiable {
     public let pendingCount: Int?
 
     public var isReadOnly: Bool {
-        readOnly == true || id.hasPrefix("read_") || id.hasPrefix("ask_")
+        readOnly == true || mode == "read" || mode == "ask" || id.hasPrefix("read_") || id.hasPrefix("ask_")
     }
 }
 
@@ -346,12 +359,21 @@ public struct ChannelScheduleItem: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+public struct ChannelEngine: Codable, Sendable, Hashable {
+    public let agent: String
+    public let model: String?
+    public let effort: String?
+}
+
 public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
     public var id: String { botId }
     public let botId: String
     public let name: String
     public let avatar: String?
     public let expert: BotExpertBadge?
+    public let topicEngines: [String: ChannelEngine]?
+    public let effort: String?
+    public let unavailableReason: String?
     public let isLead: Bool?
     public let busy: Bool?
     public let agent: String?
@@ -361,6 +383,7 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
 public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
+    public let isShared: Bool?
     public let title: String?
     public let avatar: String?
     public let icon: String?

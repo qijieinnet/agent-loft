@@ -12,7 +12,7 @@ enum SidebarPalette {
     static let border = gray(0xe5, 0x3a)
     static let accent = Color(red: 0.145, green: 0.388, blue: 0.922)
 
-    private static func gray(_ light: Int, _ dark: Int) -> Color {
+    static func gray(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
             let v = CGFloat(value) / 255

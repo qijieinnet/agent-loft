@@ -420,6 +420,27 @@ public actor LoftAPIClient {
         try await sendJSON(segments: ["api", "conversations", convKey, "models"], method: "GET", authenticated: true)
     }
 
+    public func fetchAgentModels(agent: String) async throws -> [ConversationModelItem] {
+        let response: ConversationModelsResponse = try await sendJSON(
+            segments: ["api", "agents", agent, "models"], method: "GET", authenticated: true
+        )
+        return response.models
+    }
+
+    public func switchChannelEngine(channelId: String, botId: String, topicId: String?,
+                                    agent: String, model: String?, effort: String?) async throws -> ChannelSummary {
+        struct Result: Decodable { let channel: ChannelSummary }
+        var body = ["agent": agent]
+        body["model"] = model
+        body["effort"] = effort
+        body["topicId"] = topicId
+        let result: Result = try await sendJSON(
+            segments: ["api", "channels", channelId, "bots", botId, "engine"],
+            method: "POST", body: body, authenticated: true
+        )
+        return result.channel
+    }
+
     public func switchEngine(convKey: String, agent: String, model: String? = nil, effort: String? = nil) async throws {
         struct Payload: Encodable {
             let agent: String
