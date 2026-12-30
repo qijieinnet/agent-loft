@@ -18,6 +18,8 @@ public enum LoftWSEvent: Sendable {
     case channelsChanged(channelId: String?)
     case botsChanged(botId: String?)
     case notice(title: String, body: String, convKey: String)
+    case realtimeAudio(Data)
+    case realtimeEvent(convKey: String, type: String, role: String?, text: String?)
     case rawFrame(type: String, payload: Data)
 }
 
@@ -180,6 +182,22 @@ public actor LoftWebSocketClient {
         await sendRaw(frame)
     }
 
+    public func startRealtimeVoice(convKey: String, voice: String? = nil, language: String? = nil) async throws {
+        var frame: [String: Any] = ["t": "rt", "op": "start", "key": convKey]
+        if let voice, !voice.isEmpty { frame["voice"] = voice }
+        if let language, !language.isEmpty { frame["language"] = language }
+        try await sendRequest(frame, timeoutSeconds: 20)
+    }
+
+    public func stopRealtimeVoice(convKey: String) async throws {
+        try await sendRequest(["t": "rt", "op": "stop", "key": convKey], timeoutSeconds: 10)
+    }
+
+    public func sendRealtimeAudio(_ pcm24kMonoInt16: Data) async {
+        guard let task = socketTask, !pcm24kMonoInt16.isEmpty else { return }
+        try? await task.send(.data(pcm24kMonoInt16))
+    }
+
     // MARK: - Internals
 
     private func tearDownSocketOnly() {
@@ -232,7 +250,7 @@ public actor LoftWebSocketClient {
                             await self.handleTextFrame(data)
                         }
                     case .data(let data):
-                        await self.handleTextFrame(data)
+                        await self.handleBinaryFrame(data)
                     @unknown default:
                         break
                     }
@@ -256,6 +274,10 @@ public actor LoftWebSocketClient {
         if !stopped {
             continuation?.yield(.disconnected(reason: reason, authRevoked: authRevoked))
         }
+    }
+
+    private func handleBinaryFrame(_ data: Data) {
+        continuation?.yield(.realtimeAudio(data))
     }
 
     private func handleTextFrame(_ data: Data) {
@@ -390,6 +412,15 @@ public actor LoftWebSocketClient {
                let body = object["body"] as? String {
                 let key = object["key"] as? String ?? ""
                 continuation?.yield(.notice(title: title, body: body, convKey: key))
+            }
+
+        case "rt":
+            if let convKey = object["key"] as? String,
+               let ev = object["ev"] as? [String: Any],
+               let evType = ev["type"] as? String {
+                let role = ev["role"] as? String
+                let text = (ev["delta"] as? String) ?? (ev["text"] as? String) ?? (ev["reason"] as? String) ?? (ev["message"] as? String)
+                continuation?.yield(.realtimeEvent(convKey: convKey, type: evType, role: role, text: text))
             }
 
         default:

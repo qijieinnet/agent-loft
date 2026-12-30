@@ -40,6 +40,23 @@ if [[ -f "$ICON_SRC" ]] && command -v iconutil >/dev/null 2>&1; then
   rm -rf "${ICONSET:h}"
 fi
 
+# 同步编译并内置 Apple Silicon 原生 Agent Loft Bridge.app（日历/通讯录/提醒/备忘录/邮件/相册）
+BRIDGE_DIR="$REPO_ROOT/desktop/bridge"
+if [[ -d "$BRIDGE_DIR/Sources" ]]; then
+  BRIDGE_APP="$APP_BUNDLE/Contents/Resources/Agent Loft Bridge.app"
+  mkdir -p "$BRIDGE_APP/Contents/MacOS" "$BRIDGE_APP/Contents/Resources"
+  swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$BRIDGE_DIR"/Sources/*.swift -o "$BRIDGE_APP/Contents/MacOS/agent-loft-apple"
+  if [[ "$CONFIG" == "release" ]] && command -v strip >/dev/null 2>&1; then
+    strip -x "$BRIDGE_APP/Contents/MacOS/agent-loft-apple" || true
+  fi
+  cp "$BRIDGE_DIR/Info.plist" "$BRIDGE_APP/Contents/Info.plist"
+  cp "$BRIDGE_DIR/Resources/notes.js" "$BRIDGE_DIR/Resources/mail.js" "$BRIDGE_APP/Contents/Resources/"
+  if [[ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]]; then
+    cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$BRIDGE_APP/Contents/Resources/icon.icns"
+  fi
+  codesign --force --sign - "$BRIDGE_APP"
+fi
+
 codesign --force --sign - "$APP_BUNDLE"
 echo "[bundle] arch: $(lipo -info "$APP_BUNDLE/Contents/MacOS/AgentLoftMac")"
 echo "[bundle] ready: $APP_BUNDLE ($(du -sh "$APP_BUNDLE" | awk '{print $1}'))"

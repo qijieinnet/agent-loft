@@ -392,6 +392,81 @@ public actor LoftAPIClient {
         let _: EmptyResponse = try await sendJSON(path: "/api/terminals/\(encoded)", method: "DELETE", authenticated: true)
     }
 
+    // MARK: - New Conversations, Memos & Tasks
+
+    public func listDirs(path subPath: String = "") async throws -> WorkspaceDirListing {
+        var query: [URLQueryItem] = []
+        if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
+        return try await sendJSON(path: "/api/dirs", query: query, method: "GET", authenticated: true)
+    }
+
+    public func createConversation(agent: String, cwd: String? = nil, worktree: Bool = false) async throws -> BootstrapConversationDTO {
+        struct Payload: Encodable {
+            let agent: String
+            let cwd: String?
+            let worktree: Bool?
+        }
+        return try await sendJSON(
+            path: "/api/conversations",
+            method: "POST",
+            body: Payload(agent: agent, cwd: cwd?.isEmpty == true ? nil : cwd, worktree: worktree ? true : nil),
+            authenticated: true
+        )
+    }
+
+    public func listMemoSources() async throws -> [MemoSourceItem] {
+        try await sendJSON(path: "/api/memos/sources", method: "GET", authenticated: true)
+    }
+
+    public func listMemoTree(sourceId: String, path subPath: String = "") async throws -> MemoTreeResponse {
+        var query = [URLQueryItem(name: "source", value: sourceId)]
+        if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
+        return try await sendJSON(path: "/api/memos/tree", query: query, method: "GET", authenticated: true)
+    }
+
+    public func readMemoFile(sourceId: String, path filePath: String) async throws -> MemoFileResponse {
+        try await sendJSON(
+            path: "/api/memos/file",
+            query: [
+                URLQueryItem(name: "source", value: sourceId),
+                URLQueryItem(name: "path", value: filePath)
+            ],
+            method: "GET",
+            authenticated: true
+        )
+    }
+
+    public func saveMemoFile(sourceId: String, path filePath: String, text: String, version: String?) async throws -> MemoSaveResponse {
+        struct Payload: Encodable {
+            let text: String
+            let version: String?
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(text, forKey: .text)
+                if let version {
+                    try c.encode(version, forKey: .version)
+                } else {
+                    try c.encodeNil(forKey: .version)
+                }
+            }
+            enum CodingKeys: String, CodingKey { case text, version }
+        }
+        return try await sendJSON(
+            path: "/api/memos/file",
+            query: [
+                URLQueryItem(name: "source", value: sourceId),
+                URLQueryItem(name: "path", value: filePath)
+            ],
+            method: "PUT",
+            body: Payload(text: text, version: version),
+            authenticated: true
+        )
+    }
+
+    public func listTasks() async throws -> TasksListResponse {
+        try await sendJSON(path: "/api/tasks", method: "GET", authenticated: true)
+    }
+
     // MARK: - Internal Request Pipeline
 
     private func refreshCredentials(using current: DeviceCredentials) async throws -> DeviceCredentials {

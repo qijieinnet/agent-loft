@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
     @ViewState private var showTerminalSheet = false
+    @ViewState private var showMemosSheet = false
 
     var body: some View {
         NavigationSplitView {
@@ -15,6 +16,30 @@ struct MainShellView: View {
             VStack(spacing: 0) {
                 if !fleet.openTabs.isEmpty {
                     SessionTabStrip(fleet: fleet)
+                    Divider()
+                }
+                if fleet.voiceCall.isActive {
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(fleet.voiceCall.liveTranscript.isEmpty ? fleet.voiceCall.statusText : fleet.voiceCall.liveTranscript)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(fleet.voiceCall.isMuted ? "取消静音" : "静音") {
+                            fleet.voiceCall.toggleMute()
+                        }
+                        .controlSize(.small)
+                        Button("挂断") {
+                            Task { await fleet.stopVoiceCall() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.12))
                     Divider()
                 }
                 if let activeChannel = fleet.activeChannel {
@@ -49,6 +74,37 @@ struct MainShellView: View {
                 }
 
                 Button {
+                    fleet.showNewConversationSheet = true
+                } label: {
+                    Label("新建会话", systemImage: "square.and.pencil")
+                }
+                .help("新建项目或专家会话")
+
+                Button {
+                    showMemosSheet = true
+                } label: {
+                    Label("备忘录", systemImage: "note.text")
+                }
+                .help("打开原生备忘录工作台")
+                .disabled(activeServerIdForTerminal == nil)
+
+                if let conv = fleet.activeConversation {
+                    Button {
+                        Task {
+                            if fleet.voiceCall.isActive {
+                                await fleet.stopVoiceCall()
+                            } else {
+                                await fleet.startVoiceCall(for: conv)
+                            }
+                        }
+                    } label: {
+                        Label("语音通话", systemImage: fleet.voiceCall.isActive ? "phone.down.fill" : "phone")
+                    }
+                    .tint(fleet.voiceCall.isActive ? .red : nil)
+                    .help("原生 24kHz 实时语音通话")
+                }
+
+                Button {
                     showTerminalSheet = true
                 } label: {
                     Label("终端", systemImage: "terminal")
@@ -73,6 +129,14 @@ struct MainShellView: View {
         }
         .sheet(isPresented: $fleet.showAddServerSheet) {
             AddServerSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $fleet.showNewConversationSheet) {
+            NewConversationSheet(fleet: fleet)
+        }
+        .sheet(isPresented: $showMemosSheet) {
+            if let srvId = activeServerIdForTerminal {
+                MemosWorkbenchView(fleet: fleet, serverProfileId: srvId)
+            }
         }
         .sheet(isPresented: $showTerminalSheet) {
             if let srvId = activeServerIdForTerminal {

@@ -132,6 +132,10 @@ struct SettingsView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
+                        Button("同步目录") {
+                            Task { _ = await fleet.syncDirectoryFromServer(profileId: profile.id) }
+                        }
+                        .controlSize(.small)
                         Button(role: .destructive) {
                             Task { await fleet.removeServer(profile) }
                         } label: {
@@ -142,6 +146,33 @@ struct SettingsView: View {
                 }
             }
             .tabItem { Label("服务器", systemImage: "server.rack") }
+
+            Form {
+                if let snap = fleet.localServerSnapshot {
+                    LabeledContent("运行状态", value: snap.running ? "运行中" : "未运行")
+                    LabeledContent("本地地址", value: snap.url.absoluteString)
+                    LabeledContent("数据目录", value: snap.homeDir)
+                    LabeledContent("LaunchAgent", value: snap.launchAgentInstalled ? "已安装开机自启" : "未安装")
+                    HStack(spacing: 10) {
+                        Button("重启本机服务") {
+                            Task { await fleet.restartLocalServer() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("停止服务") {
+                            Task { await fleet.stopLocalServer() }
+                        }
+                        Button("打开日志目录") {
+                            LocalServerManager.openLogsFolder()
+                        }
+                    }
+                } else {
+                    Button("检测本机服务端") {
+                        Task { await fleet.refreshLocalServerStatus() }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("本机服务", systemImage: "desktopcomputer") }
 
             List {
                 ForEach(fleet.profiles) { profile in

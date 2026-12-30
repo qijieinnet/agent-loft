@@ -55,8 +55,11 @@ final class FleetStore {
     var activeTab: WorkspaceTab? = nil
     var inspectorVisible: Bool = false
     var showAddServerSheet: Bool = false
+    var showNewConversationSheet: Bool = false
     var composerText: String = ""
     var networkSnapshot: NetworkSnapshot = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
+    var localServerSnapshot: LocalServerSnapshot? = nil
+    let voiceCall = VoiceCallManager()
 
     private var database: LoftDatabase?
     private let credentialStore: CredentialStore = KeychainCredentialStore()
@@ -199,13 +202,16 @@ final class FleetStore {
             self.database = try? LoftDatabase(path: ":memory:")
         }
 
+        let localSnap = await LocalServerManager.inspect()
+        self.localServerSnapshot = localSnap
+
         if profiles.isEmpty {
             let local = ServerProfile(
                 id: "local-default",
                 name: "本机",
                 icon: "💻",
                 endpoints: [
-                    ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!, label: "127.0.0.1:8800")
+                    ServerEndpoint(kind: .local, url: localSnap.url, label: "127.0.0.1:\(localSnap.port)")
                 ]
             )
             profiles = [local]
@@ -676,6 +682,133 @@ final class FleetStore {
         return LoftTerminalClient(apiClient: api, session: makeSession(for: profile))
     }
 
+    // MARK: - New Conversations, Memos, Directory Sync, Local Server & Voice
+
+    func listDirs(serverProfileId: String, path: String = "") async -> WorkspaceDirListing? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.listDirs(path: path)
+    }
+
+    func createAndOpenConversation(serverProfileId: String, agent: String, cwd: String?, worktree: Bool) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let dto = try await api.createConversation(agent: agent, cwd: cwd, worktree: worktree)
+        let summary = ConversationSummary(
+            serverProfileId: serverProfileId,
+            key: dto.key,
+            title: dto.title ?? dto.key,
+            agent: dto.agent ?? agent,
+            model: dto.model,
+            effort: dto.effort,
+            cwd: dto.cwd,
+            botId: dto.botId,
+            botRole: dto.botRole,
+            busy: dto.busy ?? false,
+            unreadCount: 0,
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            syncedSeq: 0
+        )
+        try? await database?.upsertConversations([summary])
+        if let db = database, let all = try? await db.listConversations() {
+            conversations = all
+        } else {
+            conversations.insert(summary, at: 0)
+        }
+        await openConversation(serverProfileId: serverProfileId, convKey: summary.key)
+    }
+
+    func listMemoSources(serverProfileId: String) async -> [MemoSourceItem] {
+        guard let api = apiClients[serverProfileId] else { return [] }
+        return (try? await api.listMemoSources()) ?? []
+    }
+
+    func listMemoTree(serverProfileId: String, sourceId: String, path: String) async -> MemoTreeResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.listMemoTree(sourceId: sourceId, path: path)
+    }
+
+    func readMemoFile(serverProfileId: String, sourceId: String, path: String) async -> MemoFileResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.readMemoFile(sourceId: sourceId, path: path)
+    }
+
+    func saveMemoFile(serverProfileId: String, sourceId: String, path: String, text: String, version: String?) async -> MemoSaveResponse? {
+        guard let api = apiClients[serverProfileId] else { return nil }
+        return try? await api.saveMemoFile(sourceId: sourceId, path: path, text: text, version: version)
+    }
+
+    func syncDirectoryFromServer(profileId: String) async -> Int {
+        guard let api = apiClients[profileId],
+              let dir = try? await api.fetchDirectory() else {
+            return 0
+        }
+        var added = 0
+        for item in dir.list {
+            let exists = profiles.contains { p in
+                (item.serverId != nil && p.serverId == item.serverId) ||
+                p.endpoints.contains { $0.url.absoluteString == item.url }
+            }
+            if exists { continue }
+            var endpoints = item.endpoints ?? []
+            if endpoints.isEmpty, let url = URL(string: item.url) {
+                endpoints = [ServerEndpoint(kind: .wan, url: url)]
+            }
+            guard !endpoints.isEmpty else { continue }
+            let peer = ServerProfile(
+                id: "hub_\(item.id)",
+                serverId: item.serverId,
+                name: item.name,
+                icon: item.icon ?? "🌐",
+                endpoints: endpoints
+            )
+            try? await database?.upsertServerProfile(peer)
+            profiles.append(peer)
+            added += 1
+        }
+        if added > 0 {
+            await reconnectAll()
+        }
+        return added
+    }
+
+    func refreshLocalServerStatus() async {
+        localServerSnapshot = await LocalServerManager.inspect()
+    }
+
+    func restartLocalServer() async {
+        _ = await LocalServerManager.restartService()
+        try? await Task.sleep(for: .seconds(1.5))
+        await refreshLocalServerStatus()
+        await reconnectAll()
+    }
+
+    func stopLocalServer() async {
+        _ = await LocalServerManager.stopService()
+        try? await Task.sleep(for: .seconds(1))
+        await refreshLocalServerStatus()
+    }
+
+    func startVoiceCall(for conv: ConversationSummary) async {
+        guard let ws = wsClients[conv.serverProfileId] else { return }
+        do {
+            try await ws.startRealtimeVoice(convKey: conv.key)
+            try voiceCall.start(serverProfileId: conv.serverProfileId, convKey: conv.key) { pcm in
+                Task { await ws.sendRealtimeAudio(pcm) }
+            }
+        } catch {
+            voiceCall.stop()
+            liveStatusByConv[conv.id] = "语音启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    func stopVoiceCall() async {
+        let srv = voiceCall.activeServerProfileId
+        let key = voiceCall.activeConvKey
+        voiceCall.stop()
+        if let srv, let key, let ws = wsClients[srv] {
+            try? await ws.stopRealtimeVoice(convKey: key)
+        }
+    }
+
     // MARK: - Background Watchers & WS Dispatch
 
     private func startNetworkWatcher() {
@@ -860,6 +993,18 @@ final class FleetStore {
 
                 case .notice(let title, let body, let convKey):
                     NotificationManager.shared.deliverIfAppropriate(title: title, body: body, threadIdentifier: convKey)
+
+                case .realtimeAudio(let pcm):
+                    self.voiceCall.playIncomingPCM(pcm)
+
+                case .realtimeEvent(_, let type, let role, let text):
+                    if type == "transcript", let text {
+                        self.voiceCall.appendTranscript(role: role, delta: text, done: false)
+                    } else if type == "transcript_done", let text {
+                        self.voiceCall.appendTranscript(role: role, delta: text, done: true)
+                    } else if type == "closed" {
+                        self.voiceCall.stop()
+                    }
 
                 case .rawFrame:
                     break
