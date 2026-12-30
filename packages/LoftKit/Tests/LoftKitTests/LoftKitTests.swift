@@ -83,6 +83,36 @@ func endpointRaceScopesGatewayHeadersStrictly() async throws {
     // Empty allowedOrigins MUST deny even on HTTPS WAN (fixes P0-01)
     let emptyAllowed = GatewayAuthConfig(cfAccessClientId: "cf-id", allowedOrigins: [])
     #expect(emptyAllowed.scopedHeaders(for: ServerEndpoint(kind: .wan, url: sameOrigin), cfAccessClientSecret: "sec").isEmpty)
+
+    // Dual-WAN failover: primary WAN authorized, secondary backup WAN MUST receive 0 gateway headers!
+    let primaryWAN = URL(string: "https://primary.example.com")!
+    let backupWAN = URL(string: "https://backup.example.com")!
+    let dualProfile = ServerProfile(
+        id: "srv-dual-wan",
+        serverId: "srv_expected_01",
+        trustedFingerprint: "sha256:trusted-fp",
+        name: "Dual WAN",
+        endpoints: [
+            ServerEndpoint(kind: .wan, url: primaryWAN, priority: 10),
+            ServerEndpoint(kind: .wan, url: backupWAN, priority: 20)
+        ],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cf-id", allowedOrigins: ["https://primary.example.com"])
+    )
+    let dualRecorder = HeaderRecorder()
+    let dualProber = MockProber { endpoint, headers in
+        if endpoint.url == primaryWAN {
+            await dualRecorder.record(kind: .wan, headers: headers)
+            throw URLError(.cannotConnectToHost)
+        } else {
+            await dualRecorder.record(kind: .overlay, headers: headers) // store backup headers under distinct slot
+            return (ServerIdentity(serverId: "srv_expected_01", fingerprint: "sha256:trusted-fp"), 20)
+        }
+    }
+    let dualResolved = try await EndpointRaceRouter(prober: dualProber).resolve(profile: dualProfile, cfAccessClientSecret: "sec")
+    #expect(dualResolved.endpoint.url == backupWAN)
+    let dualCaptured = await dualRecorder.snapshot()
+    #expect(dualCaptured[.wan]?.count == 2)
+    #expect((dualCaptured[.overlay] ?? [:]).isEmpty)
 }
 
 @Test("P0-01: TOFUTrustDelegate blocks cross-origin redirects for body-bearing/POST requests and strips GET headers")
@@ -465,6 +495,8 @@ func releaseUpdaterSemverAndTagPrefix() {
     #expect(ReleaseUpdater.isNewer("0.1.0-alpha.2", than: "0.1.0-alpha.1") == true)
     #expect(ReleaseUpdater.isNewer("1.0.0-10000000000000000000", than: "1.0.0-9999999999999999999") == true)
     #expect(ReleaseUpdater.isNewer("1.0.0-9999999999999999999", than: "1.0.0-10000000000000000000") == false)
+    #expect(ReleaseUpdater.isNewer("10000000000000000000.0.0", than: "9999999999999999999.0.0") == true)
+    #expect(ReleaseUpdater.isNewer("9999999999999999999.0.0", than: "10000000000000000000.0.0") == false)
     #expect(ReleaseUpdater.isNewer("0.1.0-alpha.1", than: "0.1.0") == false)
     #expect(ReleaseUpdater.isNewer("0.2.0", than: "0.2.0") == false)
     #expect(ReleaseUpdater.isNewer("0.1.9", than: "0.2.0") == false)

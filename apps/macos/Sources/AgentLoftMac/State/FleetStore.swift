@@ -461,7 +461,8 @@ final class FleetStore {
         do {
             resolved = try await router.resolve(profile: profile, cfAccessClientSecret: storedSecret)
         } catch {
-            // Surface first-time self-signed TLS cert fingerprint immediately on initial add (fixes P1-08)
+            // Capture any observed untrusted TLS fingerprint before cleaning up temporary session on brand-new failed add (fixes P1-08)
+            var tlsUntrusted: LoftTLSUntrustedError? = nil
             if let delegate = trustDelegatesByServer[profile.id] {
                 for ep in profile.endpoints where ep.isHTTPS {
                     if let host = ep.url.host(),
@@ -473,11 +474,26 @@ final class FleetStore {
                             host: host,
                             fingerprint: observedFP
                         )
-                        throw LoftTLSUntrustedError(host: host, fingerprint: observedFP)
+                        tlsUntrusted = LoftTLSUntrustedError(host: host, fingerprint: observedFP)
+                        break
                     }
                 }
             }
+            if existing == nil {
+                sessionsByServer.removeValue(forKey: profile.id)?.invalidateAndCancel()
+                trustDelegatesByServer.removeValue(forKey: profile.id)
+            }
+            if let tlsUntrusted {
+                throw tlsUntrusted
+            }
             throw error
+        }
+        // Clear any stale TLS trust prompt once this host/profile succeeds
+        if let prompt = pendingTLSTrustPrompt {
+            let hostTrusted = mergedPins[prompt.host.lowercased()] == prompt.fingerprint.lowercased()
+            if prompt.serverProfileId == profile.id || hostTrusted {
+                pendingTLSTrustPrompt = nil
+            }
         }
         profile.serverId = resolved.identity.serverId
         profile.trustedFingerprint = resolved.identity.fingerprint
@@ -2006,6 +2022,9 @@ final class FleetStore {
         }
         outboxByConv = grouped
     }
+
+    /// Active URLSession count (internal for lifecycle regression tests).
+    var activeSessionCount: Int { sessionsByServer.count }
 
     /// Reuses a single isolated URLSession (private ephemeral cookie jar!) & TOFUTrustDelegate per server profile (fixes P0-01).
     func sessionFor(profile: ServerProfile) -> URLSession {

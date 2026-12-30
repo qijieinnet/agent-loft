@@ -35,14 +35,15 @@ private struct GitHubReleaseDTO: Decodable {
 
 /// Checks GitHub Releases (`desktop-v*` / `macos-v*`) for newer Apple Silicon builds.
 public enum ReleaseUpdater {
-    /// Standard SemVer 2.0.0 precedence comparison (handles release > prerelease, e.g. `0.1.0` > `0.1.0-alpha.1`).
+    /// Standard SemVer 2.0.0 precedence comparison (arbitrary-precision numeric core & prerelease identifiers, release > prerelease).
     public static func isNewer(_ candidate: String, than current: String) -> Bool {
         let a = parseSemver(candidate)
         let b = parseSemver(current)
         for i in 0..<max(a.core.count, b.core.count) {
-            let av = i < a.core.count ? a.core[i] : 0
-            let bv = i < b.core.count ? b.core[i] : 0
-            if av != bv { return av > bv }
+            let av = i < a.core.count ? a.core[i] : "0"
+            let bv = i < b.core.count ? b.core[i] : "0"
+            let cmp = compareUnsignedDecimalStrings(av, bv)
+            if cmp != 0 { return cmp > 0 }
         }
         // Core versions are equal: stable release outranks prerelease
         switch (a.prerelease.isEmpty, b.prerelease.isEmpty) {
@@ -83,12 +84,15 @@ public enum ReleaseUpdater {
         return sa > sb ? 1 : -1
     }
 
-    private static func parseSemver(_ raw: String) -> (core: [Int], prerelease: [String]) {
+    private static func parseSemver(_ raw: String) -> (core: [String], prerelease: [String]) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let withoutBuild = trimmed.split(separator: "+", maxSplits: 1).first.map(String.init) ?? trimmed
         let parts = withoutBuild.split(separator: "-", maxSplits: 1)
         let coreStr = parts.first.map(String.init) ?? withoutBuild
-        let core = coreStr.split(separator: ".").map { Int($0) ?? 0 }
+        let core = coreStr.split(separator: ".").map { seg -> String in
+            let s = String(seg)
+            return isAllASCIIUnsignedDigits(s) ? s : "0"
+        }
         let pre = parts.count > 1 ? parts[1].split(separator: ".").map(String.init) : []
         return (core, pre)
     }

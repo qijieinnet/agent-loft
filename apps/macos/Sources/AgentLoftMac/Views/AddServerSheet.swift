@@ -1,6 +1,86 @@
 import LoftKit
 import SwiftUI
 
+/// Pure, testable endpoint & gateway-origin editor for Add/Edit Server sheet (fixes P0-01 & P1-08).
+enum ServerEndpointEditor {
+    static func normalizedURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        return URL(string: withScheme)
+    }
+
+    static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host()?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    /// Populates form fields without converting LAN-only or Overlay-only profiles into WAN primary endpoints.
+    static func initialFormFields(for existing: ServerProfile?) -> (primaryURLText: String, lanURLText: String) {
+        guard let existing else {
+            return ("http://127.0.0.1:8800", "")
+        }
+        let primary = existing.endpoints.first(where: { $0.kind == .wan || $0.kind == .local })?.url.absoluteString ?? ""
+        let lan = existing.endpoints.first(where: { $0.kind == .lan })?.url.absoluteString ?? ""
+        return (primary, lan)
+    }
+
+    /// Updates primary & first LAN endpoints in-place while preserving ALL original IDs, kinds, labels, priorities, and extra endpoints.
+    static func buildEndpoints(primaryURLText: String, lanURLText: String, existing: ServerProfile?) -> [ServerEndpoint] {
+        let primaryURL = normalizedURL(primaryURLText)
+        let lanURL = normalizedURL(lanURLText)
+
+        if let existing {
+            var updated = existing.endpoints
+            let primaryIndex = updated.firstIndex(where: { $0.kind == .wan || $0.kind == .local })
+            if let primaryURL {
+                let kind: EndpointKind = isLoopback(primaryURL) ? .local : .wan
+                if let idx = primaryIndex {
+                    let prev = updated[idx]
+                    updated[idx] = ServerEndpoint(id: prev.id, kind: kind, url: primaryURL, label: prev.label, priority: prev.priority)
+                } else {
+                    updated.insert(ServerEndpoint(kind: kind, url: primaryURL), at: 0)
+                }
+            } else if let idx = primaryIndex, updated.count > 1 {
+                updated.remove(at: idx)
+            }
+
+            let lanIndex = updated.firstIndex(where: { $0.kind == .lan })
+            if let lanURL {
+                if let idx = lanIndex {
+                    let prev = updated[idx]
+                    updated[idx] = ServerEndpoint(id: prev.id, kind: .lan, url: lanURL, label: prev.label, priority: prev.priority)
+                } else {
+                    updated.append(ServerEndpoint(kind: .lan, url: lanURL))
+                }
+            } else if let idx = lanIndex, updated.count > 1, updated.filter({ $0.kind == .lan }).count == 1 {
+                updated.remove(at: idx)
+            }
+            return updated
+        }
+
+        var list: [ServerEndpoint] = []
+        if let url = primaryURL {
+            let kind: EndpointKind = isLoopback(url) ? .local : .wan
+            list.append(ServerEndpoint(kind: kind, url: url))
+        }
+        if let lan = lanURL {
+            list.append(ServerEndpoint(kind: .lan, url: lan))
+        }
+        return list
+    }
+
+    /// Authorizes ONLY the explicitly configured primary HTTPS WAN origin — NEVER secondary/backup WAN endpoints (fixes P0-01).
+    static func allowedGatewayOrigins(primaryURLText: String) -> [String] {
+        guard let url = normalizedURL(primaryURLText), !isLoopback(url) else {
+            return []
+        }
+        let ep = ServerEndpoint(kind: .wan, url: url)
+        guard ep.isHTTPS else { return [] }
+        return [ep.canonicalOrigin]
+    }
+}
+
 struct AddServerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
@@ -111,15 +191,12 @@ struct AddServerSheet: View {
         .onAppear {
             guard !loaded else { return }
             loaded = true
+            let fields = ServerEndpointEditor.initialFormFields(for: editingProfile)
+            primaryURLText = fields.primaryURLText
+            lanURLText = fields.lanURLText
             if let existing = editingProfile {
                 name = existing.name
                 icon = existing.icon.isEmpty ? "🖥️" : existing.icon
-                if let primary = existing.endpoints.first(where: { $0.kind == .wan || $0.kind == .local }) ?? existing.endpoints.first {
-                    primaryURLText = primary.url.absoluteString
-                }
-                if let lan = existing.endpoints.first(where: { $0.kind == .lan }) {
-                    lanURLText = lan.url.absoluteString
-                }
                 allowInsecureLANHTTP = existing.allowInsecureRemoteHTTP
                 cfClientId = existing.gateway.cfAccessClientId ?? ""
                 trustedCertPins = existing.trustedTLSCertFingerprints
@@ -133,61 +210,15 @@ struct AddServerSheet: View {
     }
 
     private func parsedEndpoints() -> [ServerEndpoint] {
-        let primaryURL = normalizedURL(primaryURLText)
-        let lanURL = normalizedURL(lanURLText)
-
-        // When editing an existing profile, update primary & first LAN in-place while preserving ALL labels, priorities, and extra endpoints (fixes P1-08)
-        if let existing = editingProfile {
-            var updated = existing.endpoints
-            let primaryIndex = updated.firstIndex(where: { $0.kind == .wan || $0.kind == .local }) ?? updated.indices.first
-            if let primaryURL {
-                let kind: EndpointKind = isLoopback(primaryURL) ? .local : .wan
-                if let idx = primaryIndex {
-                    let prev = updated[idx]
-                    updated[idx] = ServerEndpoint(id: prev.id, kind: kind, url: primaryURL, label: prev.label, priority: prev.priority)
-                } else {
-                    updated.insert(ServerEndpoint(kind: kind, url: primaryURL), at: 0)
-                }
-            }
-            let lanIndex = updated.firstIndex(where: { $0.kind == .lan })
-            if let lanURL {
-                if let idx = lanIndex {
-                    let prev = updated[idx]
-                    updated[idx] = ServerEndpoint(id: prev.id, kind: .lan, url: lanURL, label: prev.label, priority: prev.priority)
-                } else {
-                    updated.append(ServerEndpoint(kind: .lan, url: lanURL))
-                }
-            } else if let idx = lanIndex, updated.filter({ $0.kind == .lan }).count == 1 {
-                updated.remove(at: idx)
-            }
-            return updated
-        }
-
-        var list: [ServerEndpoint] = []
-        if let url = primaryURL {
-            let kind: EndpointKind = isLoopback(url) ? .local : .wan
-            list.append(ServerEndpoint(kind: kind, url: url))
-        }
-        if let lan = lanURL {
-            list.append(ServerEndpoint(kind: .lan, url: lan))
-        }
-        return list
+        ServerEndpointEditor.buildEndpoints(
+            primaryURLText: primaryURLText,
+            lanURLText: lanURLText,
+            existing: editingProfile
+        )
     }
 
-    private func normalizedURL(_ raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        return URL(string: withScheme)
-    }
-
-    private func isLoopback(_ url: URL) -> Bool {
-        guard let host = url.host()?.lowercased() else { return false }
-        return host == "127.0.0.1" || host == "localhost" || host == "::1"
-    }
-
-    private func allowedGatewayOrigins(from endpoints: [ServerEndpoint]) -> [String] {
-        endpoints.filter { $0.kind == .wan && $0.isHTTPS }.map(\.canonicalOrigin)
+    private func allowedGatewayOrigins() -> [String] {
+        ServerEndpointEditor.allowedGatewayOrigins(primaryURLText: primaryURLText)
     }
 
     private func probePrimary() async {
@@ -202,7 +233,7 @@ struct AddServerSheet: View {
             endpoints: endpoints,
             gateway: GatewayAuthConfig(
                 cfAccessClientId: cfClientId.isEmpty ? nil : cfClientId,
-                allowedOrigins: allowedGatewayOrigins(from: endpoints)
+                allowedOrigins: allowedGatewayOrigins()
             ),
             allowInsecureRemoteHTTP: allowInsecureLANHTTP
         )
@@ -249,7 +280,7 @@ struct AddServerSheet: View {
                 identity: probedIdentity,
                 cfAccessClientId: cfClientId,
                 cfAccessClientSecret: cfClientSecret,
-                allowedGatewayOrigins: allowedGatewayOrigins(from: endpoints),
+                allowedGatewayOrigins: allowedGatewayOrigins(),
                 trustedTLSCertFingerprints: trustedCertPins,
                 allowInsecureRemoteHTTP: allowInsecureLANHTTP,
                 username: username,

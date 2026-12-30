@@ -50,6 +50,57 @@ func fleetStoreGatewayBindingAndIsolatedCookies() throws {
 }
 
 @MainActor
+@Test("P0-01 & P1-08: ServerEndpointEditor authorizes ONLY primary HTTPS WAN and preserves LAN-only/Overlay-only/multi-endpoint profiles")
+func serverEndpointEditorGatewayScopeAndPreservation() {
+    // 1. 6-endpoint profile including TWO WAN endpoints: ONLY primary WAN gets gateway headers!
+    let eps6 = [
+        ServerEndpoint(id: "e0", kind: .wan, url: URL(string: "https://s0.invalid")!, label: "Primary WAN", priority: 10),
+        ServerEndpoint(id: "e1", kind: .lan, url: URL(string: "http://192.168.1.10:8800")!, label: "LAN 1", priority: 5),
+        ServerEndpoint(id: "e2", kind: .wan, url: URL(string: "https://s2.invalid")!, label: "Backup WAN", priority: 20),
+        ServerEndpoint(id: "e3", kind: .local, url: URL(string: "http://127.0.0.1:8800")!, label: "Local", priority: 1),
+        ServerEndpoint(id: "e4", kind: .lan, url: URL(string: "http://192.168.1.11:8800")!, label: "LAN 2", priority: 6),
+        ServerEndpoint(id: "e5", kind: .overlay, url: URL(string: "https://100.64.0.1:8800")!, label: "Tailscale", priority: 15)
+    ]
+    let multiProfile = ServerProfile(id: "multi", name: "Multi", endpoints: eps6)
+    let fields = ServerEndpointEditor.initialFormFields(for: multiProfile)
+    #expect(fields.primaryURLText == "https://s0.invalid")
+    #expect(fields.lanURLText == "http://192.168.1.10:8800")
+
+    let edited = ServerEndpointEditor.buildEndpoints(
+        primaryURLText: fields.primaryURLText,
+        lanURLText: fields.lanURLText,
+        existing: multiProfile
+    )
+    #expect(edited == eps6)
+
+    let allowed = ServerEndpointEditor.allowedGatewayOrigins(primaryURLText: fields.primaryURLText)
+    #expect(allowed == ["https://s0.invalid"])
+    let gw = GatewayAuthConfig(cfAccessClientId: "cf-id", allowedOrigins: allowed)
+    let headerCounts = edited.map { gw.scopedHeaders(for: $0, cfAccessClientSecret: "cf-sec").count }
+    #expect(headerCounts == [2, 0, 0, 0, 0, 0])
+
+    // 2. Pure Overlay-only profile edited without changes MUST remain [overlay] (NEVER converted to WAN!)
+    let overlayEp = ServerEndpoint(id: "ov1", kind: .overlay, url: URL(string: "https://100.64.1.2:8800")!, label: "TS", priority: 12)
+    let overlayProfile = ServerProfile(id: "ov", name: "Overlay Only", endpoints: [overlayEp])
+    let ovFields = ServerEndpointEditor.initialFormFields(for: overlayProfile)
+    #expect(ovFields.primaryURLText.isEmpty)
+    #expect(ovFields.lanURLText.isEmpty)
+    let ovEdited = ServerEndpointEditor.buildEndpoints(primaryURLText: ovFields.primaryURLText, lanURLText: ovFields.lanURLText, existing: overlayProfile)
+    #expect(ovEdited == [overlayEp])
+    #expect(ServerEndpointEditor.allowedGatewayOrigins(primaryURLText: ovFields.primaryURLText).isEmpty)
+
+    // 3. Pure LAN-only profile edited without changes MUST remain [lan] (NEVER duplicated or converted to WAN!)
+    let lanEp = ServerEndpoint(id: "l1", kind: .lan, url: URL(string: "https://192.168.8.10:8800")!, label: "Office LAN", priority: 8)
+    let lanProfile = ServerProfile(id: "lan", name: "LAN Only", endpoints: [lanEp])
+    let lanFields = ServerEndpointEditor.initialFormFields(for: lanProfile)
+    #expect(lanFields.primaryURLText.isEmpty)
+    #expect(lanFields.lanURLText == "https://192.168.8.10:8800")
+    let lanEdited = ServerEndpointEditor.buildEndpoints(primaryURLText: lanFields.primaryURLText, lanURLText: lanFields.lanURLText, existing: lanProfile)
+    #expect(lanEdited == [lanEp])
+    #expect(ServerEndpointEditor.allowedGatewayOrigins(primaryURLText: lanFields.primaryURLText).isEmpty)
+}
+
+@MainActor
 @Test("P1-03: FleetStore preserves drafts when SQLite fails, surfaces group expired outbox, and refuses partial missing attachments")
 func fleetStoreOutboxIntegrityAndDraftProtection() async throws {
     // 1. Nil DB simulates write failure: drafts & staged uploads must remain untouched
