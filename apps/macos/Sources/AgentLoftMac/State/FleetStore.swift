@@ -135,6 +135,14 @@ final class FleetStore {
     var loadingProjectDirs: Set<String> = []
     var loadedProjectDirs: Set<String> = []
     var quotasByServer: [String: [AgentQuotaDTO]] = [:]
+    var metricsByServer: [String: SystemMetricsDTO] = [:]
+    var showUsedQuota = UserDefaults.standard.bool(forKey: "usage.showUsedQuota") {
+        didSet { UserDefaults.standard.set(showUsedQuota, forKey: "usage.showUsedQuota") }
+    }
+    private var metricsInFlight: [String: UInt64] = [:]
+    private var quotaInFlight: [String: UInt64] = [:]
+    private var metricsUnavailable: Set<String> = []
+    private var metricsTimerTask: Task<Void, Never>?
     var pendingInteractionsByServer: [String: [InteractionRecord]] = [:]
     var devicesByServer: [String: [DeviceSessionInfo]] = [:]
 
@@ -450,7 +458,6 @@ final class FleetStore {
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
         clearSidebarData(for: profile)
-        quotasByServer.removeValue(forKey: profile.id)
         pendingInteractionsByServer.removeValue(forKey: profile.id)
         devicesByServer.removeValue(forKey: profile.id)
         profiles.removeAll { $0.id == profile.id }
@@ -587,6 +594,7 @@ final class FleetStore {
 
         startNetworkWatcher()
         startQuotaPoller()
+        startMetricsPoller()
         await reconnectAll()
     }
 
@@ -899,6 +907,7 @@ final class FleetStore {
         sidebarDirsByServer.removeValue(forKey: profile.id)
         resultReadsByServer.removeValue(forKey: profile.id)
         currentUserByServer.removeValue(forKey: profile.id)
+        clearUsage(for: profile.id)
         sidebarRemoteByServer.removeValue(forKey: profile.id)
         sidebarNavByServer.removeValue(forKey: profile.id)
         if selectedServerFilterId == profile.id { selectedServerFilterId = nil }
@@ -951,7 +960,6 @@ final class FleetStore {
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
         clearSidebarData(for: profile)
-        quotasByServer.removeValue(forKey: profile.id)
         pendingInteractionsByServer.removeValue(forKey: profile.id)
         devicesByServer.removeValue(forKey: profile.id)
         profiles.removeAll { $0.id == profile.id }
@@ -1124,6 +1132,7 @@ final class FleetStore {
         }
 
         statuses[profile.id] = .probing
+        clearUsage(for: profile.id)
         let runtimeProfile = profile.withRuntimeScopedGateway()
         let cfSecret = loadBoundCFSecret(for: runtimeProfile)
         let session = sessionFor(profile: runtimeProfile)
@@ -1314,9 +1323,11 @@ final class FleetStore {
         if let reads = bootstrap.resultReads {
             resultReadsByServer[profileId] = reads
         }
-        if let user = bootstrap.user {
-            currentUserByServer[profileId] = user
+        let previousUser = currentUserByServer[profileId]
+        if previousUser?.id != bootstrap.user?.id || previousUser?.role != bootstrap.user?.role {
+            clearUsage(for: profileId)
         }
+        currentUserByServer[profileId] = bootstrap.user
         sidebarRemoteByServer[profileId] = bootstrap.remote
         if let nav = bootstrap.sidebarNav {
             sidebarNavByServer[profileId] = nav
@@ -1744,9 +1755,72 @@ final class FleetStore {
         }
     }
 
+    // Never combine resource percentages from different hosts. The menu follows the sidebar
+    // filter, then the selected conversation, even while the main window is closed.
+    var usageProfile: ServerProfile? {
+        if let id = selectedServerFilterId ?? activeTab?.serverProfileId {
+            return profiles.first { $0.id == id }
+        }
+        return profiles.first { statuses[$0.id]?.isConnected == true } ?? profiles.first
+    }
+
+    func canMonitor(_ id: String) -> Bool {
+        networkSnapshot.isSatisfied && statuses[id]?.isConnected == true &&
+            currentUserByServer[id]?.role == "admin" && !metricsUnavailable.contains(id)
+    }
+
+    private func clearUsage(for id: String) {
+        metricsByServer.removeValue(forKey: id)
+        quotasByServer.removeValue(forKey: id)
+        metricsUnavailable.remove(id)
+    }
+
+    func refreshMetrics(for id: String) async {
+        guard canMonitor(id), let api = apiClients[id], let generation = connectionGenerations[id],
+              metricsInFlight[id] != generation else { return }
+        let user = currentUserByServer[id]?.id
+        metricsInFlight[id] = generation
+        defer {
+            if metricsInFlight[id] == generation { metricsInFlight.removeValue(forKey: id) }
+        }
+        func stillConnected() -> Bool {
+            apiClients[id] === api && connectionGenerations[id] == generation &&
+                currentUserByServer[id]?.id == user && canMonitor(id)
+        }
+        do {
+            let sample = try await api.fetchSystemMetrics()
+            guard stillConnected() else { return }
+            metricsByServer[id] = sample
+        } catch {
+            guard stillConnected(), !Task.isCancelled else { return }
+            metricsByServer.removeValue(forKey: id)
+            if case LoftAPIError.serverError(let code, _) = error, code == 403 || code == 404 {
+                metricsUnavailable.insert(id)
+            }
+        }
+    }
+
+    private func startMetricsPoller() {
+        metricsTimerTask?.cancel()
+        metricsTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                guard let self else { return }
+                if let id = self.usageProfile?.id { await self.refreshMetrics(for: id) }
+            }
+        }
+    }
+
     func refreshQuota(for profileId: String) async {
-        guard let api = apiClients[profileId] else { return }
-        if let resp = try? await api.fetchQuotas() {
+        guard let api = apiClients[profileId], let generation = connectionGenerations[profileId],
+              quotaInFlight[profileId] != generation else { return }
+        let user = currentUserByServer[profileId]?.id
+        quotaInFlight[profileId] = generation
+        defer {
+            if quotaInFlight[profileId] == generation { quotaInFlight.removeValue(forKey: profileId) }
+        }
+        if let resp = try? await api.fetchQuotas(), apiClients[profileId] === api,
+           connectionGenerations[profileId] == generation, user == currentUserByServer[profileId]?.id {
             quotasByServer[profileId] = resp.quotas
         }
     }
@@ -2239,6 +2313,10 @@ final class FleetStore {
                     }
                     self.reconnectAttempts[profileId] = 0
                     self.statuses[profileId] = .connected(kind, latencyMs: latencyMs)
+                    Task { await self.refreshQuota(for: profileId) }
+                    if self.usageProfile?.id == profileId {
+                        Task { await self.refreshMetrics(for: profileId) }
+                    }
                     for tab in self.openTabs where tab.serverProfileId == profileId {
                         switch tab {
                         case .conversation(_, let key):
@@ -2252,7 +2330,6 @@ final class FleetStore {
                         }
                     }
                     await self.flushOutbox(forServerProfileId: profileId)
-                    await self.refreshQuota(for: profileId)
 
                 case .disconnected(let reason, let revoked, let failedToken):
                     if self.voiceCall.activeServerProfileId == profileId {

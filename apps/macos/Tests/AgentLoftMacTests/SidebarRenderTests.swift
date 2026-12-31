@@ -33,6 +33,7 @@ func renderSidebarFixture() throws {
         )
     }
     let quota = #"[{"agent":"codex","label":"Codex","windows":[{"short":"5h","percent":18},{"short":"7d","percent":53}]}]"#
+    fleet.statuses["mac"] = .connected(.local, latencyMs: 1)
     fleet.quotasByServer["mac"] = try JSONDecoder().decode([AgentQuotaDTO].self, from: Data(quota.utf8))
     for (mode, width) in [(ColorScheme.light, 272), (ColorScheme.dark, 236), (ColorScheme.light, 270)] {
         if width == 270 { fleet.profiles.removeLast() }

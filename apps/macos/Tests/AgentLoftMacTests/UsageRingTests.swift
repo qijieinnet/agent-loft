@@ -1,0 +1,133 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import AgentLoftMac
+@testable import LoftKit
+
+private func fixtureQuotas() throws -> [AgentQuotaDTO] {
+    let json = #"""
+    [
+      {"agent":"claude","label":"Claude","plan":"Max","windows":[
+        {"short":"7d","label":"7 天","percent":76,"resetText":"周五 10:00 重置"},
+        {"short":"5h","label":"5 小时","percent":28,"resetText":"14:00 重置"}]},
+      {"agent":"codex","label":"Codex","plan":"Pro","windows":[
+        {"short":"5h","label":"5 小时","usedPercent":64,"resetText":"15:30 重置"},
+        {"short":"7d","label":"7 天","remainingPercent":82,"resetText":"周三 11:00 重置"}]}
+    ]
+    """#
+    return try JSONDecoder().decode([AgentQuotaDTO].self, from: Data(json.utf8))
+}
+
+private func fixtureMetrics() throws -> SystemMetricsDTO {
+    try JSONDecoder().decode(SystemMetricsDTO.self, from: Data(#"""
+    {"at":10,"hostname":"Mac","platform":"darwin","arch":"arm64",
+     "cpu":{"percent":23.6,"cores":12},
+     "memory":{"totalBytes":34359738368,"availableBytes":12884901888,"usedBytes":21474836480,"percent":62.5},
+     "disk":{"path":"/","totalBytes":1099511627776,"availableBytes":274877906944,"usedBytes":824633720832,"percent":75},
+     "process":{"rssBytes":100,"heapUsedBytes":30,"uptimeSec":42}}
+    """#.utf8))
+}
+
+@Test("Tray and sidebar agree on window direction, missing values, primary limits and AGY groups")
+func usageWindowSelection() throws {
+    let quotas = try fixtureQuotas()
+    let remaining = UsageRing.quotaRings(quotas, used: false)
+    #expect(remaining.map { $0.readings.map(\.percent) } == [[72, 24], [36, 82]])
+    #expect(UsageRing.quotaRings(quotas, used: true).map { $0.readings.map(\.percent) } == [[28, 76], [64, 18]])
+    let extra = try JSONDecoder().decode([AgentQuotaDTO].self, from: Data(#"""
+    [{"agent":"claude","label":"Claude","windows":[
+        {"short":"7d","percent":118},{"short":"7d Opus","percent":-1},{"short":"5h"}]},
+     {"agent":"agy","label":"AGY","windows":[
+        {"id":"3p-weekly","short":"3P 7d","percent":12},{"id":"gemini-5h","short":"G 5h","percent":68},
+        {"id":"gemini-weekly","short":"G 7d","percent":41}]}]
+    """#.utf8))
+    let rings = UsageRing.quotaRings(extra, used: true)
+    #expect(rings.map { $0.readings.map(\.percent) } == [[100], [0], [68, 41], [12]])
+    #expect(UsageRing.compact(rings).map(\.mark) == ["claude", "agy"])
+}
+
+@MainActor
+@Test("Resource usage stays on the active host and requires a connected administrator")
+func usageServerScope() throws {
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    fleet.profiles = [ServerProfile(id: "nas", name: "NAS", endpoints: []), ServerProfile(id: "mac", name: "Mac", endpoints: [])]
+    fleet.statuses["mac"] = .connected(.local, latencyMs: 1)
+    fleet.quotasByServer["mac"] = try fixtureQuotas()
+    fleet.metricsByServer["mac"] = try fixtureMetrics()
+    #expect(fleet.usageProfile?.id == "mac")
+    #expect(!fleet.canMonitor("mac"))
+    fleet.currentUserByServer["mac"] = PublicUser(id: "user", name: "User", role: "member")
+    #expect(fleet.compactUsage.map(\.mark) == ["claude", "codex"])
+    fleet.currentUserByServer["mac"] = PublicUser(id: "admin", name: "Admin", role: "admin")
+    #expect(fleet.compactUsage.map(\.mark) == ["claude", "codex", "cpu", "mem", "disk"])
+    #expect(fleet.compactUsage.suffix(3).map(\.first.percent) == [24, 63, 75])
+    fleet.activeTab = .channel(serverProfileId: "nas", channelId: "group")
+    #expect(fleet.compactUsage.isEmpty)
+    fleet.selectedServerFilterId = "mac"
+    #expect(fleet.compactUsage.count == 5)
+    fleet.statuses["mac"] = .offline
+    #expect(fleet.compactUsage.isEmpty && !fleet.canMonitor("mac"))
+}
+
+@MainActor
+@Test("Native template strip, popover and narrow sidebar render in both appearances")
+func renderUsageFixture() throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    fleet.profiles = [ServerProfile(id: "mac", name: "Mac", icon: "🖥️", endpoints: [])]
+    fleet.statuses["mac"] = .connected(.local, latencyMs: 1)
+    fleet.currentUserByServer["mac"] = PublicUser(id: "admin", name: "Admin", role: "admin")
+    fleet.quotasByServer["mac"] = try fixtureQuotas()
+    fleet.metricsByServer["mac"] = try fixtureMetrics()
+    #expect(UsageRingImage.marks.count == 6)
+    let strip = UsageRingImage.image(fleet.compactUsage)
+    #expect(strip.isTemplate && strip.size == NSSize(width: 118, height: 22))
+    let alert = UsageRingImage.image(fleet.compactUsage, alert: true)
+    #expect(alert.size.width == strip.size.width + 20)
+    for scheme in [ColorScheme.light, .dark] {
+        let view = VStack(spacing: 14) {
+            Image(nsImage: strip).renderingMode(.template)
+                .frame(width: 326, height: 30, alignment: .trailing).padding(.trailing, 14)
+            MenuBarView(fleet: fleet).background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+            SidebarUsageStrip(fleet: fleet).frame(width: 236).background(SidebarPalette.background)
+        }
+        .padding(16).background(Color(nsColor: .controlBackgroundColor))
+        .environment(\.colorScheme, scheme)
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        host.setFrameSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        #expect(host.bounds.width < 410 && host.bounds.height < 700)
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 5000)
+        if let folder = ProcessInfo.processInfo.environment["LOFT_USAGE_RENDER"] {
+            let file = scheme == .dark ? "usage-dark.png" : "usage-light.png"
+            try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(file))
+        }
+    }
+}
+
+@MainActor
+@Test("Long server lists keep the menu actions visible and diskless hosts have only two resource icons")
+func usagePanelSizing() throws {
+    _ = NSApplication.shared
+    let sample = try fixtureMetrics()
+    var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(sample)) as? [String: Any])
+    payload["disk"] = NSNull()
+    let diskless = try JSONDecoder().decode(SystemMetricsDTO.self, from: JSONSerialization.data(withJSONObject: payload))
+    #expect(UsageRing.hostRings(diskless).map(\.mark) == ["cpu", "mem"])
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    for index in 1...5 {
+        let id = "server-\(index)"
+        fleet.profiles.append(ServerProfile(id: id, name: id, endpoints: []))
+        fleet.statuses[id] = .connected(.local, latencyMs: 1)
+        fleet.currentUserByServer[id] = PublicUser(id: "admin", name: "Admin", role: "admin")
+        fleet.quotasByServer[id] = try fixtureQuotas()
+        fleet.metricsByServer[id] = sample
+    }
+    let host = NSHostingView(rootView: MenuBarView(fleet: fleet))
+    let size = host.fittingSize
+    #expect(size.width == 326 && size.height > 450 && size.height < 600)
+}

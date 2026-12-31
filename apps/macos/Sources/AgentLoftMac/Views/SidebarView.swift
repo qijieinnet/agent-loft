@@ -239,7 +239,7 @@ struct WebFaithfulSidebarView: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
-            sidebarBottomFooter
+            SidebarUsageStrip(fleet: fleet)
         }
         .foregroundStyle(SidebarPalette.text)
         .background(SidebarPalette.background.ignoresSafeArea())
@@ -250,6 +250,9 @@ struct WebFaithfulSidebarView: View {
                let dir = current.effectiveProjectDir {
                 openProjectDirs.insert("\(current.serverProfileId)::\(dir)")
             }
+        }
+        .task(id: fleet.usageProfile?.id) {
+            if let id = fleet.usageProfile?.id { await fleet.refreshMetrics(for: id) }
         }
         .onChange(of: fleet.selectedServerFilterId) { _, _ in
             onlyActiveRecent = false
@@ -967,37 +970,6 @@ struct WebFaithfulSidebarView: View {
                     .font(.system(size: 12)).foregroundStyle(feishu ? Color.blue : Color.green)
             }
         }.disabled(chats.isEmpty)
-    }
-
-    // MARK: 7. Resource strip
-
-    @ViewBuilder private var sidebarBottomFooter: some View {
-        let quotas = (activeServerId.flatMap { fleet.quotasByServer[$0] } ?? []).filter { $0.windows?.isEmpty == false }
-        if !quotas.isEmpty {
-            Divider()
-            VStack(spacing: 5) {
-                ForEach(quotas) { quota in
-                    HStack(spacing: 8) {
-                        Text(quota.label).lineLimit(1).frame(maxWidth: 62, alignment: .leading)
-                        ForEach(Array((quota.windows ?? []).prefix(2).enumerated()), id: \.offset) { _, window in
-                            let percent = window.displayPercentUsed
-                            HStack(spacing: 4) {
-                                Text(window.short ?? window.label ?? "").lineLimit(1).foregroundStyle(SidebarPalette.faint)
-                                GeometryReader { geo in
-                                    Capsule().fill(SidebarPalette.faint.opacity(0.22))
-                                    Capsule().fill(percent >= 90 ? Color.red : percent >= 75 ? Color.orange : SidebarPalette.soft)
-                                        .frame(width: geo.size.width * percent / 100)
-                                }.frame(minWidth: 14, maxWidth: .infinity).frame(height: 4)
-                                Text("\(Int(percent))%").monospacedDigit().fixedSize()
-                            }.help(window.resetText ?? window.label ?? quota.label)
-                        }
-                    }
-                }
-            }
-            .font(.system(size: 11))
-            .foregroundStyle(SidebarPalette.soft)
-            .padding(.horizontal, 14).padding(.vertical, 10)
-        }
     }
 
     // MARK: - Conversation Row & Status Computation

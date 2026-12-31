@@ -627,7 +627,12 @@ public struct InteractionRecord: Codable, Sendable, Hashable, Identifiable {
 // MARK: - Quotas
 
 public struct QuotaWindowDTO: Codable, Sendable, Hashable, Identifiable {
-    public var id: String { label ?? short ?? name ?? UUID().uuidString }
+    public var id: String { windowID ?? short ?? label ?? name ?? "quota" }
+    public let windowID: String?
+    private enum CodingKeys: String, CodingKey {
+        case windowID = "id"
+        case name, label, short, percent, usedPercent, remainingPercent, resetsAt, resetText
+    }
     public let name: String?
     public let label: String?
     public let short: String?

@@ -141,11 +141,19 @@ struct AgentLoftApp: App {
         MenuBarExtra {
             MenuBarView(fleet: fleet)
         } label: {
-            Label {
-                Text("Agent Loft")
-            } icon: {
-                Image(systemName: fleet.menuBarSymbolName)
-                    .symbolRenderingMode(.hierarchical)
+            let rings = fleet.compactUsage
+            if rings.isEmpty {
+                Label("Agent Loft", systemImage: fleet.menuBarSymbolName)
+            } else {
+                let pending = fleet.totalPendingApprovals
+                let source = fleet.usageProfile?.name ?? ""
+                let mode = fleet.showUsedQuota ? "已用额度" : "剩余额度"
+                let description = (["Agent Loft", source, mode] + rings.map(\.help) +
+                                   (pending > 0 ? ["\(pending) 待审批"] : [])).joined(separator: "\n")
+                Image(nsImage: UsageRingImage.image(rings, alert: pending > 0))
+                    .renderingMode(.template)
+                    .accessibilityLabel(description)
+                    .help(description)
             }
         }
         .menuBarExtraStyle(.window)

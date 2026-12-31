@@ -44,46 +44,16 @@ struct MenuBarView: View {
 
             Divider()
 
-            ForEach(fleet.profiles) { profile in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(fleet.statuses[profile.id]?.isConnected == true ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text("\(profile.icon) \(profile.name)")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        if let resolved = fleet.resolvedEndpoints[profile.id] {
-                            Text("\(resolved.endpoint.kind.displayLabel) · \(resolved.latencyMs)ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text(statusLabel(fleet.statuses[profile.id]))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+            HStack {
+                Text("额度显示").font(.callout.weight(.medium))
+                Spacer()
+                UsageModePicker(fleet: fleet)
+            }
 
-                    if let quotas = fleet.quotasByServer[profile.id], !quotas.isEmpty {
-                        ForEach(quotas) { quota in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(quota.label).font(.caption2.weight(.medium))
-                                    Spacer()
-                                    if let summary = quota.summary {
-                                        Text(summary).font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                }
-                                if let windows = quota.windows {
-                                    ForEach(windows.prefix(2)) { win in
-                                        ProgressView(value: win.displayPercentUsed, total: 100)
-                                            .progressViewStyle(.linear)
-                                            .tint(win.displayPercentUsed > 85 ? .red : .accentColor)
-                                    }
-                                }
-                            }
-                            .padding(.leading, 14)
-                        }
+            UsagePanel {
+                VStack(spacing: 14) {
+                    ForEach(fleet.profiles) { profile in
+                        serverSection(profile)
                     }
                 }
             }
@@ -103,8 +73,10 @@ struct MenuBarView: View {
                 Spacer()
                 Button("刷新") {
                     Task {
-                        await fleet.reconnectAll()
-                        await fleet.refreshAllQuotas()
+                        for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected != true {
+                            await fleet.connectServer(profile)
+                        }
+                        await refreshUsage(force: true)
                     }
                 }
                 Button("退出") {
@@ -114,9 +86,37 @@ struct MenuBarView: View {
             .buttonStyle(.borderless)
         }
         .padding(12)
-        .frame(width: 300)
-        .task {
-            await fleet.refreshAllQuotas()
+        .frame(width: 326)
+        .task { await refreshUsage() }
+    }
+
+    private func refreshUsage(force: Bool = false) async {
+        await withTaskGroup(of: Void.self) { group in
+            for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
+                group.addTask { await fleet.refreshMetrics(for: profile.id) }
+                if force || fleet.quotasByServer[profile.id] == nil {
+                    group.addTask { await fleet.refreshQuota(for: profile.id) }
+                }
+            }
+        }
+    }
+
+    private func serverSection(_ profile: ServerProfile) -> some View {
+        let connected = fleet.statuses[profile.id]?.isConnected == true
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                Text("\(profile.icon) \(profile.name)").font(.callout.weight(.medium)).lineLimit(1)
+                if fleet.profiles.count > 1 && profile.id == fleet.usageProfile?.id {
+                    Image(systemName: "menubar.rectangle").font(.caption).help("菜单栏和侧边栏显示此服务器")
+                }
+                Spacer()
+                Text(statusLabel(fleet.statuses[profile.id]))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if connected {
+                UsageDetailRows(fleet: fleet, profile: profile)
+            }
         }
     }
 
