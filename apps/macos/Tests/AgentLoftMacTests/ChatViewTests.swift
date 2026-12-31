@@ -163,3 +163,96 @@ func chatBlockLayout() {
     #expect(AttachmentFlow.rows(cards, width: 486) == [[0, 1], [2]])
     #expect(AttachmentFlow.rows(cards, width: 470) == [[0], [1], [2]])
 }
+
+@Test("Model formatter matches Web display names, Chinese effort labels, and default filtering")
+func modelFormatterMatchesWeb() {
+    let agyModels = [
+        ConversationModelItem(value: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", isDefault: true),
+        ConversationModelItem(value: "gemini-4-helium", label: "Gemini Helium", efforts: ["low", "medium", "high"])
+    ]
+    #expect(ChatModelFormatter.displayModelName(agent: "agy", id: "gemini-4-neon", models: agyModels) == "Gemini Neon")
+    #expect(ChatModelFormatter.displayModelName(agent: "codex", id: "gpt-6.1-sol", models: []) == "GPT-6.1 Sol")
+    #expect(ChatModelFormatter.displayModelName(agent: "claude", id: "claude-sonnet-4-6-20260101", models: []) == "Sonnet 4.6")
+    #expect(ChatModelFormatter.effortLabel("low") == "低")
+    #expect(ChatModelFormatter.effortLabel("medium") == "中")
+    #expect(ChatModelFormatter.effortLabel("high") == "高")
+    #expect(ChatModelFormatter.effortLabel("xhigh") == "超高")
+    let claudeModels = [
+        ConversationModelItem(value: "default", label: "Default (recommended)", description: "Opus 5.5 · Most capable"),
+        ConversationModelItem(value: "opus", label: "Opus 5.5", efforts: ["medium", "high", "max"]),
+        ConversationModelItem(value: "sonnet", label: "Sonnet 4.6", efforts: ["low", "medium", "high"])
+    ]
+    #expect(ChatModelFormatter.visibleModels(claudeModels).map(\.value) == ["opus", "sonnet"])
+}
+
+@MainActor
+@Test("Web-faithful composer and model picker render cleanly in light and dark mode")
+func renderComposerAndModelPicker() throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let channelJson = #"""
+    {"id":"group","name":"Agent Loft","title":"开发群","busy":true,
+     "bots":[{"botId":"b","name":"莫斯","isLead":true,"agent":"agy","avatar":"🧠","model":"gemini-4-neon","effort":"high"},
+             {"botId":"a","name":"马文","agent":"codex","avatar":"🪐","model":"gpt-6.1-sol","effort":"medium"}]}
+    """#
+    let channel = try JSONDecoder().decode(ChannelSummary.self, from: Data(channelJson.utf8))
+    let target = ChatTarget.group("mac", channel, nil)
+    fleet.agentCatalogsByServer["mac"] = [
+        AgentCatalogItem(id: "agy", label: "Antigravity", supportsReadOnly: false, capabilities: .init(effort: true),
+                         models: [
+                            ConversationModelItem(value: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", isDefault: true),
+                            ConversationModelItem(value: "gemini-4-helium", label: "Gemini Helium", efforts: ["low", "medium", "high"]),
+                            ConversationModelItem(value: "gemini-4-carbon", label: "Gemini Carbon", efforts: ["low", "medium", "high"])
+                         ], defaults: .init(model: "gemini-4-neon", effort: "high")),
+        AgentCatalogItem(id: "claude", label: "Claude", supportsReadOnly: true, capabilities: .init(effort: true),
+                         models: [
+                            ConversationModelItem(value: "opus", label: "Opus 5.5", efforts: ["medium", "high", "max"], defaultEffort: "high", isDefault: true),
+                            ConversationModelItem(value: "sonnet", label: "Sonnet 4.6", efforts: ["low", "medium", "high"])
+                         ], defaults: .init(model: "opus", effort: "high")),
+        AgentCatalogItem(id: "codex", label: "Codex", supportsReadOnly: true, capabilities: .init(effort: true),
+                         models: [
+                            ConversationModelItem(value: "gpt-6.1-sol", label: "GPT-6.1-Sol", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", isDefault: true)
+                         ], defaults: .init(model: "gpt-6.1-sol", effort: "high"))
+    ]
+    fleet.channelScheduleById["mac::ch::group"] = try JSONDecoder().decode(
+        [ChannelScheduleItem].self,
+        from: Data(#"[{"taskId":"t1","botId":"b","botName":"莫斯","state":"running"}]"#.utf8)
+    )
+    fleet.channelMessagesById[target.bucket] = [
+        ChannelMessage(id: "1", channelId: "group", seq: 1, authorKind: "user", authorId: "u", authorName: "qijie",
+                       text: "输入框按 Web 样式统一一下", createdAt: 100),
+        ChannelMessage(id: "2", channelId: "group", seq: 2, authorKind: "bot", authorId: "b", authorName: "莫斯",
+                       text: "已按 Web 端样式对齐：去掉多余按钮和横条，合并发送/暂停按钮，模型名与切换面板完全一致。",
+                       model: "gemini-4-neon", createdAt: 101)
+    ]
+
+    for scheme in [ColorScheme.light, .dark] {
+        let view = HStack(alignment: .bottom, spacing: 16) {
+            ChannelDetailView(serverProfileId: "mac", channel: channel, fleet: fleet)
+                .frame(width: 560, height: 420)
+                .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border))
+            WebFaithfulModelPicker(target: target, fleet: fleet, bot: channel.bots?.first,
+                                   activeAgent: "agy", activeModel: "gemini-4-neon", activeEffort: "high")
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border))
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        }
+        .padding(16)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.colorScheme, scheme)
+
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        host.setFrameSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 4000)
+        if let folder = ProcessInfo.processInfo.environment["LOFT_CHAT_RENDER"] {
+            let name = scheme == .dark ? "composer-model-dark.png" : "composer-model-light.png"
+            try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+        }
+    }
+}

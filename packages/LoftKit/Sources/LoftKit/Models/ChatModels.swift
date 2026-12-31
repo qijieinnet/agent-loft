@@ -64,16 +64,27 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
     public let label: String
     public let description: String?
     public let efforts: [String]?
+    public let defaultEffort: String?
+    public let isDefault: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, value, label, name, description, efforts
+        case id, value, label, name, description, efforts, defaultEffort, isDefault
     }
 
-    public init(value: String, label: String, description: String? = nil, efforts: [String]? = nil) {
+    public init(
+        value: String,
+        label: String,
+        description: String? = nil,
+        efforts: [String]? = nil,
+        defaultEffort: String? = nil,
+        isDefault: Bool? = nil
+    ) {
         self.value = value
         self.label = label
         self.description = description
         self.efforts = efforts
+        self.defaultEffort = defaultEffort
+        self.isDefault = isDefault
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +99,8 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
             ?? val
         self.description = try c.decodeIfPresent(String.self, forKey: .description)
         self.efforts = try c.decodeIfPresent([String].self, forKey: .efforts)
+        self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -96,13 +109,75 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
         try c.encode(label, forKey: .label)
         try c.encodeIfPresent(description, forKey: .description)
         try c.encodeIfPresent(efforts, forKey: .efforts)
+        try c.encodeIfPresent(defaultEffort, forKey: .defaultEffort)
+        try c.encodeIfPresent(isDefault, forKey: .isDefault)
     }
+}
+
+public struct AgentCatalogDefaults: Codable, Sendable, Hashable {
+    public let model: String?
+    public let effort: String?
+
+    public init(model: String? = nil, effort: String? = nil) {
+        self.model = model
+        self.effort = effort
+    }
+}
+
+public struct AgentCatalogCapabilities: Codable, Sendable, Hashable {
+    public let effort: Bool?
+
+    public init(effort: Bool? = nil) {
+        self.effort = effort
+    }
+}
+
+public struct AgentCatalogItem: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let label: String
+    public let supportsReadOnly: Bool?
+    public let capabilities: AgentCatalogCapabilities?
+    public var models: [ConversationModelItem]
+    public let defaults: AgentCatalogDefaults?
+
+    public init(
+        id: String,
+        label: String,
+        supportsReadOnly: Bool? = nil,
+        capabilities: AgentCatalogCapabilities? = nil,
+        models: [ConversationModelItem] = [],
+        defaults: AgentCatalogDefaults? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.supportsReadOnly = supportsReadOnly
+        self.capabilities = capabilities
+        self.models = models
+        self.defaults = defaults
+    }
+}
+
+public struct AgentCatalogsResponse: Codable, Sendable {
+    public let agents: [AgentCatalogItem]
 }
 
 public struct ConversationModelsResponse: Codable, Sendable {
     public let models: [ConversationModelItem]
     public let current: String?
     public let effort: String?
+    public let defaults: AgentCatalogDefaults?
+
+    public init(
+        models: [ConversationModelItem],
+        current: String? = nil,
+        effort: String? = nil,
+        defaults: AgentCatalogDefaults? = nil
+    ) {
+        self.models = models
+        self.current = current
+        self.effort = effort
+        self.defaults = defaults
+    }
 }
 
 public struct WorktreeInfoDTO: Codable, Sendable, Hashable {
@@ -360,9 +435,15 @@ public struct ChannelScheduleItem: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct ChannelEngine: Codable, Sendable, Hashable {
-    public let agent: String
-    public let model: String?
-    public let effort: String?
+    public var agent: String
+    public var model: String?
+    public var effort: String?
+
+    public init(agent: String, model: String? = nil, effort: String? = nil) {
+        self.agent = agent
+        self.model = model
+        self.effort = effort
+    }
 }
 
 public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
@@ -371,13 +452,13 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
     public let name: String
     public let avatar: String?
     public let expert: BotExpertBadge?
-    public let topicEngines: [String: ChannelEngine]?
-    public let effort: String?
+    public var topicEngines: [String: ChannelEngine]?
+    public var effort: String?
     public let unavailableReason: String?
     public let isLead: Bool?
     public let busy: Bool?
-    public let agent: String?
-    public let model: String?
+    public var agent: String?
+    public var model: String?
 }
 
 public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
@@ -394,7 +475,7 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let busy: Bool?
     public let unreadCount: Int?
     public let pendingCount: Int?
-    public let bots: [ChannelBotItem]?
+    public var bots: [ChannelBotItem]?
     public let topics: [ChannelTopicItem]?
     public let commands: [CustomSlashCommand]?
 

@@ -420,6 +420,13 @@ public actor LoftAPIClient {
         try await sendJSON(segments: ["api", "conversations", convKey, "models"], method: "GET", authenticated: true)
     }
 
+    public func fetchAgentCatalogs() async throws -> [AgentCatalogItem] {
+        let response: AgentCatalogsResponse = try await sendJSON(
+            segments: ["api", "agents", "catalog"], method: "GET", authenticated: true
+        )
+        return response.agents
+    }
+
     public func fetchAgentModels(agent: String) async throws -> [ConversationModelItem] {
         let response: ConversationModelsResponse = try await sendJSON(
             segments: ["api", "agents", agent, "models"], method: "GET", authenticated: true

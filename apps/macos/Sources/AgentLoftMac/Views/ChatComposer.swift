@@ -8,12 +8,11 @@ struct ChatComposer: View {
     @Bindable var fleet: FleetStore
     @ViewState private var importer = false
     @ViewState private var picker = false
-    @ViewState private var scheduling = false
+    @ViewState private var modelHovered = false
     @ViewState private var height: CGFloat = 26
     @ViewState private var focus = 0
     @ViewState private var cursor = 0
     @ViewState private var dismissFor: String? = nil
-    @ViewState private var recipients = false
 
     private var key: String { target.bucket }
     private var draft: Binding<String> {
@@ -33,8 +32,14 @@ struct ChatComposer: View {
     }
     private var busy: Bool { target.channel?.busy ?? target.conversation?.busy ?? false }
     private var sending: Bool { fleet.draftSubmissions.contains(key) }
+    private var hasDraft: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty
+    }
     private var canSend: Bool {
-        !sending && target.channel?.archivedAt == nil && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty)
+        !sending && target.channel?.archivedAt == nil && hasDraft
+    }
+    private var showStopButton: Bool {
+        !sending && busy && !hasDraft && target.channel?.archivedAt == nil
     }
     private var choices: [ChatCompletion] {
         guard dismissFor != text else { return [] }
@@ -54,7 +59,7 @@ struct ChatComposer: View {
         VStack(spacing: 6) {
             outbox
             if !choices.isEmpty { suggestions }
-            if !target.bots.isEmpty && (recipients || !selected.isEmpty || quote != nil) { recipientBar }
+            if !target.bots.isEmpty && (!selected.isEmpty || quote != nil) { recipientBar }
             VStack(spacing: 0) {
                 if let quote { replyBar(quote) }
                 if !uploads.isEmpty { attachmentStrip }
@@ -105,46 +110,30 @@ struct ChatComposer: View {
     }
 
     private var actions: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ChatIcon("plus", "添加文件或图片") { importer = true }
-            if target.channel != nil {
-                ChatIcon("at", "选择接收消息的 Bot") { recipients.toggle() }
-            } else if let conv = target.conversation {
-                ChatIcon("clock", "定时发送") { scheduling = true }
-                    .popover(isPresented: $scheduling) { ChatSchedule(fleet: fleet, conversation: conv) }
-            }
-            if target.channel == nil || !(target.channel?.commands ?? []).isEmpty {
-                ChatIcon("slash.circle", "快捷指令") {
-                    if !text.hasSuffix("/") { draft.wrappedValue = text + (text.isEmpty || text.hasSuffix(" ") ? "/" : " /") }
-                    dismissFor = nil
-                    focus += 1
-                }
-                .disabled(!text.split(whereSeparator: \.isWhitespace).allSatisfy { $0.hasPrefix("@") || $0 == "/" })
-            }
             Spacer(minLength: 0)
             if target.conversation != nil || bot != nil {
                 modelButton
             }
-            if busy {
-                ChatIcon("stop.fill", "停止回复") {
-                    Task {
-                        if let c = target.conversation { await fleet.stopConversation(c) }
-                        else if let c = target.channel { await fleet.stopChannel(serverProfileId: target.server, channelId: c.id) }
+            Button(action: primaryAction) {
+                Group {
+                    if sending {
+                        ProgressView().controlSize(.mini)
+                    } else if showStopButton {
+                        Image(systemName: "stop.fill").font(.system(size: 11, weight: .bold))
+                    } else {
+                        Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
                     }
                 }
-            }
-            Button(action: send) {
-                Group {
-                    if sending { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold)) }
-                }
-                .frame(width: 32, height: 32)
+                .frame(width: 30, height: 30)
                 .foregroundStyle(ChatColor.background)
-                .background(canSend ? SidebarPalette.text : SidebarPalette.faint.opacity(0.48), in: Circle())
+                .background(SidebarPalette.text, in: Circle())
+                .opacity((sending || showStopButton || canSend) ? 1 : 0.4)
             }
             .buttonStyle(.plain)
-            .help("发送消息（回车），换行（⇧ 回车）")
-            .disabled(!canSend)
+            .help(showStopButton ? "停止当前回复" : "发送消息（回车），换行（⇧ 回车）")
+            .disabled(!sending && !showStopButton && !canSend)
         }
         .padding(.leading, 8).padding(.trailing, 10).padding(.top, 4).padding(.bottom, 10)
     }
@@ -153,23 +142,71 @@ struct ChatComposer: View {
         let current = bot
         let config = target.topic.flatMap { current?.topicEngines?[$0] }
         let agent = config?.agent ?? current?.agent ?? target.conversation?.agent ?? "claude"
-        let model = config == nil ? (current?.model ?? target.conversation?.model) : config?.model
-        let effort = config == nil ? (current?.effort ?? target.conversation?.effort) : config?.effort
-        let label = fleet.agentsByServer[target.server]?.first { $0.id == agent }?.label ?? agent
+        let rawModel = config == nil ? (current?.model ?? target.conversation?.model) : config?.model
+        let rawEffort = config == nil ? (current?.effort ?? target.conversation?.effort) : config?.effort
+        let catalog = fleet.agentCatalogsByServer[target.server]?.first { $0.id == agent }
+        let descriptor = fleet.agentsByServer[target.server]?.first { $0.id == agent }
+        let models = catalog?.models ?? []
+        let displayModel = ChatModelFormatter.displayModelName(
+            agent: agent,
+            id: rawModel,
+            models: models,
+            defaultModel: catalog?.defaults?.model,
+            fallbackLabel: descriptor?.label
+        )
+        let selectedItem = ChatModelFormatter.selectedModel(
+            agent: agent,
+            currentModelId: rawModel,
+            models: models,
+            defaultModel: catalog?.defaults?.model
+        )
+        let resolvedEffort: String? = {
+            let candidate = (rawEffort?.isEmpty == false ? rawEffort : nil) ?? catalog?.defaults?.effort ?? selectedItem?.defaultEffort
+            guard let candidate, !candidate.isEmpty else { return nil }
+            if let supported = selectedItem?.efforts, !supported.isEmpty, !supported.contains(candidate) {
+                return nil
+            }
+            return candidate
+        }()
         return Button { picker.toggle() } label: {
             HStack(spacing: 6) {
-                if let current { MemberAvatar(member: current) }
-                if target.readOnly { Image(systemName: "lock").font(.caption) }
-                Text(model ?? label).lineLimit(1).truncationMode(.middle)
-                if let effort, !effort.isEmpty { Text(effort).foregroundStyle(SidebarPalette.soft) }
-                Image(systemName: "chevron.down").font(.system(size: 10))
-            }.font(.system(size: 13.5)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                if let current {
+                    ComposerStackedAvatar(member: current, agent: agent)
+                } else {
+                    EngineBrandIcon(agent: agent, size: 14)
+                }
+                if target.readOnly { Image(systemName: "lock").font(.caption2).foregroundStyle(SidebarPalette.soft) }
+                Text(displayModel)
+                    .foregroundStyle(SidebarPalette.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let resolvedEffort {
+                    Text(ChatModelFormatter.effortLabel(resolvedEffort))
+                        .foregroundStyle(SidebarPalette.soft)
+                        .lineLimit(1)
+                }
+            }
+            .font(.system(size: 13.5))
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill((picker || modelHovered) ? SidebarPalette.hover : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .help([current?.name, label, model].compactMap { $0 }.joined(separator: " · "))
-        .popover(isPresented: $picker) {
-            ChatModelPicker(target: target, fleet: fleet, bot: current, currentAgent: agent,
-                            currentModel: model, currentEffort: effort)
+        .onHover { modelHovered = $0 }
+        .help([current?.name, ChatModelFormatter.shortProviderLabel(id: agent, label: descriptor?.label), displayModel].compactMap { $0 }.joined(separator: " · "))
+        .popover(isPresented: $picker, arrowEdge: .top) {
+            WebFaithfulModelPicker(
+                target: target,
+                fleet: fleet,
+                bot: current,
+                activeAgent: agent,
+                activeModel: rawModel,
+                activeEffort: resolvedEffort
+            )
         }
     }
 
@@ -282,11 +319,22 @@ struct ChatComposer: View {
         focus += 1
     }
 
+    private func primaryAction() {
+        if showStopButton {
+            Task {
+                if let c = target.conversation { await fleet.stopConversation(c) }
+                else if let c = target.channel { await fleet.stopChannel(serverProfileId: target.server, channelId: c.id) }
+            }
+        } else {
+            send()
+        }
+    }
+
     private func send() {
         guard canSend else { return }
         let captured = target
         Task {
-            if await fleet.submitChatDraft(captured) { recipients = false }
+            _ = await fleet.submitChatDraft(captured)
         }
     }
 }
@@ -313,160 +361,6 @@ private struct StagedPreview: View {
                             .background(ChatColor.background, in: Circle()).padding(8)
                     }
             }
-        }
-    }
-}
-
-private struct ChatSchedule: View {
-    let fleet: FleetStore
-    let conversation: ConversationSummary
-    @Environment(\.dismiss) private var dismiss
-    @ViewState private var date = Date().addingTimeInterval(600)
-    @ViewState private var saving = false
-
-    var body: some View {
-        let key = conversation.id
-        let raw = fleet.draftTextByConv[key] ?? ""
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let unsupported = !(fleet.stagedUploadsByConv[key] ?? []).isEmpty || fleet.quoteByConv[key] != nil
-        VStack(alignment: .leading, spacing: 10) {
-            Text("定时发送消息").font(.headline)
-            DatePicker("发送时间", selection: $date, in: Date().addingTimeInterval(60)...Date().addingTimeInterval(30 * 86400))
-                .datePickerStyle(.compact)
-            HStack {
-                ForEach([5, 15, 60], id: \.self) { minutes in
-                    Button("\(minutes) 分钟后") { date = Date().addingTimeInterval(Double(minutes) * 60) }
-                        .controlSize(.small)
-                }
-            }
-            ForEach(fleet.scheduledByConv[key] ?? []) { item in
-                HStack {
-                    Text(item.text).font(.caption).lineLimit(1)
-                    Spacer()
-                    Button("取消", role: .destructive) {
-                        Task { await fleet.cancelScheduledMessage(conv: conversation, scheduledId: item.id) }
-                    }.controlSize(.mini)
-                }
-            }
-            if unsupported { Text("定时发送只支持纯文字").foregroundStyle(.secondary) }
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                Button("定时发送") {
-                    saving = true
-                    Task {
-                        defer { saving = false }
-                        do {
-                            try await fleet.scheduleMessage(conv: conversation, text: text, at: date)
-                            if fleet.draftTextByConv[key] == raw { fleet.draftTextByConv[key] = "" }
-                            dismiss()
-                        } catch { fleet.lastActionError = error.localizedDescription }
-                    }
-                }.buttonStyle(.borderedProminent).disabled(text.isEmpty || saving || unsupported)
-            }
-        }.padding(14).frame(width: 324)
-    }
-}
-
-private struct ChatModelPicker: View {
-    let target: ChatTarget
-    let fleet: FleetStore
-    let bot: ChannelBotItem?
-    let currentAgent: String
-    let currentModel: String?
-    let currentEffort: String?
-    @Environment(\.dismiss) private var dismiss
-    @ViewState private var selected: String? = nil
-    @ViewState private var model: String? = nil
-    @ViewState private var effort: String? = nil
-    @ViewState private var catalog: [ConversationModelItem] = []
-    @ViewState private var loading = true
-    @ViewState private var saving = false
-    @ViewState private var errorText: String? = nil
-
-    private var agent: String { selected ?? currentAgent }
-    private var agents: [AgentDescriptor] {
-        (fleet.agentsByServer[target.server] ?? []).filter { $0.enabled && $0.allowed != false && target.permits($0.id) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let bot {
-                HStack {
-                    MemberAvatar(member: bot)
-                    Text(bot.name).font(.headline)
-                    Spacer()
-                    if target.readOnly { Label("只读话题", systemImage: "lock").font(.caption) }
-                }
-            }
-            Picker("引擎", selection: Binding(get: { agent }, set: { next in
-                selected = next
-                model = nil
-                effort = nil
-                catalog = []
-                loading = true
-            })) {
-                ForEach(agents) { item in Text(item.label).tag(item.id) }
-            }
-            if loading { ProgressView().controlSize(.small) }
-            else {
-                Picker("模型", selection: Binding(get: { model ?? "" }, set: { next in
-                    model = next
-                    effort = nil
-                })) {
-                    Text("默认").tag("")
-                    if let model, !model.isEmpty, !catalog.contains(where: { $0.value == model }) {
-                        Text(model).tag(model)
-                    }
-                    ForEach(catalog) { item in Text(item.label).tag(item.value) }
-                }
-                if let efforts = catalog.first(where: { $0.value == model })?.efforts, !efforts.isEmpty {
-                    Picker("思考", selection: Binding(get: { effort ?? "" }, set: { effort = $0 })) {
-                        Text("默认").tag("")
-                        ForEach(efforts, id: \.self) { level in Text(level).tag(level) }
-                    }
-                }
-            }
-            if let errorText { Text(errorText).foregroundStyle(.red).font(.caption) }
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                Button("应用") {
-                    saving = true
-                    Task {
-                        defer { saving = false }
-                        do {
-                            try await fleet.switchChatModel(target, botId: bot?.botId, agent: agent, model: model, effort: effort)
-                            dismiss()
-                        } catch { errorText = error.localizedDescription }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(loading || !agents.contains(where: { $0.id == agent }))
-            }
-        }
-        .disabled(saving)
-        .padding(16).frame(width: 332)
-        .task(id: agent) {
-            let requested = agent
-            guard let descriptor = agents.first(where: { $0.id == requested }) else {
-                loading = false
-                return
-            }
-            model = requested == currentAgent ? currentModel : nil
-            effort = requested == currentAgent ? currentEffort : nil
-            errorText = nil
-            do {
-                let items = try await fleet.agentModels(server: target.server, agent: requested)
-                guard !Task.isCancelled else { return }
-                let allowed = descriptor.models ?? []
-                catalog = items.filter { !$0.value.isEmpty && (allowed.isEmpty || allowed.contains($0.value)) }
-            } catch {
-                guard !Task.isCancelled else { return }
-                catalog = (descriptor.models ?? []).map { ConversationModelItem(value: $0, label: $0) }
-                errorText = error.localizedDescription
-            }
-            loading = false
         }
     }
 }

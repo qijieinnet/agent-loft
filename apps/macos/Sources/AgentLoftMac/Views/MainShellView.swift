@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
+    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
     @ViewState private var remoteServerId: String? = nil
     @ViewState private var showTerminalSheet = false
     @ViewState private var showDesktopSheet = false
@@ -13,7 +14,7 @@ struct MainShellView: View {
     @ViewState private var showBotKnowledgeSheet = false
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             WebFaithfulSidebarView(
                 fleet: fleet,
                 onOpenMemos: { showMemosSheet = true },
@@ -39,10 +40,6 @@ struct MainShellView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background(Color.red.opacity(0.1))
-                    Divider()
-                }
-                if !fleet.openTabs.isEmpty {
-                    SessionTabStrip(fleet: fleet)
                     Divider()
                 }
                 if fleet.voiceCall.isActive {
@@ -73,10 +70,18 @@ struct MainShellView: View {
                     ChannelDetailView(
                         serverProfileId: activeChannel.serverProfileId,
                         channel: activeChannel.channel,
-                        fleet: fleet
+                        fleet: fleet,
+                        showSidebarButton: columnVisibility == .detailOnly,
+                        onToggleSidebar: { columnVisibility = .all }
                     )
                 } else if let conv = fleet.activeConversation {
-                    ConversationDetailView(fleet: fleet, conversation: conv)
+                    ConversationDetailView(
+                        fleet: fleet,
+                        conversation: conv,
+                        showSidebarButton: columnVisibility == .detailOnly,
+                        onToggleSidebar: { columnVisibility = .all },
+                        onOpenBotKnowledge: activeBotForConversation != nil ? { showBotKnowledgeSheet = true } : nil
+                    )
                 } else {
                     EmptyCanvasView(fleet: fleet)
                 }
@@ -86,53 +91,7 @@ struct MainShellView: View {
                     .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if fleet.totalPendingApprovals > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "hand.raised.fill")
-                            .foregroundStyle(.orange)
-                        Text("\(fleet.totalPendingApprovals)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.orange.opacity(0.14)))
-                }
-
-                if let conv = fleet.activeConversation {
-                    Button {
-                        Task {
-                            if fleet.voiceCall.isActive {
-                                await fleet.stopVoiceCall()
-                            } else {
-                                await fleet.startVoiceCall(for: conv)
-                            }
-                        }
-                    } label: {
-                        Label("语音通话", systemImage: fleet.voiceCall.isActive ? "phone.down.fill" : "phone")
-                    }
-                    .tint(fleet.voiceCall.isActive ? .red : nil)
-                    .help("原生 24kHz 实时语音通话")
-                }
-
-                if let activeBot = activeBotForConversation {
-                    Button {
-                        showBotKnowledgeSheet = true
-                    } label: {
-                        Label("Bot 状态本", systemImage: "book.closed")
-                    }
-                    .help("管理 \(activeBot.bot.name) 的工作状态本、记忆与上下文滚存")
-                }
-
-                Button {
-                    fleet.inspectorVisible.toggle()
-                } label: {
-                    Label("详情与工作区", systemImage: "sidebar.right")
-                }
-                .help("展开文件、Git Diff 与网络路由面板")
-            }
-        }
+        .toolbar(.hidden, for: .windowToolbar)
         .sheet(isPresented: $fleet.showAddServerSheet, onDismiss: {
             fleet.editingServerProfile = nil
         }) {
@@ -248,72 +207,44 @@ struct MainShellView: View {
     }
 }
 
-private struct SessionTabStrip: View {
-    @Bindable var fleet: FleetStore
-    @Environment(\.openWindow) private var openWindow
-    @ViewState private var hoveredTab: WorkspaceTab? = nil
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(fleet.openTabs) { tab in
-                    let active = tab == fleet.activeTab
-                    HStack(spacing: 6) {
-                        if fleet.tabIsBusy(tab) { ProgressView().controlSize(.mini) }
-                        Text(fleet.tabTitle(for: tab))
-                            .font(.system(size: 13, weight: active ? .medium : .regular))
-                            .lineLimit(1)
-                        Button {
-                            fleet.closeTab(tab)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .opacity(hoveredTab == tab ? 1 : 0)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(maxWidth: 176, minHeight: 30)
-                    .contentShape(Rectangle())
-                    .onHover { hoveredTab = $0 ? tab : nil }
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(active || hoveredTab == tab ? SidebarPalette.hover : Color.clear)
-                    )
-                    .onTapGesture {
-                        fleet.activeTab = tab
-                    }
-                    .contextMenu {
-                        Button("在独立新窗口打开") {
-                            switch tab {
-                            case .conversation(let srv, let key):
-                                openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "conversation", serverProfileId: srv, targetId: key))
-                            case .channel(let srv, let chId):
-                                openWindow(id: "detached-workspace", value: DetachedWindowTarget(kind: "channel", serverProfileId: srv, targetId: chId))
-                            }
-                        }
-                        Button("关闭标签") {
-                            fleet.closeTab(tab)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-        }
-        .background(ChatColor.background)
-    }
-}
-
 struct ConversationDetailView: View {
     @Bindable var fleet: FleetStore
     let conversation: ConversationSummary
+    var showSidebarButton: Bool = false
+    var onToggleSidebar: (() -> Void)? = nil
+    var onOpenBotKnowledge: (() -> Void)? = nil
+
     var body: some View {
         let target = ChatTarget.direct(conversation)
         let messages = fleet.messagesByConv[conversation.id] ?? []
         let pending = fleet.pendingInteractionsForConversation(serverProfileId: target.server, convKey: conversation.key)
         VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if showSidebarButton, let onToggleSidebar {
+                    ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
+                }
+                Text(conversation.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                ChatIcon(fleet.voiceCall.isActive ? "phone.down.fill" : "phone", "原生语音通话") {
+                    Task {
+                        if fleet.voiceCall.isActive {
+                            await fleet.stopVoiceCall()
+                        } else {
+                            await fleet.startVoiceCall(for: conversation)
+                        }
+                    }
+                }
+                if let onOpenBotKnowledge {
+                    ChatIcon("book.closed", "Bot 状态本与记忆", action: onOpenBotKnowledge)
+                }
+                ChatIcon("sidebar.right", "详情与工作区") {
+                    fleet.inspectorVisible.toggle()
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 44)
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0) {
                 ForEach(messages) { message in
                     ChatRow(target: target, fleet: fleet, message: message, group: nil)

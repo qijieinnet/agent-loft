@@ -5,6 +5,8 @@ struct ChannelDetailView: View {
     let serverProfileId: String
     let channel: ChannelSummary
     @Bindable var fleet: FleetStore
+    var showSidebarButton: Bool = false
+    var onToggleSidebar: (() -> Void)? = nil
 
     @ViewState private var showKnowledgeSheet: Bool = false
 
@@ -21,7 +23,6 @@ struct ChannelDetailView: View {
         let messages = fleet.channelMessagesById[messageBucketKey] ?? []
         let hasMore = fleet.channelHasMoreById[messageBucketKey] ?? false
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
-        let schedule = fleet.channelScheduleById["\(serverProfileId)::ch::\(channel.id)"] ?? []
 
         VStack(spacing: 0) {
             header
@@ -40,31 +41,6 @@ struct ChannelDetailView: View {
             }
             .id(target.bucket)
 
-            // Live task schedule strip
-            if !schedule.isEmpty {
-                Divider()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.mini)
-                        ForEach(schedule) { item in
-                            HStack(spacing: 4) {
-                                Text(item.botName ?? item.botId ?? "Bot")
-                                    .font(.caption2.weight(.semibold))
-                                if let state = item.state {
-                                    Text(state).font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.orange.opacity(0.14)))
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
-                }
-                .background(Color.orange.opacity(0.05))
-            }
-
             InteractionCardsView(serverProfileId: serverProfileId, interactions: pending, fleet: fleet)
                 .frame(maxWidth: 820)
             ChatComposer(target: target, fleet: fleet).id(target.bucket)
@@ -77,6 +53,9 @@ struct ChannelDetailView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
+            if showSidebarButton, let onToggleSidebar {
+                ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
+            }
             ChannelBadgeView(channel: channel)
             Text(channel.displayTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1)
             if let sub = channel.displaySubtitle {
@@ -93,6 +72,7 @@ struct ChannelDetailView: View {
             }
             Spacer(minLength: 0)
             ChatIcon("book.closed", "群组状态本与记忆") { showKnowledgeSheet = true }
+            ChatIcon("sidebar.right", "详情与工作区") { fleet.inspectorVisible.toggle() }
             Menu {
                 Button("开始新对话（插入分隔线）") {
                     Task { await fleet.resetChannel(serverProfileId: serverProfileId, channelId: channel.id) }
@@ -104,7 +84,7 @@ struct ChannelDetailView: View {
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("群组操作")
         }
-        .padding(.horizontal, 16).frame(height: 40)
+        .padding(.horizontal, 16).frame(height: 44)
     }
 
     private func topicButton(_ topic: ChannelTopicItem?) -> some View {

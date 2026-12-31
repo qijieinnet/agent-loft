@@ -110,6 +110,7 @@ final class FleetStore {
     var statuses: [String: ServerConnectionStatus] = [:]
     var resolvedEndpoints: [String: ResolvedEndpoint] = [:]
     var agentsByServer: [String: [AgentDescriptor]] = [:]
+    var agentCatalogsByServer: [String: [AgentCatalogItem]] = [:]
     var botsByServer: [String: [BotSummary]] = [:]
     var channelsByServer: [String: [ChannelSummary]] = [:]
     var feishuBotsByServer: [String: [FeishuBotSummary]] = [:]
@@ -455,6 +456,7 @@ final class FleetStore {
         statuses.removeValue(forKey: profile.id)
         resolvedEndpoints.removeValue(forKey: profile.id)
         agentsByServer.removeValue(forKey: profile.id)
+        agentCatalogsByServer.removeValue(forKey: profile.id)
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
         clearSidebarData(for: profile)
@@ -950,6 +952,7 @@ final class FleetStore {
         statuses.removeValue(forKey: profile.id)
         resolvedEndpoints.removeValue(forKey: profile.id)
         agentsByServer.removeValue(forKey: profile.id)
+        agentCatalogsByServer.removeValue(forKey: profile.id)
         botsByServer.removeValue(forKey: profile.id)
         channelsByServer.removeValue(forKey: profile.id)
         clearSidebarData(for: profile)
@@ -1301,6 +1304,9 @@ final class FleetStore {
         guard let client = api ?? apiClients[profileId] else { return }
         let bootstrap = try await client.fetchBootstrap()
         agentsByServer[profileId] = bootstrap.agents ?? []
+        Task { [weak self] in
+            await self?.refreshAgentCatalogs(server: profileId)
+        }
         botsByServer[profileId] = bootstrap.personalBots ?? []
         channelsByServer[profileId] = bootstrap.botChannels ?? []
         feishuBotsByServer[profileId] = bootstrap.bots ?? []
@@ -1484,29 +1490,73 @@ final class FleetStore {
         }
     }
 
+    func refreshAgentCatalogs(server: String) async {
+        guard let api = apiClients[server] else { return }
+        if let catalogs = try? await api.fetchAgentCatalogs(), !catalogs.isEmpty {
+            agentCatalogsByServer[server] = catalogs
+        }
+    }
+
     func agentModels(server: String, agent: String) async throws -> [ConversationModelItem] {
         guard let api = apiClients[server] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchAgentModels(agent: agent)
+        let items = try await api.fetchAgentModels(agent: agent)
+        if var catalogs = agentCatalogsByServer[server],
+           let idx = catalogs.firstIndex(where: { $0.id == agent }) {
+            catalogs[idx].models = items
+            agentCatalogsByServer[server] = catalogs
+        }
+        return items
     }
 
     func switchChatModel(_ target: ChatTarget, botId: String?, agent: String, model: String?, effort: String?) async throws {
         guard let api = apiClients[target.server] else { throw LoftAPIError.missingCredentials }
         if let conversation = target.conversation {
-            try await api.switchEngine(convKey: conversation.key, agent: agent, model: model, effort: effort)
-            guard let i = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
-            let changed = conversations[i].agent != agent
-            conversations[i].agent = agent
-            if changed || model != nil { conversations[i].model = model }
-            if changed || effort != nil { conversations[i].effort = effort }
-            try? await database?.upsertConversations([conversations[i]])
-            await loadModels(for: conversation)
+            let index = conversations.firstIndex(where: { $0.id == conversation.id })
+            let previous = index.map { conversations[$0] }
+            if let index {
+                let changed = conversations[index].agent != agent
+                conversations[index].agent = agent
+                if changed || model != nil { conversations[index].model = model }
+                if changed || effort != nil { conversations[index].effort = effort }
+            }
+            do {
+                try await api.switchEngine(convKey: conversation.key, agent: agent, model: model, effort: effort)
+                if let index {
+                    try? await database?.upsertConversations([conversations[index]])
+                    await loadModels(for: conversations[index])
+                }
+            } catch {
+                if let index, let previous { conversations[index] = previous }
+                throw error
+            }
         } else if let channel = target.channel, let botId {
             guard target.permits(agent), channel.bots?.contains(where: { $0.botId == botId && $0.unavailableReason == nil }) == true
             else { throw LoftAPIError.serverError(statusCode: 400, message: "当前话题或 Bot 不支持该引擎") }
-            let updated = try await api.switchChannelEngine(channelId: channel.id, botId: botId, topicId: target.topic,
-                                                            agent: agent, model: model, effort: effort)
-            if let i = channelsByServer[target.server]?.firstIndex(where: { $0.id == channel.id }) {
-                channelsByServer[target.server]?[i] = updated
+            let channelIndex = channelsByServer[target.server]?.firstIndex(where: { $0.id == channel.id })
+            let previous = channelIndex.flatMap { channelsByServer[target.server]?[$0] }
+            if let channelIndex, var optimistic = channelsByServer[target.server]?[channelIndex],
+               var bots = optimistic.bots, let botIndex = bots.firstIndex(where: { $0.botId == botId }) {
+                if let topicId = target.topic {
+                    var engines = bots[botIndex].topicEngines ?? [:]
+                    engines[topicId] = ChannelEngine(agent: agent, model: model, effort: effort)
+                    bots[botIndex].topicEngines = engines
+                } else {
+                    bots[botIndex].agent = agent
+                    bots[botIndex].model = model
+                    bots[botIndex].effort = effort
+                }
+                optimistic.bots = bots
+                channelsByServer[target.server]?[channelIndex] = optimistic
+            }
+            do {
+                let updated = try await api.switchChannelEngine(channelId: channel.id, botId: botId, topicId: target.topic,
+                                                                agent: agent, model: model, effort: effort)
+                if let i = channelsByServer[target.server]?.firstIndex(where: { $0.id == channel.id }) {
+                    channelsByServer[target.server]?[i] = updated
+                }
+            } catch {
+                if let channelIndex, let previous { channelsByServer[target.server]?[channelIndex] = previous }
+                throw error
             }
         }
     }
