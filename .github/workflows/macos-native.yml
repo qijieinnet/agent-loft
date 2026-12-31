@@ -33,8 +33,9 @@ jobs:
       - name: Run approval scroll test in its own AppKit process
         run: swift test --package-path apps/macos --filter approvalInline
 
+      # Window fixtures share AppKit's event queue and first responder.
       - name: Run remaining AgentLoftMac unit tests
-        run: swift test --package-path apps/macos --skip approvalInline
+        run: swift test --package-path apps/macos --no-parallel --skip approvalInline
 
       - name: Import macOS signing certificate (optional)
         env:

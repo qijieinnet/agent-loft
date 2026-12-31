@@ -187,7 +187,7 @@ private struct PersonalDelivery: View {
             if items.isEmpty {
                 Text(isBot ? "没有可配置的 Bot" : "暂无定时任务").foregroundStyle(.secondary)
             } else {
-                Picker(isBot ? "Bot" : "任务", selection: Binding(get: { selected }, set: select)) {
+                Picker(isBot ? "Bot" : "任务", selection: Binding(get: { selected }, set: { select($0) })) {
                     if selected.isEmpty { Text("请选择").tag("") }
                     ForEach(items, id: \.personalID) { item in
                         Text(item[isBot ? "name" : "title"].string ?? item.personalID).tag(item.personalID)

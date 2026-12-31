@@ -114,7 +114,7 @@ struct SettingsView: View {
                     }
                 }.padding(.horizontal, 22).frame(height: 58)
                 if tabs.count > 1 {
-                    Picker(root.label, selection: Binding(get: { page.id }, set: select)) {
+                    Picker(root.label, selection: Binding(get: { page.id }, set: { select($0) })) {
                         ForEach(tabs) { tab in Text(tab.tab ?? tab.label).tag(tab.id) }
                     }.labelsHidden().pickerStyle(.segmented).fixedSize()
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 22).padding(.bottom, 14)
@@ -135,7 +135,7 @@ struct SettingsView: View {
         }
         .frame(minWidth: 816, idealWidth: 980, minHeight: 590, idealHeight: 710)
         .navigationTitle("设置")
-        .environment(\.openSettingsPage, select)
+        .environment(\.openSettingsPage, { select($0) })
         .onPreferenceChange(SettingsDirty.self) { [binding = $dirty] changed in binding.wrappedValue = changed }
         .alert("有修改还没保存", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { proceed in
             Button("取消", role: .cancel) { pending = nil }
