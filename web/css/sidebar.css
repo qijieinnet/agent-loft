@@ -405,34 +405,18 @@ button.conv-group:hover {
 .side-bottom {
   position: relative;
   border-top: 1px solid var(--border);
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: row;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 0;
 }
 
 /* 没有额度或设备资源可显示：连上面的分隔线一起藏起来 */
 .side-bottom[hidden],
-.quota[hidden] {
+.side-bottom > .quota {
   display: none;
-}
-
-/* 额度与设备资源同时可见时，中间放一条细竖线（与菜单栏 / macOS 侧栏一致） */
-.side-bottom .quota:not([hidden]) + .sys-metrics:not([hidden]) {
-  display: flex;
-  align-items: center;
-}
-
-.side-bottom .quota:not([hidden]) + .sys-metrics:not([hidden])::before {
-  content: "";
-  display: block;
-  width: 1px;
-  height: 15px;
-  margin: 0 5px;
-  background: var(--border);
-  flex-shrink: 0;
 }
 
 .conv-item .expert-mark {
@@ -500,48 +484,76 @@ button.conv-group:hover {
   }
 }
 
-/* ---- 侧栏底部的额度与设备资源圆环 ---- */
-.quota {
-  position: static;
-  flex: 0 0 auto;
-  min-width: 0;
-}
-
-.quota-btn {
-  display: inline-flex;
+/* ---- 侧栏底部的统一可拖动圆环条 ---- */
+.usage-ring-bar {
+  display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
   gap: 4px;
-  padding: 2px 3px;
-  border-radius: 8px;
-  color: var(--fg);
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.quota-btn:hover {
-  background: var(--bg-hover);
+.usage-ring-bar::-webkit-scrollbar {
+  display: none;
 }
 
-.quota.loading .quota-btn {
-  opacity: 0.6;
+.usage-ring-bar.quota-loading .usage-ring-chip.is-quota {
+  opacity: 0.55;
 }
 
 .usage-ring-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 28px;
   height: 30px;
+  padding: 0;
   border-radius: 7px;
   color: var(--fg);
-  transition: background 0.12s;
+  cursor: grab;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+.usage-ring-chip.is-fallback {
+  width: auto;
+  padding: 0 8px;
 }
 
 .usage-ring-chip:hover {
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  background: var(--bg-hover);
 }
 
-.usage-ring-chip.reached {
-  color: var(--danger);
+.usage-ring-chip:active {
+  cursor: grabbing;
+}
+
+.usage-ring-chip.dragging {
+  opacity: 0.35;
+}
+
+.usage-ring-chip.drop-before::before,
+.usage-ring-chip.drop-after::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent, #2563eb);
+  pointer-events: none;
+}
+
+.usage-ring-chip.drop-before::before {
+  left: -3px;
+}
+
+.usage-ring-chip.drop-after::after {
+  right: -3px;
 }
 
 .usage-ring-svg {
@@ -549,13 +561,20 @@ button.conv-group:hover {
   flex-shrink: 0;
 }
 
+.usage-ring-svg.reached {
+  color: var(--danger);
+}
+
 .usage-ring-fallback {
   font-size: 12px;
   color: var(--fg-soft);
-  padding: 4px 8px;
 }
 
 /* hover 详情：锚定在 .side-bottom 上方，完整展示所有圆环与明细 */
+.usage-tip-host {
+  position: static;
+}
+
 .quota-tip {
   position: absolute;
   left: 8px;
@@ -582,22 +601,11 @@ button.conv-group:hover {
   z-index: 20;
 }
 
-.quota:hover .quota-tip {
+.quota-tip.is-open {
   pointer-events: auto;
   opacity: 1;
   visibility: visible;
   transform: none;
-  transition-delay: 0.14s;
-}
-
-.quota:has(:focus-visible) .quota-tip,
-.quota.tip-instant .quota-tip {
-  pointer-events: auto;
-  opacity: 1;
-  visibility: visible;
-  transform: none;
-  transition-delay: 0s;
-  transition-duration: 0s;
 }
 
 .qt-toolbar {

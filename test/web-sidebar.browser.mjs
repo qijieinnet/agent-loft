@@ -1660,12 +1660,12 @@ test("侧栏底部以圆环图标展示快捷额度，AGY 按 Gemini 优先分�
   assert.equal(await rings.nth(0).locator("svg.usage-ring-svg").count(), 1);
   assert.equal(await rings.nth(1).locator("svg.usage-ring-svg").count(), 1);
   // 悬停打开详情弹窗并测试「剩余 / 已用」切换
-  await button.hover();
-  await page.locator(".quota-tip").waitFor({ state: "visible" });
-  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.label));
-  assert.deepEqual(await page.locator(".quota-tip .qt-pct").allTextContents(), ["80%", "70%", "99%", "96%"]);
-  await page.locator(".qt-mode-btn", { hasText: "已用" }).click();
-  assert.deepEqual(await page.locator(".quota-tip .qt-pct").allTextContents(), ["20%", "30%", "1%", "4%"]);
+  await rings.first().hover();
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+  assert.deepEqual(await page.locator("#quota-detail .qt-name").allTextContents(), windows.map(w => w.label));
+  assert.deepEqual(await page.locator("#quota-detail .qt-pct").allTextContents(), ["80%", "70%", "99%", "96%"]);
+  await page.locator("#quota-detail .qt-mode-btn", { hasText: "已用" }).click();
+  assert.deepEqual(await page.locator("#quota-detail .qt-pct").allTextContents(), ["20%", "30%", "1%", "4%"]);
   // 只留三方周额度：单圆环且刷新后保持
   await settings();
   await boxes.nth(0).uncheck();
@@ -1682,9 +1682,9 @@ test("侧栏底部以圆环图标展示快捷额度，AGY 按 Gemini 优先分�
   await boxes.nth(1).uncheck();
   await close();
   assert.equal((await button.innerText()).trim(), "额度");
-  await button.hover();
-  await page.locator(".quota-tip").waitFor({ state: "visible" });
-  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.label));
+  await button.locator(".usage-ring-chip").first().hover();
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+  assert.deepEqual(await page.locator("#quota-detail .qt-name").allTextContents(), windows.map(w => w.label));
 });
 
 test("AGY 问答卡点选时提交问题和选项序号", async t => {

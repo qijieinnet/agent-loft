@@ -1,9 +1,10 @@
-import { fill, h, icon } from "../lib/dom.js";
+import { fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { activeStageServer, fetchRemoteMetrics, getFederationState, HOME, isAllMode, isStageOnly, shownHere, stageServerInfo } from "../lib/shell.js";
 import { relTime } from "../lib/time.js";
 import { usageRingSvg } from "../lib/usage-ring.js";
 import { isAdmin, S, ui } from "../state.js";
+import { renderSideBottomBar, setMetricBarData } from "./side-bottom-bar.js";
 
 // ---------- 侧栏底部 & 设置页的设备资源监控（仅管理员） ----------
 // 服务端按需采样（有请求才开 2 秒定时器，闲置 30 秒自动停采并重置基线）。
@@ -113,10 +114,7 @@ export function isSidebarMetricsEnabled() {
 
 /** 协调侧栏底部容器的显隐：额度和设备资源任意一个可见即显示底栏 */
 export function syncSideBottom() {
-  if (!ui.sideBottom) return;
-  const hasQuota = !!ui.quota && !ui.quota.hidden && ui.quota.childElementCount > 0;
-  const hasMetrics = !!ui.sysMetrics && !ui.sysMetrics.hidden && ui.sysMetrics.childElementCount > 0;
-  ui.sideBottom.hidden = !hasQuota && !hasMetrics;
+  renderSideBottomBar();
 }
 
 export function metricLevel(percent) {
@@ -235,59 +233,74 @@ async function fetchMetrics() {
   }
 }
 
-function metricRingChip(mark, title, percent, tooltip) {
-  return h(
-    "span",
-    {
-      class: "usage-ring-chip",
-      "data-metric": mark,
-      title: tooltip,
-    },
-    usageRingSvg({ mark, title, first: percent, size: 22 }),
-  );
-}
-
-function buildSidebarRings(data, prefs) {
-  const rings = [];
-  const ariaParts = [];
+function buildSidebarRings(data, prefs, serverId, footPrefix) {
+  const items = [];
+  const openDetail = () => metricsState.onOpenDetail?.(serverId);
 
   if (prefs.cpu) {
     const pct = Math.round(data.cpu?.percent ?? 0);
-    const cores = data.cpu?.cores ? ` · ${data.cpu.cores} 核` : "";
-    rings.push(metricRingChip("cpu", "CPU", pct, `CPU ${pct}%${cores}`));
-    ariaParts.push(`CPU ${pct}%`);
+    items.push({
+      id: "metric:cpu",
+      kind: "metric",
+      metric: "cpu",
+      node: usageRingSvg({ mark: "cpu", title: "CPU", first: pct, size: 22 }),
+      ariaLabel: `${footPrefix}CPU ${pct}%，点击查看详情，拖动可排序`,
+      onClick: openDetail,
+    });
   }
   if (prefs.mem) {
     const pct = Math.round(data.memory?.percent ?? 0);
-    const detail = data.memory?.totalBytes ? ` · ${formatBytes(data.memory.usedBytes)} / ${formatBytes(data.memory.totalBytes)}` : "";
-    rings.push(metricRingChip("mem", "内存", pct, `内存 ${pct}%${detail}`));
-    ariaParts.push(`内存 ${pct}%`);
+    items.push({
+      id: "metric:mem",
+      kind: "metric",
+      metric: "mem",
+      node: usageRingSvg({ mark: "mem", title: "内存", first: pct, size: 22 }),
+      ariaLabel: `${footPrefix}内存 ${pct}%，点击查看详情，拖动可排序`,
+      onClick: openDetail,
+    });
   }
   if (prefs.disk && data.disk) {
     const pct = Math.round(data.disk.percent ?? 0);
-    const detail = data.disk.totalBytes ? ` · ${formatBytes(data.disk.usedBytes)} / ${formatBytes(data.disk.totalBytes)}` : "";
-    rings.push(metricRingChip("disk", "磁盘", pct, `磁盘 ${pct}%${detail}`));
-    ariaParts.push(`磁盘 ${pct}%`);
+    items.push({
+      id: "metric:disk",
+      kind: "metric",
+      metric: "disk",
+      node: usageRingSvg({ mark: "disk", title: "磁盘", first: pct, size: 22 }),
+      ariaLabel: `${footPrefix}磁盘 ${pct}%，点击查看详情，拖动可排序`,
+      onClick: openDetail,
+    });
   }
   if (prefs.load && Array.isArray(data.cpu?.loadAvg)) {
     const load1 = Number(data.cpu.loadAvg[0] ?? 0);
     const cores = Math.max(1, Number(data.cpu?.cores) || 1);
     const pct = Math.round(Math.min(100, (load1 / cores) * 100));
-    rings.push(metricRingChip("load", "负载", pct, `系统负载 ${load1.toFixed(2)}（${cores} 核）`));
-    ariaParts.push(`负载 ${load1.toFixed(2)}`);
+    items.push({
+      id: "metric:load",
+      kind: "metric",
+      metric: "load",
+      node: usageRingSvg({ mark: "load", title: "负载", first: pct, size: 22 }),
+      ariaLabel: `${footPrefix}系统负载 ${load1.toFixed(2)}，点击查看详情，拖动可排序`,
+      onClick: openDetail,
+    });
   }
   if (prefs.process && data.process) {
     const rss = formatCompactBytes(data.process.rssBytes);
     const total = Number(data.memory?.totalBytes) || 0;
     const pct = total > 0 ? Math.round(Math.min(100, Math.max(2, (data.process.rssBytes / total) * 100))) : 15;
-    rings.push(metricRingChip("process", "进程", pct, `服务进程 RSS ${formatBytes(data.process.rssBytes)}`));
-    ariaParts.push(`进程 ${rss}`);
+    items.push({
+      id: "metric:process",
+      kind: "metric",
+      metric: "process",
+      node: usageRingSvg({ mark: "process", title: "进程", first: pct, size: 22 }),
+      ariaLabel: `${footPrefix}服务进程 RSS ${rss}，点击查看详情，拖动可排序`,
+      onClick: openDetail,
+    });
   }
-  return { rings, ariaLabel: ariaParts.length ? `设备资源 ${ariaParts.join("，")}，点击查看详情` : "设备资源，点击查看详情" };
+  return items;
 }
 
 export function renderSidebarMetrics() {
-  if (!ui.sysMetrics) return;
+  if (!ui.sideBottom) return;
   const target = currentMetricsTarget();
   const prefs = sidebarMetricPrefs();
   const anyPrefOn = METRIC_ITEMS.some((m) => prefs[m.id]);
@@ -296,21 +309,17 @@ export function renderSidebarMetrics() {
   const data = entry?.data;
   const updatedAt = entry?.at ?? 0;
   if (!enabled || !data) {
-    ui.sysMetrics.hidden = true;
-    fill(ui.sysMetrics);
-    syncSideBottom();
+    setMetricBarData({ items: [], tip: null });
     return;
   }
 
-  const { rings, ariaLabel } = buildSidebarRings(data, prefs);
-  if (rings.length === 0) {
-    ui.sysMetrics.hidden = true;
-    fill(ui.sysMetrics);
-    syncSideBottom();
+  const serverName = target.server?.name;
+  const footPrefix = serverName ? `${serverName} · ` : "";
+  const items = buildSidebarRings(data, prefs, target.serverId, footPrefix);
+  if (items.length === 0) {
+    setMetricBarData({ items: [], tip: null });
     return;
   }
-
-  ui.sysMetrics.hidden = false;
 
   const cpuPct = Math.round(data.cpu?.percent ?? 0);
   const memPct = Math.round(data.memory?.percent ?? 0);
@@ -347,9 +356,7 @@ export function renderSidebarMetrics() {
     );
   }
 
-  const serverName = target.server?.name;
   const tipTitle = serverName ? (data.hostname && data.hostname !== serverName ? `${serverName} (${data.hostname})` : serverName) : (data.hostname || "当前设备");
-  const footPrefix = serverName ? `${serverName} · ` : "";
   const tip = h(
     "div",
     { class: "quota-tip", id: "sys-metrics-detail", role: "tooltip" },
@@ -364,27 +371,10 @@ export function renderSidebarMetrics() {
       ),
       tipRows,
     ),
-    h("div", { class: "qt-foot" }, `${footPrefix}${relTime(updatedAt)}更新 · 点击查看详情`),
+    h("div", { class: "qt-foot" }, `${footPrefix}${relTime(updatedAt)}更新 · 点击查看详情 · 拖动图标可排序`),
   );
 
-  fill(
-    ui.sysMetrics,
-    h(
-      "button",
-      {
-        class: "quota-btn usage-ring-strip",
-        "aria-label": `${footPrefix}${ariaLabel}`,
-        "aria-describedby": "sys-metrics-detail",
-        onclick: (e) => {
-          e.currentTarget?.blur?.();
-          metricsState.onOpenDetail?.(target.serverId);
-        },
-      },
-      rings,
-    ),
-    tip,
-  );
-  syncSideBottom();
+  setMetricBarData({ items, tip });
 }
 
 function canPollSidebar() {

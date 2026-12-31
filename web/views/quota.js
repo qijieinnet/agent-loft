@@ -1,10 +1,10 @@
-import { fill, h } from "../lib/dom.js";
+import { h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { usageRingSvg } from "../lib/usage-ring.js";
 import { desktop, desktopQuota, S, ui } from "../state.js";
 import { activeStageServer, fetchRemoteQuota, getFederationState, HOME, isAllMode, isStageOnly, stageServerInfo } from "../lib/shell.js";
-import { syncSideBottom } from "./system-metrics.js";
+import { setQuotaBarData, setQuotaRingLoading } from "./side-bottom-bar.js";
 
 // ---------- 侧栏底部的账号额度 ----------
 // 服务端不主动查：只有前端请求 /api/quota 时才去问各 agent，结果缓存 60 秒
@@ -52,7 +52,7 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
     }
     if (entry.loading) return;
     entry.loading = true;
-    if (currentQuotaTarget().serverId === targetId) ui.quota?.classList.add("loading");
+    if (currentQuotaTarget().serverId === targetId) setQuotaRingLoading(true);
     try {
       const res = await fetchRemoteQuota(targetId);
       if (res.ok && Array.isArray(res.data?.quotas)) {
@@ -64,7 +64,7 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
     } finally {
       entry.loading = false;
       if (currentQuotaTarget().serverId === targetId) {
-        ui.quota?.classList.remove("loading");
+        setQuotaRingLoading(false);
         renderQuota();
       }
     }
@@ -76,13 +76,13 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
     return;
   }
   if (desktopQuota) {
-    ui.quota?.classList.add("loading");
+    setQuotaRingLoading(true);
     desktop.refreshQuota();
     return;
   }
   if (quotaState.loading) return;
   quotaState.loading = true;
-  if (!currentQuotaTarget().remote) ui.quota?.classList.add("loading");
+  if (!currentQuotaTarget().remote) setQuotaRingLoading(true);
   try {
     const data = await api("/api/quota");
     quotaState.data = data.quotas;
@@ -92,7 +92,7 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
     // 保留旧数据
   } finally {
     quotaState.loading = false;
-    if (!currentQuotaTarget().remote) ui.quota?.classList.remove("loading");
+    if (!currentQuotaTarget().remote) setQuotaRingLoading(false);
     renderQuota();
     scheduleIdleQuota();
   }
@@ -104,7 +104,7 @@ export function applyDesktopQuota(payload) {
     quotaState.data = payload.quotas;
     quotaState.at = payload.at || Date.now();
   }
-  ui.quota?.classList.remove("loading");
+  setQuotaRingLoading(false);
   renderQuota();
 }
 
@@ -204,9 +204,7 @@ function setQuotaBarMode(mode) {
   } catch {
     // 忽略存储限制
   }
-  ui.quota?.classList.add("tip-instant");
-  renderQuota();
-  setTimeout(() => ui.quota?.classList.remove("tip-instant"), 250);
+  renderQuota(true);
 }
 const windowKey = (q, w) => JSON.stringify([q.agent, w.id ?? w.short]);
 const selected = (prefs, q, w, i) => prefs[windowKey(q, w)] ?? (i < 2);
@@ -332,46 +330,49 @@ export function compactQuotaSettings() {
     h("p", { class: "muted" }, "选择常驻显示的额度圆环。悬停或聚焦可查看全部明细。"), box);
 }
 
-export function renderQuota() {
+export function renderQuota(keepTipOpen = false) {
   const target = currentQuotaTarget();
   const list = availableQuotas(target);
   const prefs = compactPrefs();
   const mode = quotaBarMode();
   const picker = document.getElementById("quota-compact-settings");
   if (picker) updatePicker(picker, availableQuotas({ serverId: HOME, server: null, remote: false }), prefs);
-  if (!ui.quota) return;
-  ui.quota.hidden = list.length === 0;
+  if (!ui.sideBottom) return;
   if (list.length === 0) {
-    fill(ui.quota);
-    syncSideBottom();
+    setQuotaBarData({ items: [], tip: null });
     return;
   }
   const updatedAt = target.remote ? (remoteQuotas.get(target.serverId)?.at ?? 0) : quotaState.at;
-  const modeLabel = mode === "used" ? "已用" : "剩余";
-  const ringNodes = [];
+  const serverPrefix = target.server ? `${target.server.name} · ` : "";
+  const items = [];
   for (const q of list) {
     const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
     for (const ring of buildRingSpecs(q, windows, mode)) {
-      const tipText = [
-        `${ring.title} · ${modeLabel}`,
-        ...ring.windows.map((w) => `${w.label} ${displayPct(w.percent, mode)}%${w.resetsAt ? ` · ${resetText(w.resetsAt)}重置` : ""}`),
-      ].join("\n");
-      ringNodes.push(
-        h(
-          "span",
-          {
-            class: `usage-ring-chip${q.reached ? " reached" : ""}`,
-            "data-agent": ring.agent,
-            "data-group": ring.group,
-            title: tipText,
-          },
-          usageRingSvg({ mark: ring.agent, title: q.label, first: ring.first, second: ring.second, size: 22 }),
-        ),
-      );
+      const id = `quota:${ring.agent}:${ring.group}`;
+      const svg = usageRingSvg({ mark: ring.agent, title: q.label, first: ring.first, second: ring.second, size: 22 });
+      if (q.reached) svg.classList.add("reached");
+      items.push({
+        id,
+        kind: "quota",
+        agent: ring.agent,
+        group: ring.group,
+        node: svg,
+        ariaLabel: `${serverPrefix}${ring.title} 订阅额度，点击刷新，拖动可排序`,
+        onClick: () => void loadQuota(target.serverId),
+      });
     }
   }
+  if (items.length === 0) {
+    items.push({
+      id: "quota:fallback",
+      kind: "quota",
+      isFallback: true,
+      node: h("span", { class: "usage-ring-fallback" }, "额度"),
+      ariaLabel: `${serverPrefix}订阅额度，点击刷新`,
+      onClick: () => void loadQuota(target.serverId),
+    });
+  }
 
-  const serverPrefix = target.server ? `${target.server.name} · ` : "";
   const modeSwitch = h(
     "div",
     { class: "qt-mode-seg", role: "group", "aria-label": "额度显示方式" },
@@ -444,22 +445,8 @@ export function renderQuota() {
         ),
       );
     }),
-    h("div", { class: "qt-foot" }, `${serverPrefix}${relTime(updatedAt)}更新 · 点击刷新`),
+    h("div", { class: "qt-foot" }, `${serverPrefix}${relTime(updatedAt)}更新 · 点击刷新 · 拖动图标可排序`),
   );
 
-  fill(
-    ui.quota,
-    h(
-      "button",
-      {
-        class: `quota-btn usage-ring-strip${ringNodes.length ? "" : " is-empty-fallback"}`,
-        "aria-label": `${serverPrefix}订阅额度，点击刷新`,
-        "aria-describedby": "quota-detail",
-        onclick: () => void loadQuota(target.serverId),
-      },
-      ringNodes.length ? ringNodes : h("span", { class: "usage-ring-fallback" }, "额度"),
-    ),
-    tip,
-  );
-  syncSideBottom();
+  setQuotaBarData({ items, tip, keepTipOpen });
 }
