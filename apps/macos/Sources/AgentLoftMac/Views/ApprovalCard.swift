@@ -211,7 +211,10 @@ private struct ApprovalButtonStyle: ButtonStyle {
             .foregroundStyle(primary ? ChatColor.background : ink)
             .background(active && !primary ? (mini ? accent.opacity(0.10) : SidebarPalette.hover) : .clear, in: shape)
             .background(primary ? SidebarPalette.text : ChatColor.background, in: shape)
-            .overlay(shape.strokeBorder(primary ? SidebarPalette.text : (mini && active ? accent.opacity(0.55) : SidebarPalette.border)))
+            .overlay {
+                shape.strokeBorder(primary ? SidebarPalette.text : (mini && active ? accent.opacity(0.55) : SidebarPalette.border))
+                    .allowsHitTesting(false)
+            }
             .contentShape(shape)
             .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.68 : primary && active ? 0.85 : 1)
             .onHover { hovered = $0 }
@@ -245,10 +248,11 @@ private struct ApprovalRow: View {
                     .padding(.vertical, 2).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).help(expanded ? "收起详情" : "展开详情")
+                .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 4) {
                     operation("checkmark", "仅允许「\(clean)」一次", "allow-once")
                     operation("xmark", "仅拒绝「\(clean)」", "deny")
-                }.disabled(busy)
+                }.fixedSize().disabled(busy)
             }
             .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 6)
             if expanded, let detail = item.spec.detail {
@@ -259,13 +263,17 @@ private struct ApprovalRow: View {
         }
         .background(ChatColor.background.opacity(0.78))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ApprovalPalette.border(scheme).opacity(0.55)))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(ApprovalPalette.border(scheme).opacity(0.55))
+                .allowsHitTesting(false)
+        }
     }
 
     private func operation(_ symbol: String, _ label: String, _ decision: String) -> some View {
         Button { decide(decision) } label: {
             Image(systemName: symbol).font(.system(size: 13, weight: .medium))
                 .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
         }
         .buttonStyle(ApprovalButtonStyle(style: decision == "deny" ? .danger : .secondary, mini: true))
         .accessibilityLabel(label).help(label)
