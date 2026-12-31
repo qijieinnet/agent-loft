@@ -1,0 +1,77 @@
+import Foundation
+import LoftKit
+
+enum QueueAction { case edit, steer(String), ask, read }
+
+extension FleetStore {
+    private func appendText(_ text: String, to target: ChatTarget) {
+        guard !text.isEmpty else { return }
+        let key = target.bucket
+        let prior = target.channel == nil ? draftTextByConv[key] : draftTextByChannelBucket[key]
+        let combined = (prior?.isEmpty == false ? (prior ?? "") + "\n" : "") + text
+        if target.channel == nil { draftTextByConv[key] = combined }
+        else { draftTextByChannelBucket[key] = combined }
+    }
+
+    func restoreDraft(_ draft: RewindDraftDTO?, message: ChatMessage, to conv: ConversationSummary) {
+        appendText(draft?.text ?? message.text, to: .direct(conv))
+        for file in draft?.uploads ?? [] {
+            stagedUploadsByConv[conv.id, default: []].append(StagedUpload(id: file.id, name: file.name, kind: file.kind, size: file.size))
+        }
+        editFocusByBucket[conv.id, default: 0] += 1
+        if (draft?.missing ?? 0) > 0 { lastActionError = "部分附件已被清理，请重新添加" }
+    }
+
+    func rewind(_ conv: ConversationSummary, message: ChatMessage, api: LoftAPIClient) async throws {
+        let result = try await api.rewindConversation(convKey: conv.key, id: message.id, anchor: message.anchor,
+                                                      sessionId: sessionInfo[conv.id]?.sessionId)
+        restoreDraft(result.draft, message: message, to: conv)
+        if result.queued != true, messagesByConv[conv.id]?.contains(where: { $0.id == message.id }) == true {
+            await resetHistory(server: conv.serverProfileId, key: conv.key, from: message.seq)
+        }
+    }
+
+    func changeQueued(_ conv: ConversationSummary, message: ChatMessage, action: QueueAction, api: LoftAPIClient) async throws {
+        let result = try await api.cancelQueued(convKey: conv.key, id: message.id)
+        pendingUserRows[conv.id]?.removeAll { $0.id == message.id }
+        let text = result.draft?.text ?? message.text
+        switch action {
+        case .edit, .read: restoreDraft(result.draft, message: message, to: conv)
+        case .ask: queuedQuestion = (conv, text); showQuickAskSheet = true
+        case .steer(let steerId):
+            do { try await steerQueued(conv, text: text, steerId: steerId) }
+            catch { restoreDraft(result.draft, message: message, to: conv); throw error }
+        }
+    }
+
+    func changeQueued(_ target: ChatTarget, message: ChannelMessage, task: ChannelScheduleItem, action: QueueAction,
+                      api: LoftAPIClient) async throws {
+        guard let id = task.taskId, let bot = task.botId else { throw LoftAPIError.invalidResponse }
+        let channel = message.channelId
+        let draft = try await api.cancelQueued(channel: channel, message: message.id, task: id)
+        let text = draft.text ?? message.text
+        let key = target.bucket
+        do {
+            switch action {
+            case .edit:
+                if let reply = message.replyToId {
+                    quoteByChannelBucket[key] = channelMessagesById[key]?.first { $0.id == reply }
+                }
+                mentionedBotIdsByChannelBucket[key] = Set(draft.targetBotIds ?? [bot])
+                appendText(text, to: target)
+                editFocusByBucket[key, default: 0] += 1
+            case .steer(let peer): try await api.steerTask(channel: channel, task: peer, text: text)
+            case .ask, .read:
+                let mode = if case .ask = action { "ask" } else { "read" }
+                if let topic = try await api.requeue(channel: channel, text: text, bot: bot, mode: mode),
+                   activeChannel?.serverProfileId == target.server, activeChannel?.channel.id == channel,
+                   channelTopicIdByKey["\(target.server)::ch::\(channel)"] == target.topic {
+                    await selectChannelTopic(serverProfileId: target.server, channelId: channel, topicId: topic)
+                }
+            }
+        } catch {
+            appendText(text, to: target)
+            throw error
+        }
+    }
+}

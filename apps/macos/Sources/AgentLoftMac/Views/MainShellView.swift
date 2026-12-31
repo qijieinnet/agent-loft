@@ -93,8 +93,8 @@ struct MainShellView: View {
                 RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
             }
         }
-        .sheet(isPresented: $fleet.showQuickAskSheet) {
-            QuickAskSheet(fleet: fleet)
+        .sheet(isPresented: $fleet.showQuickAskSheet, onDismiss: { fleet.queuedQuestion = nil }) {
+            QuickAskSheet(fleet: fleet, conversation: fleet.queuedQuestion?.conversation, initialQuestion: fleet.queuedQuestion?.text ?? "")
         }
         .sheet(isPresented: $fleet.showAdminCenterSheet) {
             if let srvId = activeServerIdForTerminal {
@@ -194,7 +194,7 @@ struct ConversationDetailView: View {
     private func latestAssistantId(in messages: [ChatMessage]) -> String? {
         for msg in messages.reversed() {
             if msg.role == .user { break }
-            if msg.role == .assistant && !msg.isStreaming { return msg.id }
+            if msg.role == .assistant && !msg.isStreaming && msg.segment != true { return msg.id }
         }
         return nil
     }
@@ -203,26 +203,29 @@ struct ConversationDetailView: View {
         let target = ChatTarget.direct(conversation)
         let messages = fleet.messagesByConv[conversation.id] ?? []
         let pending = fleet.pendingInteractionsForConversation(serverProfileId: target.server, convKey: conversation.key)
-        let latestId = latestAssistantId(in: messages)
+        let queued = fleet.pendingUserRows[conversation.id] ?? []
+        let latestId = queued.isEmpty ? latestAssistantId(in: messages) : nil
         let liveStatus = fleet.liveStatusByConv[conversation.id]
         let hasStreamingAssistant = messages.last?.role == .assistant && messages.last?.isStreaming == true
 
         VStack(spacing: 0) {
             header
             if !detached { SessionNotices(fleet: fleet) }
-            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
+            ChatTimeline(lastID: queued.last?.id ?? messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 ForEach(messages) { message in
-                    ChatRow(
-                        target: target,
-                        fleet: fleet,
-                        message: message,
-                        group: nil,
-                        isLatestAssistant: message.id == latestId,
-                        liveStatus: message.isStreaming ? liveStatus : nil
-                    )
-                    .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [message.id: $0] }
-                    .id(message.id)
+                    if !queued.contains(where: { $0.id == message.id }) {
+                        ChatRow(
+                            target: target,
+                            fleet: fleet,
+                            message: message,
+                            group: nil,
+                            isLatestAssistant: message.id == latestId,
+                            liveStatus: message.isStreaming ? liveStatus : nil
+                        )
+                        .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [message.id: $0] }
+                        .id(message.id)
+                    }
                 }
                 if conversation.busy && !hasStreamingAssistant {
                     LoftThinkingView(
@@ -230,6 +233,10 @@ struct ConversationDetailView: View {
                         startAt: messages.last?.ts ?? conversation.updatedAt,
                         hint: (liveStatus?.isEmpty == false ? liveStatus! : "思考中…")
                     )
+                }
+                ForEach(queued) { row in
+                    ChatRow(target: target, fleet: fleet, message: row.message, group: nil, queueState: row.state)
+                        .id(row.id)
                 }
             } interactions: {
                 InteractionCardsView(serverProfileId: target.server, interactions: pending, fleet: fleet)

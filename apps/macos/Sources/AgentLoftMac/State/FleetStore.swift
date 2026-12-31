@@ -167,6 +167,16 @@ final class FleetStore {
     var channelTopicIdByKey: [String: String] = [:]
     var channelHasMoreById: [String: Bool] = [:]
     var channelScheduleById: [String: [ChannelScheduleItem]] = [:]
+    struct PendingUserRow: Identifiable {
+        let message: ChatMessage
+        var id: String { message.id }
+        var state = "queued"
+    }
+    var pendingUserRows: [String: [PendingUserRow]] = [:]
+    var editFocusByBucket: [String: Int] = [:]
+    var steerIds: [String: String] = [:]
+    var queuedQuestion: (conversation: ConversationSummary, text: String)?
+    private var historyGeneration: [String: Int] = [:]
     var outboxByConv: [String: [OutboxEntry]] = [:]
     var liveStatusByConv: [String: String] = [:]
     var modelsByConv: [String: ConversationModelsResponse] = [:]
@@ -639,16 +649,27 @@ final class FleetStore {
             openTabs.append(tab)
         }
         let fullId = "\(serverProfileId)::\(convKey)"
+        var backfillAnchors = false
         if let db = database,
            let cached = try? await db.listMessages(serverProfileId: serverProfileId, convKey: convKey) {
             messagesByConv[fullId] = cached
+            backfillAnchors = cached.contains { $0.segment == nil }
         }
         if let ws = wsClients[serverProfileId] {
             let since = lastHubSeqByConv[fullId] ?? 0
             try? await ws.subscribe(convKey: convKey, since: since)
             await ws.sendPresence(visible: true, foreground: true, viewingKey: convKey)
         }
-        await syncConversationDelta(serverProfileId: serverProfileId, convKey: convKey)
+        await syncConversationDelta(serverProfileId: serverProfileId, convKey: convKey, fromStart: backfillAnchors)
+    }
+
+    private func loadSchedule(server: String, channel: String) async {
+        let key = "\(server)::ch::\(channel)"
+        let prior = channelScheduleById[key]
+        guard let api = apiClients[server], let items = try? await api.channelSchedule(channel),
+              apiClients[server] === api, prior == channelScheduleById[key] else { return }
+        channelScheduleById[key] = items
+        syncChannelBusy(profileId: server, channelId: channel)
     }
 
     func openChannel(serverProfileId: String, channelId: String) async {
@@ -663,6 +684,7 @@ final class FleetStore {
             let viewing = topicId.map { "channel/\(channelId)/\($0)" } ?? "channel/\(channelId)"
             await ws.sendPresence(visible: true, foreground: true, viewingKey: viewing)
         }
+        Task { await loadSchedule(server: serverProfileId, channel: channelId) }
         await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
         if let api = apiClients[serverProfileId] {
             try? await api.markChannelRead(channelId: channelId, topicId: topicId)
@@ -1019,6 +1041,10 @@ final class FleetStore {
         liveStatusByConv = liveStatusByConv.filter { !$0.key.hasPrefix(prefix) }
         modelsByConv = modelsByConv.filter { !$0.key.hasPrefix(prefix) }
         activeTurnIdByConv = activeTurnIdByConv.filter { !$0.key.hasPrefix(prefix) }
+        steerIds = steerIds.filter { !$0.key.hasPrefix(prefix) }
+        pendingUserRows = pendingUserRows.filter { !$0.key.hasPrefix(prefix) }
+        editFocusByBucket = editFocusByBucket.filter { !$0.key.hasPrefix(prefix) }
+        historyGeneration = historyGeneration.filter { !$0.key.hasPrefix(prefix) }
         directStreamCommittedByConv = directStreamCommittedByConv.filter { !$0.key.hasPrefix(prefix) }
         directStreamPartialByConv = directStreamPartialByConv.filter { !$0.key.hasPrefix(prefix) }
         lastHubSeqByConv = lastHubSeqByConv.filter { !$0.key.hasPrefix(prefix) }
@@ -1462,7 +1488,10 @@ final class FleetStore {
             ts: entry.createdAt,
             clientMsgId: entry.clientMsgId
         )
-        messagesByConv[conv.id, default: []].append(optimistic)
+        // Keep the current assistant as the streaming tail. Queued inputs arrive on their own WS row.
+        if messagesByConv[conv.id]?.last?.isStreaming != true {
+            messagesByConv[conv.id, default: []].append(optimistic)
+        }
 
         await flushOutbox(forServerProfileId: conv.serverProfileId)
         return true
@@ -1674,16 +1703,16 @@ final class FleetStore {
         await openConversation(serverProfileId: server, convKey: dto.key)
     }
 
-    func forkConversation(_ conv: ConversationSummary) async {
+    func forkConversation(_ conv: ConversationSummary, anchor: String? = nil) async {
         do {
             let api = try sessionClient(conv.serverProfileId)
             let dto: BootstrapConversationDTO
-            if let info = sessionInfo[conv.id], info.canFork != true {
+            if anchor == nil, let info = sessionInfo[conv.id], info.canFork != true {
                 let result = try await api.performConversationActionWithInfo(convKey: conv.key, action: "fork")
                 guard let info = result.info else { throw LoftAPIError.invalidResponse }
                 dto = info
             } else {
-                dto = try await api.forkConversation(convKey: conv.key)
+                dto = try await api.forkConversation(convKey: conv.key, anchor: anchor)
             }
             await openSession(dto, server: conv.serverProfileId)
         } catch {
@@ -2513,6 +2542,7 @@ final class FleetStore {
                             try? await ws.subscribe(convKey: key, since: since)
                         case .channel(_, let chId):
                             try? await ws.subscribeChannel(channelId: chId)
+                            Task { await self.loadSchedule(server: profileId, channel: chId) }
                             let activeTopic = self.channelTopicIdByKey["\(profileId)::ch::\(chId)"]
                             await self.syncChannelDelta(serverProfileId: profileId, channelId: chId, topicId: activeTopic, refreshRecentTail: true)
                         }
@@ -2597,7 +2627,7 @@ final class FleetStore {
                         self.liveStatusByConv[fullId] = nil
                     }
 
-                case .streamResult(let convKey, let text, let footer):
+                case .streamResult(let convKey, let text, let footer, let anchor, let at, let agent, let model):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
                     self.setConversationBusy(profileId: profileId, convKey: convKey, busy: false)
@@ -2608,11 +2638,11 @@ final class FleetStore {
                     if var list = self.messagesByConv[fullId],
                        let lastIdx = list.indices.last,
                        list[lastIdx].isStreaming {
-                        if !text.isEmpty && list[lastIdx].text.isEmpty {
-                            list[lastIdx].text = text
-                        }
-                        if let footer { list[lastIdx].footer = footer }
-                        list[lastIdx].isStreaming = false
+                        let tail = list[lastIdx]
+                        list[lastIdx] = ChatMessage(id: tail.id, convKey: convKey, seq: tail.seq, role: .assistant,
+                            agent: agent ?? tail.agent, model: model ?? tail.model, text: tail.text.isEmpty ? text : tail.text,
+                            steps: tail.steps, attachments: tail.attachments, footer: footer ?? tail.footer,
+                            ts: at ?? tail.ts, anchor: anchor ?? tail.anchor)
                         self.messagesByConv[fullId] = list
                     }
 
@@ -2629,8 +2659,43 @@ final class FleetStore {
                         self.messagesByConv[fullId] = list
                     }
 
-                case .streamUser(let convKey, _):
+                case .streamUser(let convKey):
                     await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
+
+                case .queuedUser(let msg):
+                    let key = "\(profileId)::\(msg.convKey)"
+                    if self.pendingUserRows[key]?.contains(where: { $0.id == msg.id }) != true {
+                        self.pendingUserRows[key, default: []].append(PendingUserRow(message: msg))
+                    }
+                    if let i = self.messagesByConv[key]?.firstIndex(where: { $0.clientMsgId != nil && $0.text == msg.text }) {
+                        self.messagesByConv[key]?.remove(at: i)
+                    }
+
+                case .queueState(let convKey, let id, let state):
+                    let key = "\(profileId)::\(convKey)"
+                    if state == "dropped", let i = self.pendingUserRows[key]?.firstIndex(where: { $0.id == id }) {
+                        self.pendingUserRows[key]?[i].state = state
+                    } else {
+                        self.pendingUserRows[key]?.removeAll { $0.id == id }
+                    }
+                    if state == "started" {
+                        self.activeTurnIdByConv[key] = id
+                        await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
+                    } else if let row = self.messagesByConv[key]?.first(where: { $0.id == id }) {
+                        await self.resetHistory(server: profileId, key: convKey, from: row.seq)
+                    }
+
+                case .historyReset(let convKey):
+                    await self.resetHistory(server: profileId, key: convKey, from: 0)
+
+                case .userAnchor(let convKey, let id, let anchor):
+                    let key = "\(profileId)::\(convKey)"
+                    if let i = self.messagesByConv[key]?.firstIndex(where: { $0.id == id }) {
+                        self.messagesByConv[key]?[i].anchor = anchor
+                        if let row = self.messagesByConv[key]?[i] {
+                            _ = try? await self.database?.upsertMessages([row], serverProfileId: profileId)
+                        }
+                    } else { await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey) }
 
                 case .conversationUpdated(let info):
                     let fullId = "\(profileId)::\(info.key)"
@@ -2661,8 +2726,9 @@ final class FleetStore {
                         self.convMetadataById[fullId] = meta
                     }
 
-                case .turnUpdated(let convKey, let turnId):
+                case .turnUpdated(let convKey, let turnId, let steerId):
                     let fullId = "\(profileId)::\(convKey)"
+                    self.steerIds[fullId] = steerId
                     if let turnId, !turnId.isEmpty {
                         self.activeTurnIdByConv[fullId] = turnId
                     } else {
@@ -2682,6 +2748,10 @@ final class FleetStore {
                     }
                     self.setConversationBusy(profileId: profileId, convKey: convKey, busy: busy)
                     self.mergePendingInteractions(profileId: profileId, convKey: convKey, incoming: pending)
+                    if reset || !busy {
+                        self.pendingUserRows[fullId] = nil
+                        self.steerIds[fullId] = nil
+                    }
                     if reset {
                         self.directStreamCommittedByConv.removeValue(forKey: fullId)
                         self.directStreamPartialByConv.removeValue(forKey: fullId)
@@ -2991,15 +3061,18 @@ final class FleetStore {
     }
 
     /// Paginates through ALL available `hasMore` delta pages without truncating (guarded by strict cursor progress, fixes P1-04).
-    func syncConversationDelta(serverProfileId: String, convKey: String, clearStreaming: Bool = false) async {
+    func syncConversationDelta(serverProfileId: String, convKey: String, clearStreaming: Bool = false, fromStart: Bool = false) async {
         guard let api = apiClients[serverProfileId] else { return }
-        var afterSeq = (try? await database?.syncedSeq(serverProfileId: serverProfileId, convKey: convKey)) ?? 0
+        let fullId = "\(serverProfileId)::\(convKey)"
+        let generation = historyGeneration[fullId]
+        var afterSeq = fromStart ? 0 : (try? await database?.syncedSeq(serverProfileId: serverProfileId, convKey: convKey)) ?? 0
         var anyUpdated = false
 
         while true {
             guard let delta = try? await api.fetchSyncDelta(convKey: convKey, afterSeq: afterSeq, limit: 200) else {
                 break
             }
+            guard generation == historyGeneration[fullId], apiClients[serverProfileId] === api else { return }
             let mapped = delta.messages.map { dto in
                 ChatMessage(
                     id: dto.id,
@@ -3012,7 +3085,7 @@ final class FleetStore {
                     steps: dto.steps ?? [],
                     attachments: dto.attachments ?? [],
                     footer: dto.footer,
-                    ts: dto.ts
+                    ts: dto.ts, anchor: dto.anchor, segment: dto.segment ?? false
                 )
             }
             let previousSeq = afterSeq
@@ -3026,10 +3099,10 @@ final class FleetStore {
             }
         }
 
-        let fullId = "\(serverProfileId)::\(convKey)"
         if anyUpdated,
            let db = database,
-           var merged = try? await db.listMessages(serverProfileId: serverProfileId, convKey: convKey) {
+           var merged = try? await db.listMessages(serverProfileId: serverProfileId, convKey: convKey),
+           generation == historyGeneration[fullId] {
             if !clearStreaming,
                let liveTail = messagesByConv[fullId]?.last,
                liveTail.isStreaming {
@@ -3536,17 +3609,6 @@ final class FleetStore {
         }
     }
 
-    func deleteChannelMessage(serverProfileId: String, channelId: String, messageId: String, topicId: String?) async {
-        guard let api = apiClients[serverProfileId] else { return }
-        do {
-            try await api.deleteChannelMessage(channelId: channelId, messageId: messageId)
-            let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
-            channelMessagesById[bucket]?.removeAll { $0.id == messageId }
-        } catch {
-            lastActionError = "删除群组消息失败：\(error.localizedDescription)"
-        }
-    }
-
     func updateBot(
         serverProfileId: String,
         botId: String,
@@ -3701,19 +3763,24 @@ final class FleetStore {
         return try await api.unlinkWeixin()
     }
 
-    func rewindMessage(conv: ConversationSummary, message: ChatMessage) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
-        do {
-            let resp = try await api.rewindConversation(convKey: conv.key, id: message.id)
-            if let text = resp.draft?.text, !text.isEmpty {
-                draftTextByConv[conv.id] = text
-            } else if !message.text.isEmpty {
-                draftTextByConv[conv.id] = message.text
-            }
-            await syncConversationDelta(serverProfileId: conv.serverProfileId, convKey: conv.key)
-        } catch {
-            lastActionError = "回退消息失败：\(error.localizedDescription)"
+    func resetHistory(server: String, key: String, from seq: Int64) async {
+        let id = "\(server)::\(key)"
+        historyGeneration[id, default: 0] += 1
+        if seq == 0 {
+            pendingUserRows[id] = nil
+            steerIds[id] = nil
+            directStreamCommittedByConv[id] = nil
+            directStreamPartialByConv[id] = nil
         }
+        messagesByConv[id]?.removeAll { $0.seq >= seq && ($0.isStreaming == false || seq == 0) }
+        do { try await database?.truncateHistory(serverProfileId: server, convKey: key, from: seq) }
+        catch { lastActionError = error.localizedDescription; return }
+        await syncConversationDelta(serverProfileId: server, convKey: key)
+    }
+
+    func steerQueued(_ conv: ConversationSummary, text: String, steerId: String) async throws {
+        guard let ws = wsClients[conv.serverProfileId], steerIds[conv.id] == steerId else { throw LoftAPIError.conflict("原任务已结束") }
+        try await ws.steer(convKey: conv.key, text: text, steerId: steerId)
     }
 
     func scheduleMessage(conv: ConversationSummary, text: String, at: Date) async throws {

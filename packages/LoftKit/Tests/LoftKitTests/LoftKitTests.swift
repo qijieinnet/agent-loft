@@ -393,7 +393,7 @@ func databaseFullRoundTripAndCascadeDelete() async throws {
             agent: "claude",
             text: "looks good",
             steps: ["Read screen.png", "Verify layout"],
-            ts: 1002
+            ts: 1002, anchor: "reply-02", segment: true
         )
     ]
     let maxSeq = try await db.upsertMessages(messages, serverProfileId: "p1")
@@ -405,6 +405,10 @@ func databaseFullRoundTripAndCascadeDelete() async throws {
     #expect(fetched[0].attachments.count == 1)
     #expect(fetched[0].attachments.first?.name == "screen.png")
     #expect(fetched[1].steps == ["Read screen.png", "Verify layout"])
+    #expect(fetched[1].anchor == "reply-02" && fetched[1].segment == true)
+    try await db.truncateHistory(serverProfileId: "p1", convKey: conv.key, from: 2)
+    #expect(try await db.syncedSeq(serverProfileId: "p1", convKey: conv.key) == 1)
+    #expect(try await db.listMessages(serverProfileId: "p1", convKey: conv.key).map(\.id) == ["m1"])
 
     // Unified outbox: conv with uploads + channel with topic/quote
     let convEntry = OutboxEntry(
@@ -1059,6 +1063,21 @@ private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
                       parts.queryItems == [URLQueryItem(name: "path", value: "/tmp/图 + 1 & 2 #3.png")],
                       parts.percentEncodedQuery?.contains("%2B") == true else { throw URLError(.badURL) }
                 result = url.pathComponents[3]
+            case ("POST", "/api/conversations/conv/fork"):
+                guard json?["anchor"] as? String == "reply-02" else { throw URLError(.badURL) }
+                result = #"{"info":{"key":"forked"}}"#
+            case ("POST", "/api/conversations/conv/rewind"):
+                guard json?["anchor"] as? String == "user-01", json?["sessionId"] as? String == "session-1" else { throw URLError(.badURL) }
+                result = #"{"draft":{"text":"原消息","uploads":[{"kind":"file","id":"new-id","name":"原稿.pdf"}],"missing":1}}"#
+            case ("POST", "/api/channels/group/messages/q/cancel-queued"):
+                guard url.query == "taskId=t1" else { throw URLError(.badURL) }
+                result = #"{"draft":{"text":"排队","targetBotIds":["bot1"]}}"#
+            case ("GET", "/api/memos/file"):
+                guard url.query?.contains("owner=owner2") == true else { throw URLError(.badURL) }
+                result = #"{"text":"原文","version":"v2"}"#
+            case ("PUT", "/api/memos/file"):
+                guard url.query?.contains("owner=owner2") == true, json?["version"] as? String == "v2" else { throw URLError(.badURL) }
+                result = #"{"version":"v3"}"#
             case ("POST", "/api/channels/group/topics"):
                 guard json?["mode"] as? String == "ask" else { throw URLError(.badURL) }
                 result = #"{"topic":{"id":"ask_1","title":"独立问答","mode":"ask"}}"#
@@ -1147,6 +1166,15 @@ func sessionMenuRequests() async throws {
         let file = try await api.downloadReplyFile(convKey: key, path: "/tmp/图 + 1 & 2 #3.png")
         #expect(String(decoding: file, as: UTF8.self) == key)
     }
+    let fork = try await api.forkConversation(convKey: "conv", anchor: "reply-02")
+    #expect(fork.key == "forked")
+    let rewind = try await api.rewindConversation(convKey: "conv", id: "m1", anchor: "user-01", sessionId: "session-1")
+    #expect(rewind.draft?.uploads?.first?.id == "new-id" && rewind.draft?.missing == 1)
+    let queued = try await api.cancelQueued(channel: "group", message: "q", task: "t1")
+    #expect(queued.targetBotIds == ["bot1"])
+    let note = try await api.readMemoFile(sourceId: "s", path: "note.md", owner: "owner2")
+    let saved = try await api.saveMemoFile(sourceId: "s", path: "note.md", text: note.text + "\n\n追加", version: note.version, owner: "owner2")
+    #expect(saved.version == "v3")
     let topic = try await api.openTopic(channel: "group", mode: "ask")
     let restored = try await api.openTopic(channel: "group", restore: "read_1")
     #expect(topic.isReadOnly && restored.id == "read_1")

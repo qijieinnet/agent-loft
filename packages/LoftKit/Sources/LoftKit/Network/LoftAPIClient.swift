@@ -414,12 +414,12 @@ public actor LoftAPIClient {
         )
     }
 
-    public func forkConversation(convKey: String) async throws -> BootstrapConversationDTO {
+    public func forkConversation(convKey: String, anchor: String? = nil) async throws -> BootstrapConversationDTO {
         struct Envelope: Decodable { let info: BootstrapConversationDTO }
         let res: Envelope = try await sendJSON(
             segments: ["api", "conversations", convKey, "fork"],
             method: "POST",
-            body: [String: String](),
+            body: anchor.map { ["anchor": $0] } ?? [:],
             authenticated: true
         )
         return res.info
@@ -919,25 +919,26 @@ public actor LoftAPIClient {
         return res.channel
     }
 
-    public func listMemoTree(sourceId: String, path subPath: String = "") async throws -> MemoTreeResponse {
-        var query = [URLQueryItem(name: "source", value: sourceId)]
-        if !subPath.isEmpty { query.append(URLQueryItem(name: "path", value: subPath)) }
-        return try await sendJSON(segments: ["api", "memos", "tree"], query: query, method: "GET", authenticated: true)
+    private func memoQuery(_ source: String, _ path: String, _ owner: String?) -> [URLQueryItem] {
+        var query = [URLQueryItem(name: "source", value: source), URLQueryItem(name: "path", value: path)]
+        if let owner { query.append(URLQueryItem(name: "owner", value: owner)) }
+        return query
     }
 
-    public func readMemoFile(sourceId: String, path filePath: String) async throws -> MemoFileResponse {
+    public func listMemoTree(sourceId: String, path subPath: String = "", owner: String? = nil) async throws -> MemoTreeResponse {
+        try await sendJSON(segments: ["api", "memos", "tree"], query: memoQuery(sourceId, subPath, owner), method: "GET", authenticated: true)
+    }
+
+    public func readMemoFile(sourceId: String, path filePath: String, owner: String? = nil) async throws -> MemoFileResponse {
         try await sendJSON(
             segments: ["api", "memos", "file"],
-            query: [
-                URLQueryItem(name: "source", value: sourceId),
-                URLQueryItem(name: "path", value: filePath)
-            ],
+            query: memoQuery(sourceId, filePath, owner),
             method: "GET",
             authenticated: true
         )
     }
 
-    public func saveMemoFile(sourceId: String, path filePath: String, text: String, version: String?) async throws -> MemoSaveResponse {
+    public func saveMemoFile(sourceId: String, path filePath: String, text: String, version: String?, owner: String? = nil) async throws -> MemoSaveResponse {
         struct Payload: Encodable {
             let text: String
             let version: String?
@@ -954,10 +955,7 @@ public actor LoftAPIClient {
         }
         return try await sendJSON(
             segments: ["api", "memos", "file"],
-            query: [
-                URLQueryItem(name: "source", value: sourceId),
-                URLQueryItem(name: "path", value: filePath)
-            ],
+            query: memoQuery(sourceId, filePath, owner),
             method: "PUT",
             body: Payload(text: text, version: version),
             authenticated: true
@@ -1123,11 +1121,6 @@ public actor LoftAPIClient {
     public func compactChannel(channelId: String) async throws {
         struct EmptyResponse: Decodable {}
         let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "compact"], method: "POST", authenticated: true)
-    }
-
-    public func deleteChannelMessage(channelId: String, messageId: String) async throws {
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "messages", messageId], method: "DELETE", authenticated: true)
     }
 
     // MARK: - Bot Management
@@ -1326,12 +1319,12 @@ public actor LoftAPIClient {
 
     // MARK: - Rewind & Scheduled Send
 
-    public func rewindConversation(convKey: String, id: String? = nil, anchor: String? = nil) async throws -> RewindResponse {
-        struct Payload: Encodable { let id: String?; let anchor: String? }
+    public func rewindConversation(convKey: String, id: String? = nil, anchor: String? = nil, sessionId: String? = nil) async throws -> RewindResponse {
+        struct Payload: Encodable { let id, anchor, sessionId: String? }
         return try await sendJSON(
             segments: ["api", "conversations", convKey, "rewind"],
             method: "POST",
-            body: Payload(id: id, anchor: anchor),
+            body: Payload(id: id, anchor: anchor, sessionId: sessionId),
             authenticated: true
         )
     }

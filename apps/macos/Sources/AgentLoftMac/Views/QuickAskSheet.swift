@@ -5,6 +5,8 @@ import SwiftUI
 /// Lightweight floating Quick Ask sheet (`⌘⇧Q`) backed by `POST /api/quick-ask` SSE stream.
 struct QuickAskSheet: View {
     @Bindable var fleet: FleetStore
+    var conversation: ConversationSummary? = nil
+    var initialQuestion = ""
     @Environment(\.dismiss) private var dismiss
 
     @ViewState private var selectedText: String = ""
@@ -17,7 +19,7 @@ struct QuickAskSheet: View {
     @ViewState private var streamTask: Task<Void, Never>? = nil
 
     private var targetServerProfileId: String? {
-        fleet.activeConversation?.serverProfileId
+        conversation?.serverProfileId ?? fleet.activeConversation?.serverProfileId
             ?? fleet.activeChannel?.serverProfileId
             ?? fleet.selectedServerFilterId
             ?? fleet.profiles.first?.id
@@ -163,7 +165,11 @@ struct QuickAskSheet: View {
         }
         .frame(width: 640, height: 540)
         .onAppear {
-            if !fleet.quickAskSeedText.isEmpty {
+            if !initialQuestion.isEmpty {
+                selectedText = "独立问答"
+                question = initialQuestion
+                sendQuestion()
+            } else if !fleet.quickAskSeedText.isEmpty {
                 selectedText = String(fleet.quickAskSeedText.prefix(4000))
                 fleet.quickAskSeedText = ""
             }
@@ -185,7 +191,7 @@ struct QuickAskSheet: View {
         errorMessage = nil
         isStreaming = true
 
-        let convKey = fleet.activeConversation?.serverProfileId == serverId ? fleet.activeConversation?.key : nil
+        let convKey = conversation?.key ?? (fleet.activeConversation?.serverProfileId == serverId ? fleet.activeConversation?.key : nil)
         let channelId = convKey == nil && fleet.activeChannel?.serverProfileId == serverId ? fleet.activeChannel?.channel.id : nil
 
         streamTask?.cancel()

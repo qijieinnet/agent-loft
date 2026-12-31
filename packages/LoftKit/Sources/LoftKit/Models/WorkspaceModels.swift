@@ -530,6 +530,9 @@ public struct ConversationScheduledInfoDTO: Codable, Sendable {
 }
 
 public struct RewindDraftDTO: Codable, Sendable {
+    public let uploads: [AttachmentUploadResponse]?
+    public let missing: Int?
+    public let targetBotIds: [String]?
     public let text: String?
 }
 

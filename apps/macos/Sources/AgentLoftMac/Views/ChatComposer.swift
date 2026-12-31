@@ -80,6 +80,12 @@ struct ChatComposer: View {
             cursor = 0
             if dismissFor != value { dismissFor = nil }
         }
+        .onChange(of: fleet.quoteByChannelBucket[key]?.id) { _, id in
+            if id != nil { focus += 1 }
+        }
+        .onChange(of: fleet.editFocusByBucket[key]) { _, request in
+            if request != nil { focus += 1 }
+        }
         .onChange(of: bot?.botId) { _, _ in picker = false }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { fleet.stageFileURLs(urls, server: target.server, bucket: key) }

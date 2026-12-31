@@ -307,6 +307,8 @@ public struct ChatMessage: Codable, Sendable, Hashable, Identifiable {
     public let ts: Int64
     public var isStreaming: Bool
     public var clientMsgId: String?
+    public var anchor: String?
+    public var segment: Bool?
 
     public init(
         id: String,
@@ -321,10 +323,14 @@ public struct ChatMessage: Codable, Sendable, Hashable, Identifiable {
         footer: String? = nil,
         ts: Int64,
         isStreaming: Bool = false,
-        clientMsgId: String? = nil
+        clientMsgId: String? = nil,
+        anchor: String? = nil,
+        segment: Bool? = nil
     ) {
         self.id = id
         self.convKey = convKey
+        self.anchor = anchor
+        self.segment = segment
         self.seq = seq
         self.role = role
         self.agent = agent
@@ -447,9 +453,13 @@ public struct ChannelScheduleItem: Codable, Sendable, Hashable, Identifiable {
     public let state: String?
     public let topicId: String?
     public let label: String?
+    public let messageId, actorId, reason: String?
+    public let stopping, canSteer, mayJump: Bool?
+    public let blockerIds: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case id, taskId, botId, botName, name, state, status, topicId, label
+        case messageId, actorId, reason, stopping, canSteer, mayJump, blockerIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -460,10 +470,24 @@ public struct ChannelScheduleItem: Codable, Sendable, Hashable, Identifiable {
         self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? c.decodeIfPresent(String.self, forKey: .status)
         self.topicId = try c.decodeIfPresent(String.self, forKey: .topicId)
         self.label = try c.decodeIfPresent(String.self, forKey: .label)
+        messageId = try c.decodeIfPresent(String.self, forKey: .messageId)
+        actorId = try c.decodeIfPresent(String.self, forKey: .actorId)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        stopping = try c.decodeIfPresent(Bool.self, forKey: .stopping)
+        mayJump = try c.decodeIfPresent(Bool.self, forKey: .mayJump)
+        canSteer = try c.decodeIfPresent(Bool.self, forKey: .canSteer)
+        blockerIds = try c.decodeIfPresent([String].self, forKey: .blockerIds)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(messageId, forKey: .messageId)
+        try c.encodeIfPresent(actorId, forKey: .actorId)
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(stopping, forKey: .stopping)
+        try c.encodeIfPresent(mayJump, forKey: .mayJump)
+        try c.encodeIfPresent(canSteer, forKey: .canSteer)
+        try c.encodeIfPresent(blockerIds, forKey: .blockerIds)
         try c.encodeIfPresent(taskId, forKey: .taskId)
         try c.encodeIfPresent(botId, forKey: .botId)
         try c.encodeIfPresent(botName, forKey: .botName)
@@ -557,6 +581,8 @@ public struct ChannelMessageStep: Codable, Sendable, Hashable {
 }
 
 public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
+    public let taskId: String?
+    public let targetBotIds: [String]?
     public let id: String
     public let convKey: String?
     public let channelId: String
@@ -578,7 +604,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
     public var isStreaming: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, channelId, seq, convKey
+        case id, channelId, seq, convKey, taskId, targetBotIds
         case authorKind, authorId, authorName
         case senderType, senderId, senderName
         case text, steps, attachments, status, topicId, replyToId, quoteText, footer, engine, model, createdAt, isStreaming
@@ -593,6 +619,8 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         authorName: String,
         text: String,
         convKey: String? = nil,
+        taskId: String? = nil,
+        targetBotIds: [String]? = nil,
         steps: [ChannelMessageStep] = [],
         attachments: [AttachmentInfo] = [],
         status: String? = nil,
@@ -612,6 +640,8 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         self.authorId = authorId
         self.authorName = authorName
         self.convKey = convKey
+        self.taskId = taskId
+        self.targetBotIds = targetBotIds
         self.text = text
         self.steps = steps
         self.attachments = attachments
@@ -631,6 +661,8 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         self.id = try c.decode(String.self, forKey: .id)
         self.channelId = try c.decodeIfPresent(String.self, forKey: .channelId) ?? ""
         self.convKey = try c.decodeIfPresent(String.self, forKey: .convKey)
+        self.taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        self.targetBotIds = try c.decodeIfPresent([String].self, forKey: .targetBotIds)
         self.seq = try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
         self.authorKind = try c.decodeIfPresent(String.self, forKey: .authorKind)
             ?? c.decodeIfPresent(String.self, forKey: .senderType)
@@ -661,6 +693,8 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         try c.encode(channelId, forKey: .channelId)
         try c.encode(seq, forKey: .seq)
         try c.encode(authorKind, forKey: .authorKind)
+        try c.encodeIfPresent(taskId, forKey: .taskId)
+        try c.encodeIfPresent(targetBotIds, forKey: .targetBotIds)
         try c.encodeIfPresent(convKey, forKey: .convKey)
         try c.encode(authorId, forKey: .authorId)
         try c.encode(authorName, forKey: .authorName)
@@ -902,6 +936,8 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct SyncDeltaMessageDTO: Codable, Sendable {
+    public let anchor: String?
+    public let segment: Bool?
     public let id: String
     public let seq: Int64
     public let role: String
@@ -924,6 +960,8 @@ public struct SyncDeltaResponse: Codable, Sendable {
 }
 
 public struct BootstrapConversationDTO: Codable, Sendable {
+    public let canRewind: Bool?
+    public let sessionId: String?
     public let runtimeModel: String?
     public let runtimeEffort: String?
     public let usage: TokenUsage?

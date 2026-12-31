@@ -29,6 +29,9 @@ public struct WorkspaceDirListing: Codable, Sendable {
 }
 
 public struct MemoSourceItem: Codable, Sendable, Hashable, Identifiable {
+    public struct Owner: Codable, Sendable, Hashable { public let id, name: String }
+    public let sharedBy: Owner?
+    public let permission: String?
     public let id: String
     public let name: String
     public let kind: String

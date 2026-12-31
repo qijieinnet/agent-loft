@@ -10,11 +10,15 @@ public enum LoftWSEvent: Sendable {
     case streamStep(convKey: String, kind: String, text: String)
     case streamStatus(convKey: String, text: String)
     case streamState(convKey: String, busy: Bool)
-    case streamResult(convKey: String, text: String, footer: String?)
+    case streamResult(convKey: String, text: String, footer: String?, anchor: String?, at: Int64?, agent: String?, model: String?)
     case streamError(convKey: String, message: String)
-    case streamUser(convKey: String, text: String)
+    case streamUser(convKey: String)
+    case queuedUser(ChatMessage)
+    case queueState(convKey: String, id: String, state: String)
+    case userAnchor(convKey: String, id: String, anchor: String)
+    case historyReset(convKey: String)
     case conversationUpdated(BootstrapConversationDTO)
-    case turnUpdated(convKey: String, turnId: String?)
+    case turnUpdated(convKey: String, turnId: String?, steerId: String? = nil)
     case interactionUpdated(InteractionRecord)
     case channelMessage(channelId: String, message: ChannelMessage)
     case channelDelta(channelId: String, messageId: String, botId: String, delta: String, topicId: String?)
@@ -146,6 +150,10 @@ public actor LoftWebSocketClient {
             frame["uploads"] = uploads
         }
         try await sendRequest(frame)
+    }
+
+    public func steer(convKey: String, text: String, steerId: String) async throws {
+        try await sendRequest(["t": "send", "key": convKey, "text": text, "mode": "steer", "steerId": steerId], timeoutSeconds: 45)
     }
 
     public func decideInteraction(id: String, decision: String) async throws {
@@ -468,21 +476,37 @@ public actor LoftWebSocketClient {
             let text = ev["text"] as? String ?? ""
             let footer = ev["footer"] as? String
             continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
-            continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer))
+            continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer, anchor: ev["anchor"] as? String,
+                at: (ev["at"] as? NSNumber)?.int64Value, agent: ev["agent"] as? String, model: ev["model"] as? String))
         case "error":
             let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
             continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
             continuation?.yield(.streamError(convKey: convKey, message: msg))
         case "user":
-            if let turnId = ev["id"] as? String, !turnId.isEmpty {
-                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId))
+            if ev["queued"] as? Bool == true, let id = ev["id"] as? String {
+                let files = (ev["files"] ?? ev["attachments"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+                    .flatMap { try? JSONDecoder().decode([AttachmentInfo].self, from: $0) } ?? []
+                continuation?.yield(.queuedUser(ChatMessage(id: id, convKey: convKey, seq: 0, role: .user,
+                    text: ev["text"] as? String ?? "", attachments: files, ts: 0)))
+            } else {
+                if let id = ev["id"] as? String, ev["supplement"] as? Bool != true {
+                    continuation?.yield(.turnUpdated(convKey: convKey, turnId: id))
+                }
+                continuation?.yield(.streamUser(convKey: convKey))
             }
-            if let text = ev["text"] as? String {
-                continuation?.yield(.streamUser(convKey: convKey, text: text))
+        case "user_anchor":
+            if let id = ev["id"] as? String, let anchor = ev["anchor"] as? String {
+                continuation?.yield(.userAnchor(convKey: convKey, id: id, anchor: anchor))
             }
+        case "queue":
+            if let id = ev["id"] as? String, let state = ev["state"] as? String {
+                continuation?.yield(.queueState(convKey: convKey, id: id, state: state))
+            }
+        case "history_reset":
+            continuation?.yield(.historyReset(convKey: convKey))
         case "turn_start":
-            if let turnId = (ev["id"] as? String) ?? (ev["turnId"] as? String), !turnId.isEmpty {
-                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId))
+            if let turnId = (ev["turnId"] as? String) ?? (ev["id"] as? String), !turnId.isEmpty {
+                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId, steerId: ev["steerId"] as? String))
             }
         default:
             continuation?.yield(.rawFrame(type: "ev:\(evType)", payload: rawData))

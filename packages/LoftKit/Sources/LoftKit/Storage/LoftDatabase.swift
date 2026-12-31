@@ -118,6 +118,8 @@ public actor LoftDatabase {
         try addColumnIfMissing(on: handle, table: "conversations", column: "effort", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "messages", column: "steps_json", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "messages", column: "attachments_json", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "messages", column: "anchor", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "messages", column: "segment", def: "INTEGER")
         try addColumnIfMissing(on: handle, table: "outbox", column: "kind", def: "TEXT NOT NULL DEFAULT 'conv'")
         try addColumnIfMissing(on: handle, table: "outbox", column: "topic_id", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "target_bot_ids_json", def: "TEXT")
@@ -329,14 +331,16 @@ public actor LoftDatabase {
             let sql = """
             INSERT INTO messages (
                 server_profile_id, conv_key, msg_id, seq, role, agent, model, text,
-                steps_json, attachments_json, footer, ts, client_msg_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                steps_json, attachments_json, footer, ts, client_msg_id, anchor, segment
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(server_profile_id, conv_key, msg_id) DO UPDATE SET
                 seq = MAX(messages.seq, excluded.seq),
                 text = excluded.text,
                 steps_json = COALESCE(excluded.steps_json, messages.steps_json),
                 attachments_json = COALESCE(excluded.attachments_json, messages.attachments_json),
                 footer = COALESCE(excluded.footer, messages.footer),
+                anchor = COALESCE(excluded.anchor, messages.anchor),
+                segment = excluded.segment,
                 model = COALESCE(excluded.model, messages.model);
             """
             let stmt = try prepare(sql)
@@ -360,6 +364,8 @@ public actor LoftDatabase {
                 bindOptionalText(stmt, 11, msg.footer)
                 sqlite3_bind_int64(stmt, 12, msg.ts)
                 bindOptionalText(stmt, 13, msg.clientMsgId)
+                bindOptionalText(stmt, 14, msg.anchor)
+                sqlite3_bind_int(stmt, 15, msg.segment == true ? 1 : 0)
                 try stepDone(stmt)
                 maxSeq = max(maxSeq, msg.seq)
                 convMax[msg.convKey] = max(convMax[msg.convKey] ?? 0, msg.seq)
@@ -388,7 +394,7 @@ public actor LoftDatabase {
 
     public func listMessages(serverProfileId: String, convKey: String) throws -> [ChatMessage] {
         let sql = """
-        SELECT msg_id, conv_key, seq, role, agent, model, text, steps_json, attachments_json, footer, ts, client_msg_id
+        SELECT msg_id, conv_key, seq, role, agent, model, text, steps_json, attachments_json, footer, ts, client_msg_id, anchor, segment
         FROM messages
         WHERE server_profile_id = ? AND conv_key = ?
         ORDER BY seq ASC, ts ASC;
@@ -415,10 +421,21 @@ public actor LoftDatabase {
                 attachments: attachments,
                 footer: readText(stmt, 9),
                 ts: sqlite3_column_int64(stmt, 10),
-                clientMsgId: readText(stmt, 11)
+                clientMsgId: readText(stmt, 11),
+                anchor: readText(stmt, 12),
+                segment: sqlite3_column_type(stmt, 13) == SQLITE_NULL ? nil : sqlite3_column_int(stmt, 13) != 0
             ))
         }
         return result
+    }
+
+    public func truncateHistory(serverProfileId: String, convKey: String, from seq: Int64) throws {
+        let stmt = try prepare("DELETE FROM messages WHERE server_profile_id = ? AND conv_key = ? AND seq >= ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, serverProfileId)
+        bindText(stmt, 2, convKey)
+        sqlite3_bind_int64(stmt, 3, seq)
+        try stepDone(stmt)
     }
 
     public func syncedSeq(serverProfileId: String, convKey: String) throws -> Int64 {
