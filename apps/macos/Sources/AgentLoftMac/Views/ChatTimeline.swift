@@ -69,7 +69,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
             let visibleHeight = viewport.size.height
             let trailingInset = ruler.visible ? min(40, max(20, 450 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
-                ScrollView {
+                Group {
                     VStack(alignment: .leading, spacing: 6) {
                         LazyVStack(alignment: .leading, spacing: 6) { content() }
                         interactions()
@@ -93,18 +93,15 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     // consume the remaining viewport in the very same layout pass.
                     .frame(minHeight: pinTop.map { $0 + visibleHeight }, alignment: .top)
                     .id(coordinateSpace)
-                    .onGeometryChange(for: ChatTimelinePosition.Layout.self) {
-                        .init(document: $0.frame(in: .named(space)), viewportHeight: visibleHeight)
-                    } action: { layout in
-                        let grew = position.moved(layout, pinTop: pinTop)
-                        if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
-                            proxy.scrollTo(space, anchor: .bottom)
-                        }
-                        if ruler.visible { activity.mark() }
+                }
+                .transcriptScrollView(space: space, viewportHeight: visibleHeight) { layout in
+                    let grew = position.moved(layout, pinTop: pinTop)
+                    if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
+                        proxy.scrollTo(space, anchor: .bottom)
                     }
+                    if ruler.visible { activity.mark() }
                 }
                 .loftScrollbars()
-                .coordinateSpace(name: coordinateSpace)
                 .overlayPreferenceValue(ChatRowBounds.self) { anchors in
                     if ruler.visible {
                         GeometryReader { frame in

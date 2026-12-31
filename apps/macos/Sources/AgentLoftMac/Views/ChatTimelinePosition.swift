@@ -1,5 +1,26 @@
 import SwiftUI
 
+extension View {
+    /// Read the clip offset directly on macOS 15+. A lazy document's frame can remain
+    /// unchanged in a named SwiftUI coordinate space while AppKit scrolls to older rows.
+    @ViewBuilder func transcriptScrollView(space: UUID, viewportHeight: CGFloat,
+                                           update: @escaping (ChatTimelinePosition.Layout) -> Void) -> some View {
+        if #available(macOS 15, *) {
+            ScrollView { self }.onScrollGeometryChange(for: ChatTimelinePosition.Layout.self) { geometry in
+                let document = CGRect(x: 0, y: -geometry.contentOffset.y, width: geometry.contentSize.width,
+                                      height: geometry.contentSize.height)
+                return .init(document: document, viewportHeight: geometry.containerSize.height)
+            } action: { _, layout in update(layout) }
+        } else {
+            ScrollView {
+                self.onGeometryChange(for: ChatTimelinePosition.Layout.self) {
+                    .init(document: $0.frame(in: .named(space)), viewportHeight: viewportHeight)
+                } action: { layout in update(layout) }
+            }.coordinateSpace(name: space)
+        }
+    }
+}
+
 /// The first scroll materializes a distant lazy row. The second takes place after
 /// the document has enough height to put that row at the top. Neither is keyed by
 /// the size of the reply, so streaming does not keep scrolling the reader.

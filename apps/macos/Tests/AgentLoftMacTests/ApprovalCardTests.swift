@@ -221,6 +221,7 @@ func approvalInline() async throws {
     scroll.contentView.scroll(to: .zero)
     scroll.reflectScrolledClipView(scroll.contentView)
     try await Task.sleep(for: .milliseconds(150))
+    #expect(scroll.contentView.bounds.minY < 10, "History must be visible even before the second card arrives")
     fleet.pendingInteractionsByServer["mac", default: []].append(
         try request("second", key: conv.key, flags: ["highRisk": true]))
     try await Task.sleep(for: .milliseconds(200))
