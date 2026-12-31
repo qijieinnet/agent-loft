@@ -180,6 +180,18 @@ public struct ConversationModelsResponse: Codable, Sendable {
     }
 }
 
+public struct ContextUsageDTO: Codable, Sendable, Hashable {
+    public let used: Int
+    public let window: Int
+    public let percent: Double
+
+    public init(used: Int, window: Int, percent: Double) {
+        self.used = used
+        self.window = window
+        self.percent = percent
+    }
+}
+
 public struct WorktreeInfoDTO: Codable, Sendable, Hashable {
     public let projectCwd: String?
     public let branch: String?
@@ -208,6 +220,10 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
     public var worktreeBranch: String?
     public var taskId: String?
     public var resultAt: Int64?
+    public var permission: String?
+    public var permissionMax: String?
+    public var plan: Bool
+    public var context: ContextUsageDTO?
     public var busy: Bool
     public var unreadCount: Int
     public var updatedAt: Int64
@@ -237,6 +253,10 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
         worktreeBranch: String? = nil,
         taskId: String? = nil,
         resultAt: Int64? = nil,
+        permission: String? = nil,
+        permissionMax: String? = nil,
+        plan: Bool = false,
+        context: ContextUsageDTO? = nil,
         busy: Bool = false,
         unreadCount: Int = 0,
         updatedAt: Int64 = 0,
@@ -258,6 +278,10 @@ public struct ConversationSummary: Codable, Sendable, Hashable, Identifiable {
         self.worktreeBranch = worktreeBranch
         self.taskId = taskId
         self.resultAt = resultAt
+        self.permission = permission
+        self.permissionMax = permissionMax
+        self.plan = plan
+        self.context = context
         self.busy = busy
         self.unreadCount = unreadCount
         self.updatedAt = updatedAt
@@ -884,6 +908,10 @@ public struct BootstrapConversationDTO: Codable, Sendable {
     public let worktree: WorktreeInfoDTO?
     public let taskId: String?
     public let resultAt: Int64?
+    public let permission: String?
+    public let permissionMax: String?
+    public let plan: Bool?
+    public let context: ContextUsageDTO?
     public let busy: Bool?
     public let activeAt: Int64?
     public let lastActiveAt: Int64?

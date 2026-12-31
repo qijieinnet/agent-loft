@@ -213,7 +213,20 @@ final class FleetStore {
     private var sessionsByServer: [String: URLSession] = [:]
     private var trustDelegatesByServer: [String: TOFUTrustDelegate] = [:]
     private var serverEpochByProfile: [String: String] = [:]
-    private var convMetadataById: [String: (channel: String, channelId: String?, forkOf: String?, projectCwd: String?, worktreeBranch: String?, taskId: String?, resultAt: Int64?)] = [:]
+    private struct ConvRuntimeMeta {
+        var channel: String
+        var channelId: String?
+        var forkOf: String?
+        var projectCwd: String?
+        var worktreeBranch: String?
+        var taskId: String?
+        var resultAt: Int64?
+        var permission: String?
+        var permissionMax: String?
+        var plan: Bool
+        var context: ContextUsageDTO?
+    }
+    private var convMetadataById: [String: ConvRuntimeMeta] = [:]
     private var lastHubSeqByConv: [String: Int64] = [:]
     private var activeTurnIdByConv: [String: String] = [:]
     /// Maps `(serverProfileId, channelId, messageId)` -> original `topicId` so mid-stream topic switch never leaks deltas (fixes P1-05).
@@ -1260,19 +1273,27 @@ final class FleetStore {
             worktreeBranch: dto.worktree?.branch,
             taskId: dto.taskId,
             resultAt: dto.resultAt,
+            permission: dto.permission,
+            permissionMax: dto.permissionMax,
+            plan: dto.plan ?? false,
+            context: dto.context,
             busy: dto.busy ?? false,
             unreadCount: 0,
             updatedAt: dto.activeAt ?? dto.lastActiveAt ?? dto.updatedAt ?? Int64(Date().timeIntervalSince1970 * 1000),
             syncedSeq: 0
         )
-        convMetadataById[conv.id] = (
+        convMetadataById[conv.id] = ConvRuntimeMeta(
             channel: conv.channel,
             channelId: conv.channelId,
             forkOf: conv.forkOf,
             projectCwd: conv.projectCwd,
             worktreeBranch: conv.worktreeBranch,
             taskId: conv.taskId,
-            resultAt: conv.resultAt
+            resultAt: conv.resultAt,
+            permission: conv.permission,
+            permissionMax: conv.permissionMax,
+            plan: conv.plan,
+            context: conv.context
         )
         return conv
     }
@@ -1297,6 +1318,10 @@ final class FleetStore {
         copy.worktreeBranch = meta.worktreeBranch
         copy.taskId = meta.taskId
         copy.resultAt = meta.resultAt
+        if copy.permission == nil { copy.permission = meta.permission }
+        if copy.permissionMax == nil { copy.permissionMax = meta.permissionMax }
+        if !copy.plan { copy.plan = meta.plan }
+        if copy.context == nil { copy.context = meta.context }
         return copy
     }
 
@@ -1675,6 +1700,78 @@ final class FleetStore {
             lastActionError = msg.isEmpty ? "当前执行轮次已变化，未中断新任务，请确认后再停止" : msg
         } catch {
             lastActionError = "停止执行失败：\(error.localizedDescription)"
+        }
+    }
+
+    func setConversationPermission(serverProfileId: String, convKey: String, level: String) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        let fullId = "\(serverProfileId)::\(convKey)"
+        let prevIdx = conversations.firstIndex(where: { $0.id == fullId })
+        let prevPermission = prevIdx.map { conversations[$0].permission } ?? convMetadataById[fullId]?.permission
+        if let idx = prevIdx {
+            conversations[idx].permission = level
+        }
+        convMetadataById[fullId]?.permission = level
+        do {
+            let res = try await api.performConversationActionWithInfo(convKey: convKey, action: "permission", value: level)
+            if let dto = res.info {
+                applyConversationInfoDTO(dto, serverProfileId: serverProfileId)
+            }
+        } catch {
+            if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
+                conversations[idx].permission = prevPermission
+            }
+            convMetadataById[fullId]?.permission = prevPermission
+            lastActionError = "切换权限失败：\(error.localizedDescription)"
+        }
+    }
+
+    func setConversationPlan(serverProfileId: String, convKey: String, enabled: Bool) async {
+        guard let api = apiClients[serverProfileId] else { return }
+        let fullId = "\(serverProfileId)::\(convKey)"
+        let prevIdx = conversations.firstIndex(where: { $0.id == fullId })
+        let prevPlan = prevIdx.map { conversations[$0].plan } ?? convMetadataById[fullId]?.plan ?? false
+        if let idx = prevIdx {
+            conversations[idx].plan = enabled
+        }
+        convMetadataById[fullId]?.plan = enabled
+        do {
+            let res = try await api.performConversationActionWithInfo(
+                convKey: convKey,
+                action: "plan",
+                value: enabled ? "on" : "off"
+            )
+            if let dto = res.info {
+                applyConversationInfoDTO(dto, serverProfileId: serverProfileId)
+            }
+        } catch {
+            if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
+                conversations[idx].plan = prevPlan
+            }
+            convMetadataById[fullId]?.plan = prevPlan
+            lastActionError = "切换计划模式失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func applyConversationInfoDTO(_ dto: BootstrapConversationDTO, serverProfileId: String) {
+        let fullId = "\(serverProfileId)::\(dto.key)"
+        if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
+            if let title = dto.title { conversations[idx].title = title }
+            if let agent = dto.agent { conversations[idx].agent = agent }
+            if let model = dto.model { conversations[idx].model = model }
+            if let effort = dto.effort { conversations[idx].effort = effort }
+            if let permission = dto.permission { conversations[idx].permission = permission }
+            if let permissionMax = dto.permissionMax { conversations[idx].permissionMax = permissionMax }
+            conversations[idx].plan = dto.plan ?? false
+            if let context = dto.context { conversations[idx].context = context }
+            if let busy = dto.busy { conversations[idx].busy = busy }
+        }
+        if var meta = convMetadataById[fullId] {
+            if let permission = dto.permission { meta.permission = permission }
+            if let permissionMax = dto.permissionMax { meta.permissionMax = permissionMax }
+            meta.plan = dto.plan ?? false
+            if let context = dto.context { meta.context = context }
+            convMetadataById[fullId] = meta
         }
     }
 
@@ -2455,7 +2552,7 @@ final class FleetStore {
                 case .streamUser(let convKey, _):
                     await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
 
-                case .conversationUpdated(let convKey, let title, let busy, let agent, let model, let effort):
+                case .conversationUpdated(let convKey, let title, let busy, let agent, let model, let effort, let permission, let permissionMax, let plan, let context):
                     let fullId = "\(profileId)::\(convKey)"
                     if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
                         if let title { self.conversations[idx].title = title }
@@ -2463,6 +2560,17 @@ final class FleetStore {
                         if let agent { self.conversations[idx].agent = agent }
                         if let model { self.conversations[idx].model = model }
                         if let effort { self.conversations[idx].effort = effort }
+                        if let permission { self.conversations[idx].permission = permission }
+                        if let permissionMax { self.conversations[idx].permissionMax = permissionMax }
+                        if let plan { self.conversations[idx].plan = plan }
+                        if let context { self.conversations[idx].context = context }
+                    }
+                    if var meta = self.convMetadataById[fullId] {
+                        if let permission { meta.permission = permission }
+                        if let permissionMax { meta.permissionMax = permissionMax }
+                        if let plan { meta.plan = plan }
+                        if let context { meta.context = context }
+                        self.convMetadataById[fullId] = meta
                     }
 
                 case .turnUpdated(let convKey, let turnId):

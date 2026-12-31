@@ -421,3 +421,66 @@ func chatEditorMultiLineStability() async throws {
     #expect(input.widthChangeCount <= 2)
     #expect(input.layoutMeasureCount <= 12)
 }
+
+@MainActor
+@Test("Web-faithful permission rules, plan badge, and context window ring in direct composer")
+func directComposerPermissionAndContextRing() throws {
+    _ = NSApplication.shared
+
+    // Engine capability filtering matches Web `web/lib/permission.js`
+    #expect(ChatPermissionRule.permissionsUpTo(max: "full", agent: "claude") == ["ask", "edit", "auto", "full"])
+    #expect(ChatPermissionRule.permissionsUpTo(max: "full", agent: "agy") == ["ask", "edit", "auto", "full"])
+    #expect(ChatPermissionRule.permissionsUpTo(max: "full", agent: "codex") == ["ask", "edit", "full"])
+    #expect(ChatPermissionRule.permissionsUpTo(max: "edit", agent: "claude") == ["ask", "edit"])
+    #expect(ChatPermissionRule.isVisible(max: "ask", current: "ask", plan: false) == false)
+    #expect(ChatPermissionRule.isVisible(max: "ask", current: "ask", plan: true) == true)
+    #expect(ChatPermissionRule.isVisible(max: "edit", current: "ask", plan: false) == true)
+    #expect(ChatPermissionRule.formatTokens(512) == "512")
+    #expect(ChatPermissionRule.formatTokens(84_321) == "84k")
+    #expect(ChatPermissionRule.formatTokens(1_234_567) == "1.2M")
+    #expect(ChatPermissionRule.formatTokens(12_345_678) == "12M")
+    #expect(ChatPermissionRule.description(agent: "agy", level: "full").contains("AGY"))
+    #expect(ChatPermissionRule.description(agent: "trae", level: "ask").contains("TRAE"))
+
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    fleet.currentUserByServer["mac"] = PublicUser(id: "u", name: "qijie", role: "admin")
+    fleet.agentCatalogsByServer["mac"] = [
+        AgentCatalogItem(
+            id: "claude",
+            label: "Claude",
+            supportsReadOnly: true,
+            capabilities: .init(effort: true),
+            models: [ConversationModelItem(value: "claude-opus-4-6", label: "Opus 4.6", efforts: ["medium", "high"], defaultEffort: "high", isDefault: true)],
+            defaults: .init(model: "claude-opus-4-6", effort: "high")
+        )
+    ]
+    let conv = ConversationSummary(
+        serverProfileId: "mac",
+        key: "dm-perm",
+        title: "权限测试",
+        agent: "claude",
+        model: "claude-opus-4-6",
+        effort: "high",
+        permission: "ask",
+        permissionMax: "full",
+        plan: true,
+        context: ContextUsageDTO(used: 84_321, window: 200_000, percent: 42.1)
+    )
+    let target = ChatTarget.direct(conv)
+    for scheme in [ColorScheme.light, .dark] {
+        let host = NSHostingView(
+            rootView: ChatComposer(target: target, fleet: fleet)
+                .frame(width: 680)
+                .padding(12)
+                .background(ChatColor.background)
+                .environment(\.colorScheme, scheme)
+        )
+        host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        host.setFrameSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 2000)
+    }
+}

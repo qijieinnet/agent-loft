@@ -11,7 +11,18 @@ public enum LoftWSEvent: Sendable {
     case streamResult(convKey: String, text: String, footer: String?)
     case streamError(convKey: String, message: String)
     case streamUser(convKey: String, text: String)
-    case conversationUpdated(convKey: String, title: String?, busy: Bool?, agent: String?, model: String?, effort: String?)
+    case conversationUpdated(
+        convKey: String,
+        title: String?,
+        busy: Bool?,
+        agent: String?,
+        model: String?,
+        effort: String?,
+        permission: String?,
+        permissionMax: String?,
+        plan: Bool?,
+        context: ContextUsageDTO?
+    )
     case turnUpdated(convKey: String, turnId: String?)
     case interactionUpdated(InteractionRecord)
     case channelMessage(channelId: String, message: ChannelMessage)
@@ -362,13 +373,25 @@ public actor LoftWebSocketClient {
         case "conv":
             if let info = object["info"] as? [String: Any],
                let key = info["key"] as? String {
+                var parsedContext: ContextUsageDTO? = nil
+                if let ctxDict = info["context"] as? [String: Any],
+                   let used = (ctxDict["used"] as? NSNumber)?.intValue,
+                   let window = (ctxDict["window"] as? NSNumber)?.intValue,
+                   let percent = (ctxDict["percent"] as? NSNumber)?.doubleValue {
+                    parsedContext = ContextUsageDTO(used: used, window: window, percent: percent)
+                }
+                let planValue: Bool? = info["permission"] != nil ? (info["plan"] as? Bool ?? false) : (info["plan"] as? Bool)
                 continuation?.yield(.conversationUpdated(
                     convKey: key,
                     title: info["title"] as? String,
                     busy: info["busy"] as? Bool,
                     agent: info["agent"] as? String,
                     model: (info["runtimeModel"] as? String) ?? (info["model"] as? String),
-                    effort: (info["runtimeEffort"] as? String) ?? (info["effort"] as? String)
+                    effort: (info["runtimeEffort"] as? String) ?? (info["effort"] as? String),
+                    permission: info["permission"] as? String,
+                    permissionMax: info["permissionMax"] as? String,
+                    plan: planValue,
+                    context: parsedContext
                 ))
             }
 

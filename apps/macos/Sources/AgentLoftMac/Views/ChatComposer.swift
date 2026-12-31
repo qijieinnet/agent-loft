@@ -112,7 +112,13 @@ struct ChatComposer: View {
     private var actions: some View {
         HStack(spacing: 4) {
             ChatIcon("plus", "添加文件或图片") { importer = true }
+            if let conv = target.conversation {
+                ComposerPermissionButton(conversation: conv, fleet: fleet)
+            }
             Spacer(minLength: 0)
+            if let conv = target.conversation, let ctx = conv.context {
+                ComposerContextRing(context: ctx)
+            }
             if target.conversation != nil || bot != nil {
                 modelButton
             }

@@ -474,18 +474,37 @@ public actor LoftAPIClient {
         return res.turnId
     }
 
-    public func performConversationAction(convKey: String, action: String, value: String? = nil, expectedTurnId: String? = nil) async throws {
+    public struct ConversationActionResponse: Decodable, Sendable {
+        public let info: BootstrapConversationDTO?
+        public let text: String?
+    }
+
+    @discardableResult
+    public func performConversationActionWithInfo(
+        convKey: String,
+        action: String,
+        value: String? = nil,
+        expectedTurnId: String? = nil
+    ) async throws -> ConversationActionResponse {
         struct Payload: Encodable {
             let action: String
             let value: String?
             let expectedTurnId: String?
         }
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(
+        return try await sendJSON(
             segments: ["api", "conversations", convKey, "action"],
             method: "POST",
             body: Payload(action: action, value: value, expectedTurnId: expectedTurnId),
             authenticated: true
+        )
+    }
+
+    public func performConversationAction(convKey: String, action: String, value: String? = nil, expectedTurnId: String? = nil) async throws {
+        _ = try await performConversationActionWithInfo(
+            convKey: convKey,
+            action: action,
+            value: value,
+            expectedTurnId: expectedTurnId
         )
     }
 
