@@ -204,7 +204,7 @@ function setQuotaBarMode(mode) {
   } catch {
     // 忽略存储限制
   }
-  renderQuota(true);
+  renderQuota(false);
 }
 const windowKey = (q, w) => JSON.stringify([q.agent, w.id ?? w.short]);
 const selected = (prefs, q, w, i) => prefs[windowKey(q, w)] ?? (i < 2);
@@ -323,11 +323,55 @@ function updatePicker(box, list, prefs) {
   })) : h("small", {}, S.quotaEnabled ? "尚未读到可显示的额度" : "服务器已关闭额度查询"));
 }
 
+function syncQuotaModePicker(el) {
+  if (!el) return;
+  const mode = quotaBarMode();
+  for (const btn of el.querySelectorAll(".qt-mode-btn")) {
+    const active = btn.dataset.mode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+}
+
 export function compactQuotaSettings() {
+  const modeRow = h(
+    "div",
+    { class: "qt-settings-mode", id: "quota-mode-settings" },
+    h("span", { class: "qt-settings-mode-label" }, "额度显示方式"),
+    h(
+      "div",
+      { class: "qt-mode-seg", role: "group", "aria-label": "额度显示方式" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "qt-mode-btn",
+          "data-mode": "remaining",
+          onclick: () => {
+            if (quotaBarMode() !== "remaining") setQuotaBarMode("remaining");
+          },
+        },
+        "剩余",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "qt-mode-btn",
+          "data-mode": "used",
+          onclick: () => {
+            if (quotaBarMode() !== "used") setQuotaBarMode("used");
+          },
+        },
+        "已用",
+      ),
+    ),
+  );
+  syncQuotaModePicker(modeRow);
   const box = h("div", { id: "quota-compact-settings" });
   updatePicker(box, availableQuotas({ serverId: HOME, server: null, remote: false }), compactPrefs());
   return h("div", { class: "section" }, h("h4", {}, "侧边栏快捷显示"),
-    h("p", { class: "muted" }, "选择常驻显示的额度圆环。悬停或聚焦可查看全部明细。"), box);
+    h("p", { class: "muted" }, "设置额度圆环按剩余或已用比例显示，并选择常驻的额度窗口。悬停或聚焦可查看全部明细。"), modeRow, box);
 }
 
 export function renderQuota(keepTipOpen = false) {
@@ -337,6 +381,7 @@ export function renderQuota(keepTipOpen = false) {
   const mode = quotaBarMode();
   const picker = document.getElementById("quota-compact-settings");
   if (picker) updatePicker(picker, availableQuotas({ serverId: HOME, server: null, remote: false }), prefs);
+  syncQuotaModePicker(document.getElementById("quota-mode-settings"));
   if (!ui.sideBottom) return;
   if (list.length === 0) {
     setQuotaBarData({ items: [], tip: null });
@@ -373,48 +418,9 @@ export function renderQuota(keepTipOpen = false) {
     });
   }
 
-  const modeSwitch = h(
-    "div",
-    { class: "qt-mode-seg", role: "group", "aria-label": "额度显示方式" },
-    h(
-      "button",
-      {
-        type: "button",
-        class: `qt-mode-btn${mode === "remaining" ? " active" : ""}`,
-        "aria-pressed": String(mode === "remaining"),
-        onclick: (e) => {
-          e.stopPropagation();
-          e.currentTarget?.blur?.();
-          if (mode !== "remaining") setQuotaBarMode("remaining");
-        },
-      },
-      "剩余",
-    ),
-    h(
-      "button",
-      {
-        type: "button",
-        class: `qt-mode-btn${mode === "used" ? " active" : ""}`,
-        "aria-pressed": String(mode === "used"),
-        onclick: (e) => {
-          e.stopPropagation();
-          e.currentTarget?.blur?.();
-          if (mode !== "used") setQuotaBarMode("used");
-        },
-      },
-      "已用",
-    ),
-  );
-
   const tip = h(
     "div",
     { class: "quota-tip", id: "quota-detail", role: "tooltip" },
-    h(
-      "div",
-      { class: "qt-toolbar" },
-      h("span", { class: "qt-toolbar-title" }, target.server ? `${target.server.name} · 额度显示` : "额度显示"),
-      modeSwitch,
-    ),
     list.map((q) => {
       const detailRing = detailRingForAgent(q, mode);
       return h(

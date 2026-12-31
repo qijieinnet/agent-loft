@@ -608,17 +608,18 @@ button.conv-group:hover {
   transform: none;
 }
 
-.qt-toolbar {
+.qt-settings-mode {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 8px;
+  gap: 12px;
+  padding: 8px 0 12px;
+  margin-bottom: 8px;
   border-bottom: 1px solid var(--border);
 }
 
-.qt-toolbar-title {
-  font-size: 12px;
+.qt-settings-mode-label {
+  font-size: 13px;
   font-weight: 500;
   color: var(--fg);
 }
@@ -633,9 +634,9 @@ button.conv-group:hover {
 }
 
 .qt-mode-btn {
-  padding: 2px 9px;
+  padding: 3px 11px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-soft);
   line-height: 1.4;
 }

@@ -47,12 +47,6 @@ struct MenuBarView: View {
 
             Divider()
 
-            HStack {
-                Text("额度显示").font(.callout.weight(.medium))
-                Spacer()
-                UsageModePicker(fleet: fleet)
-            }
-
             UsagePanel {
                 VStack(spacing: 14) {
                     ForEach(fleet.profiles) { profile in
@@ -474,6 +468,15 @@ private struct ResourcesAndCacheTab: View {
 
     var body: some View {
         Form {
+            Section("菜单栏与侧边栏额度") {
+                LabeledContent("额度显示方式") {
+                    UsageModePicker(fleet: fleet)
+                }
+                Text("控制菜单栏和侧边栏左下角额度圆环显示剩余或已用百分比；CPU / 内存 / 磁盘圆环始终显示当前占用率。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("实时进程资源（Apple Silicon arm64 · 零浏览器内核）") {
                 if let m = metrics {
                     LabeledContent("常驻内存 (RSS)", value: String(format: "%.1f MB", m.residentMemoryMB))

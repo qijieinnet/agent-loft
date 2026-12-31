@@ -1659,12 +1659,17 @@ test("侧栏底部以圆环图标展示快捷额度，AGY 按 Gemini 优先分�
   assert.equal(await rings.nth(1).getAttribute("data-group"), "3p");
   assert.equal(await rings.nth(0).locator("svg.usage-ring-svg").count(), 1);
   assert.equal(await rings.nth(1).locator("svg.usage-ring-svg").count(), 1);
-  // 悬停打开详情弹窗并测试「剩余 / 已用」切换
+  // 悬停打开详情弹窗：不再内嵌「剩余 / 已用」切换，改在设置页切换
   await rings.first().hover();
   await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#quota-detail .qt-mode-btn").count(), 0);
   assert.deepEqual(await page.locator("#quota-detail .qt-name").allTextContents(), windows.map(w => w.label));
   assert.deepEqual(await page.locator("#quota-detail .qt-pct").allTextContents(), ["80%", "70%", "99%", "96%"]);
-  await page.locator("#quota-detail .qt-mode-btn", { hasText: "已用" }).click();
+  await settings();
+  await page.locator("#quota-mode-settings .qt-mode-btn", { hasText: "已用" }).click();
+  await close();
+  await rings.first().hover();
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
   assert.deepEqual(await page.locator("#quota-detail .qt-pct").allTextContents(), ["20%", "30%", "1%", "4%"]);
   // 只留三方周额度：单圆环且刷新后保持
   await settings();

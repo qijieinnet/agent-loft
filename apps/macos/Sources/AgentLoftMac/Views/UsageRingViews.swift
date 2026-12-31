@@ -38,7 +38,6 @@ struct SidebarUsageStrip: View {
                             HStack {
                                 Text(profile.name).font(.headline).lineLimit(1)
                                 Spacer()
-                                UsageModePicker(fleet: fleet)
                                 Button {
                                     Task {
                                         await fleet.refreshMetrics(for: profile.id)
