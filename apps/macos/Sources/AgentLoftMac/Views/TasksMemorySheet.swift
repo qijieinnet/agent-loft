@@ -7,7 +7,7 @@ enum TasksMemoryTab: String, CaseIterable {
 }
 
 struct TasksMemorySheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
 
@@ -39,9 +39,6 @@ struct TasksMemorySheet: View {
                 }
                 .controlSize(.small)
 
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
             }
             .padding(12)
             .background(.bar)

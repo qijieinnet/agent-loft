@@ -2,7 +2,6 @@ import LoftKit
 import SwiftUI
 
 struct TerminalSheetView: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
     let defaultCwd: String?
@@ -52,9 +51,6 @@ struct TerminalSheetView: View {
 
                 Spacer()
                 Text(statusText).font(.caption).foregroundStyle(.secondary)
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
             }
             .padding(12)
             .background(.bar)

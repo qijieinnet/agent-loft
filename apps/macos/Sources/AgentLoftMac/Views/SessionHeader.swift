@@ -100,31 +100,42 @@ struct SessionIcon: View {
     let conv: ConversationSummary
     let bot: BotSummary?
     let size: CGFloat
-    @ViewState private var image: NSImage? = nil
-
     var body: some View {
-        let expert = fleet.sessionInfo[conv.id]?.expert
         if let bot {
             SidebarAvatar(source: bot.avatar, fallback: bot.displayEmoji, size: size)
         } else {
+            ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: fleet.sessionInfo[conv.id]?.expert,
+                       agent: conv.agent, size: size)
+        }
+    }
+}
+
+struct ExpertMark: View {
+    let fleet: FleetStore
+    let server: String
+    let expert: BotExpertBadge?
+    let agent: String
+    let size: CGFloat
+    @ViewState private var image: NSImage? = nil
+
+    var body: some View {
             Group {
                 if let image {
                     Image(nsImage: image).resizable().scaledToFill().frame(width: size, height: size).clipShape(Circle())
                 } else if let emoji = expert?.icon, !emoji.isEmpty {
                     SidebarAvatar(source: nil, fallback: emoji, size: size)
                 } else {
-                    EngineBrandIcon(agent: conv.agent, size: size * 0.9)
+                    EngineBrandIcon(agent: agent, size: size <= 14 ? size : size * 0.9)
                 }
             }.task(id: expert?.avatar) {
                 image = nil
                 guard let id = expert?.id, let path = expert?.avatar, path.hasPrefix("/api/experts/\(id)/avatar"),
-                      let api = try? fleet.sessionClient(conv.serverProfileId) else { return }
+                      let api = try? fleet.sessionClient(server) else { return }
                 let version = URLComponents(string: path)?.queryItems?.first { $0.name == "v" }?.value ?? ""
                 if let data = try? await api.expertAvatar(id: id, version: version), !Task.isCancelled {
                     image = NSImage(data: data)
                 }
             }
-        }
     }
 }
 

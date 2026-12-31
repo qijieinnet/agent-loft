@@ -3,7 +3,6 @@ import SwiftUI
 
 /// Native Group Channel Notebook & Group Memories Workbench.
 struct ChannelKnowledgeSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
     let channel: ChannelSummary
@@ -29,9 +28,6 @@ struct ChannelKnowledgeSheet: View {
                 if !statusText.isEmpty {
                     Text(statusText).font(.caption).foregroundStyle(.secondary)
                 }
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
             }
             .padding(12)
             .background(.bar)
@@ -55,6 +51,7 @@ struct ChannelKnowledgeSheet: View {
             }
         }
         .frame(minWidth: 780, minHeight: 520)
+        .panelEdited(isDirty)
         .task { await reloadAll() }
     }
 
@@ -207,7 +204,6 @@ struct ChannelKnowledgeSheet: View {
 
 /// Native Bot Notebook, Memories & Seamless Context Rollover Workbench.
 struct BotKnowledgeSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
     let bot: BotSummary
@@ -243,9 +239,6 @@ struct BotKnowledgeSheet: View {
                 .disabled(rollingOver)
                 .help("开启轻装新话题以节省上下文 Token，自动保留状态本与全部记忆")
 
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
             }
             .padding(12)
             .background(.bar)
@@ -347,6 +340,7 @@ struct BotKnowledgeSheet: View {
             }
         }
         .frame(minWidth: 780, minHeight: 520)
+        .panelEdited(isDirty)
         .task { await reloadAll() }
     }
 

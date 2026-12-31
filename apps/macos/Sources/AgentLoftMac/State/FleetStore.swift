@@ -131,7 +131,11 @@ final class FleetStore {
     }()
     var sidebarRemoteByServer: [String: SidebarRemoteAccess] = [:]
     var sidebarCreationServerId: String?
-    private var savingSidebarOrder: Set<String> = []
+    private struct OrderKey: Hashable { let server: String; let bots: Bool }
+    private var savingSidebarOrder: Set<OrderKey> = []
+    var localSidebarOrders = UserDefaults.standard.dictionary(forKey: "sidebar.orders") as? [String: [String]] ?? [:] {
+        didSet { UserDefaults.standard.set(localSidebarOrders, forKey: "sidebar.orders") }
+    }
     var sidebarNavByServer: [String: [SidebarNavItemDTO]] = [:]
     var loadingProjectDirs: Set<String> = []
     var loadedProjectDirs: Set<String> = []
@@ -141,6 +145,9 @@ final class FleetStore {
     var metricsUpdatedAtByServer: [String: Date] = [:]
     var showUsedQuota = UserDefaults.standard.bool(forKey: "usage.showUsedQuota") {
         didSet { UserDefaults.standard.set(showUsedQuota, forKey: "usage.showUsedQuota") }
+    }
+    var sidebarQuotaWindows = UserDefaults.standard.dictionary(forKey: "usage.windows") as? [String: Bool] ?? [:] {
+        didSet { UserDefaults.standard.set(sidebarQuotaWindows, forKey: "usage.windows") }
     }
     var sidebarUsageOrder: [String] = UserDefaults.standard.stringArray(forKey: "usage.sidebarOrder") ?? [] {
         didSet { UserDefaults.standard.set(sidebarUsageOrder, forKey: "usage.sidebarOrder") }
@@ -356,17 +363,34 @@ final class FleetStore {
         if apiClients[id] === client { sidebarNavByServer[id] = saved }
     }
 
-    func saveSidebarOrder(_ order: [String], for id: String, botItems: Bool) async {
-        guard savingSidebarOrder.insert(id).inserted else { return }
-        defer { savingSidebarOrder.remove(id) }
-        do {
-            guard let client = apiClients[id] else { throw URLError(.notConnectedToInternet) }
-            let saved = try await client.saveSidebarOrder(order, botItems: botItems)
-            guard apiClients[id] === client else { return }
-            if botItems { botItemOrderByServer[id] = saved }
-            else { dirOrderByServer[id] = saved }
-        } catch {
-            lastActionError = "保存侧栏顺序失败：\(error.localizedDescription)"
+    func saveSidebarOrder(_ order: [String], for id: String, botItems: Bool) {
+        let key = OrderKey(server: id, bots: botItems)
+        let path = botItems ? \FleetStore.botItemOrderByServer : \FleetStore.dirOrderByServer
+        guard let client = apiClients[id] else {
+            lastActionError = "服务器未连接，无法保存侧栏顺序"
+            return
+        }
+        let previous = self[keyPath: path][id]
+        self[keyPath: path][id] = order
+        guard savingSidebarOrder.insert(key).inserted else { return }
+        // Coalesce drops during a PUT; never replace a newer position with an earlier response.
+        Task {
+            defer { savingSidebarOrder.remove(key) }
+            var confirmed = previous
+            while let next = self[keyPath: path][id], apiClients[id] === client {
+                do {
+                    confirmed = try await client.saveSidebarOrder(next, botItems: botItems)
+                } catch {
+                    if apiClients[id] === client && self[keyPath: path][id] == next {
+                        lastActionError = "保存侧栏顺序失败：\(error.localizedDescription)"
+                    }
+                }
+                guard apiClients[id] === client else { return }
+                if self[keyPath: path][id] == next {
+                    self[keyPath: path][id] = confirmed
+                    return
+                }
+            }
         }
     }
 
@@ -1401,10 +1425,10 @@ final class FleetStore {
         botsByServer[profileId] = bootstrap.personalBots ?? []
         channelsByServer[profileId] = bootstrap.botChannels ?? []
         feishuBotsByServer[profileId] = bootstrap.bots ?? []
-        if let order = bootstrap.botItemOrder {
+        if let order = bootstrap.botItemOrder, !savingSidebarOrder.contains(.init(server: profileId, bots: true)) {
             botItemOrderByServer[profileId] = order
         }
-        if let dirOrder = bootstrap.dirOrder {
+        if let dirOrder = bootstrap.dirOrder, !savingSidebarOrder.contains(.init(server: profileId, bots: false)) {
             dirOrderByServer[profileId] = dirOrder
         }
         if let dirs = bootstrap.sidebar?.dirs {
@@ -2767,7 +2791,7 @@ final class FleetStore {
                         list[idx] = record
                     } else {
                         list.append(record)
-                        if record.settled == nil {
+                        if record.settled == nil && PersonalSettings.notificationsEnabled(profileId) {
                             NotificationManager.shared.deliverIfAppropriate(
                                 title: "待处理：\(record.spec.title)",
                                 body: record.spec.detail ?? "需要你的确认",
@@ -2891,7 +2915,9 @@ final class FleetStore {
                     await self.refreshBootstrap(for: profileId)
 
                 case .notice(let title, let body, let convKey):
-                    NotificationManager.shared.deliverIfAppropriate(title: title, body: body, threadIdentifier: convKey)
+                    if PersonalSettings.notificationsEnabled(profileId) {
+                        NotificationManager.shared.deliverIfAppropriate(title: title, body: body, threadIdentifier: convKey)
+                    }
 
                 case .realtimeAudio(let pcm):
                     // Only route audio belonging to the active voice call's server (fixes P2-04)
@@ -3655,11 +3681,6 @@ final class FleetStore {
         return try await api.fetchMcpServers()
     }
 
-    func createMcpServer(serverProfileId: String, name: String, type: String, url: String, description: String) async throws -> McpServerDTO {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.createMcpServer(name: name, type: type, url: url, description: description)
-    }
-
     func deleteMcpServer(serverProfileId: String, mcpId: String) async throws {
         guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
         try await api.deleteMcpServer(id: mcpId)
@@ -3731,36 +3752,6 @@ final class FleetStore {
     func deleteUser(serverProfileId: String, userId: String) async throws {
         guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
         try await api.deleteUser(id: userId)
-    }
-
-    func changePassword(serverProfileId: String, current: String, next: String) async throws {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        try await api.changePassword(current: current, next: next)
-    }
-
-    func fetchFeishuAccount(serverProfileId: String) async throws -> FeishuAccountResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchFeishuAccount()
-    }
-
-    func createFeishuLinkCode(serverProfileId: String) async throws -> FeishuLinkCodeResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.createFeishuLinkCode()
-    }
-
-    func unlinkFeishu(serverProfileId: String, botId: String, openId: String) async throws -> FeishuAccountResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.unlinkFeishu(botId: botId, openId: openId)
-    }
-
-    func fetchWeixinAccount(serverProfileId: String) async throws -> WeixinAccountResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchWeixinAccount()
-    }
-
-    func unlinkWeixin(serverProfileId: String) async throws -> WeixinAccountResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.unlinkWeixin()
     }
 
     func resetHistory(server: String, key: String, from seq: Int64) async {

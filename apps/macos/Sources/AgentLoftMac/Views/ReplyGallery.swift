@@ -148,7 +148,7 @@ struct ReplyGalleryView: View {
             }
         }
         .textSelection(.disabled)
-        .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+        .loftWindow(gallery.title.isEmpty ? "图片预览" : gallery.title, isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
             if let selected { ChatPhotoViewer(source: source, items: items, start: selected) }
         }
     }

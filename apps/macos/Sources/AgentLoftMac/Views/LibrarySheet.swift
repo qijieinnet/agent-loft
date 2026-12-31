@@ -6,7 +6,6 @@ import SwiftUI
 struct LibrarySheet: View {
     let serverProfileId: String
     @Bindable var fleet: FleetStore
-    @Environment(\.dismiss) private var dismiss
 
     enum KindFilter: String, CaseIterable {
         case all = "全部"
@@ -62,8 +61,6 @@ struct LibrarySheet: View {
                 .labelsHidden()
                 .frame(width: 280)
 
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
             }
             .padding(14)
 
@@ -159,11 +156,11 @@ struct LibrarySheet: View {
                 }
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(minWidth: 720, idealWidth: 780, minHeight: 470, idealHeight: 560)
         .task(id: filter) {
             await reload()
         }
-        .sheet(isPresented: Binding(
+        .loftWindow(previewTitle, isPresented: Binding(
             get: { previewImageData != nil },
             set: { if !$0 { previewImageData = nil } }
         )) {
@@ -171,15 +168,14 @@ struct LibrarySheet: View {
                 ChatPhotoViewer(source: .memory(nsImage, data: data), items: [ChatPhotoItem(path: previewTitle)])
             } else {
                 ContentUnavailableView("图片无法加载", systemImage: "photo.badge.exclamationmark")
-                    .overlay(alignment: .topTrailing) { ChatIcon("xmark", "关闭") { previewImageData = nil }.padding() }
             }
         }
-        .sheet(isPresented: Binding(
+        .loftWindow(previewTitle, isPresented: Binding(
             get: { previewPDFData != nil },
             set: { if !$0 { previewPDFData = nil } }
         )) {
             if let data = previewPDFData {
-                NativePDFPreviewSheet(title: previewTitle, data: data)
+                NativePDFPreviewSheet(data: data)
             }
         }
     }

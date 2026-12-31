@@ -1161,7 +1161,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
 
   // ----- 系统通知（Web Push） -----
-  if ((p === "/api/push" || p === "/api/push/subscribe") && !cookies(req)[COOKIE]) {
+  if (p === "/api/push/subscribe" && !cookies(req)[COOKIE]) {
     throw new HttpError(401, "Web Push 需要网页登录");
   }
   const pushPurpose = (value: unknown) => {
@@ -1169,7 +1169,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     return "workbench" as const;
   };
   if (p === "/api/push" && method === "GET") {
-    sendJson(res, 200, { publicKey: vapidPublicKey(), subscriptions: listSubscriptions(pushOwnedBy(user.id), pushSessionId(cookies(req)[COOKIE]!), pushPurpose(url.searchParams.get("purpose"))) });
+    const session = cookies(req)[COOKIE];
+    const subscriptions = listSubscriptions(pushOwnedBy(user.id), session ? pushSessionId(session) : undefined, pushPurpose(url.searchParams.get("purpose")));
+    sendJson(res, 200, { publicKey: vapidPublicKey(), subscriptions });
     return;
   }
   if (p === "/api/push/subscribe" && method === "POST") {

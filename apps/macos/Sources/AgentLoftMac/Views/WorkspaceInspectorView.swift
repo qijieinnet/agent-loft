@@ -77,7 +77,7 @@ struct WorkspaceInspectorView: View {
             errorMessage = nil
             await refreshActivePane()
         }
-        .sheet(isPresented: Binding(
+        .loftWindow(previewTitle ?? "文件", isPresented: Binding(
             get: { previewContent != nil },
             set: { if !$0 { previewContent = nil; previewTitle = nil; previewBaseHash = nil; previewConv = nil } }
         )) {
@@ -128,12 +128,12 @@ struct WorkspaceInspectorView: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(
+        .loftWindow(previewTitle ?? "PDF", isPresented: Binding(
             get: { previewPDFData != nil },
             set: { if !$0 { previewPDFData = nil; previewTitle = nil } }
         )) {
-            if let title = previewTitle, let pdfData = previewPDFData {
-                NativePDFPreviewSheet(title: title, data: pdfData)
+            if let pdfData = previewPDFData {
+                NativePDFPreviewSheet(data: pdfData)
             }
         }
     }
@@ -560,7 +560,6 @@ struct WorkspaceInspectorView: View {
 }
 
 private struct CodeOrDiffSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
     let conv: ConversationSummary?
     let title: String
@@ -614,9 +613,6 @@ private struct CodeOrDiffSheet: View {
                     NSPasteboard.general.setString(text, forType: .string)
                 }
                 .controlSize(.small)
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.small)
             }
             .padding(12)
 
@@ -674,6 +670,7 @@ private struct CodeOrDiffSheet: View {
             }
         }
         .frame(minWidth: 740, minHeight: 540)
+        .panelEdited(isDirty)
         .onAppear {
             guard !loaded else { return }
             loaded = true

@@ -175,6 +175,9 @@ test("原生协议 v1：迁移、HTTP、WebSocket 与 SQLite", { timeout: 40_000
     }
     assert.equal((await request("/api/server/self-probe", a.accessToken, {}, "POST", mixed)).status, 200);
     assert.equal((await request("/api/auth/device/logout", "", {}, "POST", { Cookie: cookie })).status, 401);
+    assert.deepEqual((await json(request("/api/push", b.accessToken))).subscriptions, []);
+    assert.equal((await request("/api/push/subscribe", b.accessToken, {})).status, 401);
+    assert.equal((await request("/api/push")).status, 401);
     assert.equal((await request("/api/auth/devices/" + a.deviceId, b.accessToken, undefined, "DELETE")).status, 404);
     const devices = (await json(request("/api/auth/devices", b.accessToken))).devices;
     assert.equal(devices.length, 1);

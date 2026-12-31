@@ -37,7 +37,7 @@ struct ChannelActions: View {
             Button("定时与任务", systemImage: "clock") { panel = .tasks }
         }
         .disabled(opening)
-        .sheet(item: $panel) { item in
+        .loftWindow(panel?.rawValue ?? channel.displayTitle, item: $panel) { item in
             if item == .knowledge {
                 ChannelKnowledgeSheet(fleet: fleet, serverProfileId: server, channel: channel)
             } else {
@@ -74,28 +74,21 @@ extension FleetStore {
 }
 
 struct SessionSheet<Content: View>: View {
-    @Environment(\.dismiss) private var dismiss
     let title: String
     let busy: Bool
     let error: String?
     @ViewBuilder let content: () -> Content
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(title).font(.headline).lineLimit(1)
-                Spacer()
-                if busy { ProgressView().controlSize(.small) }
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-            }.padding()
-            Divider()
+            if busy { ProgressView().progressViewStyle(.linear) }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled).padding(10) }
             Form { content() }.formStyle(.grouped).disabled(busy)
-        }.frame(width: 480, height: 480).loftScrollbars()
+        }.frame(minWidth: 480, idealWidth: 520, minHeight: 400, idealHeight: 510).navigationTitle(title).loftScrollbars()
     }
 }
 
 private struct ChannelPanelSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     let fleet: FleetStore
     let server: String
     let channel: ChannelSummary

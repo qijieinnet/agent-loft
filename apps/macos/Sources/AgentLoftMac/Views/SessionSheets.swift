@@ -2,7 +2,7 @@ import LoftKit
 import SwiftUI
 
 struct SessionPicker: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     let fleet: FleetStore
     let conv: ConversationSummary
     let panel: ConversationPanel
@@ -107,7 +107,7 @@ struct SessionPicker: View {
 }
 
 struct ScheduleSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     let fleet: FleetStore
     let conv: ConversationSummary
     var edit: ScheduledMessageDTO? = nil
@@ -179,12 +179,12 @@ struct ScheduledRows: View {
                     Button("取消") { Task { await fleet.cancelScheduledMessage(conv: conv, scheduledId: message.id) } }
                 }.font(.callout).buttonStyle(.link).padding(.horizontal, 12)
             }
-        }.sheet(item: $edit) { ScheduleSheet(fleet: fleet, conv: conv, edit: $0) }
+        }.loftWindow("编辑定时发送", item: $edit) { ScheduleSheet(fleet: fleet, conv: conv, edit: $0) }
     }
 }
 
 struct EditSessionTask: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     let fleet: FleetStore
     let server, id: String
     @ViewState private var title = ""

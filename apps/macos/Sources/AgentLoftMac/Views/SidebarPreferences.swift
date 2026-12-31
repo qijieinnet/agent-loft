@@ -78,6 +78,12 @@ extension SidebarLayoutHelper {
         return result
     }
 
+    static func ordered<T>(_ rows: [T], by keys: [String]?, key: (T) -> String) -> [T] {
+        guard let keys, !keys.isEmpty else { return rows }
+        let ranks = Dictionary(keys.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        return rows.sorted { (ranks[key($0)] ?? .max) < (ranks[key($1)] ?? .max) }
+    }
+
     /// dirOrder contains sections, IM entries and folder paths together. Reorder only the visible slots.
     static func movedOrder(_ visible: [String], saved: [String], from: String, to: String, after: Bool) -> [String]? {
         guard from != to, visible.contains(from), visible.contains(to) else { return nil }
@@ -111,6 +117,7 @@ struct SidebarEditor: View {
     let profile: ServerProfile
     @Environment(\.dismiss) private var dismiss
     @ViewState private var items: [SidebarNavItemDTO] = []
+    @ViewState private var drag = SidebarDrag()
     @ViewState private var saving = false
     @ViewState private var errorMessage: String? = nil
 
@@ -124,6 +131,7 @@ struct SidebarEditor: View {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 if let command = SidebarCommand(rawValue: item.id) {
                     HStack(spacing: 10) {
+                        Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("拖动排序")
                         Image(systemName: command.icon).frame(width: 18)
                         Text(command.label)
                         Spacer()
@@ -138,6 +146,12 @@ struct SidebarEditor: View {
                         })).labelsHidden().toggleStyle(.switch).controlSize(.small)
                     }
                     .buttonStyle(.borderless)
+                    .frame(height: 28)
+                    .modifier(SidebarReorder(drag: drag, scope: "nav", id: item.id, ids: items.map(\.id)) { from, to, after in
+                        guard let i = items.firstIndex(where: { $0.id == from }),
+                              let j = items.firstIndex(where: { $0.id == to }) else { return }
+                        items.move(fromOffsets: [i], toOffset: j + (after ? 1 : 0))
+                    })
                 }
             }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
@@ -166,33 +180,76 @@ struct SidebarEditor: View {
     }
 }
 
-/// The drag payload contains no paths or user data. Only accept drops from the same sibling list.
+/// Private pasteboard type per sidebar. The payload never includes server IDs, paths or titles.
+final class SidebarDrag {
+    let type = "app.agent-loft.row-" + UUID().uuidString.lowercased()
+    var source: (scope: String, id: String)?
+
+    func start(scope: String, id: String) -> NSItemProvider {
+        source = (scope, id)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: type, visibility: .ownProcess) { finish in
+            finish(Data(), nil)
+            return nil
+        }
+        return provider
+    }
+
+    func drop(scope: String, target: String, siblings: [String], y: CGFloat, height: CGFloat,
+              move: (String, String, Bool) -> Void) -> Bool {
+        guard accepts(scope: scope, target: target, siblings: siblings), let source else { return false }
+        self.source = nil
+        move(source.id, target, y > height / 2)
+        return true
+    }
+
+    func accepts(scope: String, target: String, siblings: [String]) -> Bool {
+        guard let source, source.scope == scope, source.id != target else { return false }
+        return siblings.contains(source.id) && siblings.contains(target)
+    }
+}
+
 struct SidebarReorder: ViewModifier {
+    let drag: SidebarDrag
     let scope: String
     let id: String
     let ids: [String]
     let move: (String, String, Bool) -> Void
-    @ViewState private var targeted = false
+    @ViewState private var after: Bool? = nil
+    @ViewState private var height: CGFloat = 32
 
     func body(content: Content) -> some View {
-        if ids.count > 1, ids.contains(id) {
-            content
-            .draggable(scope + ":\(id.hashValue)")
-            .dropDestination(for: String.self) { values, point in
-                guard let value = values.first, value.hasPrefix(scope + ":"),
-                      let hash = Int(value.dropFirst(scope.count + 1)),
-                      let source = ids.first(where: { $0.hashValue == hash }), source != id else { return false }
-                move(source, id, point.y >= 16)
-                return true
-            } isTargeted: { targeted = $0 }
-            .overlay {
-                if targeted {
-                    RoundedRectangle(cornerRadius: 8).stroke(SidebarPalette.accent, lineWidth: 1)
-                        .allowsHitTesting(false)
+        if ids.count > 1 {
+            content.contentShape(Rectangle())
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
+                .onDrag { drag.start(scope: scope, id: id) }
+                .onDrop(of: [drag.type], delegate: Destination(drag: drag, scope: scope, id: id, ids: ids,
+                                                               height: height, move: move, position: $after))
+                .overlay(alignment: after == true ? .bottom : .top) {
+                    if after != nil { Capsule().fill(SidebarPalette.accent).frame(height: 2).allowsHitTesting(false) }
                 }
-            }
-        } else {
-            content
+        } else { content }
+    }
+
+    private struct Destination: DropDelegate {
+        let drag: SidebarDrag
+        let scope, id: String
+        let ids: [String]
+        let height: CGFloat
+        let move: (String, String, Bool) -> Void
+        @Binding var position: Bool?
+        func validateDrop(info: DropInfo) -> Bool {
+            drag.accepts(scope: scope, target: id, siblings: ids)
+        }
+        func dropEntered(info: DropInfo) { position = info.location.y > height / 2 }
+        func dropUpdated(info: DropInfo) -> DropProposal? {
+            position = info.location.y > height / 2
+            return DropProposal(operation: .move)
+        }
+        func dropExited(info: DropInfo) { position = nil }
+        func performDrop(info: DropInfo) -> Bool {
+            position = nil
+            return drag.drop(scope: scope, target: id, siblings: ids, y: info.location.y, height: height, move: move)
         }
     }
 }

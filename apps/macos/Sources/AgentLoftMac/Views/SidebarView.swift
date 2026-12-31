@@ -173,7 +173,7 @@ struct WebFaithfulSidebarView: View {
     @ViewState private var serverMenu = false
     @ViewState private var moreMenu = false
     @ViewState private var remoteMenu = false
-    @ViewState private var dragSession = UUID().uuidString
+    @ViewState private var drag = SidebarDrag()
     @ViewState private var foldedSections = Set(UserDefaults.standard.stringArray(forKey: "sidebar.folded") ?? [])
     @ViewState private var openProjectDirs = Set(UserDefaults.standard.stringArray(forKey: "sidebar.open") ?? [])
     @ViewState private var recentLimit: Int = 0
@@ -506,10 +506,11 @@ struct WebFaithfulSidebarView: View {
 
     @ViewBuilder
     private var botsAndChannelsSection: some View {
-        let serverBuckets: [(profile: ServerProfile, items: [UnifiedBotOrChannel])] = visibleProfiles.compactMap { profile in
+        let profiles = SidebarLayoutHelper.ordered(visibleProfiles, by: fleet.localSidebarOrders["botServers"], key: \.id)
+        let serverBuckets: [(profile: ServerProfile, items: [UnifiedBotOrChannel])] = profiles.compactMap { profile in
             let bots = fleet.botsByServer[profile.id] ?? []
             let channels = fleet.channelsByServer[profile.id] ?? []
-            let order = fleet.botItemOrderByServer[profile.id] ?? []
+            let order = (isAllServerMode ? fleet.localSidebarOrders["bots:" + profile.id] : nil) ?? fleet.botItemOrderByServer[profile.id] ?? []
             let merged = SidebarLayoutHelper.mergeBotsAndChannels(
                 serverProfileId: profile.id,
                 bots: bots,
@@ -547,7 +548,7 @@ struct WebFaithfulSidebarView: View {
                     .help("新建 Bot 或群组")
                 }
             )
-            .modifier(groupReorder("bots", profile: bucket.profile))
+            .modifier(groupReorder("bots", profile: bucket.profile, servers: serverBuckets.map { $0.profile.id }))
             if !folded {
                 let ids = bucket.items.map(\.orderKey)
                 ForEach(bucket.items) { item in
@@ -559,17 +560,31 @@ struct WebFaithfulSidebarView: View {
         }
     }
 
-    private func groupReorder(_ id: String, profile: ServerProfile?) -> some ViewModifier {
-        reorder(profile: profile, category: "groups", id: id, ids: isAllServerMode ? [] : groupOrder)
+    private func groupReorder(_ id: String, profile: ServerProfile?, servers: [String] = []) -> SidebarReorder {
+        if isAllServerMode && !servers.isEmpty {
+            return localReorder(id == "bots" ? "botServers" : "projectServers", id: profile?.id ?? "", ids: servers)
+        }
+        return reorder(profile: profile, category: "groups", id: id, ids: isAllServerMode ? [] : groupOrder)
+    }
+
+    private func localReorder(_ scope: String, id: String, ids: [String]) -> SidebarReorder {
+        SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
+            let saved = fleet.localSidebarOrders[scope] ?? []
+            if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
+                fleet.localSidebarOrders[scope] = next
+            }
+        }
     }
 
     private func reorder(profile: ServerProfile?, category: String, id: String, ids: [String]) -> SidebarReorder {
         let server = profile?.id ?? ""
-        return SidebarReorder(scope: "\(dragSession):\(category):\(server)", id: id, ids: ids) { from, to, after in
+        let scope = category + ":" + server
+        if isAllServerMode { return localReorder(scope, id: id, ids: ids) }
+        return SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
             let bots = category == "bots"
             let saved = (bots ? fleet.botItemOrderByServer[server] : fleet.dirOrderByServer[server]) ?? []
             if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
-                Task { await fleet.saveSidebarOrder(next, for: server, botItems: bots) }
+                fleet.saveSidebarOrder(next, for: server, botItems: bots)
             }
         }
     }
@@ -611,7 +626,8 @@ struct WebFaithfulSidebarView: View {
                             .background(Capsule().fill(Color.orange.opacity(0.16)))
                             .foregroundStyle(.orange)
                     }
-                    SidebarStatusIndicator(status: status)
+                    SidebarExpertMark(fleet: fleet, server: serverProfileId, expert: bot.expert,
+                                      engine: bot.engine ?? bot.agent, status: status)
                 }
             }
             .help([bot.name, bot.description].compactMap { $0 }.joined(separator: "\n"))
@@ -683,7 +699,8 @@ struct WebFaithfulSidebarView: View {
 
     @ViewBuilder
     private var recentConversationsSection: some View {
-        let allWebConvs = fleet.webConversations()
+        let scope = "recent:" + (isAllServerMode ? "*" : preferenceProfile?.id ?? "")
+        let allWebConvs = SidebarLayoutHelper.ordered(fleet.webConversations(), by: fleet.localSidebarOrders[scope], key: \.id)
         let active = allWebConvs.filter { convStatus($0) != .idle }
         let filteredWebConvs = isAllServerMode && onlyActiveRecent ? active : allWebConvs
         let foldKey = "recent"
@@ -730,8 +747,11 @@ struct WebFaithfulSidebarView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
             } else {
-                ForEach(filteredWebConvs.prefix(effectiveCap)) { conv in
-                    conversationItemRow(conv, showServerTag: isAllServerMode, showForkMark: conv.forkOf != nil)
+                let visible = filteredWebConvs.prefix(effectiveCap)
+                let ids = visible.map(\.id)
+                ForEach(visible) { conv in
+                    conversationItemRow(conv, scope: scope, showServerTag: isAllServerMode, showForkMark: conv.forkOf != nil)
+                        .modifier(localReorder(scope, id: conv.id, ids: ids))
                 }
                 if filteredWebConvs.count > effectiveCap {
                     Button {
@@ -764,13 +784,14 @@ struct WebFaithfulSidebarView: View {
 
     @ViewBuilder
     private var projectsSection: some View {
-        let serverDirBuckets: [(profile: ServerProfile, dirs: [String], byDir: [String: [ConversationSummary]])] = visibleProfiles.compactMap { profile in
+        let profiles = SidebarLayoutHelper.ordered(visibleProfiles, by: fleet.localSidebarOrders["projectServers"], key: \.id)
+        let serverDirBuckets: [(profile: ServerProfile, dirs: [String], byDir: [String: [ConversationSummary]])] = profiles.compactMap { profile in
             let webConvs = fleet.webConversations(serverProfileId: profile.id)
             let byDir = Dictionary(grouping: webConvs) { $0.effectiveProjectDir ?? "" }.filter { !$0.key.isEmpty }
             let dirs = SidebarLayoutHelper.orderedProjectDirs(
                 convs: webConvs,
                 sidebarDirs: fleet.sidebarDirsByServer[profile.id] ?? [],
-                dirOrder: fleet.dirOrderByServer[profile.id] ?? []
+                dirOrder: (isAllServerMode ? fleet.localSidebarOrders["directories:" + profile.id] : nil) ?? fleet.dirOrderByServer[profile.id] ?? []
             )
             guard !dirs.isEmpty else { return nil }
             return (profile, dirs, byDir)
@@ -784,7 +805,7 @@ struct WebFaithfulSidebarView: View {
                 folded: folded, foldedStatus: folded ? rollupConvStatus(bucket.byDir.values.flatMap { $0 }) : .idle,
                 onToggle: { toggleFold(foldKey) }
             )
-            .modifier(groupReorder("projects", profile: bucket.profile))
+            .modifier(groupReorder("projects", profile: bucket.profile, servers: serverDirBuckets.map { $0.profile.id }))
             if !folded {
                 projectFolderList(profile: bucket.profile, dirs: bucket.dirs, byDir: bucket.byDir)
             }
@@ -838,10 +859,8 @@ struct WebFaithfulSidebarView: View {
                     .padding(.leading, 28)
                     .padding(.vertical, 3)
                 } else {
-                    ForEach(forest.prefix(cap)) { node in
-                        forkTreeView(node, depth: 0)
-                            .padding(.leading, 26)
-                    }
+                    forkRows(forest, scope: "project:" + dirKey, limit: cap, depth: 0)
+                        .padding(.leading, 26)
                     if forest.count > cap {
                         Button {
                             dirLimits[dirKey] = cap + 10
@@ -871,19 +890,20 @@ struct WebFaithfulSidebarView: View {
         }
     }
 
-    private func forkTreeView(_ node: ForkTreeNode, depth: Int) -> AnyView {
-        AnyView(
-            VStack(alignment: .leading, spacing: 1) {
+    private func forkRows(_ nodes: [ForkTreeNode], scope: String, limit: Int, depth: Int) -> AnyView {
+        let rows = SidebarLayoutHelper.ordered(nodes, by: fleet.localSidebarOrders[scope], key: \.id).prefix(limit)
+        let ids = rows.map(\.id)
+        return AnyView(
+            ForEach(rows) { node in
                 conversationItemRow(
-                    node.conv,
+                    node.conv, scope: scope,
                     showServerTag: false,
                     showForkMark: depth > 0 || node.conv.worktreeBranch != nil
                 )
+                .modifier(localReorder(scope, id: node.id, ids: ids))
                 if !node.children.isEmpty {
                     VStack(alignment: .leading, spacing: 1) {
-                        ForEach(node.children) { child in
-                            forkTreeView(child, depth: depth + 1)
-                        }
+                        forkRows(node.children, scope: "fork:" + node.id, limit: node.children.count, depth: depth + 1)
                     }
                     .padding(.leading, 12)
                     .overlay(alignment: .leading) {
@@ -924,13 +944,9 @@ struct WebFaithfulSidebarView: View {
                                        conversations: messages.sorted { $0.updatedAt > $1.updatedAt }))
             }
         }
-        let saved = !isAllServerMode ? (preferenceProfile.flatMap { fleet.dirOrderByServer[$0.id] } ?? []) : []
-        return entries.sorted { a, b in
-            let left = saved.firstIndex(of: a.orderKey) ?? Int.max
-            let right = saved.firstIndex(of: b.orderKey) ?? Int.max
-            if left != right { return left < right }
-            return (a.conversations.first?.updatedAt ?? 0) > (b.conversations.first?.updatedAt ?? 0)
-        }
+        let saved = isAllServerMode ? fleet.localSidebarOrders["allIM"] : preferenceProfile.flatMap { fleet.dirOrderByServer[$0.id] }
+        entries.sort { ($0.conversations.first?.updatedAt ?? 0) > ($1.conversations.first?.updatedAt ?? 0) }
+        return SidebarLayoutHelper.ordered(entries, by: saved) { isAllServerMode ? $0.id : $0.orderKey }
     }
 
     @ViewBuilder private var imSection: some View {
@@ -942,10 +958,11 @@ struct WebFaithfulSidebarView: View {
                                  onToggle: { toggleFold("im") })
                 .modifier(groupReorder("im", profile: preferenceProfile))
             if !folded {
+                let ids = entries.map { isAllServerMode ? $0.id : $0.orderKey }
                 ForEach(entries) { entry in
                     imRow(entry)
-                        .modifier(reorder(profile: entry.server, category: "im", id: entry.orderKey,
-                                          ids: isAllServerMode ? [] : entries.map(\.orderKey)))
+                        .modifier(isAllServerMode ? localReorder("allIM", id: entry.id, ids: ids)
+                                  : reorder(profile: entry.server, category: "im", id: entry.orderKey, ids: ids))
                 }
             }
         }
@@ -967,8 +984,7 @@ struct WebFaithfulSidebarView: View {
                 if isAllServerMode { SidebarServerTag(name: entry.server.name) }
                 Spacer(minLength: 0)
                 SidebarStatusIndicator(status: rollupConvStatus(chats))
-                Image(systemName: feishu ? "paperplane.fill" : "message.fill")
-                    .font(.system(size: 12)).foregroundStyle(feishu ? Color.blue : Color.green)
+                (feishu ? MessageGlyph.feishu : .weixin).image(16).help(feishu ? "飞书" : "微信")
             }
         }.disabled(chats.isEmpty)
     }
@@ -977,6 +993,7 @@ struct WebFaithfulSidebarView: View {
 
     private func conversationItemRow(
         _ conv: ConversationSummary,
+        scope: String,
         showServerTag: Bool,
         showForkMark: Bool
     ) -> some View {
@@ -1001,13 +1018,8 @@ struct WebFaithfulSidebarView: View {
                 if !selected && (!(fleet.draftTextByConv[conv.id] ?? "").isEmpty || !(fleet.stagedUploadsByConv[conv.id] ?? []).isEmpty) {
                     Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(SidebarPalette.soft).help("有草稿")
                 }
-                if conv.taskId != nil && status != .busy {
-                    Image(systemName: "clock")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .help("定时任务会话")
-                }
-                SidebarStatusIndicator(status: status)
+                SidebarExpertMark(fleet: fleet, server: conv.serverProfileId, expert: fleet.sessionInfo[conv.id]?.expert,
+                                  engine: conv.agent, status: status, scheduled: conv.taskId != nil)
             }
         }
         .help(conv.title)
@@ -1020,6 +1032,9 @@ struct WebFaithfulSidebarView: View {
                 )
             }
             Divider()
+            if fleet.localSidebarOrders[scope] != nil {
+                Button("恢复按时间排序") { fleet.localSidebarOrders[scope] = nil }
+            }
             Button("重命名…") {
                 renamingConv = conv
                 renameText = conv.title
@@ -1243,7 +1258,7 @@ private struct SidebarSectionHeader<Trailing: View>: View {
     }
 }
 
-private struct ProjectFolderRowView: View {
+struct ProjectFolderRowView: View {
     let folderName: String
     let fullPath: String
     let expanded: Bool
@@ -1256,7 +1271,7 @@ private struct ProjectFolderRowView: View {
         HStack(spacing: 0) {
             Button(action: onToggle) {
                 HStack(spacing: 8) {
-                    Image(systemName: expanded ? "folder.open" : "folder").font(.system(size: 14)).frame(width: 18)
+                    (expanded ? MessageGlyph.folderOpen : .folder).image(18).accessibilityHidden(true)
                     Text(folderName).font(.system(size: 14)).lineLimit(1)
                     Spacer(minLength: 4)
                     if !expanded { SidebarStatusIndicator(status: status) }
@@ -1286,7 +1301,7 @@ private enum SidebarHoverKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     var sidebarHovered: Bool {
         get { self[SidebarHoverKey.self] }
         set { self[SidebarHoverKey.self] = newValue }
@@ -1361,6 +1376,27 @@ private struct SidebarSelectableRow<Content: View>: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct SidebarExpertMark: View {
+    @Environment(\.sidebarHovered) private var hovered
+    let fleet: FleetStore
+    let server: String
+    let expert: BotExpertBadge?
+    let engine: String?
+    let status: SidebarItemStatus
+    var scheduled = false
+
+    var body: some View {
+        if hovered {
+            let agent = expert?.engine ?? engine ?? "claude"
+            ExpertMark(fleet: fleet, server: server, expert: expert, agent: agent, size: 14)
+                .help("专家：" + (expert?.name ?? fleet.agentsByServer[server]?.first { $0.id == agent }?.label ?? agent))
+        } else if scheduled && status != .busy {
+            Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(SidebarPalette.faint).help("定时任务会话")
+        }
+        if !hovered || status != .busy { SidebarStatusIndicator(status: status) }
     }
 }
 

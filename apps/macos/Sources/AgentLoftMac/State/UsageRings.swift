@@ -76,11 +76,14 @@ struct UsageRing: Identifiable, Equatable, Sendable {
         return "\(dateFmt.string(from: target)) 重置"
     }
 
-    static func quotaRings(_ quotas: [AgentQuotaDTO], used: Bool) -> [Self] {
+    static func quotaRings(_ quotas: [AgentQuotaDTO], used: Bool,
+                           include: (String, QuotaWindowDTO, Int) -> Bool = { _, _, _ in true }) -> [Self] {
         var result: [Self] = []
         for quota in quotas {
-            let windows = (quota.windows ?? []).filter {
-                [$0.percent, $0.usedPercent, $0.remainingPercent].contains { $0?.isFinite == true }
+            let windows = (quota.windows ?? []).enumerated().compactMap { i, window -> QuotaWindowDTO? in
+                guard include(quota.agent, window, i),
+                      [window.percent, window.usedPercent, window.remainingPercent].contains(where: { $0?.isFinite == true }) else { return nil }
+                return window
             }
             func reading(_ w: QuotaWindowDTO) -> Reading {
                 let percent = Int(w.displayPercentUsed.rounded())
@@ -244,8 +247,17 @@ extension FleetStore {
     }
 
     /// Sidebar bottom-left rings ordered according to the user's persisted drag arrangement (no divider, mixed freely).
+    func quotaPreferenceKey(server: String, agent: String, window: QuotaWindowDTO, index: Int) -> String {
+        [server, currentUserByServer[server]?.id ?? "", agent, window.windowID ?? window.short ?? String(index)].joined(separator: "::")
+    }
+
     var orderedSidebarUsage: [UsageRing] {
-        UsageRing.ordered(compactUsage, savedOrder: sidebarUsageOrder)
+        guard let server = usageProfile?.id, networkSnapshot.isSatisfied, statuses[server]?.isConnected == true else { return [] }
+        var rings = UsageRing.quotaRings(quotasByServer[server] ?? [], used: showUsedQuota) { agent, window, index in
+            sidebarQuotaWindows[quotaPreferenceKey(server: server, agent: agent, window: window, index: index)] ?? (index < 2)
+        }
+        if canMonitor(server), let metrics = metricsByServer[server] { rings += UsageRing.hostRings(metrics) }
+        return UsageRing.ordered(rings, savedOrder: sidebarUsageOrder)
     }
 
     func moveSidebarUsageRing(from fromId: String, to targetId: String, after: Bool) {

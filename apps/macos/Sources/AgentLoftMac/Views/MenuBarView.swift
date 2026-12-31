@@ -273,19 +273,46 @@ struct MenuBarView: View {
     }
 }
 
-struct SettingsView: View {
+struct DeviceSettings: View {
     @Bindable var fleet: FleetStore
+    let page: String
+    @ViewState private var editing: ServerProfile? = nil
+    @ViewState private var adding = false
+    @ViewState private var removing: ServerProfile? = nil
+    @ViewState private var upgrading: ServerProfile? = nil
     @ViewState private var confirmUninstallLocal = false
     @ViewState private var showSettingsLocalSetup = false
     @ViewState private var showSettingsLegacyImport = false
 
     var body: some View {
-        TabView {
+        Group {
+            switch page {
+            case "local-service": localServerSettingsTab
+            case "resources": ResourcesAndCacheTab(fleet: fleet)
+            case "about": AboutAndUpdatesTab()
+            default: serverList
+            }
+        }
+        .sheet(isPresented: $adding, onDismiss: { editing = nil }) { AddServerSheet(fleet: fleet, editingProfile: editing) }
+        .sheet(item: $upgrading) { profile in LegacyServerUpgradeSheet(fleet: fleet, profile: profile) }
+        .alert("移除服务器「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { profile in
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) { Task { await fleet.removeServer(profile) } }
+        } message: { _ in Text("将清除本机上的登录信息和缓存，服务器数据不受影响。") }
+        .sheet(isPresented: $showSettingsLocalSetup) { LocalServerSetupSheet(fleet: fleet) }
+        .sheet(isPresented: $showSettingsLegacyImport) { LegacyDesktopImportSheet(fleet: fleet) }
+        .alert("卸载本机后台服务？", isPresented: $confirmUninstallLocal) {
+            Button("取消", role: .cancel) {}
+            Button("卸载服务", role: .destructive) { Task { await fleet.uninstallLocalServer() } }
+        } message: { Text("将停止服务并移除 LaunchAgent 开机自启配置；~/.agent-loft 中的数据与对话记录不会被删除。") }
+    }
+
+    private var serverList: some View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button {
-                        fleet.editingServerProfile = nil
-                        fleet.showAddServerSheet = true
+                        editing = nil
+                        adding = true
                     } label: {
                         Label("添加服务器", systemImage: "plus")
                     }
@@ -337,7 +364,7 @@ struct SettingsView: View {
                                 .buttonStyle(.borderedProminent)
                             } else if case .serverUpgradeRequired = fleet.statuses[profile.id] {
                                 Button("升级服务端") {
-                                    fleet.pendingServerUpgradeProfile = profile
+                                    upgrading = profile
                                 }
                                 .controlSize(.small)
                                 .buttonStyle(.borderedProminent)
@@ -349,8 +376,8 @@ struct SettingsView: View {
                                 .buttonStyle(.borderedProminent)
                             } else {
                                 Button("编辑/重登") {
-                                    fleet.editingServerProfile = profile
-                                    fleet.showAddServerSheet = true
+                                    editing = profile
+                                    adding = true
                                 }
                                 .controlSize(.small)
                             }
@@ -359,7 +386,7 @@ struct SettingsView: View {
                             }
                             .controlSize(.small)
                             Button(role: .destructive) {
-                                Task { await fleet.removeServer(profile) }
+                                removing = profile
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -368,75 +395,6 @@ struct SettingsView: View {
                     }
                 }
             }
-            .tabItem { Label("服务器", systemImage: "server.rack") }
-
-            localServerSettingsTab
-                .tabItem { Label("本机服务", systemImage: "desktopcomputer") }
-
-            List {
-                ForEach(fleet.profiles) { profile in
-                    Section("\(profile.icon) \(profile.name)") {
-                        let devices = fleet.devicesByServer[profile.id] ?? []
-                        if devices.isEmpty {
-                            Button("加载已登录设备") {
-                                Task { await fleet.refreshDevices(for: profile.id) }
-                            }
-                            .buttonStyle(.borderless)
-                        } else {
-                            ForEach(devices) { dev in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(dev.deviceName).fontWeight(.medium)
-                                            if dev.current == true {
-                                                Text("当前设备")
-                                                    .font(.caption2)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(Capsule().fill(Color.green.opacity(0.18)))
-                                                    .foregroundStyle(.green)
-                                            }
-                                        }
-                                        Text("\(dev.platform) · \(dev.ip ?? "")")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if dev.current != true {
-                                        Button("下线") {
-                                            Task { await fleet.revokeDevice(profileId: profile.id, deviceId: dev.id) }
-                                        }
-                                        .controlSize(.small)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .tabItem { Label("设备", systemImage: "laptopcomputer") }
-
-            ResourcesAndCacheTab(fleet: fleet)
-                .tabItem { Label("资源与缓存", systemImage: "gauge.with.dots.needle.33percent") }
-
-            AboutAndUpdatesTab()
-                .tabItem { Label("关于与更新", systemImage: "info.circle") }
-        }
-        .frame(width: 620, height: 450)
-        .sheet(isPresented: $showSettingsLocalSetup) {
-            LocalServerSetupSheet(fleet: fleet)
-        }
-        .sheet(isPresented: $showSettingsLegacyImport) {
-            LegacyDesktopImportSheet(fleet: fleet)
-        }
-        .alert("卸载本机后台服务？", isPresented: $confirmUninstallLocal) {
-            Button("取消", role: .cancel) {}
-            Button("卸载服务", role: .destructive) {
-                Task { await fleet.uninstallLocalServer() }
-            }
-        } message: {
-            Text("将停止服务并移除 LaunchAgent 开机自启配置；~/.agent-loft 中的数据与对话记录不会被删除。")
-        }
     }
 
     private func serverDotColor(_ status: ServerConnectionStatus?) -> Color {

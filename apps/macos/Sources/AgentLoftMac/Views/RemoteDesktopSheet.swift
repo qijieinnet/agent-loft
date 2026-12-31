@@ -5,7 +5,6 @@ import SwiftUI
 
 /// Pure Native macOS Remote Desktop Viewer over `/ws/desktop` (RFB 3.8 + Tight-JPEG, zero WebView).
 struct RemoteDesktopSheet: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
 
@@ -70,11 +69,6 @@ struct RemoteDesktopSheet: View {
                 }
                 .controlSize(.small)
 
-                Button("关闭") {
-                    disconnectDesktop()
-                    dismiss()
-                }
-                .controlSize(.small)
             }
             .padding(10)
             .background(.bar)

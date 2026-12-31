@@ -77,7 +77,6 @@ struct ChatThumbnail: View {
 struct ChatPhotoViewer: View {
     let source: ChatPhotoSource
     let items: [ChatPhotoItem]
-    @Environment(\.dismiss) private var dismiss
     @ViewState private var index: Int
     @ViewState private var original: ChatPhotoSource.Original? = nil
     @ViewState private var zoom: CGFloat = 1
@@ -131,8 +130,6 @@ struct ChatPhotoViewer: View {
 
     private var toolbar: some View {
         HStack(spacing: 10) {
-            ChatIcon("xmark", "关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-                .background(.white.opacity(0.09), in: Circle())
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name).font(.headline).lineLimit(1).truncationMode(.middle).help(item.name)
                 if items.count > 1 {

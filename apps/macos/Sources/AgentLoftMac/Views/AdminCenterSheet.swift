@@ -2,23 +2,15 @@ import AppKit
 import LoftKit
 import SwiftUI
 
-/// Native server management workbench: Bots Editor, Skills, MCP Servers, Users/Password, Weixin/Feishu Channels, and System/Upgrade.
 struct AdminCenterSheet: View {
     let serverProfileId: String
     var initialBotId: String? = nil
     @Bindable var fleet: FleetStore
-    @Environment(\.dismiss) private var dismiss
-
-    enum Tab: String, CaseIterable {
-        case bots = "Bots"
-        case skills = "Skills"
-        case mcp = "MCP"
-        case users = "用户"
-        case channels = "微信/飞书"
-        case system = "服务端"
-    }
-
-    @ViewState private var tab: Tab = .bots
+    enum Tab { case bots, skills, mcp, users, system }
+    var section: Tab = .bots
+    @ViewState private var confirmUpgrade = false
+    @ViewState private var removingUser: UserAccountDTO? = nil
+    @ViewState private var selectedUser: UserAccountDTO? = nil
     @ViewState private var statusBanner: String? = nil
     @ViewState private var errorBanner: String? = nil
 
@@ -40,11 +32,8 @@ struct AdminCenterSheet: View {
     // MCP state
     @ViewState private var mcpServers: [McpServerDTO] = []
     @ViewState private var loadingMcp: Bool = false
-    @ViewState private var showAddMcp: Bool = false
-    @ViewState private var newMcpName: String = ""
-    @ViewState private var newMcpType: String = "http"
-    @ViewState private var newMcpUrl: String = ""
-    @ViewState private var newMcpDesc: String = ""
+    @ViewState private var tool: ToolEditorTarget? = nil
+    @ViewState private var deleteTarget: ToolEditorTarget? = nil
 
     // System & upgrade state
     @ViewState private var sysMetrics: SystemMetricsDTO? = nil
@@ -59,14 +48,6 @@ struct AdminCenterSheet: View {
     @ViewState private var newUserName: String = ""
     @ViewState private var newUserPassword: String = ""
     @ViewState private var newUserRole: String = "member"
-    @ViewState private var oldPassword: String = ""
-    @ViewState private var nextPassword: String = ""
-
-    // Weixin & Feishu bindings state
-    @ViewState private var feishuAccount: FeishuAccountResponse? = nil
-    @ViewState private var feishuCode: FeishuLinkCodeResponse? = nil
-    @ViewState private var weixinAccount: WeixinAccountResponse? = nil
-    @ViewState private var loadingChannels: Bool = false
 
     private var serverBots: [BotSummary] {
         fleet.botsByServer[serverProfileId] ?? []
@@ -76,30 +57,8 @@ struct AdminCenterSheet: View {
         (fleet.agentsByServer[serverProfileId] ?? []).filter(\.enabled)
     }
 
-    private var serverName: String {
-        fleet.profiles.first(where: { $0.id == serverProfileId })?.name ?? "服务器"
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label("管理中心 · \(serverName)", systemImage: "slider.horizontal.3")
-                    .font(.headline)
-                Spacer()
-                Picker("", selection: $tab) {
-                    ForEach(Tab.allCases, id: \.self) { t in
-                        Text(t.rawValue).tag(t)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 440)
-
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(14)
-
             if let errorBanner {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
@@ -118,9 +77,7 @@ struct AdminCenterSheet: View {
                 .padding(.bottom, 6)
             }
 
-            Divider()
-
-            switch tab {
+            switch section {
             case .bots:
                 botsPane
             case .skills:
@@ -129,17 +86,26 @@ struct AdminCenterSheet: View {
                 mcpPane
             case .users:
                 usersPane
-            case .channels:
-                channelsPane
             case .system:
                 systemPane
             }
         }
-        .frame(width: 820, height: 580)
-        .task(id: tab) {
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert("升级并重启服务端？", isPresented: $confirmUpgrade) {
+            Button("取消", role: .cancel) {}
+            Button("升级", role: .destructive) { Task { await triggerUpgrade() } }
+        } message: { Text("服务器「\(fleet.profiles.first { $0.id == serverProfileId }?.name ?? serverProfileId)」的所有连接将短暂中断。") }
+        .alert("移除成员「\(removingUser?.name ?? "")」？", isPresented: Binding(get: { removingUser != nil }, set: { if !$0 { removingUser = nil } }), presenting: removingUser) { user in
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) { Task { await removeUser(user) } }
+        }
+        .sheet(item: $selectedUser) { user in
+            MemberAccessEditor(fleet: fleet, server: serverProfileId, member: user) { Task { await loadUsers() } }
+        }
+        .task(id: section) {
             errorBanner = nil
             statusBanner = nil
-            switch tab {
+            switch section {
             case .bots:
                 if selectedBotId == nil, let first = serverBots.first(where: { $0.id == initialBotId }) ?? serverBots.first {
                     selectBot(first)
@@ -150,14 +116,26 @@ struct AdminCenterSheet: View {
                 await loadMcp()
             case .users:
                 await loadUsers()
-            case .channels:
-                await loadChannelBindings()
             case .system:
                 await loadSystem(refreshVersion: false)
             }
         }
-        .sheet(isPresented: $showAddMcp) {
-            addMcpSheet
+        .sheet(item: $tool) { item in
+            SettingsToolEditor(fleet: fleet, server: serverProfileId, target: item) {
+                Task { if section == .mcp { await loadMcp() } else { await loadSkills() } }
+            }
+        }
+        .alert("确认删除？", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), presenting: deleteTarget) { target in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                if target.kind == .skill, let skill = skills.first(where: { $0.id == target.existing }) {
+                    Task { await deleteSkill(skill) }
+                } else if target.kind == .mcp, let service = mcpServers.first(where: { $0.id == target.existing }) {
+                    Task { await deleteMcp(service) }
+                }
+            }
+        } message: { target in
+            Text("删除后，使用它的专家将无法再调用「" + (target.kind == .skill ? skills.first { $0.id == target.existing }?.name ?? "技能" : mcpServers.first { $0.id == target.existing }?.name ?? "MCP") + "」。")
         }
         .sheet(isPresented: $showAddUser) {
             addUserSheet
@@ -286,6 +264,8 @@ struct AdminCenterSheet: View {
                     .textFieldStyle(.roundedBorder)
                 Button("刷新") { Task { await loadSkills() } }
                     .disabled(loadingSkills)
+                Button("上传…") { importSkill() }
+                Button("新建技能") { tool = .init(kind: .skill) }.buttonStyle(.borderedProminent)
             }
             .padding(10)
             Divider()
@@ -332,14 +312,22 @@ struct AdminCenterSheet: View {
                                     }
                                     .controlSize(.small)
                                 }
-                                if skill.canDelete == true {
-                                    Button(role: .destructive) {
-                                        Task { await deleteSkill(skill) }
-                                    } label: {
-                                        Image(systemName: "trash")
+                                Menu {
+                                    Button(skill.mine == true ? "编辑技能" : "查看技能") { tool = .init(kind: .skill, existing: skill.id) }
+                                    if skill.installed == true {
+                                        Button("填写变量…") { tool = .init(kind: .variables, existing: skill.id) }
+                                        if skill.mine != true {
+                                            Button("卸载") { Task { await changeInstallation(skill, update: false) } }
+                                        }
                                     }
-                                    .buttonStyle(.borderless)
-                                }
+                                    if skill.updatePending == true {
+                                        Button("接受更新") { Task { await changeInstallation(skill, update: true) } }
+                                    }
+                                    if skill.canDelete == true {
+                                        Button("删除", role: .destructive) { deleteTarget = .init(kind: .skill, existing: skill.id) }
+                                    }
+                                } label: { Image(systemName: "ellipsis") }
+                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                             }
                         }
                     }
@@ -349,7 +337,7 @@ struct AdminCenterSheet: View {
                             ForEach(machineSkills) { m in
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack {
-                                        Text(m.name).font(.callout.weight(.medium))
+                                        Button(m.name) { tool = .init(kind: .machine, existing: m.name) }.buttonStyle(.link)
                                         Spacer()
                                         if let agents = m.agents, !agents.isEmpty {
                                             Text(agents.joined(separator: ", "))
@@ -367,6 +355,30 @@ struct AdminCenterSheet: View {
                 }
             }
         }
+    }
+
+    private func importSkill() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do {
+                let data = try await SettingsToolEditor.upload(url)
+                try await fleet.sessionClient(serverProfileId).settings(["skills"], method: "POST",
+                        body: ["upload": data, "visibility": .string("private")])
+                await loadSkills()
+            } catch { errorBanner = error.localizedDescription }
+        }
+    }
+
+    private func changeInstallation(_ item: SkillItemDTO, update: Bool) async {
+        do {
+            let client = try fleet.sessionClient(serverProfileId)
+            if update { try await client.settings(["skills", item.id, "accept"], method: "POST", body: [:]) }
+            else { _ = try await client.installSkill(id: item.id, on: false) }
+            await loadSkills()
+        } catch { errorBanner = error.localizedDescription }
     }
 
     private func loadSkills() async {
@@ -422,13 +434,7 @@ struct AdminCenterSheet: View {
                 Spacer()
                 Button("刷新") { Task { await loadMcp() } }
                     .controlSize(.small)
-                Button("添加 HTTP/SSE MCP…") {
-                    newMcpName = ""
-                    newMcpType = "http"
-                    newMcpUrl = ""
-                    newMcpDesc = ""
-                    showAddMcp = true
-                }
+                Button("添加 MCP…") { tool = .init(kind: .mcp) }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
@@ -439,7 +445,7 @@ struct AdminCenterSheet: View {
                 ProgressView("加载 MCP 服务…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if mcpServers.isEmpty {
-                ContentUnavailableView("暂无自定义 MCP", systemImage: "network", description: Text("点击右上角添加远程 HTTP / SSE MCP 服务器"))
+                ContentUnavailableView("暂无自定义 MCP", systemImage: "network")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(mcpServers) { srv in
@@ -464,9 +470,10 @@ struct AdminCenterSheet: View {
                             }
                         }
                         Spacer()
+                        Button(srv.mine == true ? "编辑" : "我的密钥") { tool = .init(kind: .mcp, existing: srv.id) }
                         if srv.mine == true {
                             Button(role: .destructive) {
-                                Task { await deleteMcp(srv) }
+                                deleteTarget = .init(kind: .mcp, existing: srv.id)
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -476,48 +483,6 @@ struct AdminCenterSheet: View {
                 }
             }
         }
-    }
-
-    private var addMcpSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("添加远程 MCP 服务器").font(.headline)
-            Form {
-                TextField("服务名（小写字母/数字/-/_）", text: $newMcpName)
-                Picker("协议类型", selection: $newMcpType) {
-                    Text("HTTP (Streamable)").tag("http")
-                    Text("SSE").tag("sse")
-                }
-                TextField("服务地址 (https://...)", text: $newMcpUrl)
-                TextField("简介（可选）", text: $newMcpDesc)
-            }
-            .formStyle(.grouped)
-            HStack {
-                Spacer()
-                Button("取消") { showAddMcp = false }
-                Button("添加") {
-                    Task {
-                        do {
-                            let created = try await fleet.createMcpServer(
-                                serverProfileId: serverProfileId,
-                                name: newMcpName.trimmingCharacters(in: .whitespacesAndNewlines),
-                                type: newMcpType,
-                                url: newMcpUrl.trimmingCharacters(in: .whitespacesAndNewlines),
-                                description: newMcpDesc.trimmingCharacters(in: .whitespacesAndNewlines)
-                            )
-                            mcpServers.append(created)
-                            showAddMcp = false
-                            statusBanner = "已添加 MCP：\(created.name)"
-                        } catch {
-                            errorBanner = error.localizedDescription
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(newMcpName.isEmpty || newMcpUrl.isEmpty)
-            }
-        }
-        .padding(16)
-        .frame(width: 440, height: 300)
     }
 
     private func loadMcp() async {
@@ -592,12 +557,13 @@ struct AdminCenterSheet: View {
                                 }
                                 Spacer()
                                 if user.id != currentUserId {
+                                    Button("权限") { selectedUser = user }.controlSize(.small)
                                     Button(user.disabled == true ? "启用" : "停用") {
                                         Task { await toggleUserDisabled(user) }
                                     }
                                     .controlSize(.small)
                                     Button(role: .destructive) {
-                                        Task { await removeUser(user) }
+                                        removingUser = user
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -608,14 +574,6 @@ struct AdminCenterSheet: View {
                     }
                 }
 
-                Section("修改当前账号密码") {
-                    SecureField("当前密码", text: $oldPassword)
-                    SecureField("新密码", text: $nextPassword)
-                    Button("更新密码") {
-                        Task { await submitPasswordChange() }
-                    }
-                    .disabled(oldPassword.isEmpty || nextPassword.isEmpty)
-                }
             }
             .formStyle(.grouped)
         }
@@ -669,8 +627,7 @@ struct AdminCenterSheet: View {
             users = resp.users
             currentUserId = resp.me
         } catch {
-            // Non-admin accounts still have access to the password form below
-            users = []
+            errorBanner = error.localizedDescription
         }
     }
 
@@ -689,124 +646,6 @@ struct AdminCenterSheet: View {
             try await fleet.deleteUser(serverProfileId: serverProfileId, userId: user.id)
             users.removeAll { $0.id == user.id }
             statusBanner = "已删除用户：\(user.name)"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func submitPasswordChange() async {
-        do {
-            try await fleet.changePassword(serverProfileId: serverProfileId, current: oldPassword, next: nextPassword)
-            oldPassword = ""
-            nextPassword = ""
-            statusBanner = "密码已更新（其他设备已自动下线）"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    // MARK: - Weixin & Feishu Channel Bindings Pane
-
-    private var channelsPane: some View {
-        Form {
-            Section("微信 ClawBot 绑定") {
-                if let wx = weixinAccount {
-                    LabeledContent("连接状态", value: wx.linked ? "已连接（\(wx.wechatShort ?? "微信")）" : "未连接")
-                    if wx.linked {
-                        if let botName = wx.boundBotName, !botName.isEmpty {
-                            LabeledContent("当前绑定 Bot", value: botName)
-                        }
-                        if let st = wx.status?.state {
-                            LabeledContent("运行状态", value: st)
-                        }
-                        Button("解除微信绑定", role: .destructive) {
-                            Task { await unlinkWeixinNow() }
-                        }
-                    } else {
-                        Text("微信首次扫码绑定请在网页端扫码，原生端可实时查看状态与一键解绑。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if loadingChannels {
-                    ProgressView().controlSize(.small)
-                }
-            }
-
-            Section("飞书账号绑定") {
-                if let fs = feishuAccount {
-                    if fs.links.isEmpty {
-                        Text("尚未绑定飞书账号").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        ForEach(fs.links) { link in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(link.botName ?? link.botId).font(.callout.weight(.medium))
-                                    Text(link.openId).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("解绑", role: .destructive) {
-                                    Task { await unlinkFeishuNow(link) }
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                    HStack(spacing: 10) {
-                        Button("生成飞书 /bind 绑定码") {
-                            Task { await generateFeishuCode() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        if let code = feishuCode {
-                            Text("/bind \(code.code)")
-                                .font(.callout.monospaced().weight(.semibold))
-                                .textSelection(.enabled)
-                            Button("复制命令") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString("/bind \(code.code)", forType: .string)
-                                statusBanner = "已复制飞书绑定命令"
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func loadChannelBindings() async {
-        loadingChannels = true
-        defer { loadingChannels = false }
-        async let wx = try? fleet.fetchWeixinAccount(serverProfileId: serverProfileId)
-        async let fs = try? fleet.fetchFeishuAccount(serverProfileId: serverProfileId)
-        weixinAccount = await wx
-        feishuAccount = await fs
-    }
-
-    private func generateFeishuCode() async {
-        do {
-            feishuCode = try await fleet.createFeishuLinkCode(serverProfileId: serverProfileId)
-            statusBanner = "已生成飞书绑定码，请在飞书私聊机器人发送 /bind 命令"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func unlinkFeishuNow(_ link: FeishuLinkDTO) async {
-        do {
-            feishuAccount = try await fleet.unlinkFeishu(serverProfileId: serverProfileId, botId: link.botId, openId: link.openId)
-            statusBanner = "已解除飞书绑定"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func unlinkWeixinNow() async {
-        do {
-            weixinAccount = try await fleet.unlinkWeixin(serverProfileId: serverProfileId)
-            statusBanner = "已解除微信绑定"
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -850,7 +689,7 @@ struct AdminCenterSheet: View {
                         }
                         if v.canUpgrade == true && v.updateAvailable == true {
                             Button(v.upgrading == true ? "升级中…" : "触发后台升级") {
-                                Task { await triggerUpgrade() }
+                                confirmUpgrade = true
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(v.upgrading == true)

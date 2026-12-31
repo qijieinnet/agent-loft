@@ -65,7 +65,7 @@ public enum LoftURLBuilder {
 public actor LoftAPIClient {
     private let profileId: String
     private var baseURL: URL
-    private let session: URLSession
+    let session: URLSession
     private let credentialStore: CredentialStore
     private var gatewayHeaders: [String: String]
     private var refreshTask: Task<DeviceCredentials, Error>?
@@ -1464,7 +1464,9 @@ public actor LoftAPIClient {
             throw LoftAPIError.invalidResponse
         }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 25)
+        let waitsForModel = method == "POST" && segments.starts(with: ["api", "account", "memory"]) &&
+            ["curate", "consolidate", "synthesize", "correct"].contains(segments.last ?? "")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: waitsForModel ? 180 : 25)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (k, v) in gatewayHeaders {

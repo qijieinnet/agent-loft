@@ -131,7 +131,7 @@ struct ReplyActions: View {
             }
         }
         .font(.system(size: 12)).foregroundStyle(SidebarPalette.faint)
-        .sheet(isPresented: $memo) { SaveReplySheet(fleet: fleet, server: target.server, text: text) }
+        .loftWindow("保存到备忘录", isPresented: $memo) { SaveReplySheet(fleet: fleet, server: target.server, text: text) }
     }
 }
 

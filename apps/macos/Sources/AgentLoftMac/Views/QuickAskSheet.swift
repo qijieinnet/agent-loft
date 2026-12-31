@@ -5,9 +5,10 @@ import SwiftUI
 /// Lightweight floating Quick Ask sheet (`⌘⇧Q`) backed by `POST /api/quick-ask` SSE stream.
 struct QuickAskSheet: View {
     @Bindable var fleet: FleetStore
-    var conversation: ConversationSummary? = nil
+    let conversation: ConversationSummary?
+    let channel: String?
+    let server: String?
     var initialQuestion = ""
-    @Environment(\.dismiss) private var dismiss
 
     @ViewState private var selectedText: String = ""
     @ViewState private var question: String = ""
@@ -19,10 +20,7 @@ struct QuickAskSheet: View {
     @ViewState private var streamTask: Task<Void, Never>? = nil
 
     private var targetServerProfileId: String? {
-        conversation?.serverProfileId ?? fleet.activeConversation?.serverProfileId
-            ?? fleet.activeChannel?.serverProfileId
-            ?? fleet.selectedServerFilterId
-            ?? fleet.profiles.first?.id
+        conversation?.serverProfileId ?? server
     }
 
     var body: some View {
@@ -54,11 +52,6 @@ struct QuickAskSheet: View {
                     }
                     .controlSize(.small)
                 }
-                Button("关闭") {
-                    streamTask?.cancel()
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
             }
             .padding(14)
 
@@ -163,7 +156,7 @@ struct QuickAskSheet: View {
             }
             .padding(12)
         }
-        .frame(width: 640, height: 540)
+        .frame(minWidth: 540, idealWidth: 640, minHeight: 420, idealHeight: 540)
         .onAppear {
             if !initialQuestion.isEmpty {
                 selectedText = "独立问答"
@@ -191,8 +184,8 @@ struct QuickAskSheet: View {
         errorMessage = nil
         isStreaming = true
 
-        let convKey = conversation?.key ?? (fleet.activeConversation?.serverProfileId == serverId ? fleet.activeConversation?.key : nil)
-        let channelId = convKey == nil && fleet.activeChannel?.serverProfileId == serverId ? fleet.activeChannel?.channel.id : nil
+        let convKey = conversation?.key
+        let channelId = convKey == nil ? channel : nil
 
         streamTask?.cancel()
         streamTask = Task {

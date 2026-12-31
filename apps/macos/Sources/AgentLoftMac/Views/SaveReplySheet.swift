@@ -2,7 +2,7 @@ import LoftKit
 import SwiftUI
 
 struct SaveReplySheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     let fleet: FleetStore
     let server, text: String
     @ViewState private var sources: [MemoSourceItem] = []

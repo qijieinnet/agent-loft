@@ -75,9 +75,10 @@ struct ConversationActions: View {
             let allowed = try? await fleet.sessionClient(server).worktreeEligible(cwd: path)
             if !Task.isCancelled { worktree = allowed == true }
         }
-        .sheet(item: $panel) { item in
+        .loftWindow(panel?.rawValue ?? conv.title, item: $panel) { item in
             switch item {
             case .settings: AdminCenterSheet(serverProfileId: server, initialBotId: bot?.id, fleet: fleet)
+                    .frame(minWidth: 760, minHeight: 500)
             case .knowledge:
                 if let bot { BotKnowledgeSheet(fleet: fleet, serverProfileId: server, bot: bot, convKey: conv.key) }
             case .files:
@@ -253,13 +254,10 @@ extension FleetStore {
 }
 
 private struct SessionFiles: View {
-    @Environment(\.dismiss) private var dismiss
     let fleet: FleetStore
     let conv: ConversationSummary
     var body: some View {
-        VStack {
-            HStack { Text(conv.title).lineLimit(1); Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }.padding()
-            WorkspaceInspectorView(fleet: fleet, conv: conv)
-        }.frame(width: 420, height: 480)
+        WorkspaceInspectorView(fleet: fleet, conv: conv)
+            .frame(minWidth: 420, minHeight: 480)
     }
 }

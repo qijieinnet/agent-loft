@@ -2,7 +2,7 @@ import LoftKit
 import SwiftUI
 
 struct MemosWorkbenchView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeLoftWindow) private var dismiss
     @Bindable var fleet: FleetStore
     let serverProfileId: String
 
@@ -140,7 +140,7 @@ struct MemosWorkbenchView: View {
                     sendNoteToActiveChat()
                 }
                 .controlSize(.small)
-                .disabled(activeFilePath == nil || (fleet.activeConversation == nil && fleet.activeChannel == nil))
+                .disabled(activeFilePath == nil || fleet.activeTab?.serverProfileId != serverProfileId)
                 .help("将当前笔记内容填入当前会话输入框")
 
                 Toggle("预览", isOn: $showPreview)
@@ -155,10 +155,6 @@ struct MemosWorkbenchView: View {
                 .disabled(!isDirty || saving || activeFilePath == nil)
                 .keyboardShortcut("s", modifiers: [.command])
 
-                Button("关闭") {
-                    guardUnsavedChanges { dismiss() }
-                }
-                .controlSize(.small)
             }
             .padding(12)
             .background(.bar)
@@ -348,6 +344,7 @@ struct MemosWorkbenchView: View {
             }
         }
         .frame(minWidth: 820, minHeight: 540)
+        .panelEdited(isDirty)
         .task {
             await loadSources()
         }
@@ -382,7 +379,7 @@ struct MemosWorkbenchView: View {
     }
 
     private func sendNoteToActiveChat() {
-        guard let path = activeFilePath else { return }
+        guard let path = activeFilePath, fleet.activeTab?.serverProfileId == serverProfileId else { return }
         let snippet = "【备忘录：\(path)】\n\(editorText.prefix(4000))"
         if let conv = fleet.activeConversation {
             let existing = fleet.draftTextByConv[conv.id] ?? ""

@@ -10,6 +10,7 @@ struct MainShellView: View {
     @ViewState private var showDesktopSheet = false
     @ViewState private var showMemosSheet = false
     @ViewState private var showTasksMemorySheet = false
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
@@ -88,20 +89,20 @@ struct MainShellView: View {
                 onOpenTasksMemory: { showTasksMemorySheet = true }
             )
         }
-        .sheet(isPresented: $showDesktopSheet, onDismiss: { remoteServerId = nil }) {
+        .loftWindow("远程桌面", isPresented: $showDesktopSheet, onDismiss: { remoteServerId = nil }) {
             if let srvId = remoteServerId ?? activeServerIdForTerminal {
                 RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
             }
         }
-        .sheet(isPresented: $fleet.showQuickAskSheet, onDismiss: { fleet.queuedQuestion = nil }) {
-            QuickAskSheet(fleet: fleet, conversation: fleet.queuedQuestion?.conversation, initialQuestion: fleet.queuedQuestion?.text ?? "")
+        .loftWindow("快速提问", isPresented: $fleet.showQuickAskSheet, onDismiss: { fleet.queuedQuestion = nil }) {
+            QuickAskSheet(fleet: fleet, conversation: fleet.queuedQuestion?.conversation ?? fleet.activeConversation,
+                          channel: fleet.activeChannel?.channel.id, server: activeServerIdForTerminal,
+                          initialQuestion: fleet.queuedQuestion?.text ?? "")
         }
-        .sheet(isPresented: $fleet.showAdminCenterSheet) {
-            if let srvId = activeServerIdForTerminal {
-                AdminCenterSheet(serverProfileId: srvId, fleet: fleet)
-            }
+        .onChange(of: fleet.showAdminCenterSheet) { _, requested in
+            if requested { openSettings() }
         }
-        .sheet(isPresented: $fleet.showLibrarySheet) {
+        .loftWindow("资料库与相册", isPresented: $fleet.showLibrarySheet) {
             if let srvId = activeServerIdForTerminal {
                 LibrarySheet(serverProfileId: srvId, fleet: fleet)
             }
@@ -112,17 +113,17 @@ struct MainShellView: View {
         .sheet(isPresented: $fleet.showCreateChannelSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
             CreateChannelSheet(fleet: fleet)
         }
-        .sheet(isPresented: $showMemosSheet) {
+        .loftWindow("备忘录", isPresented: $showMemosSheet) {
             if let srvId = activeServerIdForTerminal {
                 MemosWorkbenchView(fleet: fleet, serverProfileId: srvId)
             }
         }
-        .sheet(isPresented: $showTasksMemorySheet) {
+        .loftWindow("定时任务与记忆", isPresented: $showTasksMemorySheet) {
             if let srvId = activeServerIdForTerminal {
                 TasksMemorySheet(fleet: fleet, serverProfileId: srvId)
             }
         }
-        .sheet(isPresented: $showTerminalSheet, onDismiss: { remoteServerId = nil }) {
+        .loftWindow("终端", isPresented: $showTerminalSheet, onDismiss: { remoteServerId = nil }) {
             if let srvId = remoteServerId ?? activeServerIdForTerminal {
                 TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.serverProfileId == srvId ? fleet.activeConversation?.cwd : nil)
             }

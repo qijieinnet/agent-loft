@@ -366,7 +366,7 @@ private struct StagedPreview: View {
         .task(id: path) { image = NSImage(contentsOfFile: path) }
         .onTapGesture { preview = image != nil }
         .help("预览待发送图片")
-        .sheet(isPresented: $preview) {
+        .loftWindow("图片预览", isPresented: $preview) {
             if let image {
                 ChatPhotoViewer(source: .memory(image, data: nil), items: [ChatPhotoItem(path: path)])
             }
