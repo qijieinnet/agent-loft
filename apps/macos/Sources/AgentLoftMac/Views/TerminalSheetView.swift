@@ -118,7 +118,7 @@ struct TerminalSheetView: View {
             return
         }
         terminals = resp.terminals
-        if let first = terminals.first {
+        if let first = terminals.first(where: { defaultCwd == nil || $0.cwd == defaultCwd }) {
             await attachTo(first.id)
         } else {
             await createAndAttach()

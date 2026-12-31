@@ -119,10 +119,12 @@ struct AgentLoftApp: App {
                 }
             }
             .frame(minWidth: 680, minHeight: 500)
+            .ignoresSafeArea(.container, edges: .top)
             .task {
                 await fleet.bootstrapIfNeeded()
             }
         }
+        .windowStyle(.hiddenTitleBar)
 
         Settings {
             SettingsView(fleet: fleet)

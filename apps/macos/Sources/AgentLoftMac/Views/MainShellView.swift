@@ -11,7 +11,6 @@ struct MainShellView: View {
     @ViewState private var showDesktopSheet = false
     @ViewState private var showMemosSheet = false
     @ViewState private var showTasksMemorySheet = false
-    @ViewState private var showBotKnowledgeSheet = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -25,67 +24,27 @@ struct MainShellView: View {
             .navigationSplitViewColumnWidth(min: 236, ideal: 272, max: 420)
         } detail: {
             VStack(spacing: 0) {
-                if let err = fleet.lastActionError {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.caption)
-                        Text(err).font(.caption).lineLimit(2)
-                        Spacer()
-                        Button {
-                            fleet.lastActionError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Color.red.opacity(0.1))
-                    Divider()
-                }
-                if fleet.voiceCall.isActive {
-                    HStack(spacing: 10) {
-                        Image(systemName: "waveform.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(fleet.voiceCall.liveTranscript.isEmpty ? fleet.voiceCall.statusText : fleet.voiceCall.liveTranscript)
-                            .font(.caption)
-                            .lineLimit(1)
-                        Spacer()
-                        Button(fleet.voiceCall.isMuted ? "取消静音" : "静音") {
-                            fleet.voiceCall.toggleMute()
-                        }
-                        .controlSize(.small)
-                        Button("挂断") {
-                            Task { await fleet.stopVoiceCall() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Color.green.opacity(0.12))
-                    Divider()
-                }
                 if let activeChannel = fleet.activeChannel {
                     ChannelDetailView(
                         serverProfileId: activeChannel.serverProfileId,
                         channel: activeChannel.channel,
                         fleet: fleet,
                         showSidebarButton: columnVisibility == .detailOnly,
-                        onToggleSidebar: { columnVisibility = .all }
+                        onToggleSidebar: toggleSidebar
                     )
                 } else if let conv = fleet.activeConversation {
                     ConversationDetailView(
                         fleet: fleet,
                         conversation: conv,
                         showSidebarButton: columnVisibility == .detailOnly,
-                        onToggleSidebar: { columnVisibility = .all },
-                        onOpenBotKnowledge: activeBotForConversation != nil ? { showBotKnowledgeSheet = true } : nil
+                        onToggleSidebar: toggleSidebar
                     )
                 } else {
+                    SessionNotices(fleet: fleet)
                     EmptyCanvasView(fleet: fleet)
                 }
             }
+            .ignoresSafeArea(.container, edges: .top)
             .overlay { ApprovalTray(fleet: fleet) }
             .inspector(isPresented: $fleet.inspectorVisible) {
                 WorkspaceInspectorView(fleet: fleet)
@@ -153,11 +112,6 @@ struct MainShellView: View {
                 LibrarySheet(serverProfileId: srvId, fleet: fleet)
             }
         }
-        .sheet(isPresented: $showBotKnowledgeSheet) {
-            if let active = activeBotForConversation {
-                BotKnowledgeSheet(fleet: fleet, serverProfileId: active.serverProfileId, bot: active.bot, convKey: active.convKey)
-            }
-        }
         .sheet(isPresented: $fleet.showCreateBotSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
             CreateBotSheet(fleet: fleet)
         }
@@ -200,12 +154,41 @@ struct MainShellView: View {
         fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
     }
 
-    private var activeBotForConversation: (serverProfileId: String, bot: BotSummary, convKey: String)? {
-        guard let conv = fleet.activeConversation, let botId = conv.botId,
-              let bot = fleet.botsByServer[conv.serverProfileId]?.first(where: { $0.id == botId }) else {
-            return nil
+    private func toggleSidebar() {
+        withAnimation { columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly }
+    }
+
+}
+
+struct SessionNotices: View {
+    let fleet: FleetStore
+
+    var body: some View {
+        if let error = fleet.lastActionError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.caption)
+                Text(error).font(.caption).lineLimit(2)
+                Spacer()
+                Button { fleet.lastActionError = nil } label: { Image(systemName: "xmark.circle.fill").font(.caption) }
+                    .buttonStyle(.plain).accessibilityLabel("关闭提示")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 6)
+            .background(Color.red.opacity(0.1), ignoresSafeAreaEdges: [])
+            Divider()
         }
-        return (conv.serverProfileId, bot, conv.key)
+        if fleet.voiceCall.isActive {
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.circle.fill").foregroundStyle(.green)
+                Text(fleet.voiceCall.liveTranscript.isEmpty ? fleet.voiceCall.statusText : fleet.voiceCall.liveTranscript)
+                    .font(.caption).lineLimit(1)
+                Spacer()
+                Button(fleet.voiceCall.isMuted ? "取消静音" : "静音") { fleet.voiceCall.toggleMute() }
+                Button("挂断") { Task { await fleet.stopVoiceCall() } }.buttonStyle(.borderedProminent).tint(.red)
+            }
+            .controlSize(.small).padding(.horizontal, 14).padding(.vertical, 6)
+            .background(Color.green.opacity(0.12), ignoresSafeAreaEdges: [])
+            Divider()
+        }
     }
 }
 
@@ -214,12 +197,6 @@ struct ConversationDetailView: View {
     let conversation: ConversationSummary
     var showSidebarButton: Bool = false
     var onToggleSidebar: (() -> Void)? = nil
-    var onOpenBotKnowledge: (() -> Void)? = nil
-
-    @ViewState private var showInfoCard = false
-    @ViewState private var avatarHovered = false
-    @ViewState private var moreHovered = false
-
     private var botSummary: BotSummary? {
         guard let botId = conversation.botId else { return nil }
         return fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })
@@ -243,6 +220,7 @@ struct ConversationDetailView: View {
 
         VStack(spacing: 0) {
             header
+            if onToggleSidebar != nil { SessionNotices(fleet: fleet) }
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 ForEach(messages) { message in
@@ -273,148 +251,17 @@ struct ConversationDetailView: View {
         .id(target.bucket)
     }
 
-    /// Top bar matching Web `topbar.js` (`[Title] ... [Bot/Engine Info Avatar] [Workspace?] [···]`).
     private var header: some View {
-        let displayTitle = conversation.botRole == "thread" ? (botSummary?.name ?? conversation.title) : conversation.title
-        return HStack(spacing: 8) {
-            if showSidebarButton, let onToggleSidebar {
-                ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
-            }
-            Text(displayTitle)
-                .font(.system(size: 15, weight: .semibold))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-
-            // Bot / 专家头像信息卡（对齐 Web `expertAvatarButton`）
-            Button {
-                showInfoCard.toggle()
-            } label: {
-                Group {
-                    if let bot = botSummary {
-                        let source = bot.avatar
-                        let emoji = source?.hasPrefix("data:image/") == false ? source : nil
-                        SidebarAvatar(source: source, fallback: emoji ?? String(bot.name.prefix(1)), size: 22)
-                    } else {
-                        EngineBrandIcon(agent: conversation.agent, size: 17)
-                    }
-                }
-                .frame(width: 30, height: 30)
-                .background((avatarHovered || showInfoCard) ? SidebarPalette.hover : .clear, in: Circle())
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .onHover { avatarHovered = $0 }
-            .help(botSummary.map { "Bot：\($0.name)" } ?? "引擎：\(ChatModelFormatter.shortProviderLabel(id: conversation.agent, label: nil))")
-            .popover(isPresented: $showInfoCard, arrowEdge: .bottom) {
-                conversationInfoCard
-            }
-
-            if conversation.botId == nil || conversation.botRole == "thread" {
-                ChatIcon("sidebar.right", "详情与工作区", size: 30) {
-                    fleet.inspectorVisible.toggle()
-                }
-            }
-
-            Menu {
-                Button {
-                    Task {
-                        if fleet.voiceCall.isActive {
-                            await fleet.stopVoiceCall()
-                        } else {
-                            await fleet.startVoiceCall(for: conversation)
-                        }
-                    }
-                } label: {
-                    Label(fleet.voiceCall.isActive ? "挂断语音通话" : "原生语音通话",
-                          systemImage: fleet.voiceCall.isActive ? "phone.down.fill" : "phone")
-                }
-                if let onOpenBotKnowledge {
-                    Button(action: onOpenBotKnowledge) {
-                        Label("Bot 状态本与记忆", systemImage: "book.closed")
-                    }
-                }
-                Button {
-                    fleet.inspectorVisible.toggle()
-                } label: {
-                    Label(fleet.inspectorVisible ? "收起详情与工作区" : "详情与工作区", systemImage: "sidebar.right")
-                }
-                Divider()
-                Button {
-                    Task { await fleet.forkConversation(conversation) }
-                } label: {
-                    Label("分叉为新对话", systemImage: "tuningfork")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16))
-                    .frame(width: 30, height: 30)
-                    .background(moreHovered ? SidebarPalette.hover : .clear, in: Circle())
-                    .contentShape(Circle())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .onHover { moreHovered = $0 }
-            .help("更多")
+        let title = conversation.botRole == "thread" ? (botSummary?.name ?? conversation.title) : conversation.title
+        return SessionHeader(title: title, collapsed: showSidebarButton, toggleSidebar: onToggleSidebar) {
+            SessionIcon(fleet: fleet, conv: conversation, bot: botSummary, size: 22)
+        } card: {
+            ConversationInfoCard(fleet: fleet, conv: conversation, bot: botSummary)
+        } tabs: {
+            EmptyView()
+        } actions: {
+            ConversationActions(fleet: fleet, conv: conversation, bot: botSummary, detached: onToggleSidebar == nil)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 44)
-    }
-
-    private var conversationInfoCard: some View {
-        let catalog = fleet.agentCatalogsByServer[conversation.serverProfileId]?.first { $0.id == conversation.agent }
-        let modelLabel = ChatModelFormatter.displayModelName(
-            agent: conversation.agent,
-            id: conversation.model,
-            models: catalog?.models ?? [],
-            defaultModel: catalog?.defaults?.model
-        )
-        let effortText = conversation.effort.map { " · \(ChatModelFormatter.effortLabel($0))" } ?? ""
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if let bot = botSummary {
-                    let source = bot.avatar
-                    let emoji = source?.hasPrefix("data:image/") == false ? source : nil
-                    SidebarAvatar(source: source, fallback: emoji ?? String(bot.name.prefix(1)), size: 32)
-                } else {
-                    EngineBrandIcon(agent: conversation.agent, size: 24)
-                        .frame(width: 32, height: 32)
-                        .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 8))
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(botSummary?.name ?? conversation.title).font(.headline).lineLimit(1)
-                    Text(botSummary != nil ? (botSummary?.isShared == true ? "共享 Bot" : "个人 Bot") : "对话")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            Divider()
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
-                GridRow {
-                    Text("引擎").font(.caption).foregroundStyle(.secondary)
-                    Text(ChatModelFormatter.shortProviderLabel(id: conversation.agent, label: catalog?.label)).font(.caption)
-                }
-                GridRow {
-                    Text("模型").font(.caption).foregroundStyle(.secondary)
-                    Text("\(modelLabel)\(effortText)").font(.caption)
-                }
-                if let cwd = conversation.effectiveProjectDir {
-                    GridRow {
-                        Text("目录").font(.caption).foregroundStyle(.secondary)
-                        Text(cwd).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
-                    }
-                }
-                if let branch = conversation.worktreeBranch, !branch.isEmpty {
-                    GridRow {
-                        Text("分支").font(.caption).foregroundStyle(.secondary)
-                        Text(branch).font(.caption.monospaced()).lineLimit(1)
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(width: 280)
     }
 }
 

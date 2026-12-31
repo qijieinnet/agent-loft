@@ -4,11 +4,13 @@ public struct PublicUser: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let role: String
+    public let files: Bool?
 
-    public init(id: String, name: String, role: String) {
+    public init(id: String, name: String, role: String, files: Bool? = nil) {
         self.id = id
         self.name = name
         self.role = role
+        self.files = files
     }
 }
 

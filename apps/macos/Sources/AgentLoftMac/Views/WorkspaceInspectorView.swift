@@ -11,6 +11,8 @@ enum InspectorTab: String, CaseIterable {
 
 struct WorkspaceInspectorView: View {
     @Bindable var fleet: FleetStore
+    var windowConversation: ConversationSummary? = nil
+    private var inspectedConversation: ConversationSummary? { windowConversation ?? fleet.activeConversation }
     @ViewState private var selectedTab: InspectorTab = .files
     @ViewState private var currentDir: String = ""
     @ViewState private var treeEntries: [WorkspaceEntry] = []
@@ -69,7 +71,7 @@ struct WorkspaceInspectorView: View {
                 networkPane
             }
         }
-        .task(id: "\(fleet.activeConversation?.id ?? "")-\(selectedTab.rawValue)") {
+        .task(id: "\(inspectedConversation?.id ?? "")-\(selectedTab.rawValue)") {
             currentDir = ""
             treeEntries = []
             gitStatus = nil
@@ -96,7 +98,7 @@ struct WorkspaceInspectorView: View {
             Button("取消", role: .cancel) {}
             Button("创建") {
                 let name = newEntryName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, let conv = fleet.activeConversation else { return }
+                guard !name.isEmpty, let conv = inspectedConversation else { return }
                 Task {
                     do {
                         try await fleet.createWorkspaceEntry(conv: conv, dir: currentDir, name: name, type: newEntryType)
@@ -115,7 +117,7 @@ struct WorkspaceInspectorView: View {
             Button("取消", role: .cancel) { renamingPath = nil }
             Button("确定") {
                 let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, let path = renamingPath, let conv = fleet.activeConversation else { return }
+                guard !name.isEmpty, let path = renamingPath, let conv = inspectedConversation else { return }
                 renamingPath = nil
                 Task {
                     do {
@@ -139,7 +141,7 @@ struct WorkspaceInspectorView: View {
 
     @ViewBuilder
     private var filesPane: some View {
-        if let conv = fleet.activeConversation {
+        if let conv = inspectedConversation {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     if !currentDir.isEmpty {
@@ -245,7 +247,7 @@ struct WorkspaceInspectorView: View {
 
     @ViewBuilder
     private var gitPane: some View {
-        if let conv = fleet.activeConversation {
+        if let conv = inspectedConversation {
             VStack(spacing: 0) {
                 HStack {
                     if let branch = gitStatus?.branch, !branch.isEmpty {
@@ -410,7 +412,7 @@ struct WorkspaceInspectorView: View {
 
     @ViewBuilder
     private var searchPane: some View {
-        if let conv = fleet.activeConversation {
+        if let conv = inspectedConversation {
             VStack(spacing: 0) {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
@@ -506,7 +508,7 @@ struct WorkspaceInspectorView: View {
     }
 
     private func refreshActivePane() async {
-        guard let conv = fleet.activeConversation else { return }
+        guard let conv = inspectedConversation else { return }
         switch selectedTab {
         case .files: await loadTree(conv: conv)
         case .search: break

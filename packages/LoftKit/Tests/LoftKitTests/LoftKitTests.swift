@@ -1051,6 +1051,31 @@ private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
             let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             let result: String
             switch (request.httpMethod, url.path) {
+            case ("POST", "/api/channels/group/topics"):
+                guard json?["mode"] as? String == "ask" else { throw URLError(.badURL) }
+                result = #"{"topic":{"id":"ask_1","title":"独立问答","mode":"ask"}}"#
+            case ("PATCH", "/api/channels/group/topics/read_1"):
+                guard json?["archived"] as? Bool == false else { throw URLError(.badURL) }
+                result = #"{"topic":{"id":"read_1","title":"只读","mode":"read"}}"#
+            case ("POST", "/api/bots/b/threads"):
+                guard json?["worktree"] as? Bool == true else { throw URLError(.badURL) }
+                result = #"{"info":{"key":"thread","botId":"b","botRole":"thread"},"bot":{"id":"b","name":"Bot","archivedThreadCount":2}}"#
+            case ("PATCH", "/api/bots/b/threads/thread"):
+                guard json?["archived"] as? Bool == false else { throw URLError(.badURL) }
+                result = #"{"info":{"key":"thread"},"bot":{"id":"b","name":"Bot","archivedThreadCount":1}}"#
+            case ("POST", "/api/conversations/conv/handoff"):
+                guard json?["worktree"] as? Bool == true, json?["stop"] as? Bool == false,
+                      json?["expert"] as? String == "e_1" else { throw URLError(.badURL) }
+                result = #"{"info":{"key":"next","expert":{"id":"e_1","name":"Expert"},"worktree":{"branch":"feature","baseBranch":"main"}}}"#
+            case ("GET", "/api/conversations/page"):
+                guard url.query?.contains("at=123") == true, url.query?.contains("key=last") == true,
+                      url.query?.contains("scope=weixin") == true else { throw URLError(.badURL) }
+                result = #"{"conversations":[],"next":null}"#
+            case ("POST", "/api/conversations/conv/scheduled"):
+                guard json?["text"] as? String == "later", json?["at"] as? Int == 500 else { throw URLError(.badURL) }
+                result = #"{"key":"conv","scheduled":[{"id":"s","text":"later","at":500}]}"#
+            case ("GET", "/api/channels/group"):
+                result = #"{"channel":{"id":"group","name":"开发","isolated":true,"canReadOnlyTopic":true,"usage":{"cacheRead":456}},"scheduledTasks":[{"id":"task","schedule":{"kind":"daily","time":"09:00"}}]}"#
             case ("GET", "/api/agents/codex/models"):
                 result = #"{"models":[{"value":"model-a","label":"A","efforts":["high"]}]}"#
             case ("POST", "/api/channels/group/bots/b/engine"):
@@ -1098,6 +1123,33 @@ func channelComposerRequests() async throws {
     let uploaded = try await api.uploadChannelAttachment(channelId: "group", data: Data([1, 2, 3]), filename: "截图.png", mimeType: "image/png")
     try await api.sendChannelMessage(channelId: "group", text: "", clientMsgId: "chmsg_test", topicId: "ask_1",
                                      targetBotIds: ["b"], uploads: [uploaded.id], replyToId: "q")
+}
+
+@Test("Session menu uses scoped topic, thread, handoff, history and scheduling requests")
+func sessionMenuRequests() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChatFixtureProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let store = InMemoryCredentialStore()
+    try store.saveCredentials(.init(deviceId: "test", accessToken: "fixture", refreshToken: "unused",
+                                    expiresAt: .max, refreshExpiresAt: .max), forServerProfileId: "chat")
+    let api = LoftAPIClient(profileId: "chat", baseURL: URL(string: "https://chat.invalid")!, credentialStore: store, session: session)
+    let topic = try await api.openTopic(channel: "group", mode: "ask")
+    let restored = try await api.openTopic(channel: "group", restore: "read_1")
+    #expect(topic.isReadOnly && restored.id == "read_1")
+    let thread = try await api.openThread(bot: "b", worktree: true)
+    let reopened = try await api.openThread(bot: "b", restore: thread.info.key)
+    #expect(thread.info.botRole == "thread" && reopened.bot.archivedThreadCount == 1)
+    let next = try await api.handoff(key: "conv", expert: "e_1", stop: false, worktree: true)
+    #expect(next.expert?.id == "e_1" && next.worktree?.baseBranch == "main")
+    let page = try await api.fetchConversationsPage(scope: "weixin", user: "u", cursor: .init(at: 123, key: "last"))
+    #expect(page.next == nil)
+    let scheduled = try await api.scheduleMessage(convKey: "conv", text: "later", atMs: 500)
+    #expect(scheduled.first?.id == "s")
+    let detail = try await api.channelPanel("group")
+    #expect(detail.channel.usage?.cacheRead == 456 && detail.channel.canReadOnlyTopic == true)
+    #expect(detail.scheduledTasks?.first?.schedule?.time == "09:00")
 }
 
 // MARK: - KeychainCredentialStore Single-Vault & Legacy Migration

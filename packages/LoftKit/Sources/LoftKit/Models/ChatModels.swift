@@ -43,6 +43,7 @@ public struct AttachmentUploadResponse: Codable, Sendable, Hashable, Identifiabl
 }
 
 public struct AgentDescriptor: Codable, Sendable, Hashable, Identifiable {
+    public let available: Bool?
     public let id: String
     public let label: String
     public let enabled: Bool
@@ -50,6 +51,7 @@ public struct AgentDescriptor: Codable, Sendable, Hashable, Identifiable {
     public let models: [String]?
 
     public init(id: String, label: String, enabled: Bool, allowed: Bool? = true, models: [String]? = nil) {
+        self.available = nil
         self.id = id
         self.label = label
         self.enabled = enabled
@@ -193,10 +195,12 @@ public struct ContextUsageDTO: Codable, Sendable, Hashable {
 }
 
 public struct WorktreeInfoDTO: Codable, Sendable, Hashable {
+    public let baseBranch: String?
     public let projectCwd: String?
     public let branch: String?
 
     public init(projectCwd: String? = nil, branch: String? = nil) {
+        self.baseBranch = nil
         self.projectCwd = projectCwd
         self.branch = branch
     }
@@ -347,6 +351,14 @@ public struct BotThreadSummary: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct BotExpertBadge: Codable, Sendable, Hashable {
+    public let avatar: String?
+    public let access: String?
+    public let builtin: Bool?
+    public let missing: Bool?
+    public let engine: String?
+    public let description: String?
+    public let webFetch: Bool?
+    public let webSearch: Bool?
     public let id: String?
     public let name: String?
     public let icon: String?
@@ -367,6 +379,9 @@ public struct CustomSlashCommand: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
+    public let archivedThreadCount: Int?
+    public let soul: String?
+    public let members: [BotMember]?
     public let id: String
     public let name: String
     public let description: String?
@@ -471,6 +486,7 @@ public struct ChannelEngine: Codable, Sendable, Hashable {
 }
 
 public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
+    public let roleNote: String?
     public var id: String { botId }
     public let botId: String
     public let name: String
@@ -486,6 +502,14 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
+    public let isOwner: Bool?
+    public let userCount: Int?
+    public let isolated: Bool?
+    public let autoRoute: Bool?
+    public let instructions: String?
+    public let canReadOnlyTopic: Bool?
+    public let archivedTopicCount: Int?
+    public let usage: TokenUsage?
     public let id: String
     public let name: String
     public let isShared: Bool?
@@ -895,6 +919,15 @@ public struct SyncDeltaResponse: Codable, Sendable {
 }
 
 public struct BootstrapConversationDTO: Codable, Sendable {
+    public let runtimeModel: String?
+    public let runtimeEffort: String?
+    public let usage: TokenUsage?
+    public let expert: BotExpertBadge?
+    public let canFork: Bool?
+    public let canHandoff: Bool?
+    public let hidden: Bool?
+    public let tasks: [ScheduledTaskItem]?
+    public let scheduled: [ScheduledMessageDTO]?
     public let key: String
     public let title: String?
     public let agent: String?
@@ -954,6 +987,7 @@ public struct SidebarRemoteAccess: Codable, Sendable {
 }
 
 public struct ConversationsPageResponse: Codable, Sendable {
+    public let next: ConversationCursor?
     public let conversations: [BootstrapConversationDTO]
 }
 
@@ -978,6 +1012,9 @@ public struct DirectoryResponse: Codable, Sendable {
 }
 
 public struct BootstrapResponse: Codable, Sendable {
+    public let experts: [BotExpertBadge]?
+    public let expertOrder: [String]?
+    public let workspaceRoot: String?
     public let agents: [AgentDescriptor]?
     public let bots: [FeishuBotSummary]?
     public let conversations: [BootstrapConversationDTO]

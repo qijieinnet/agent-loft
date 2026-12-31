@@ -259,6 +259,7 @@ public actor LoftAPIClient {
         dir: String? = nil,
         bot: String? = nil,
         user: String? = nil,
+        cursor: ConversationCursor? = nil,
         limit: Int = 15
     ) async throws -> ConversationsPageResponse {
         var query = [
@@ -267,6 +268,10 @@ public actor LoftAPIClient {
         ]
         if let dir, !dir.isEmpty { query.append(URLQueryItem(name: "dir", value: dir)) }
         if let bot, !bot.isEmpty { query.append(URLQueryItem(name: "bot", value: bot)) }
+        if let cursor {
+            query.append(URLQueryItem(name: "at", value: String(cursor.at)))
+            query.append(URLQueryItem(name: "key", value: cursor.key))
+        }
         if let user, !user.isEmpty { query.append(URLQueryItem(name: "user", value: user)) }
         return try await sendJSON(
             segments: ["api", "conversations", "page"],
@@ -541,12 +546,16 @@ public actor LoftAPIClient {
     }
 
     public func downloadFileData(path filePath: String) async throws -> Data {
+        try await downloadData(segments: ["api", "file"], query: [URLQueryItem(name: "path", value: filePath)])
+    }
+
+    public func expertAvatar(id: String, version: String) async throws -> Data {
+        try await downloadData(segments: ["api", "experts", id, "avatar"], query: [URLQueryItem(name: "v", value: version)])
+    }
+
+    private func downloadData(segments: [String], query: [URLQueryItem]) async throws -> Data {
         let token = try await validAccessToken()
-        guard let url = LoftURLBuilder.buildURL(
-            baseURL: baseURL,
-            segments: ["api", "file"],
-            query: [URLQueryItem(name: "path", value: filePath)]
-        ) else {
+        guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
         }
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
@@ -1400,7 +1409,7 @@ public actor LoftAPIClient {
         }
     }
 
-    private func sendJSON<Response: Decodable>(
+    func sendJSON<Response: Decodable>(
         segments: [String],
         query: [URLQueryItem] = [],
         method: String,
@@ -1409,7 +1418,7 @@ public actor LoftAPIClient {
         try await sendJSONWithRetry(segments: segments, query: query, method: method, bodyData: nil, authenticated: authenticated)
     }
 
-    private func sendJSON<Body: Encodable, Response: Decodable>(
+    func sendJSON<Body: Encodable, Response: Decodable>(
         segments: [String],
         query: [URLQueryItem] = [],
         method: String,

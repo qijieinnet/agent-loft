@@ -57,6 +57,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
     @ViewState private var bottom = true
     @ViewState private var jumped = false
     @ViewState private var activity = RulerActivity()
+    private let fadeHeight: CGFloat = 20
 
     var body: some View {
         GeometryReader { viewport in
@@ -71,7 +72,8 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     VStack(alignment: .leading, spacing: 6) {
                         LazyVStack(alignment: .leading, spacing: 6) { content() }
                         interactions()
-                        Color.clear.frame(height: 32).id(coordinateSpace)
+                        // Stop the final row just above the fade when following the tail.
+                        Color.clear.frame(height: fadeHeight).id(coordinateSpace)
                     }
                     .padding(.leading, 20).padding(.trailing, trailingInset).padding(.top, 16)
                     .frame(maxWidth: 820)
@@ -109,8 +111,12 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    LinearGradient(colors: [.clear, ChatColor.background], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 28).allowsHitTesting(false)
+                    if !bottom {
+                        LinearGradient(colors: [.clear, ChatColor.background], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fadeHeight).allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .bottom) {
                     if !following {
                         ChatIcon("arrow.down", "回到最新消息", size: 34) {
                             jumped = false
@@ -145,6 +151,8 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                 }
             }
         }
+        // A full-size title bar lets the native scroll view draw into the window's top inset.
+        .clipped()
     }
 }
 

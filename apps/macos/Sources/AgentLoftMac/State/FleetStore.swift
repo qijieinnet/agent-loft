@@ -218,6 +218,10 @@ final class FleetStore {
     private let credentialStore: CredentialStore
     private let reconnectBaseDelaySeconds: Double
     private let networkObserver = NetworkPathObserver()
+    private(set) var sessionInfo: [String: BootstrapConversationDTO] = [:]
+    private(set) var expertsByServer: [String: [BotExpertBadge]] = [:]
+    private(set) var expertOrderByServer: [String: [String]] = [:]
+    private(set) var workspaceRoots: [String: String] = [:]
     private var apiClients: [String: LoftAPIClient] = [:]
     private var wsClients: [String: LoftWebSocketClient] = [:]
     private var wsTasks: [String: Task<Void, Never>] = [:]
@@ -930,6 +934,11 @@ final class FleetStore {
     }
 
     private func clearSidebarData(for profile: ServerProfile) {
+        sessionInfo = sessionInfo.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        scheduledByConv = scheduledByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        expertsByServer[profile.id] = nil
+        expertOrderByServer[profile.id] = nil
+        workspaceRoots[profile.id] = nil
         feishuBotsByServer.removeValue(forKey: profile.id)
         botItemOrderByServer.removeValue(forKey: profile.id)
         dirOrderByServer.removeValue(forKey: profile.id)
@@ -1309,6 +1318,8 @@ final class FleetStore {
             updatedAt: dto.activeAt ?? dto.lastActiveAt ?? dto.updatedAt ?? Int64(Date().timeIntervalSince1970 * 1000),
             syncedSeq: 0
         )
+        sessionInfo[conv.id] = dto
+        scheduledByConv[conv.id] = dto.scheduled
         convMetadataById[conv.id] = ConvRuntimeMeta(
             channel: conv.channel,
             channelId: conv.channelId,
@@ -1355,6 +1366,9 @@ final class FleetStore {
     private func refreshBootstrapThrowing(for profileId: String, api: LoftAPIClient? = nil) async throws {
         guard let client = api ?? apiClients[profileId] else { return }
         let bootstrap = try await client.fetchBootstrap()
+        expertsByServer[profileId] = bootstrap.experts ?? []
+        expertOrderByServer[profileId] = bootstrap.expertOrder ?? []
+        workspaceRoots[profileId] = bootstrap.workspaceRoot
         agentsByServer[profileId] = bootstrap.agents ?? []
         Task { [weak self] in
             await self?.refreshAgentCatalogs(server: profileId)
@@ -1631,6 +1645,9 @@ final class FleetStore {
         do {
             try await api.deleteConversation(convKey: conv.key)
             conversations.removeAll { $0.id == conv.id }
+            sessionInfo[conv.id] = nil
+            scheduledByConv[conv.id] = nil
+            convMetadataById[conv.id] = nil
             messagesByConv.removeValue(forKey: conv.id)
             draftTextByConv.removeValue(forKey: conv.id)
             quoteByConv.removeValue(forKey: conv.id)
@@ -1642,28 +1659,34 @@ final class FleetStore {
         }
     }
 
+    func sessionClient(_ server: String) throws -> LoftAPIClient {
+        guard let api = apiClients[server] else { throw LoftAPIError.missingCredentials }
+        return api
+    }
+
+    func importSessions(_ items: [BootstrapConversationDTO], server: String) async {
+        let mapped = items.map { mapConversationDTO($0, serverProfileId: server) }
+        mergeConversationsIntoState(mapped)
+        try? await database?.upsertConversations(mapped)
+    }
+
+    func openSession(_ dto: BootstrapConversationDTO, server: String) async {
+        await importSessions([dto], server: server)
+        await openConversation(serverProfileId: server, convKey: dto.key)
+    }
+
     func forkConversation(_ conv: ConversationSummary) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
         do {
-            let dto = try await api.forkConversation(convKey: conv.key)
-            let summary = ConversationSummary(
-                serverProfileId: conv.serverProfileId,
-                key: dto.key,
-                title: dto.title ?? dto.key,
-                agent: dto.agent ?? conv.agent,
-                model: dto.model,
-                effort: dto.effort,
-                cwd: dto.cwd,
-                botId: dto.botId,
-                botRole: dto.botRole,
-                busy: dto.busy ?? false,
-                unreadCount: 0,
-                updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
-                syncedSeq: 0
-            )
-            try? await database?.upsertConversations([summary])
-            conversations.insert(summary, at: 0)
-            await openConversation(serverProfileId: conv.serverProfileId, convKey: summary.key)
+            let api = try sessionClient(conv.serverProfileId)
+            let dto: BootstrapConversationDTO
+            if let info = sessionInfo[conv.id], info.canFork != true {
+                let result = try await api.performConversationActionWithInfo(convKey: conv.key, action: "fork")
+                guard let info = result.info else { throw LoftAPIError.invalidResponse }
+                dto = info
+            } else {
+                dto = try await api.forkConversation(convKey: conv.key)
+            }
+            await openSession(dto, server: conv.serverProfileId)
         } catch {
             lastActionError = "分叉会话失败：\(error.localizedDescription)"
         }
@@ -2098,28 +2121,7 @@ final class FleetStore {
     func createAndOpenConversation(serverProfileId: String, agent: String, cwd: String?, worktree: Bool) async throws {
         guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
         let dto = try await api.createConversation(agent: agent, cwd: cwd, worktree: worktree)
-        let summary = ConversationSummary(
-            serverProfileId: serverProfileId,
-            key: dto.key,
-            title: dto.title ?? dto.key,
-            agent: dto.agent ?? agent,
-            model: dto.model,
-            effort: dto.effort,
-            cwd: dto.cwd,
-            botId: dto.botId,
-            botRole: dto.botRole,
-            busy: dto.busy ?? false,
-            unreadCount: 0,
-            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
-            syncedSeq: 0
-        )
-        try? await database?.upsertConversations([summary])
-        if let db = database, let all = try? await db.listConversations() {
-            conversations = all
-        } else {
-            conversations.insert(summary, at: 0)
-        }
-        await openConversation(serverProfileId: serverProfileId, convKey: summary.key)
+        await openSession(dto, server: serverProfileId)
     }
 
     func listMemoSources(serverProfileId: String) async -> [MemoSourceItem] {
@@ -2625,20 +2627,26 @@ final class FleetStore {
                 case .streamUser(let convKey, _):
                     await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
 
-                case .conversationUpdated(let convKey, let title, let busy, let agent, let model, let effort, let permission, let permissionMax, let plan, let context):
-                    let fullId = "\(profileId)::\(convKey)"
+                case .conversationUpdated(let info):
+                    let fullId = "\(profileId)::\(info.key)"
+                    self.sessionInfo[fullId] = info
+                    self.scheduledByConv[fullId] = info.scheduled
+                    let permission = info.permission
+                    let permissionMax = info.permissionMax
+                    let plan = permission == nil ? info.plan : (info.plan ?? false)
+                    let context = info.context
                     if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
-                        if let title { self.conversations[idx].title = title }
-                        if let agent { self.conversations[idx].agent = agent }
-                        if let model { self.conversations[idx].model = model }
-                        if let effort { self.conversations[idx].effort = effort }
+                        if let title = info.title { self.conversations[idx].title = title }
+                        if let agent = info.agent { self.conversations[idx].agent = agent }
+                        if let model = info.runtimeModel ?? info.model { self.conversations[idx].model = model }
+                        if let effort = info.runtimeEffort ?? info.effort { self.conversations[idx].effort = effort }
                         if let permission { self.conversations[idx].permission = permission }
                         if let permissionMax { self.conversations[idx].permissionMax = permissionMax }
                         if let plan { self.conversations[idx].plan = plan }
                         if let context { self.conversations[idx].context = context }
                     }
-                    if let busy {
-                        self.setConversationBusy(profileId: profileId, convKey: convKey, busy: busy)
+                    if let busy = info.busy {
+                        self.setConversationBusy(profileId: profileId, convKey: info.key, busy: busy)
                     }
                     if var meta = self.convMetadataById[fullId] {
                         if let permission { meta.permission = permission }

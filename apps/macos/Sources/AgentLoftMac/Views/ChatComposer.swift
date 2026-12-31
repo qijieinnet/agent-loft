@@ -58,6 +58,9 @@ struct ChatComposer: View {
     var body: some View {
         VStack(spacing: 6) {
             outbox
+            if let conv = target.conversation, fleet.scheduledByConv[key]?.isEmpty == false {
+                ScheduledRows(fleet: fleet, conv: conv)
+            }
             if !choices.isEmpty { suggestions }
             if !target.bots.isEmpty && (!selected.isEmpty || quote != nil) { recipientBar }
             VStack(spacing: 0) {
@@ -73,7 +76,6 @@ struct ChatComposer: View {
         .frame(maxWidth: 820)
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
-        .padding(.top, 4)
         .onChange(of: text) { _, value in
             cursor = 0
             if dismissFor != value { dismissFor = nil }

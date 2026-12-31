@@ -5,6 +5,7 @@ import SwiftUI
 /// Native server management workbench: Bots Editor, Skills, MCP Servers, Users/Password, Weixin/Feishu Channels, and System/Upgrade.
 struct AdminCenterSheet: View {
     let serverProfileId: String
+    var initialBotId: String? = nil
     @Bindable var fleet: FleetStore
     @Environment(\.dismiss) private var dismiss
 
@@ -140,7 +141,7 @@ struct AdminCenterSheet: View {
             statusBanner = nil
             switch tab {
             case .bots:
-                if selectedBotId == nil, let first = serverBots.first {
+                if selectedBotId == nil, let first = serverBots.first(where: { $0.id == initialBotId }) ?? serverBots.first {
                     selectBot(first)
                 }
             case .skills:
@@ -225,9 +226,9 @@ struct AdminCenterSheet: View {
         selectedBotId = bot.id
         botName = bot.name
         botDesc = bot.description ?? ""
-        botEngine = bot.engine ?? serverAgents.first?.id ?? "claude"
+        botEngine = bot.engine ?? bot.agent ?? serverAgents.first?.id ?? "claude"
         botCwd = bot.cwd ?? ""
-        botSoul = ""
+        botSoul = bot.soul ?? ""
     }
 
     private func saveSelectedBot(id: String) async {
@@ -236,6 +237,7 @@ struct AdminCenterSheet: View {
         statusBanner = nil
         defer { savingBot = false }
         do {
+            let original = serverBots.first { $0.id == id }
             let trimmedSoul = botSoul.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedCwd = botCwd.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = try await fleet.updateBot(
@@ -244,7 +246,7 @@ struct AdminCenterSheet: View {
                 name: botName.trimmingCharacters(in: .whitespacesAndNewlines),
                 description: botDesc.trimmingCharacters(in: .whitespacesAndNewlines),
                 soul: trimmedSoul.isEmpty ? nil : trimmedSoul,
-                engine: botEngine.isEmpty ? nil : botEngine,
+                engine: botEngine.isEmpty || botEngine == (original?.engine ?? original?.agent) ? nil : botEngine,
                 cwd: trimmedCwd.isEmpty ? nil : trimmedCwd
             )
             statusBanner = "已保存 Bot 配置"

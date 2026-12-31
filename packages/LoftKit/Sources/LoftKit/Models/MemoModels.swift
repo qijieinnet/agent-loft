@@ -64,6 +64,7 @@ public struct ScheduledTaskItem: Codable, Sendable, Hashable, Identifiable {
     public let name: String?
     public let prompt: String?
     public let enabled: Bool?
+    public let schedule: TaskScheduleDTO?
     public let running: Bool?
     public let nextRunAt: Int64?
     public let convKey: String?
