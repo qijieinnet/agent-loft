@@ -17,8 +17,7 @@ private struct DragRegion: NSViewRepresentable {
 
 struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
     let title: String
-    let collapsed: Bool
-    let toggleSidebar: (() -> Void)?
+    let detached: Bool
     @ViewBuilder let icon: () -> Icon
     @ViewBuilder let card: () -> Card
     @ViewBuilder let tabs: () -> Tabs
@@ -26,9 +25,6 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let toggleSidebar {
-                ChatIcon("sidebar.left", collapsed ? "显示侧边栏" : "收起侧边栏", size: 28, action: toggleSidebar)
-            }
             SessionAvatar(title: title, icon: icon, card: card)
             Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 .truncationMode(.tail).help(title).allowsHitTesting(false)
@@ -36,7 +32,7 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
             Spacer(minLength: 8)
             actions()
         }
-        .padding(.leading, collapsed || toggleSidebar == nil ? 82 : 10)
+        .padding(.leading, detached ? 82 : 10)
         .padding(.trailing, 12)
         .frame(height: 44)
         .background(DragRegion())

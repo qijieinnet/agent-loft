@@ -184,7 +184,6 @@ final class FleetStore {
     var sidebarSearch: String = ""
     var openTabs: [WorkspaceTab] = []
     var activeTab: WorkspaceTab? = nil
-    var inspectorVisible: Bool = false
     var showAddServerSheet: Bool = false
     var editingServerProfile: ServerProfile? = nil
     var showQuickAskSheet: Bool = false

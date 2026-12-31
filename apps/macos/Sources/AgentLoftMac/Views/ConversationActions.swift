@@ -44,7 +44,6 @@ struct ConversationActions: View {
     let fleet: FleetStore
     let conv: ConversationSummary
     let bot: BotSummary?
-    let detached: Bool
     @ViewState private var panel: ConversationPanel? = nil
     @ViewState private var worktree = false
     @ViewState private var renaming = false
@@ -64,9 +63,6 @@ struct ConversationActions: View {
     }
 
     var body: some View {
-        if permissions.workspace {
-            ChatIcon("sidebar.right", "文件", size: 30, action: toggleFiles)
-        }
         SessionMenu {
             botActions
             commonActions
@@ -149,7 +145,7 @@ struct ConversationActions: View {
             Button("历史会话", systemImage: "clock.arrow.circlepath") { panel = .history }
             Divider()
         }
-        if permissions.workspace { Button("文件", systemImage: "sidebar.right") { toggleFiles() } }
+        if permissions.workspace { Button("文件", systemImage: "folder") { panel = .files } }
         if permissions.terminal { Button("打开终端", systemImage: "terminal") { panel = .terminal } }
         Button("定时发送", systemImage: "clock") {
             if fleet.stagedUploadsByConv[conv.id]?.isEmpty == false {
@@ -245,10 +241,6 @@ struct ConversationActions: View {
             catch { notice = error.localizedDescription }
         }
     }
-
-    private func toggleFiles() {
-        if detached { panel = .files } else { fleet.inspectorVisible.toggle() }
-    }
 }
 
 extension FleetStore {
@@ -267,7 +259,7 @@ private struct SessionFiles: View {
     var body: some View {
         VStack {
             HStack { Text(conv.title).lineLimit(1); Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }.padding()
-            WorkspaceInspectorView(fleet: fleet, windowConversation: conv)
+            WorkspaceInspectorView(fleet: fleet, conv: conv)
         }.frame(width: 420, height: 480)
     }
 }

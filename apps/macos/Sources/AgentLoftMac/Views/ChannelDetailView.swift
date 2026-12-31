@@ -5,8 +5,7 @@ struct ChannelDetailView: View {
     let serverProfileId: String
     let channel: ChannelSummary
     @Bindable var fleet: FleetStore
-    var showSidebarButton: Bool = false
-    var onToggleSidebar: (() -> Void)? = nil
+    var detached = true
 
     private var activeTopicId: String? {
         fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
@@ -38,7 +37,7 @@ struct ChannelDetailView: View {
 
         VStack(spacing: 0) {
             header
-            if onToggleSidebar != nil { SessionNotices(fleet: fleet) }
+            if !detached { SessionNotices(fleet: fleet) }
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 if hasMore {
@@ -71,7 +70,7 @@ struct ChannelDetailView: View {
     }
 
     private var header: some View {
-        SessionHeader(title: channel.displayTitle, collapsed: showSidebarButton, toggleSidebar: onToggleSidebar) {
+        SessionHeader(title: channel.displayTitle, detached: detached) {
             ChannelBadgeView(channel: channel, size: 22)
         } card: {
             ChannelInfoCard(fleet: fleet, server: serverProfileId, channel: channel)

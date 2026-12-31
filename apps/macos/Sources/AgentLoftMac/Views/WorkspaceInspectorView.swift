@@ -11,8 +11,7 @@ enum InspectorTab: String, CaseIterable {
 
 struct WorkspaceInspectorView: View {
     @Bindable var fleet: FleetStore
-    var windowConversation: ConversationSummary? = nil
-    private var inspectedConversation: ConversationSummary? { windowConversation ?? fleet.activeConversation }
+    let conv: ConversationSummary
     @ViewState private var selectedTab: InspectorTab = .files
     @ViewState private var currentDir: String = ""
     @ViewState private var treeEntries: [WorkspaceEntry] = []
@@ -71,7 +70,7 @@ struct WorkspaceInspectorView: View {
                 networkPane
             }
         }
-        .task(id: "\(inspectedConversation?.id ?? "")-\(selectedTab.rawValue)") {
+        .task(id: selectedTab) {
             currentDir = ""
             treeEntries = []
             gitStatus = nil
@@ -98,7 +97,7 @@ struct WorkspaceInspectorView: View {
             Button("取消", role: .cancel) {}
             Button("创建") {
                 let name = newEntryName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, let conv = inspectedConversation else { return }
+                guard !name.isEmpty else { return }
                 Task {
                     do {
                         try await fleet.createWorkspaceEntry(conv: conv, dir: currentDir, name: name, type: newEntryType)
@@ -117,7 +116,7 @@ struct WorkspaceInspectorView: View {
             Button("取消", role: .cancel) { renamingPath = nil }
             Button("确定") {
                 let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, let path = renamingPath, let conv = inspectedConversation else { return }
+                guard !name.isEmpty, let path = renamingPath else { return }
                 renamingPath = nil
                 Task {
                     do {
@@ -139,100 +138,157 @@ struct WorkspaceInspectorView: View {
         }
     }
 
-    @ViewBuilder
     private var filesPane: some View {
-        if let conv = inspectedConversation {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    if !currentDir.isEmpty {
-                        Button {
-                            currentDir = (currentDir as NSString).deletingLastPathComponent
-                            Task { await loadTree(conv: conv) }
-                        } label: {
-                            Image(systemName: "chevron.left")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    Text(currentDir.isEmpty ? (conv.cwd ?? "/") : currentDir)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                    Spacer()
-                    Menu {
-                        Button("新建文件…") {
-                            newEntryType = "file"
-                            newEntryName = ""
-                            showNewEntrySheet = true
-                        }
-                        Button("新建文件夹…") {
-                            newEntryType = "dir"
-                            newEntryName = ""
-                            showNewEntrySheet = true
-                        }
-                    } label: {
-                        Image(systemName: "plus").font(.caption)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .frame(width: 20)
-                    .help("在当前目录新建文件或文件夹")
-
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if !currentDir.isEmpty {
                     Button {
+                        currentDir = (currentDir as NSString).deletingLastPathComponent
                         Task { await loadTree(conv: conv) }
                     } label: {
-                        Image(systemName: "arrow.clockwise").font(.caption)
+                        Image(systemName: "chevron.left")
                     }
                     .buttonStyle(.borderless)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                Text(currentDir.isEmpty ? (conv.cwd ?? "/") : currentDir)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer()
+                Menu {
+                    Button("新建文件…") {
+                        newEntryType = "file"
+                        newEntryName = ""
+                        showNewEntrySheet = true
+                    }
+                    Button("新建文件夹…") {
+                        newEntryType = "dir"
+                        newEntryName = ""
+                        showNewEntrySheet = true
+                    }
+                } label: {
+                    Image(systemName: "plus").font(.caption)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 20)
+                .help("在当前目录新建文件或文件夹")
 
-                Divider()
+                Button {
+                    Task { await loadTree(conv: conv) }
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.caption)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
 
-                if loading && treeEntries.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List(treeEntries) { entry in
-                        let target = currentDir.isEmpty ? entry.name : "\(currentDir)/\(entry.name)"
-                        Button {
-                            if entry.isDirectory {
-                                currentDir = target
-                                Task { await loadTree(conv: conv) }
-                            } else {
-                                Task { await openFile(conv: conv, path: target) }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: entry.isDirectory ? "folder.fill" : (entry.name.lowercased().hasSuffix(".pdf") ? "doc.richtext" : "doc.text"))
-                                    .foregroundStyle(entry.isDirectory ? .blue : .secondary)
-                                    .font(.caption)
-                                Text(entry.name)
-                                    .font(.callout)
-                                    .foregroundStyle(entry.ignored == true ? .tertiary : .primary)
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
+            Divider()
+
+            if loading && treeEntries.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(treeEntries) { entry in
+                    let target = currentDir.isEmpty ? entry.name : "\(currentDir)/\(entry.name)"
+                    Button {
+                        if entry.isDirectory {
+                            currentDir = target
+                            Task { await loadTree(conv: conv) }
+                        } else {
+                            Task { await openFile(conv: conv, path: target) }
                         }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button("复制相对路径") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(target, forType: .string)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: entry.isDirectory ? "folder.fill" : (entry.name.lowercased().hasSuffix(".pdf") ? "doc.richtext" : "doc.text"))
+                                .foregroundStyle(entry.isDirectory ? .blue : .secondary)
+                                .font(.caption)
+                            Text(entry.name)
+                                .font(.callout)
+                                .foregroundStyle(entry.ignored == true ? .tertiary : .primary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("复制相对路径") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(target, forType: .string)
+                        }
+                        Button("重命名…") {
+                            renamingPath = target
+                            renameText = entry.name
+                        }
+                        Divider()
+                        Button("删除", role: .destructive) {
+                            Task {
+                                do {
+                                    try await fleet.deleteWorkspaceEntry(conv: conv, path: target)
+                                    await loadTree(conv: conv)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
                             }
-                            Button("重命名…") {
-                                renamingPath = target
-                                renameText = entry.name
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    private var gitPane: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if let branch = gitStatus?.branch, !branch.isEmpty {
+                    Label(branch, systemImage: "arrow.triangle.branch")
+                        .font(.caption.weight(.medium))
+                } else if let head = gitStatus?.head, !head.isEmpty {
+                    Label(head, systemImage: "number")
+                        .font(.caption.monospaced())
+                } else {
+                    Text("Git 状态").font(.caption).foregroundStyle(.secondary)
+                }
+                if let stats = gitStatus?.stats {
+                    Text("+\(stats.added) -\(stats.removed)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await loadGit(conv: conv) }
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.caption)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            if let status = gitStatus, !status.isGitRepo {
+                ContentUnavailableView("此目录不是 Git 仓库", systemImage: "folder.badge.questionmark")
+            } else {
+                let stagedFiles = gitStatus?.stagedFiles ?? []
+                let unstagedFiles = gitStatus?.unstagedFiles ?? []
+                if stagedFiles.isEmpty && unstagedFiles.isEmpty {
+                    ContentUnavailableView("工作区干净", systemImage: "checkmark.circle")
+                } else {
+                    List {
+                        if !stagedFiles.isEmpty {
+                            Section("已暂存 (\(stagedFiles.count))") {
+                                ForEach(stagedFiles) { file in
+                                    gitFileRow(conv: conv, file: file, staged: true)
+                                }
                             }
-                            Divider()
-                            Button("删除", role: .destructive) {
-                                Task {
-                                    do {
-                                        try await fleet.deleteWorkspaceEntry(conv: conv, path: target)
-                                        await loadTree(conv: conv)
-                                    } catch {
-                                        errorMessage = error.localizedDescription
-                                    }
+                        }
+                        if !unstagedFiles.isEmpty {
+                            Section("未暂存 (\(unstagedFiles.count))") {
+                                ForEach(unstagedFiles) { file in
+                                    gitFileRow(conv: conv, file: file, staged: false)
                                 }
                             }
                         }
@@ -240,73 +296,6 @@ struct WorkspaceInspectorView: View {
                     .listStyle(.inset)
                 }
             }
-        } else {
-            ContentUnavailableView("选择会话查看文件", systemImage: "folder")
-        }
-    }
-
-    @ViewBuilder
-    private var gitPane: some View {
-        if let conv = inspectedConversation {
-            VStack(spacing: 0) {
-                HStack {
-                    if let branch = gitStatus?.branch, !branch.isEmpty {
-                        Label(branch, systemImage: "arrow.triangle.branch")
-                            .font(.caption.weight(.medium))
-                    } else if let head = gitStatus?.head, !head.isEmpty {
-                        Label(head, systemImage: "number")
-                            .font(.caption.monospaced())
-                    } else {
-                        Text("Git 状态").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let stats = gitStatus?.stats {
-                        Text("+\(stats.added) -\(stats.removed)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        Task { await loadGit(conv: conv) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise").font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-
-                Divider()
-
-                if let status = gitStatus, !status.isGitRepo {
-                    ContentUnavailableView("此目录不是 Git 仓库", systemImage: "folder.badge.questionmark")
-                } else {
-                    let stagedFiles = gitStatus?.stagedFiles ?? []
-                    let unstagedFiles = gitStatus?.unstagedFiles ?? []
-                    if stagedFiles.isEmpty && unstagedFiles.isEmpty {
-                        ContentUnavailableView("工作区干净", systemImage: "checkmark.circle")
-                    } else {
-                        List {
-                            if !stagedFiles.isEmpty {
-                                Section("已暂存 (\(stagedFiles.count))") {
-                                    ForEach(stagedFiles) { file in
-                                        gitFileRow(conv: conv, file: file, staged: true)
-                                    }
-                                }
-                            }
-                            if !unstagedFiles.isEmpty {
-                                Section("未暂存 (\(unstagedFiles.count))") {
-                                    ForEach(unstagedFiles) { file in
-                                        gitFileRow(conv: conv, file: file, staged: false)
-                                    }
-                                }
-                            }
-                        }
-                        .listStyle(.inset)
-                    }
-                }
-            }
-        } else {
-            ContentUnavailableView("选择会话查看 Git", systemImage: "arrow.triangle.branch")
         }
     }
 
@@ -410,84 +399,79 @@ struct WorkspaceInspectorView: View {
         }
     }
 
-    @ViewBuilder
     private var searchPane: some View {
-        if let conv = inspectedConversation {
-            VStack(spacing: 0) {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        TextField("搜索仓库代码或文件名…", text: $searchQuery)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { Task { await runRepoSearch(conv: conv) } }
-                        Button {
-                            Task { await runRepoSearch(conv: conv) }
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
-                        .disabled(searching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField("搜索仓库代码或文件名…", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { Task { await runRepoSearch(conv: conv) } }
+                    Button {
+                        Task { await runRepoSearch(conv: conv) }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
                     }
-                    Picker("", selection: $searchMode) {
-                        Text("代码内容").tag("content")
-                        Text("文件路径").tag("path")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
+                    .disabled(searching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .padding(8)
+                Picker("", selection: $searchMode) {
+                    Text("代码内容").tag("content")
+                    Text("文件路径").tag("path")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+            .padding(8)
 
-                Divider()
+            Divider()
 
-                if searching {
-                    ProgressView("正在检索仓库…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if searchHits.isEmpty {
-                    ContentUnavailableView(
-                        searchQuery.isEmpty ? "工作区全文搜索" : "未找到匹配项",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text(searchQuery.isEmpty ? "输入关键字按回车搜索 Git 仓库内容或路径" : "尝试更换关键字或切换路径模式")
-                    )
+            if searching {
+                ProgressView("正在检索仓库…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    if searchTruncated {
-                        Text("结果超过 100 条，仅展示前 100 条")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 4)
-                    }
-                    List(searchHits) { hit in
-                        Button {
-                            Task { await openFile(conv: conv, path: hit.path) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 4) {
-                                    Text(hit.path)
-                                        .font(.caption.monospaced().weight(.medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if let line = hit.line {
-                                        Text(":\(line)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                if let match = hit.match, !match.isEmpty {
-                                    (Text(hit.before ?? "").foregroundColor(.secondary)
-                                     + Text(match).foregroundColor(.accentColor).bold()
-                                     + Text(hit.after ?? "").foregroundColor(.secondary))
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .lineLimit(2)
+            } else if searchHits.isEmpty {
+                ContentUnavailableView(
+                    searchQuery.isEmpty ? "工作区全文搜索" : "未找到匹配项",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text(searchQuery.isEmpty ? "输入关键字按回车搜索 Git 仓库内容或路径" : "尝试更换关键字或切换路径模式")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                if searchTruncated {
+                    Text("结果超过 100 条，仅展示前 100 条")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                }
+                List(searchHits) { hit in
+                    Button {
+                        Task { await openFile(conv: conv, path: hit.path) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text(hit.path)
+                                    .font(.caption.monospaced().weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if let line = hit.line {
+                                    Text(":\(line)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            .contentShape(Rectangle())
+                            if let match = hit.match, !match.isEmpty {
+                                (Text(hit.before ?? "").foregroundColor(.secondary)
+                                 + Text(match).foregroundColor(.accentColor).bold()
+                                 + Text(hit.after ?? "").foregroundColor(.secondary))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(2)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                     }
-                    .listStyle(.inset)
+                    .buttonStyle(.plain)
                 }
+                .listStyle(.inset)
             }
-        } else {
-            ContentUnavailableView("选择会话进行搜索", systemImage: "magnifyingglass")
         }
     }
 
@@ -508,7 +492,6 @@ struct WorkspaceInspectorView: View {
     }
 
     private func refreshActivePane() async {
-        guard let conv = inspectedConversation else { return }
         switch selectedTab {
         case .files: await loadTree(conv: conv)
         case .search: break

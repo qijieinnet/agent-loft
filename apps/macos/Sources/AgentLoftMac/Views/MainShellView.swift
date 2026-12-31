@@ -5,7 +5,6 @@ import UniformTypeIdentifiers
 
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
-    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
     @ViewState private var remoteServerId: String? = nil
     @ViewState private var showTerminalSheet = false
     @ViewState private var showDesktopSheet = false
@@ -13,7 +12,7 @@ struct MainShellView: View {
     @ViewState private var showTasksMemorySheet = false
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             WebFaithfulSidebarView(
                 fleet: fleet,
                 onOpenMemos: { showMemosSheet = true },
@@ -21,6 +20,7 @@ struct MainShellView: View {
                 onOpenTerminal: { remoteServerId = $0; showTerminalSheet = true },
                 onOpenDesktop: { remoteServerId = $0; showDesktopSheet = true }
             )
+            .toolbar(removing: .sidebarToggle)
             .navigationSplitViewColumnWidth(min: 236, ideal: 272, max: 420)
         } detail: {
             VStack(spacing: 0) {
@@ -29,15 +29,13 @@ struct MainShellView: View {
                         serverProfileId: activeChannel.serverProfileId,
                         channel: activeChannel.channel,
                         fleet: fleet,
-                        showSidebarButton: columnVisibility == .detailOnly,
-                        onToggleSidebar: toggleSidebar
+                        detached: false
                     )
                 } else if let conv = fleet.activeConversation {
                     ConversationDetailView(
                         fleet: fleet,
                         conversation: conv,
-                        showSidebarButton: columnVisibility == .detailOnly,
-                        onToggleSidebar: toggleSidebar
+                        detached: false
                     )
                 } else {
                     SessionNotices(fleet: fleet)
@@ -46,10 +44,6 @@ struct MainShellView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .overlay { ApprovalTray(fleet: fleet) }
-            .inspector(isPresented: $fleet.inspectorVisible) {
-                WorkspaceInspectorView(fleet: fleet)
-                    .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
-            }
         }
         .loftScrollbars()
         .toolbar(.hidden, for: .windowToolbar)
@@ -154,10 +148,6 @@ struct MainShellView: View {
         fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
     }
 
-    private func toggleSidebar() {
-        withAnimation { columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly }
-    }
-
 }
 
 struct SessionNotices: View {
@@ -195,8 +185,7 @@ struct SessionNotices: View {
 struct ConversationDetailView: View {
     @Bindable var fleet: FleetStore
     let conversation: ConversationSummary
-    var showSidebarButton: Bool = false
-    var onToggleSidebar: (() -> Void)? = nil
+    var detached = true
     private var botSummary: BotSummary? {
         guard let botId = conversation.botId else { return nil }
         return fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })
@@ -220,7 +209,7 @@ struct ConversationDetailView: View {
 
         VStack(spacing: 0) {
             header
-            if onToggleSidebar != nil { SessionNotices(fleet: fleet) }
+            if !detached { SessionNotices(fleet: fleet) }
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 ForEach(messages) { message in
@@ -253,14 +242,14 @@ struct ConversationDetailView: View {
 
     private var header: some View {
         let title = conversation.botRole == "thread" ? (botSummary?.name ?? conversation.title) : conversation.title
-        return SessionHeader(title: title, collapsed: showSidebarButton, toggleSidebar: onToggleSidebar) {
+        return SessionHeader(title: title, detached: detached) {
             SessionIcon(fleet: fleet, conv: conversation, bot: botSummary, size: 22)
         } card: {
             ConversationInfoCard(fleet: fleet, conv: conversation, bot: botSummary)
         } tabs: {
             EmptyView()
         } actions: {
-            ConversationActions(fleet: fleet, conv: conversation, bot: botSummary, detached: onToggleSidebar == nil)
+            ConversationActions(fleet: fleet, conv: conversation, bot: botSummary)
         }
     }
 }
