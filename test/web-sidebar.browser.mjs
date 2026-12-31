@@ -2018,7 +2018,7 @@ test("Bot 与群组设置多行表单：超长内容打开即按文字高度展�
   assert.ok(soulGrownH > soulInitial.h + 40, `Bot 人设输入后继续增高：${soulGrownH} > ${soulInitial.h + 40}`);
 });
 
-test("Bot 上下文滚存提示与临时放行条挂载在输入框外上方并支持状态更新与开启新话题", async (t) => {
+test("Bot 上下文滚存提示挂载在输入框外上方，临时放行条不再常驻显示", async (t) => {
   const bot = { id: "b_roll", name: "小D", agent: "codex", members: [], defaultConvKey: "web:roll", mainConvKey: "web:roll" };
   const conv = {
     key: "web:roll",
@@ -2037,8 +2037,7 @@ test("Bot 上下文滚存提示与临时放行条挂载在输入框外上方并�
   const banner = page.locator(".composer-box > .bot-rollover-banner");
   await banner.waitFor();
   assert.equal(await page.locator(".composer .bot-rollover-banner").count(), 0);
-  assert.equal(await page.locator(".composer-box > .session-allows-bar").count(), 1);
-  assert.equal(await page.locator(".composer .session-allows-bar").count(), 0);
+  assert.equal(await page.locator(".session-allows-bar").count(), 0);
   assert.equal(await banner.locator(".bot-rollover-pct").textContent(), "上下文已用 89%");
   assert.equal(await banner.evaluate((el) => el.classList.contains("is-danger")), false);
 
@@ -2474,21 +2473,11 @@ for (const mobile of [false, true]) for (const colorScheme of ["light", "dark"])
       detail: "打开项目文档", allowToolSession: true, scopedToolTask: true,
     }}];
     await page.route("**/api/channels**", route => {
-      const req = route.request();
-      const { pathname, searchParams } = new URL(req.url());
-      if (pathname.endsWith("/session-allows") && req.method() === "DELETE") {
-        assert.equal(searchParams.get("toolKey"), "device:desktop");
-        assert.equal(searchParams.get("botId"), "b1");
-        assert.equal(searchParams.get("topicId"), "main");
-        sessionAllows = [];
-        return route.fulfill({ json: { ok: true } });
-      }
       return route.fulfill({ json: { channel, channels: [channel], messages: [], pending, sessionAllows } });
     });
     await page.evaluate(async () => (await import("/views/channels.js")).openChannel("ch_qa"));
-    const revoke = page.getByRole("button", { name: "收回 研发 · 桌面控制" });
-    await revoke.waitFor();
     await page.getByRole("button", { name: "本会话允许「浏览器控制」" }).waitFor();
+    assert.equal(await page.locator(".ch-session-allows").count(), 0);
     const check = async name => {
       const buttons = page.locator(".ix-card .ix-buttons button");
       const label = name === "session" ? "本会话允许「浏览器控制」" : "本次任务允许「浏览器控制」";
@@ -2498,16 +2487,13 @@ for (const mobile of [false, true]) for (const colorScheme of ["light", "dark"])
       )), ["primary", "default", "danger"]);
       assert.equal(await buttons.first().evaluate(b => getComputedStyle(b).backgroundColor),
         colorScheme === "light" ? "rgb(13, 13, 13)" : "rgb(236, 236, 236)");
-      const overflow = await page.locator(".ch-session-allows button,.ix-card button").evaluateAll(btns =>
+      const overflow = await page.locator(".ix-card button").evaluateAll(btns =>
         btns.filter(b => b.getBoundingClientRect().left < 0 || b.getBoundingClientRect().right > innerWidth ||
           b.scrollWidth > b.clientWidth + 1).map(b => b.textContent));
       assert.deepEqual(overflow, []);
       if (process.env.LOFT_QA_SHOTS) await page.screenshot({ path: process.env.LOFT_QA_SHOTS + "/" + name + "-" + (mobile ? 390 : 1280) + "-" + colorScheme + ".png" });
     };
     await check("session");
-    await revoke.click();
-    await revoke.waitFor({ state: "hidden" });
-    assert.equal(sessionAllows.length, 0);
     await page.evaluate(async ix => {
       const { onChannelWsEvent } = await import("/views/channels.js");
       onChannelWsEvent({ t: "ch-ix", interaction: ix, channelId: "ch_qa" });

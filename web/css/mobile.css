@@ -178,12 +178,8 @@
     font-size: 13px;
   }
 
-  .bot-rollover-banner,
-  .session-allows-bar {
-    margin: 0 10px 8px;
-  }
-
   .bot-rollover-banner {
+    margin: 0 10px 8px;
     padding: 9px 10px 9px 12px;
     gap: 8px;
   }

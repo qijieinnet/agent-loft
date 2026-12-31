@@ -40,67 +40,6 @@ function insertAboveComposer(el) {
   anchor?.before(el);
 }
 
-/** 在输入框上方显示「本会话已临时放行的同类操作」徽章条，支持一键收回 */
-function syncSessionAllowsBar(conv) {
-  const existing = document.querySelector(".session-allows-bar");
-  const allows = !S.view && conv?.sessionAllows?.length ? conv.sessionAllows : null;
-  if (!allows || !ui.composer) {
-    existing?.remove();
-    return;
-  }
-  const bar = h(
-    "div",
-    { class: "session-allows-bar", role: "status" },
-    h("span", {}, "本会话已放行："),
-    ...allows.map((a) =>
-      h(
-        "span",
-        { class: "session-allow-chip", title: `由 ${a.by} 放行，点击 × 立即收回` },
-        a.label || a.toolKey,
-        h(
-          "button",
-          {
-            type: "button",
-            "aria-label": `收回 ${a.label || a.toolKey}`,
-            onclick: async () => {
-              try {
-                await api(`/api/conversations/${encodeURIComponent(conv.key)}/session-allows?toolKey=${encodeURIComponent(a.toolKey)}`, { method: "DELETE" });
-                toast(`已收回「${a.label || a.toolKey}」的本会话放行`);
-              } catch (err) {
-                toast(err.message);
-              }
-            },
-          },
-          "×",
-        ),
-      ),
-    ),
-    allows.length > 1
-      ? h(
-          "button",
-          {
-            type: "button",
-            class: "btn ghost small",
-            onclick: async () => {
-              try {
-                await api(`/api/conversations/${encodeURIComponent(conv.key)}/session-allows`, { method: "DELETE" });
-                toast("已收回本会话全部临时放行");
-              } catch (err) {
-                toast(err.message);
-              }
-            },
-          },
-          "全部收回",
-        )
-      : null,
-  );
-  if (existing && existing.parentElement === ui.composer.parentElement) existing.replaceWith(bar);
-  else {
-    existing?.remove();
-    insertAboveComposer(bar);
-  }
-}
-
 const ROLLOVER_RING_R = 7;
 const ROLLOVER_RING_LEN = 2 * Math.PI * ROLLOVER_RING_R;
 
@@ -113,7 +52,6 @@ function rolloverRingHtml(pct) {
 
 /** 上下文占用 >= 80% 时，在 Bot 对话输入框上方弹出不打扰的一键滚存提示 */
 export function syncBotRolloverHint(conv) {
-  syncSessionAllowsBar(conv);
   const existing = document.querySelector(".bot-rollover-banner");
   const eligible =
     conv &&
