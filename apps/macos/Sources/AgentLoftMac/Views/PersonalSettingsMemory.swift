@@ -80,7 +80,9 @@ struct PersonalMemory: View {
             if memory != .null {
                 Section {
                     HStack {
-                        Picker("记忆范围", selection: Binding(get: { scope }, set: switchScope)) {
+                        Picker("记忆范围", selection: Binding(get: { scope }, set: { next in
+                            action.run { try await loadScope(next, preserve: false) }
+                        })) {
                             ForEach(scopes) { Text($0.name).tag($0) }
                         }
                         if scope.kind == .user { Button(syncLabel) { openPage("memory-sync") } }
@@ -185,9 +187,6 @@ struct PersonalMemory: View {
         sync = (try? await api.settings(["account", "memory", "sync"])) ?? .null
     }
 
-    private func switchScope(_ next: PersonalMemoryScope) {
-        action.run { try await loadScope(next, preserve: false) }
-    }
     private func reload() async throws { try await loadScope(scope, preserve: true) }
     private func loadScope(_ next: PersonalMemoryScope, preserve: Bool) async throws {
         let data = try await context.api.settings(next.root)

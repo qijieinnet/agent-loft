@@ -17,6 +17,9 @@ permissions:
 jobs:
   build-macos-native:
     runs-on: macos-15
+    env:
+      # The runner's default Swift 6.1.2 crashes during IR generation for SwiftUI bindings.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
