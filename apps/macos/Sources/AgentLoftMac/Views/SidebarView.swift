@@ -239,6 +239,7 @@ struct WebFaithfulSidebarView: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
+            .loftScrollbars()
             SidebarUsageStrip(fleet: fleet)
         }
         .foregroundStyle(SidebarPalette.text)

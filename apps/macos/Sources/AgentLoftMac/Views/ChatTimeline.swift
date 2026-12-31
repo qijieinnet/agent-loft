@@ -26,7 +26,7 @@ struct ChatIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: size > 26 ? 16 : 13))
+                .font(.system(size: size > 26 ? 15 : 13))
                 .frame(width: size, height: size)
                 .background(hovered ? SidebarPalette.hover : .clear, in: Circle())
                 .contentShape(Circle())
@@ -58,7 +58,7 @@ struct ChatTimeline<Content: View>: View {
             let visibleHeight = viewport.size.height
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
                         content()
                         Color.clear.frame(height: 32).id(coordinateSpace)
                     }
@@ -71,6 +71,7 @@ struct ChatTimeline<Content: View>: View {
                         following = distance < 84
                     }
                 }
+                .loftScrollbars()
                 .coordinateSpace(name: coordinateSpace)
                 .overlay(alignment: .bottom) {
                     LinearGradient(colors: [.clear, ChatColor.background], startPoint: .top, endPoint: .bottom)
@@ -121,9 +122,45 @@ struct ChatDrop: ViewModifier {
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
-                fleet.stageFileURLs(files, server: target.server, bucket: target.bucket)
+                fleet.stageFileURLs(files, server: target.server, bucket: key)
                 return true
             } isTargeted: { dropping = $0 }
+    }
+
+    private var key: String { target.bucket }
+}
+
+/// Web-faithful formatting helpers for reply bottom bars (`reply-actions.js`).
+enum ChatReplyFormat {
+    private static let silentMark = "[[静默]]"
+
+    static func splitSilent(_ raw: String) -> (isSilent: Bool, body: String) {
+        let trimmed = raw.drop(while: \.isWhitespace)
+        guard trimmed.hasPrefix(silentMark) else { return (false, raw) }
+        let rest = String(trimmed.dropFirst(silentMark.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (true, rest)
+    }
+
+    static func clockTime(_ tsMs: Int64) -> String? {
+        guard tsMs > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        if cal.isDateInToday(date) {
+            fmt.dateFormat = "HH:mm"
+        } else if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            fmt.dateFormat = "M/d HH:mm"
+        } else {
+            fmt.dateFormat = "yyyy/M/d HH:mm"
+        }
+        return fmt.string(from: date)
+    }
+
+    static func tidyFooter(_ footer: String?) -> String? {
+        guard let footer else { return nil }
+        let cleaned = footer.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 }
 
@@ -132,56 +169,209 @@ struct ChatRow: View {
     let fleet: FleetStore
     let message: ChatMessage?
     let group: ChannelMessage?
+    var isLatestAssistant: Bool = false
+    var liveStatus: String? = nil
     @ViewState private var hovered = false
     @ViewState private var confirmDelete = false
     @ViewState private var copied = false
+    @ViewState private var silentExpanded = false
 
     private var isUser: Bool { group?.authorKind == "user" || message?.role == .user }
-    private var streaming: Bool { group?.isStreaming == true || message?.isStreaming == true }
-    private var text: String { group?.text ?? message?.text ?? "" }
+    private var working: Bool {
+        group?.status == "streaming" || group?.status == "waiting" || group?.isStreaming == true || message?.isStreaming == true
+    }
+    private var rawText: String { group?.text ?? message?.text ?? "" }
     private var steps: [String] { group?.steps.map(\.text) ?? message?.steps ?? [] }
     private var attachments: [AttachmentInfo] { group?.attachments ?? message?.attachments ?? [] }
+    private var timestampMs: Int64 { group?.createdAt ?? message?.ts ?? 0 }
     private var origin: String? {
         guard let group, target.channel?.isShared == true || fleet.currentUserByServer[target.server]?.id != group.authorId
         else { return nil }
         return group.authorName
     }
 
+    private var formattedModel: String? {
+        let rawModel = group?.model ?? message?.model
+        let botAgent: String? = {
+            if let group, let bot = target.channel?.bots?.first(where: { $0.botId == group.authorId }) {
+                return bot.agent
+            }
+            return target.conversation?.agent
+        }()
+        guard let agent = botAgent, (rawModel != nil && !rawModel!.isEmpty) else { return nil }
+        let catalog = fleet.agentCatalogsByServer[target.server]?.first { $0.id == agent }
+        return ChatModelFormatter.displayModelName(
+            agent: agent,
+            id: rawModel,
+            models: catalog?.models ?? [],
+            defaultModel: catalog?.defaults?.model
+        )
+    }
+
     var body: some View {
         if group?.authorKind == "system" || message?.role == .system {
-            Text(text).font(.system(size: 13)).foregroundStyle(group?.status == "error" ? Color.red : SidebarPalette.soft)
-                .textSelection(.enabled).frame(maxWidth: .infinity).padding(.vertical, 10)
+            Text(rawText)
+                .font(.system(size: 13))
+                .foregroundStyle(group?.status == "error" ? Color.red : SidebarPalette.soft)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 12))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        } else if isUser {
+            userBody
         } else {
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                if !isUser, let group { authorHeader(group) }
-                if let quote = group?.quoteText, !quote.isEmpty {
-                    Text(quote).font(.system(size: 13)).foregroundStyle(SidebarPalette.soft)
-                        .lineLimit(2).padding(.leading, 9)
-                        .overlay(alignment: .leading) { Rectangle().fill(SidebarPalette.faint).frame(width: 2) }
-                }
-                if isUser {
-                    if !attachments.isEmpty { attachmentList }
-                    if !text.isEmpty { UserBubble(text: text, origin: origin) }
-                    else if let origin { Text(origin).font(.caption).foregroundStyle(SidebarPalette.faint) }
-                } else {
-                    if !steps.isEmpty { CollapsibleStepsView(steps: steps, streaming: streaming) }
-                    if !text.isEmpty { MarkdownBlocksView(text: text, onToAssistant: submitForm) }
-                    else if streaming || group?.status == "waiting" { ProgressView().controlSize(.small) }
-                    if !attachments.isEmpty { attachmentList }
-                }
-                if group?.status == "queued" { Label("排队中", systemImage: "clock").font(.caption).foregroundStyle(.secondary) }
-                footer
+            assistantBody
+        }
+    }
+
+    // MARK: - User Message (matches Web `.msg-user-group` + `.user-actions`)
+
+    private var userBody: some View {
+        let isQueued = group?.status == "queued"
+        return VStack(alignment: .trailing, spacing: 4) {
+            if let quote = group?.quoteText, !quote.isEmpty {
+                Text(quote)
+                    .font(.system(size: 13))
+                    .foregroundStyle(SidebarPalette.soft)
+                    .lineLimit(2)
+                    .padding(.leading, 9)
+                    .overlay(alignment: .leading) { Rectangle().fill(SidebarPalette.faint).frame(width: 2) }
             }
-            .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-            .contentShape(Rectangle())
-            .onHover { hovered = $0 }
-            .confirmationDialog("删除这条消息？", isPresented: $confirmDelete) {
-                Button("删除消息", role: .destructive) {
-                    if let group, let channel = target.channel {
-                        Task { await fleet.deleteChannelMessage(serverProfileId: target.server, channelId: channel.id,
-                                                                messageId: group.id, topicId: target.topic) }
+            if !attachments.isEmpty { attachmentList }
+            if !rawText.isEmpty {
+                UserBubble(text: rawText, origin: origin)
+            } else if let origin {
+                Text(origin).font(.caption).foregroundStyle(SidebarPalette.faint)
+            }
+            if isQueued {
+                Label("排队中", systemImage: "clock")
+                    .font(.system(size: 12))
+                    .foregroundStyle(SidebarPalette.faint)
+                    .frame(height: 28)
+            } else {
+                userActionsBar
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+    }
+
+    private var userActionsBar: some View {
+        let visible = hovered || copied
+        return HStack(spacing: 4) {
+            if group != nil {
+                ChatIcon("arrowshape.turn.up.left", "引用回复", size: 28) {
+                    if let group { fleet.quoteByChannelBucket[target.bucket] = group }
+                }
+            }
+            if !rawText.isEmpty {
+                ChatIcon(copied ? "checkmark" : "doc.on.doc", "复制", size: 28) {
+                    copyToPasteboard(rawText)
+                }
+            }
+            if let conv = target.conversation, let message {
+                ChatIcon("square.and.pencil", "编辑并回退", size: 28) {
+                    Task { await fleet.rewindMessage(conv: conv, message: message) }
+                }
+            }
+        }
+        .foregroundStyle(SidebarPalette.soft)
+        .frame(height: 28)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .animation(.easeOut(duration: 0.15), value: visible)
+    }
+
+    // MARK: - Assistant / Bot Message (matches Web `.msg-ai` + `patchChannelAi` + `renderReplyActions`)
+
+    private var assistantBody: some View {
+        let (isSilent, bodyText) = ChatReplyFormat.splitSilent(rawText)
+        return VStack(alignment: .leading, spacing: 6) {
+            if let group { authorHeader(group) }
+            if let quote = group?.quoteText, !quote.isEmpty {
+                Text(quote)
+                    .font(.system(size: 13))
+                    .foregroundStyle(SidebarPalette.soft)
+                    .lineLimit(2)
+                    .padding(.leading, 9)
+                    .overlay(alignment: .leading) { Rectangle().fill(SidebarPalette.faint).frame(width: 2) }
+            }
+            if !steps.isEmpty {
+                CollapsibleStepsView(steps: steps, streaming: working)
+            }
+            if isSilent {
+                silentReplyBlock(bodyText)
+            } else if !bodyText.isEmpty {
+                MarkdownBlocksView(text: bodyText, onToAssistant: submitForm)
+            }
+            if !attachments.isEmpty { attachmentList }
+            if working {
+                LoftThinkingView(
+                    hasContent: !bodyText.isEmpty || !steps.isEmpty,
+                    startAt: timestampMs,
+                    hint: liveStatus ?? "思考中…"
+                )
+            }
+            if group?.status == "error" {
+                Text(bodyText.isEmpty ? "执行失败，未能生成回复" : "本轮执行出错")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Color.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.red.opacity(0.65)))
+            }
+            if group?.status == "cancelled" {
+                Text("已停止")
+                    .font(.system(size: 12))
+                    .foregroundStyle(SidebarPalette.faint)
+            }
+            if !working {
+                assistantActionsBar(bodyText: bodyText)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .confirmationDialog("删除这条消息？", isPresented: $confirmDelete) {
+            Button("删除消息", role: .destructive) {
+                if let group, let channel = target.channel {
+                    Task {
+                        await fleet.deleteChannelMessage(
+                            serverProfileId: target.server,
+                            channelId: channel.id,
+                            messageId: group.id,
+                            topicId: target.topic
+                        )
                     }
                 }
+            }
+        }
+    }
+
+    private func silentReplyBlock(_ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { silentExpanded.toggle() }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("🔕 定时任务：这次无需提醒")
+                        .font(.system(size: 13))
+                        .foregroundStyle(SidebarPalette.soft)
+                    if !body.isEmpty {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(SidebarPalette.faint)
+                            .rotationEffect(.degrees(silentExpanded ? 90 : 0))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(body.isEmpty)
+            if silentExpanded && !body.isEmpty {
+                MarkdownBlocksView(text: body, onToAssistant: submitForm)
             }
         }
     }
@@ -190,61 +380,113 @@ struct ChatRow: View {
         ChatAttachments(server: target.server, items: attachments, alignRight: isUser, fleet: fleet)
     }
 
+    /// Web-faithful group reply header: avatar + author name (+ optional task pill), no raw model id or spinner.
     private func authorHeader(_ msg: ChannelMessage) -> some View {
         HStack(spacing: 6) {
             if let bot = target.channel?.bots?.first(where: { $0.botId == msg.authorId }) {
                 MemberAvatar(member: bot)
             } else {
-                Text(String(msg.authorName.prefix(1))).font(.caption).frame(width: 20, height: 20)
+                Text(msg.authorKind == "task" ? "⏰" : String(msg.authorName.prefix(1)))
+                    .font(.caption)
+                    .frame(width: 20, height: 20)
                     .background(SidebarPalette.hover, in: Circle())
             }
-            Text(msg.authorName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            if let model = msg.model {
-                Text(model).font(.system(size: 12)).foregroundStyle(SidebarPalette.faint).lineLimit(1)
-            }
-            if streaming { ProgressView().controlSize(.mini) }
-        }.padding(.bottom, 1)
-    }
-
-    private var footer: some View {
-        HStack(spacing: 2) {
-            if let info = group?.footer ?? message?.footer, !info.isEmpty {
-                Text(info).font(.system(size: 12)).lineLimit(1).help(info).padding(.trailing, 4)
-            }
-            HStack(spacing: 1) {
-                if !text.isEmpty {
-                    ChatIcon(copied ? "checkmark" : "doc.on.doc", "复制", size: 24) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        copied = true
-                        Task { try? await Task.sleep(for: .seconds(1.2)); copied = false }
-                    }
-                }
-                ChatIcon("arrowshape.turn.up.left", "引用", size: 24) {
-                    if let group { fleet.quoteByChannelBucket[target.bucket] = group }
-                    if let message { fleet.quoteByConv[target.bucket] = message }
-                }
-                ChatIcon("bolt", "快速提问", size: 24) { fleet.openQuickAsk(withSeed: text) }
-                if isUser, let conv = target.conversation, let message {
-                    ChatIcon("arrow.uturn.backward", "回退并重新编辑", size: 24) {
-                        Task { await fleet.rewindMessage(conv: conv, message: message) }
-                    }
-                }
-                if group != nil {
-                    ChatIcon("trash", "删除消息", size: 24) { confirmDelete = true }
-                }
-            }
-            .fixedSize().opacity(hovered || copied ? 1 : 0).allowsHitTesting(hovered)
-            if hovered {
-                let ts = group?.createdAt ?? message?.ts ?? 0
-                if ts > 0 {
-                    Text(Date(timeIntervalSince1970: Double(ts) / 1000), style: .time)
-                        .font(.system(size: 11)).monospacedDigit()
-                }
+            Text(msg.authorName)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+            if msg.authorKind == "task" {
+                Text("定时任务")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SidebarPalette.soft)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(ChatColor.soft, in: Capsule())
             }
         }
-        .foregroundStyle(SidebarPalette.faint)
-        .frame(height: 24)
+        .padding(.bottom, 1)
+    }
+
+    /// Web-faithful bottom bar matching `web/views/reply-actions.js`:
+    /// [Copy] [More···] [HH:mm  footer] [Formatted Model Name]
+    private func assistantActionsBar(bodyText: String) -> some View {
+        let noteParts = [ChatReplyFormat.clockTime(timestampMs), ChatReplyFormat.tidyFooter(group?.footer ?? message?.footer)].compactMap { $0 }
+        let note = noteParts.joined(separator: "　")
+        let model = formattedModel
+        let hasMore = group != nil || target.conversation != nil
+        let visible = isLatestAssistant || hovered || copied
+        return HStack(spacing: 4) {
+            if !bodyText.isEmpty {
+                ChatIcon(copied ? "checkmark" : "doc.on.doc", "复制", size: 28) {
+                    copyToPasteboard(bodyText)
+                }
+            }
+            if hasMore {
+                Menu {
+                    Button {
+                        if let group { fleet.quoteByChannelBucket[target.bucket] = group }
+                        if let message { fleet.quoteByConv[target.bucket] = message }
+                    } label: {
+                        Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                    }
+                    if let conv = target.conversation {
+                        Button {
+                            Task { await fleet.forkConversation(conv) }
+                        } label: {
+                            Label("分叉成新对话", systemImage: "tuningfork")
+                        }
+                    }
+                    if group != nil {
+                        Divider()
+                        Button(role: .destructive) {
+                            confirmDelete = true
+                        } label: {
+                            Label("删除消息", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("更多")
+            }
+            if !note.isEmpty {
+                Text(note)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SidebarPalette.faint)
+                    .lineLimit(1)
+                    .padding(.leading, 4)
+            }
+            if let model, !model.isEmpty {
+                Text(model)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SidebarPalette.faint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 8)
+                    .help(model)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(SidebarPalette.soft)
+        .frame(height: 28)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .animation(.easeOut(duration: 0.15), value: visible)
+    }
+
+    private func copyToPasteboard(_ content: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(content, forType: .string)
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            copied = false
+        }
     }
 
     private func submitForm(_ prompt: String, _ payload: [String: String]) {

@@ -313,38 +313,191 @@ private struct CodeBlockCard: View {
     }
 }
 
+/// Smooth left-to-right sweep matching Web `.shimmer` for live steps & thinking states.
+struct ShimmerText: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion {
+            Text(text).foregroundStyle(SidebarPalette.soft)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let period = 1.8
+                let progress = (context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period)) / period
+                let center = CGFloat(progress * 1.8 - 0.4)
+                Text(text)
+                    .foregroundStyle(SidebarPalette.faint)
+                    .overlay {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: max(0, center - 0.28)),
+                                .init(color: SidebarPalette.text, location: min(1, max(0, center))),
+                                .init(color: .clear, location: min(1, center + 0.28)),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .mask(Text(text))
+                    }
+            }
+        }
+    }
+}
+
+/// Official spinning 3-arm rotor ("汇合") + shimmer hint + live elapsed timer matching Web `syncThinkingView`.
+struct LoftThinkingView: View {
+    let hasContent: Bool
+    let startAt: Int64
+    var hint: String = "思考中…"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: reduceMotion ? 1.0 : 1.0 / 30.0)) { context in
+            let now = context.date.timeIntervalSinceReferenceDate
+            let cycle = 1.8
+            let phase = reduceMotion ? 0 : (now.truncatingRemainder(dividingBy: cycle)) / cycle
+            let rotation = phase * 360
+            HStack(spacing: 8) {
+                Canvas { graphics, size in
+                    graphics.withCGContext { cg in
+                        let scale = (min(size.width, size.height) * 0.92) / AgentLoftLogoGeometry.visualWidth
+                        let armPath = CGPath(
+                            roundedRect: AgentLoftLogoGeometry.armRect,
+                            cornerWidth: AgentLoftLogoGeometry.armCornerRadius,
+                            cornerHeight: AgentLoftLogoGeometry.armCornerRadius,
+                            transform: nil
+                        )
+                        let r = AgentLoftLogoGeometry.centerHoleRadius
+                        let hole = CGRect(x: -r, y: -r, width: r * 2, height: r * 2)
+                        cg.saveGState()
+                        cg.beginTransparencyLayer(auxiliaryInfo: nil)
+                        cg.translateBy(x: size.width / 2, y: size.height / 2)
+                        cg.rotate(by: CGFloat(rotation * .pi / 180))
+                        cg.scaleBy(x: scale, y: scale)
+                        for (idx, deg) in AgentLoftLogoGeometry.armAnglesDegrees.enumerated() {
+                            let armPhase = (phase + Double(idx) / 3.0).truncatingRemainder(dividingBy: 1.0)
+                            let alpha: CGFloat = reduceMotion ? 1.0 : CGFloat(0.5 + 0.5 * (0.5 - 0.5 * cos(armPhase * 2 * .pi)))
+                            cg.saveGState()
+                            cg.rotate(by: deg * .pi / 180)
+                            cg.setFillColor(AgentLoftLogoGeometry.armColors[idx].withAlphaComponent(alpha).cgColor)
+                            cg.addPath(armPath)
+                            cg.fillPath()
+                            cg.restoreGState()
+                        }
+                        cg.setBlendMode(.clear)
+                        cg.fillEllipse(in: hole)
+                        cg.endTransparencyLayer()
+                        cg.restoreGState()
+                    }
+                }
+                .frame(width: 18, height: 18)
+
+                if !hasContent {
+                    ShimmerText(text: hint.isEmpty ? "思考中…" : hint)
+                        .font(.system(size: 14))
+                        .lineLimit(1)
+                }
+
+                if startAt > 0 {
+                    let elapsedSec = max(0, Int(Date().timeIntervalSince1970 - Double(startAt) / 1000.0))
+                    Text(Self.formatElapsed(elapsedSec))
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                        .foregroundStyle(SidebarPalette.faint)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    static func formatElapsed(_ seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds) 秒" }
+        let m = seconds / 60
+        let s = seconds % 60
+        if m < 60 { return s == 0 ? "\(m) 分" : "\(m) 分 \(s) 秒" }
+        let h = m / 60
+        let remM = m % 60
+        return remM == 0 ? "\(h) 小时" : "\(h) 小时 \(remM) 分"
+    }
+}
+
+/// Web-faithful collapsible tool execution steps (`web/views/chat-primitives.js` + `.steps ol { max-height: 320px }`).
 struct CollapsibleStepsView: View {
     let steps: [String]
     var streaming = false
     @ViewState private var expanded = false
 
+    private var summaryText: String {
+        if streaming {
+            let lastLine = (steps.last ?? "").split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+            return lastLine.isEmpty ? "执行中…" : lastLine
+        }
+        return "已完成 \(steps.count) 步"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 5) {
-                    if streaming { ProgressView().controlSize(.mini) }
-                    Text(streaming ? (steps.last ?? "处理中") : "已完成 \(steps.count) 个步骤")
-                        .lineLimit(1).truncationMode(.tail)
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                HStack(spacing: 4) {
+                    if streaming {
+                        ShimmerText(text: summaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(summaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                }.padding(.vertical, 2).contentShape(Rectangle())
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
             if expanded {
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("\(i + 1)").monospacedDigit().foregroundStyle(SidebarPalette.faint)
-                            Text(verbatim: step).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                                Text(verbatim: step)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(SidebarPalette.soft)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(idx)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 8)
+                    }
+                    .loftScrollbars()
+                    .frame(maxHeight: 320)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(SidebarPalette.border).frame(width: 2)
+                    }
+                    .onChange(of: steps.count) { _, count in
+                        if streaming, count > 0 {
+                            proxy.scrollTo(count - 1, anchor: .bottom)
+                        }
+                    }
+                    .onAppear {
+                        if streaming, !steps.isEmpty {
+                            proxy.scrollTo(steps.count - 1, anchor: .bottom)
                         }
                     }
                 }
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) { Rectangle().fill(SidebarPalette.border).frame(width: 1) }
             }
         }
-        .font(.system(size: 13)).foregroundStyle(SidebarPalette.soft)
+        .font(.system(size: 13))
+        .foregroundStyle(SidebarPalette.soft)
     }
 }

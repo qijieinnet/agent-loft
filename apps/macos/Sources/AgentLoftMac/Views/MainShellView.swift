@@ -91,6 +91,7 @@ struct MainShellView: View {
                     .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
             }
         }
+        .loftScrollbars()
         .toolbar(.hidden, for: .windowToolbar)
         .sheet(isPresented: $fleet.showAddServerSheet, onDismiss: {
             fleet.editingServerProfile = nil
@@ -214,46 +215,50 @@ struct ConversationDetailView: View {
     var onToggleSidebar: (() -> Void)? = nil
     var onOpenBotKnowledge: (() -> Void)? = nil
 
+    @ViewState private var showInfoCard = false
+    @ViewState private var avatarHovered = false
+    @ViewState private var moreHovered = false
+
+    private var botSummary: BotSummary? {
+        guard let botId = conversation.botId else { return nil }
+        return fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })
+    }
+
+    private func latestAssistantId(in messages: [ChatMessage]) -> String? {
+        for msg in messages.reversed() {
+            if msg.role == .user { break }
+            if msg.role == .assistant && !msg.isStreaming { return msg.id }
+        }
+        return nil
+    }
+
     var body: some View {
         let target = ChatTarget.direct(conversation)
         let messages = fleet.messagesByConv[conversation.id] ?? []
         let pending = fleet.pendingInteractionsForConversation(serverProfileId: target.server, convKey: conversation.key)
+        let latestId = latestAssistantId(in: messages)
+        let liveStatus = fleet.liveStatusByConv[conversation.id]
+        let hasStreamingAssistant = messages.last?.role == .assistant && messages.last?.isStreaming == true
+
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if showSidebarButton, let onToggleSidebar {
-                    ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
-                }
-                Text(conversation.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                ChatIcon(fleet.voiceCall.isActive ? "phone.down.fill" : "phone", "原生语音通话") {
-                    Task {
-                        if fleet.voiceCall.isActive {
-                            await fleet.stopVoiceCall()
-                        } else {
-                            await fleet.startVoiceCall(for: conversation)
-                        }
-                    }
-                }
-                if let onOpenBotKnowledge {
-                    ChatIcon("book.closed", "Bot 状态本与记忆", action: onOpenBotKnowledge)
-                }
-                ChatIcon("sidebar.right", "详情与工作区") {
-                    fleet.inspectorVisible.toggle()
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 44)
+            header
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0) {
                 ForEach(messages) { message in
-                    ChatRow(target: target, fleet: fleet, message: message, group: nil)
+                    ChatRow(
+                        target: target,
+                        fleet: fleet,
+                        message: message,
+                        group: nil,
+                        isLatestAssistant: message.id == latestId,
+                        liveStatus: message.isStreaming ? liveStatus : nil
+                    )
                 }
-                if let status = fleet.liveStatusByConv[conversation.id], !status.isEmpty {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text(status).font(.callout).foregroundStyle(.secondary)
-                    }
+                if conversation.busy && !hasStreamingAssistant {
+                    LoftThinkingView(
+                        hasContent: false,
+                        startAt: messages.last?.ts ?? conversation.updatedAt,
+                        hint: (liveStatus?.isEmpty == false ? liveStatus! : "思考中…")
+                    )
                 }
             }
             InteractionCardsView(serverProfileId: target.server, interactions: pending, fleet: fleet)
@@ -262,6 +267,150 @@ struct ConversationDetailView: View {
         }
         .modifier(ChatDrop(target: target, fleet: fleet))
         .id(target.bucket)
+    }
+
+    /// Top bar matching Web `topbar.js` (`[Title] ... [Bot/Engine Info Avatar] [Workspace?] [···]`).
+    private var header: some View {
+        let displayTitle = conversation.botRole == "thread" ? (botSummary?.name ?? conversation.title) : conversation.title
+        return HStack(spacing: 8) {
+            if showSidebarButton, let onToggleSidebar {
+                ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
+            }
+            Text(displayTitle)
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+
+            // Bot / 专家头像信息卡（对齐 Web `expertAvatarButton`）
+            Button {
+                showInfoCard.toggle()
+            } label: {
+                Group {
+                    if let bot = botSummary {
+                        let source = bot.avatar
+                        let emoji = source?.hasPrefix("data:image/") == false ? source : nil
+                        SidebarAvatar(source: source, fallback: emoji ?? String(bot.name.prefix(1)), size: 22)
+                    } else {
+                        EngineBrandIcon(agent: conversation.agent, size: 17)
+                    }
+                }
+                .frame(width: 30, height: 30)
+                .background((avatarHovered || showInfoCard) ? SidebarPalette.hover : .clear, in: Circle())
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { avatarHovered = $0 }
+            .help(botSummary.map { "Bot：\($0.name)" } ?? "引擎：\(ChatModelFormatter.shortProviderLabel(id: conversation.agent, label: nil))")
+            .popover(isPresented: $showInfoCard, arrowEdge: .bottom) {
+                conversationInfoCard
+            }
+
+            if conversation.botId == nil || conversation.botRole == "thread" {
+                ChatIcon("sidebar.right", "详情与工作区", size: 30) {
+                    fleet.inspectorVisible.toggle()
+                }
+            }
+
+            Menu {
+                Button {
+                    Task {
+                        if fleet.voiceCall.isActive {
+                            await fleet.stopVoiceCall()
+                        } else {
+                            await fleet.startVoiceCall(for: conversation)
+                        }
+                    }
+                } label: {
+                    Label(fleet.voiceCall.isActive ? "挂断语音通话" : "原生语音通话",
+                          systemImage: fleet.voiceCall.isActive ? "phone.down.fill" : "phone")
+                }
+                if let onOpenBotKnowledge {
+                    Button(action: onOpenBotKnowledge) {
+                        Label("Bot 状态本与记忆", systemImage: "book.closed")
+                    }
+                }
+                Button {
+                    fleet.inspectorVisible.toggle()
+                } label: {
+                    Label(fleet.inspectorVisible ? "收起详情与工作区" : "详情与工作区", systemImage: "sidebar.right")
+                }
+                Divider()
+                Button {
+                    Task { await fleet.forkConversation(conversation) }
+                } label: {
+                    Label("分叉为新对话", systemImage: "tuningfork")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16))
+                    .frame(width: 30, height: 30)
+                    .background(moreHovered ? SidebarPalette.hover : .clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .onHover { moreHovered = $0 }
+            .help("更多")
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+    }
+
+    private var conversationInfoCard: some View {
+        let catalog = fleet.agentCatalogsByServer[conversation.serverProfileId]?.first { $0.id == conversation.agent }
+        let modelLabel = ChatModelFormatter.displayModelName(
+            agent: conversation.agent,
+            id: conversation.model,
+            models: catalog?.models ?? [],
+            defaultModel: catalog?.defaults?.model
+        )
+        let effortText = conversation.effort.map { " · \(ChatModelFormatter.effortLabel($0))" } ?? ""
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if let bot = botSummary {
+                    let source = bot.avatar
+                    let emoji = source?.hasPrefix("data:image/") == false ? source : nil
+                    SidebarAvatar(source: source, fallback: emoji ?? String(bot.name.prefix(1)), size: 32)
+                } else {
+                    EngineBrandIcon(agent: conversation.agent, size: 24)
+                        .frame(width: 32, height: 32)
+                        .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 8))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(botSummary?.name ?? conversation.title).font(.headline).lineLimit(1)
+                    Text(botSummary != nil ? (botSummary?.isShared == true ? "共享 Bot" : "个人 Bot") : "对话")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            Divider()
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
+                GridRow {
+                    Text("引擎").font(.caption).foregroundStyle(.secondary)
+                    Text(ChatModelFormatter.shortProviderLabel(id: conversation.agent, label: catalog?.label)).font(.caption)
+                }
+                GridRow {
+                    Text("模型").font(.caption).foregroundStyle(.secondary)
+                    Text("\(modelLabel)\(effortText)").font(.caption)
+                }
+                if let cwd = conversation.effectiveProjectDir {
+                    GridRow {
+                        Text("目录").font(.caption).foregroundStyle(.secondary)
+                        Text(cwd).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                    }
+                }
+                if let branch = conversation.worktreeBranch, !branch.isEmpty {
+                    GridRow {
+                        Text("分支").font(.caption).foregroundStyle(.secondary)
+                        Text(branch).font(.caption.monospaced()).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
     }
 }
 

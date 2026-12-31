@@ -256,3 +256,69 @@ func renderComposerAndModelPicker() throws {
         }
     }
 }
+
+@MainActor
+@Test("Web-faithful reply actions, spinning LoftThinkingView, max-height steps, and ThinOverlayScroller")
+func renderRepliesThinkingStepsAndScrollbars() throws {
+    _ = NSApplication.shared
+    #expect(ChatReplyFormat.splitSilent("[[静默]] 检查无异常") == (true, "检查无异常"))
+    #expect(ChatReplyFormat.splitSilent("普通回复") == (false, "普通回复"))
+    #expect(LoftThinkingView.formatElapsed(45) == "45 秒")
+    #expect(LoftThinkingView.formatElapsed(125) == "2 分 5 秒")
+
+    // Verify ThinOverlayScroller styling applies globally to NSScrollView
+    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+    scrollView.hasVerticalScroller = true
+    scrollView.scrollerStyle = .legacy
+    AppScrollbarCoordinator.shared.style(scrollView)
+    #expect(scrollView.scrollerStyle == .overlay)
+    #expect(scrollView.autohidesScrollers == true)
+    #expect(scrollView.verticalScroller is ThinOverlayScroller)
+
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let channelJson = #"""
+    {"id":"group","name":"Agent Loft","title":"开发群","busy":false,
+     "bots":[{"botId":"b","name":"莫斯","isLead":true,"agent":"agy","avatar":"🧠","model":"gemini-4-neon","effort":"high"}]}
+    """#
+    let channel = try JSONDecoder().decode(ChannelSummary.self, from: Data(channelJson.utf8))
+    let target = ChatTarget.group("mac", channel, nil)
+    fleet.agentCatalogsByServer["mac"] = [
+        AgentCatalogItem(id: "agy", label: "Antigravity", supportsReadOnly: false, capabilities: .init(effort: true),
+                         models: [ConversationModelItem(value: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high"], defaultEffort: "high", isDefault: true)],
+                         defaults: .init(model: "gemini-4-neon", effort: "high"))
+    ]
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let manySteps = (1...30).map { ChannelMessageStep(kind: "tool", text: "🔧 $ step-\($0) run command --verbose") }
+    fleet.channelMessagesById[target.bucket] = [
+        ChannelMessage(id: "1", channelId: "group", seq: 1, authorKind: "user", authorId: "u", authorName: "qijie",
+                       text: "消息展示、加载动画、执行步骤和右上角也对齐 Web", createdAt: nowMs - 45_000),
+        ChannelMessage(id: "2", channelId: "group", seq: 2, authorKind: "bot", authorId: "b", authorName: "莫斯",
+                       text: "已全面对齐 Web 端样式：最新回复底部常驻工具栏，步骤展开限高内部滚动，全局采用极简 overlay 滚动条。",
+                       steps: manySteps, footer: "用时 18 秒　12450 tokens", model: "gemini-4-neon", createdAt: nowMs - 15_000),
+        ChannelMessage(id: "3", channelId: "group", seq: 3, authorKind: "bot", authorId: "b", authorName: "莫斯",
+                       text: "", status: "streaming", createdAt: nowMs - 8_000)
+    ]
+
+    for scheme in [ColorScheme.light, .dark] {
+        let view = ChannelDetailView(serverProfileId: "mac", channel: channel, fleet: fleet)
+            .frame(width: 620, height: 520)
+            .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border))
+            .padding(12)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.colorScheme, scheme)
+
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        host.setFrameSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 4000)
+        if let folder = ProcessInfo.processInfo.environment["LOFT_CHAT_RENDER"] {
+            let name = scheme == .dark ? "chat-aligned-dark.png" : "chat-aligned-light.png"
+            try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+        }
+    }
+}

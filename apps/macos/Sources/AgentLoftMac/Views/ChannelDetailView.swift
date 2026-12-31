@@ -9,6 +9,9 @@ struct ChannelDetailView: View {
     var onToggleSidebar: (() -> Void)? = nil
 
     @ViewState private var showKnowledgeSheet: Bool = false
+    @ViewState private var showInfoCard: Bool = false
+    @ViewState private var avatarHovered: Bool = false
+    @ViewState private var moreHovered: Bool = false
 
     private var activeTopicId: String? {
         fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
@@ -18,11 +21,24 @@ struct ChannelDetailView: View {
         fleet.channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channel.id, topicId: activeTopicId)
     }
 
+    /// Mirrors Web `syncChannelTimeline`: only the final non-streaming Bot/Task reply after the last user message gets `.latest`.
+    private func latestAssistantMessageId(in messages: [ChannelMessage]) -> String? {
+        for msg in messages.reversed() {
+            if msg.authorKind == "user" { break }
+            if (msg.authorKind == "bot" || msg.authorKind == "task")
+                && msg.isStreaming != true && msg.status != "streaming" && msg.status != "waiting" {
+                return msg.id
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         let target = ChatTarget.group(serverProfileId, channel, activeTopicId)
         let messages = fleet.channelMessagesById[messageBucketKey] ?? []
         let hasMore = fleet.channelHasMoreById[messageBucketKey] ?? false
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
+        let latestId = latestAssistantMessageId(in: messages)
 
         VStack(spacing: 0) {
             header
@@ -36,7 +52,13 @@ struct ChannelDetailView: View {
                     }.buttonStyle(.plain).foregroundStyle(SidebarPalette.soft).frame(maxWidth: .infinity)
                 }
                 ForEach(messages) { msg in
-                    ChatRow(target: target, fleet: fleet, message: nil, group: msg)
+                    ChatRow(
+                        target: target,
+                        fleet: fleet,
+                        message: nil,
+                        group: msg,
+                        isLatestAssistant: msg.id == latestId
+                    )
                 }
             }
             .id(target.bucket)
@@ -51,12 +73,12 @@ struct ChannelDetailView: View {
         }
     }
 
+    /// Top bar matching Web `renderChannelTopbar` + `renderChannelTopActions` (`[群头像信息卡] [···]`).
     private var header: some View {
         HStack(spacing: 8) {
             if showSidebarButton, let onToggleSidebar {
                 ChatIcon("sidebar.left", "显示侧边栏", action: onToggleSidebar)
             }
-            ChannelBadgeView(channel: channel)
             Text(channel.displayTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1)
             if let sub = channel.displaySubtitle {
                 Text(sub).font(.system(size: 13)).foregroundStyle(SidebarPalette.faint).lineLimit(1)
@@ -71,20 +93,125 @@ struct ChannelDetailView: View {
                 }
             }
             Spacer(minLength: 0)
-            ChatIcon("book.closed", "群组状态本与记忆") { showKnowledgeSheet = true }
-            ChatIcon("sidebar.right", "详情与工作区") { fleet.inspectorVisible.toggle() }
+
+            // 群组徽章信息卡（对齐 Web `channelAvatarButton`）
+            Button {
+                showInfoCard.toggle()
+            } label: {
+                ChannelBadgeView(channel: channel)
+                    .frame(width: 30, height: 30)
+                    .background((avatarHovered || showInfoCard) ? SidebarPalette.hover : .clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { avatarHovered = $0 }
+            .help("群组：\(channel.displayTitle)")
+            .popover(isPresented: $showInfoCard, arrowEdge: .bottom) {
+                channelInfoCard
+            }
+
+            // 更多菜单（对齐 Web `renderChannelTopActions`）
             Menu {
-                Button("开始新对话（插入分隔线）") {
+                Button {
                     Task { await fleet.resetChannel(serverProfileId: serverProfileId, channelId: channel.id) }
+                } label: {
+                    Label("开启新对话", systemImage: "plus.bubble")
                 }
-                Button("压缩群组上下文") {
+                Button {
                     Task { await fleet.compactChannel(serverProfileId: serverProfileId, channelId: channel.id) }
+                } label: {
+                    Label("压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left")
                 }
-            } label: { Image(systemName: "ellipsis") }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("群组操作")
+                Divider()
+                Button {
+                    showKnowledgeSheet = true
+                } label: {
+                    Label("状态本与记忆", systemImage: "book.closed")
+                }
+                Button {
+                    fleet.inspectorVisible.toggle()
+                } label: {
+                    Label(fleet.inspectorVisible ? "收起详情与工作区" : "详情与工作区", systemImage: "sidebar.right")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16))
+                    .frame(width: 30, height: 30)
+                    .background(moreHovered ? SidebarPalette.hover : .clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .onHover { moreHovered = $0 }
+            .help("更多")
         }
-        .padding(.horizontal, 16).frame(height: 44)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+    }
+
+    private var channelInfoCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ChannelBadgeView(channel: channel)
+                    .scaleEffect(1.25)
+                    .frame(width: 32, height: 32)
+                    .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(channel.displayTitle).font(.headline).lineLimit(1)
+                    if let sub = channel.displaySubtitle {
+                        Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+
+            if let bots = channel.bots, !bots.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("群组成员（\(bots.count)）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(bots) { bot in
+                        let agent = bot.agent ?? "claude"
+                        let catalog = fleet.agentCatalogsByServer[serverProfileId]?.first { $0.id == agent }
+                        let modelLabel = ChatModelFormatter.displayModelName(
+                            agent: agent,
+                            id: bot.model,
+                            models: catalog?.models ?? [],
+                            defaultModel: catalog?.defaults?.model
+                        )
+                        HStack(spacing: 8) {
+                            MemberAvatar(member: bot)
+                            Text(bot.name).font(.callout.weight(.medium)).lineLimit(1)
+                            if bot.isLead == true {
+                                Text("负责人")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(ChatColor.soft, in: Capsule())
+                            }
+                            Spacer()
+                            Text(modelLabel)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            if let cwd = channel.cwd, !cwd.isEmpty {
+                Divider()
+                HStack(alignment: .top, spacing: 8) {
+                    Text("工作目录").font(.caption).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                    Text(cwd).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 296)
     }
 
     private func topicButton(_ topic: ChannelTopicItem?) -> some View {
