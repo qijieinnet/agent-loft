@@ -42,6 +42,7 @@ struct AgentLoftApp: App {
     var body: some Scene {
         WindowGroup("Agent Loft", id: "main-workspace") {
             MainShellHost(fleet: fleet)
+                .tint(SidebarPalette.text)
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -118,6 +119,7 @@ struct AgentLoftApp: App {
                     ContentUnavailableView("未指定会话", systemImage: "macwindow")
                 }
             }
+            .tint(SidebarPalette.text)
             .frame(minWidth: 680, minHeight: 500)
             .ignoresSafeArea(.container, edges: .top)
             .task {
@@ -128,6 +130,7 @@ struct AgentLoftApp: App {
 
         Settings {
             SettingsView(fleet: fleet)
+                .tint(SidebarPalette.text)
         }
     }
 }

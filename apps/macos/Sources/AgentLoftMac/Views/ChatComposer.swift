@@ -7,8 +7,7 @@ struct ChatComposer: View {
     let target: ChatTarget
     @Bindable var fleet: FleetStore
     @ViewState private var importer = false
-    @ViewState private var picker = false
-    @ViewState private var modelHovered = false
+    @Environment(\.modelPickerPresented) private var picker
     @ViewState private var height: CGFloat = 26
     @ViewState private var focus = 0
     @ViewState private var cursor = 0
@@ -36,7 +35,7 @@ struct ChatComposer: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty
     }
     private var canSend: Bool {
-        !sending && target.channel?.archivedAt == nil && hasDraft
+        !sending && target.channel?.archivedAt == nil && hasDraft && uploads.allSatisfy(\.canQueue)
     }
     private var showStopButton: Bool {
         !sending && busy && !hasDraft && target.channel?.archivedAt == nil
@@ -50,9 +49,6 @@ struct ChatComposer: View {
                          ("fork", "分叉当前会话"), ("stop", "停止回复")].map { CustomSlashCommand(name: $0.0, description: $0.1) }
         }
         return ChatCompletion.matches(text, bots: target.bots, commands: commands)
-    }
-    private var bot: ChannelBotItem? {
-        target.modelBot(selected: selected, text: text, quote: fleet.quoteByChannelBucket[key])
     }
 
     var body: some View {
@@ -86,9 +82,13 @@ struct ChatComposer: View {
         .onChange(of: fleet.editFocusByBucket[key]) { _, request in
             if request != nil { focus += 1 }
         }
-        .onChange(of: bot?.botId) { _, _ in picker = false }
+        .onChange(of: target.bots.map(\.botId)) { _, ids in
+            if let pinned = fleet.preferredBotByChannelBucket[key], !ids.contains(pinned) {
+                fleet.preferredBotByChannelBucket[key] = nil
+            }
+        }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { fleet.stageFileURLs(urls, server: target.server, bucket: key) }
+            if case .success(let urls) = result { fleet.stageFileURLs(urls, target: target) }
         }
     }
 
@@ -106,11 +106,11 @@ struct ChatComposer: View {
                        guard !choices.isEmpty else { return false }
                        dismissFor = text
                        return true
-                   }, pasteImage: { data in
-                       fleet.stageAttachment(data, name: "截图-\(Int(Date().timeIntervalSince1970)).png", server: target.server, bucket: key)
-                   }, addFiles: { urls in
-                       fleet.stageFileURLs(urls, server: target.server, bucket: key)
-                   }, focusRequest: focus)
+                   }, pasteImage: { fleet.stagePastedImage($0, target: target) },
+                   addFiles: { fleet.stageFileURLs($0, target: target) }, focusRequest: focus)
+            .onChange(of: !sending && fleet.statuses[target.server]?.isConnected == true, initial: true) { _, available in
+                if available { fleet.uploadStagedFiles(for: target) }
+            }
             .frame(height: height)
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -127,8 +127,8 @@ struct ChatComposer: View {
             if let conv = target.conversation, let ctx = conv.context {
                 ComposerContextRing(context: ctx)
             }
-            if target.conversation != nil || bot != nil {
-                modelButton
+            if target.conversation != nil || (!target.bots.isEmpty && target.channel?.archivedAt == nil) {
+                ComposerModelButton(selection: .init(target: target, fleet: fleet), fleet: fleet, expanded: picker)
             }
             Button(action: primaryAction) {
                 Group {
@@ -150,78 +150,6 @@ struct ChatComposer: View {
             .disabled(!sending && !showStopButton && !canSend)
         }
         .padding(.leading, 8).padding(.trailing, 10).padding(.top, 4).padding(.bottom, 10)
-    }
-
-    private var modelButton: some View {
-        let current = bot
-        let config = target.topic.flatMap { current?.topicEngines?[$0] }
-        let agent = config?.agent ?? current?.agent ?? target.conversation?.agent ?? "claude"
-        let rawModel = config == nil ? (current?.model ?? target.conversation?.model) : config?.model
-        let rawEffort = config == nil ? (current?.effort ?? target.conversation?.effort) : config?.effort
-        let catalog = fleet.agentCatalogsByServer[target.server]?.first { $0.id == agent }
-        let descriptor = fleet.agentsByServer[target.server]?.first { $0.id == agent }
-        let models = catalog?.models ?? []
-        let displayModel = ChatModelFormatter.displayModelName(
-            agent: agent,
-            id: rawModel,
-            models: models,
-            defaultModel: catalog?.defaults?.model,
-            fallbackLabel: descriptor?.label
-        )
-        let selectedItem = ChatModelFormatter.selectedModel(
-            agent: agent,
-            currentModelId: rawModel,
-            models: models,
-            defaultModel: catalog?.defaults?.model
-        )
-        let resolvedEffort: String? = {
-            let candidate = (rawEffort?.isEmpty == false ? rawEffort : nil) ?? catalog?.defaults?.effort ?? selectedItem?.defaultEffort
-            guard let candidate, !candidate.isEmpty else { return nil }
-            if let supported = selectedItem?.efforts, !supported.isEmpty, !supported.contains(candidate) {
-                return nil
-            }
-            return candidate
-        }()
-        return Button { picker.toggle() } label: {
-            HStack(spacing: 6) {
-                if let current {
-                    ComposerStackedAvatar(member: current, agent: agent)
-                } else {
-                    EngineBrandIcon(agent: agent, size: 14)
-                }
-                if target.readOnly { Image(systemName: "lock").font(.caption2).foregroundStyle(SidebarPalette.soft) }
-                Text(displayModel)
-                    .foregroundStyle(SidebarPalette.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if let resolvedEffort {
-                    Text(ChatModelFormatter.effortLabel(resolvedEffort))
-                        .foregroundStyle(SidebarPalette.soft)
-                        .lineLimit(1)
-                }
-            }
-            .font(.system(size: 13.5))
-            .padding(.horizontal, 8)
-            .frame(height: 30)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill((picker || modelHovered) ? SidebarPalette.hover : Color.clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .onHover { modelHovered = $0 }
-        .help([current?.name, ChatModelFormatter.shortProviderLabel(id: agent, label: descriptor?.label), displayModel].compactMap { $0 }.joined(separator: " · "))
-        .popover(isPresented: $picker, arrowEdge: .top) {
-            WebFaithfulModelPicker(
-                target: target,
-                fleet: fleet,
-                bot: current,
-                activeAgent: agent,
-                activeModel: rawModel,
-                activeEffort: resolvedEffort
-            )
-        }
     }
 
     @ViewBuilder private var outbox: some View {
@@ -271,7 +199,7 @@ struct ChatComposer: View {
                         else { fleet.mentionedBotIdsByChannelBucket[key, default: []].insert(member.botId) }
                     } label: {
                         Text("@\(member.name)").padding(.horizontal, 8).padding(.vertical, 4)
-                            .foregroundStyle(chosen ? Color.white : SidebarPalette.soft)
+                            .foregroundStyle(chosen ? ChatColor.background : SidebarPalette.soft)
                             .background(chosen ? SidebarPalette.accent : Color.clear, in: Capsule())
                     }.buttonStyle(.plain)
                 }
@@ -317,8 +245,21 @@ struct ChatComposer: View {
                             Image(systemName: "doc").padding(.leading, 6)
                             Text(upload.name).lineLimit(1).frame(maxWidth: 142)
                         }
+                        switch upload.state {
+                        case .waiting:
+                            Image(systemName: "clock").help(fleet.statuses[target.server]?.isConnected == true ? "等待上传" : "已暂存，联网后上传")
+                        case .uploading:
+                            ProgressView().controlSize(.mini).help("正在上传")
+                        case .ready:
+                            Image(systemName: "checkmark.circle").help("已上传")
+                        case .failed(let message):
+                            Button("重试", systemImage: "arrow.clockwise") {
+                                fleet.retryStagedUpload(id: upload.id, target: target)
+                            }
+                            .buttonStyle(.plain).foregroundStyle(.red).help("上传失败：\(message)")
+                        }
                         ChatIcon("xmark", "移除附件", size: 22) {
-                            fleet.removeStagedUpload(id: upload.id, bucket: key)
+                            fleet.removeStagedUpload(id: upload.id, target: target)
                         }.disabled(sending)
                     }
                     .help(upload.name)

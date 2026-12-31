@@ -342,6 +342,7 @@ public actor LoftAPIClient {
         )
     }
 
+    @discardableResult
     public func sendChannelMessage(
         channelId: String,
         text: String,
@@ -351,7 +352,7 @@ public actor LoftAPIClient {
         uploads: [String] = [],
         replyToId: String? = nil,
         quoteText: String? = nil
-    ) async throws {
+    ) async throws -> String? {
         struct Payload: Encodable {
             let text: String
             let clientMsgId: String
@@ -361,8 +362,11 @@ public actor LoftAPIClient {
             let replyToId: String?
             let quoteText: String?
         }
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(
+        struct Receipt: Decodable {
+            struct UserMessage: Decodable { let id: String }
+            let userMessage: UserMessage?
+        }
+        let receipt: Receipt = try await sendJSON(
             segments: ["api", "channels", channelId, "messages"],
             method: "POST",
             body: Payload(
@@ -376,6 +380,7 @@ public actor LoftAPIClient {
             ),
             authenticated: true
         )
+        return receipt.userMessage?.id
     }
 
     public func stopChannel(channelId: String) async throws {
@@ -443,33 +448,36 @@ public actor LoftAPIClient {
         return response.models
     }
 
-    public func switchChannelEngine(channelId: String, botId: String, topicId: String?,
-                                    agent: String, model: String?, effort: String?) async throws -> ChannelSummary {
-        struct Result: Decodable { let channel: ChannelSummary }
-        var body = ["agent": agent]
-        body["model"] = model
-        body["effort"] = effort
-        body["topicId"] = topicId
-        let result: Result = try await sendJSON(
-            segments: ["api", "channels", channelId, "bots", botId, "engine"],
-            method: "POST", body: body, authenticated: true
-        )
-        return result.channel
+    public struct EngineChange: Encodable, Sendable {
+        let agent: String
+        let model, effort, fastModel, topicId: String?
+        let setAsBotDefault: Bool?
+
+        public init(agent: String, model: String? = nil, effort: String? = nil, fastModel: String? = nil,
+                    topicId: String? = nil, setAsBotDefault: Bool = false) {
+            self.agent = agent
+            self.model = model
+            self.effort = effort
+            self.fastModel = fastModel
+            self.topicId = topicId
+            self.setAsBotDefault = setAsBotDefault ? true : nil
+        }
     }
 
-    public func switchEngine(convKey: String, agent: String, model: String? = nil, effort: String? = nil) async throws {
-        struct Payload: Encodable {
-            let agent: String
-            let model: String?
-            let effort: String?
-        }
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(
-            segments: ["api", "conversations", convKey, "engine"],
-            method: "POST",
-            body: Payload(agent: agent, model: model, effort: effort),
-            authenticated: true
-        )
+    public struct EngineResult: Decodable, Sendable {
+        public let info: BootstrapConversationDTO?
+        public let channel: ChannelSummary?
+        public let defaultUpdated, deferred: Bool?
+    }
+
+    public func switchChannelEngine(channelId: String, botId: String, change: EngineChange) async throws -> EngineResult {
+        try await sendJSON(segments: ["api", "channels", channelId, "bots", botId, "engine"],
+                           method: "POST", body: change, authenticated: true)
+    }
+
+    public func switchEngine(convKey: String, change: EngineChange) async throws -> EngineResult {
+        try await sendJSON(segments: ["api", "conversations", convKey, "engine"],
+                           method: "POST", body: change, authenticated: true)
     }
 
     public func fetchConversationTurnId(convKey: String) async throws -> String? {

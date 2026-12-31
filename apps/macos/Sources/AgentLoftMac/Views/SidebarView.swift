@@ -1418,7 +1418,7 @@ private struct SidebarStatusIndicator: View {
                     .font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
                     .background(SidebarPalette.accent, in: Capsule())
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ChatColor.background)
             } else {
                 Circle().fill(SidebarPalette.faint).frame(width: 8, height: 8).help("有未读回复")
             }

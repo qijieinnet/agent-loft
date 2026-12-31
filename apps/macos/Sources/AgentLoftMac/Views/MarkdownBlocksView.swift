@@ -208,7 +208,7 @@ struct MarkdownBlocksView: View {
                 case .quote(_, let content):
                     HStack(spacing: 8) {
                         RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.accentColor.opacity(0.6))
+                            .fill(SidebarPalette.text.opacity(0.6))
                             .frame(width: 3)
                         inlineMarkdownText(content)
                             .font(.system(size: 13))

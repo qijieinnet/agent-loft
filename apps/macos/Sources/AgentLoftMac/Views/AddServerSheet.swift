@@ -124,7 +124,7 @@ struct AddServerSheet: View {
             if editingProfile == nil, let plan = fleet.legacyImportPlan, plan.hasImportableServers {
                 HStack(spacing: 8) {
                     Image(systemName: "square.and.arrow.down.on.square.fill")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(SidebarPalette.text)
                     Text("检测到旧版桌面端有 \(plan.importableCandidates.count) 台服务器")
                         .font(.caption)
                     Spacer()
@@ -139,7 +139,7 @@ struct AddServerSheet: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.1))
+                .background(SidebarPalette.text.opacity(0.1))
                 Divider()
             }
 

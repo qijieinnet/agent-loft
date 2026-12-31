@@ -201,7 +201,7 @@ struct WorkspaceInspectorView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: entry.isDirectory ? "folder.fill" : (entry.name.lowercased().hasSuffix(".pdf") ? "doc.richtext" : "doc.text"))
-                                .foregroundStyle(entry.isDirectory ? .blue : .secondary)
+                                .foregroundStyle(entry.isDirectory ? SidebarPalette.soft : .secondary)
                                 .font(.caption)
                             Text(entry.name)
                                 .font(.callout)
@@ -460,7 +460,7 @@ struct WorkspaceInspectorView: View {
                             }
                             if let match = hit.match, !match.isEmpty {
                                 (Text(hit.before ?? "").foregroundColor(.secondary)
-                                 + Text(match).foregroundColor(.accentColor).bold()
+                                 + Text(match).foregroundColor(SidebarPalette.text).bold()
                                  + Text(hit.after ?? "").foregroundColor(.secondary))
                                     .font(.system(size: 11, design: .monospaced))
                                     .lineLimit(2)

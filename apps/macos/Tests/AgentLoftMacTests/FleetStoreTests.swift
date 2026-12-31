@@ -277,7 +277,7 @@ func fleetStoreRemoveServerPurgesAllStateAndStagingFiles() async throws {
     store.channelTopicIdByKey["\(profile.id)::ch::ch_1"] = "read_1"
     store.channelScheduleById["\(profile.id)::ch::ch_1"] = []
     store.devicesByServer[profile.id] = []
-    store.modelsByConv["\(profile.id)::web:c1"] = ConversationModelsResponse(models: [], current: nil, effort: nil)
+    store.modelsByConv["\(profile.id)::web:c1"] = try JSONDecoder().decode(ConversationModelsResponse.self, from: Data(#"{"models":[]}"#.utf8))
     store.liveStatusByConv["\(profile.id)::web:c1"] = "running"
 
     await store.removeServer(profile)

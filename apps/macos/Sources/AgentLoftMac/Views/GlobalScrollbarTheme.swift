@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Minimal thin overlay scroller with no opaque gutter track, unified across all scroll views in the app.
+/// Match Web's 8 pt transparent track and 4 pt thumb. AppKit owns the hit area and dragging.
 final class ThinOverlayScroller: NSScroller {
     override class var isCompatibleWithOverlayScrollers: Bool { true }
 
@@ -9,8 +9,22 @@ final class ThinOverlayScroller: NSScroller {
         for controlSize: NSControl.ControlSize,
         scrollerStyle: NSScroller.Style
     ) -> CGFloat {
-        7
+        8
     }
+
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
 
     override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
         // Intentionally empty: never paint an opaque legacy track gutter.
@@ -20,33 +34,17 @@ final class ThinOverlayScroller: NSScroller {
         let knobRect = rect(for: .knob)
         guard knobRect.width > 1, knobRect.height > 1 else { return }
         let isVertical = bounds.height >= bounds.width
-        let pill: NSRect
-        if isVertical {
-            let w: CGFloat = 4.5
-            pill = NSRect(
-                x: bounds.maxX - w - 1,
-                y: knobRect.minY + 2,
-                width: w,
-                height: max(20, knobRect.height - 4)
-            )
-        } else {
-            let h: CGFloat = 4.5
-            pill = NSRect(
-                x: knobRect.minX + 2,
-                y: bounds.maxY - h - 1,
-                width: max(20, knobRect.width - 4),
-                height: h
-            )
-        }
-        let radius = min(pill.width, pill.height) / 2
-        let path = NSBezierPath(roundedRect: pill, xRadius: radius, yRadius: radius)
-        NSColor.secondaryLabelColor.withAlphaComponent(0.38).setFill()
+        let pill = isVertical
+            ? NSRect(x: bounds.midX - 2, y: knobRect.minY + 2, width: 4, height: max(1, knobRect.height - 4))
+            : NSRect(x: knobRect.minX + 2, y: bounds.midY - 2, width: max(1, knobRect.width - 4), height: 4)
+        let path = NSBezierPath(roundedRect: pill, xRadius: 2, yRadius: 2)
+        NSColor(SidebarPalette.faint).withAlphaComponent(hovered ? 0.55 : 0.32).setFill()
         path.fill()
     }
 }
 
-/// Globally styles every `NSScrollView` across all windows to use `ThinOverlayScroller` and `.overlay` mode,
-/// overriding macOS legacy track bars even when an external mouse is attached.
+/// AppKit's overlay scrollers fade even when autohidesScrollers is false. Use a thin regular
+/// scroller that hides only when everything fits. The auto-sizing text editor needs a fixed clip width.
 @MainActor
 final class AppScrollbarCoordinator {
     static let shared = AppScrollbarCoordinator()
@@ -98,8 +96,9 @@ final class AppScrollbarCoordinator {
     }
 
     func style(_ scrollView: NSScrollView) {
-        if scrollView.scrollerStyle != .overlay {
-            scrollView.scrollerStyle = .overlay
+        guard !(scrollView is EditorScrollView), scrollView.hasVerticalScroller || scrollView.hasHorizontalScroller else { return }
+        if scrollView.scrollerStyle != .legacy {
+            scrollView.scrollerStyle = .legacy
         }
         if !scrollView.autohidesScrollers {
             scrollView.autohidesScrollers = true

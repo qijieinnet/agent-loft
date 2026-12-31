@@ -522,6 +522,21 @@ button.list-item:hover {
 }
 .picker-providers::-webkit-scrollbar { display: none; }
 
+.model-pop .picker-recipient {
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-soft);
+  white-space: nowrap;
+}
+.model-pop .picker-recipient[aria-pressed="true"] {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+}
+
 .model-pop[data-view="effort"] .picker-providers {
   margin: -6px -12px 6px;
   padding: 7px 8px 6px;

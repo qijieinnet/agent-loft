@@ -33,7 +33,9 @@ extension FleetStore {
 
     func changeQueued(_ conv: ConversationSummary, message: ChatMessage, action: QueueAction, api: LoftAPIClient) async throws {
         let result = try await api.cancelQueued(convKey: conv.key, id: message.id)
-        pendingUserRows[conv.id]?.removeAll { $0.id == message.id }
+        if pendingUserRows[conv.id]?.contains(where: { $0.id == message.id }) == true {
+            await receiveQueueState(profileId: conv.serverProfileId, key: conv.key, id: message.id, state: "removed")
+        }
         let text = result.draft?.text ?? message.text
         switch action {
         case .edit, .read: restoreDraft(result.draft, message: message, to: conv)

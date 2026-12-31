@@ -94,10 +94,14 @@ func chatSuggestionsAndRouting() throws {
     #expect(topic.bots.map(\.botId) == ["a", "b"])
     let quote = ChannelMessage(id: "q", channelId: channel.id, seq: 3, authorKind: "bot", authorId: "a",
                                authorName: "马文", text: "原文", createdAt: 1)
-    #expect(topic.modelBot(selected: [], text: "", quote: nil)?.botId == "b")
-    #expect(topic.modelBot(selected: [], text: "", quote: quote)?.botId == "a")
-    #expect(topic.modelBot(selected: [], text: "@马文", quote: nil)?.topicEngines?["topic1"]?.model == "Sonnet")
-    #expect(topic.modelBot(selected: ["b"], text: "@马文", quote: quote)?.botId == "b")
+    #expect(topic.routing(selected: [], text: "", quote: nil, preferred: nil).bot?.botId == "b")
+    #expect(topic.routing(selected: [], text: "", quote: quote, preferred: nil).bot?.botId == "a")
+    #expect(topic.routing(selected: [], text: "@马文", quote: nil, preferred: nil).bot?.topicEngines?["topic1"]?.model == "Sonnet")
+    #expect(topic.routing(selected: ["b"], text: "@马文", quote: quote, preferred: nil).bot?.botId == "b")
+    #expect(topic.routing(selected: [], text: "@a，检查", quote: nil, preferred: "b").ids.isEmpty)
+    #expect(topic.routing(selected: [], text: "@全体", quote: nil, preferred: "a").ids.isEmpty)
+    #expect(topic.routing(selected: [], text: "mail@a.com", quote: nil, preferred: "b").ids == ["b"])
+    #expect(topic.routing(selected: [], text: "检查", quote: nil, preferred: "c").ids.isEmpty)
     func suggestions(_ text: String) -> [String] {
         ChatCompletion.matches(text, bots: topic.bots, commands: channel.commands ?? []).map(\.replacement)
     }
@@ -171,7 +175,7 @@ func modelFormatterMatchesWeb() {
         ConversationModelItem(value: "gemini-4-helium", label: "Gemini Helium", efforts: ["low", "medium", "high"])
     ]
     #expect(ChatModelFormatter.displayModelName(agent: "agy", id: "gemini-4-neon", models: agyModels) == "Gemini Neon")
-    #expect(ChatModelFormatter.displayModelName(agent: "codex", id: "gpt-6.1-sol", models: []) == "GPT-6.1 Sol")
+    #expect(ChatModelFormatter.displayModelName(agent: "codex", id: "gpt-6.1-sol", models: []) == "GPT-6.1 sol")
     #expect(ChatModelFormatter.displayModelName(agent: "claude", id: "claude-sonnet-4-6-20260101", models: []) == "Sonnet 4.6")
     #expect(ChatModelFormatter.effortLabel("low") == "低")
     #expect(ChatModelFormatter.effortLabel("medium") == "中")
@@ -182,7 +186,8 @@ func modelFormatterMatchesWeb() {
         ConversationModelItem(value: "opus", label: "Opus 5.5", efforts: ["medium", "high", "max"]),
         ConversationModelItem(value: "sonnet", label: "Sonnet 4.6", efforts: ["low", "medium", "high"])
     ]
-    #expect(ChatModelFormatter.visibleModels(claudeModels).map(\.value) == ["opus", "sonnet"])
+    #expect(ChatModelFormatter.visibleModels(claudeModels, allowed: ["opus", "sonnet"]).map(\.value) == ["opus", "sonnet"])
+    #expect(ChatModelFormatter.visibleModels(claudeModels, allowed: ["removed"]).map(\.value) == ["default", "opus", "sonnet"])
 }
 
 @MainActor
@@ -232,11 +237,7 @@ func renderComposerAndModelPicker() throws {
                 .frame(width: 560, height: 420)
                 .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border))
-            WebFaithfulModelPicker(target: target, fleet: fleet, bot: channel.bots?.first,
-                                   activeAgent: "agy", activeModel: "gemini-4-neon", activeEffort: "high")
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border))
-                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+            ComposerModelPicker(selection: .init(target: target, fleet: fleet), fleet: fleet)
         }
         .padding(16)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -269,9 +270,9 @@ func renderRepliesThinkingStepsAndScrollbars() throws {
     // Verify ThinOverlayScroller styling applies globally to NSScrollView
     let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
     scrollView.hasVerticalScroller = true
-    scrollView.scrollerStyle = .legacy
+    scrollView.scrollerStyle = .overlay
     AppScrollbarCoordinator.shared.style(scrollView)
-    #expect(scrollView.scrollerStyle == .overlay)
+    #expect(scrollView.scrollerStyle == .legacy)
     #expect(scrollView.autohidesScrollers == true)
     #expect(scrollView.verticalScroller is ThinOverlayScroller)
 
@@ -382,6 +383,15 @@ func chatEditorMultiLineStability() async throws {
     }
     let scroll = try #require(findEditorScroll(in: host))
     let input = try #require(scroll.documentView as? ChatEditor.Input)
+    for (scheme, expected) in [(NSAppearance.Name.aqua, 13), (.darkAqua, 236)] {
+        let appearance = try #require(NSAppearance(named: scheme))
+        var components: [CGFloat]?
+        appearance.performAsCurrentDrawingAppearance {
+            components = input.insertionPointColor.usingColorSpace(.sRGB).map { [$0.redComponent, $0.greenComponent, $0.blueComponent] }
+        }
+        let rgb = try #require(components)
+        #expect(rgb.allSatisfy { abs($0 * 255 - CGFloat(expected)) < 1 })
+    }
 
     // Even if AppKit tries to set legacy style, EditorScrollView stays `.overlay`.
     scroll.scrollerStyle = .legacy

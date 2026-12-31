@@ -207,28 +207,28 @@ struct ConversationDetailView: View {
         let queued = fleet.pendingUserRows[conversation.id] ?? []
         let latestId = queued.isEmpty ? latestAssistantId(in: messages) : nil
         let liveStatus = fleet.liveStatusByConv[conversation.id]
-        let hasStreamingAssistant = messages.last?.role == .assistant && messages.last?.isStreaming == true
+        let streaming = messages.last(where: { $0.isStreaming })
+        let history = queued.isEmpty ? messages : messages.filter { message in !queued.contains { $0.id == message.id } }
 
         VStack(spacing: 0) {
             header
             if !detached { SessionNotices(fleet: fleet) }
-            ChatTimeline(lastID: queued.last?.id ?? messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
-                         ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
-                ForEach(messages) { message in
-                    if !queued.contains(where: { $0.id == message.id }) {
-                        ChatRow(
-                            target: target,
-                            fleet: fleet,
-                            message: message,
-                            group: nil,
-                            isLatestAssistant: message.id == latestId,
-                            liveStatus: message.isStreaming ? liveStatus : nil
-                        )
-                        .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [message.id: $0] }
-                        .id(message.id)
-                    }
+            ChatTimeline(lastID: queued.last?.id ?? history.last?.id, tailLength: (streaming ?? history.last)?.text.utf8.count ?? 0,
+                         ruler: ChatRulerIndex(queued.isEmpty ? history : history + queued.map(\.message)),
+                         interactionIDs: pending.map(\.id), pinID: fleet.sentMessagePins[target.bucket]) {
+                ForEach(history) { message in
+                    ChatRow(
+                        target: target,
+                        fleet: fleet,
+                        message: message,
+                        group: nil,
+                        isLatestAssistant: message.id == latestId,
+                        liveStatus: message.isStreaming ? liveStatus : nil
+                    )
+                    .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [message.id: $0] }
+                    .id(message.id)
                 }
-                if conversation.busy && !hasStreamingAssistant {
+                if conversation.busy && streaming == nil {
                     LoftThinkingView(
                         hasContent: false,
                         startAt: messages.last?.ts ?? conversation.updatedAt,
@@ -237,6 +237,7 @@ struct ConversationDetailView: View {
                 }
                 ForEach(queued) { row in
                     ChatRow(target: target, fleet: fleet, message: row.message, group: nil, queueState: row.state)
+                        .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [row.id: $0] }
                         .id(row.id)
                 }
             } interactions: {
@@ -244,6 +245,7 @@ struct ConversationDetailView: View {
             }
             ChatComposer(target: target, fleet: fleet)
         }
+        .modifier(ComposerModelLayer(target: target, fleet: fleet))
         .modifier(ChatDrop(target: target, fleet: fleet))
         .id(target.bucket)
     }
@@ -354,7 +356,7 @@ private struct EmptyCanvasView: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "square.and.arrow.down.on.square.fill")
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(SidebarPalette.text)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("从旧版桌面端导入 \(plan.importableCandidates.count) 台服务器")
                                     .font(.callout.weight(.semibold))
@@ -371,7 +373,7 @@ private struct EmptyCanvasView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .frame(width: 380)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))
+                        .background(RoundedRectangle(cornerRadius: 10).fill(SidebarPalette.text.opacity(0.12)))
                     }
                     .buttonStyle(.plain)
                 }

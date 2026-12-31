@@ -19,7 +19,7 @@ const vendor = {
 };
 const styles = (await fs.readFile(new URL("web/index.html", root), "utf8")).match(/<link[^>]+rel="stylesheet"[^>]*>/g).join("\n");
 
-async function fixture(t, viewport, { drafts = false, pending = [], touch = false } = {}) {
+async function fixture(t, viewport, { drafts = false, pending = [], touch = false, catalogs = [] } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
@@ -44,6 +44,10 @@ async function fixture(t, viewport, { drafts = false, pending = [], touch = fals
         bots: [], pending, serverTime: Date.now(), conversations: drafts ? [conv, otherConv] : [conv],
         workspaceRoot: "/tmp", quotaEnabled: false, sidebar: { recent: { next: null }, dirs: [] },
       };
+      if (url.pathname === "/api/agents/catalog") data = { agents: catalogs };
+      if (url.pathname.startsWith("/api/agents/") && url.pathname.endsWith("/models")) {
+        data = catalogs.find(a => url.pathname === `/api/agents/${a.id}/models`) ?? { models: [] };
+      }
       if (url.pathname === "/api/conversations/page") data = { conversations: [], next: null };
       if (url.pathname.endsWith("/history")) {
         const info = decodeURIComponent(url.pathname.split("/")[3]) === otherConv.key ? otherConv : conv;
@@ -345,6 +349,79 @@ test("新会话创建期间切走时迁移原草稿，发送确认保留另一�
   assert.equal(await page.locator(".composer .chip").count(), 0);
 });
 
+test("群组模型弹窗：成员默认路由按话题隔离，手动 @ 优先，取消后恢复自动路由", { timeout: 30000 }, async t => {
+  const bots = [
+    { botId: "lead", name: "莫斯", agent: "claude", isLead: true, model: "sonnet", effort: "medium" },
+    { botId: "marvin", name: "马文", agent: "codex", model: "sol", effort: "high" },
+    { botId: "amo", name: "阿莫", agent: "claude", model: "opus", effort: "high" },
+    { botId: "offline", name: "不可用", agent: "codex", unavailableReason: "已停用" },
+  ];
+  const levels = ["low", "medium", "high", "xhigh"];
+  const agents = [
+    { id: "claude", label: "Claude", models: ["sonnet", "opus", "haiku"].map((id, i) => ({ id, label: ["Sonnet 4.6", "Opus 4.6", "Haiku 4.5"][i], efforts: levels, defaultEffort: "medium" })) },
+    { id: "codex", label: "Codex", models: ["sol", "astra", "terra"].map((id, i) => ({ id, label: ["GPT-6.1 Sol", "GPT-6.1 Astra", "GPT-6.1 Terra"][i], efforts: levels, defaultEffort: "medium", fastMode: { description: "1.5x" } })) },
+  ];
+  const channel = { id: "team", name: "Agent Loft", isOwner: true, bots, botCount: 4, latestSeq: 0, topics: [{ id: "ui", title: "界面" }] };
+  const saved = [];
+  const page = await fixture(t, { width: 1110, height: 720 }, { drafts: true, catalogs: agents });
+  page.setDefaultTimeout(5000);
+  await page.route("**/api/channels", r => r.fulfill({ json: { channels: [channel] } }));
+  await page.route(/\/api\/channels\/team(\?.*)?$/, r => r.fulfill({ json: { channel, messages: [], pending: [] } }));
+  await page.route("**/api/channels/team/messages", r => {
+    saved.push(r.request().postDataJSON());
+    return r.fulfill({ json: {} });
+  });
+  const open = topic => page.evaluate(async id => (await import("/views/channels.js")).openChannel("team", id), topic);
+  const shot = async name => {
+    if (!process.env.LOFT_CHAT_RENDER) return;
+    const box = await page.locator(".ch-model-pill").boundingBox();
+    await page.screenshot({ path: `${process.env.LOFT_CHAT_RENDER}/web-${name}.png`, animations: "disabled",
+      clip: { x: Math.round(box.x + box.width - 440), y: Math.round(box.y - 340), width: 515, height: 399 } });
+  };
+  const toggle = page.locator(".ch-model-pill");
+  const recipients = page.getByRole("group", { name: "默认任务分配" });
+  const pick = name => recipients.getByRole("button", { name, exact: true });
+  const send = async text => {
+    const editor = page.locator(".ch-composer textarea");
+    await editor.fill(text);
+    await page.locator(".ch-composer .send-btn").click();
+    await page.waitForFunction(() => document.querySelector(".ch-composer textarea").value === "");
+    return saved.at(-1);
+  };
+  await open(null);
+  await toggle.filter({ hasText: "Sonnet 4.6" }).click();
+  await page.locator('.picker-option[aria-pressed="true"]').waitFor();
+  assert.equal(await pick("自动路由").getAttribute("aria-pressed"), "true");
+  assert.equal(await pick("@不可用").count(), 0);
+  await pick("@马文").hover();
+  await shot("route");
+  await pick("@马文").click();
+  await page.locator('.picker-provider[aria-selected="true"]').filter({ hasText: "Codex" }).waitFor();
+  assert.match(await toggle.textContent(), /@马文.*GPT-6.1 Sol/);
+  await shot("selected");
+  await toggle.click();
+  assert.deepEqual((await send("检查一下模型选择器")).targetBotIds, ["marvin"]);
+  assert.deepEqual((await send("再看一遍")).targetBotIds, ["marvin"]);
+  assert.equal((await send("@阿莫，检查一下")).targetBotIds, undefined);
+  assert.equal((await send("@全体 检查")).targetBotIds, undefined);
+  await open("ui");
+  assert.equal((await send("其他话题")).targetBotIds, undefined);
+  await open(null);
+  await toggle.click();
+  await pick("@马文").click();
+  await page.locator('.picker-provider[aria-selected="true"]').filter({ hasText: "Claude" }).waitFor();
+  assert.equal(await pick("自动路由").getAttribute("aria-pressed"), "true");
+  await page.mouse.move(20, 20);
+  await shot("auto");
+  await toggle.click();
+  assert.equal((await send("恢复自动分配")).targetBotIds, undefined);
+  await page.setViewportSize({ width: 390, height: 740 });
+  await toggle.click();
+  await pick("@阿莫").click();
+  await pick("自动路由").click();
+  const box = await page.locator(".model-pop").boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= 390);
+});
 test("群组草稿恢复引用和 Bot 选择，发送及刷新保持群组隔离", { timeout: 60000 }, async (t) => {
   const page = await fixture(t, { width: 1280, height: 800 }, { drafts: true });
   const id = "channel-1";
@@ -353,7 +430,7 @@ test("群组草稿恢复引用和 Bot 选择，发送及刷新保持群组隔离
   let deleted = false;
   await page.route("**/api/channels", (route) => route.fulfill({ json: { channels: deleted ? [] : [channel] } }));
   const message = { id: "ref", authorKind: "user", authorName: "发言者", text: "原消息", status: "done", createdAt: 1 };
-  await page.route(`**/api/channels/${id}`, (route) => {
+  await page.route(url => url.pathname === `/api/channels/${id}`, (route) => {
     if (route.request().method() === "DELETE") {
       deleted = true;
       return route.fulfill({ json: { ok: true } });
@@ -498,7 +575,7 @@ test("私聊补充只发送给选中轮次，独立问答不走当前发送队�
 
 test("群组调度按目标更新状态、保护他人任务，补充与新话题走各自入口", { timeout: 25000 }, async t => {
   const page = await fixture(t, { width: 390, height: 844 }, { drafts: true });
-  const channel = { id: "schedule", name: "调度", busy: true, bots: [{ botId: "b1", name: "小一" }, { botId: "b2", name: "小二" }] };
+  const channel = { id: "schedule", name: "调度", busy: true, bots: [{ botId: "b1", name: "小一", agent: "claude" }, { botId: "b2", name: "小二", agent: "codex" }] };
   const messages = [
     { authorId: "u1", authorKind: "user", seq: 1, id: "m0", text: "原任务", status: "completed", createdAt: 1 },
     { authorId: "u1", authorKind: "user", seq: 2, id: "m1", text: "追加条件", status: "queued", createdAt: 2 },
@@ -511,7 +588,7 @@ test("群组调度按目标更新状态、保护他人任务，补充与新话�
     { actorId: "u2", messageId: "m2", botId: "b2", taskId: "ctask_d", state: "queued", reason: "等待共享目录" },
   ];
   const posts = [];
-  await page.route("**/api/channels/schedule", route => route.fulfill({ json: { channel, messages, schedule } }));
+  await page.route("**/api/channels/schedule?topicId=main", route => route.fulfill({ json: { channel, messages, schedule } }));
   await page.route("**/api/channels/schedule/messages/*/cancel-queued*", route => {
     const u = new URL(route.request().url());
     posts.push(["cancel-queued", u.searchParams.get("taskId")]);
@@ -520,7 +597,7 @@ test("群组调度按目标更新状态、保护他人任务，补充与新话�
   for (const path of ["tasks/ctask_a/steer", "tasks/ctask_a/stop", "messages"]) {
     await page.route("**/api/channels/schedule/" + path, route => {
       posts.push([path, route.request().postDataJSON()]);
-      return route.fulfill({ json: {} });
+      return route.fulfill({ json: path === "messages" ? { userMessage: { id: "read-copy" } } : {} });
     });
   }
   await page.evaluate(async () => (await import("/views/channels.js")).openChannel("schedule"));
@@ -2363,7 +2440,7 @@ test("群组普通发送：晚到的重连快照不能覆盖刚顶到上方的�
   const pending = Promise.withResolvers();
   const release = Promise.withResolvers();
   let reads = 0;
-  await page.route("**/api/channels/lag", async route => {
+  await page.route("**/api/channels/lag?topicId=main", async route => {
     const read = ++reads;
     if (read === 2) {
       pending.resolve();

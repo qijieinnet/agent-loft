@@ -263,7 +263,7 @@ struct EditSessionTask: View {
                         Button(["日","一","二","三","四","五","六"][day]) {
                             if selected { schedule.days?.removeAll { $0 == day } }
                             else { schedule.days = (schedule.days ?? []) + [day] }
-                        }.tint(selected ? .accentColor : .secondary).buttonStyle(.borderedProminent)
+                        }.tint(selected ? SidebarPalette.text : .secondary).buttonStyle(.borderedProminent)
                     }
                 }
             }

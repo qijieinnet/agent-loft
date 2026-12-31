@@ -1106,10 +1106,27 @@ private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
             case ("GET", "/api/agents/codex/models"):
                 result = #"{"models":[{"value":"model-a","label":"A","efforts":["high"]}]}"#
             case ("POST", "/api/channels/group/bots/b/engine"):
-                guard json?["topicId"] as? String == "ask_1", json?["agent"] as? String == "codex",
-                      json?["model"] as? String == "model-a", json?["effort"] as? String == "high"
-                else { throw URLError(.badURL) }
-                result = #"{"channel":{"id":"group","name":"开发","bots":[{"botId":"b","name":"机器人","topicEngines":{"ask_1":{"agent":"codex","model":"model-a"}}}]}}"#
+                guard json?["topicId"] as? String == "ask_1", json?["agent"] as? String == "codex" else { throw URLError(.badURL) }
+                if let fast = json?["fastModel"] as? String {
+                    guard fast.isEmpty, json?["model"] == nil, json?["effort"] == nil,
+                          json?["setAsBotDefault"] == nil else { throw URLError(.badURL) }
+                    result = #"{"channel":{"id":"group","name":"开发","bots":[{"botId":"b","name":"机器人","topicEngines":{"ask_1":{"agent":"codex","model":"model-a"}}}]}}"#
+                } else {
+                    guard json?["model"] as? String == "model-a", json?["effort"] as? String == "high",
+                          json?["setAsBotDefault"] as? Bool == true else { throw URLError(.badURL) }
+                    result = #"{"defaultUpdated":true,"channel":{"id":"group","name":"开发","bots":[{"botId":"b","name":"机器人","canSetDefault":true,"topicEngines":{"ask_1":{"agent":"codex","model":"model-a","fastModel":"model-a"}}}]}}"#
+                }
+            case ("GET", "/api/conversations/conv/models"):
+                result = #"{"agent":"codex","current":"model-a","currentEffort":"high","fastModel":"model-a","models":[{"id":"model-a","fastMode":{"description":"2x"}}]}"#
+            case ("POST", "/api/conversations/conv/engine"):
+                guard json?["setAsBotDefault"] as? Bool == true, json?["agent"] as? String == "codex",
+                      json?["model"] as? String == "model-a" else { throw URLError(.badURL) }
+                result = #"{"info":{"key":"conv","agent":"codex","model":"model-a"},"deferred":true,"defaultUpdated":true}"#
+            case ("POST", "/api/conversations/conv/upload"):
+                guard request.value(forHTTPHeaderField: "Content-Type") == "text/plain", body == Data("file".utf8),
+                      URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "说明 + 1.txt"
+                else { throw URLError(.cannotDecodeContentData) }
+                result = #"{"kind":"file","name":"说明 + 1.txt","id":"file-token","size":4}"#
             case ("POST", "/api/channels/group/upload"):
                 guard request.value(forHTTPHeaderField: "Content-Type") == "image/png", body == Data([1, 2, 3]),
                       URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "截图.png"
@@ -1119,7 +1136,7 @@ private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
                 guard json?["text"] as? String == "", json?["uploads"] as? [String] == ["cu_1"],
                       json?["targetBotIds"] as? [String] == ["b"], json?["topicId"] as? String == "ask_1",
                       json?["replyToId"] as? String == "q" else { throw URLError(.badURL) }
-                result = "{}"
+                result = #"{"userMessage":{"id":"sent-id"}}"#
             default: throw URLError(.unsupportedURL)
             }
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
@@ -1144,12 +1161,24 @@ func channelComposerRequests() async throws {
     let api = LoftAPIClient(profileId: "chat", baseURL: URL(string: "https://chat.invalid")!, credentialStore: store, session: session)
     let models = try await api.fetchAgentModels(agent: "codex")
     #expect(models.first?.efforts == ["high"])
-    let channel = try await api.switchChannelEngine(channelId: "group", botId: "b", topicId: "ask_1",
-                                                    agent: "codex", model: models.first?.value, effort: "high")
-    #expect(channel.bots?.first?.topicEngines?["ask_1"]?.model == "model-a")
+    let result = try await api.switchChannelEngine(channelId: "group", botId: "b", change: .init(
+        agent: "codex", model: models.first?.value, effort: "high", topicId: "ask_1", setAsBotDefault: true))
+    let member = try #require(result.channel?.bots?.first)
+    #expect(result.defaultUpdated == true && member.canSetDefault == true)
+    #expect(member.topicEngines?["ask_1"]?.model == "model-a" && member.topicEngines?["ask_1"]?.fastModel == "model-a")
+    let off = try await api.switchChannelEngine(channelId: "group", botId: "b", change: .init(agent: "codex", fastModel: "", topicId: "ask_1"))
+    let updated = try #require(off.channel?.bots?.first?.topicEngines?["ask_1"])
+    #expect(updated.fastModel == nil && updated.model == "model-a")
+    let live = try await api.fetchConversationModels(convKey: "conv")
+    #expect(live.models.first?.fastMode?.description == "2x" && live.fastModel == "model-a" && live.currentEffort == "high")
+    let direct = try await api.switchEngine(convKey: "conv", change: .init(agent: "codex", model: "model-a", setAsBotDefault: true))
+    #expect(direct.info?.model == "model-a" && direct.defaultUpdated == true && direct.deferred == true)
+    let file = try await api.uploadConversationAttachment(convKey: "conv", data: Data("file".utf8), filename: "说明 + 1.txt", mimeType: "text/plain")
+    #expect(file.id == "file-token")
     let uploaded = try await api.uploadChannelAttachment(channelId: "group", data: Data([1, 2, 3]), filename: "截图.png", mimeType: "image/png")
-    try await api.sendChannelMessage(channelId: "group", text: "", clientMsgId: "chmsg_test", topicId: "ask_1",
-                                     targetBotIds: ["b"], uploads: [uploaded.id], replyToId: "q")
+    let id = try await api.sendChannelMessage(channelId: "group", text: "", clientMsgId: "chmsg_test", topicId: "ask_1",
+                                               targetBotIds: ["b"], uploads: [uploaded.id], replyToId: "q")
+    #expect(id == "sent-id")
 }
 
 @Test("Session menu uses scoped topic, thread, handoff, history and scheduling requests")

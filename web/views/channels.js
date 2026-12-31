@@ -183,6 +183,9 @@ const sendingChannels = new Set();
 
 export function currentChannelTopicId() { return C.topicId; }
 const currentDraftKey = () => channelDraftKey(C.id, C.topicId);
+// A preference belongs to this account and topic, not to a single draft. Do not persist across sign-outs.
+const channelRoutes = new Map();
+const currentRouteKey = () => `${S.user?.id ?? ""}:${currentDraftKey()}`;
 const topicQuery = () => "topicId=" + encodeURIComponent(C.topicId ?? "main");
 const itemTopic = (item) => item.topicId ?? item.convKey?.split(":topic:")[1] ?? null;
 const inCurrentTopic = (item) => itemTopic(item) === C.topicId;
@@ -892,7 +895,8 @@ async function refreshCurrentChannel(scrollBottom = false) {
     if (data.channel.archivedAt) {
       discardChannelDraft(id, C.topicId);
     } else {
-      const members = new Set((data.channel.bots ?? []).map((bot) => bot.botId));
+      const members = new Set((data.channel.bots ?? []).filter((bot) => !bot.unavailableReason).map((bot) => bot.botId));
+      if (!members.has(channelRoutes.get(currentRouteKey()))) channelRoutes.delete(currentRouteKey());
       const selected = [...C.selectedBots].filter((botId) => members.has(botId));
       if (selected.length !== C.selectedBots.size) {
         C.selectedBots = new Set(selected);
@@ -2115,40 +2119,33 @@ function syncChannelTargetBar() {
     }, "@" + bot.name)));
 }
 
-/**
- * 推导群聊输入框当前控制的目标 Bot（随 @提及 / 选中接收者 / 回复对象自动联动）：
- * 1) 显式选中了唯一一个接收 Bot；
- * 2) 输入框文本中 @提及 了唯一一个 Bot；
- * 3) 正在回复某位 Bot 的消息；
- * 4) 否则落到群负责人（leadBotId）或首位可用 Bot。
- */
-function effectiveChannelModelBot() {
-  const ch = C.detail?.channel;
-  const bots = ch?.bots ?? [];
-  if (!bots.length) return null;
-  const usable = bots.filter((b) => !b.unavailableReason);
-  const pool = usable.length ? usable : bots;
-  if (C.selectedBots.size === 1) {
-    const pickedId = [...C.selectedBots][0];
-    const hit = pool.find((b) => b.botId === pickedId);
-    if (hit) return hit;
-  }
-  const text = C.textareaEl?.value ?? "";
+// Match parseChannelMentions on the server. Never send a pinned ID over an explicit @ mention.
+function channelRoute(text = C.textareaEl?.value ?? "") {
+  const pool = (C.detail?.channel?.bots ?? []).filter(b => !b.unavailableReason);
+  const pinned = channelRoutes.get(currentRouteKey());
+  const lead = pool.find(b => b.isLead) ?? pool[0];
+  const explicit = pool.filter(b => C.selectedBots.has(b.botId));
+  if (explicit.length) return { bot: explicit[0], ids: explicit.map(b => b.botId) };
   if (text.includes("@")) {
-    const matched = pool.filter((b) => text.includes(`@${b.name}`));
-    if (matched.length === 1) return matched[0];
+    if (/(?:^|[\s(（])@(?:all|全体|所有人)(?=$|[\s,，.。:：;；)）!！?？])/iu.test(text)) return { bot: lead, ids: [] };
+    const lower = text.toLowerCase();
+    const mentions = pool.filter(b => [b.name, b.botId].some(value => {
+      if (!value) return false;
+      const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(?:^|[\\s(（])@${escaped}(?=$|[\\s,，.。:：;；)）!！?？])`, "iu").test(text) || lower.includes(`@${value.toLowerCase()} `);
+    }));
+    if (mentions.length) return { bot: mentions.length === 1 ? mentions[0] : lead, ids: [] };
   }
-  if (C.replyTo?.authorKind === "bot") {
-    const hit = pool.find((b) => b.botId === C.replyTo.authorId);
-    if (hit) return hit;
-  }
-  return pool.find((b) => b.isLead) ?? pool[0] ?? null;
+  const member = pool.find(b => b.botId === pinned);
+  if (member) return { bot: member, ids: [member.botId] };
+  const replied = C.replyTo?.authorKind === "bot" && pool.find(b => b.botId === C.replyTo.authorId);
+  return { bot: replied || lead, ids: [] };
 }
 
-function syncChannelModelButton() {
+function syncChannelModelButton(reopen = false) {
   if (!C.modelSlotEl) return;
   const ch = C.detail?.channel;
-  const bot = effectiveChannelModelBot();
+  const { bot } = channelRoute();
   if (!ch || ch.archivedAt || !bot) {
     fill(C.modelSlotEl);
     return;
@@ -2167,6 +2164,8 @@ function syncChannelModelButton() {
   const channelId = ch.id;
   const topicId = C.topicId;
   const botId = bot.botId;
+  const routeKey = currentRouteKey();
+  const pinned = channelRoutes.get(routeKey);
 
   const picker = ui.menu?.dataset.for === "ch-model" ? ui.menu : null;
   if (picker && !picker.matchesContext()) closeMenu();
@@ -2183,6 +2182,53 @@ function syncChannelModelButton() {
     h("span", { class: "ch-pill-bot-over" }, botAvatarNode),
   );
 
+  const openPicker = () => openChannelModelPicker({
+    routing: {
+      members: ch.bots.filter(b => !b.unavailableReason),
+      selected: pinned,
+      select(id) {
+        if (routeKey !== currentRouteKey()) return;
+        if (id) channelRoutes.set(routeKey, id);
+        else channelRoutes.delete(routeKey);
+        closeMenu();
+        syncChannelModelButton(true);
+      },
+    },
+    anchor: C.modelSlotEl,
+    channelId,
+    bot,
+    topicId,
+    readOnlyTopic: readOnly,
+    matchesContext: () => S.view === "channel" && C.id === channelId && C.topicId === topicId && channelRoute().bot?.botId === botId,
+    onOptimistic: (next) => {
+      if (C.id !== channelId || C.topicId !== topicId) return;
+      const target = C.detail?.channel?.bots?.find((b) => b.botId === botId);
+      if (!target) return;
+      if (topicId) {
+        target.topicEngines = {
+          ...(target.topicEngines ?? {}),
+          [topicId]: {
+            agent: next.agent,
+            ...(next.model ? { model: next.model } : {}),
+            ...(next.effort ? { effort: next.effort } : {}),
+            ...(next.fastModel ? { fastModel: next.fastModel } : {}),
+          },
+        };
+      } else {
+        target.agent = next.agent;
+        target.model = next.model;
+        target.effort = next.effort;
+        target.fastModel = next.fastModel;
+      }
+      syncChannelModelButton();
+    },
+    onUpdated: (res) => {
+      if (res?.channel && C.id === channelId && C.topicId === topicId) {
+        C.detail = { ...C.detail, ...res };
+        renderChannelComposer();
+      }
+    },
+  });
   fill(
     C.modelSlotEl,
     h(
@@ -2194,50 +2240,16 @@ function syncChannelModelButton() {
         "aria-label": `切换 ${bot.name} 的引擎与模型`,
         "aria-haspopup": "dialog",
         "aria-expanded": String(ui.menu?.dataset.for === "ch-model"),
-        onclick: () =>
-          void openChannelModelPicker({
-            anchor: C.modelSlotEl,
-            channelId,
-            bot,
-            topicId,
-            readOnlyTopic: readOnly,
-            matchesContext: () => S.view === "channel" && C.id === channelId && C.topicId === topicId && effectiveChannelModelBot()?.botId === botId,
-            onOptimistic: (next) => {
-              if (C.id !== channelId) return;
-              const target = C.detail?.channel?.bots?.find((b) => b.botId === botId);
-              if (!target) return;
-              if (topicId) {
-                target.topicEngines = {
-                  ...(target.topicEngines ?? {}),
-                  [topicId]: {
-                    agent: next.agent,
-                    ...(next.model ? { model: next.model } : {}),
-                    ...(next.effort ? { effort: next.effort } : {}),
-                    ...(next.fastModel ? { fastModel: next.fastModel } : {}),
-                  },
-                };
-              } else {
-                target.agent = next.agent;
-                target.model = next.model;
-                target.effort = next.effort;
-                target.fastModel = next.fastModel;
-              }
-              syncChannelModelButton();
-            },
-            onUpdated: (res) => {
-              if (res?.channel && C.id === channelId) {
-                C.detail = { ...C.detail, ...res };
-                renderChannelComposer();
-              }
-            },
-          }),
+        onclick: openPicker,
       },
       stackedIcon,
+      pinned === botId ? h("span", { class: "route-name" }, "@" + bot.name) : null,
       h("span", { class: "model-name" }, composerModelLabel(engine, displayModel)),
       effort ? h("span", { class: "sub", title: effort }, effortLabel(effort)) : null,
       h("span", { class: "picker-prompt" }, "选择推理强度"),
     ),
   );
+  if (reopen === true) void openPicker();
 }
 
 /** 仅同步群组输入框各局部槽位，不销毁重建 textarea（避免打断输入与 IME 组词） */
@@ -2690,7 +2702,7 @@ async function sendCurrentChannelMessage() {
     return;
   }
   const uploadIds = C.uploads.map((u) => u.id);
-  const targetBotIds = [...C.selectedBots];
+  const { ids: targetBotIds } = channelRoute(text);
   const replyToId = C.replyTo?.id;
 
   closeMentionMenu();

@@ -75,7 +75,7 @@ struct NewConversationSheet: View {
                                         Task { await loadFolders() }
                                     } label: {
                                         HStack(spacing: 6) {
-                                            Image(systemName: "folder.fill").foregroundStyle(.blue).font(.caption)
+                                            Image(systemName: "folder.fill").foregroundStyle(SidebarPalette.soft).font(.caption)
                                             Text(folder).font(.callout)
                                             Spacer()
                                             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)

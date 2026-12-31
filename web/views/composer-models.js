@@ -43,6 +43,7 @@ export async function openEngineModelPicker(opts) {
     allowEngineSwitch = true,
     readOnlyTopic = false,
     botContext = null,
+    routing,
     matchesContext,
     loadInitial,
     onOptimistic,
@@ -156,6 +157,31 @@ export async function openEngineModelPicker(opts) {
     if (isOpen()) renderUnified(false);
   }
 
+  function buildRouteBar() {
+    if (!routing || (routing.members.length < 2 && !routing.selected)) return null;
+    const option = (id, label) => {
+      const selected = routing.selected === id;
+      return h("button", {
+        type: "button", class: "picker-recipient", "aria-pressed": String(selected),
+        title: !id || selected ? "恢复自动路由" : `默认将任务交给 ${label}`,
+        onclick: () => routing.select(selected ? undefined : id),
+      }, label);
+    };
+    const bar = h("div", { class: "picker-providers picker-recipients", role: "group", "aria-label": "默认任务分配" },
+      option(undefined, "自动路由"), routing.members.map(b => option(b.botId, "@" + b.name)));
+    bar.addEventListener("wheel", scrollPills, { passive: false });
+    return bar;
+  }
+
+  function scrollPills(e) {
+    const bar = e.currentTarget;
+    if (bar.scrollWidth <= bar.clientWidth) return;
+    const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (!delta) return;
+    e.preventDefault();
+    bar.scrollLeft += delta;
+  }
+
   function buildProviderBar() {
     if (!allowEngineSwitch) return null;
     const list = providers.length ? providers : S.agents.filter((a) => a.enabled !== false).map((a) => ({
@@ -170,13 +196,7 @@ export async function openEngineModelPicker(opts) {
 
     const bar = h("div", { class: "picker-providers", role: "tablist", "aria-label": "切换引擎" });
     // 鼠标滚轮直接驱动引擎栏横向滚动，无需按住 Shift
-    bar.addEventListener("wheel", (e) => {
-      if (bar.scrollWidth <= bar.clientWidth) return;
-      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      if (!delta) return;
-      e.preventDefault();
-      bar.scrollLeft += delta;
-    }, { passive: false });
+    bar.addEventListener("wheel", scrollPills, { passive: false });
 
     for (const p of list) {
       const locked = readOnlyTopic && p.supportsReadOnly === false;
@@ -441,7 +461,8 @@ export async function openEngineModelPicker(opts) {
   }
 
   function renderUnified(focus) {
-    const prevBarScroll = pop.querySelector(".picker-providers")?.scrollLeft ?? 0;
+    const prevBarScroll = pop.querySelector(".picker-providers[role=tablist]")?.scrollLeft ?? 0;
+    const prevRoutes = pop.querySelector(".picker-recipients")?.scrollLeft;
     const prevListScroll = pop.querySelector(".picker-options")?.scrollTop ?? 0;
     const prevAgent = pop.dataset.browsingAgent;
 
@@ -481,10 +502,12 @@ export async function openEngineModelPicker(opts) {
       }
     };
     const bar = buildProviderBar();
+    const routes = buildRouteBar();
     const effortSection = buildEffortSection(targetAgent);
     const defToggle = buildBotDefaultToggle();
     fill(
       pop,
+      routes,
       bar ?? h("div", { class: "pop-head" }, "选择模型"),
       list,
       effortSection,
@@ -492,6 +515,10 @@ export async function openEngineModelPicker(opts) {
     );
     if (!shown.length) fill(list, h("div", { class: "pop-error" }, "暂无可选模型"));
     position();
+    if (routes) {
+      if (prevRoutes != null) routes.scrollLeft = prevRoutes;
+      else routes.querySelector('[aria-pressed="true"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
     if (bar) {
       bar.scrollLeft = prevBarScroll;
       if (prevAgent !== targetAgent) {
@@ -563,7 +590,7 @@ export async function openEngineModelPicker(opts) {
     if (!interacted) {
       provisional = false;
       renderData(detail);
-    } else if (allowEngineSwitch && !pop.querySelector(".picker-providers")) {
+    } else if (allowEngineSwitch && !pop.querySelector(".picker-providers[role=tablist]")) {
       renderUnified(false);
     }
   } catch (err) {
@@ -689,7 +716,7 @@ export async function openModelPicker(_view = "effort", catalog) {
 }
 
 /** 群聊输入框：为当前目标 Bot（主线或指定话题）一屏切换引擎、模型与思考程度 */
-export async function openChannelModelPicker({ anchor, channelId, bot, topicId, readOnlyTopic, matchesContext, onOptimistic, onUpdated }) {
+export async function openChannelModelPicker({ anchor, channelId, bot, topicId, routing, readOnlyTopic, matchesContext, onOptimistic, onUpdated }) {
   const topicCfg = topicId ? bot.topicEngines?.[topicId] : null;
   let activeAgent = topicCfg?.agent || bot.agent || "claude";
   const activeModel = topicCfg ? topicCfg.model : bot.model;
@@ -699,6 +726,7 @@ export async function openChannelModelPicker({ anchor, channelId, bot, topicId, 
   return openEngineModelPicker({
     anchor,
     menuTag: "ch-model",
+    routing,
     initialAgent: activeAgent,
     initialModel: activeModel,
     initialEffort: activeEffort,

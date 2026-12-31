@@ -82,7 +82,7 @@ private struct QuestionCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "questionmark.circle.fill")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(SidebarPalette.text)
                 Text(item.spec.title)
                     .font(.callout.weight(.semibold))
                 Spacer()
@@ -134,8 +134,8 @@ private struct QuestionCardView: View {
             }
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.07)))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(0.3), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10).fill(SidebarPalette.text.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(SidebarPalette.text.opacity(0.3), lineWidth: 1))
     }
 }
 
@@ -153,7 +153,7 @@ private struct FlowOptionsView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                            .foregroundStyle(isSelected ? SidebarPalette.text : .secondary)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(opt.label).font(.caption.weight(isSelected ? .semibold : .regular))
                             if let desc = opt.description, !desc.isEmpty {
@@ -166,7 +166,7 @@ private struct FlowOptionsView: View {
                     .padding(.vertical, 5)
                     .background(
                         RoundedRectangle(cornerRadius: 7)
-                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                            .fill(isSelected ? SidebarPalette.text.opacity(0.14) : Color.primary.opacity(0.04))
                     )
                 }
                 .buttonStyle(.plain)

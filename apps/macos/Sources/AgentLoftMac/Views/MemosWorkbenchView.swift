@@ -215,7 +215,7 @@ struct MemosWorkbenchView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: entry.directory ? "folder.fill" : "doc.text")
-                                    .foregroundStyle(entry.directory ? .blue : .secondary)
+                                    .foregroundStyle(entry.directory ? SidebarPalette.soft : .secondary)
                                     .font(.caption)
                                 Text(entry.name)
                                     .font(.callout.weight(activeFilePath == path ? .semibold : .regular))

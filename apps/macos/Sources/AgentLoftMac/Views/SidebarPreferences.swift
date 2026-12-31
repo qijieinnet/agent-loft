@@ -10,7 +10,7 @@ enum SidebarPalette {
     static let soft = gray(0x5d, 0xb4)
     static let faint = gray(0x8f, 0x8a)
     static let border = gray(0xe5, 0x3a)
-    static let accent = Color(red: 0.145, green: 0.388, blue: 0.922)
+    static let accent = text
 
     static func gray(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in

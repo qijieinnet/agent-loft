@@ -84,19 +84,39 @@ struct ChatEditor: NSViewRepresentable {
             }
         }
 
+        // A plain-text NSTextView otherwise disables Paste for an image-only clipboard
+        // and claims Finder drags as text before the enclosing SwiftUI drop target.
+        override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            ChatTransfer.pasteboardTypes + super.readablePasteboardTypes
+        }
+
+        override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+            ChatTransfer.pasteboardTypes + super.acceptableDragTypes
+        }
+
+        func receiveAttachments(from board: NSPasteboard) -> Bool {
+            guard isEditable, let owner, let items = board.pasteboardItems else { return false }
+            return ChatTransfer.receive(items.lazy.compactMap(ChatTransfer.init),
+                                        addFiles: owner.addFiles, pasteImage: owner.pasteImage)
+        }
+
         override func paste(_ sender: Any?) {
-            let board = NSPasteboard.general
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-               !urls.isEmpty {
-                owner?.addFiles(urls)
-            } else if let data = board.data(forType: .png) {
-                owner?.pasteImage(data)
-            } else if board.string(forType: .string) == nil, let tiff = board.data(forType: .tiff),
-                      let data = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                owner?.pasteImage(data)
-            } else {
-                super.pasteAsPlainText(sender)
-            }
+            if !receiveAttachments(from: .general) { super.pasteAsPlainText(sender) }
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if window?.firstResponder === self, event.modifierFlags.intersection([.shift, .option, .command, .control]) == .command,
+               event.charactersIgnoringModifiers == "v", receiveAttachments(from: .general) { return true }
+            return super.performKeyEquivalent(with: event)
+        }
+
+        override func dragOperation(for dragInfo: any NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+            if isEditable, ChatTransfer.pasteboardTypes.contains(type) { return .copy }
+            return super.dragOperation(for: dragInfo, type: type)
+        }
+
+        override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            receiveAttachments(from: sender.draggingPasteboard) || super.performDragOperation(sender)
         }
 
         override func keyDown(with event: NSEvent) {
@@ -181,6 +201,7 @@ struct ChatEditor: NSViewRepresentable {
         scroll.verticalScroller = scroller
         let input = Input(frame: .zero)
         input.isRichText = false
+        input.insertionPointColor = NSColor(SidebarPalette.text)
         input.allowsUndo = true
         input.drawsBackground = false
         input.isAutomaticQuoteSubstitutionEnabled = false

@@ -172,7 +172,7 @@ struct OpenUIRendererView: View {
             let value = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? "") : ""
             let delta = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
             let tone = args.count > 3 ? eval(args[3], in: doc).stringValue : nil
-            let color = toneColor(tone) ?? .accentColor
+            let color = toneColor(tone) ?? SidebarPalette.text
             return AnyView(
                 VStack(alignment: .leading, spacing: 4) {
                     Text(label)
@@ -198,7 +198,7 @@ struct OpenUIRendererView: View {
         case "Badge":
             let label = args.first.flatMap { eval($0, in: doc).stringValue } ?? ""
             let tone = args.count > 1 ? eval(args[1], in: doc).stringValue : nil
-            let color = toneColor(tone) ?? .accentColor
+            let color = toneColor(tone) ?? SidebarPalette.text
             return AnyView(
                 Text(label)
                     .font(.caption2.weight(.semibold))
@@ -248,7 +248,7 @@ struct OpenUIRendererView: View {
                             .foregroundStyle(.secondary)
                     }
                     ProgressView(value: safeVal, total: safeMax)
-                        .tint(toneColor(tone) ?? .accentColor)
+                        .tint(toneColor(tone) ?? SidebarPalette.text)
                 }
             )
 
@@ -426,7 +426,7 @@ struct OpenUIRendererView: View {
                     runAction(actionExpr, in: doc)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(variant == "ghost" ? .secondary : .accentColor)
+                .tint(variant == "ghost" ? .secondary : SidebarPalette.text)
                 .controlSize(.small)
             )
 

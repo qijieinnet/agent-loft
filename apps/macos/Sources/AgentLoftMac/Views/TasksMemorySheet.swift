@@ -177,8 +177,8 @@ struct TasksMemorySheet: View {
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill((tier == "core" ? Color.orange : Color.accentColor).opacity(0.16)))
-                                    .foregroundStyle(tier == "core" ? .orange : .accentColor)
+                                    .background(Capsule().fill((tier == "core" ? Color.orange : SidebarPalette.text).opacity(0.16)))
+                                    .foregroundStyle(tier == "core" ? .orange : SidebarPalette.text)
                             }
                             Text(item.text)
                                 .font(.callout)

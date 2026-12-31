@@ -12,15 +12,16 @@ public enum LoftWSEvent: Sendable {
     case streamState(convKey: String, busy: Bool)
     case streamResult(convKey: String, text: String, footer: String?, anchor: String?, at: Int64?, agent: String?, model: String?)
     case streamError(convKey: String, message: String)
-    case streamUser(convKey: String)
-    case queuedUser(ChatMessage)
+    case streamInterrupted(convKey: String, text: String)
+    case streamUser(ChatMessage, queued: Bool, supplement: Bool, fromWeb: Bool)
     case queueState(convKey: String, id: String, state: String)
     case userAnchor(convKey: String, id: String, anchor: String)
     case historyReset(convKey: String)
     case conversationUpdated(BootstrapConversationDTO)
-    case turnUpdated(convKey: String, turnId: String?, steerId: String? = nil)
+    case turnUpdated(convKey: String, turnId: String?, steerId: String? = nil, startedAt: Int64? = nil)
     case interactionUpdated(InteractionRecord)
     case channelMessage(channelId: String, message: ChannelMessage)
+    case channelMessageDeleted(channelId: String, messageId: String)
     case channelDelta(channelId: String, messageId: String, botId: String, delta: String, topicId: String?)
     case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String, topicId: String?)
     case channelSchedule(channelId: String, items: [ChannelScheduleItem])
@@ -59,6 +60,7 @@ public actor LoftWebSocketClient {
     private var continuation: AsyncStream<LoftWSEvent>.Continuation?
     private var stopped = false
     private var activeAccessToken: String?
+    private var deliveredSeq: [String: Int64] = [:]
     public private(set) var currentEpoch: String?
 
     public init(apiClient: LoftAPIClient, session: URLSession = .shared) {
@@ -128,6 +130,7 @@ public actor LoftWebSocketClient {
     }
 
     public func unsubscribe(convKey: String) async {
+        deliveredSeq[convKey] = nil
         await sendRaw(["t": "unsub", "key": convKey])
     }
 
@@ -306,7 +309,7 @@ public actor LoftWebSocketClient {
         continuation?.yield(.realtimeAudio(data))
     }
 
-    private func handleTextFrame(_ data: Data) {
+    func handleTextFrame(_ data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = object["t"] as? String else {
             return
@@ -319,6 +322,7 @@ public actor LoftWebSocketClient {
             let epoch = object["epoch"] as? String ?? ""
             let seq = (object["seq"] as? NSNumber)?.int64Value ?? 0
             let version = object["version"] as? String
+            deliveredSeq.removeAll()
             self.currentEpoch = epoch
             continuation?.yield(.connected(epoch: epoch, seq: seq, version: version))
 
@@ -346,28 +350,21 @@ public actor LoftWebSocketClient {
                let decoded = try? decoder.decode([InteractionRecord].self, from: pData) {
                 pendingList = decoded
             }
-            continuation?.yield(.replay(convKey: convKey, reset: reset, latestConvSeq: latestConvSeq, seq: seq, busy: busy, pending: pendingList))
-            if let events = object["events"] as? [[String: Any]] {
-                for env in events {
-                    if let evSeq = (env["seq"] as? NSNumber)?.int64Value {
-                        continuation?.yield(.hubSeq(convKey: convKey, seq: evSeq))
-                    }
-                    if let ev = env["ev"] as? [String: Any] {
-                        emitLiveEvent(convKey: convKey, ev: ev, rawData: data)
-                    }
+            // The replay cursor describes the end of the batch, not its beginning.
+            if reset {
+                deliveredSeq[convKey] = nil
+            } else {
+                for env in object["events"] as? [[String: Any]] ?? [] {
+                    emitEnvelope(env, convKey: convKey, rawData: data)
                 }
+                deliveredSeq[convKey] = max(deliveredSeq[convKey] ?? 0, seq)
             }
+            continuation?.yield(.replay(convKey: convKey, reset: reset, latestConvSeq: latestConvSeq, seq: seq, busy: busy, pending: pendingList))
 
         case "ev":
-            guard let convKey = object["key"] as? String,
-                  let ev = object["ev"] as? [String: Any] else {
-                continuation?.yield(.rawFrame(type: type, payload: data))
-                return
+            if let convKey = object["key"] as? String {
+                emitEnvelope(object, convKey: convKey, rawData: data)
             }
-            if let evSeq = (object["seq"] as? NSNumber)?.int64Value {
-                continuation?.yield(.hubSeq(convKey: convKey, seq: evSeq))
-            }
-            emitLiveEvent(convKey: convKey, ev: ev, rawData: data)
 
         case "conv":
             struct Frame: Decodable { let info: BootstrapConversationDTO }
@@ -388,6 +385,11 @@ public actor LoftWebSocketClient {
                let msgData = try? JSONSerialization.data(withJSONObject: msgRaw),
                let msg = try? decoder.decode(ChannelMessage.self, from: msgData) {
                 continuation?.yield(.channelMessage(channelId: channelId, message: msg))
+            }
+
+        case "ch-msg-del":
+            if let channelId = object["channelId"] as? String, let messageId = object["messageId"] as? String {
+                continuation?.yield(.channelMessageDeleted(channelId: channelId, messageId: messageId))
             }
 
         case "ch-delta":
@@ -447,10 +449,19 @@ public actor LoftWebSocketClient {
         }
     }
 
-    private func emitLiveEvent(convKey: String, ev: [String: Any], rawData: Data) {
-        guard let evType = ev["type"] as? String else {
+    private func emitEnvelope(_ envelope: [String: Any], convKey: String, rawData: Data) {
+        guard let ev = envelope["ev"] as? [String: Any], let evType = ev["type"] as? String else {
             continuation?.yield(.rawFrame(type: "ev", payload: rawData))
             return
+        }
+        // A second subscription can overlap in-flight live frames for this conversation.
+        let seq = (envelope["seq"] as? NSNumber)?.int64Value
+        if let seq, seq <= (deliveredSeq[convKey] ?? 0) { return }
+        defer {
+            if let seq {
+                deliveredSeq[convKey] = seq
+                continuation?.yield(.hubSeq(convKey: convKey, seq: seq))
+            }
         }
         switch evType {
         case "delta":
@@ -475,25 +486,22 @@ public actor LoftWebSocketClient {
         case "result":
             let text = ev["text"] as? String ?? ""
             let footer = ev["footer"] as? String
-            continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
             continuation?.yield(.streamResult(convKey: convKey, text: text, footer: footer, anchor: ev["anchor"] as? String,
                 at: (ev["at"] as? NSNumber)?.int64Value, agent: ev["agent"] as? String, model: ev["model"] as? String))
         case "error":
             let msg = ev["message"] as? String ?? ev["text"] as? String ?? "执行出错"
-            continuation?.yield(.turnUpdated(convKey: convKey, turnId: nil))
             continuation?.yield(.streamError(convKey: convKey, message: msg))
+        case "notice" where ev["interrupted"] as? Bool == true:
+            continuation?.yield(.streamInterrupted(convKey: convKey, text: ev["text"] as? String ?? "已中断。"))
         case "user":
-            if ev["queued"] as? Bool == true, let id = ev["id"] as? String {
-                let files = (ev["files"] ?? ev["attachments"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
-                    .flatMap { try? JSONDecoder().decode([AttachmentInfo].self, from: $0) } ?? []
-                continuation?.yield(.queuedUser(ChatMessage(id: id, convKey: convKey, seq: 0, role: .user,
-                    text: ev["text"] as? String ?? "", attachments: files, ts: 0)))
-            } else {
-                if let id = ev["id"] as? String, ev["supplement"] as? Bool != true {
-                    continuation?.yield(.turnUpdated(convKey: convKey, turnId: id))
-                }
-                continuation?.yield(.streamUser(convKey: convKey))
-            }
+            guard let id = ev["id"] as? String else { return }
+            let files = (ev["files"] ?? ev["attachments"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+                .flatMap { try? JSONDecoder().decode([AttachmentInfo].self, from: $0) } ?? []
+            let message = ChatMessage(id: id, convKey: convKey, seq: 0, role: .user,
+                text: ev["text"] as? String ?? "", attachments: files, ts: (envelope["ts"] as? NSNumber)?.int64Value ?? 0)
+            let origin = ev["origin"] as? [String: Any]
+            continuation?.yield(.streamUser(message, queued: ev["queued"] as? Bool == true,
+                supplement: ev["supplement"] as? Bool == true, fromWeb: origin?["channel"] as? String == "web"))
         case "user_anchor":
             if let id = ev["id"] as? String, let anchor = ev["anchor"] as? String {
                 continuation?.yield(.userAnchor(convKey: convKey, id: id, anchor: anchor))
@@ -505,9 +513,9 @@ public actor LoftWebSocketClient {
         case "history_reset":
             continuation?.yield(.historyReset(convKey: convKey))
         case "turn_start":
-            if let turnId = (ev["turnId"] as? String) ?? (ev["id"] as? String), !turnId.isEmpty {
-                continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId, steerId: ev["steerId"] as? String))
-            }
+            let turnId = (ev["turnId"] as? String) ?? (ev["id"] as? String)
+            continuation?.yield(.turnUpdated(convKey: convKey, turnId: turnId, steerId: ev["steerId"] as? String,
+                                             startedAt: (envelope["ts"] as? NSNumber)?.int64Value))
         default:
             continuation?.yield(.rawFrame(type: "ev:\(evType)", payload: rawData))
         }

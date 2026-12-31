@@ -100,7 +100,7 @@ struct ChatMessageRuler: View {
     let viewport: CGSize
     let activity: RulerActivity
     let jump: (String) -> Void
-    @ViewState private var expanded = false
+    @ViewState var expanded = false
     @ViewState private var hoveredID: String? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -185,6 +185,7 @@ struct ChatMessageRuler: View {
                 }.padding(6)
             }
             .frame(width: min(260, max(0, viewport.width - 46)), height: height)
+            .loftScrollbars()
             .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
             .shadow(color: .black.opacity(0.12), radius: 10, y: 3)

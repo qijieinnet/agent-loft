@@ -89,14 +89,14 @@ struct SidebarUsageStrip: View {
                 .overlay(alignment: .leading) {
                     if isDropBefore {
                         RoundedRectangle(cornerRadius: 1)
-                            .fill(Color.accentColor)
+                            .fill(SidebarPalette.text)
                             .frame(width: 2, height: 22)
                     }
                 }
                 .overlay(alignment: .trailing) {
                     if isDropAfter {
                         RoundedRectangle(cornerRadius: 1)
-                            .fill(Color.accentColor)
+                            .fill(SidebarPalette.text)
                             .frame(width: 2, height: 22)
                     }
                 }
@@ -574,7 +574,7 @@ enum UsageFormatting {
     static func barColor(usedPercent: Int) -> Color {
         if usedPercent >= 90 { return .red }
         if usedPercent >= 75 { return .orange }
-        return .accentColor
+        return SidebarPalette.text
     }
 
     static func relativeUpdateLabel(_ date: Date?) -> String {

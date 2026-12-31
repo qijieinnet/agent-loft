@@ -285,12 +285,12 @@ private struct SettingsLink: View {
                 Group {
                     if page.id == "weixin" { MessageGlyph.weixin.image(17) }
                     else if page.id == "bindings" { MessageGlyph.feishu.image(17) }
-                    else { Image(systemName: page.icon).foregroundStyle(selected ? Color.accentColor : SidebarPalette.soft) }
+                    else { Image(systemName: page.icon).foregroundStyle(selected ? SidebarPalette.text : SidebarPalette.soft) }
                 }.frame(width: 18)
                 Text(page.label).font(.system(size: 13, weight: selected ? .medium : .regular))
                 Spacer(minLength: 0)
             }.frame(height: 32).padding(.horizontal, 10).contentShape(Rectangle())
-                .background(selected ? Color.accentColor.opacity(0.15) : hovered ? SidebarPalette.hover : .clear,
+                .background(selected ? SidebarPalette.text.opacity(0.15) : hovered ? SidebarPalette.hover : .clear,
                             in: RoundedRectangle(cornerRadius: 8))
         }.buttonStyle(.plain).onHover { hovered = $0 }.accessibilityAddTraits(selected ? .isSelected : [])
     }

@@ -86,7 +86,7 @@ struct QuickAskSheet: View {
                             HStack {
                                 Text(item.role == "user" ? "提问" : "回答")
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(item.role == "user" ? Color.accentColor : .secondary)
+                                    .foregroundStyle(item.role == "user" ? SidebarPalette.text : .secondary)
                                 Spacer()
                                 if item.role == "assistant" {
                                     Button {
@@ -107,7 +107,7 @@ struct QuickAskSheet: View {
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(item.role == "user" ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.08)))
+                        .background(RoundedRectangle(cornerRadius: 8).fill(item.role == "user" ? SidebarPalette.text.opacity(0.1) : Color.secondary.opacity(0.08)))
                     }
 
                     if isStreaming {

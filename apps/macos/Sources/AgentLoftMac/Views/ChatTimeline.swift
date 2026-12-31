@@ -50,21 +50,22 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
     let tailLength: Int
     let ruler: ChatRulerIndex
     let interactionIDs: [String]
+    var pinID: String? = nil
     @ViewBuilder let content: () -> Content
     @ViewBuilder let interactions: () -> Interactions
-    @ViewState private var following = true
+    @ViewState private var position = ChatTimelinePosition()
+    @ViewState private var placement: ChatPinPlacement? = nil
     @ViewState private var coordinateSpace = UUID()
-    @ViewState private var bottom = true
-    @ViewState private var jumped = false
     @ViewState private var activity = RulerActivity()
     private let fadeHeight: CGFloat = 20
 
     var body: some View {
         GeometryReader { viewport in
             let space = coordinateSpace
-            // Capture before layout. A newly inserted card can change the measured
-            // distance to the bottom before onChange receives its IDs.
-            let wasFollowing = following
+            // A group POST can finish before the corresponding row arrives over WS.
+            let target = pinID.flatMap { id in ruler.entries.last(where: { $0.id == id })?.id }
+            let request = ChatPinRequest(id: target, placement: placement)
+            let pinTop = placement?.id == target ? placement?.top : nil
             let visibleHeight = viewport.size.height
             let trailingInset = ruler.visible ? min(40, max(20, 450 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
@@ -73,19 +74,32 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         LazyVStack(alignment: .leading, spacing: 6) { content() }
                         interactions()
                         // Stop the final row just above the fade when following the tail.
-                        Color.clear.frame(height: fadeHeight).id(coordinateSpace)
+                        Color.clear.frame(height: fadeHeight)
                     }
                     .padding(.leading, 20).padding(.trailing, trailingInset).padding(.top, 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .onGeometryChange(for: CGFloat.self) {
-                        $0.frame(in: .named(space)).maxY - visibleHeight
-                    } action: { distance in
-                        let atBottom = distance < 4
-                        if atBottom != bottom { bottom = atBottom }
-                        if atBottom && jumped { jumped = false }
-                        let shouldFollow = atBottom || (!jumped && distance < 84)
-                        if following != shouldFollow { following = shouldFollow }
+                    .backgroundPreferenceValue(ChatRowBounds.self) { anchors in
+                        if let target, let anchor = anchors[target] {
+                            GeometryReader { document in
+                                let row = ChatPinPlacement(id: target, top: document[anchor].minY)
+                                Color.clear.onChange(of: row, initial: true) { _, value in
+                                    if placement != value { placement = value }
+                                }
+                            }
+                        }
+                    }
+                    // A minimum rather than a fixed spacer: replies and approval cards
+                    // consume the remaining viewport in the very same layout pass.
+                    .frame(minHeight: pinTop.map { $0 + visibleHeight }, alignment: .top)
+                    .id(coordinateSpace)
+                    .onGeometryChange(for: ChatTimelinePosition.Layout.self) {
+                        .init(document: $0.frame(in: .named(space)), viewportHeight: visibleHeight)
+                    } action: { layout in
+                        let grew = position.moved(layout, pinTop: pinTop)
+                        if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
+                            proxy.scrollTo(space, anchor: .bottom)
+                        }
                         if ruler.visible { activity.mark() }
                     }
                 }
@@ -98,12 +112,10 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                                 let y = frame[bounds].minY
                                 return y <= visibleHeight * 0.3 ? (id, y) : nil
                             }.max { $0.1 < $1.1 }?.0
-                            ChatMessageRuler(index: ruler, activeID: ruler.active(atBottom: bottom, row: row),
+                            ChatMessageRuler(index: ruler, activeID: ruler.active(atBottom: position.bottom, row: row),
                                              viewport: frame.size, activity: activity) { id in
-                                // A short final turn may already be fully visible at the bottom.
-                                // In that case no geometry update will arrive to restore following.
-                                if !bottom { following = false }
-                                jumped = true
+                                if id == target { position.mode = .pinned }
+                                else if !position.bottom || id != ruler.entries.last?.id { position.mode = .reading }
                                 proxy.scrollTo(id, anchor: .top)
                             }
                             .frame(height: visibleHeight)
@@ -111,16 +123,15 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if !bottom {
+                    if !position.bottom {
                         LinearGradient(colors: [.clear, ChatColor.background], startPoint: .top, endPoint: .bottom)
                             .frame(height: fadeHeight).allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if !following {
+                    if !position.bottom && position.mode != .tail {
                         ChatIcon("arrow.down", "回到最新消息", size: 34) {
-                            jumped = false
-                            following = true
+                            position.mode = .tail
                             withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
                         }
                         .background(ChatColor.background, in: Circle())
@@ -128,26 +139,32 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         .shadow(color: .black.opacity(0.12), radius: 5, y: 2).padding(.bottom, 10)
                     }
                 }
-                .task {
-                    // ScrollViewReader needs the lazy stack to have measured the first screen.
+                .task(id: request) {
                     await Task.yield()
-                    if !Task.isCancelled, lastID != nil || !interactionIDs.isEmpty { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
-                }
-                .onChange(of: lastID) { previous, next in
-                    if next != nil && (previous == nil || following) {
-                        proxy.scrollTo(coordinateSpace, anchor: .bottom)
+                    guard !Task.isCancelled else { return }
+                    switch request {
+                    case .tail:
+                        placement = nil
+                        guard position.mode != .reading else { return }
+                        position.mode = .tail
+                        if lastID != nil || !interactionIDs.isEmpty { proxy.scrollTo(space, anchor: .bottom) }
+                    case .reveal(let id), .align(let id):
+                        position.mode = .pinned
+                        proxy.scrollTo(id, anchor: .top)
                     }
                 }
-                .onChange(of: interactionIDs) { _, _ in
-                    // Resolve the bottom anchor after SwiftUI measures the new card.
-                    guard wasFollowing else { return }
+                .onChange(of: lastID) { _, next in
+                    if next != nil && position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
+                }
+                .onChange(of: interactionIDs) { previous, next in
+                    guard position.mode != .reading, next.contains(where: { !previous.contains($0) }) else { return }
                     Task { @MainActor in
                         await Task.yield()
-                        if !jumped { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
+                        if position.mode != .reading { proxy.scrollTo(space, anchor: .bottom) }
                     }
                 }
                 .onChange(of: tailLength) { _, _ in
-                    if following { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
+                    if position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
                 }
             }
         }
@@ -171,15 +188,11 @@ struct ChatDrop: ViewModifier {
                         .padding(8).allowsHitTesting(false)
                 }
             }
-            .dropDestination(for: URL.self) { urls, _ in
-                let files = urls.filter(\.isFileURL)
-                guard !files.isEmpty else { return false }
-                fleet.stageFileURLs(files, server: target.server, bucket: key)
-                return true
+            .dropDestination(for: ChatTransfer.self) { items, _ in
+                ChatTransfer.receive(items, addFiles: { fleet.stageFileURLs($0, target: target) },
+                                     pasteImage: { fleet.stagePastedImage($0, target: target) })
             } isTargeted: { dropping = $0 }
     }
-
-    private var key: String { target.bucket }
 }
 
 /// Web-faithful formatting helpers for reply bottom bars (`reply-actions.js`).

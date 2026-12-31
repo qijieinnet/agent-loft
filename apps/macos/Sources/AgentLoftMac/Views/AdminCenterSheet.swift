@@ -457,7 +457,7 @@ struct AdminCenterSheet: View {
                                     .font(.caption2.monospaced())
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                    .background(Capsule().fill(SidebarPalette.text.opacity(0.14)))
                                 if srv.shared == true {
                                     Text("共享").font(.caption2).foregroundStyle(.secondary)
                                 }
@@ -543,7 +543,7 @@ struct AdminCenterSheet: View {
                                             .font(.caption2)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(Capsule().fill(user.role == "admin" ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.14)))
+                                            .background(Capsule().fill(user.role == "admin" ? SidebarPalette.text.opacity(0.16) : Color.secondary.opacity(0.14)))
                                         if user.id == currentUserId {
                                             Text("当前账号").font(.caption2).foregroundStyle(.green)
                                         }

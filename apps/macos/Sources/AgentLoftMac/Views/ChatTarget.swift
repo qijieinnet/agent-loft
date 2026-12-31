@@ -40,14 +40,47 @@ enum ChatTarget {
     }
     var bots: [ChannelBotItem] { (channel?.bots ?? []).filter { $0.unavailableReason == nil } }
 
-    func modelBot(selected: Set<String>, text: String, quote: ChannelMessage?) -> ChannelBotItem? {
+    /// An explicit recipient belongs to one draft. The picker preference survives sending.
+    /// Leave textual mentions to the server, including multiple recipients and @all.
+    func routing(selected: Set<String>, text: String, quote: ChannelMessage?, preferred: String?) -> ChannelRouting {
         let available = bots
-        if selected.count == 1, let hit = available.first(where: { selected.contains($0.botId) }) { return hit }
-        let mentioned = available.filter { text.contains("@\($0.name)") }
-        if mentioned.count == 1 { return mentioned.first }
-        if quote?.authorKind == "bot", let hit = available.first(where: { $0.botId == quote?.authorId }) { return hit }
-        return available.first(where: { $0.isLead == true }) ?? available.first
+        let explicit = available.filter { selected.contains($0.botId) }
+        let pinned = available.first { $0.botId == preferred }
+        let lead = available.first { $0.isLead == true } ?? available.first
+        if !explicit.isEmpty { return .init(bot: explicit.first, ids: explicit.map(\.botId).sorted()) }
+        if text.contains("@") {
+            if text.firstMatch(of: #/(?:^|[\s(（])@(?:all|全体|所有人)(?=$|[\s,，.。:：;；)）!！?？])/#.ignoresCase()) != nil {
+                return .init(bot: lead, ids: [])
+            }
+            var mentions: [ChannelBotItem] = []
+            for member in available where Self.mentions(member.name, in: text) || Self.mentions(member.botId, in: text) {
+                mentions.append(member)
+            }
+            if !mentions.isEmpty { return .init(bot: mentions.count == 1 ? mentions.first : lead, ids: []) }
+        }
+        if let pinned { return .init(bot: pinned, ids: [pinned.botId]) }
+        let replied = quote?.authorKind == "bot" ? available.first { $0.botId == quote?.authorId } : nil
+        return .init(bot: replied ?? lead, ids: [])
     }
+
+    private static func mentions(_ name: String, in text: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        let token = "@" + name
+        var rest = text[...]
+        while let range = rest.range(of: token, options: .caseInsensitive) {
+            let left = text[..<range.lowerBound].last
+            let right = text[range.upperBound...].first
+            if right == " " || ((left == nil || left?.isWhitespace == true || left == "(" || left == "（") &&
+                (right == nil || right?.isWhitespace == true || right.map { ",，.。:：;；)）!！?？".contains($0) } == true)) { return true }
+            rest = text[range.upperBound...]
+        }
+        return false
+    }
+}
+
+struct ChannelRouting {
+    let bot: ChannelBotItem?
+    let ids: [String]
 }
 
 struct ChatCompletion: Identifiable, Equatable {

@@ -176,10 +176,10 @@ struct MenuBarView: View {
                     if busyCount > 0 {
                         Text("\(busyCount) 运行中")
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(SidebarPalette.text)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            .background(Capsule().fill(SidebarPalette.text.opacity(0.14)))
                     }
                     if !connected {
                         Text(statusLabel(fleet.statuses[profile.id]))

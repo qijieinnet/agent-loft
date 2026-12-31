@@ -312,7 +312,7 @@ struct LegacyServerUpgradeSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(SidebarPalette.text)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("升级服务端 · \(profile.icon) \(profile.name)")
                         .font(.headline)

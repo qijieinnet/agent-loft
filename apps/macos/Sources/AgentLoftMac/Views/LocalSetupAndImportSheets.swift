@@ -24,7 +24,7 @@ struct LocalServerSetupSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: step == 0 ? "key.fill" : "checkmark.shield.fill")
                     .font(.title3)
-                    .foregroundStyle(step == 0 ? Color.accentColor : Color.green)
+                    .foregroundStyle(step == 0 ? SidebarPalette.text : Color.green)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(step == 0 ? "设置本机服务端密码" : "检查本机 Agent 环境")
                         .font(.headline)
@@ -227,7 +227,7 @@ struct LegacyDesktopImportSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "square.and.arrow.down.on.square")
                     .font(.title3)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(SidebarPalette.text)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("从旧版桌面端导入服务器")
                         .font(.headline)

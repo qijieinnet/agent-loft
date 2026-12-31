@@ -61,6 +61,10 @@ public struct AgentDescriptor: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
+    public struct FastMode: Codable, Sendable, Hashable {
+        public let description: String?
+    }
+    public let fastMode: FastMode?
     public var id: String { value }
     public let value: String
     public let label: String
@@ -70,7 +74,7 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
     public let isDefault: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, value, label, name, description, efforts, defaultEffort, isDefault
+        case id, value, label, name, description, efforts, defaultEffort, isDefault, fastMode
     }
 
     public init(
@@ -81,6 +85,7 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
         defaultEffort: String? = nil,
         isDefault: Bool? = nil
     ) {
+        self.fastMode = nil
         self.value = value
         self.label = label
         self.description = description
@@ -102,6 +107,7 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
         self.description = try c.decodeIfPresent(String.self, forKey: .description)
         self.efforts = try c.decodeIfPresent([String].self, forKey: .efforts)
         self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        self.fastMode = try c.decodeIfPresent(FastMode.self, forKey: .fastMode)
         self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault)
     }
 
@@ -112,6 +118,7 @@ public struct ConversationModelItem: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(description, forKey: .description)
         try c.encodeIfPresent(efforts, forKey: .efforts)
         try c.encodeIfPresent(defaultEffort, forKey: .defaultEffort)
+        try c.encodeIfPresent(fastMode, forKey: .fastMode)
         try c.encodeIfPresent(isDefault, forKey: .isDefault)
     }
 }
@@ -164,22 +171,13 @@ public struct AgentCatalogsResponse: Codable, Sendable {
 }
 
 public struct ConversationModelsResponse: Codable, Sendable {
+    public let agent: String?
     public let models: [ConversationModelItem]
     public let current: String?
-    public let effort: String?
+    public let currentEffort: String?
+    public let fastModel: String?
+    public let effortSupported: Bool?
     public let defaults: AgentCatalogDefaults?
-
-    public init(
-        models: [ConversationModelItem],
-        current: String? = nil,
-        effort: String? = nil,
-        defaults: AgentCatalogDefaults? = nil
-    ) {
-        self.models = models
-        self.current = current
-        self.effort = effort
-        self.defaults = defaults
-    }
 }
 
 public struct ContextUsageDTO: Codable, Sendable, Hashable {
@@ -357,6 +355,7 @@ public struct BotThreadSummary: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct BotExpertBadge: Codable, Sendable, Hashable {
+    public let effort: String?
     public let avatar: String?
     public let access: String?
     public let builtin: Bool?
@@ -385,6 +384,7 @@ public struct CustomSlashCommand: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
+    public let owner: String?
     public let archivedThreadCount: Int?
     public let soul: String?
     public let members: [BotMember]?
@@ -393,7 +393,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let description: String?
     public let avatar: String?
     public let agent: String?
-    public let engine: String?
+    public var engine: String?
     public let expertId: String?
     public let cwd: String?
     public let expert: BotExpertBadge?
@@ -502,7 +502,10 @@ public struct ChannelEngine: Codable, Sendable, Hashable {
     public var model: String?
     public var effort: String?
 
-    public init(agent: String, model: String? = nil, effort: String? = nil) {
+    public var fastModel: String?
+
+    public init(agent: String, model: String? = nil, effort: String? = nil, fastModel: String? = nil) {
+        self.fastModel = fastModel
         self.agent = agent
         self.model = model
         self.effort = effort
@@ -510,6 +513,9 @@ public struct ChannelEngine: Codable, Sendable, Hashable {
 }
 
 public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
+    public let fastModel: String?
+    public let expertId: String?
+    public let canSetDefault: Bool?
     public let roleNote: String?
     public var id: String { botId }
     public let botId: String
@@ -960,6 +966,7 @@ public struct SyncDeltaResponse: Codable, Sendable {
 }
 
 public struct BootstrapConversationDTO: Codable, Sendable {
+    public let fastModel: String?
     public let canRewind: Bool?
     public let sessionId: String?
     public let runtimeModel: String?

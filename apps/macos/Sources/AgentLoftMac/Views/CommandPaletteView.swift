@@ -187,15 +187,15 @@ struct CommandPaletteSheet: View {
                                     HStack(spacing: 10) {
                                         Image(systemName: item.icon)
                                             .frame(width: 20)
-                                            .foregroundStyle(selected ? Color.white : Color.accentColor)
+                                            .foregroundStyle(selected ? ChatColor.background : SidebarPalette.text)
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(item.title)
                                                 .font(.callout.weight(.medium))
-                                                .foregroundStyle(selected ? .white : .primary)
+                                                .foregroundStyle(selected ? ChatColor.background : .primary)
                                                 .lineLimit(1)
                                             Text(item.subtitle)
                                                 .font(.caption2)
-                                                .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                                                .foregroundStyle(selected ? ChatColor.background.opacity(0.85) : .secondary)
                                                 .lineLimit(1)
                                         }
                                         Spacer()
@@ -204,7 +204,7 @@ struct CommandPaletteSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Capsule().fill(selected ? Color.white.opacity(0.22) : Color.primary.opacity(0.06)))
-                                            .foregroundStyle(selected ? .white : .secondary)
+                                            .foregroundStyle(selected ? ChatColor.background : .secondary)
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 8)

@@ -117,7 +117,7 @@ struct LibrarySheet: View {
                         HStack(spacing: 10) {
                             Image(systemName: iconFor(file))
                                 .font(.title3)
-                                .foregroundStyle(file.kind == "image" ? .blue : .secondary)
+                                .foregroundStyle(file.kind == "image" ? SidebarPalette.soft : .secondary)
                                 .frame(width: 26)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(file.name).font(.callout.weight(.medium)).lineLimit(1)

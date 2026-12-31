@@ -24,7 +24,7 @@ final class LoftPanel: NSWindow, NSWindowDelegate {
         self.title = title
         self.onClose = onClose
         delegate = self
-        let root = content.environment(\.closeLoftWindow, { [weak self] in self?.performClose(nil) })
+        let root = content.tint(SidebarPalette.text).environment(\.closeLoftWindow, { [weak self] in self?.performClose(nil) })
         let host = NSHostingController(rootView: root)
         contentViewController = host
         setContentSize(host.sizeThatFits(in: CGSize(width: 920, height: 640)))

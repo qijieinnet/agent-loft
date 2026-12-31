@@ -334,6 +334,13 @@ button.ctx-item:hover {
   text-overflow: ellipsis;
 }
 
+.model-pill .route-name {
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  font-weight: 500;
+}
 .model-pill .sub {
   color: var(--fg-soft);
   flex-shrink: 0;
