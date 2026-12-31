@@ -1628,7 +1628,7 @@ test("助手中心入口、旧技能链接和设置字段直达在刷新后均�
   await page.waitForFunction(() => document.activeElement?.dataset.section === "port");
 });
 
-test("侧栏只筛选快捷额度，AGY 不显示来源前缀且三方行缩进对齐，全不选仍可悬停查看所有窗口", async t => {
+test("侧栏底部以圆环图标展示快捷额度，AGY 按 Gemini 优先分环，支持切换剩余/已用，全不选仍可悬停查看所有窗口", async t => {
   const windows = [
     { id: "3p-5h", short: "3P 5h", label: "第三方模型 · 5 小时", percent: 20 },
     { id: "3p-weekly", short: "3P 7d", label: "第三方模型 · 每周", percent: 30 },
@@ -1639,47 +1639,49 @@ test("侧栏只筛选快捷额度，AGY 不显示来源前缀且三方行缩进�
     bootstrap: { quotaEnabled: true, agents: [{ id: "agy", enabled: true, allowed: true }] } });
   const button = page.locator(".quota-btn");
   await button.waitFor();
-  assert.equal(await button.locator(".quota-cell").count(), 2);
-  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["5h", "7d"]);
+  // 默认选中前 2 个窗口（3p-5h + 3p-weekly）合为一个双弧圆环
+  assert.equal(await button.locator(".usage-ring-chip").count(), 1);
+  assert.equal(await button.locator(".usage-ring-chip").first().getAttribute("data-group"), "3p");
   const settings = async () => {
     await page.evaluate(() => document.dispatchEvent(new CustomEvent("aim:open-settings", { detail: "quota" })));
     await page.locator("#quota-compact-settings input").first().waitFor();
   };
   const close = () => page.evaluate(() => window.ui.settings.close());
-  // 同时勾选 Gemini 和三方：即使服务端返回里三方在前，侧栏也把 Gemini 排在上方，三方不显示 AGY 图标但保持缩进
+  // 同时勾选 Gemini 和三方：Gemini 圆环排在三方圆环前面
   await settings();
   const boxes = page.locator("#quota-compact-settings input");
   await boxes.nth(2).check();
   await boxes.nth(3).check();
   await close();
-  const rows = button.locator(".quota-row");
-  assert.equal(await rows.count(), 2);
-  assert.deepEqual(await rows.nth(0).locator(".q-label").allTextContents(), ["5h", "7d"]);
-  assert.deepEqual(await rows.nth(0).locator(".q-pct").allTextContents(), ["1%", "4%"]);
-  assert.equal(await rows.nth(0).locator(".quota-icon svg").count(), 1);
-  assert.deepEqual(await rows.nth(1).locator(".q-label").allTextContents(), ["5h", "7d"]);
-  assert.deepEqual(await rows.nth(1).locator(".q-pct").allTextContents(), ["20%", "30%"]);
-  assert.equal(await rows.nth(1).locator(".quota-icon svg").count(), 0);
-  assert.equal(await rows.nth(1).locator(".quota-icon-spacer").count(), 1);
-  const firstLeft = (await rows.nth(0).locator(".quota-cell").first().boundingBox()).x;
-  const secondLeft = (await rows.nth(1).locator(".quota-cell").first().boundingBox()).x;
-  assert.ok(Math.abs(firstLeft - secondLeft) < 1, `三方行未与 Gemini 行对齐：${firstLeft} vs ${secondLeft}`);
-  // 只留三方周额度：仍显示 AGY 图标，且不带 3P 前缀
+  const rings = button.locator(".usage-ring-chip");
+  assert.equal(await rings.count(), 2);
+  assert.equal(await rings.nth(0).getAttribute("data-group"), "gemini");
+  assert.equal(await rings.nth(1).getAttribute("data-group"), "3p");
+  assert.equal(await rings.nth(0).locator("svg.usage-ring-svg").count(), 1);
+  assert.equal(await rings.nth(1).locator("svg.usage-ring-svg").count(), 1);
+  // 悬停打开详情弹窗并测试「剩余 / 已用」切换
+  await button.hover();
+  await page.locator(".quota-tip").waitFor({ state: "visible" });
+  assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.label));
+  assert.deepEqual(await page.locator(".quota-tip .qt-pct").allTextContents(), ["80%", "70%", "99%", "96%"]);
+  await page.locator(".qt-mode-btn", { hasText: "已用" }).click();
+  assert.deepEqual(await page.locator(".quota-tip .qt-pct").allTextContents(), ["20%", "30%", "1%", "4%"]);
+  // 只留三方周额度：单圆环且刷新后保持
   await settings();
   await boxes.nth(0).uncheck();
   await boxes.nth(2).uncheck();
   await boxes.nth(3).uncheck();
   await close();
-  assert.equal(await rows.count(), 1);
-  assert.equal(await rows.nth(0).locator(".quota-icon svg").count(), 1);
-  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["7d"]);
+  assert.equal(await rings.count(), 1);
+  assert.equal(await rings.first().getAttribute("data-group"), "3p");
   await page.reload();
   await button.waitFor();
-  assert.deepEqual(await button.locator(".q-label").allTextContents(), ["7d"]);
+  assert.equal(await button.locator(".usage-ring-chip").count(), 1);
+  // 全不选时显示「额度」兜底，悬停仍看全部明细
   await settings();
   await boxes.nth(1).uncheck();
   await close();
-  assert.equal(await button.innerText(), "额度");
+  assert.equal((await button.innerText()).trim(), "额度");
   await button.hover();
   await page.locator(".quota-tip").waitFor({ state: "visible" });
   assert.deepEqual(await page.locator(".quota-tip .qt-name").allTextContents(), windows.map(w => w.label));

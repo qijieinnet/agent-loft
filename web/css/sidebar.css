@@ -403,18 +403,36 @@ button.conv-group:hover {
 }
 
 .side-bottom {
+  position: relative;
   border-top: 1px solid var(--border);
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
 }
 
 /* 没有额度或设备资源可显示：连上面的分隔线一起藏起来 */
 .side-bottom[hidden],
 .quota[hidden] {
   display: none;
+}
+
+/* 额度与设备资源同时可见时，中间放一条细竖线（与菜单栏 / macOS 侧栏一致） */
+.side-bottom .quota:not([hidden]) + .sys-metrics:not([hidden]) {
+  display: flex;
+  align-items: center;
+}
+
+.side-bottom .quota:not([hidden]) + .sys-metrics:not([hidden])::before {
+  content: "";
+  display: block;
+  width: 1px;
+  height: 15px;
+  margin: 0 5px;
+  background: var(--border);
+  flex-shrink: 0;
 }
 
 .conv-item .expert-mark {
@@ -482,21 +500,21 @@ button.conv-group:hover {
   }
 }
 
-/* ---- 侧栏底部的额度 ---- */
+/* ---- 侧栏底部的额度与设备资源圆环 ---- */
 .quota {
-  position: relative;
-  flex: 1;
+  position: static;
+  flex: 0 0 auto;
   min-width: 0;
 }
 
 .quota-btn {
-  display: flex;
-  flex-direction: column;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   gap: 4px;
-  width: 100%;
-  padding: 5px 6px;
+  padding: 2px 3px;
   border-radius: 8px;
-  text-align: left;
+  color: var(--fg);
 }
 
 .quota-btn:hover {
@@ -507,104 +525,46 @@ button.conv-group:hover {
   opacity: 0.6;
 }
 
-.quota-row {
-  display: flex;
+.usage-ring-chip {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--fg-soft);
-  font-variant-numeric: tabular-nums;
+  justify-content: center;
+  width: 28px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--fg);
+  transition: background 0.12s;
 }
 
-.quota-icon svg {
-  width: 13px;
-  height: 13px;
+.usage-ring-chip:hover {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 
-.quota-icon {
-  display: inline-grid;
-  width: 13px;
-  height: 13px;
-  color: var(--fg-soft);
-  flex-shrink: 0;
-}
-
-.quota-cell {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-}
-
-.q-label {
-  color: var(--fg-faint);
-  flex-shrink: 0;
-}
-
-.q-bar {
-  flex: 1;
-  min-width: 14px;
-  height: 4px;
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--fg-faint) 22%, transparent);
-  overflow: hidden;
-}
-
-.q-bar i {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--fg-soft);
-}
-
-.q-pct {
-  flex-shrink: 0;
-  min-width: 26px;
-  text-align: right;
-}
-
-.quota-cell.warn .q-bar i {
-  background: #f59f00;
-}
-
-.quota-cell.danger .q-bar i {
-  background: var(--danger);
-}
-
-.quota-cell.danger .q-pct {
+.usage-ring-chip.reached {
   color: var(--danger);
 }
 
-.quota-cell.warn .metrics-inline-val {
-  color: #b36200;
+.usage-ring-svg {
+  display: block;
+  flex-shrink: 0;
 }
 
-.metrics-val-cell {
-  justify-content: space-between;
+.usage-ring-fallback {
+  font-size: 12px;
+  color: var(--fg-soft);
+  padding: 4px 8px;
 }
 
-.metrics-inline-val {
-  min-width: 0;
-  color: var(--fg);
-}
-
-@media (prefers-color-scheme: dark) {
-  .quota-cell.warn .metrics-inline-val {
-    color: #f59f00;
-  }
-}
-
-/* hover 详情：从底部向上弹出 */
+/* hover 详情：锚定在 .side-bottom 上方，完整展示所有圆环与明细 */
 .quota-tip {
   position: absolute;
-  left: 0;
-  bottom: 100%;
+  left: 8px;
+  bottom: calc(100% + 6px);
   max-height: 72vh;
   overflow-y: auto;
-  width: 310px;
+  width: 312px;
   max-width: calc(100vw - 24px);
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 12px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -622,13 +582,84 @@ button.conv-group:hover {
   z-index: 20;
 }
 
-.quota:hover .quota-tip,
-.quota:focus-within .quota-tip {
+.quota:hover .quota-tip {
   pointer-events: auto;
   opacity: 1;
   visibility: visible;
   transform: none;
-  transition-delay: 0.25s;
+  transition-delay: 0.14s;
+}
+
+.quota:has(:focus-visible) .quota-tip,
+.quota.tip-instant .quota-tip {
+  pointer-events: auto;
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+  transition-duration: 0s;
+}
+
+.qt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.qt-toolbar-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.qt-mode-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.qt-mode-btn {
+  padding: 2px 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--fg-soft);
+  line-height: 1.4;
+}
+
+.qt-mode-btn:hover {
+  color: var(--fg);
+}
+
+.qt-mode-btn.active {
+  background: var(--accent, #2563eb);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.qt-ring-agent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.qt-ring-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 2px;
+  color: var(--fg);
+  flex-shrink: 0;
+}
+
+.qt-ring-body {
+  flex: 1;
+  min-width: 0;
 }
 
 .qt-head {
@@ -639,32 +670,47 @@ button.conv-group:hover {
   margin-bottom: 4px;
 }
 
-.qt-head .agent-icon {
-  display: inline-grid;
-}
-
-.qt-head .agent-icon svg {
-  width: 14px;
-  height: 14px;
-}
-
 .qt-plan {
   margin-left: auto;
   font-size: 11px;
   color: var(--fg-faint);
-  text-transform: capitalize;
 }
 
 .qt-row {
   display: grid;
-  grid-template-columns: auto auto 1fr;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
   gap: 8px;
-  padding: 2px 0 2px 20px;
+  padding: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.qt-metric-row {
+  display: grid;
+  grid-template-columns: 20px auto 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.qt-metric-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg);
 }
 
 .qt-name {
   color: var(--fg);
   white-space: nowrap;
+}
+
+.qt-pct {
+  color: var(--fg);
+  font-weight: 500;
+  text-align: right;
+  min-width: 34px;
 }
 
 .qt-pct.warn {
@@ -679,10 +725,11 @@ button.conv-group:hover {
   text-align: right;
   white-space: nowrap;
   color: var(--fg-faint);
+  font-size: 11px;
 }
 
 .qt-extra {
-  padding-left: 20px;
+  padding-top: 2px;
   color: var(--fg-faint);
 }
 

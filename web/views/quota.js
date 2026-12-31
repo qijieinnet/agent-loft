@@ -1,6 +1,7 @@
-import { agentIcon, fill, h } from "../lib/dom.js";
+import { fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
+import { usageRingSvg } from "../lib/usage-ring.js";
 import { desktop, desktopQuota, S, ui } from "../state.js";
 import { activeStageServer, fetchRemoteQuota, getFederationState, HOME, isAllMode, isStageOnly, stageServerInfo } from "../lib/shell.js";
 import { syncSideBottom } from "./system-metrics.js";
@@ -186,11 +187,38 @@ function availableQuotas(target = currentQuotaTarget()) {
 }
 
 const preferenceKey = () => `loft.quota.compact.${S.user?.id ?? ""}`;
+const barModeKey = () => `loft.quota.barMode.${S.user?.id ?? ""}`;
 function compactPrefs() {
   try { return JSON.parse(localStorage.getItem(preferenceKey())) || {}; } catch { return {}; }
 }
+export function quotaBarMode() {
+  try {
+    return localStorage.getItem(barModeKey()) === "used" ? "used" : "remaining";
+  } catch {
+    return "remaining";
+  }
+}
+function setQuotaBarMode(mode) {
+  try {
+    localStorage.setItem(barModeKey(), mode === "used" ? "used" : "remaining");
+  } catch {
+    // 忽略存储限制
+  }
+  ui.quota?.classList.add("tip-instant");
+  renderQuota();
+  setTimeout(() => ui.quota?.classList.remove("tip-instant"), 250);
+}
 const windowKey = (q, w) => JSON.stringify([q.agent, w.id ?? w.short]);
 const selected = (prefs, q, w, i) => prefs[windowKey(q, w)] ?? (i < 2);
+
+function windowSlot(w) {
+  for (const s of [w.id, w.short]) {
+    const text = String(s ?? "").trim();
+    if (/(?:^|[-_\s])5h$/i.test(text)) return "5h";
+    if (/(?:^|[-_\s])(7d|weekly)$/i.test(text)) return "7d";
+  }
+  return null;
+}
 
 function agyGroup(w) {
   const id = String(w.id ?? "").trim();
@@ -200,28 +228,88 @@ function agyGroup(w) {
   return "other";
 }
 
-function compactLabel(agent, w) {
-  if (agent !== "agy") return w.short;
-  return String(w.short ?? "").replace(/^(?:G|3P)\s+/i, "").trim() || w.short;
+function displayPct(usedPercent, mode) {
+  const used = Math.max(0, Math.min(100, Math.round(Number(usedPercent) || 0)));
+  return mode === "used" ? used : 100 - used;
 }
 
-function compactRows(q, windows) {
-  const chunks = (arr) => {
-    const out = [];
-    for (let i = 0; i < arr.length; i += 2) out.push(arr.slice(i, i + 2));
-    return out;
-  };
-  if (q.agent !== "agy") return chunks(windows);
-  const gemini = [];
-  const thirdParty = [];
-  const other = [];
+function buildRingSpecs(q, windows, mode) {
+  const buckets = new Map();
+  const order = q.agent === "agy" ? ["gemini", "3p", "other"] : ["default"];
   for (const w of windows) {
-    const g = agyGroup(w);
-    if (g === "gemini") gemini.push(w);
-    else if (g === "3p") thirdParty.push(w);
-    else other.push(w);
+    const group = q.agent === "agy" ? agyGroup(w) : "default";
+    if (!buckets.has(group)) buckets.set(group, []);
+    buckets.get(group).push(w);
   }
-  return [...chunks(gemini), ...chunks(thirdParty), ...chunks(other)];
+  const rings = [];
+  for (const group of order) {
+    const list = buckets.get(group);
+    if (!list?.length) continue;
+    const w5h = list.find((w) => windowSlot(w) === "5h");
+    const w7d = list.find((w) => windowSlot(w) === "7d");
+    const groupTitle = q.agent === "agy"
+      ? (group === "gemini" ? `${q.label} · Gemini` : group === "3p" ? `${q.label} · 第三方` : q.label)
+      : q.label;
+    if (w5h && w7d) {
+      rings.push({
+        agent: q.agent,
+        group,
+        title: groupTitle,
+        first: displayPct(w5h.percent, mode),
+        second: displayPct(w7d.percent, mode),
+        windows: [w5h, w7d],
+        level: quotaLevel(Math.max(w5h.percent, w7d.percent)),
+      });
+      for (const rest of list.filter((w) => w !== w5h && w !== w7d)) {
+        rings.push({
+          agent: q.agent,
+          group,
+          title: `${groupTitle} · ${rest.short || rest.label}`,
+          first: displayPct(rest.percent, mode),
+          second: null,
+          windows: [rest],
+          level: quotaLevel(rest.percent),
+        });
+      }
+    } else if (list.length === 1) {
+      const only = list[0];
+      rings.push({
+        agent: q.agent,
+        group,
+        title: groupTitle,
+        first: displayPct(only.percent, mode),
+        second: null,
+        windows: [only],
+        level: quotaLevel(only.percent),
+      });
+    } else {
+      rings.push({
+        agent: q.agent,
+        group,
+        title: groupTitle,
+        first: displayPct(list[0].percent, mode),
+        second: displayPct(list[1].percent, mode),
+        windows: list.slice(0, 2),
+        level: quotaLevel(Math.max(list[0].percent, list[1].percent)),
+      });
+    }
+  }
+  return rings;
+}
+
+function detailRingForAgent(q, mode) {
+  const all = q.windows ?? [];
+  if (!all.length) return { mark: q.agent, title: q.label, first: 0, second: null };
+  const preferred = q.agent === "agy" ? (all.filter((w) => agyGroup(w) === "gemini").length ? all.filter((w) => agyGroup(w) === "gemini") : all) : all;
+  const w5h = preferred.find((w) => windowSlot(w) === "5h");
+  const w7d = preferred.find((w) => windowSlot(w) === "7d");
+  if (w5h && w7d) {
+    return { mark: q.agent, title: q.label, first: displayPct(w5h.percent, mode), second: displayPct(w7d.percent, mode) };
+  }
+  if (preferred.length >= 2) {
+    return { mark: q.agent, title: q.label, first: displayPct(preferred[0].percent, mode), second: displayPct(preferred[1].percent, mode) };
+  }
+  return { mark: q.agent, title: q.label, first: displayPct(preferred[0].percent, mode), second: null };
 }
 
 function updatePicker(box, list, prefs) {
@@ -241,13 +329,14 @@ export function compactQuotaSettings() {
   const box = h("div", { id: "quota-compact-settings" });
   updatePicker(box, availableQuotas({ serverId: HOME, server: null, remote: false }), compactPrefs());
   return h("div", { class: "section" }, h("h4", {}, "侧边栏快捷显示"),
-    h("p", { class: "muted" }, "选择常驻显示的额度。悬停或用键盘聚焦时可查看全部明细。"), box);
+    h("p", { class: "muted" }, "选择常驻显示的额度圆环。悬停或聚焦可查看全部明细。"), box);
 }
 
 export function renderQuota() {
   const target = currentQuotaTarget();
   const list = availableQuotas(target);
   const prefs = compactPrefs();
+  const mode = quotaBarMode();
   const picker = document.getElementById("quota-compact-settings");
   if (picker) updatePicker(picker, availableQuotas({ serverId: HOME, server: null, remote: false }), prefs);
   if (!ui.quota) return;
@@ -258,42 +347,119 @@ export function renderQuota() {
     return;
   }
   const updatedAt = target.remote ? (remoteQuotas.get(target.serverId)?.at ?? 0) : quotaState.at;
-  const rows = [];
+  const modeLabel = mode === "used" ? "已用" : "剩余";
+  const ringNodes = [];
   for (const q of list) {
     const windows = q.windows.filter((w, i) => selected(prefs, q, w, i));
-    compactRows(q, windows).forEach((rowWindows, rowIndex) => {
-      rows.push(h("div", { class: `quota-row${q.reached ? " reached" : ""}` },
-        rowIndex === 0 ? agentIcon(q.agent, "agent-icon quota-icon") : h("span", { class: "quota-icon quota-icon-spacer", "aria-hidden": "true" }),
-        rowWindows.map(w => h("span", { class: `quota-cell ${quotaLevel(w.percent)}` },
-          h("span", { class: "q-label" }, compactLabel(q.agent, w)),
-          h("span", { class: "q-bar" }, h("i", { style: { width: `${Math.max(2, Math.min(100, w.percent))}%` } })),
-          h("span", { class: "q-pct" }, `${Math.round(w.percent)}%`)))));
-    });
+    for (const ring of buildRingSpecs(q, windows, mode)) {
+      const tipText = [
+        `${ring.title} · ${modeLabel}`,
+        ...ring.windows.map((w) => `${w.label} ${displayPct(w.percent, mode)}%${w.resetsAt ? ` · ${resetText(w.resetsAt)}重置` : ""}`),
+      ].join("\n");
+      ringNodes.push(
+        h(
+          "span",
+          {
+            class: `usage-ring-chip${q.reached ? " reached" : ""}`,
+            "data-agent": ring.agent,
+            "data-group": ring.group,
+            title: tipText,
+          },
+          usageRingSvg({ mark: ring.agent, title: q.label, first: ring.first, second: ring.second, size: 22 }),
+        ),
+      );
+    }
   }
+
   const serverPrefix = target.server ? `${target.server.name} · ` : "";
+  const modeSwitch = h(
+    "div",
+    { class: "qt-mode-seg", role: "group", "aria-label": "额度显示方式" },
+    h(
+      "button",
+      {
+        type: "button",
+        class: `qt-mode-btn${mode === "remaining" ? " active" : ""}`,
+        "aria-pressed": String(mode === "remaining"),
+        onclick: (e) => {
+          e.stopPropagation();
+          e.currentTarget?.blur?.();
+          if (mode !== "remaining") setQuotaBarMode("remaining");
+        },
+      },
+      "剩余",
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        class: `qt-mode-btn${mode === "used" ? " active" : ""}`,
+        "aria-pressed": String(mode === "used"),
+        onclick: (e) => {
+          e.stopPropagation();
+          e.currentTarget?.blur?.();
+          if (mode !== "used") setQuotaBarMode("used");
+        },
+      },
+      "已用",
+    ),
+  );
+
   const tip = h(
     "div",
     { class: "quota-tip", id: "quota-detail", role: "tooltip" },
-    list.map((q) =>
-      h(
+    h(
+      "div",
+      { class: "qt-toolbar" },
+      h("span", { class: "qt-toolbar-title" }, target.server ? `${target.server.name} · 额度显示` : "额度显示"),
+      modeSwitch,
+    ),
+    list.map((q) => {
+      const detailRing = detailRingForAgent(q, mode);
+      return h(
         "div",
-        { class: "qt-agent" },
-        h("div", { class: "qt-head" }, agentIcon(q.agent), h("b", {}, q.label), q.plan ? h("span", { class: "qt-plan" }, q.plan) : null),
-        q.windows.map((w) =>
+        { class: "qt-agent qt-ring-agent" },
+        h("span", { class: "qt-ring-icon", "aria-hidden": "true" }, usageRingSvg({ ...detailRing, size: 26 })),
+        h(
+          "div",
+          { class: "qt-ring-body" },
           h(
             "div",
-            { class: "qt-row" },
-            h("span", { class: "qt-name" }, w.label),
-            h("span", { class: `qt-pct ${quotaLevel(w.percent)}` }, `已用 ${Math.round(w.percent)}%`),
-            w.resetsAt ? h("span", { class: "qt-reset" }, resetText(w.resetsAt)) : null,
+            { class: "qt-head" },
+            h("b", {}, q.label),
+            q.plan ? h("span", { class: "qt-plan" }, q.plan) : null,
           ),
+          q.windows.map((w) => {
+            const pctVal = displayPct(w.percent, mode);
+            return h(
+              "div",
+              { class: "qt-row" },
+              h("span", { class: "qt-name" }, w.label),
+              w.resetsAt ? h("span", { class: "qt-reset" }, `${resetText(w.resetsAt)} 重置`) : h("span", { class: "qt-reset" }),
+              h("span", { class: `qt-pct ${quotaLevel(w.percent)}`.trim() }, `${pctVal}%`),
+            );
+          }),
+          q.extra ? h("div", { class: "qt-extra" }, q.extra) : null,
+          q.reached ? h("div", { class: "qt-extra danger" }, "已达上限，等窗口重置后才能继续") : null,
         ),
-        q.extra ? h("div", { class: "qt-extra" }, q.extra) : null,
-        q.reached ? h("div", { class: "qt-extra danger" }, "已达上限，等窗口重置后才能继续") : null,
-      ),
-    ),
+      );
+    }),
     h("div", { class: "qt-foot" }, `${serverPrefix}${relTime(updatedAt)}更新 · 点击刷新`),
   );
-  fill(ui.quota, h("button", { class: "quota-btn", "aria-label": `${serverPrefix}订阅额度，点击刷新`, "aria-describedby": "quota-detail", onclick: () => void loadQuota(target.serverId) }, rows.length ? rows : "额度"), tip);
+
+  fill(
+    ui.quota,
+    h(
+      "button",
+      {
+        class: `quota-btn usage-ring-strip${ringNodes.length ? "" : " is-empty-fallback"}`,
+        "aria-label": `${serverPrefix}订阅额度，点击刷新`,
+        "aria-describedby": "quota-detail",
+        onclick: () => void loadQuota(target.serverId),
+      },
+      ringNodes.length ? ringNodes : h("span", { class: "usage-ring-fallback" }, "额度"),
+    ),
+    tip,
+  );
   syncSideBottom();
 }
