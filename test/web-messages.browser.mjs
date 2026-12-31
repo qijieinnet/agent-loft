@@ -1703,22 +1703,22 @@ test("群组向上翻页保留回复节点并补上跨页引用", async t => {
   assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：群组消息 0");
 });
 
-async function assertLeftRuler(page, nav, area) {
+async function assertRightRuler(page, nav, area) {
   const bounds = await area.boundingBox();
   const ruler = await nav.boundingBox();
-  assert.ok(ruler.x >= bounds.x && ruler.x - bounds.x <= 14, "定位尺在聊天区左沿");
+  assert.ok(Math.abs(bounds.x + bounds.width - ruler.x - ruler.width - 14) < 1, "定位尺在聊天区右沿");
   await nav.locator(".msg-nav-tick").first().hover();
   const panel = nav.locator(".msg-nav-panel");
   await panel.waitFor({ state: "visible" });
   const box = await panel.boundingBox();
-  assert.ok(box.x >= ruler.x + ruler.width && box.x + box.width <= bounds.x + bounds.width, "列表向右展开");
+  assert.ok(box.x >= bounds.x && box.x + box.width <= ruler.x, "列表向左展开");
   await panel.locator(".msg-nav-row").first().hover();
   assert.ok(await panel.isVisible(), "光标移到列表时保持展开");
-  await page.mouse.move(bounds.x + bounds.width - 40, bounds.y + 120);
+  await page.mouse.move(bounds.x + 40, bounds.y + 120);
   await panel.waitFor({ state: "hidden" });
 }
 
-test("普通会话左侧快速定位尺：三条才出现，向右展开并可从列表跳转", async t => {
+test("普通会话右侧快速定位尺：三条才出现，向左展开并可从列表跳转", async t => {
   const page = await fixture(t, { width: 1060, height: 800 });
   const nav = page.locator(".main > .msg-nav");
   const area = page.locator(".main > .messages");
@@ -1726,13 +1726,13 @@ test("普通会话左侧快速定位尺：三条才出现，向右展开并可�
   assert.equal(await nav.isHidden(), true);
   await page.evaluate(() => window.send("第三条消息"));
   await nav.locator(".msg-nav-tick").first().waitFor();
-  await assertLeftRuler(page, nav, area);
+  await assertRightRuler(page, nav, area);
   await nav.locator(".msg-nav-tick").first().hover();
   await nav.locator(".msg-nav-row").first().click();
   await page.waitForFunction(() => document.querySelector(".main > .msg-nav .msg-nav-row.on")?.textContent === "更早的消息");
 });
 
-test("群组左侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
+test("群组右侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
   const page = await fixture(t, { width: 1280, height: 800 });
   const channel = {
     id: "navch", name: "定位群组", userCount: 1, botCount: 2,
@@ -1781,7 +1781,7 @@ test("群组左侧快速定位尺：显示已加载用户消息、新对话轻�
   // 点击第 1 条跳转到第一个问题附近
   const area = page.locator(".ch-messages");
   await page.waitForFunction(() => document.querySelector(".ch-messages").scrollTop > 200);
-  await assertLeftRuler(page, nav, area);
+  await assertRightRuler(page, nav, area);
   const beforeJump = await area.evaluate(el => el.scrollTop);
   await nav.locator(".msg-nav-tick").first().click();
   await page.waitForFunction((prev) => {
@@ -1829,13 +1829,13 @@ test("390px 手机端：群组快速定位短轨道手动滚动唤出并支持�
   });
   await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav")?.classList.contains("scrolling"));
   const railBox = await rail.boundingBox();
-  assert.ok(railBox.x < 16, "手机短轨道在左边");
-  await page.mouse.move(railBox.x + 14, railBox.y + railBox.height / 2);
+  assert.ok(Math.abs(390 - railBox.x - railBox.width) < 1, "手机短轨道在右边");
+  await page.mouse.move(railBox.x + railBox.width - 14, railBox.y + railBox.height / 2);
   await page.mouse.down();
   const preview = nav.locator(".msg-nav-preview");
   await preview.waitFor({ state: "visible" });
   const previewBox = await preview.boundingBox();
-  assert.ok(previewBox.x >= railBox.x + railBox.width && previewBox.x + previewBox.width <= 390);
+  assert.ok(previewBox.x >= 0 && previewBox.x + previewBox.width <= railBox.x);
   await page.mouse.up();
   await rail.focus();
   await page.keyboard.press("Home");

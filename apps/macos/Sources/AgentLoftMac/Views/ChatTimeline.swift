@@ -65,7 +65,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
             // distance to the bottom before onChange receives its IDs.
             let wasFollowing = following
             let visibleHeight = viewport.size.height
-            let inset = ruler.visible ? min(36, max(20, 446 - viewport.size.width / 2)) : 20
+            let trailingInset = ruler.visible ? min(40, max(20, 450 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -73,7 +73,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         interactions()
                         Color.clear.frame(height: 32).id(coordinateSpace)
                     }
-                    .padding(.leading, inset).padding(.trailing, 20).padding(.top, 16)
+                    .padding(.leading, 20).padding(.trailing, trailingInset).padding(.top, 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                     .onGeometryChange(for: CGFloat.self) {

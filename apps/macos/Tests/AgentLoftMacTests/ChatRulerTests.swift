@@ -34,7 +34,7 @@ func nativeRulerJump() async throws {
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let conv = ConversationSummary(serverProfileId: "mac", key: "dm", title: "Agent Loft", agent: "codex", model: "GPT-5.4")
     let prompts = ["把侧边栏按 Web 还原", "聊天区也还原", "添加菜单栏额度和资源图标", "给输入框加上权限按钮",
-                   "多行输入的时候还会闪烁吗？", "快速定位尺放到左边吧"]
+                   "多行输入的时候还会闪烁吗？", "快速定位尺放到右边吧"]
     for (i, text) in prompts.enumerated() {
         fleet.messagesByConv[conv.id, default: []].append(
             ChatMessage(id: "user\(i)", convKey: conv.key, seq: Int64(2*i+1), role: .user, text: text, ts: 0))
@@ -52,7 +52,7 @@ func nativeRulerJump() async throws {
                         - 展开项目文件夹可以找到对应的对话
 
                         底部保留额度和账号入口。
-                        """ : i == 5 ? "聊天区左侧现在有一列短刻度。悬停可以查看问题，点击就能跳回当时发送的内容。" :
+                        """ : i == 5 ? "聊天区右侧现在有一列短刻度。悬停可以查看问题，点击就能跳回当时发送的内容。" :
                             String(repeating: "这是一段用于检查定位效果的长回复。\n\n", count: 10),
                         ts: 0))
     }
@@ -76,7 +76,7 @@ func nativeRulerJump() async throws {
     let before = timeline.contentView.bounds.minY
     #expect(before > 500)
     let rail = try #require(scrollViews(host).first { $0.frame.width == 20 })
-    #expect(rail.convert(rail.bounds, to: host).minX == 10)
+    #expect(rail.convert(rail.bounds, to: host).maxX == host.bounds.maxX - 14)
     func capture(_ filename: String) throws {
         guard let path = ProcessInfo.processInfo.environment["LOFT_RULER_RENDER"] else { return }
         let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
@@ -87,7 +87,7 @@ func nativeRulerJump() async throws {
     try capture("native")
     func clickTick(_ index: Int) async throws {
         let y = CGFloat(index * 10 + 5)
-        let point = rail.convert(NSPoint(x: 6, y: rail.isFlipped ? y : rail.bounds.height - y), to: nil)
+        let point = rail.convert(NSPoint(x: 14, y: rail.isFlipped ? y : rail.bounds.height - y), to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,

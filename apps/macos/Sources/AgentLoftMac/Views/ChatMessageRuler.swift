@@ -106,10 +106,10 @@ struct ChatMessageRuler: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ticks
             if expanded {
                 panel.transition(.opacity)
             }
+            ticks
         }
         .contentShape(Rectangle())
         .onHover { inside in
@@ -118,8 +118,8 @@ struct ChatMessageRuler: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("消息快速定位")
-        .padding(.leading, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.trailing, 14)
+        .frame(maxWidth: .infinity, alignment: .trailing)
         .offset(y: -viewport.height * 0.05)
     }
 
@@ -134,7 +134,7 @@ struct ChatMessageRuler: View {
                             Capsule()
                                 .fill(current ? SidebarPalette.text : hoveredID == entry.id ? SidebarPalette.soft : SidebarPalette.faint)
                                 .frame(width: current ? 16 : 10, height: 2)
-                                .frame(width: 20, height: 10, alignment: .leading)
+                                .frame(width: 20, height: 10, alignment: .trailing)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -184,7 +184,7 @@ struct ChatMessageRuler: View {
                     }
                 }.padding(6)
             }
-            .frame(width: min(260, max(0, viewport.width - 42)), height: height)
+            .frame(width: min(260, max(0, viewport.width - 46)), height: height)
             .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
             .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
