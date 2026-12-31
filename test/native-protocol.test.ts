@@ -75,6 +75,7 @@ test("原生协议 v1：迁移、HTTP、WebSocket 与 SQLite", { timeout: 40_000
   });
 
   const runs: string[] = [];
+  let holdStream: (() => void) | null = null;
   hub.registerDriver({
     id: "claude", label: "FakeClaude",
     capabilities: { effort: false, fork: false, cost: false, streaming: true },
@@ -83,6 +84,15 @@ test("原生协议 v1：迁移、HTTP、WebSocket 与 SQLite", { timeout: 40_000
       sessionId: "test-session",
       send(input) {
         runs.push(input.text);
+        if (input.text.includes("__HOLD_STREAM__")) {
+          setTimeout(() => {
+            events.onTurnStart?.();
+            events.onTextDelta("前半段流式回复内容");
+            events.onStep("tool", "swift test");
+            holdStream = () => events.onResult({ text: "前半段流式回复内容\n最终完整回复", durationMs: 10 });
+          }, 5);
+          return;
+        }
         setTimeout(() => {
           events.onTurnStart?.();
           events.onResult({ text: "收到", durationMs: 5 });
@@ -321,6 +331,25 @@ test("原生协议 v1：迁移、HTTP、WebSocket 与 SQLite", { timeout: 40_000
     assert.equal(last.hasMore, false);
     assert.equal(last.messages.at(-1).seq, last.latestSeq);
     assert.deepEqual((await json(request(delta + "?topicId=other", a.accessToken))).messages, []);
+
+    // Streaming message overlay: /api/sync/channels/:id/delta MUST return live in-memory text & steps
+    // while status === "streaming", never an empty SQLite placeholder row.
+    holdStream = null;
+    await json(request(url, a.accessToken, { text: "__HOLD_STREAM__", clientMsgId: "mac.1:msg-stream" }));
+    await waitFor(() => holdStream !== null);
+    const liveDelta = await json(request(delta + "?afterSeq=0&limit=50", a.accessToken));
+    const streamingMsg = liveDelta.messages.find((m: any) => m.authorKind === "bot" && m.status === "streaming");
+    assert.ok(streamingMsg, "expected active streaming message in channel delta");
+    assert.equal(streamingMsg.text, "前半段流式回复内容");
+    assert.deepEqual(streamingMsg.steps, [{ kind: "tool", text: "swift test" }]);
+    const release = holdStream as (() => void) | null;
+    holdStream = null;
+    release?.();
+    await waitFor(() => listChannelMessages(channel.id).some(m => m.id === streamingMsg.id && m.status === "completed"));
+    const doneDelta = await json(request(delta + "?afterSeq=0&limit=50", a.accessToken));
+    const doneMsg = doneDelta.messages.find((m: any) => m.id === streamingMsg.id);
+    assert.equal(doneMsg.status, "completed");
+    assert.equal(doneMsg.text, "前半段流式回复内容\n最终完整回复");
   });
 
   await t.test("登录失效、退出、改密、停用及删除用户立即断连", async () => {

@@ -679,3 +679,93 @@ func webFaithfulSidebarLogicAndServerDedup() async throws {
     ]
     #expect(store.webConversations().map(\.key) == ["w1"])
 }
+
+@Test("Channel streaming merge never wipes rendered text or steps on placeholder sync and preserves completion")
+@MainActor
+func channelStreamingMergeProtectsLiveContent() {
+    let localStreaming = ChannelMessage(
+        id: "chm_1",
+        channelId: "ch_1",
+        seq: 10,
+        authorKind: "bot",
+        authorId: "bot_1",
+        authorName: "莫斯",
+        text: "排查完代码，原因非常明确...",
+        steps: [
+            ChannelMessageStep(kind: "tool", text: "grep"),
+            ChannelMessageStep(kind: "tool", text: "swift test")
+        ],
+        status: "streaming",
+        replyToId: "chm_user_1",
+        createdAt: 1000,
+        isStreaming: true
+    )
+
+    // 1. Empty SQLite placeholder from sync or out-of-order ch-msg MUST NOT wipe local streamed text/steps
+    let emptyPlaceholder = ChannelMessage(
+        id: "chm_1",
+        channelId: "ch_1",
+        seq: 10,
+        authorKind: "bot",
+        authorId: "bot_1",
+        authorName: "莫斯",
+        text: "",
+        steps: [],
+        status: "streaming",
+        replyToId: "chm_user_1",
+        createdAt: 1000,
+        isStreaming: true
+    )
+    let afterPlaceholder = FleetStore.mergeChannelMessage(existing: localStreaming, incoming: emptyPlaceholder)
+    #expect(afterPlaceholder.text == localStreaming.text)
+    #expect(afterPlaceholder.steps.count == 2)
+    #expect(afterPlaceholder.isStreaming == true)
+
+    // 2. Server live overlay with MORE text/steps advances local state cleanly
+    let richerLive = ChannelMessage(
+        id: "chm_1",
+        channelId: "ch_1",
+        seq: 10,
+        authorKind: "bot",
+        authorId: "bot_1",
+        authorName: "莫斯",
+        text: "排查完代码，原因非常明确...\n修复方案如下",
+        steps: [
+            ChannelMessageStep(kind: "tool", text: "grep"),
+            ChannelMessageStep(kind: "tool", text: "swift test"),
+            ChannelMessageStep(kind: "tool", text: "git push")
+        ],
+        status: "streaming",
+        replyToId: "chm_user_1",
+        createdAt: 1000,
+        isStreaming: true
+    )
+    let afterRicher = FleetStore.mergeChannelMessage(existing: afterPlaceholder, incoming: richerLive)
+    #expect(afterRicher.text == richerLive.text)
+    #expect(afterRicher.steps.count == 3)
+
+    // 3. Terminal `completed` snapshot replaces streaming state cleanly
+    let completed = ChannelMessage(
+        id: "chm_1",
+        channelId: "ch_1",
+        seq: 10,
+        authorKind: "bot",
+        authorId: "bot_1",
+        authorName: "莫斯",
+        text: "最终完整答复",
+        steps: richerLive.steps,
+        status: "completed",
+        replyToId: "chm_user_1",
+        createdAt: 1000,
+        isStreaming: false
+    )
+    let afterCompleted = FleetStore.mergeChannelMessage(existing: afterRicher, incoming: completed)
+    #expect(afterCompleted.status == "completed")
+    #expect(afterCompleted.text == "最终完整答复")
+    #expect(afterCompleted.isStreaming == false)
+
+    // 4. Stale streaming frame arriving late MUST NEVER regress a completed message back to streaming
+    let regressed = FleetStore.mergeChannelMessage(existing: afterCompleted, incoming: emptyPlaceholder)
+    #expect(regressed.status == "completed")
+    #expect(regressed.text == "最终完整答复")
+}

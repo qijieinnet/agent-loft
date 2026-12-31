@@ -6,6 +6,7 @@ public enum LoftWSEvent: Sendable {
     case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool, pending: [InteractionRecord])
     case hubSeq(convKey: String, seq: Int64)
     case streamDelta(convKey: String, text: String)
+    case streamText(convKey: String, text: String)
     case streamStep(convKey: String, kind: String, text: String)
     case streamStatus(convKey: String, text: String)
     case streamResult(convKey: String, text: String, footer: String?)
@@ -479,7 +480,7 @@ public actor LoftWebSocketClient {
             }
         case "text":
             if let text = ev["text"] as? String, !text.isEmpty {
-                continuation?.yield(.streamDelta(convKey: convKey, text: text))
+                continuation?.yield(.streamText(convKey: convKey, text: text))
             }
         case "step":
             let kind = ev["kind"] as? String ?? "tool"

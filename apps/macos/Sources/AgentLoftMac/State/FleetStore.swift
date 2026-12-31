@@ -229,6 +229,9 @@ final class FleetStore {
     private var convMetadataById: [String: ConvRuntimeMeta] = [:]
     private var lastHubSeqByConv: [String: Int64] = [:]
     private var activeTurnIdByConv: [String: String] = [:]
+    /// Mirrors Web `messages.js` (`ai.committed` / `ai.partial`) so `delta` and `text` frames never duplicate or drop content.
+    private var directStreamCommittedByConv: [String: String] = [:]
+    private var directStreamPartialByConv: [String: String] = [:]
     /// Maps `(serverProfileId, channelId, messageId)` -> original `topicId` so mid-stream topic switch never leaks deltas (fixes P1-05).
     private var channelMessageTopicMap: [String: String?] = [:]
     /// Buffers streaming deltas/steps for unmapped messages until authoritative topicId arrives (fixes P1-05).
@@ -988,6 +991,8 @@ final class FleetStore {
         liveStatusByConv = liveStatusByConv.filter { !$0.key.hasPrefix(prefix) }
         modelsByConv = modelsByConv.filter { !$0.key.hasPrefix(prefix) }
         activeTurnIdByConv = activeTurnIdByConv.filter { !$0.key.hasPrefix(prefix) }
+        directStreamCommittedByConv = directStreamCommittedByConv.filter { !$0.key.hasPrefix(prefix) }
+        directStreamPartialByConv = directStreamPartialByConv.filter { !$0.key.hasPrefix(prefix) }
         lastHubSeqByConv = lastHubSeqByConv.filter { !$0.key.hasPrefix(prefix) }
         channelMessageTopicMap = channelMessageTopicMap.filter { !$0.key.hasPrefix(prefix) }
         pendingChannelDeltas = pendingChannelDeltas.filter { !$0.key.hasPrefix(prefix) }
@@ -2501,21 +2506,20 @@ final class FleetStore {
                 case .streamDelta(let convKey, let delta):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
-                    var list = self.messagesByConv[fullId] ?? []
-                    if let lastIdx = list.indices.last, list[lastIdx].isStreaming {
-                        list[lastIdx].text += delta
-                    } else {
-                        list.append(ChatMessage(
-                            id: "stream_\(UUID().uuidString)",
-                            convKey: convKey,
-                            seq: (list.last?.seq ?? 0) + 1,
-                            role: .assistant,
-                            text: delta,
-                            ts: Int64(Date().timeIntervalSince1970 * 1000),
-                            isStreaming: true
-                        ))
-                    }
-                    self.messagesByConv[fullId] = list
+                    let partial = (self.directStreamPartialByConv[fullId] ?? "") + delta
+                    self.directStreamPartialByConv[fullId] = partial
+                    let committed = self.directStreamCommittedByConv[fullId] ?? ""
+                    let combined = committed.isEmpty ? partial : (partial.isEmpty ? committed : committed + "\n\n" + partial)
+                    self.upsertDirectStreamingText(fullId: fullId, convKey: convKey, text: combined)
+
+                case .streamText(let convKey, let text):
+                    let fullId = "\(profileId)::\(convKey)"
+                    self.liveStatusByConv[fullId] = nil
+                    let prev = self.directStreamCommittedByConv[fullId] ?? ""
+                    let nextCommitted = prev.isEmpty ? text : (prev + "\n\n" + text)
+                    self.directStreamCommittedByConv[fullId] = nextCommitted
+                    self.directStreamPartialByConv[fullId] = ""
+                    self.upsertDirectStreamingText(fullId: fullId, convKey: convKey, text: nextCommitted)
 
                 case .streamStep(let convKey, _, let text):
                     let fullId = "\(profileId)::\(convKey)"
@@ -2539,14 +2543,35 @@ final class FleetStore {
                 case .streamStatus(let convKey, let text):
                     self.liveStatusByConv["\(profileId)::\(convKey)"] = text
 
-                case .streamResult(let convKey, _, _):
+                case .streamResult(let convKey, let text, let footer):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
-                    await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
+                    self.directStreamCommittedByConv.removeValue(forKey: fullId)
+                    self.directStreamPartialByConv.removeValue(forKey: fullId)
+                    await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey, clearStreaming: true)
+                    // Fallback: if sync didn't replace the trailing streaming row, finalize it cleanly in-place.
+                    if var list = self.messagesByConv[fullId],
+                       let lastIdx = list.indices.last,
+                       list[lastIdx].isStreaming {
+                        if !text.isEmpty && list[lastIdx].text.isEmpty {
+                            list[lastIdx].text = text
+                        }
+                        if let footer { list[lastIdx].footer = footer }
+                        list[lastIdx].isStreaming = false
+                        self.messagesByConv[fullId] = list
+                    }
 
                 case .streamError(let convKey, let message):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = "错误：\(message)"
+                    self.directStreamCommittedByConv.removeValue(forKey: fullId)
+                    self.directStreamPartialByConv.removeValue(forKey: fullId)
+                    if var list = self.messagesByConv[fullId],
+                       let lastIdx = list.indices.last,
+                       list[lastIdx].isStreaming {
+                        list[lastIdx].isStreaming = false
+                        self.messagesByConv[fullId] = list
+                    }
 
                 case .streamUser(let convKey, _):
                     await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey)
@@ -2596,6 +2621,8 @@ final class FleetStore {
                     }
                     self.mergePendingInteractions(profileId: profileId, convKey: convKey, incoming: pending)
                     if reset {
+                        self.directStreamCommittedByConv.removeValue(forKey: fullId)
+                        self.directStreamPartialByConv.removeValue(forKey: fullId)
                         self.messagesByConv[fullId]?.removeAll { $0.isStreaming }
                     }
                     if reset || latestConvSeq != nil {
@@ -2632,7 +2659,7 @@ final class FleetStore {
                         mergedMsg.steps = buffered.steps
                     }
                     if let idx = list.firstIndex(where: { $0.id == mergedMsg.id }) {
-                        list[idx] = mergedMsg
+                        list[idx] = Self.mergeChannelMessage(existing: list[idx], incoming: mergedMsg)
                     } else {
                         list.append(mergedMsg)
                         list.sort { $0.seq < $1.seq }
@@ -2673,6 +2700,7 @@ final class FleetStore {
                             authorId: botId,
                             authorName: botName,
                             text: delta,
+                            status: "streaming",
                             topicId: boundTopic,
                             createdAt: Int64(Date().timeIntervalSince1970 * 1000),
                             isStreaming: true
@@ -2696,11 +2724,30 @@ final class FleetStore {
                         break
                     }
                     let bucket = self.channelMessageBucketKey(serverProfileId: profileId, channelId: channelId, topicId: boundTopic)
-                    if var list = self.channelMessagesById[bucket],
-                       let idx = list.firstIndex(where: { $0.id == messageId }) {
+                    var list = self.channelMessagesById[bucket] ?? []
+                    if let idx = list.firstIndex(where: { $0.id == messageId }) {
                         list[idx].steps.append(ChannelMessageStep(kind: kind, text: text))
-                        self.channelMessagesById[bucket] = list
+                        list[idx].isStreaming = true
+                    } else {
+                        let botName = self.channelsByServer[profileId]?
+                            .first(where: { $0.id == channelId })?.bots?
+                            .first(where: { $0.botId == botId })?.name ?? botId
+                        list.append(ChannelMessage(
+                            id: messageId,
+                            channelId: channelId,
+                            seq: (list.last?.seq ?? 0) + 1,
+                            authorKind: "bot",
+                            authorId: botId,
+                            authorName: botName,
+                            text: "",
+                            steps: [ChannelMessageStep(kind: kind, text: text)],
+                            status: "streaming",
+                            topicId: boundTopic,
+                            createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                            isStreaming: true
+                        ))
                     }
+                    self.channelMessagesById[bucket] = list
 
                 case .channelSchedule(let channelId, let items):
                     self.channelScheduleById["\(profileId)::ch::\(channelId)"] = items
@@ -2737,6 +2784,73 @@ final class FleetStore {
         }
     }
 
+    private func upsertDirectStreamingText(fullId: String, convKey: String, text: String) {
+        var list = self.messagesByConv[fullId] ?? []
+        if let lastIdx = list.indices.last, list[lastIdx].isStreaming {
+            list[lastIdx].text = text
+        } else {
+            list.append(ChatMessage(
+                id: "stream_\(UUID().uuidString)",
+                convKey: convKey,
+                seq: (list.last?.seq ?? 0) + 1,
+                role: .assistant,
+                text: text,
+                ts: Int64(Date().timeIntervalSince1970 * 1000),
+                isStreaming: true
+            ))
+        }
+        self.messagesByConv[fullId] = list
+    }
+
+    private static func isTerminalChannelStatus(_ status: String?) -> Bool {
+        status == "completed" || status == "cancelled" || status == "error"
+    }
+
+    /// Merges an incoming server `ChannelMessage` snapshot with the current local copy without ever
+    /// clobbering already-streamed `text`/`steps` (e.g. when syncing against a placeholder DB row or
+    /// receiving out-of-order WS frames).
+    static func mergeChannelMessage(existing: ChannelMessage?, incoming: ChannelMessage) -> ChannelMessage {
+        guard let existing else { return incoming }
+        let existingTerminal = isTerminalChannelStatus(existing.status)
+        let incomingTerminal = isTerminalChannelStatus(incoming.status)
+
+        // Never regress a completed/cancelled/error message back to streaming/waiting/queued.
+        if existingTerminal && !incomingTerminal {
+            return existing
+        }
+
+        if incomingTerminal {
+            var finalMsg = incoming
+            if finalMsg.steps.isEmpty && !existing.steps.isEmpty {
+                finalMsg.steps = existing.steps
+            }
+            return finalMsg
+        }
+
+        // Both are non-terminal (streaming/waiting/queued): preserve whichever copy has more live progress.
+        var merged = incoming
+        let sameStatus = (incoming.status == existing.status) || (incoming.status == "streaming" && existing.isStreaming == true)
+        if sameStatus {
+            if existing.text.count > merged.text.count {
+                merged.text = existing.text
+            }
+            if existing.steps.count > merged.steps.count {
+                merged.steps = existing.steps
+            }
+        } else {
+            if merged.text.isEmpty && !existing.text.isEmpty {
+                merged.text = existing.text
+            }
+            if merged.steps.isEmpty && !existing.steps.isEmpty {
+                merged.steps = existing.steps
+            }
+        }
+        if merged.status == "streaming" {
+            merged.isStreaming = true
+        }
+        return merged
+    }
+
     private func mergePendingInteractions(profileId: String, convKey: String, incoming: [InteractionRecord]) {
         var existing = (pendingInteractionsByServer[profileId] ?? []).filter { $0.convKey != convKey }
         existing.append(contentsOf: incoming.filter { $0.settled == nil })
@@ -2744,7 +2858,7 @@ final class FleetStore {
     }
 
     /// Paginates through ALL available `hasMore` delta pages without truncating (guarded by strict cursor progress, fixes P1-04).
-    func syncConversationDelta(serverProfileId: String, convKey: String) async {
+    func syncConversationDelta(serverProfileId: String, convKey: String, clearStreaming: Bool = false) async {
         guard let api = apiClients[serverProfileId] else { return }
         var afterSeq = (try? await database?.syncedSeq(serverProfileId: serverProfileId, convKey: convKey)) ?? 0
         var anyUpdated = false
@@ -2779,16 +2893,26 @@ final class FleetStore {
             }
         }
 
+        let fullId = "\(serverProfileId)::\(convKey)"
         if anyUpdated,
            let db = database,
-           let merged = try? await db.listMessages(serverProfileId: serverProfileId, convKey: convKey) {
-            messagesByConv["\(serverProfileId)::\(convKey)"] = merged
+           var merged = try? await db.listMessages(serverProfileId: serverProfileId, convKey: convKey) {
+            if !clearStreaming,
+               let liveTail = messagesByConv[fullId]?.last,
+               liveTail.isStreaming {
+                // Keep in-flight streaming assistant output unless DB already persisted a newer assistant reply.
+                let dbAlreadyFinished = merged.last.map { $0.role == .assistant && $0.ts >= liveTail.ts } ?? false
+                if !dbAlreadyFinished {
+                    merged.append(liveTail)
+                }
+            }
+            messagesByConv[fullId] = merged
         }
     }
 
     /// Paginates through ALL available `hasMore` channel delta pages with explicit topic isolation.
     /// Rewinds cursor before any unfinished/streaming messages (or recent tail on reconnect) so in-place server updates
-    /// to existing `seq` rows are faithfully restored (fixes P1-04 & P1-05).
+    /// to existing `seq` rows are faithfully restored without wiping live streamed text/steps (fixes P1-04 & P1-05).
     func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil, refreshRecentTail: Bool = false) async {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
@@ -2796,10 +2920,23 @@ final class FleetStore {
         let lastSeq = existingList.last?.seq ?? 0
         if lastSeq == 0 {
             if let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: nil, limit: 60) {
+                var current = channelMessagesById[bucket] ?? []
                 for m in page.messages {
-                    channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(m.id)"] = m.topicId
+                    let msgKey = "\(serverProfileId)::\(channelId)::\(m.id)"
+                    channelMessageTopicMap[msgKey] = m.topicId
+                    var incoming = m
+                    if let buffered = pendingChannelDeltas.removeValue(forKey: msgKey) {
+                        if incoming.text.isEmpty && !buffered.text.isEmpty { incoming.text = buffered.text }
+                        if incoming.steps.isEmpty && !buffered.steps.isEmpty { incoming.steps = buffered.steps }
+                    }
+                    if let idx = current.firstIndex(where: { $0.id == incoming.id }) {
+                        current[idx] = Self.mergeChannelMessage(existing: current[idx], incoming: incoming)
+                    } else {
+                        current.append(incoming)
+                    }
                 }
-                channelMessagesById[bucket] = page.messages.sorted { $0.seq < $1.seq }
+                current.sort { $0.seq < $1.seq }
+                channelMessagesById[bucket] = current
                 channelHasMoreById[bucket] = page.hasMore
                 return
             }
@@ -2814,27 +2951,35 @@ final class FleetStore {
             afterSeq = min(afterSeq, max(0, lastSeq - 20))
         }
 
-        var list = existingList
         while true {
             guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId, limit: 200) else {
                 break
             }
             let previousSeq = afterSeq
+            // Re-read latest in-memory list AFTER the async HTTP call so WS ch-delta/ch-step frames
+            // received while fetching are NEVER clobbered by a stale pre-await snapshot.
+            var list = channelMessagesById[bucket] ?? []
             for msg in delta.messages {
-                channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(msg.id)"] = msg.topicId
-                if let idx = list.firstIndex(where: { $0.id == msg.id }) {
-                    list[idx] = msg
+                let msgKey = "\(serverProfileId)::\(channelId)::\(msg.id)"
+                channelMessageTopicMap[msgKey] = msg.topicId
+                var incoming = msg
+                if let buffered = pendingChannelDeltas.removeValue(forKey: msgKey) {
+                    if incoming.text.isEmpty && !buffered.text.isEmpty { incoming.text = buffered.text }
+                    if incoming.steps.isEmpty && !buffered.steps.isEmpty { incoming.steps = buffered.steps }
+                }
+                if let idx = list.firstIndex(where: { $0.id == incoming.id }) {
+                    list[idx] = Self.mergeChannelMessage(existing: list[idx], incoming: incoming)
                 } else {
-                    list.append(msg)
+                    list.append(incoming)
                 }
                 afterSeq = max(afterSeq, msg.seq)
             }
+            list.sort { $0.seq < $1.seq }
+            channelMessagesById[bucket] = list
             if !delta.hasMore || delta.messages.isEmpty || afterSeq <= previousSeq {
                 break
             }
         }
-        list.sort { $0.seq < $1.seq }
-        channelMessagesById[bucket] = list
     }
 
     // Coalesce overlapping sends and reconnects without uploading a local file twice.

@@ -228,6 +228,24 @@ struct ChatRow: View {
     private var steps: [String] { group?.steps.map(\.text) ?? message?.steps ?? [] }
     private var attachments: [AttachmentInfo] { group?.attachments ?? message?.attachments ?? [] }
     private var timestampMs: Int64 { group?.createdAt ?? message?.ts ?? 0 }
+    /// Mirrors Web `renderReplyQuote`: resolves `replyToId` against loaded messages in the same bucket,
+    /// falling back to explicit `quoteText`.
+    private var resolvedReplyQuote: String? {
+        guard let group else { return nil }
+        let explicitQuote = group.quoteText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let replyToId = group.replyToId, !replyToId.isEmpty {
+            let ref = fleet.channelMessagesById[target.bucket]?.first(where: { $0.id == replyToId })
+            if ref == nil && explicitQuote.isEmpty { return nil }
+            let rawSnippet = !explicitQuote.isEmpty ? explicitQuote : (ref?.text ?? "")
+            let collapsed = rawSnippet
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = collapsed.isEmpty ? "[附件]" : String(collapsed.prefix(160))
+            let label = ref.map { "回复 \($0.authorName)" } ?? "引用"
+            return "\(label)：\(snippet)"
+        }
+        return explicitQuote.isEmpty ? nil : explicitQuote
+    }
     private var origin: String? {
         guard let group, target.channel?.isShared == true || fleet.currentUserByServer[target.server]?.id != group.authorId
         else { return nil }
@@ -275,7 +293,7 @@ struct ChatRow: View {
     private var userBody: some View {
         let isQueued = group?.status == "queued"
         return VStack(alignment: .trailing, spacing: 4) {
-            if let quote = group?.quoteText, !quote.isEmpty {
+            if let quote = resolvedReplyQuote {
                 Text(quote)
                     .font(.system(size: 13))
                     .foregroundStyle(SidebarPalette.soft)
@@ -335,7 +353,7 @@ struct ChatRow: View {
         let (isSilent, bodyText) = ChatReplyFormat.splitSilent(rawText)
         return VStack(alignment: .leading, spacing: 6) {
             if let group { authorHeader(group) }
-            if let quote = group?.quoteText, !quote.isEmpty {
+            if let quote = resolvedReplyQuote {
                 Text(quote)
                     .font(.system(size: 13))
                     .foregroundStyle(SidebarPalette.soft)
