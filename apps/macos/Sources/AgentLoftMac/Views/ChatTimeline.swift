@@ -91,15 +91,12 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     // A minimum rather than a fixed spacer: replies and approval cards
                     // consume the remaining viewport in the very same layout pass.
                     .frame(minHeight: pinTop.map { $0 + visibleHeight }, alignment: .top)
-                    .background(TranscriptViewport(position: position).frame(width: 0, height: 0).allowsHitTesting(false))
+                    .background(TranscriptViewport(position: position, pinID: target).frame(width: 0, height: 0).allowsHitTesting(false))
                     .id(coordinateSpace)
                     .onGeometryChange(for: ChatTimelinePosition.Layout.self) {
                         .init(document: $0.frame(in: .named(space)), viewportHeight: visibleHeight)
                     } action: { layout in
-                        let grew = position.moved(layout, pinTop: pinTop)
-                        if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
-                            proxy.scrollTo(space, anchor: .bottom)
-                        }
+                        position.moved(layout, pinTop: pinTop)
                         if ruler.visible { activity.mark() }
                     }
                 }
@@ -157,11 +154,9 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     if next != nil && position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
                 }
                 .onChange(of: interactionIDs) { previous, next in
-                    guard next.contains(where: { !previous.contains($0) }), position.canRevealApproval() else { return }
-                    Task { @MainActor in
-                        await Task.yield()
-                        if position.canRevealApproval() { proxy.scrollTo(space, anchor: .bottom) }
-                    }
+                    guard position.mode == .pinned, next.contains(where: { !previous.contains($0) }) else { return }
+                    position.mode = .tail
+                    proxy.scrollTo(space, anchor: .bottom)
                 }
             }
         }

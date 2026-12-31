@@ -79,7 +79,7 @@ private struct PinWindow {
 func approvalDuringHistoryScroll() {
     let position = ChatTimelinePosition()
     func layout(_ offset: CGFloat, _ height: CGFloat) {
-        _ = position.moved(.init(document: CGRect(x: 0, y: -offset, width: 740, height: height), viewportHeight: 450), pinTop: nil)
+        position.moved(.init(document: CGRect(x: 0, y: -offset, width: 740, height: height), viewportHeight: 450), pinTop: nil)
     }
     layout(930, 1380)
     layout(0, 1364)
