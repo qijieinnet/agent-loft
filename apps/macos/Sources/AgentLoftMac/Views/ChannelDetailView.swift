@@ -30,7 +30,6 @@ struct ChannelDetailView: View {
     var body: some View {
         let target = ChatTarget.group(serverProfileId, channel, activeTopicId)
         let messages = fleet.channelTimelineMessages(in: messageBucketKey)
-        let streaming = messages.last(where: { $0.isStreaming == true || $0.status == "streaming" })
         let hasMore = fleet.channelHasMoreById[messageBucketKey] ?? false
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
             .filter { $0.channelTopic == activeTopicId }
@@ -39,7 +38,7 @@ struct ChannelDetailView: View {
         VStack(spacing: 0) {
             header
             if !detached { SessionNotices(fleet: fleet) }
-            ChatTimeline(lastID: messages.last?.id, tailLength: (streaming ?? messages.last)?.text.utf8.count ?? 0,
+            ChatTimeline(lastID: messages.last?.id,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id),
                          pinID: fleet.sentMessagePins[target.bucket]) {
                 if hasMore {

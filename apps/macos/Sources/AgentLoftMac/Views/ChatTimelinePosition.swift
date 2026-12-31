@@ -1,23 +1,18 @@
+import AppKit
 import SwiftUI
 
-extension View {
-    /// Read the clip offset directly on macOS 15+. A lazy document's frame can remain
-    /// unchanged in a named SwiftUI coordinate space while AppKit scrolls to older rows.
-    @ViewBuilder func transcriptScrollView(space: UUID, viewportHeight: CGFloat,
-                                           update: @escaping (ChatTimelinePosition.Layout) -> Void) -> some View {
-        if #available(macOS 15, *) {
-            ScrollView { self }.onScrollGeometryChange(for: ChatTimelinePosition.Layout.self) { geometry in
-                let document = CGRect(x: 0, y: -geometry.contentOffset.y, width: geometry.contentSize.width,
-                                      height: geometry.contentSize.height)
-                return .init(document: document, viewportHeight: geometry.containerSize.height)
-            } action: { _, layout in update(layout) }
-        } else {
-            ScrollView {
-                self.onGeometryChange(for: ChatTimelinePosition.Layout.self) {
-                    .init(document: $0.frame(in: .named(space)), viewportHeight: viewportHeight)
-                } action: { layout in update(layout) }
-            }.coordinateSpace(name: space)
-        }
+/// Read the actual viewport when an approval arrives. SwiftUI can defer its geometry
+/// callback while the lazy stack is laying out a newly inserted card.
+struct TranscriptViewport: NSViewRepresentable {
+    let position: ChatTimelinePosition
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        position.marker = view
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {
+        position.marker = view
     }
 }
 
@@ -50,13 +45,23 @@ final class ChatTimelinePosition {
         let viewportHeight: CGFloat
     }
     @ObservationIgnored private var previousLayout: Layout?
+    @ObservationIgnored weak var marker: NSView?
+
+    func canRevealApproval() -> Bool {
+        if mode == .tail, let previousLayout, let scroll = marker?.enclosingScrollView,
+           scroll.contentView.bounds.minY < -previousLayout.document.minY - 4 {
+            mode = .reading
+        }
+        return mode != .reading
+    }
 
     /// LazyVStack can revise its height estimate during the same layout pass as a scroll.
     /// A move toward older rows that increases the bottom gap detaches following, even
     /// when a newly measured row or an incoming approval also resized the document.
     func moved(_ layout: Layout, pinTop: CGFloat?) -> Bool {
-        defer { previousLayout = layout }
-        let frame = layout.document
+        var frame = layout.document
+        if let clip = marker?.enclosingScrollView?.contentView { frame.origin.y = -clip.bounds.minY }
+        defer { previousLayout = Layout(document: frame, viewportHeight: layout.viewportHeight) }
         let atBottom = frame.maxY - layout.viewportHeight < 4
         if atBottom != bottom { bottom = atBottom }
         guard let previousLayout, previousLayout.viewportHeight == layout.viewportHeight else { return false }

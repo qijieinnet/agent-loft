@@ -47,7 +47,6 @@ struct MemberAvatar: View {
 /// not change the tail. Only follow a streaming answer while the reader is near the end.
 struct ChatTimeline<Content: View, Interactions: View>: View {
     let lastID: String?
-    let tailLength: Int
     let ruler: ChatRulerIndex
     let interactionIDs: [String]
     var pinID: String? = nil
@@ -69,7 +68,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
             let visibleHeight = viewport.size.height
             let trailingInset = ruler.visible ? min(40, max(20, 450 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
-                Group {
+                ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         LazyVStack(alignment: .leading, spacing: 6) { content() }
                         interactions()
@@ -92,16 +91,20 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     // A minimum rather than a fixed spacer: replies and approval cards
                     // consume the remaining viewport in the very same layout pass.
                     .frame(minHeight: pinTop.map { $0 + visibleHeight }, alignment: .top)
+                    .background(TranscriptViewport(position: position).frame(width: 0, height: 0).allowsHitTesting(false))
                     .id(coordinateSpace)
-                }
-                .transcriptScrollView(space: space, viewportHeight: visibleHeight) { layout in
-                    let grew = position.moved(layout, pinTop: pinTop)
-                    if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
-                        proxy.scrollTo(space, anchor: .bottom)
+                    .onGeometryChange(for: ChatTimelinePosition.Layout.self) {
+                        .init(document: $0.frame(in: .named(space)), viewportHeight: visibleHeight)
+                    } action: { layout in
+                        let grew = position.moved(layout, pinTop: pinTop)
+                        if grew && position.mode == .tail && !position.bottom && (target == nil || pinTop != nil) {
+                            proxy.scrollTo(space, anchor: .bottom)
+                        }
+                        if ruler.visible { activity.mark() }
                     }
-                    if ruler.visible { activity.mark() }
                 }
                 .loftScrollbars()
+                .coordinateSpace(name: coordinateSpace)
                 .overlayPreferenceValue(ChatRowBounds.self) { anchors in
                     if ruler.visible {
                         GeometryReader { frame in
@@ -154,14 +157,11 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     if next != nil && position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
                 }
                 .onChange(of: interactionIDs) { previous, next in
-                    // Tail mode already follows the actual document growth above. A second
-                    // deferred scroll can race the reader scrolling away from the new card.
-                    guard position.mode == .pinned, next.contains(where: { !previous.contains($0) }) else { return }
-                    position.mode = .tail
-                    proxy.scrollTo(space, anchor: .bottom)
-                }
-                .onChange(of: tailLength) { _, _ in
-                    if position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
+                    guard next.contains(where: { !previous.contains($0) }), position.canRevealApproval() else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        if position.canRevealApproval() { proxy.scrollTo(space, anchor: .bottom) }
+                    }
                 }
             }
         }

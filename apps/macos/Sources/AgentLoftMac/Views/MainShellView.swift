@@ -213,7 +213,7 @@ struct ConversationDetailView: View {
         VStack(spacing: 0) {
             header
             if !detached { SessionNotices(fleet: fleet) }
-            ChatTimeline(lastID: queued.last?.id ?? history.last?.id, tailLength: (streaming ?? history.last)?.text.utf8.count ?? 0,
+            ChatTimeline(lastID: queued.last?.id ?? history.last?.id,
                          ruler: ChatRulerIndex(queued.isEmpty ? history : history + queued.map(\.message)),
                          interactionIDs: pending.map(\.id), pinID: fleet.sentMessagePins[target.bucket]) {
                 ForEach(history) { message in

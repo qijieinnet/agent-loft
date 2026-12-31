@@ -199,6 +199,8 @@ func approvalInline() async throws {
         try await Task.sleep(for: .milliseconds(30))
     }
     let before = scroll.contentView.bounds
+    try #require(before.minY > 0 && abs((scroll.documentView?.frame.height ?? 0) - before.maxY) < 5,
+                 "History must initially follow the tail: \(before), height=\(scroll.documentView?.frame.height ?? 0)")
     fleet.pendingInteractionsByServer["mac"] = [try request("run", key: conv.key,
         detail: "**在项目目录运行测试**\n\n```bash\nswift test --package-path apps/macos\n```",
         flags: ["allowSession": true, "allowToolSession": true, "toolKey": "bash"])]
