@@ -43,6 +43,23 @@ struct MemberAvatar: View {
     }
 }
 
+/// Keep the live turn out of LazyVStack. On macOS 15 an expanding last row can otherwise
+/// grow above the viewport without changing the document extent seen by the scroll view.
+struct TranscriptRows<Row: Identifiable, Content: View>: View {
+    let rows: [Row]
+    let liveStart: Int
+    @ViewBuilder let content: (Row) -> Content
+
+    var body: some View {
+        if liveStart > 0 {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(rows[..<liveStart], content: content)
+            }
+        }
+        ForEach(rows[liveStart...], content: content)
+    }
+}
+
 /// Keep the scroll anchor scoped to the currently displayed chat. Prepending history does
 /// not change the tail. Only follow a streaming answer while the reader is near the end.
 struct ChatTimeline<Content: View, Interactions: View>: View {
@@ -70,7 +87,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        LazyVStack(alignment: .leading, spacing: 6) { content() }
+                        content()
                         interactions()
                         // Stop the final row just above the fade when following the tail.
                         Color.clear.frame(height: fadeHeight)

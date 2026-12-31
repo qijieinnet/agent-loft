@@ -34,6 +34,7 @@ struct ChannelDetailView: View {
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
             .filter { $0.channelTopic == activeTopicId }
         let latestId = latestAssistantMessageId(in: messages)
+        let streaming = messages.firstIndex { $0.isStreaming == true || $0.status == "streaming" }
 
         VStack(spacing: 0) {
             header
@@ -49,7 +50,7 @@ struct ChannelDetailView: View {
                         }
                     }.buttonStyle(.plain).foregroundStyle(SidebarPalette.soft).frame(maxWidth: .infinity)
                 }
-                ForEach(messages) { msg in
+                TranscriptRows(rows: messages, liveStart: streaming ?? messages.endIndex) { msg in
                     ChatRow(
                         target: target,
                         fleet: fleet,

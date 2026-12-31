@@ -94,8 +94,18 @@ func settingsWindowControls() async throws {
         try capture(content, mode == .aqua ? "settings" : "settings-dark")
         if mode == .aqua {
             let point = NSPoint(x: content.bounds.width - 184, y: content.bounds.height - 29)
-            let before = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-            content.cacheDisplay(in: content.bounds, to: before)
+            func quotaTabs(_ view: NSView) -> NSSegmentedControl? {
+                if let control = view as? NSSegmentedControl,
+                   (0..<control.segmentCount).contains(where: { control.label(forSegment: $0) == "侧栏额度" }) {
+                    return control
+                }
+                return view.subviews.lazy.compactMap { quotaTabs($0) }.first
+            }
+            func labels() throws -> [String] {
+                let control = try #require(quotaTabs(content))
+                return (0..<control.segmentCount).compactMap { control.label(forSegment: $0) }
+            }
+            #expect(try labels() == ["用量统计", "侧栏额度", "额度查询"])
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 let mouse = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
@@ -104,15 +114,7 @@ func settingsWindowControls() async throws {
             }
             try await Task.sleep(for: .milliseconds(200))
             try capture(content, "settings-member")
-            let after = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-            content.cacheDisplay(in: content.bounds, to: after)
-            // Member mode removes the third, admin-only quota-query tab, not just the account label.
-            func shade(_ rep: NSBitmapImageRep) throws -> CGFloat {
-                let x = Int(450 * CGFloat(rep.pixelsWide) / content.bounds.width)
-                let y = Int(69 * CGFloat(rep.pixelsHigh) / content.bounds.height)
-                return try #require(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)).redComponent
-            }
-            #expect(try shade(after) > shade(before) + 0.02)
+            #expect(try labels() == ["用量统计", "侧栏额度"])
             #expect(fleet.selectedServerFilterId == "mac")
         }
         close.performClick(nil)

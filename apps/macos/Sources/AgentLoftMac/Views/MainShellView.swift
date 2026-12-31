@@ -207,8 +207,8 @@ struct ConversationDetailView: View {
         let queued = fleet.pendingUserRows[conversation.id] ?? []
         let latestId = queued.isEmpty ? latestAssistantId(in: messages) : nil
         let liveStatus = fleet.liveStatusByConv[conversation.id]
-        let streaming = messages.last(where: { $0.isStreaming })
         let history = queued.isEmpty ? messages : messages.filter { message in !queued.contains { $0.id == message.id } }
+        let streaming = history.lastIndex(where: { $0.isStreaming })
 
         VStack(spacing: 0) {
             header
@@ -216,7 +216,7 @@ struct ConversationDetailView: View {
             ChatTimeline(lastID: queued.last?.id ?? history.last?.id,
                          ruler: ChatRulerIndex(queued.isEmpty ? history : history + queued.map(\.message)),
                          interactionIDs: pending.map(\.id), pinID: fleet.sentMessagePins[target.bucket]) {
-                ForEach(history) { message in
+                TranscriptRows(rows: history, liveStart: streaming ?? history.endIndex) { message in
                     ChatRow(
                         target: target,
                         fleet: fleet,
