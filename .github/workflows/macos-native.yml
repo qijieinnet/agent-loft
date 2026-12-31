@@ -26,8 +26,12 @@ jobs:
       - name: Run LoftKit unit tests
         run: swift test --package-path packages/LoftKit
 
-      - name: Run AgentLoftMac unit tests
-        run: swift test --package-path apps/macos
+      # AppKit scroll tracking must not share its main run loop with the other window fixtures.
+      - name: Run approval scroll test in its own AppKit process
+        run: swift test --package-path apps/macos --filter approvalInline
+
+      - name: Run remaining AgentLoftMac unit tests
+        run: swift test --package-path apps/macos --skip approvalInline
 
       - name: Import macOS signing certificate (optional)
         env:
@@ -106,6 +110,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/macos-v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Agent Loft for macOS ${{ env.APP_VERSION }}
           generate_release_notes: true
           body: |
             ## 安装说明（Apple Silicon 专版 · macOS 14.0+）
