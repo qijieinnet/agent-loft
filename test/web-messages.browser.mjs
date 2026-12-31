@@ -1703,7 +1703,36 @@ test("群组向上翻页保留回复节点并补上跨页引用", async t => {
   assert.equal(await area.locator('[data-msg-id="m10"] .ch-reply-quote').textContent(), "回复 用户：群组消息 0");
 });
 
-test("群组右侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
+async function assertLeftRuler(page, nav, area) {
+  const bounds = await area.boundingBox();
+  const ruler = await nav.boundingBox();
+  assert.ok(ruler.x >= bounds.x && ruler.x - bounds.x <= 14, "定位尺在聊天区左沿");
+  await nav.locator(".msg-nav-tick").first().hover();
+  const panel = nav.locator(".msg-nav-panel");
+  await panel.waitFor({ state: "visible" });
+  const box = await panel.boundingBox();
+  assert.ok(box.x >= ruler.x + ruler.width && box.x + box.width <= bounds.x + bounds.width, "列表向右展开");
+  await panel.locator(".msg-nav-row").first().hover();
+  assert.ok(await panel.isVisible(), "光标移到列表时保持展开");
+  await page.mouse.move(bounds.x + bounds.width - 40, bounds.y + 120);
+  await panel.waitFor({ state: "hidden" });
+}
+
+test("普通会话左侧快速定位尺：三条才出现，向右展开并可从列表跳转", async t => {
+  const page = await fixture(t, { width: 1060, height: 800 });
+  const nav = page.locator(".main > .msg-nav");
+  const area = page.locator(".main > .messages");
+  // fixture 已带有两条用户消息，中间有一条长回复。
+  assert.equal(await nav.isHidden(), true);
+  await page.evaluate(() => window.send("第三条消息"));
+  await nav.locator(".msg-nav-tick").first().waitFor();
+  await assertLeftRuler(page, nav, area);
+  await nav.locator(".msg-nav-tick").first().hover();
+  await nav.locator(".msg-nav-row").first().click();
+  await page.waitForFunction(() => document.querySelector(".main > .msg-nav .msg-nav-row.on")?.textContent === "更早的消息");
+});
+
+test("群组左侧快速定位尺：显示已加载用户消息、新对话轻分隔、跳转及向上翻页同步", async t => {
   const page = await fixture(t, { width: 1280, height: 800 });
   const channel = {
     id: "navch", name: "定位群组", userCount: 1, botCount: 2,
@@ -1729,8 +1758,8 @@ test("群组右侧快速定位尺：显示已加载用户消息、新对话轻�
     { id: "u0", seq: 1, authorKind: "user", authorName: "qijie", status: "done", text: "更早的问题", createdAt: 1 },
     { id: "a0", seq: 2, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: 2 },
   ];
-  await page.route("**/api/channels/navch", route => route.fulfill({ json: { channel, messages: initialMessages, pending: [], hasMore: true } }));
-  await page.route("**/api/channels/navch/messages?beforeSeq=10&limit=50", route => route.fulfill({ json: { messages: olderMessages, hasMore: false } }));
+  await page.route("**/api/channels/navch?topicId=main", route => route.fulfill({ json: { channel, messages: initialMessages, pending: [], hasMore: true } }));
+  await page.route("**/api/channels/navch/messages?topicId=main&beforeSeq=10&limit=50", route => route.fulfill({ json: { messages: olderMessages, hasMore: false } }));
   await page.evaluate(async () => (await import("/views/channels.js")).openChannel("navch"));
 
   const nav = page.locator(".ch-stage > .msg-nav");
@@ -1752,6 +1781,7 @@ test("群组右侧快速定位尺：显示已加载用户消息、新对话轻�
   // 点击第 1 条跳转到第一个问题附近
   const area = page.locator(".ch-messages");
   await page.waitForFunction(() => document.querySelector(".ch-messages").scrollTop > 200);
+  await assertLeftRuler(page, nav, area);
   const beforeJump = await area.evaluate(el => el.scrollTop);
   await nav.locator(".msg-nav-tick").first().click();
   await page.waitForFunction((prev) => {
@@ -1785,7 +1815,7 @@ test("390px 手机端：群组快速定位短轨道手动滚动唤出并支持�
       { id: `a${i}`, seq: i * 2, authorKind: "bot", authorName: "小D", status: "done", text: filler, createdAt: i * 2 },
     );
   }
-  await page.route("**/api/channels/navmob", route => route.fulfill({ json: { channel, messages, pending: [], hasMore: false } }));
+  await page.route("**/api/channels/navmob?topicId=main", route => route.fulfill({ json: { channel, messages, pending: [], hasMore: false } }));
   await page.evaluate(async () => (await import("/views/channels.js")).openChannel("navmob"));
 
   const nav = page.locator(".ch-stage > .msg-nav");
@@ -1798,6 +1828,15 @@ test("390px 手机端：群组快速定位短轨道手动滚动唤出并支持�
     el.scrollTop = Math.max(0, el.scrollTop - 120);
   });
   await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav")?.classList.contains("scrolling"));
+  const railBox = await rail.boundingBox();
+  assert.ok(railBox.x < 16, "手机短轨道在左边");
+  await page.mouse.move(railBox.x + 14, railBox.y + railBox.height / 2);
+  await page.mouse.down();
+  const preview = nav.locator(".msg-nav-preview");
+  await preview.waitFor({ state: "visible" });
+  const previewBox = await preview.boundingBox();
+  assert.ok(previewBox.x >= railBox.x + railBox.width && previewBox.x + previewBox.width <= 390);
+  await page.mouse.up();
   await rail.focus();
   await page.keyboard.press("Home");
   await page.waitForFunction(() => document.querySelector(".ch-stage > .msg-nav .msg-nav-rail")?.getAttribute("aria-valuenow") === "1");

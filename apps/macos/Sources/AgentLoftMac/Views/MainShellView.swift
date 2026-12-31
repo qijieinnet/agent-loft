@@ -242,7 +242,8 @@ struct ConversationDetailView: View {
 
         VStack(spacing: 0) {
             header
-            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0) {
+            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
+                         ruler: ChatRulerIndex(messages)) {
                 ForEach(messages) { message in
                     ChatRow(
                         target: target,
@@ -252,6 +253,8 @@ struct ConversationDetailView: View {
                         isLatestAssistant: message.id == latestId,
                         liveStatus: message.isStreaming ? liveStatus : nil
                     )
+                    .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [message.id: $0] }
+                    .id(message.id)
                 }
                 if conversation.busy && !hasStreamingAssistant {
                     LoftThinkingView(

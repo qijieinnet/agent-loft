@@ -42,7 +42,8 @@ struct ChannelDetailView: View {
 
         VStack(spacing: 0) {
             header
-            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0) {
+            ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
+                         ruler: ChatRulerIndex(messages)) {
                 if hasMore {
                     Button("加载更早消息") {
                         Task {
@@ -59,6 +60,8 @@ struct ChannelDetailView: View {
                         group: msg,
                         isLatestAssistant: msg.id == latestId
                     )
+                    .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [msg.id: $0] }
+                    .id(msg.id)
                 }
             }
             .id(target.bucket)

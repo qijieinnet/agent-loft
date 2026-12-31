@@ -48,36 +48,66 @@ struct MemberAvatar: View {
 struct ChatTimeline<Content: View>: View {
     let lastID: String?
     let tailLength: Int
+    let ruler: ChatRulerIndex
     @ViewBuilder let content: () -> Content
     @ViewState private var following = true
     @ViewState private var coordinateSpace = UUID()
+    @ViewState private var bottom = true
+    @ViewState private var jumped = false
+    @ViewState private var activity = RulerActivity()
 
     var body: some View {
         GeometryReader { viewport in
             let space = coordinateSpace
             let visibleHeight = viewport.size.height
+            let inset = ruler.visible ? min(36, max(20, 446 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         content()
                         Color.clear.frame(height: 32).id(coordinateSpace)
                     }
-                    .padding(.horizontal, 20).padding(.top, 16)
+                    .padding(.leading, inset).padding(.trailing, 20).padding(.top, 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                     .onGeometryChange(for: CGFloat.self) {
                         $0.frame(in: .named(space)).maxY - visibleHeight
                     } action: { distance in
-                        following = distance < 84
+                        let atBottom = distance < 4
+                        if atBottom != bottom { bottom = atBottom }
+                        if atBottom && jumped { jumped = false }
+                        let shouldFollow = atBottom || (!jumped && distance < 84)
+                        if following != shouldFollow { following = shouldFollow }
+                        if ruler.visible { activity.mark() }
                     }
                 }
                 .loftScrollbars()
                 .coordinateSpace(name: coordinateSpace)
+                .overlayPreferenceValue(ChatRowBounds.self) { anchors in
+                    if ruler.visible {
+                        GeometryReader { frame in
+                            let row = anchors.compactMap { id, bounds -> (String, CGFloat)? in
+                                let y = frame[bounds].minY
+                                return y <= visibleHeight * 0.3 ? (id, y) : nil
+                            }.max { $0.1 < $1.1 }?.0
+                            ChatMessageRuler(index: ruler, activeID: ruler.active(atBottom: bottom, row: row),
+                                             viewport: frame.size, activity: activity) { id in
+                                // A short final turn may already be fully visible at the bottom.
+                                // In that case no geometry update will arrive to restore following.
+                                if !bottom { following = false }
+                                jumped = true
+                                proxy.scrollTo(id, anchor: .top)
+                            }
+                            .frame(height: visibleHeight)
+                        }
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     LinearGradient(colors: [.clear, ChatColor.background], startPoint: .top, endPoint: .bottom)
                         .frame(height: 28).allowsHitTesting(false)
                     if !following {
                         ChatIcon("arrow.down", "回到最新消息", size: 34) {
+                            jumped = false
                             following = true
                             withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
                         }

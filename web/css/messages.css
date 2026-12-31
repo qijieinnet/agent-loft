@@ -1181,10 +1181,10 @@ a.att-file:hover {
 }
 
 
-/* ---------- 右边的快速定位：每条用户消息一道横线，鼠标移上去展开成列表 ---------- */
+/* ---------- 左侧快速定位：每条用户消息一道横线，鼠标移上去展开成列表 ---------- */
 .msg-nav {
   position: absolute;
-  right: 14px;
+  left: 10px;
   top: 45%;
   transform: translateY(-50%);
   z-index: 4;
@@ -1195,6 +1195,13 @@ a.att-file:hover {
 .msg-nav[hidden],
 .main.tasks-view .msg-nav {
   display: none;
+}
+
+/* 窄聊天栏只补足刻度所需的边距，宽屏保留原来的居中排版。 */
+@media (min-width: 769px) and (hover: hover) {
+  .messages:has(+ .msg-nav:not([hidden])) > .messages-inner {
+    padding-left: clamp(20px, calc(446px - 50%), 36px);
+  }
 }
 
 .msg-nav-ticks {
@@ -1224,7 +1231,7 @@ a.att-file:hover {
   padding: 0;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
 }
 
 .msg-nav-tick i {
@@ -1249,13 +1256,13 @@ a.att-file:hover {
   background: var(--fg);
 }
 
-/* 展开的列表：在横线左边，鼠标移开就收起 */
+/* 展开的列表：在横线右边，鼠标移开就收起 */
 .msg-nav-panel {
   position: absolute;
-  right: calc(100% + 4px);
+  left: 100%;
   top: 50%;
   transform: translateY(-50%);
-  width: 260px;
+  width: min(260px, calc(100vw - 48px));
   max-height: 60vh;
   overflow-y: auto;
   padding: 6px;
@@ -1329,7 +1336,7 @@ a.att-file:hover {
 /* 手机和触屏：短轨道不独立滚动，按住预览、松手定位 */
 @media (max-width: 768px), (hover: none) {
   .msg-nav {
-    right: max(0px, env(safe-area-inset-right));
+    left: max(0px, env(safe-area-inset-left));
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -1363,7 +1370,7 @@ a.att-file:hover {
   .msg-nav-rail::before {
     content: "";
     position: absolute;
-    inset: 0 4px 0 14px;
+    inset: 0 14px 0 4px;
     background: color-mix(in srgb, var(--bg) 92%, transparent);
     border: 1px solid var(--border);
     border-radius: 16px;
@@ -1385,7 +1392,7 @@ a.att-file:hover {
     position: absolute;
     top: 14px;
     bottom: 14px;
-    right: 10px;
+    left: 10px;
     width: 14px;
     pointer-events: none;
   }
@@ -1393,7 +1400,7 @@ a.att-file:hover {
   .msg-nav-mark,
   .msg-nav-thumb {
     position: absolute;
-    right: 0;
+    left: 0;
     transform: translateY(-50%);
     border-radius: 999px;
   }
@@ -1426,7 +1433,7 @@ a.att-file:hover {
   .msg-nav-preview {
     display: flex;
     position: absolute;
-    right: 46px;
+    left: 46px;
     top: calc(14px + (100% - 28px) * var(--nav-progress, 0));
     transform: translateY(-50%);
     flex-direction: column;
