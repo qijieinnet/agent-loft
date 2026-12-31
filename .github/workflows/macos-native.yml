@@ -29,6 +29,50 @@ jobs:
       - name: Run AgentLoftMac unit tests
         run: swift test --package-path apps/macos
 
+      - name: Import macOS signing certificate (optional)
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+          SIGN_IDENTITY_OVERRIDE: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [ -z "$P12_BASE64" ]; then
+            echo "SIGNING_MODE=adhoc" >> "$GITHUB_ENV"
+            echo "No MACOS_SIGN_P12_BASE64 secret configured; building with ad-hoc signature (AppSelfUpdater will apply a stable local certificate on in-app updates)."
+            exit 0
+          fi
+
+          KC="$RUNNER_TEMP/build-signing.keychain-db"
+          P12="$RUNNER_TEMP/sign-cert.p12"
+          KC_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$P12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
+
+          IDENTITY_LINE="$(security find-identity -p codesigning "$KC" | grep -E '^[[:space:]]*[0-9]+\)' | head -n 1 || true)"
+          if [ -n "$SIGN_IDENTITY_OVERRIDE" ]; then
+            RESOLVED_IDENTITY="$SIGN_IDENTITY_OVERRIDE"
+          else
+            RESOLVED_IDENTITY="$(printf '%s\n' "$IDENTITY_LINE" | awk '{print $2}')"
+          fi
+          if [ -z "$RESOLVED_IDENTITY" ]; then
+            echo "error: failed to resolve code signing identity from MACOS_SIGN_P12_BASE64" >&2
+            exit 1
+          fi
+
+          echo "CODESIGN_IDENTITY=$RESOLVED_IDENTITY" >> "$GITHUB_ENV"
+          echo "CODESIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "SIGNING_MODE=certificate" >> "$GITHUB_ENV"
+          if printf '%s\n' "$IDENTITY_LINE$SIGN_IDENTITY_OVERRIDE" | grep -q "Developer ID Application:"; then
+            echo "CODESIGN_HARDENED_RUNTIME=1" >> "$GITHUB_ENV"
+          fi
+          rm -f "$P12"
+          echo "Configured stable signing certificate identity: $RESOLVED_IDENTITY"
+
       - name: Build Apple Silicon (arm64) app, zip & dmg
         env:
           APP_VERSION: ${{ inputs.version }}
@@ -42,6 +86,12 @@ jobs:
           cd apps/macos/dist
           shasum -a 256 "Agent-Loft-${APP_VERSION}-arm64.zip" "Agent-Loft-${APP_VERSION}-arm64.dmg" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Clean up temporary signing keychain
+        if: always() && env.CODESIGN_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$CODESIGN_KEYCHAIN" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/sign-cert.p12"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -60,12 +110,11 @@ jobs:
           body: |
             ## 安装说明（Apple Silicon 专版 · macOS 14.0+）
 
-            本应用采用 ad-hoc 本地签名（无需付费 Apple 开发者账号）。
             - **首次通过浏览器下载 DMG 安装**：拖入「应用程序」后，若 macOS 提示无法验证或已损坏，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行一次：
               ```bash
               xattr -dr com.apple.quarantine "/Applications/Agent Loft.app"
               ```
-            - **后续版本更新**：直接在 App 内「设置 → 关于与更新」点击「一键下载并原地更新」，自动校验 SHA-256 并替换重启，不再触发 Gatekeeper 拦截。
+            - **后续版本更新**：直接在 App 内「设置 → 关于与更新」点击「一键下载并原地更新」，自动校验 SHA-256、保持稳定代码签名并替换重启，不再触发 Gatekeeper 拦截，也不会反复弹出钥匙串密码框。
           files: |
             apps/macos/dist/*.zip
             apps/macos/dist/*.dmg

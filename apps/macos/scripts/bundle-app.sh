@@ -45,6 +45,42 @@ if [[ -f "$ICON_SRC" ]] && command -v iconutil >/dev/null 2>&1; then
   rm -rf "${ICONSET:h}"
 fi
 
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
+
+# Optional local persistent signing convenience (`LOCAL_SIGN=1`): reuse the per-Mac
+# self-signed signing keychain created by Agent Loft so local rebuilds preserve Keychain ACLs.
+if [[ "$SIGN_IDENTITY" == "-" && "${LOCAL_SIGN:-0}" == "1" ]]; then
+  LOCAL_KC="$HOME/Library/Application Support/AgentLoftMac/signing/signing.keychain-db"
+  LOCAL_PASS_FILE="$HOME/Library/Application Support/AgentLoftMac/signing/signing.pass"
+  if [[ -f "$LOCAL_KC" && -f "$LOCAL_PASS_FILE" ]]; then
+    LOCAL_PASS="$(tr -d '\r\n' < "$LOCAL_PASS_FILE")"
+    /usr/bin/security unlock-keychain -p "$LOCAL_PASS" "$LOCAL_KC" >/dev/null 2>&1 || true
+    LOCAL_SHA1="$(/usr/bin/security find-identity -p codesigning "$LOCAL_KC" 2>/dev/null | awk -F'"' '/Agent Loft Local Signer/{print $1}' | awk '{print $2}' | head -n 1)"
+    if [[ -n "$LOCAL_SHA1" ]]; then
+      SIGN_IDENTITY="$LOCAL_SHA1"
+      SIGN_KEYCHAIN="$LOCAL_KC"
+      echo "[bundle] using local persistent signing certificate: $SIGN_IDENTITY"
+    fi
+  fi
+fi
+
+sign_bundle() {
+  local target="$1"
+  local args=(--force --sign "$SIGN_IDENTITY")
+  if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+      args+=(--keychain "$SIGN_KEYCHAIN")
+    fi
+    if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* || "${CODESIGN_HARDENED_RUNTIME:-0}" == "1" ]]; then
+      args+=(--options runtime --timestamp)
+    else
+      args+=(--timestamp=none)
+    fi
+  fi
+  codesign "${args[@]}" "$target"
+}
+
 # 同步编译并内置 Apple Silicon 原生 Agent Loft Bridge.app（日历/通讯录/提醒/备忘录/邮件/相册）
 BRIDGE_DIR="$REPO_ROOT/desktop/bridge"
 if [[ -d "$BRIDGE_DIR/Sources" ]]; then
@@ -59,11 +95,12 @@ if [[ -d "$BRIDGE_DIR/Sources" ]]; then
   if [[ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]]; then
     cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$BRIDGE_APP/Contents/Resources/icon.icns"
   fi
-  codesign --force --sign - "$BRIDGE_APP"
+  sign_bundle "$BRIDGE_APP"
 fi
 
-codesign --force --sign - "$APP_BUNDLE"
+sign_bundle "$APP_BUNDLE"
 echo "[bundle] arch: $(lipo -info "$APP_BUNDLE/Contents/MacOS/AgentLoftMac")"
+echo "[bundle] sign: $(codesign -d -r - "$APP_BUNDLE" 2>&1 | grep -E 'designated =>' || echo "$SIGN_IDENTITY")"
 echo "[bundle] ready: $APP_BUNDLE ($(du -sh "$APP_BUNDLE" | awk '{print $1}'))"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then

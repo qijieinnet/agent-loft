@@ -72,6 +72,12 @@ enum AppSelfUpdater {
         try? xattr.run()
         xattr.waitUntilExit()
 
+        // Ensure a stable certificate-backed signature so macOS Keychain ACLs survive updates.
+        // Preserves official CI/Developer ID signatures untouched; re-signs ad-hoc releases with
+        // a persistent per-Mac self-signed code-signing certificate.
+        onProgress("正在配置稳定代码签名…")
+        _ = LocalCodeSigner.ensureStableSignatureIfNeeded(appURL: extractedApp)
+
         onProgress("准备替换并重启应用…")
         let scriptURL = zipURL.deletingLastPathComponent().appendingPathComponent("apply-update.sh")
         let pid = ProcessInfo.processInfo.processIdentifier

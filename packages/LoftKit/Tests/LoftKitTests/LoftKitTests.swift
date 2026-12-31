@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import LoftKit
 
@@ -1097,4 +1098,164 @@ func channelComposerRequests() async throws {
     let uploaded = try await api.uploadChannelAttachment(channelId: "group", data: Data([1, 2, 3]), filename: "截图.png", mimeType: "image/png")
     try await api.sendChannelMessage(channelId: "group", text: "", clientMsgId: "chmsg_test", topicId: "ask_1",
                                      targetBotIds: ["b"], uploads: [uploaded.id], replyToId: "q")
+}
+
+// MARK: - KeychainCredentialStore Single-Vault & Legacy Migration
+
+private final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    var items: [String: Data] = [:]
+    var readCounts: [String: Int] = [:]
+    var listCallCount = 0
+    var deniedAccounts: Set<String> = []
+    var denyStatus: OSStatus = errSecUserCanceled
+
+    func readData(service: String, account: String) throws -> Data? {
+        try lock.withLock {
+            readCounts[account, default: 0] += 1
+            if deniedAccounts.contains(account) {
+                throw KeychainStoreError.unexpectedStatus(denyStatus)
+            }
+            return items[account]
+        }
+    }
+
+    func upsertData(_ data: Data, service: String, account: String) throws {
+        lock.withLock {
+            items[account] = data
+        }
+    }
+
+    func deleteItem(service: String, account: String) throws {
+        lock.withLock {
+            _ = items.removeValue(forKey: account)
+        }
+    }
+
+    func listAccounts(service: String) throws -> [String] {
+        lock.withLock {
+            listCallCount += 1
+            return Array(items.keys).sorted()
+        }
+    }
+
+    func totalReads() -> Int {
+        lock.withLock { readCounts.values.reduce(0, +) }
+    }
+}
+
+@Test("KeychainCredentialStore consolidates all server secrets into a single vault item and caches reads")
+func keychainVaultSingleItemAndCache() throws {
+    let backend = MockKeychainBackend()
+    let store = KeychainCredentialStore(service: "test.service", backend: backend)
+
+    let creds1 = DeviceCredentials(deviceId: "dev-1", accessToken: "acc-1", refreshToken: "ref-1", expiresAt: 9999, refreshExpiresAt: 19999)
+    let creds2 = DeviceCredentials(deviceId: "dev-2", accessToken: "acc-2", refreshToken: "ref-2", expiresAt: 9999, refreshExpiresAt: 19999)
+
+    try store.saveCredentials(creds1, forServerProfileId: "srv-1")
+    try store.saveCredentials(creds2, forServerProfileId: "srv-2")
+    try store.saveSecret("cookie-json-1", account: "gateway-cookies:srv-1")
+    try store.saveSecret("cf-secret-1", account: "cf-secret:srv-1")
+    try store.saveSecret("https://loft.example.com", account: "cf-secret-origins:srv-1")
+
+    // All 5 secrets MUST live inside the single `vault-v1` Keychain item!
+    #expect(Array(backend.items.keys) == [KeychainCredentialStore.vaultAccount])
+
+    // Fresh store instance (simulating app relaunch):
+    let relaunched = KeychainCredentialStore(service: "test.service", backend: backend)
+    backend.readCounts.removeAll()
+    backend.listCallCount = 0
+
+    for _ in 0..<25 {
+        #expect(try relaunched.loadCredentials(forServerProfileId: "srv-1")?.accessToken == "acc-1")
+        #expect(try relaunched.loadCredentials(forServerProfileId: "srv-2")?.accessToken == "acc-2")
+        #expect(try relaunched.loadSecret(account: "gateway-cookies:srv-1") == "cookie-json-1")
+        #expect(try relaunched.loadSecret(account: "cf-secret:srv-1") == "cf-secret-1")
+        #expect(try relaunched.loadSecret(account: "cf-secret-origins:srv-1") == "https://loft.example.com")
+    }
+
+    // 125 reads MUST translate to exactly ONE Keychain read of `vault-v1` and ZERO legacy scans!
+    #expect(backend.readCounts == [KeychainCredentialStore.vaultAccount: 1])
+    #expect(backend.listCallCount == 0)
+
+    // Deleting every entry removes the single `vault-v1` item cleanly
+    try relaunched.deleteCredentials(forServerProfileId: "srv-1")
+    try relaunched.deleteCredentials(forServerProfileId: "srv-2")
+    try relaunched.deleteSecret(account: "gateway-cookies:srv-1")
+    try relaunched.deleteSecret(account: "cf-secret:srv-1")
+    try relaunched.deleteSecret(account: "cf-secret-origins:srv-1")
+    #expect(backend.items.isEmpty)
+}
+
+@Test("KeychainCredentialStore migrates legacy per-item Keychain entries into single vault and cleans them up")
+func keychainVaultLegacyMigration() throws {
+    let backend = MockKeychainBackend()
+    let creds1 = DeviceCredentials(deviceId: "dev-1", accessToken: "tok-1", refreshToken: "ref-1", expiresAt: 8888, refreshExpiresAt: 18888)
+    let creds2 = DeviceCredentials(deviceId: "dev-2", accessToken: "tok-2", refreshToken: "ref-2", expiresAt: 8888, refreshExpiresAt: 18888)
+
+    backend.items["device-creds:srv-1"] = try JSONEncoder().encode(creds1)
+    backend.items["device-creds:srv-2"] = try JSONEncoder().encode(creds2)
+    backend.items["secret:gateway-cookies:srv-1"] = Data("cookies-1".utf8)
+    backend.items["secret:cf-secret:srv-1"] = Data("cf-sec-1".utf8)
+    backend.items["secret:cf-secret-origins:srv-1"] = Data("https://a.example.com".utf8)
+
+    let store = KeychainCredentialStore(service: "test.service", backend: backend)
+    #expect(try store.loadCredentials(forServerProfileId: "srv-1")?.accessToken == "tok-1")
+    #expect(try store.loadCredentials(forServerProfileId: "srv-2")?.accessToken == "tok-2")
+    #expect(try store.loadSecret(account: "gateway-cookies:srv-1") == "cookies-1")
+    #expect(try store.loadSecret(account: "cf-secret:srv-1") == "cf-sec-1")
+    #expect(try store.loadSecret(account: "cf-secret-origins:srv-1") == "https://a.example.com")
+
+    // All 5 legacy items folded into `vault-v1` and deleted
+    #expect(Array(backend.items.keys) == [KeychainCredentialStore.vaultAccount])
+
+    // Subsequent relaunch reads ONLY `vault-v1` once and never lists legacy accounts again
+    backend.readCounts.removeAll()
+    backend.listCallCount = 0
+    let nextLaunch = KeychainCredentialStore(service: "test.service", backend: backend)
+    #expect(try nextLaunch.loadCredentials(forServerProfileId: "srv-1")?.accessToken == "tok-1")
+    #expect(try nextLaunch.loadSecret(account: "cf-secret:srv-1") == "cf-sec-1")
+    #expect(backend.readCounts == [KeychainCredentialStore.vaultAccount: 1])
+    #expect(backend.listCallCount == 0)
+}
+
+@Test("KeychainCredentialStore stops legacy migration immediately on user cancel and avoids prompt storms")
+func keychainVaultLegacyAuthDenialAndCooldown() throws {
+    let backend = MockKeychainBackend()
+    let creds1 = DeviceCredentials(deviceId: "dev-1", accessToken: "tok-1", refreshToken: "ref-1", expiresAt: 8888, refreshExpiresAt: 18888)
+    backend.items["device-creds:srv-1"] = try JSONEncoder().encode(creds1)
+    backend.items["secret:gateway-cookies:srv-1"] = Data("cookies-1".utf8)
+    backend.items["secret:cf-secret:srv-1"] = Data("cf-sec-1".utf8)
+    backend.deniedAccounts = ["device-creds:srv-1", "secret:gateway-cookies:srv-1", "secret:cf-secret:srv-1"]
+
+    let store = KeychainCredentialStore(service: "test.service", backend: backend)
+    #expect(try store.loadCredentials(forServerProfileId: "srv-1") == nil)
+    // Subsequent startup reads MUST NOT re-trigger legacy prompts!
+    #expect(try store.loadSecret(account: "gateway-cookies:srv-1") == nil)
+    #expect(try store.loadSecret(account: "cf-secret:srv-1") == nil)
+
+    // Stopped right after the first denied legacy item (never touched the other 2)
+    #expect(backend.readCounts["device-creds:srv-1"] == 1)
+    #expect(backend.readCounts["secret:gateway-cookies:srv-1"] == nil)
+    #expect(backend.readCounts["secret:cf-secret:srv-1"] == nil)
+
+    // Re-logging in writes cleanly to `vault-v1` and deletes the stale legacy item for that profile
+    let fresh = DeviceCredentials(deviceId: "dev-new", accessToken: "tok-new", refreshToken: "ref-new", expiresAt: 9999, refreshExpiresAt: 19999)
+    try store.saveCredentials(fresh, forServerProfileId: "srv-1")
+    #expect(backend.items[KeychainCredentialStore.vaultAccount] != nil)
+    #expect(backend.items["device-creds:srv-1"] == nil)
+
+    // Auth denial cooldown on vault-v1 prevents prompt storm across concurrent callers
+    let deniedBackend = MockKeychainBackend()
+    deniedBackend.items[KeychainCredentialStore.vaultAccount] = Data("{}".utf8)
+    deniedBackend.deniedAccounts = [KeychainCredentialStore.vaultAccount]
+    deniedBackend.denyStatus = errSecAuthFailed
+    let cooledStore = KeychainCredentialStore(service: "test.service", backend: deniedBackend, authDenialCooldown: 60.0)
+    #expect(throws: KeychainStoreError.self) {
+        _ = try cooledStore.loadCredentials(forServerProfileId: "srv-1")
+    }
+    #expect(throws: KeychainStoreError.self) {
+        _ = try cooledStore.loadSecret(account: "gateway-cookies:srv-1")
+    }
+    #expect(deniedBackend.readCounts[KeychainCredentialStore.vaultAccount] == 1)
 }
