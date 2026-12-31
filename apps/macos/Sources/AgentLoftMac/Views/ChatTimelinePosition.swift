@@ -30,9 +30,9 @@ final class ChatTimelinePosition {
     }
     @ObservationIgnored private var previousLayout: Layout?
 
-    /// Growth changes the document size; a reader scroll moves its origin. Only
-    /// the latter should detach or re-engage following. In particular the pinned
-    /// prompt is initially *also* at the bottom because of the extra space.
+    /// LazyVStack can revise its height estimate during the same layout pass as a scroll.
+    /// A move toward older rows that increases the bottom gap detaches following, even
+    /// when a newly measured row or an incoming approval also resized the document.
     func moved(_ layout: Layout, pinTop: CGFloat?) -> Bool {
         defer { previousLayout = layout }
         let frame = layout.document
@@ -46,8 +46,10 @@ final class ChatTimelinePosition {
         }
         if atBottom && moved {
             mode = .tail
-        } else if moved && previousLayout.document.size == frame.size && (frame.minY > previousLayout.document.minY || mode == .pinned) {
-            mode = .reading
+        } else if moved && !atBottom {
+            let previous = previousLayout.document
+            let scrolledUp = frame.minY > previous.minY && frame.maxY > previous.maxY
+            if scrolledUp || (mode == .pinned && frame.height == previous.height) { mode = .reading }
         }
         return grew
     }

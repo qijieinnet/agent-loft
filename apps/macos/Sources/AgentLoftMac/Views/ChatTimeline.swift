@@ -157,11 +157,11 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     if next != nil && position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }
                 }
                 .onChange(of: interactionIDs) { previous, next in
-                    guard position.mode != .reading, next.contains(where: { !previous.contains($0) }) else { return }
-                    Task { @MainActor in
-                        await Task.yield()
-                        if position.mode != .reading { proxy.scrollTo(space, anchor: .bottom) }
-                    }
+                    // Tail mode already follows the actual document growth above. A second
+                    // deferred scroll can race the reader scrolling away from the new card.
+                    guard position.mode == .pinned, next.contains(where: { !previous.contains($0) }) else { return }
+                    position.mode = .tail
+                    proxy.scrollTo(space, anchor: .bottom)
                 }
                 .onChange(of: tailLength) { _, _ in
                     if position.mode == .tail { proxy.scrollTo(space, anchor: .bottom) }

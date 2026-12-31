@@ -75,6 +75,24 @@ private struct PinWindow {
 }
 
 @MainActor
+@Test("Scrolling into history while lazy rows are measured prevents an approval from pulling the reader back")
+func approvalDuringHistoryScroll() {
+    let position = ChatTimelinePosition()
+    func layout(_ offset: CGFloat, _ height: CGFloat) {
+        _ = position.moved(.init(document: CGRect(x: 0, y: -offset, width: 740, height: height), viewportHeight: 450), pinTop: nil)
+    }
+    layout(930, 1380)
+    layout(0, 1364)
+    layout(0, 1580)
+    #expect(position.mode == .reading && !position.bottom)
+    layout(1130, 1580)
+    #expect(position.mode == .tail && position.bottom)
+    layout(1100, 1550)
+    layout(1100, 1700)
+    #expect(position.mode == .tail && !position.bottom)
+}
+
+@MainActor
 @Test("Direct sends pin the prompt, consume blank space, and respect reading history until the next send")
 func directSendPin() async throws {
     _ = NSApplication.shared
