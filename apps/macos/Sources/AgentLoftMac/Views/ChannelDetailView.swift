@@ -38,12 +38,13 @@ struct ChannelDetailView: View {
         let messages = fleet.channelMessagesById[messageBucketKey] ?? []
         let hasMore = fleet.channelHasMoreById[messageBucketKey] ?? false
         let pending = fleet.pendingInteractionsForChannel(serverProfileId: serverProfileId, channelId: channel.id)
+            .filter { $0.channelTopic == activeTopicId }
         let latestId = latestAssistantMessageId(in: messages)
 
         VStack(spacing: 0) {
             header
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
-                         ruler: ChatRulerIndex(messages)) {
+                         ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 if hasMore {
                     Button("加载更早消息") {
                         Task {
@@ -63,11 +64,11 @@ struct ChannelDetailView: View {
                     .anchorPreference(key: ChatRowBounds.self, value: .bounds) { [msg.id: $0] }
                     .id(msg.id)
                 }
+            } interactions: {
+                InteractionCardsView(serverProfileId: serverProfileId, interactions: pending, fleet: fleet, channel: channel)
             }
             .id(target.bucket)
 
-            InteractionCardsView(serverProfileId: serverProfileId, interactions: pending, fleet: fleet)
-                .frame(maxWidth: 820)
             ChatComposer(target: target, fleet: fleet).id(target.bucket)
         }
         .modifier(ChatDrop(target: target, fleet: fleet))

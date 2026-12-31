@@ -5,42 +5,51 @@ import SwiftUI
 /// Wrap a mix of fixed-size thumbnails and wider document cards without overflowing the chat.
 struct AttachmentFlow: Layout {
     let right: Bool
+    var spacing: CGFloat = 6
 
-    static func rows(_ sizes: [CGSize], width: CGFloat) -> [[Int]] {
+    static func rows(_ sizes: [CGSize], width: CGFloat, spacing: CGFloat = 6) -> [[Int]] {
         var result: [[Int]] = []
         var used: CGFloat = 0
         for i in sizes.indices {
-            if result.isEmpty || used + 6 + sizes[i].width > width {
+            if result.isEmpty || used + spacing + sizes[i].width > width {
                 result.append([i])
                 used = sizes[i].width
             } else {
                 result[result.count - 1].append(i)
-                used += 6 + sizes[i].width
+                used += spacing + sizes[i].width
             }
         }
         return result
     }
 
+    private func measured(_ views: Subviews, width: CGFloat?) -> [CGSize] {
+        views.map { view in
+            let ideal = view.sizeThatFits(.unspecified)
+            guard let width, ideal.width > width else { return ideal }
+            return view.sizeThatFits(.init(width: width, height: nil))
+        }
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        let width = proposal.width ?? sizes.reduce(0) { $0 + $1.width + 6 }
-        let rows = Self.rows(sizes, width: width)
+        let sizes = measured(subviews, width: proposal.width)
+        let width = proposal.width ?? sizes.reduce(0) { $0 + $1.width + spacing }
+        let rows = Self.rows(sizes, width: width, spacing: spacing)
         let height = rows.reduce(CGFloat.zero) { sum, row in sum + (row.map { sizes[$0].height }.max() ?? 0) }
-        return CGSize(width: width, height: height + CGFloat(max(0, rows.count - 1)) * 6)
+        return CGSize(width: width, height: height + CGFloat(max(0, rows.count - 1)) * spacing)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let sizes = measured(subviews, width: bounds.width)
         var y = bounds.minY
-        for row in Self.rows(sizes, width: bounds.width) {
-            let width = row.reduce(CGFloat(-6)) { $0 + sizes[$1].width + 6 }
+        for row in Self.rows(sizes, width: bounds.width, spacing: spacing) {
+            let width = row.reduce(-spacing) { $0 + sizes[$1].width + spacing }
             y += row.map { sizes[$0].height }.max() ?? 0
             var x = right ? bounds.maxX - width : bounds.minX
             for i in row {
-                subviews[i].place(at: CGPoint(x: x, y: y), anchor: .bottomLeading, proposal: .unspecified)
-                x += sizes[i].width + 6
+                subviews[i].place(at: CGPoint(x: x, y: y), anchor: .bottomLeading, proposal: ProposedViewSize(sizes[i]))
+                x += sizes[i].width + spacing
             }
-            y += 6
+            y += spacing
         }
     }
 }

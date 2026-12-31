@@ -86,6 +86,7 @@ struct MainShellView: View {
                     EmptyCanvasView(fleet: fleet)
                 }
             }
+            .overlay { ApprovalTray(fleet: fleet) }
             .inspector(isPresented: $fleet.inspectorVisible) {
                 WorkspaceInspectorView(fleet: fleet)
                     .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
@@ -243,7 +244,7 @@ struct ConversationDetailView: View {
         VStack(spacing: 0) {
             header
             ChatTimeline(lastID: messages.last?.id, tailLength: messages.last?.text.utf8.count ?? 0,
-                         ruler: ChatRulerIndex(messages)) {
+                         ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id)) {
                 ForEach(messages) { message in
                     ChatRow(
                         target: target,
@@ -263,9 +264,9 @@ struct ConversationDetailView: View {
                         hint: (liveStatus?.isEmpty == false ? liveStatus! : "思考中…")
                     )
                 }
+            } interactions: {
+                InteractionCardsView(serverProfileId: target.server, interactions: pending, fleet: fleet)
             }
-            InteractionCardsView(serverProfileId: target.server, interactions: pending, fleet: fleet)
-                .frame(maxWidth: 820)
             ChatComposer(target: target, fleet: fleet)
         }
         .modifier(ChatDrop(target: target, fleet: fleet))

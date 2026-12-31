@@ -63,12 +63,16 @@ func nativeRulerJump() async throws {
     window.orderBack(nil)
     defer { window.orderOut(nil) }
     window.layoutIfNeeded()
-    try await Task.sleep(for: .milliseconds(250))
     func scrollViews(_ view: NSView) -> [NSScrollView] {
         if let scroll = view as? NSScrollView { return [scroll] }
         return view.subviews.flatMap { scrollViews($0) }
     }
     let timeline = try #require(scrollViews(host).first { $0.frame.height > 200 })
+    // Wait for the initial scroll task even when other window tests occupy the main actor.
+    for _ in 0..<100 {
+        if timeline.contentView.bounds.minY > 500 { break }
+        try await Task.sleep(for: .milliseconds(30))
+    }
     let before = timeline.contentView.bounds.minY
     #expect(before > 500)
     let rail = try #require(scrollViews(host).first { $0.frame.width == 20 })

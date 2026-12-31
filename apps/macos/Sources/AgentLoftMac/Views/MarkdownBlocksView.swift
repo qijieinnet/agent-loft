@@ -159,6 +159,8 @@ enum NativeMarkdownParser {
 
 struct MarkdownBlocksView: View {
     let text: String
+    // Approval details are read-only. Show code literally, including UI/HTML payloads.
+    var approvalFontSize: CGFloat? = nil
     var onToAssistant: ((String, [String: String]) -> Void)? = nil
 
     var body: some View {
@@ -173,7 +175,7 @@ struct MarkdownBlocksView: View {
 
                 case .paragraph(_, let content):
                     inlineMarkdownText(content)
-                        .font(.system(size: 15))
+                        .font(.system(size: approvalFontSize ?? 15))
                         .lineSpacing(5)
 
                 case .listItem(_, let marker, let content, let depth):
@@ -181,7 +183,7 @@ struct MarkdownBlocksView: View {
                         Text(marker).frame(minWidth: 14, alignment: .trailing)
                         inlineMarkdownText(content).lineSpacing(5)
                     }
-                    .font(.system(size: 15))
+                    .font(.system(size: approvalFontSize ?? 15))
                     .padding(.leading, CGFloat(4 + 18 * depth))
 
                 case .table(_, let rows):
@@ -216,12 +218,12 @@ struct MarkdownBlocksView: View {
                     Divider().padding(.vertical, 2)
 
                 case .code(_, let language, let code):
-                    if language.lowercased() == "openui" {
+                    if approvalFontSize == nil && language.lowercased() == "openui" {
                         OpenUIRendererView(source: code, onToAssistant: onToAssistant)
-                    } else if language.lowercased() == "mermaid" {
+                    } else if approvalFontSize == nil && language.lowercased() == "mermaid" {
                         MermaidRendererView(source: code)
                     } else {
-                        CodeBlockCard(language: language, code: code)
+                        CodeBlockCard(language: language, code: code, canPreview: approvalFontSize == nil)
                     }
                 }
             }
@@ -249,6 +251,7 @@ struct MarkdownBlocksView: View {
 private struct CodeBlockCard: View {
     let language: String
     let code: String
+    var canPreview = true
     @ViewState private var copied = false
 
     private var isHTML: Bool {
@@ -263,7 +266,7 @@ private struct CodeBlockCard: View {
                     .font(.caption2.monospaced().weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if isHTML {
+                if canPreview && isHTML {
                     Button {
                         openHTMLInSystemBrowser()
                     } label: {

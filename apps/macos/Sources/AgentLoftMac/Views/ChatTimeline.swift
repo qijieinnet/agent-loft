@@ -45,11 +45,13 @@ struct MemberAvatar: View {
 
 /// Keep the scroll anchor scoped to the currently displayed chat. Prepending history does
 /// not change the tail. Only follow a streaming answer while the reader is near the end.
-struct ChatTimeline<Content: View>: View {
+struct ChatTimeline<Content: View, Interactions: View>: View {
     let lastID: String?
     let tailLength: Int
     let ruler: ChatRulerIndex
+    let interactionIDs: [String]
     @ViewBuilder let content: () -> Content
+    @ViewBuilder let interactions: () -> Interactions
     @ViewState private var following = true
     @ViewState private var coordinateSpace = UUID()
     @ViewState private var bottom = true
@@ -59,12 +61,16 @@ struct ChatTimeline<Content: View>: View {
     var body: some View {
         GeometryReader { viewport in
             let space = coordinateSpace
+            // Capture before layout. A newly inserted card can change the measured
+            // distance to the bottom before onChange receives its IDs.
+            let wasFollowing = following
             let visibleHeight = viewport.size.height
             let inset = ruler.visible ? min(36, max(20, 446 - viewport.size.width / 2)) : 20
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        content()
+                    VStack(alignment: .leading, spacing: 6) {
+                        LazyVStack(alignment: .leading, spacing: 6) { content() }
+                        interactions()
                         Color.clear.frame(height: 32).id(coordinateSpace)
                     }
                     .padding(.leading, inset).padding(.trailing, 20).padding(.top, 16)
@@ -119,11 +125,19 @@ struct ChatTimeline<Content: View>: View {
                 .task {
                     // ScrollViewReader needs the lazy stack to have measured the first screen.
                     await Task.yield()
-                    if !Task.isCancelled, lastID != nil { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
+                    if !Task.isCancelled, lastID != nil || !interactionIDs.isEmpty { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
                 }
                 .onChange(of: lastID) { previous, next in
                     if next != nil && (previous == nil || following) {
                         proxy.scrollTo(coordinateSpace, anchor: .bottom)
+                    }
+                }
+                .onChange(of: interactionIDs) { _, _ in
+                    // Resolve the bottom anchor after SwiftUI measures the new card.
+                    guard wasFollowing else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        if !jumped { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
                     }
                 }
                 .onChange(of: tailLength) { _, _ in

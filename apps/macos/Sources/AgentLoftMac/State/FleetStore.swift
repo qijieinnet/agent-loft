@@ -1849,21 +1849,20 @@ final class FleetStore {
         }
     }
 
-    func decideInteraction(serverProfileId: String, id: String, decision: String) async {
-        guard let ws = wsClients[serverProfileId] else { return }
+    func submitApproval(serverProfileId: String, ids: [String], decision: String) async {
+        guard let first = ids.first else { return }
+        guard let ws = wsClients[serverProfileId] else {
+            lastActionError = "连接已断开，请重新连接后再处理授权"
+            return
+        }
         do {
-            try await ws.decideInteraction(id: id, decision: decision)
+            if ids.count == 1 {
+                try await ws.decideInteraction(id: first, decision: decision)
+            } else {
+                try await ws.decideBatchInteractions(ids: ids, decision: decision)
+            }
         } catch {
             lastActionError = "审批提交失败：\(error.localizedDescription)"
-        }
-    }
-
-    func decideBatch(serverProfileId: String, ids: [String], decision: String) async {
-        guard let ws = wsClients[serverProfileId] else { return }
-        do {
-            try await ws.decideBatchInteractions(ids: ids, decision: decision)
-        } catch {
-            lastActionError = "批量审批失败：\(error.localizedDescription)"
         }
     }
 

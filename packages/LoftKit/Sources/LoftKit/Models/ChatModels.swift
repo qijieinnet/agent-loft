@@ -694,6 +694,7 @@ public struct InteractionSpecDTO: Codable, Sendable, Hashable {
     public let riskCategory: String?
     public let riskLabel: String?
     public let highRisk: Bool?
+    public let toolKey: String?
     public let toolLabel: String?
     public let scopedToolTask: Bool?
     public let allowLabel: String?
