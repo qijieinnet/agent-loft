@@ -641,6 +641,11 @@ struct WebFaithfulSidebarView: View {
                         )
                     }
                 }
+                if let key = entryKey(bot, server: serverProfileId) {
+                    Button("Bot 设置", systemImage: "gearshape") {
+                        fleet.showWorkspace(.init(server: serverProfileId, kind: .bot, id: bot.id, convKey: key))
+                    }
+                }
                 if let threads = bot.threads, !threads.isEmpty {
                     Menu("并行会话窗口 (\(threads.count))") {
                         if let primary = bot.primaryConvKey {
@@ -685,12 +690,10 @@ struct WebFaithfulSidebarView: View {
                     )
                 }
                 Divider()
-                Button("开启新对话（插入分隔线）") {
-                    Task { await fleet.resetChannel(serverProfileId: serverProfileId, channelId: ch.id) }
-                }
-                Button("压缩群组上下文") {
-                    Task { await fleet.compactChannel(serverProfileId: serverProfileId, channelId: ch.id) }
-                }
+                let subject = WorkspaceSubject(server: serverProfileId, kind: .channel, id: ch.id)
+                Button("群组设置", systemImage: "gearshape") { fleet.showWorkspace(subject) }
+                Button("开启新对话（插入分隔线）") { fleet.startWorkspaceSession(subject) }
+                Button("压缩群组上下文") { fleet.startWorkspaceSession(subject, compact: true) }
             }
         }
     }

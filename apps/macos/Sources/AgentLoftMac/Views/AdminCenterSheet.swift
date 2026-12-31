@@ -4,24 +4,14 @@ import SwiftUI
 
 struct AdminCenterSheet: View {
     let serverProfileId: String
-    var initialBotId: String? = nil
     @Bindable var fleet: FleetStore
-    enum Tab { case bots, skills, mcp, users, system }
-    var section: Tab = .bots
+    enum Tab { case skills, mcp, users, system }
+    let section: Tab
     @ViewState private var confirmUpgrade = false
     @ViewState private var removingUser: UserAccountDTO? = nil
     @ViewState private var selectedUser: UserAccountDTO? = nil
     @ViewState private var statusBanner: String? = nil
     @ViewState private var errorBanner: String? = nil
-
-    // Bots editor state
-    @ViewState private var selectedBotId: String? = nil
-    @ViewState private var botName: String = ""
-    @ViewState private var botDesc: String = ""
-    @ViewState private var botSoul: String = ""
-    @ViewState private var botEngine: String = ""
-    @ViewState private var botCwd: String = ""
-    @ViewState private var savingBot: Bool = false
 
     // Skills state
     @ViewState private var skills: [SkillItemDTO] = []
@@ -49,14 +39,6 @@ struct AdminCenterSheet: View {
     @ViewState private var newUserPassword: String = ""
     @ViewState private var newUserRole: String = "member"
 
-    private var serverBots: [BotSummary] {
-        fleet.botsByServer[serverProfileId] ?? []
-    }
-
-    private var serverAgents: [AgentDescriptor] {
-        (fleet.agentsByServer[serverProfileId] ?? []).filter(\.enabled)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if let errorBanner {
@@ -78,8 +60,6 @@ struct AdminCenterSheet: View {
             }
 
             switch section {
-            case .bots:
-                botsPane
             case .skills:
                 skillsPane
             case .mcp:
@@ -106,10 +86,6 @@ struct AdminCenterSheet: View {
             errorBanner = nil
             statusBanner = nil
             switch section {
-            case .bots:
-                if selectedBotId == nil, let first = serverBots.first(where: { $0.id == initialBotId }) ?? serverBots.first {
-                    selectBot(first)
-                }
             case .skills:
                 await loadSkills()
             case .mcp:
@@ -139,111 +115,6 @@ struct AdminCenterSheet: View {
         }
         .sheet(isPresented: $showAddUser) {
             addUserSheet
-        }
-    }
-
-    // MARK: - Bots Pane
-
-    private var botsPane: some View {
-        HSplitView {
-            List(serverBots, selection: Binding(
-                get: { selectedBotId },
-                set: { id in
-                    if let id, let bot = serverBots.first(where: { $0.id == id }) {
-                        selectBot(bot)
-                    }
-                }
-            )) { bot in
-                HStack(spacing: 8) {
-                    Text(bot.displayEmoji)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(bot.name).font(.callout.weight(.medium))
-                        Text(bot.engine ?? "默认引擎").font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                .tag(bot.id)
-            }
-            .frame(minWidth: 190, maxWidth: 230)
-
-            if let botId = selectedBotId {
-                Form {
-                    TextField("Bot 名称", text: $botName)
-                    TextField("简介", text: $botDesc)
-                    Picker("默认引擎", selection: $botEngine) {
-                        ForEach(serverAgents) { a in
-                            Text(a.label).tag(a.id)
-                        }
-                    }
-                    TextField("默认工作目录（可选）", text: $botCwd)
-                    Section("人设 / 系统提示词（可选，留空保持原配置）") {
-                        TextEditor(text: $botSoul)
-                            .font(.system(size: 12))
-                            .frame(minHeight: 140)
-                    }
-                    HStack {
-                        Button("删除 Bot", role: .destructive) {
-                            Task { await deleteSelectedBot(id: botId) }
-                        }
-                        Spacer()
-                        Button(savingBot ? "保存中…" : "保存修改") {
-                            Task { await saveSelectedBot(id: botId) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(savingBot || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .formStyle(.grouped)
-            } else {
-                ContentUnavailableView("暂无 Bot", systemImage: "cpu", description: Text("可在主窗口按 ⌘⇧B 新建 Bot"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private func selectBot(_ bot: BotSummary) {
-        selectedBotId = bot.id
-        botName = bot.name
-        botDesc = bot.description ?? ""
-        botEngine = bot.engine ?? bot.agent ?? serverAgents.first?.id ?? "claude"
-        botCwd = bot.cwd ?? ""
-        botSoul = bot.soul ?? ""
-    }
-
-    private func saveSelectedBot(id: String) async {
-        savingBot = true
-        errorBanner = nil
-        statusBanner = nil
-        defer { savingBot = false }
-        do {
-            let original = serverBots.first { $0.id == id }
-            let trimmedSoul = botSoul.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedCwd = botCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            _ = try await fleet.updateBot(
-                serverProfileId: serverProfileId,
-                botId: id,
-                name: botName.trimmingCharacters(in: .whitespacesAndNewlines),
-                description: botDesc.trimmingCharacters(in: .whitespacesAndNewlines),
-                soul: trimmedSoul.isEmpty ? nil : trimmedSoul,
-                engine: botEngine.isEmpty || botEngine == (original?.engine ?? original?.agent) ? nil : botEngine,
-                cwd: trimmedCwd.isEmpty ? nil : trimmedCwd
-            )
-            statusBanner = "已保存 Bot 配置"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func deleteSelectedBot(id: String) async {
-        errorBanner = nil
-        do {
-            try await fleet.deleteBot(serverProfileId: serverProfileId, botId: id)
-            selectedBotId = serverBots.first(where: { $0.id != id })?.id
-            if let nextId = selectedBotId, let nextBot = serverBots.first(where: { $0.id == nextId }) {
-                selectBot(nextBot)
-            }
-            statusBanner = "已删除 Bot"
-        } catch {
-            errorBanner = error.localizedDescription
         }
     }
 

@@ -3,7 +3,7 @@ import LoftKit
 import SwiftUI
 
 // Keep the empty part of the title bar draggable without intercepting controls.
-private struct DragRegion: NSViewRepresentable {
+struct DragRegion: NSViewRepresentable {
     final class Region: NSView {
         override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
     }
@@ -18,6 +18,8 @@ private struct DragRegion: NSViewRepresentable {
 struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
     let title: String
     let detached: Bool
+    var avatarAtTrailingEdge = false
+    var doubleAction: (() -> Void)? = nil
     @ViewBuilder let icon: () -> Icon
     @ViewBuilder let card: () -> Card
     @ViewBuilder let tabs: () -> Tabs
@@ -25,11 +27,12 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            SessionAvatar(title: title, icon: icon, card: card)
+            if !avatarAtTrailingEdge { SessionAvatar(title: title, doubleAction: nil, icon: icon, card: card) }
             Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 .truncationMode(.tail).help(title).allowsHitTesting(false)
             tabs()
             Spacer(minLength: 8)
+            if avatarAtTrailingEdge { SessionAvatar(title: title, doubleAction: doubleAction, icon: icon, card: card) }
             actions()
         }
         .padding(.leading, detached ? 82 : 10)
@@ -41,6 +44,7 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
 
 private struct SessionAvatar<Icon: View, Card: View>: View {
     let title: String
+    let doubleAction: (() -> Void)?
     @ViewBuilder let icon: () -> Icon
     @ViewBuilder let card: () -> Card
     @ViewState private var hovered = false
@@ -48,19 +52,18 @@ private struct SessionAvatar<Icon: View, Card: View>: View {
     @ViewState private var visible = false
     @ViewState private var pinned = false
     @ViewState private var timer: Task<Void, Never>? = nil
+    @ViewState private var tap: Task<Void, Never>? = nil
 
     var body: some View {
-        Button {
-            timer?.cancel()
-            pinned.toggle()
-            visible = pinned
-        } label: {
+        Button(action: activate) {
             icon().frame(width: 30, height: 30)
                 .background(hovered || visible ? SidebarPalette.hover : .clear, in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title) 信息")
+        .accessibilityAction { toggleCard() }
+        .accessibilityHint(doubleAction == nil ? "" : "双击开启新对话并保留聊天记录")
         .onHover { hovered = $0; update() }
         .popover(isPresented: $visible, arrowEdge: .bottom) {
             card().onHover { inside = $0; update() }
@@ -68,12 +71,37 @@ private struct SessionAvatar<Icon: View, Card: View>: View {
         .onChange(of: visible) { _, shown in
             if !shown { pinned = false; inside = false; timer?.cancel() }
         }
-        .onDisappear { timer?.cancel(); visible = false }
+        .onDisappear { timer?.cancel(); tap?.cancel(); tap = nil; visible = false }
+    }
+
+    private func toggleCard() {
+        timer?.cancel()
+        pinned.toggle()
+        visible = pinned
+    }
+
+    private func activate() {
+        timer?.cancel()
+        guard let doubleAction, NSApp.currentEvent?.type != .keyDown else { toggleCard(); return }
+        if let tap {
+            tap.cancel()
+            self.tap = nil
+            visible = false
+            pinned = false
+            doubleAction()
+        } else {
+            // Match Web's 320 ms double-tap window; don't open a popover under the second click.
+            tap = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+                self.tap = nil
+                toggleCard()
+            }
+        }
     }
 
     private func update() {
         timer?.cancel()
-        guard !pinned, (hovered || inside) != visible else { return }
+        guard tap == nil, !pinned, (hovered || inside) != visible else { return }
         let opening = hovered || inside
         timer = Task { @MainActor in
             do { try await Task.sleep(for: .milliseconds(opening ? 250 : 200)) } catch { return }
@@ -103,7 +131,12 @@ struct SessionIcon: View {
     var engineSize: CGFloat = 18
     var body: some View {
         if let bot {
-            SidebarAvatar(source: bot.avatar, fallback: bot.displayEmoji, size: size)
+            if let avatar = bot.avatar, !avatar.isEmpty {
+                SidebarAvatar(source: avatar, fallback: bot.displayEmoji, size: size)
+            } else {
+                ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: bot.expert,
+                           agent: bot.agent ?? conv.agent, size: size, engineSize: engineSize)
+            }
         } else {
             ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: fleet.sessionInfo[conv.id]?.expert,
                        agent: conv.agent, size: size, engineSize: engineSize)

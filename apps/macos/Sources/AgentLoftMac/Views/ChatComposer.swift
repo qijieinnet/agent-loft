@@ -43,9 +43,10 @@ struct ChatComposer: View {
     private var choices: [ChatCompletion] {
         guard dismissFor != text else { return [] }
         var commands = target.channel?.commands ?? []
-        if let conv = target.conversation {
-            commands = fleet.botsByServer[target.server]?.first(where: { $0.id == conv.botId })?.commands ?? []
-            commands += [("new", "开启新会话"), ("compact", "压缩上下文"), ("status", "查看会话状态"),
+        if let botID = target.conversation?.botId {
+            commands = fleet.botsByServer[target.server]?.first(where: { $0.id == botID })?.commands ?? []
+        } else if target.conversation != nil {
+            commands = [("new", "开启新会话"), ("compact", "压缩上下文"), ("status", "查看会话状态"),
                          ("fork", "分叉当前会话"), ("stop", "停止回复")].map { CustomSlashCommand(name: $0.0, description: $0.1) }
         }
         return ChatCompletion.matches(text, bots: target.bots, commands: commands)

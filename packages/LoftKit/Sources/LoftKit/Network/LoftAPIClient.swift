@@ -1121,14 +1121,18 @@ public actor LoftAPIClient {
 
     // MARK: - Channel Context Management
 
-    public func resetChannel(channelId: String) async throws {
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "reset"], method: "POST", authenticated: true)
+    @discardableResult
+    public func resetChannel(channelId: String) async throws -> ChannelMessage {
+        struct Response: Decodable { let divider: ChannelMessage }
+        let result: Response = try await sendJSON(segments: ["api", "channels", channelId, "reset"], method: "POST", authenticated: true)
+        return result.divider
     }
 
-    public func compactChannel(channelId: String) async throws {
-        struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "compact"], method: "POST", authenticated: true)
+    @discardableResult
+    public func compactChannel(channelId: String) async throws -> Int {
+        struct Response: Decodable { let compactedCount: Int }
+        let result: Response = try await sendJSON(segments: ["api", "channels", channelId, "compact"], method: "POST", authenticated: true)
+        return result.compactedCount
     }
 
     // MARK: - Bot Management

@@ -21,7 +21,7 @@ struct PersonalProfileSelection: Equatable {
     }
 }
 
-private struct PersonalProfileText: NSViewRepresentable {
+struct PersonalProfileText: NSViewRepresentable {
     let content: String
     @Binding var selection: PersonalProfileSelection?
     @Binding var evidence: PersonalEvidenceID?

@@ -192,6 +192,11 @@ final class FleetStore {
     var showQuickAskSheet: Bool = false
     var quickAskSeedText: String = ""
     var showAdminCenterSheet: Bool = false
+    var settingsDestination: SettingsDestination?
+    var requestedWorkspace: WorkspaceSubject?
+    var sessionFeedback: [String: String] = [:]
+    @ObservationIgnored var workspaceActions: Set<String> = []
+    @ObservationIgnored var channelRevisions: [String: Int] = [:]
     var showLibrarySheet: Bool = false
     var scheduledByConv: [String: [ScheduledMessageDTO]] = [:]
     var showNewConversationSheet: Bool = false
@@ -261,8 +266,10 @@ final class FleetStore {
     init(
         credentialStore: CredentialStore = KeychainCredentialStore(),
         database: LoftDatabase? = nil,
-        reconnectBaseDelaySeconds: Double = 1.0
+        reconnectBaseDelaySeconds: Double = 1.0,
+        apiClients: [String: LoftAPIClient] = [:]
     ) {
+        self.apiClients = apiClients
         self.credentialStore = credentialStore
         self.database = database
         self.reconnectBaseDelaySeconds = reconnectBaseDelaySeconds
@@ -725,7 +732,10 @@ final class FleetStore {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
         let firstSeq = channelMessagesById[bucket]?.first?.seq
-        guard let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: firstSeq, limit: 50) else {
+        let group = "\(serverProfileId)::ch::\(channelId)"
+        let revision = channelRevisions[group]
+        guard let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: firstSeq, limit: 50),
+              apiClients[serverProfileId] === api, revision == channelRevisions[group] else {
             return
         }
         var existing = channelMessagesById[bucket] ?? []
@@ -1035,6 +1045,9 @@ final class FleetStore {
         messagesByConv = messagesByConv.filter { !$0.key.hasPrefix(prefix) }
         channelMessagesById = channelMessagesById.filter { !$0.key.hasPrefix(prefix) }
         channelTopicIdByKey = channelTopicIdByKey.filter { !$0.key.hasPrefix(prefix) }
+        channelRevisions = channelRevisions.filter { !$0.key.hasPrefix(prefix) }
+        sessionFeedback = sessionFeedback.filter { !$0.key.hasPrefix(prefix) }
+        if requestedWorkspace?.server == profile.id { requestedWorkspace = nil }
         channelHasMoreById = channelHasMoreById.filter { !$0.key.hasPrefix(prefix) }
         channelScheduleById = channelScheduleById.filter { !$0.key.hasPrefix(prefix) }
         draftTextByConv = draftTextByConv.filter { !$0.key.hasPrefix(prefix) }
@@ -1581,11 +1594,13 @@ final class FleetStore {
     }
 
     private func discardStagedUploads(for server: String) {
-        for key in stagedUploadsByConv.keys where key.hasPrefix(server + "::") {
-            draftUploadTasks.removeValue(forKey: key)?.cancel()
-            for item in stagedUploadsByConv.removeValue(forKey: key) ?? [] {
-                if let path = item.localPath { Self.removeManagedStagingFileIfOwned(path) }
-            }
+        for key in stagedUploadsByConv.keys where key.hasPrefix(server + "::") { discardStagedUploads(bucket: key) }
+    }
+
+    func discardStagedUploads(bucket: String) {
+        draftUploadTasks.removeValue(forKey: bucket)?.cancel()
+        for item in stagedUploadsByConv.removeValue(forKey: bucket) ?? [] {
+            if let path = item.localPath { Self.removeManagedStagingFileIfOwned(path) }
         }
     }
 
@@ -1701,19 +1716,30 @@ final class FleetStore {
         guard let api = apiClients[conv.serverProfileId] else { return }
         do {
             try await api.deleteConversation(convKey: conv.key)
-            conversations.removeAll { $0.id == conv.id }
-            sessionInfo[conv.id] = nil
-            scheduledByConv[conv.id] = nil
-            convMetadataById[conv.id] = nil
-            messagesByConv.removeValue(forKey: conv.id)
-            draftTextByConv.removeValue(forKey: conv.id)
-            quoteByConv.removeValue(forKey: conv.id)
-            try? await database?.deleteConversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
-            let tab = WorkspaceTab.conversation(serverProfileId: conv.serverProfileId, convKey: conv.key)
-            closeTab(tab)
+            await forgetConversation(server: conv.serverProfileId, key: conv.key)
         } catch {
             lastActionError = "删除会话失败：\(error.localizedDescription)"
         }
+    }
+
+    private func forgetConversation(server: String, key: String) async {
+        let id = "\(server)::\(key)"
+        conversations.removeAll { $0.id == id }
+        sessionInfo[id] = nil
+        scheduledByConv[id] = nil
+        convMetadataById[id] = nil
+        messagesByConv[id] = nil
+        draftTextByConv[id] = nil
+        quoteByConv[id] = nil
+        discardStagedUploads(bucket: id)
+        closeTab(.conversation(serverProfileId: server, convKey: key))
+        try? await database?.deleteConversation(serverProfileId: server, convKey: key)
+    }
+
+    func forgetProject(server: String, result: SettingValue) async {
+        dirOrderByServer[server] = result["dirOrder"].agentStrings
+        for key in result["keys"].agentStrings { await forgetConversation(server: server, key: key) }
+        await refreshBootstrap(for: server)
     }
 
     func sessionClient(_ server: String) throws -> LoftAPIClient {
@@ -2925,11 +2951,13 @@ final class FleetStore {
     func syncChannelDelta(serverProfileId: String, channelId: String, topicId: String? = nil, refreshRecentTail: Bool = false) async {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        let group = "\(serverProfileId)::ch::\(channelId)"
+        let revision = channelRevisions[group]
         let existingList = channelMessagesById[bucket] ?? []
         let lastSeq = existingList.last?.seq ?? 0
         if lastSeq == 0 || (channelHasMoreById[bucket] == nil && !refreshRecentTail) {
             if let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: nil, limit: 60) {
-                guard apiClients[serverProfileId] === api else { return }
+                guard apiClients[serverProfileId] === api, revision == channelRevisions[group] else { return }
                 mergeChannelSnapshot(page.messages, profileId: serverProfileId, channelId: channelId, topicId: topicId)
                 channelHasMoreById[bucket] = page.hasMore
                 syncChannelBusy(profileId: serverProfileId, channelId: channelId)
@@ -2951,7 +2979,7 @@ final class FleetStore {
             guard let delta = try? await api.fetchChannelDelta(channelId: channelId, afterSeq: afterSeq, topicId: topicId, limit: 200) else {
                 break
             }
-            guard apiClients[serverProfileId] === api else { return }
+            guard apiClients[serverProfileId] === api, revision == channelRevisions[group] else { return }
             mergeChannelSnapshot(delta.messages, profileId: serverProfileId, channelId: channelId, topicId: topicId)
             for row in delta.messages { queued.remove(row.id) }
             if !delta.hasMore {
@@ -3094,63 +3122,6 @@ final class FleetStore {
     func deleteWorkspaceEntry(conv: ConversationSummary, path: String) async throws {
         guard let api = apiClients[conv.serverProfileId] else { throw LoftAPIError.missingCredentials }
         try await api.deleteWorkspaceEntry(convKey: conv.key, path: path)
-    }
-
-    // MARK: - Channel & Bot Knowledge + Rollover
-
-    func fetchChannelDetailKnowledge(serverProfileId: String, channelId: String) async throws -> ChannelDetailKnowledgeDTO {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchChannelDetailKnowledge(channelId: channelId)
-    }
-
-    func updateChannelNotebook(serverProfileId: String, channelId: String, content: String) async throws -> ChannelNotebookResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.updateChannelNotebook(channelId: channelId, content: content)
-    }
-
-    func fetchChannelMemories(serverProfileId: String, channelId: String) async throws -> [MemoryItemDTO] {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchChannelMemories(channelId: channelId).memories
-    }
-
-    func addChannelMemory(serverProfileId: String, channelId: String, text: String, tier: String) async throws -> [MemoryItemDTO] {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.addChannelMemory(channelId: channelId, text: text, tier: tier).memories
-    }
-
-    func deleteChannelMemory(serverProfileId: String, channelId: String, memoryId: String) async throws {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        try await api.deleteChannelMemory(channelId: channelId, memoryId: memoryId)
-    }
-
-    func fetchBotNotebook(serverProfileId: String, botId: String) async throws -> BotNotebookResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchBotNotebook(botId: botId)
-    }
-
-    func updateBotNotebook(serverProfileId: String, botId: String, content: String, rev: Int?) async throws -> BotNotebookResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.updateBotNotebook(botId: botId, content: content, rev: rev)
-    }
-
-    func fetchBotMemories(serverProfileId: String, botId: String) async throws -> [MemoryItemDTO] {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.fetchBotMemories(botId: botId).items
-    }
-
-    func addBotMemory(serverProfileId: String, botId: String, text: String, tier: String) async throws {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        try await api.addBotMemory(botId: botId, text: text, tier: tier)
-    }
-
-    func deleteBotMemory(serverProfileId: String, botId: String, memoryId: String) async throws {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        try await api.deleteBotMemory(botId: botId, memoryId: memoryId)
-    }
-
-    func rolloverBotConversation(serverProfileId: String, botId: String, convKey: String) async throws -> BotRolloverResponse {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.rolloverBotConversation(botId: botId, convKey: convKey)
     }
 
     // MARK: - Offline Full-Text Search & Remote Desktop
@@ -3297,47 +3268,6 @@ final class FleetStore {
     func openQuickAsk(withSeed text: String = "") {
         quickAskSeedText = text
         showQuickAskSheet = true
-    }
-
-    func resetChannel(serverProfileId: String, channelId: String) async {
-        guard let api = apiClients[serverProfileId] else { return }
-        do {
-            try await api.resetChannel(channelId: channelId)
-            await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"])
-        } catch {
-            lastActionError = "插入新对话分隔线失败：\(error.localizedDescription)"
-        }
-    }
-
-    func compactChannel(serverProfileId: String, channelId: String) async {
-        guard let api = apiClients[serverProfileId] else { return }
-        do {
-            try await api.compactChannel(channelId: channelId)
-            await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"])
-        } catch {
-            lastActionError = "压缩群组上下文失败：\(error.localizedDescription)"
-        }
-    }
-
-    func updateBot(
-        serverProfileId: String,
-        botId: String,
-        name: String? = nil,
-        description: String? = nil,
-        soul: String? = nil,
-        engine: String? = nil,
-        cwd: String? = nil
-    ) async throws -> BotSummary {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        let updated = try await api.updateBot(id: botId, name: name, description: description, soul: soul, engine: engine, cwd: cwd)
-        await refreshBootstrap(for: serverProfileId)
-        return updated
-    }
-
-    func deleteBot(serverProfileId: String, botId: String) async throws {
-        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        try await api.deleteBot(id: botId)
-        await refreshBootstrap(for: serverProfileId)
     }
 
     func fetchSkills(serverProfileId: String) async throws -> SkillsListResponse {

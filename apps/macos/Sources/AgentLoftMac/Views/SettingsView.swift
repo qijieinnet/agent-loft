@@ -83,6 +83,7 @@ struct SettingsDirty: PreferenceKey {
 struct SettingsView: View {
     @Bindable var fleet: FleetStore
     @ViewState private var selected: String? = nil
+    @ViewState private var engine: String? = nil
     @ViewState var route = "account"
     @ViewState private var dirty = false
     @ViewState private var pending: (() -> Void)? = nil
@@ -126,7 +127,7 @@ struct SettingsView: View {
                     } else if let profile {
                         if fleet.statuses[profile.id]?.isConnected == true, let user {
                             content(page: page.id, server: profile.id)
-                                .id([profile.id, user.id, user.role, page.id])
+                                .id([profile.id, user.id, user.role, page.id, engine ?? ""])
                         } else { disconnected(profile) }
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -155,6 +156,16 @@ struct SettingsView: View {
                 fleet.showAdminCenterSheet = false
             }
         }
+        .onChange(of: fleet.settingsDestination, initial: true) { _, destination in
+            guard let destination else { return }
+            fleet.settingsDestination = nil
+            change {
+                selected = destination.server
+                engine = destination.engine
+                route = destination.page
+                search = ""
+            }
+        }
         .onChange(of: profile?.id) { _, value in
             selected = value
             if value == nil { select("profiles") }
@@ -169,7 +180,7 @@ struct SettingsView: View {
     }
 
     private func select(_ id: String) {
-        if id != route { change { route = id } }
+        if id != route { change { engine = nil; route = id } }
         search = ""
         searching = false
     }
@@ -178,6 +189,7 @@ struct SettingsView: View {
         guard selected != server.id else { return }
         change {
             selected = server.id
+            engine = nil
             if fleet.currentUserByServer[server.id]?.role != "admin", SettingsPage.directory.first(where: { $0.id == route })?.admin == true {
                 route = "account"
             }
@@ -260,8 +272,8 @@ struct SettingsView: View {
         case "account", "notifications", "memory", "memory-prefs", "memory-data":
             PersonalSettings(fleet: fleet, server: server, page: page)
         case "experts", "defaults", "engines", "commands":
-            AgentSettings(fleet: fleet, server: server, page: page)
-        case "bots": AdminCenterSheet(serverProfileId: server, fleet: fleet, section: .bots)
+            AgentSettings(fleet: fleet, server: server, page: page, preferredEngine: engine)
+        case "bots": BotSettingsBrowser(fleet: fleet, server: server)
         case "skills": AdminCenterSheet(serverProfileId: server, fleet: fleet, section: .skills)
         case "mcp": AdminCenterSheet(serverProfileId: server, fleet: fleet, section: .mcp)
         case "users": AdminCenterSheet(serverProfileId: server, fleet: fleet, section: .users)

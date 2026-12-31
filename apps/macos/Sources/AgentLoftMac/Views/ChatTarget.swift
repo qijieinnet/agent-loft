@@ -104,11 +104,20 @@ struct ChatCompletion: Identifiable, Equatable {
               !prefix.contains("\n"), prefix.split(whereSeparator: \.isWhitespace).allSatisfy({ $0.hasPrefix("@") })
         else { return [] }
         var seen = Set<String>()
-        return commands.compactMap { command in
-            guard seen.insert(command.name).inserted,
-                  query.isEmpty || command.name.localizedCaseInsensitiveContains(query) ||
-                  command.description?.localizedCaseInsensitiveContains(query) == true else { return nil }
-            return Self(prefix: prefix, token: "/" + command.name, detail: command.description ?? "")
+        var matches: [[Self]] = [[], [], []]
+        let lower = query.lowercased()
+        for command in commands where seen.insert(command.name).inserted {
+            let name = command.name.lowercased()
+            let description = command.description ?? ""
+            let prompt = command.prompt ?? ""
+            let tier: Int
+            if lower.isEmpty || name.hasPrefix(lower) { tier = 0 }
+            else if name.contains(lower) { tier = 1 }
+            else if description.localizedCaseInsensitiveContains(query) || prompt.localizedCaseInsensitiveContains(query) { tier = 2 }
+            else { continue }
+            let detail = description.isEmpty ? String(prompt.prefix(80)) : description
+            matches[tier].append(Self(prefix: prefix, token: "/" + command.name, detail: detail))
         }
+        return matches.flatMap { $0 }
     }
 }

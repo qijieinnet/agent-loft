@@ -7,6 +7,10 @@ struct ChannelDetailView: View {
     @Bindable var fleet: FleetStore
     var detached = true
 
+    private var subject: WorkspaceSubject {
+        .init(server: serverProfileId, kind: .channel, id: channel.id)
+    }
+
     private var activeTopicId: String? {
         fleet.channelTopicIdByKey["\(serverProfileId)::ch::\(channel.id)"]
     }
@@ -70,10 +74,13 @@ struct ChannelDetailView: View {
         }
         .modifier(ComposerModelLayer(target: target, fleet: fleet))
         .modifier(ChatDrop(target: target, fleet: fleet))
+        .modifier(WorkspaceSettingsHost(fleet: fleet, subject: subject, detached: detached))
+        .id(subject)
     }
 
     private var header: some View {
-        SessionHeader(title: channel.displayTitle, detached: detached) {
+        SessionHeader(title: channel.displayTitle, detached: detached, avatarAtTrailingEdge: true,
+                      doubleAction: { fleet.startWorkspaceSession(subject) }) {
             ChannelBadgeView(channel: channel, size: 22)
         } card: {
             ChannelInfoCard(fleet: fleet, server: serverProfileId, channel: channel)

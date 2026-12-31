@@ -102,6 +102,9 @@ struct MainShellView: View {
         .onChange(of: fleet.showAdminCenterSheet) { _, requested in
             if requested { openSettings() }
         }
+        .onChange(of: fleet.settingsDestination) { _, destination in
+            if destination != nil { openSettings() }
+        }
         .loftWindow("资料库与相册", isPresented: $fleet.showLibrarySheet) {
             if let srvId = activeServerIdForTerminal {
                 LibrarySheet(serverProfileId: srvId, fleet: fleet)
@@ -192,6 +195,11 @@ struct ConversationDetailView: View {
         return fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })
     }
 
+    private var subject: WorkspaceSubject? {
+        guard let bot = botSummary else { return nil }
+        return .init(server: conversation.serverProfileId, kind: .bot, id: bot.id, convKey: conversation.key)
+    }
+
     private func latestAssistantId(in messages: [ChatMessage]) -> String? {
         for msg in messages.reversed() {
             if msg.role == .user { break }
@@ -247,12 +255,16 @@ struct ConversationDetailView: View {
         }
         .modifier(ComposerModelLayer(target: target, fleet: fleet))
         .modifier(ChatDrop(target: target, fleet: fleet))
+        .modifier(WorkspaceSettingsHost(fleet: fleet, subject: subject, detached: detached))
         .id(target.bucket)
     }
 
     private var header: some View {
         let title = conversation.botRole == "thread" ? (botSummary?.name ?? conversation.title) : conversation.title
-        return SessionHeader(title: title, detached: detached) {
+        let doubleAction: (() -> Void)? = conversation.allowsBotRollover ? subject.map { item in
+            { fleet.startWorkspaceSession(item) }
+        } : nil
+        return SessionHeader(title: title, detached: detached, avatarAtTrailingEdge: botSummary != nil, doubleAction: doubleAction) {
             SessionIcon(fleet: fleet, conv: conversation, bot: botSummary, size: 22)
         } card: {
             ConversationInfoCard(fleet: fleet, conv: conversation, bot: botSummary)

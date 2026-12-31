@@ -5,6 +5,7 @@ struct AgentSettings: View {
     let fleet: FleetStore
     let server: String
     let page: String
+    var preferredEngine: String? = nil
     @ViewState private var selection = ""
     @ViewState private var pending = ""
     @ViewState private var dirty = false
@@ -29,7 +30,7 @@ struct AgentSettings: View {
     @ViewBuilder private func enginePage(_ context: AgentSettingsContext) -> some View {
         let options = AgentSettingsContext.choices(fleet.agentsByServer[server] ?? [], personal: page == "defaults")
         let chat = page == "commands" ? fleet.activeConversation : nil
-        let preferred = chat?.serverProfileId == server ? chat?.agent : nil
+        let preferred = preferredEngine ?? (chat?.serverProfileId == server ? chat?.agent : nil)
         let initial = preferred.flatMap { options.contains($0) ? $0 : nil } ?? options.first ?? ""
         let engine = options.contains(selection) ? selection : initial
         if engine.isEmpty {

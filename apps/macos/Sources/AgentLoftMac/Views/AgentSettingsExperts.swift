@@ -256,10 +256,10 @@ private struct ExpertEditor: View {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 guard let image = NSImage(contentsOf: url) else { throw CocoaError(.fileReadCorruptFile) }
-                fields["avatar"] = .string(try Self.avatar(image))
+                fields["avatar"] = .string(try avatarDataURL(image))
             } catch { failure = error.localizedDescription }
         }
-        .sheet(isPresented: $browse) { ExpertDirectory(api: context.api, cwd: $fields.agentText("cwd")) }
+        .sheet(isPresented: $browse) { WorkspaceDirectoryBrowser(server: context.server, fleet: context.fleet, path: $fields.agentText("cwd")) }
     }
 
     @ViewBuilder private var sharedDetails: some View {
@@ -382,19 +382,6 @@ private struct ExpertEditor: View {
         original = values; fields = values
     }
 
-    private static func avatar(_ image: NSImage) throws -> String {
-        let size = min(image.size.width, image.size.height)
-        guard size > 0, let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128, bitsPerSample: 8,
-            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-            let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { throw CocoaError(.fileReadCorruptFile) }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = graphics
-        graphics.imageInterpolation = .high
-        image.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128), from: NSRect(x: (image.size.width - size) / 2, y: (image.size.height - size) / 2, width: size, height: size), operation: .copy, fraction: 1)
-        NSGraphicsContext.restoreGraphicsState()
-        guard let bytes = bitmap.representation(using: .png, properties: [:]) else { throw CocoaError(.fileReadCorruptFile) }
-        return "data:image/png;base64," + bytes.base64EncodedString()
-    }
 
     private func save() async {
         busy = true; failure = nil
@@ -423,7 +410,7 @@ private struct ExpertEditor: View {
                 if sheet.mode == .copy && body["avatar"] == nil && source["avatar"].string?.isEmpty == false {
                     let bytes = try await ExpertAvatar.fetch(source, api: context.api)
                     guard let image = NSImage(data: bytes) else { throw CocoaError(.fileReadCorruptFile) }
-                    body["avatar"] = .string(try Self.avatar(image))
+                    body["avatar"] = .string(try avatarDataURL(image))
                 }
                 _ = try await context.api.settings(creating ? ["experts"] : ["experts", source.agentID], method: creating ? "POST" : "PATCH", body: body)
             }
@@ -432,32 +419,16 @@ private struct ExpertEditor: View {
     }
 }
 
-private struct ExpertDirectory: View {
-    let api: LoftAPIClient
-    @Binding var cwd: String
-    @Environment(\.dismiss) private var dismiss
-    @ViewState private var listing: WorkspaceDirListing? = nil
-    @ViewState private var path = ""
-    @ViewState private var failure: String? = nil
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button("上一级") { path = (path as NSString).deletingLastPathComponent }.disabled(path.isEmpty)
-                Text(path.isEmpty ? "工作区根目录" : path).lineLimit(2)
-                Spacer()
-            }.padding()
-            List(listing?.allFolderNames ?? [], id: \.self) { folder in
-                Button { path = path.isEmpty ? folder : path + "/" + folder } label: { Label(folder, systemImage: "folder") }.buttonStyle(.plain)
-            }
-            AgentSheetBar(action: "选择当前目录", disabled: listing == nil, failure: failure) {
-                cwd = path.isEmpty ? "" : (listing?.path ?? path); dismiss()
-            }
-        }.frame(width: 420, height: 360)
-        .task(id: path) {
-            listing = nil; failure = nil
-            do { let next = try await api.listDirs(path: path); if !Task.isCancelled { listing = next } }
-            catch { if !Task.isCancelled { failure = error.localizedDescription } }
-        }
-    }
+@MainActor func avatarDataURL(_ image: NSImage) throws -> String {
+    let size = min(image.size.width, image.size.height)
+    guard size > 0, let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+        let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { throw CocoaError(.fileReadCorruptFile) }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = graphics
+    graphics.imageInterpolation = .high
+    image.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128), from: NSRect(x: (image.size.width - size) / 2, y: (image.size.height - size) / 2, width: size, height: size), operation: .copy, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    guard let bytes = bitmap.representation(using: .png, properties: [:]) else { throw CocoaError(.fileReadCorruptFile) }
+    return "data:image/png;base64," + bytes.base64EncodedString()
 }

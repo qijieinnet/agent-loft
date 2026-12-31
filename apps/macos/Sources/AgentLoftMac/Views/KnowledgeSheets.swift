@@ -1,406 +1,200 @@
 import LoftKit
 import SwiftUI
 
-/// Native Group Channel Notebook & Group Memories Workbench.
-struct ChannelKnowledgeSheet: View {
-    @Bindable var fleet: FleetStore
-    let serverProfileId: String
-    let channel: ChannelSummary
+struct WorkspaceNotebook: View {
+    let store: WorkspaceSettingsStore
+    @ViewState private var text: String
+    @ViewState private var rollover = false
+    private var notebook: SettingValue { store.entity["notebook"] }
 
-    @ViewState private var selectedTab: Int = 0
-    @ViewState private var notebookText: String = ""
-    @ViewState private var savedNotebookText: String = ""
-    @ViewState private var showPreview: Bool = true
-    @ViewState private var memories: [MemoryItemDTO] = []
-    @ViewState private var newMemoryText: String = ""
-    @ViewState private var newMemoryTier: String = "core"
-    @ViewState private var saving: Bool = false
-    @ViewState private var statusText: String = ""
-
-    private var isDirty: Bool { notebookText != savedNotebookText }
+    init(store: WorkspaceSettingsStore) {
+        self.store = store
+        _text = ViewState(wrappedValue: store.entity["notebook"]["content"].string ?? "")
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Label("#\(channel.displayTitle) · 状态本与记忆", systemImage: "book.closed")
-                    .font(.headline)
+        VStack(alignment: .leading, spacing: 8) {
+            WorkspaceField("工作状态本", text: $text, placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文…", lines: 5, limit: 4000)
+            HStack {
+                Text(notebook["updatedAt"].double == nil ? "空白" : "rev \(notebook["rev"].int ?? 0)")
                 Spacer()
-                if !statusText.isEmpty {
-                    Text(statusText).font(.caption).foregroundStyle(.secondary)
+                Text("\(text.utf16.count) / 4000").monospacedDigit()
+            }.font(.caption).foregroundStyle(SidebarPalette.soft).padding(.horizontal, 12)
+            WorkspaceSave(dirty: text != (notebook["content"].string ?? "")) {
+                store.perform("工作状态本已保存") { api in
+                    _ = try await api.updateBotNotebook(botId: store.id, content: text, rev: notebook["rev"].int)
                 }
-            }
-            .padding(12)
-            .background(.bar)
-
-            Divider()
-
-            Picker("", selection: $selectedTab) {
-                Text("共享工作状态本").tag(0)
-                Text("群组专属记忆 (\(memories.count))").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(10)
-
-            Divider()
-
-            if selectedTab == 0 {
-                notebookPane
-            } else {
-                memoriesPane
             }
         }
-        .frame(minWidth: 780, minHeight: 520)
-        .panelEdited(isDirty)
-        .task { await reloadAll() }
-    }
-
-    private var notebookPane: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                if isDirty {
-                    Text("有未保存修改").font(.caption2).foregroundStyle(.orange)
-                } else {
-                    Text("群组所有成员与 Bot 共享").font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle("实时预览", isOn: $showPreview)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                Button(saving ? "保存中…" : "保存状态本") {
-                    Task { await saveNotebook() }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!isDirty || saving)
-                .keyboardShortcut("s", modifiers: [.command])
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            HSplitView {
-                TextEditor(text: $notebookText)
-                    .font(.system(size: 13, design: .monospaced))
-                    .padding(6)
-                    .frame(minWidth: 320)
-
-                if showPreview {
-                    ScrollView {
-                        MarkdownBlocksView(text: notebookText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+        if let key = store.convKey {
+            WorkspaceRow("开启新话题", .chat, summary: "保留聊天记录和状态本") {
+                store.leave { rollover = true }
+            }.clipShape(RoundedRectangle(cornerRadius: 16))
+                .alert("开启新话题（无感滚存上下文）？", isPresented: $rollover) {
+                    Button("取消", role: .cancel) {}
+                    Button("滚存上下文") {
+                        store.fleet.startWorkspaceSession(.init(server: store.server, kind: .bot, id: store.id, convKey: key))
+                        store.go(.overview)
                     }
-                    .frame(minWidth: 300)
-                }
-            }
-        }
-    }
-
-    private var memoriesPane: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                TextField("添加一条群组长期记忆或架构约定…", text: $newMemoryText)
-                    .textFieldStyle(.roundedBorder)
-                Picker("", selection: $newMemoryTier) {
-                    Text("核心").tag("core")
-                    Text("活跃").tag("active")
-                }
-                .labelsHidden()
-                .frame(width: 80)
-                Button("添加") {
-                    Task { await addMemory() }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(12)
-
-            Divider()
-
-            if memories.isEmpty {
-                ContentUnavailableView("暂无群组记忆条目", systemImage: "brain")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(memories) { item in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(item.tier == "core" ? "核心" : "活跃")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(item.tier == "core" ? SidebarPalette.text.opacity(0.18) : Color.secondary.opacity(0.14)))
-                            .foregroundStyle(item.tier == "core" ? SidebarPalette.text : .secondary)
-                        Text(item.text)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button(role: .destructive) {
-                            Task { await deleteMemory(item.id) }
-                        } label: {
-                            Image(systemName: "trash").font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .padding(.vertical, 3)
-                }
-            }
-        }
-    }
-
-    private func reloadAll() async {
-        do {
-            let detail = try await fleet.fetchChannelDetailKnowledge(serverProfileId: serverProfileId, channelId: channel.id)
-            let content = detail.notebook?.content ?? ""
-            notebookText = content
-            savedNotebookText = content
-            if let mems = detail.memories {
-                memories = mems
-            } else {
-                memories = (try? await fleet.fetchChannelMemories(serverProfileId: serverProfileId, channelId: channel.id)) ?? []
-            }
-        } catch {
-            statusText = "加载失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func saveNotebook() async {
-        saving = true
-        statusText = "保存中…"
-        defer { saving = false }
-        do {
-            let updated = try await fleet.updateChannelNotebook(serverProfileId: serverProfileId, channelId: channel.id, content: notebookText)
-            let saved = updated.notebook?.content ?? notebookText
-            notebookText = saved
-            savedNotebookText = saved
-            statusText = "已保存"
-        } catch {
-            statusText = "保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func addMemory() async {
-        let trimmed = newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        do {
-            memories = try await fleet.addChannelMemory(serverProfileId: serverProfileId, channelId: channel.id, text: trimmed, tier: newMemoryTier)
-            newMemoryText = ""
-            statusText = "已添加记忆"
-        } catch {
-            statusText = "添加失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func deleteMemory(_ id: String) async {
-        do {
-            try await fleet.deleteChannelMemory(serverProfileId: serverProfileId, channelId: channel.id, memoryId: id)
-            memories.removeAll { $0.id == id }
-        } catch {
-            statusText = "删除失败：\(error.localizedDescription)"
+                } message: { Text("聊天记录和工作状态本都会保留，仅将底层引擎上下文切换到全新会话。") }
         }
     }
 }
 
-/// Native Bot Notebook, Memories & Seamless Context Rollover Workbench.
-struct BotKnowledgeSheet: View {
-    @Bindable var fleet: FleetStore
-    let serverProfileId: String
-    let bot: BotSummary
-    let convKey: String
+struct WorkspaceRules: View {
+    let store: WorkspaceSettingsStore
+    @ViewState private var draft: AgentFields
+    private let original: AgentFields
 
-    @ViewState private var selectedTab: Int = 0
-    @ViewState private var notebookText: String = ""
-    @ViewState private var savedNotebookText: String = ""
-    @ViewState private var notebookRev: Int? = nil
-    @ViewState private var showPreview: Bool = true
-    @ViewState private var memories: [MemoryItemDTO] = []
-    @ViewState private var newMemoryText: String = ""
-    @ViewState private var newMemoryTier: String = "core"
-    @ViewState private var saving: Bool = false
-    @ViewState private var rollingOver: Bool = false
-    @ViewState private var statusText: String = ""
-
-    private var isDirty: Bool { notebookText != savedNotebookText }
+    init(store: WorkspaceSettingsStore) {
+        self.store = store
+        let group = store.entity
+        original = ["instructions": .string(group["instructions"].string ?? ""), "isolated": .bool(group["isolated"].bool == true),
+                    "autoRoute": .bool(group["autoRoute"].bool == true)]
+        _draft = ViewState(wrappedValue: original)
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Label("\(bot.name) · 状态本与记忆", systemImage: "sparkles")
-                    .font(.headline)
-                Spacer()
-                if !statusText.isEmpty {
-                    Text(statusText).font(.caption).foregroundStyle(.secondary)
-                }
-                Button(rollingOver ? "滚存中…" : "开启新话题（上下文滚存）") {
-                    Task { await rollover() }
-                }
-                .controlSize(.small)
-                .disabled(rollingOver)
-                .help("开启轻装新话题以节省上下文 Token，自动保留状态本与全部记忆")
-
+        VStack(alignment: .leading, spacing: 18) {
+            WorkspaceField("群组专属指令", text: $draft.agentText("instructions"), placeholder: "约定项目规范、术语或协作方式…", lines: 4)
+            WorkspaceToggle("群组记忆隔离", isOn: $draft.agentFlag("isolated"), detail: "成员在这里学到的记忆仅保存在本群组。")
+            WorkspaceToggle("多 Bot 自动路由", isOn: $draft.agentFlag("autoRoute"), detail: "未 @ 点名时，由负责人决定直接处理或转交其他成员。")
+            WorkspaceSave(dirty: draft != original) {
+                var patch = draft
+                patch["instructions"] = .string(draft["instructions"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                store.patch(patch)
             }
-            .padding(12)
-            .background(.bar)
+        }.disabled(!store.owner)
+    }
+}
 
-            Divider()
+struct WorkspaceFeishu: View {
+    let store: WorkspaceSettingsStore
+    @ViewState private var bot: String
+    @ViewState private var chat: String
 
-            Picker("", selection: $selectedTab) {
-                Text("Bot 工作状态本").tag(0)
-                Text("Bot 长期记忆 (\(memories.count))").tag(1)
+    init(store: WorkspaceSettingsStore) {
+        self.store = store
+        _bot = ViewState(wrappedValue: store.entity["feishuBotId"].string ?? "")
+        _chat = ViewState(wrappedValue: store.entity["feishuChatId"].string ?? "")
+    }
+
+    var body: some View {
+        let choices = store.detail["feishuBots"].array
+        let changed = bot != (store.entity["feishuBotId"].string ?? "") || chat != (store.entity["feishuChatId"].string ?? "")
+        VStack(alignment: .leading, spacing: 18) {
+            WorkspaceGroup("飞书机器人") {
+                Picker("飞书机器人", selection: $bot) {
+                    Text("不绑定飞书机器人").tag("")
+                    if !bot.isEmpty && !choices.contains(where: { $0.agentID == bot }) { Text("\(bot)（不可用）").tag(bot) }
+                    ForEach(choices, id: \.agentID) { Text($0.agentName).tag($0.agentID) }
+                }.labelsHidden().onChange(of: bot) { if bot.isEmpty { chat = "" } }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(10)
+            WorkspaceField("飞书群 chat_id", text: $chat, placeholder: "oc_…")
+            WorkspaceSave(dirty: changed) {
+                let value = chat.trimmingCharacters(in: .whitespacesAndNewlines)
+                store.patch(["feishuBotId": bot.isEmpty ? .null : .string(bot), "feishuChatId": value.isEmpty ? .null : .string(value)])
+            }
+        }.disabled(!store.owner || choices.isEmpty)
+    }
+}
 
-            Divider()
+struct WorkspaceHistory: View {
+    let store: WorkspaceSettingsStore
+    @ViewState private var clearing = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            WorkspaceCaption(title: "会话")
+            VStack(spacing: 0) {
+                WorkspaceRow("开启新对话", .chat) { store.fleet.startWorkspaceSession(store.subject) }
+                Divider().padding(.leading, 48)
+                WorkspaceRow("压缩上下文", .outline) { store.fleet.startWorkspaceSession(store.subject, compact: true) }
+            }.clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+        if store.owner {
+            WorkspaceRow("清空历史", .trash, danger: true) { clearing = true }
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .alert("清空群组历史？", isPresented: $clearing) {
+                    Button("取消", role: .cancel) {}
+                    Button("清空", role: .destructive) {
+                        store.perform("已清空历史") { api in
+                            try await api.settings(store.path + ["clear-history"], method: "POST")
+                            guard try store.api === api else { return }
+                            store.fleet.discardChannelHistory(server: store.server, channel: store.id)
+                        }
+                    }
+                } message: { Text("将删除本群组全部聊天记录、并行话题和任务历史。群组配置、记忆、状态本和定时任务保留。") }
+        }
+    }
+}
 
-            if selectedTab == 0 {
-                VStack(spacing: 0) {
+struct WorkspaceMembers: View {
+    let store: WorkspaceSettingsStore
+    @ViewState private var inviteID = ""
+    @ViewState private var removing: SettingValue? = nil
+    var body: some View {
+        let members = (store.isBot ? store.entity : store.detail)["members"].array
+        let choices = store.detail["shareableUsers"].array
+        WorkspaceGroup("\(store.isBot ? "共享成员" : "群组成员")（\(members.count) 人）") {
+            Text(store.isBot ? "共享成员各自拥有独立私聊、记忆、状态本和工具配置。" : "私人记忆彼此隔离。群组指令、目录、状态本和群组记忆共享。")
+                .font(.callout).foregroundStyle(SidebarPalette.soft).fixedSize(horizontal: false, vertical: true)
+            ForEach(members, id: \.workspaceUserID) { member in
+                let creator = member["role"].string == "owner"
+                let me = member.workspaceUserID == store.user?.id
+                Divider()
+                HStack(spacing: 10) {
+                    Text(String(member.agentName.prefix(1))).frame(width: 30, height: 30).background(SidebarPalette.hover, in: Circle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(member.agentName).lineLimit(1)
+                        Text(creator ? (store.isBot ? "所有者" : "创建者") : "共享成员").font(.caption).foregroundStyle(SidebarPalette.soft)
+                    }
+                    Spacer()
+                    if !creator && (store.owner || me) {
+                        Button(me ? "退出共享" : "移除", role: .destructive) { removing = member }.buttonBorderShape(.capsule)
+                    }
+                }
+            }
+        }
+        if store.owner {
+            WorkspaceGroup(store.isBot ? "邀请共享" : "邀请站内成员共享此群组") {
+                if store.entity["sharingBlocked"].bool == true {
+                    Text("使用个人专属账号引擎的 Bot 暂不支持多人共享。").foregroundStyle(.secondary)
+                } else if choices.isEmpty {
+                    Text("暂无可邀请的其他用户").foregroundStyle(.secondary)
+                } else {
                     HStack {
-                        if let rev = notebookRev {
-                            Text("版本 rev \(rev)\(isDirty ? " · 未保存" : "")")
-                                .font(.caption2)
-                                .foregroundStyle(isDirty ? .orange : .secondary)
-                        }
-                        Spacer()
-                        Toggle("预览", isOn: $showPreview)
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                        Button(saving ? "保存中…" : "保存") {
-                            Task { await saveNotebook() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!isDirty || saving)
-                        .keyboardShortcut("s", modifiers: [.command])
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    Divider()
-                    HSplitView {
-                        TextEditor(text: $notebookText)
-                            .font(.system(size: 13, design: .monospaced))
-                            .padding(6)
-                            .frame(minWidth: 320)
-                        if showPreview {
-                            ScrollView {
-                                MarkdownBlocksView(text: notebookText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(14)
+                        Picker("邀请成员", selection: $inviteID) {
+                            Text("选择站内用户…").tag("")
+                            ForEach(choices, id: \.agentID) { user in
+                                Text("\(user.agentName)（\(user["role"].string == "admin" ? "管理员" : "成员")）").tag(user.agentID)
                             }
-                            .frame(minWidth: 300)
-                        }
-                    }
-                }
-            } else {
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        TextField("添加一条 Bot 专属记忆…", text: $newMemoryText)
-                            .textFieldStyle(.roundedBorder)
-                        Picker("", selection: $newMemoryTier) {
-                            Text("核心").tag("core")
-                            Text("活跃").tag("active")
-                        }
-                        .labelsHidden()
-                        .frame(width: 80)
-                        Button("添加") {
-                            Task { await addMemory() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(12)
-                    Divider()
-                    if memories.isEmpty {
-                        ContentUnavailableView("暂无 Bot 记忆条目", systemImage: "brain")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        List(memories) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(item.tier == "core" ? "核心" : "活跃")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(SidebarPalette.text.opacity(0.15)))
-                                Text(item.text).font(.callout).textSelection(.enabled)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    Task { await deleteMemory(item.id) }
-                                } label: {
-                                    Image(systemName: "trash").font(.caption)
-                                }
-                                .buttonStyle(.borderless)
+                        }.labelsHidden()
+                        Button("邀请") {
+                            store.perform("已邀请成员加入") { api in
+                                try await api.settings(store.path + ["members"], method: "POST", body: ["userId": .string(inviteID)])
                             }
-                            .padding(.vertical, 3)
-                        }
+                        }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(inviteID.isEmpty)
                     }
                 }
             }
         }
-        .frame(minWidth: 780, minHeight: 520)
-        .panelEdited(isDirty)
-        .task { await reloadAll() }
-    }
-
-    private func reloadAll() async {
-        do {
-            let nb = try await fleet.fetchBotNotebook(serverProfileId: serverProfileId, botId: bot.id)
-            notebookText = nb.notebook?.content ?? ""
-            savedNotebookText = notebookText
-            notebookRev = nb.notebook?.rev
-            memories = try await fleet.fetchBotMemories(serverProfileId: serverProfileId, botId: bot.id)
-        } catch {
-            statusText = "加载失败：\(error.localizedDescription)"
+        Color.clear.frame(height: 0).alert(removing?.workspaceUserID == store.user?.id ? "退出共享？" : "移除「\(removing?.agentName ?? "")」？",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { member in
+            Button("取消", role: .cancel) {}
+            Button("确认", role: .destructive) {
+                if member.workspaceUserID == store.user?.id { store.remove(leave: true) }
+                else if store.owner {
+                    store.perform("已移除成员") { api in
+                        try await api.settings(store.path + ["members", member.workspaceUserID], method: "DELETE")
+                    }
+                }
+            }
+        } message: { _ in
+            Text(store.isBot ? "移除后将失去该 Bot 的访问权限，成员在此 Bot 下的工作状态本也会被清理。" : "退出或移除后将无法继续访问此群组。")
         }
     }
+}
 
-    private func saveNotebook() async {
-        saving = true
-        statusText = "保存中…"
-        defer { saving = false }
-        do {
-            let res = try await fleet.updateBotNotebook(serverProfileId: serverProfileId, botId: bot.id, content: notebookText, rev: notebookRev)
-            notebookText = res.notebook?.content ?? notebookText
-            savedNotebookText = notebookText
-            notebookRev = res.notebook?.rev
-            statusText = "已保存"
-        } catch {
-            statusText = "保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func addMemory() async {
-        let trimmed = newMemoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        do {
-            try await fleet.addBotMemory(serverProfileId: serverProfileId, botId: bot.id, text: trimmed, tier: newMemoryTier)
-            newMemoryText = ""
-            memories = try await fleet.fetchBotMemories(serverProfileId: serverProfileId, botId: bot.id)
-            statusText = "已添加"
-        } catch {
-            statusText = "添加失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func deleteMemory(_ id: String) async {
-        do {
-            try await fleet.deleteBotMemory(serverProfileId: serverProfileId, botId: bot.id, memoryId: id)
-            memories.removeAll { $0.id == id }
-        } catch {
-            statusText = "删除失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func rollover() async {
-        rollingOver = true
-        defer { rollingOver = false }
-        do {
-            let res = try await fleet.rolloverBotConversation(serverProfileId: serverProfileId, botId: bot.id, convKey: convKey)
-            statusText = res.rolled ? "已开启新话题（保留状态本与记忆）" : "当前已是全新话题"
-        } catch {
-            statusText = "滚存失败：\(error.localizedDescription)"
-        }
-    }
+private extension SettingValue {
+    var workspaceUserID: String { self["userId"].string ?? "" }
 }

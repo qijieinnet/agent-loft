@@ -28,14 +28,14 @@ struct SessionPermissions {
         files = fleetUser?.files == true
         workspace = files && (conv.botId == nil || conv.botRole == "thread")
         terminal = remote?.terminal?.allowed == true && conv.cwd?.isEmpty == false && info?.hidden != true
-        botSessions = conv.botId != nil && conv.botRole != "analysis" && conv.botRole != "delegation"
+        botSessions = conv.allowsBotRollover
         feishu = conv.channel == "web" && hasFeishu
         history = (conv.channel == "feishu" || conv.channel == "weixin") && conv.channelId != nil
     }
 }
 
 enum ConversationPanel: String, Identifiable {
-    case settings = "Bot 设置", knowledge = "Bot 状态本与记忆", terminal = "打开终端", schedule = "定时发送"
+    case terminal = "打开终端", schedule = "定时发送"
     case archive = "已归档窗口", history = "历史会话", feishu = "在飞书继续", task = "编辑定时任务", files = "文件"
     var id: String { rawValue }
 }
@@ -44,6 +44,7 @@ struct ConversationActions: View {
     let fleet: FleetStore
     let conv: ConversationSummary
     let bot: BotSummary?
+    @Environment(\.workspacePanel) private var workspace
     @ViewState private var panel: ConversationPanel? = nil
     @ViewState private var worktree = false
     @ViewState private var renaming = false
@@ -77,10 +78,6 @@ struct ConversationActions: View {
         }
         .loftWindow(panel?.rawValue ?? conv.title, item: $panel) { item in
             switch item {
-            case .settings: AdminCenterSheet(serverProfileId: server, initialBotId: bot?.id, fleet: fleet)
-                    .frame(minWidth: 760, minHeight: 500)
-            case .knowledge:
-                if let bot { BotKnowledgeSheet(fleet: fleet, serverProfileId: server, bot: bot, convKey: conv.key) }
             case .files:
                 SessionFiles(fleet: fleet, conv: conv)
             case .terminal: TerminalSheetView(fleet: fleet, serverProfileId: server, defaultCwd: conv.cwd)
@@ -105,13 +102,9 @@ struct ConversationActions: View {
             Button("取消", role: .cancel) {}
             Button("开启") {
                 guard let bot else { return }
-                perform { api in
-                    let result = try await api.rolloverBotConversation(botId: bot.id, convKey: conv.key)
-                    if !result.rolled { notice = "当前没有需要滚存的上下文。" }
-                    await fleet.syncConversationDelta(serverProfileId: server, convKey: conv.key)
-                }
+                fleet.startWorkspaceSession(.init(server: server, kind: .bot, id: bot.id, convKey: conv.key))
             }
-        }
+        } message: { Text("保留聊天记录和工作状态本，仅将引擎上下文切换到全新会话。") }
         .alert("停止并交接给 \(pending?.name ?? "")？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                presenting: pending) { choice in
             Button("取消", role: .cancel) {}
@@ -132,11 +125,12 @@ struct ConversationActions: View {
                 }
                 Divider()
             }
-            Button(bot.unavailable == nil ? "Bot 设置" : "Bot 设置（需修复）", systemImage: "gearshape") { panel = .settings }
+            Button(bot.unavailable == nil ? "Bot 设置" : "Bot 设置（需修复）", systemImage: workspace.open ? "checkmark" : "gearshape") { workspace.toggle() }
             if permissions.botSessions {
                 Button("开启新话题", systemImage: "arrow.clockwise") { rollover = true }
             }
-            Button("Bot 状态本与记忆", systemImage: "book.closed") { panel = .knowledge }
+            Button("工作状态本", systemImage: "book.closed") { workspace.show(.notebook) }
+            Button("通知与记忆", systemImage: "bookmark") { workspace.show(.memory) }
             Divider()
         }
     }
