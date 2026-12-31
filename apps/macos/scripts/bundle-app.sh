@@ -17,7 +17,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 echo "[bundle] building AgentLoftMac ($CONFIG, arm64)..."
-swift build --package-path "$ROOT" -c "$CONFIG" --arch arm64
+swift build --package-path "$ROOT" -c "$CONFIG" --arch arm64 --product AgentLoftMac
 BIN_DIR="$(swift build --package-path "$ROOT" -c "$CONFIG" --arch arm64 --show-bin-path)"
 BIN="$BIN_DIR/AgentLoftMac"
 

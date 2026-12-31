@@ -214,7 +214,7 @@ struct ConversationActions: View {
             } label: {
                 Label { Text(choice.name) } icon: {
                     if let icon = choice.icon, !icon.isEmpty { Text(icon) }
-                    else { EngineBrandIcon(agent: choice.engine, size: 16) }
+                    else { EngineBrandIcon(agent: choice.engine, size: 16, tint: SidebarPalette.soft) }
                 }
             }
         }

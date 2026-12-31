@@ -100,12 +100,13 @@ struct SessionIcon: View {
     let conv: ConversationSummary
     let bot: BotSummary?
     let size: CGFloat
+    var engineSize: CGFloat = 18
     var body: some View {
         if let bot {
             SidebarAvatar(source: bot.avatar, fallback: bot.displayEmoji, size: size)
         } else {
             ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: fleet.sessionInfo[conv.id]?.expert,
-                       agent: conv.agent, size: size)
+                       agent: conv.agent, size: size, engineSize: engineSize)
         }
     }
 }
@@ -116,6 +117,7 @@ struct ExpertMark: View {
     let expert: BotExpertBadge?
     let agent: String
     let size: CGFloat
+    var engineSize: CGFloat = 14
     @ViewState private var image: NSImage? = nil
 
     var body: some View {
@@ -125,7 +127,7 @@ struct ExpertMark: View {
                 } else if let emoji = expert?.icon, !emoji.isEmpty {
                     SidebarAvatar(source: nil, fallback: emoji, size: size)
                 } else {
-                    EngineBrandIcon(agent: agent, size: size <= 14 ? size : size * 0.9)
+                    EngineBrandIcon(agent: agent, size: engineSize, tint: SidebarPalette.soft)
                 }
             }.task(id: expert?.avatar) {
                 image = nil
@@ -204,7 +206,7 @@ struct ConversationInfoCard: View {
         InfoCard(title: bot?.name ?? expertName, subtitle: subtitle,
                  description: [bot?.description, bot?.soul, mine?.description].compactMap { $0 }.first { !$0.isEmpty },
                  usage: info?.usage, scope: "本会话") {
-            SessionIcon(fleet: fleet, conv: conv, bot: bot, size: 29)
+            SessionIcon(fleet: fleet, conv: conv, bot: bot, size: 29, engineSize: 24)
         } rows: {
             infoRow("引擎", engine)
             infoRow("模型", [model, info?.runtimeEffort ?? conv.effort].compactMap { $0 }.joined(separator: " · "))

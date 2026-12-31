@@ -20,8 +20,11 @@ let package = Package(
             name: "AgentLoftMac",
             dependencies: [
                 .product(name: "LoftKit", package: "LoftKit")
-            ]
+            ],
+            plugins: [.plugin(name: "WebEngineIcons")]
         ),
+        .plugin(name: "WebEngineIcons", capability: .buildTool(), dependencies: ["GenerateEngineIcons"]),
+        .executableTarget(name: "GenerateEngineIcons", path: "Tools/GenerateEngineIcons"),
         .testTarget(
             name: "AgentLoftMacTests",
             dependencies: [
