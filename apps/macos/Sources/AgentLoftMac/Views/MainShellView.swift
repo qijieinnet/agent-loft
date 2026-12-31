@@ -344,9 +344,7 @@ private struct EmptyCanvasView: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(.secondary)
+            AgentLoftBrandMark(size: 42)
 
             if !fleet.profiles.isEmpty {
                 HStack(spacing: 10) {

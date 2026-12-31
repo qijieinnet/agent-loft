@@ -504,13 +504,6 @@ final class FleetStore {
         statuses.values.filter(\.isConnected).count
     }
 
-    var menuBarSymbolName: String {
-        if !networkSnapshot.isSatisfied { return "wifi.slash" }
-        if totalPendingApprovals > 0 { return "bell.badge.fill" }
-        if connectedCount > 0 { return "sparkles" }
-        return "bolt.horizontal.circle"
-    }
-
     func tabTitle(for tab: WorkspaceTab) -> String {
         switch tab {
         case .conversation(let srv, let key):

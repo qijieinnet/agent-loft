@@ -131,3 +131,41 @@ func usagePanelSizing() throws {
     let size = host.fittingSize
     #expect(size.width == 326 && size.height > 450 && size.height < 600)
 }
+
+@MainActor
+@Test("Menu bar fallback logo renders official Agent Loft template mark and color brand mark")
+func agentLoftLogoRendering() throws {
+    _ = NSApplication.shared
+    let logo = AgentLoftLogoImage.menuBarTemplate(alert: false)
+    #expect(logo.isTemplate && logo.size == NSSize(width: 18, height: 22))
+    let alertLogo = AgentLoftLogoImage.menuBarTemplate(alert: true)
+    #expect(alertLogo.isTemplate && alertLogo.size == NSSize(width: 38, height: 22))
+    let colorLogo = AgentLoftLogoImage.colorMark(size: 48)
+    #expect(!colorLogo.isTemplate && colorLogo.size == NSSize(width: 48, height: 48))
+
+    if let folder = ProcessInfo.processInfo.environment["LOFT_USAGE_RENDER"] {
+        let preview = VStack(spacing: 12) {
+            ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
+                HStack(spacing: 18) {
+                    Image(nsImage: logo).renderingMode(.template)
+                    Image(nsImage: alertLogo).renderingMode(.template)
+                    AgentLoftBrandMark(size: 20)
+                    AgentLoftBrandMark(size: 44)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(scheme == .dark ? Color(white: 0.14) : Color(white: 0.94), in: RoundedRectangle(cornerRadius: 10))
+                .environment(\.colorScheme, scheme)
+            }
+        }
+        .padding(12)
+        let host = NSHostingView(rootView: preview)
+        host.setFrameSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 1000)
+        try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent("logo-preview.png"))
+    }
+}

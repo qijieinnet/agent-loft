@@ -10,8 +10,11 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Agent Loft", systemImage: "sparkles")
-                    .font(.headline)
+                HStack(spacing: 6) {
+                    AgentLoftBrandMark(size: 16)
+                    Text("Agent Loft")
+                        .font(.headline)
+                }
                 Spacer()
                 Button {
                     awake.toggle()

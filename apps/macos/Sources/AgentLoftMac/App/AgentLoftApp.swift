@@ -142,10 +142,14 @@ struct AgentLoftApp: App {
             MenuBarView(fleet: fleet)
         } label: {
             let rings = fleet.compactUsage
+            let pending = fleet.totalPendingApprovals
             if rings.isEmpty {
-                Label("Agent Loft", systemImage: fleet.menuBarSymbolName)
+                let description = pending > 0 ? "Agent Loft · \(pending) 待审批" : "Agent Loft"
+                Image(nsImage: AgentLoftLogoImage.menuBarTemplate(alert: pending > 0))
+                    .renderingMode(.template)
+                    .accessibilityLabel(description)
+                    .help(description)
             } else {
-                let pending = fleet.totalPendingApprovals
                 let source = fleet.usageProfile?.name ?? ""
                 let mode = fleet.showUsedQuota ? "已用额度" : "剩余额度"
                 let description = (["Agent Loft", source, mode] + rings.map(\.help) +
