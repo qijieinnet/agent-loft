@@ -62,3 +62,45 @@ func agentSettingsModelVisibility() {
     #expect(AgentEnginePolicy.modelSelection(["pro", "fast"], available: models) == .agentList(["fast", "pro"]))
     #expect(AgentEnginePolicy.modelSelection(models, available: models) == .array([]))
 }
+
+@Test("Pi 登录错误立即结束，不能把同一服务商后启动的登录误认为本次成功")
+func agentSettingsLoginState() {
+    let failed: SettingValue = .object(["provider": .string("pi-test"), "startedAt": .number(1),
+                                        "status": .string("error"), "error": .string("设备码过期")])
+    #expect(AgentLoginPolicy.problem(failed, provider: "pi-test", startedAt: .number(1)) == "设备码过期")
+    let finished: SettingValue = .object(["provider": .string("pi-test"), "startedAt": .number(2), "status": .string("done")])
+    #expect(AgentLoginPolicy.problem(finished, provider: "pi-test", startedAt: .number(1)) != nil)
+    #expect(AgentLoginPolicy.problem(finished, provider: "pi-test", startedAt: .number(2)) == nil)
+    #expect(AgentLoginPolicy.loginURL("file:///tmp/account") == nil)
+    #expect(AgentLoginPolicy.loginURL("https://example.org/sign-in?state=test")?.host == "example.org")
+}
+
+@Test("命令的参数提示随草稿同步，并保留隐藏状态")
+func agentSettingsCommandArguments() {
+    var list = AgentCommandList(rows: [.object(["name": .string("review"), "source": .string("custom"), "hidden": .bool(true)])])
+    list.update(["prompt": .string("审查 $ARGUMENTS")], at: 0)
+    #expect(list.rows[0]["args"] == .string("[参数]"))
+    list.update(["prompt": .string("审查当前改动")], at: 0)
+    #expect(list.rows[0]["args"] == .null)
+    #expect(list.preferences["hidden"] == .agentList(["review"]))
+}
+
+@Test("服务商 ID 使用对应引擎的路径规则，不接受路径分隔符")
+func agentSettingsProviderIDs() {
+    let pi = AgentProviderPolicy(engine: "pi")
+    let omp = AgentProviderPolicy(engine: "omp")
+    #expect(pi.idProblem("lab-2") == nil)
+    #expect(pi.idProblem("Lab_2.0") != nil)
+    #expect(omp.idProblem("Lab_2.0") == nil)
+    #expect(omp.idProblem("lab/2") != nil)
+    #expect(omp.idProblem(String(repeating: "a", count: 62)) != nil)
+}
+
+@Test("专家快捷提问保留内容中的竖线，拒绝空提示和超出服务端限制的输入")
+func agentSettingsExpertPrompts() {
+    let prompts = AgentExpertPolicy.quickPrompts(" 标题 ｜ 选 A | B \n\n 直接提问 ")
+    #expect(prompts == [.object(["title": .string("标题"), "prompt": .string("选 A | B")]), .object(["prompt": .string("直接提问")])])
+    let limits: SettingValue = .object(["quickPrompts": .number(1)])
+    #expect(AgentExpertPolicy.validation(["name": .string("示例"), "quick": .string("标题|   ")], limits: limits) != nil)
+    #expect(AgentExpertPolicy.validation(["name": .string("示例"), "quick": .string("甲\n乙")], limits: limits) != nil)
+}

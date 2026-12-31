@@ -22,6 +22,9 @@ struct ConnectionScanSheet: View {
     @ViewState private var image: NSImage? = nil
     @ViewState private var loginID = ""
     @ViewState private var client: LoftAPIClient? = nil
+    @ViewState private var registrationURL: URL? = nil
+    @ViewState private var retry = false
+    @ViewState private var attempt = 0
 
     var body: some View {
         VStack(spacing: 12) {
@@ -30,6 +33,7 @@ struct ConnectionScanSheet: View {
                 Image(nsImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 215, height: 215)
                     .padding(10).background(.white).privacySensitive().accessibilityLabel("扫码授权二维码")
             }
+            if let registrationURL { Link("打开飞书授权链接", destination: registrationURL) }
             Text(verbatim: status).fixedSize(horizontal: false, vertical: true)
             if verify {
                 HStack {
@@ -39,10 +43,16 @@ struct ConnectionScanSheet: View {
                 }
             }
             ConnectionCaption(scan.weixin ? "使用微信 8.0.70 以上版本扫码并在手机上确认，需已开通 ClawBot 插件。若手机提示环境存在风险，请稍后再试。" : "用飞书扫码授权。扫码人将成为机器人 Owner；停止等待不会撤回已提交的授权。")
+            if retry {
+                Button(loginID.isEmpty ? "重新生成二维码" : "重新查询授权状态") {
+                    retry = false
+                    attempt += 1
+                }
+            }
             Button(scan.weixin ? "取消扫码" : "停止等待") { dismiss() }.keyboardShortcut(.cancelAction)
         }
         .padding(20).frame(width: 390)
-        .task { await poll() }
+        .task(id: attempt) { await poll() }
         .onDisappear {
             guard scan.weixin, !loginID.isEmpty, let client else { return }
             let path = scan.path + [loginID]
@@ -68,11 +78,30 @@ struct ConnectionScanSheet: View {
         do {
             let api = try session.fleet.sessionClient(session.server)
             client = api
-            var result = try await api.settings(scan.path, method: "POST", body: scan.registration)
-            loginID = result.cID
+            var result: SettingValue
+            if loginID.isEmpty {
+                status = "正在生成二维码…"
+                result = try await api.settings(scan.path, method: "POST", body: scan.registration)
+                guard !result.cID.isEmpty else { throw LoftAPIError.invalidResponse }
+                if Task.isCancelled {
+                    if scan.weixin {
+                        let path = scan.path + [result.cID]
+                        Task { _ = try? await api.settings(path, method: "DELETE") }
+                    }
+                    return
+                }
+                loginID = result.cID
+            } else {
+                status = "正在查询授权状态…"
+                result = try await api.settings(scan.path + [loginID])
+            }
             var displayed = ""
             while !Task.isCancelled {
                 if let url = result["qrUrl"].string, url != displayed {
+                    if !scan.weixin, let target = URL(string: url), target.scheme == "https", let host = target.host(),
+                       ["feishu.cn", "larksuite.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+                        registrationURL = target
+                    }
                     let filter = CIFilter.qrCodeGenerator()
                     filter.message = Data(url.utf8)
                     guard let qr = filter.outputImage,
@@ -88,9 +117,10 @@ struct ConnectionScanSheet: View {
                     loginID = ""
                     dismiss()
                     scan.onRegistered?()
-                    session.run(scan.weixin ? "微信已连接，请在 ClawBot 里发送消息。" : "已创建飞书机器人", bootstrap: true)
+                    let success = state == "already" ? "这个微信已经连接。" : "微信已连接，请在 ClawBot 里发送消息。"
+                    session.run(scan.weixin ? success : "已创建飞书机器人", bootstrap: true)
                     return
-                case "wait", "pending": status = result["message"].string ?? "等待扫码…"
+                case "wait", "pending": verify = false; status = result["message"].string ?? "等待扫码…"
                 case "scaned": verify = false; status = "已扫码，请在手机上确认。"
                 case "need_verifycode", "verify_wrong":
                     verify = true
@@ -98,6 +128,8 @@ struct ConnectionScanSheet: View {
                 default:
                     loginID = ""
                     image = nil
+                    registrationURL = nil
+                    retry = true
                     verify = false
                     status = scan.weixin ? (result["message"].string ?? "连接失败") :
                         (["access_denied": "已拒绝授权", "expired": "二维码已过期", "timeout": "等待超时"][state] ?? "创建失败，请重新扫码。")
@@ -107,7 +139,15 @@ struct ConnectionScanSheet: View {
                 result = try await api.settings(scan.path + [loginID])
             }
         } catch {
-            if !Task.isCancelled { status = connectionError(error); image = nil; verify = false }
+            guard !Task.isCancelled else { return }
+            if case LoftAPIError.serverError(404, _) = error {
+                loginID = ""
+                image = nil
+                registrationURL = nil
+            }
+            status = connectionError(error)
+            verify = false
+            retry = true
         }
     }
 }
@@ -115,15 +155,19 @@ struct ConnectionScanSheet: View {
 struct ConnectionBindings: View {
     let session: ConnectionSession
     @ViewState private var code: FeishuLinkCodeResponse? = nil
+    @Environment(\.openSettingsPage) private var openPage
 
     var body: some View {
         let links = session.data["links"].array
         let bots = session.data["bots"].array
         Section("飞书账号") {
             if links.isEmpty && bots.isEmpty {
-                ConnectionCaption("尚无可绑定的飞书机器人，请先由管理员在「机器人管理」添加应用。")
+                if session.fleet.currentUserByServer[session.server]?.role == "admin" {
+                    ConnectionCaption("请先添加飞书应用，再回来生成个人绑定码。")
+                    Button("机器人管理") { openPage("feishu") }
+                } else { ConnectionCaption("尚无可绑定的飞书机器人，请联系管理员添加。") }
             } else {
-                ConnectionCaption("绑定后，与机器人的私聊将使用你的个人记忆和工具，群聊不受影响。")
+                ConnectionCaption("绑定后，私聊使用你的个人记忆和工具，/sessions 只列你的会话，/web 能接上你自己的 Web 会话。群聊不受影响。")
                 ForEach(links.indices, id: \.self) { index in
                     let link = links[index]
                     HStack {
@@ -134,22 +178,24 @@ struct ConnectionBindings: View {
                         Spacer()
                         Button("解除绑定", role: .destructive) {
                             session.confirm("解除飞书绑定？", "与「\(link.cText("botName"))」的私聊将不再使用你的记忆和工具。", destructive: true) {
-                                session.run("已解除绑定", bootstrap: true) { api in
-                                    _ = try await api.unlinkFeishu(botId: link.cText("botId"), openId: link.cText("openId"))
+                                session.run(bootstrap: true) { api in
+                                    let result = try await api.settings(session.path, method: "DELETE", body: ["botId": link["botId"], "openId": link["openId"]])
+                                    session.notice = result["ok"].bool == true ? "已解除绑定" : "此绑定已不存在。"
                                 }
                             }
                         }
                     }
                 }
+                ConnectionCaption("绑定码 10 分钟内有效，重新生成会使旧码失效。绑定完成后请刷新查看。")
                 Button(links.isEmpty ? "生成绑定码" : "再绑一个") {
                     session.run(reload: false) { api in code = try await api.createFeishuLinkCode() }
-                }.disabled(bots.isEmpty)
+                }
                 if let code {
                     ConnectionCode(value: "/bind " + code.code, expires: Double(code.expiresAt)).id(code.code)
-                    ConnectionCaption("在飞书私聊机器人（\(bots.map(\.cName).joined(separator: "、"))）发送此命令。首次使用需管理员批准配对。请勿转发。")
+                    ConnectionCaption("在飞书私聊机器人（\(bots.isEmpty ? "飞书机器人" : bots.map(\.cName).joined(separator: "、"))）发送此命令。首次使用需管理员批准配对。请勿转发。")
                 }
             }
-        }.onChange(of: links) { code = nil }
+        }.settingsSection("feishu").onChange(of: links) { code = nil }
     }
 }
 
@@ -181,8 +227,8 @@ struct ConnectionWeixin: View {
                     Spacer()
                     Button("断开", role: .destructive) {
                         session.confirm("断开微信？", "将停止收发微信消息，手机上的 ClawBot 入口需要自行移除。", destructive: true) {
-                            session.run("微信已断开") { api in
-                                _ = try await api.unlinkWeixin()
+                            session.run("微信已断开", reload: false, bootstrap: true) { api in
+                                session.data = try await api.settings(session.path, method: "DELETE")
                                 botDraft = nil
                                 expertDraft = nil
                             }
@@ -191,7 +237,15 @@ struct ConnectionWeixin: View {
                 }
             }
         }
+        .onChange(of: data) { old, updated in
+            let accountChanged = updated["linked"].bool != true || old["boundAt"] != updated["boundAt"]
+            if let value = botDraft, accountChanged || value == updated.cText("boundConvKey") ||
+                (!value.isEmpty && !updated["bots"].array.contains { $0.cText("convKey") == value && $0["unavailable"] == .null }) { botDraft = nil }
+            if let value = expertDraft, accountChanged || value == updated.cText("expert") ||
+                !updated["experts"].array.contains(where: { $0.cID == value }) { expertDraft = nil }
+        }
         if linked { botPicker; expertPicker }
+        else { ConnectionCaption("连接微信后可绑定个人或共享 Bot 对话。").settingsSection("bot") }
         Section {
             DisclosureGroup("使用说明与限制") {
                 ConnectionCaption("扫码账号可使用你的记忆和工具。支持文字、图片、文件和可转文字的语音；授权与提问可回复数字。微信中可发 /bot 切换 Bot、/detach 解绑、/expert 切换专家。")
@@ -217,14 +271,23 @@ struct ConnectionWeixin: View {
                     }
                     if target == nil && !draft.isEmpty { Text("当前对话不可用").tag(draft).disabled(true) }
                 }
+                ConnectionCaption("绑定后直接进入所选 Bot 对话，复用其人设、记忆、状态本与定时任务。可用 /bot 切换，/detach 解绑。")
                 if let issue = data["boundBotUnavailable"].string { Text(verbatim: issue).foregroundStyle(.orange) }
                 Button("保存绑定") {
                     let body: [String: SettingValue] = target.map { ["botId": $0["botId"], "convKey": $0["convKey"]] } ?? ["botId": .null]
-                    session.confirm("切换微信消息去向？", "之后的消息将进入「\(target?.cText("label") ?? "普通微信对话")」，原对话保留。") {
-                        session.change([], body, method: "PATCH", bootstrap: true) { _ in botDraft = nil }
+                    let previous = bots.first { $0.cText("convKey") == current }?.cText("label") ?? data["boundBotName"].string ?? "普通微信对话"
+                    session.confirm("切换微信消息去向？", "将从「\(previous)」切换到「\(target?.cText("label") ?? "普通微信对话")」，原对话保留。") {
+                        session.change([], body, method: "PATCH", notice: "", bootstrap: true) { result in
+                            session.data = result
+                            botDraft = nil
+                        }
                     }
                 }.disabled(draft == current || (!draft.isEmpty && (target == nil || target?["unavailable"].string != nil)))
             }
+            .settingsSection("bot")
+            .preference(key: SettingsDirty.self, value: draft != current)
+        } else {
+            ConnectionCaption("暂无可绑定的 Bot 对话。").settingsSection("bot")
         }
     }
 
@@ -241,9 +304,13 @@ struct ConnectionWeixin: View {
             if let bot = data["boundBotName"].string { ConnectionCaption("当前已绑定「\(bot)」，解绑后才会使用此专家。") }
             Button("切换并开启新会话") {
                 session.confirm("切换微信专家？", "这会结束当前普通微信会话并开启新会话。") {
-                    session.change([], ["expert": .string(selected)], method: "PATCH", bootstrap: true) { _ in expertDraft = nil }
+                    session.change([], ["expert": .string(selected)], method: "PATCH", notice: "", bootstrap: true) { result in
+                        session.data = result
+                        expertDraft = nil
+                    }
                 }
             }.disabled(!valid || selected == current)
         }
+        .preference(key: SettingsDirty.self, value: selected != current)
     }
 }

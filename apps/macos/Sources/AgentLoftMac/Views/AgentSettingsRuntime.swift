@@ -13,6 +13,7 @@ struct AgentRuntime: View {
     @ViewState private var login = false
     @ViewState private var install: SettingValue = .null
     @ViewState private var installing = false
+    @ViewState private var confirmInstall = false
     @ViewState private var retry = 0
     private var sdk: Bool { AgentEnginePolicy.sdk.contains(engine) }
     private var path: [String] { ["agents", engine, "install"] }
@@ -38,28 +39,44 @@ struct AgentRuntime: View {
                 if engine == "workbuddy" && fix.web == true { Button("登录 WorkBuddy") { login = true } }
             }
             if installing || install["busy"].bool == true {
-                ProgressView("正在服务器安装…").controlSize(.small)
+                ProgressView("正在服务器安装（\(install["via"].string ?? "自动安装")）…").controlSize(.small)
             }
             if let error = install["error"].string { Text(error).foregroundStyle(.red) }
-            if let output = install["output"].string, !output.isEmpty, installing || install["error"] != .null {
-                Text(output).font(.caption.monospaced()).textSelection(.enabled)
+            if let output = install["output"].string, !output.isEmpty, install["busy"].bool == true || install["error"] != .null {
+                ScrollView { Text(output).font(.caption.monospaced()).textSelection(.enabled) }.frame(maxHeight: 140)
             }
-            if (engine == "codex" || engine == "omp") && (health?.fix?.action == "install" || install["error"] != .null) {
-                Button("在服务器安装 \(AgentSettingsContext.label(engine))") { Task { await installAgent() } }.disabled(installing || install["busy"].bool == true)
+            if (engine == "codex" || engine == "omp") && (health?.fix?.action == "install" || install["error"] != .null || install["needsPathUpdate"].bool == true) {
+                if install["platformSupported"].bool == false && install["installed"].bool != true {
+                    Text(install["unsupportedReason"].string ?? "此平台需要手动安装 OMP。")
+                } else {
+                    Button(install["needsPathUpdate"].bool == true ? "使用检测到的 OMP 路径" : "在服务器安装 \(AgentSettingsContext.label(engine))") { confirmInstall = true }
+                        .disabled(installing || install["busy"].bool == true || checking)
+                }
             }
             if sdk || health?.installed == true {
                 AgentPackages(api: context.api, engine: engine, sdk: sdk) { changed(nil) }
+                    .id(sdk ? 0 : retry)
             }
+        }
+        .settingsSaving(installing)
+        .confirmationDialog("更改服务器运行环境？", isPresented: $confirmInstall, titleVisibility: .visible) {
+            Button("继续") { Task { await installAgent() } }
+        } message: {
+            if install["needsPathUpdate"].bool == true { Text("使用 \(install["path"].string ?? "") 作为 OMP 可执行文件。") }
+            else { Text(install["method"].string ?? "将在服务器上通过 Homebrew 或 npm 安装 Codex。") }
         }
         .task(id: [refresh, retry]) {
             checking = true; failure = ""
             do {
                 let items = try await context.api.fetchAgentsHealth(refresh: retry > 0 || refresh > 0)
-                if !Task.isCancelled { health = items.first { $0.id == engine } }
+                guard !Task.isCancelled else { return }
+                health = items.first { $0.id == engine }
+                if health == nil { failure = "没有读到此引擎的运行状态。" }
+                if retry > 0 || refresh > 0 { context.refresh() }
             } catch { if !Task.isCancelled { failure = error.localizedDescription } }
             if !Task.isCancelled { checking = false }
         }
-        .task(id: retry) { if engine == "omp" { await checkInstall() } }
+        .task(id: [refresh, retry]) { if engine == "omp" && install["busy"].bool != true { await checkInstall() } }
         .task(id: install["busy"].bool) {
             guard install["busy"].bool == true else { return }
             while !Task.isCancelled && install["busy"].bool == true {
@@ -78,7 +95,7 @@ struct AgentRuntime: View {
             if Task.isCancelled { return }
             let finished = install["busy"].bool == true && next["busy"].bool != true
             install = next
-            if finished { changed(next["path"].string) }
+            if finished { changed(next["ok"].bool == true ? next["path"].string : nil) }
         } catch { if !Task.isCancelled { failure = error.localizedDescription; install = .null } }
     }
 
@@ -87,8 +104,16 @@ struct AgentRuntime: View {
         defer { installing = false }
         do {
             install = try await context.api.settings(path, method: "POST")
-            if engine == "codex" && install["ok"].bool != true { failure = install["output"].string ?? "安装失败" }
-            if install["busy"].bool != true { changed(install["path"].string) }
+            if engine == "codex" {
+                guard install["ok"].bool == true else {
+                    let output = install["output"].string ?? ""
+                    failure = output.isEmpty ? "安装失败" : output
+                    return
+                }
+                // The installer may have replaced the configured command with an absolute path.
+                let config = try await context.api.settings(["config"])
+                changed(config["agents"][engine]["path"].string)
+            } else if install["busy"].bool != true { changed(install["path"].string) }
         } catch { failure = error.localizedDescription }
     }
 }
@@ -103,12 +128,14 @@ private struct AgentPackages: View {
     @ViewState private var working = false
     @ViewState private var failure = ""
     @ViewState private var restarted = false
+    @ViewState private var submitting = false
     private var target: String { state["latest"].string ?? state["baseline"].string ?? "" }
     private var current: String { state["current"].string ?? "" }
     private var path: [String] { ["engine-packages", engine] }
     private var canInstall: Bool {
         if !sdk { return state["updateAvailable"].bool == true }
         if current.isEmpty { return !target.isEmpty }
+        guard state["latest"].string != nil else { return false }
         return target.compare(current, options: .numeric) == .orderedDescending
     }
 
@@ -117,7 +144,7 @@ private struct AgentPackages: View {
             if restarted { Text("服务正在重启，请稍后重新连接。") }
             else {
                 HStack {
-                    Text((sdk ? "SDK " : "CLI ") + current)
+                    Text((sdk ? "SDK " : "CLI ") + (sdk && current.isEmpty && state != .null ? "尚未安装" : current))
                     if working { ProgressView().controlSize(.small) }
                     Spacer()
                     if state["busy"].bool == true { Text("正在安装并验证…") }
@@ -128,11 +155,15 @@ private struct AgentPackages: View {
                         Button(state == .null ? "重新读取" : "检查更新") { run(state == .null ? "" : "check") }
                     }
                 }
-                if let previous = state["previous"].string { Button("回退到 \(previous)") { request = "rollback" } }
+                if state["restart"].bool == true {
+                    Text(sdk ? "已准备 \(state["selected"].string ?? target)，重启服务后生效。" : "重启服务可让运行中的引擎使用新版。")
+                }
+                if state["busy"].bool != true, let previous = state["previous"].string { Button("回退到 \(previous)") { request = "rollback" } }
                 if let error = state["error"].string { Text(error).foregroundStyle(.red) }
                 if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
             }
         }.disabled(working)
+        .settingsSaving(submitting)
         .confirmationDialog("确认更改服务器引擎？", isPresented: Binding(
             get: { !request.isEmpty }, set: { if !$0 { request = "" } }
         ), titleVisibility: .visible, presenting: request) { action in
@@ -140,7 +171,7 @@ private struct AgentPackages: View {
             Button("取消", role: .cancel) {}
         } message: { action in
             switch action {
-            case "restart": Text("重启期间服务会短暂离线。")
+            case "restart": Text("重启期间服务会短暂离线。有对话正在回复或通话时会暂停本次重启。")
             case "rollback": Text("下次启动时改用上一版本的 SDK。")
             default: Text("安装 \(target)。\(state["size"].string ?? "")")
             }
@@ -157,6 +188,8 @@ private struct AgentPackages: View {
 
     private func run(_ action: String) {
         Task {
+            submitting = ["restart", "install", "rollback"].contains(action)
+            defer { submitting = false }
             await execute(action)
             if action == "install" && state["busy"].bool != true && failure.isEmpty { changed() }
         }
@@ -197,6 +230,26 @@ private struct AgentCopyText: View {
     }
 }
 
+enum AgentLoginPolicy {
+    static func loginURL(_ address: String) -> URL? {
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
+    static func problem(_ status: SettingValue, provider: String?, startedAt: SettingValue) -> String? {
+        if provider != nil && status == .null { return "登录已取消或过期。" }
+        if let provider, status["provider"].string != provider || status["startedAt"] != startedAt {
+            return "服务器已启动其他登录，本次登录已结束。"
+        }
+        switch status["status"].string {
+        case "error", "failed": return status["error"].string ?? "登录失败。"
+        case "cancelled": return "登录已取消。"
+        default: return nil
+        }
+    }
+}
+
 // WorkBuddy and Pi both keep the actual login job on the selected server.
 struct AgentLogin: View {
     let api: LoftAPIClient
@@ -211,6 +264,8 @@ struct AgentLogin: View {
     @ViewState private var attempt = 0
     @ViewState private var generation = 0
     @ViewState private var cancelling = false
+    @ViewState private var starting = false
+    @ViewState private var startedAt: SettingValue = .null
     private var path: [String] { provider == nil ? ["agents", "workbuddy", "login"] : ["agents", "pi", "oauth"] }
     private var prompt: SettingValue { state["prompt"] }
 
@@ -231,13 +286,18 @@ struct AgentLogin: View {
                     generation += 1; cancelling = true
                     Task {
                         do {
-                            if provider != nil { try await api.settings(path, method: "DELETE") }
+                            if provider != nil && state["status"] == .string("running") {
+                                let current = try await api.settings(path)["state"]
+                                if current["startedAt"] == startedAt && current["provider"].string == provider && current["status"] == .string("running") {
+                                    _ = try await api.settings(path, method: "DELETE")
+                                }
+                            }
                             dismiss()
                         } catch { failure = error.localizedDescription; cancelling = false }
                     }
-                }.keyboardShortcut(.cancelAction)
+                }.keyboardShortcut(.cancelAction).disabled(starting || busy)
                 Spacer()
-                if !failure.isEmpty { Button("重新登录") { attempt += 1 } }
+                if !failure.isEmpty { Button("重新登录") { attempt += 1 }.disabled(starting || busy) }
             }.padding()
         }.frame(width: 500, height: 370)
         .disabled(cancelling).interactiveDismissDisabled()
@@ -247,7 +307,8 @@ struct AgentLogin: View {
 
     private func auth(_ address: String) -> some View {
         VStack(alignment: .leading) {
-            Text("在浏览器打开以下地址完成服务商授权，登录结果会自动同步。")
+            Text(provider == nil ? "请在一分钟内打开页面登录，登录结果会自动同步。" : "请在浏览器中完成授权。订阅账号将由整台服务器共用。")
+            if let link = AgentLoginPolicy.loginURL(address) { Link("打开登录页", destination: link) }
             AgentCopyText(text: address, label: "复制登录地址")
         }
     }
@@ -258,7 +319,9 @@ struct AgentLogin: View {
         if let text = item["instructions"].string ?? item["message"].string { Text(text).textSelection(.enabled) }
         let links = item["links"].array
         ForEach(links.indices, id: \.self) { index in
-            AgentCopyText(text: links[index]["url"].string ?? "", label: links[index]["label"].string ?? "复制地址")
+            if let address = links[index]["url"].string, let url = AgentLoginPolicy.loginURL(address) {
+                Link(links[index]["label"].string ?? address, destination: url)
+            }
         }
     }
 
@@ -273,41 +336,52 @@ struct AgentLogin: View {
                 if ["manual_code", "secret"].contains(prompt["type"].string ?? "") {
                     SecureField(prompt["placeholder"].string ?? "粘贴回调地址或授权码", text: $answer)
                 } else { TextField(prompt["placeholder"].string ?? "回答", text: $answer) }
-                Button("提交") { submit(answer) }.disabled(busy)
+                Button("提交") { submit(answer) }.disabled(busy).keyboardShortcut(.defaultAction)
+            }
+            if prompt["type"] == .string("manual_code") {
+                Text("如果浏览器跳转到打不开的 localhost 或 127.0.0.1 页面，请复制地址栏中的完整地址。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
     private func submit(_ text: String) {
+        guard text.utf16.count <= 8192 else { failure = "回答最多 8192 个字。"; return }
         busy = true; generation += 1
         let id = prompt.agentID
         Task {
             defer { busy = false }
             do {
                 let response = try await api.settings(path + ["answer"], method: "POST", body: ["id": .string(id), "value": .string(text)])
-                state = response["state"]; answer = ""; failure = ""
+                let next = response["state"]
+                failure = AgentLoginPolicy.problem(next, provider: provider, startedAt: startedAt) ?? ""
+                if failure.isEmpty { state = next; answer = "" }
             } catch { failure = error.localizedDescription }
         }
     }
 
     private func start() async {
-        failure = ""; answer = ""; state = .null; url = ""
+        failure = ""; answer = ""; state = .null; url = ""; starting = true
+        defer { if !Task.isCancelled { starting = false } }
         let started = Date()
         do {
             let result = try await api.settings(path, method: "POST", body: provider.map { ["provider": .string($0)] })
+            guard !Task.isCancelled else { return }
+            starting = false
             state = provider == nil ? result : result["state"]
+            startedAt = state["startedAt"]
             url = result["url"].string ?? ""
             while !Task.isCancelled && !cancelling {
-                if state["status"] == .string("done") { done(); return }
-                if state["status"] == .string("failed") || state["status"] == .string("cancelled") || (provider != nil && state == .null) {
-                    failure = state["error"].string ?? "登录已取消或过期。"; return
+                if let issue = AgentLoginPolicy.problem(state, provider: provider, startedAt: startedAt) {
+                    failure = issue; state = .null; url = ""; return
                 }
+                if state["status"] == .string("done") { done(); return }
                 if provider == nil && Date().timeIntervalSince(started) > 180 { failure = "登录超时。"; return }
                 try await Task.sleep(for: .milliseconds(1500))
-                if busy { continue }
+                if busy || cancelling { continue }
                 let current = generation
                 let next = try await api.settings(path)
-                if current == generation { state = provider == nil ? next : next["state"] }
+                if !Task.isCancelled && current == generation { state = provider == nil ? next : next["state"] }
             }
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }
     }

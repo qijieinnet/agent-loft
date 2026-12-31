@@ -16,6 +16,9 @@ struct ConnectionMemoPlan {
     let existing: Bool
     private(set) var selected = Set<String>()
     private(set) var reuse: [String: String] = [:]
+    private var initialSelection = Set<String>()
+    private let unresolved: Set<String>
+    var dirty: Bool { selected != initialSelection || !reuse.isEmpty }
 
     init(state: SettingValue, linkID: String, preview: SettingValue) {
         self.linkID = linkID
@@ -27,6 +30,8 @@ struct ConnectionMemoPlan {
         let lockedAll = other.contains { $0["keys"] == .null }
         let lockedKeys = Set(other.flatMap { $0["keys"].cStrings })
         let current = Set(route?["keys"].cStrings ?? [])
+        let conflicts = Set(state["conflicts"].array.map { $0.cText("vaultKey") })
+        unresolved = route == nil ? [] : (route?["keys"] == .null ? conflicts : conflicts.intersection(current))
         let local = preview["local"].array
         let remote = preview["remote"].array
         var localByKey: [String: SettingValue] = [:], remoteByKey: [String: SettingValue] = [:]
@@ -48,6 +53,7 @@ struct ConnectionMemoPlan {
             let locked = lockedAll || lockedKeys.contains(key)
             let direction = linkID.isEmpty ? "中转" : (l == nil ? "下载" : (r == nil ? "上传" : "双向"))
             var details = [locked ? "使用其他通道" : direction]
+            if unresolved.contains(key) { details.append("需先解决同步冲突，暂不能停用") }
             for (label, item) in [("本机", l), ("中转", r)] {
                 if let item {
                     let skipped = item["skipped"].int ?? 0
@@ -59,7 +65,7 @@ struct ConnectionMemoPlan {
                 details.append("同名独立库 · \(key.prefix(8))")
                 if !locked && l == nil && remote.filter({ $0.cName == name }).count == 1 {
                     let matches = local.filter { $0.cName == name && $0["reusable"].bool == true }
-                    if matches.count == 1, let candidate = matches.first?.cText("key"), !lockedKeys.contains(candidate) {
+                    if matches.count == 1, let candidate = matches.first?.cText("key"), !lockedKeys.contains(candidate), !unresolved.contains(candidate) {
                         reuseKey = candidate
                     }
                 }
@@ -68,9 +74,11 @@ struct ConnectionMemoPlan {
             if !locked && (route == nil ? !duplicate : (route?["keys"] == .null || current.contains(key))) { selected.insert(key) }
         }
         rows = choices
+        initialSelection = selected
     }
 
-    func disabled(_ row: Row) -> Bool { row.locked || reuse.values.contains(row.id) }
+    var canApply: Bool { unresolved.isSubset(of: selected) && (linkID.isEmpty || existing || !selected.isEmpty) }
+    func disabled(_ row: Row) -> Bool { row.locked || unresolved.contains(row.id) || reuse.values.contains(row.id) }
     mutating func choose(_ row: Row, _ enabled: Bool) {
         guard !disabled(row) else { return }
         if enabled { selected.insert(row.id) }
@@ -101,19 +109,22 @@ struct ConnectionMemoSync: View {
     let session: ConnectionSession
     @Environment(\.openSettingsPage) private var openPage
     @ViewState private var plan: ConnectionMemoPlan? = nil
-    @ViewState private var refreshed = false
+    @ViewState private var drafts: [Int: String] = [:]
     private var state: SettingValue { session.data }
     private var relay: Bool { state.cText("mode") == "relay" }
     private var enabled: Bool { state.cText("mode") != "off" }
     private var links: [SettingValue] { state["links"].array }
     private var conflicts: [SettingValue] { state["conflicts"].array }
     private var progressing: Bool { state["progress"] != .null }
-    private var polling: Bool { progressing && conflicts.isEmpty && plan == nil && !session.busy }
+    private var polling: Bool { progressing && plan == nil && !session.busy && !session.stale && !session.manageLinks }
 
     var body: some View {
         Group {
             if let plan = Binding($plan) {
-                ConnectionMemoPicker(session: session, plan: plan) { self.plan = nil }
+                ConnectionMemoPicker(session: session, plan: plan) {
+                    self.plan = nil
+                    session.previewing = false
+                }
             } else {
                 if enabled {
                     summary.task(id: polling) { await pollProgress() }
@@ -121,18 +132,17 @@ struct ConnectionMemoSync: View {
                     issues
                 }
                 if !relay {
-                    channels.onAppear {
-                        if !refreshed && !links.isEmpty && !progressing {
-                            refreshed = true
-                            refreshLinks()
-                        }
+                    channels.task(id: links.map(\.cID)) {
+                        guard !links.isEmpty && !progressing && !session.busy else { return }
+                        refreshLinks()
                     }
                 }
                 if !enabled {
                     Section("让其他实例连接本机") {
+                        ConnectionCaption("先设置中转范围，再生成带备忘录权限的配对码。")
                         HStack {
                             Button("设为备忘录中转") { preview("") }
-                            Button("管理配对码") { openPage("links") }
+                            Button("管理配对码") { openPage("links/inbound") }
                         }
                     }
                 }
@@ -140,13 +150,18 @@ struct ConnectionMemoSync: View {
                     ConnectionCaption("仅同步内置本地库，包括目录、回收站及清空操作。单文件上限 12 MiB。WebDAV 和 S3 直接使用远端存储。")
                     if enabled {
                         Button("重置同步模式", role: .destructive) {
-                            session.confirm("重置备忘录同步模式？", "停止所有库的同步，清除进度和冲突记录。本地文件与配对通道保留。", destructive: true) {
+                            session.confirm("重置备忘录同步模式？", "停止所有库的同步，清除进度、冲突记录和未保存的合并草稿。本地文件与配对通道保留。", destructive: true) {
                                 session.change(["reset"], notice: "已重置备忘录同步")
                             }
                         }
                     }
                 }
             }
+        }
+        .preference(key: SettingsDirty.self, value: !drafts.isEmpty)
+        .onChange(of: conflicts.map(\.memoConflictID)) { _, ids in
+            let remaining = Set(ids.compactMap { $0 })
+            drafts = drafts.filter { remaining.contains($0.key) }
         }
     }
 
@@ -157,7 +172,9 @@ struct ConnectionMemoSync: View {
             while polling {
                 try await Task.sleep(for: .milliseconds(1200))
                 let updated = try await api.settings(session.path)
-                if !Task.isCancelled && polling { session.data = updated }
+                guard !Task.isCancelled && polling else { return }
+                session.data = updated
+                if updated["progress"] == .null && !relay && !links.isEmpty { refreshLinks() }
             }
         } catch { if !Task.isCancelled { session.failure = connectionError(error) } }
     }
@@ -171,6 +188,11 @@ struct ConnectionMemoSync: View {
             if progressing {
                 let progress = state["progress"]
                 Text("同步中 · 已提交 \(progress["sent"].int ?? 0) 项，已检查 \(progress["received"].int ?? 0) 项")
+            } else if !state.cText("error").isEmpty { Text("同步失败").foregroundStyle(.red) }
+            else if conflicts.isEmpty && state["skipped"].array.isEmpty && state["pending"].int == 0 {
+                if relay { Text(state["lastScan"].double == nil ? "等待首次检查" : "本机检查完成") }
+                else if state["routes"].array.allSatisfy({ $0["keys"] == .array([]) }) { Text("未选择笔记库") }
+                else { Text(state["lastSync"].double == nil ? "等待首次同步" : "已与中转同步") }
             }
             ConnectionCaption("\(relay ? "上次检查" : "上次成功通信") \(state[relay ? "lastScan" : "lastSync"].cTime) · 待发送 \(state["pending"].int ?? 0) · 冲突 \(conflicts.count) · 跳过 \(state["skipped"].array.count)")
             if let error = state["error"].string { Text(verbatim: error).foregroundStyle(.red) }
@@ -193,12 +215,13 @@ struct ConnectionMemoSync: View {
             ForEach(state["peers"].array, id: \.cDevice) { peer in
                 VStack(alignment: .leading) {
                     Text(verbatim: "\(peer.cName)（\(peer.cDevice.prefix(8))）")
-                    ConnectionCaption("最近推送 \(peer["pushed"].cTime) · 最近拉取 \(peer["pulled"].cTime) · 已确认进度 \(peer["cursor"].int ?? 0)")
+                    if peer["pushed"] == .null && peer["pulled"] == .null { ConnectionCaption("已授权，尚未收到备忘录同步请求。") }
+                    else { ConnectionCaption("最近推送 \(peer["pushed"].cTime) · 最近拉取 \(peer["pulled"].cTime) · 已确认进度 \(peer["cursor"].int ?? 0)") }
                 }
             }
             HStack {
-                Button("管理配对与权限") { openPage("links") }
-                Button("调整中转范围") { preview("") }
+                Button("管理配对与权限") { openPage("links/inbound") }
+                Button("调整中转范围") { preview("") }.disabled(progressing)
             }
         }
     }
@@ -214,7 +237,12 @@ struct ConnectionMemoSync: View {
             }
         }
         ForEach(conflicts, id: \.memoConflictID) { conflict in
-            ConnectionMemoConflict(session: session, conflict: conflict)
+            if let id = conflict.memoConflictID {
+                ConnectionMemoConflict(session: session, conflict: conflict, draft: Binding(
+                    get: { drafts[id] },
+                    set: { drafts[id] = $0 == conflict["localText"].string ? nil : $0 }
+                ))
+            }
         }
     }
 
@@ -224,31 +252,33 @@ struct ConnectionMemoSync: View {
             ForEach(links, id: \.cID) { link in
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(verbatim: link.cName)
+                        Text(verbatim: link.cName + (link.cID == session.preferredLink ? " · 刚刚配对" : ""))
                         ConnectionCaption(link.cText("url"))
                     }
                     Spacer()
                     if link["authorized"].bool == true {
                         let exists = state["routes"].array.contains { $0.memoLinkID == link.cID }
-                        Button(exists ? "调整同步范围" : "选择笔记库") { preview(link.cID) }
+                        Button(exists ? "调整同步范围" : "选择笔记库") { preview(link.cID) }.disabled(progressing)
                     } else { ConnectionCaption("请在中转端授权备忘录同步。") }
                 }
             }
             HStack {
                 Button("刷新通道权限") { refreshLinks() }.disabled(links.isEmpty)
-                Button("管理实例通道") { openPage("links") }
+                Button("管理实例通道") { session.manageLinks = true }
             }
         }
     }
 
     private func refreshLinks() {
-        session.change(["refresh"], notice: "") { response in
+        session.run(writing: false) { api in
+            let response = try await api.settings(session.path + ["refresh"], method: "POST", body: [:])
             session.failure = response["errors"].cStrings.joined(separator: "\n")
         }
     }
     private func preview(_ id: String) {
-        session.run(reload: false) { api in
+        session.run(reload: false, writing: false) { api in
             let result = try await api.settings(session.path + ["preview"], method: "POST", body: ["linkId": .string(id)])
+            session.previewing = true
             plan = ConnectionMemoPlan(state: state, linkID: id, preview: result)
         }
     }
@@ -281,23 +311,29 @@ private struct ConnectionMemoPicker: View {
                 }
             }
             ConnectionCaption(plan.counts)
+            if !plan.canApply && plan.existing { ConnectionCaption("请先返回处理笔记库冲突，再调整范围。") }
             HStack {
-                Button("返回") { finish(); session.refresh() }
+                Button("返回") {
+                    if plan.dirty {
+                        session.confirm("放弃本次范围修改？", "已保存的同步范围不会改变。", destructive: true) { finish(); session.refresh() }
+                    } else { finish(); session.refresh() }
+                }
                 Spacer()
                 Button(plan.linkID.isEmpty ? "确认中转范围" : "确认同步范围") {
                     session.confirm("应用笔记库范围？", plan.counts + "。文件、目录及回收站的变更将同步。") {
                         session.change([plan.linkID.isEmpty ? "relay" : "connect"], plan.body, notice: "已更新同步范围") { _ in finish() }
                     }
-                }.disabled(!plan.linkID.isEmpty && !plan.existing && plan.selected.isEmpty)
+                }.disabled(!plan.canApply)
             }
         }
+        .preference(key: SettingsDirty.self, value: plan.dirty)
     }
 }
 
 private struct ConnectionMemoConflict: View {
     let session: ConnectionSession
     let conflict: SettingValue
-    @ViewState private var draft: String? = nil
+    @Binding var draft: String?
     private var local: Bool { conflict["localHash"] != .null }
     private var remote: Bool { conflict["remoteHash"] != .null }
     private var text: Bool { conflict["isText"].bool == true }
@@ -325,6 +361,7 @@ private struct ConnectionMemoConflict: View {
                     if local && remote {
                         Text("手动合并正文")
                         TextEditor(text: Binding(get: { merged }, set: { draft = $0 })).frame(minHeight: 110).disableAutocorrection(true)
+                        if !ConnectionMemoMerge.valid(merged) { Text("合并正文不能包含空字符或超过 2 MiB。").foregroundStyle(.red) }
                     }
                 } else { ConnectionCaption("二进制文件，请选择版本。") }
                 HStack {
@@ -334,7 +371,7 @@ private struct ConnectionMemoConflict: View {
                 if local && remote {
                     HStack {
                         resolve("保留两者（另存副本）", "copy")
-                        if text { resolve("保存合并正文", "merged") }
+                        if text { resolve("保存合并正文", "merged").disabled(!ConnectionMemoMerge.valid(merged)) }
                     }
                 }
             }
@@ -343,12 +380,20 @@ private struct ConnectionMemoConflict: View {
 
     private func resolve(_ label: String, _ choice: String) -> some View {
         Button(label) {
-            session.confirm(label + "？", "将处理「\(title)」的冲突并重新同步。", destructive: choice != "copy") {
+            let discard = draft != nil && choice != "merged"
+            let warning = discard ? "未保存的合并正文将丢失。" : ""
+            session.confirm(label + "？", "将处理「\(title)」的冲突并重新同步。" + warning, destructive: choice != "copy" || discard) {
                 var body: [String: SettingValue] = ["id": conflict["id"], "choice": .string(choice)]
                 if choice == "merged" { body["text"] = .string(merged) }
-                session.change(["resolve"], body, notice: "已处理冲突")
+                session.change(["resolve"], body, notice: choice == "copy" ? "已保留本机副本" : "已处理，正在核对同步结果") { _ in draft = nil }
             }
-        }
+        }.disabled(session.data["progress"] != .null)
+    }
+}
+
+enum ConnectionMemoMerge {
+    static func valid(_ text: String) -> Bool {
+        text.utf8.count <= 2 * 1024 * 1024 && !text.utf8.contains(0)
     }
 }
 

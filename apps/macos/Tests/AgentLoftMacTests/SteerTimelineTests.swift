@@ -15,6 +15,20 @@ private func timelineFrames(_ frames: [String]) async -> [LoftWSEvent] {
     return result
 }
 
+@MainActor @Test("Channel task and delegation frames retain actor permissions and remove completed runs")
+func workspaceChannelEvents() async throws {
+    let events = await timelineFrames([
+        #"{"t":"ch-task","channelId":"g","task":{"id":"t","state":"running"}}"#,
+        #"{"t":"ch-schedule","channelId":"g","schedule":[{"taskId":"t"}],"delegations":[{"taskId":"t","canInspect":true}]}"#,
+        #"{"t":"ch-schedule","channelId":"g","schedule":[],"delegations":[]}"#
+    ])
+    try #require(events.count == 3)
+    guard case .channelTask("g", let task) = events[0], case .channelSchedule("g", let items, let live) = events[1],
+          case .channelSchedule("g", _, let done) = events[2] else { Issue.record("未收到任务和委托状态"); return }
+    #expect(task["id"].string == items.first?.taskId && live?.first?["canInspect"].bool == true)
+    #expect(done == [])
+}
+
 @MainActor
 @Test("WebSocket replay, queue cancellation and a supplement keep updating one original reply")
 func steerDirectStreamingReplay() async throws {

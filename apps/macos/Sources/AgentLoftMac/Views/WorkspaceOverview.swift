@@ -143,8 +143,9 @@ struct WorkspaceOverview: View {
             .init(.bots, .spark, "\(count) 个 Bot"), .init(.members, .chat, "\(members) 位成员"),
             .init(.tasks, .clock), .init(.memory, .notebook)
         ])
-        let feishu: [WorkspaceLink] = store.detail["feishuBots"].array.isEmpty ? [] : [
-            .init(.feishu, .plug, channel["feishuChatId"].string?.isEmpty == false ? "已绑定群聊" : "未绑定")
+        let bound = channel["feishuChatId"].string?.isEmpty == false || channel["feishuBotId"].string?.isEmpty == false
+        let feishu: [WorkspaceLink] = !bound && store.detail["feishuBots"].array.isEmpty ? [] : [
+            .init(.feishu, .plug, bound ? "已绑定群聊" : "未绑定")
         ]
         WorkspaceRows(title: "规则", store: store, links: [
             .init(.commands, .bolt, commandSummary),

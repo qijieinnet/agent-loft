@@ -122,27 +122,32 @@ struct WorkspaceCommands: View {
 struct ScopedCommandForm: View {
     let store: WorkspaceSettingsStore
     @ViewState private var draft: ScopedCommand
+    private let original: ScopedCommand
+    @ViewState private var discard = false
     @Environment(\.dismiss) private var dismiss
     @ViewState private var editor = PromptSelection()
     @ViewState private var validation: String? = nil
     init(store: WorkspaceSettingsStore, entry: ScopedCommand) {
         self.store = store
+        original = entry
         _draft = ViewState(wrappedValue: entry)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(!store.owner ? "/" + draft.name : draft.id.isEmpty ? "新建\(store.isBot ? "Bot" : "群组")指令" : "编辑 /" + draft.id).font(.headline)
-            WorkspaceField("指令名", text: $draft.name, placeholder: "如 review、发布、日报").disabled(!store.owner)
+            WorkspaceField("指令名", text: $draft.name, placeholder: "如 review、发布、日报", autofocus: store.owner && draft.id.isEmpty).disabled(!store.owner)
             WorkspaceField("说明", text: $draft.description, placeholder: "一句话说明（可选）", limit: 200).disabled(!store.owner)
             HStack {
                 WorkspaceCaption(title: "触发提示词")
                 Spacer()
-                if store.owner { Button("+ $ARGUMENTS") { editor.insert() }.buttonStyle(.plain) }
+                if store.owner { Button("+ $ARGUMENTS") { editor.insert() }.buttonStyle(.plain).help("在光标处插入参数占位符") }
             }
             CommandPrompt(selection: editor, text: $draft.prompt, editable: store.owner)
                 .frame(height: 146).padding(.vertical, 8).workspaceInput()
             if let problem = validation ?? store.error { Text(problem).foregroundStyle(.red) }
-            WorkspaceSheetActions(cancel: { dismiss() }) {
+            WorkspaceSheetActions(cancel: {
+                if original != draft { discard = true } else { dismiss() }
+            }, busy: store.busy) {
                 if store.owner {
                     Button(draft.id.isEmpty ? "添加" : "保存") {
                         do {
@@ -154,12 +159,22 @@ struct ScopedCommandForm: View {
                 } else {
                     Button("复制 /" + draft.name) {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("/" + draft.name, forType: .string)
-                        dismiss()
+                        if NSPasteboard.general.setString("/" + draft.name, forType: .string) {
+                            store.notice = "已复制 /" + draft.name
+                            dismiss()
+                        } else { validation = "复制失败，请重试" }
                     }
                 }
             }
-        }.workspaceForm().disabled(store.busy).padding(20).frame(width: 440).interactiveDismissDisabled(store.busy)
+        }.workspaceForm().disabled(store.busy).padding(20).frame(width: 440)
+            .interactiveDismissDisabled(store.busy || original != draft)
+            .alert("放弃未保存的修改？", isPresented: $discard) {
+                Button("继续编辑", role: .cancel) {}
+                Button("放弃修改", role: .destructive) { dismiss() }
+            }
+            .onAppear {
+                if store.owner, !draft.id.isEmpty, let view = editor.editor { view.window?.makeFirstResponder(view) }
+            }
             .onChange(of: store.revision) { dismiss() }
     }
 }

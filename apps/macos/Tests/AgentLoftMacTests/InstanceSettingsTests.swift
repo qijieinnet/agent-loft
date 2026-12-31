@@ -39,6 +39,24 @@ func instanceVNCCredentialScope() throws {
     #expect(disabled == ["keepAliveMin": .number(15), "desktop": .bool(false)])
 }
 
+@Test("Remote settings reject reserved masks and invalid X screens only when the field applies")
+func instanceRemoteVisibleValidation() throws {
+    var draft = InstanceRemoteDraft(.object([
+        "terminal": .bool(true), "desktop": .bool(true), "keepAliveMin": .number(30),
+        "desktopSource": .string("auto"), "display": .string("")
+    ]))
+    draft.display = ":1.10"
+    #expect(throws: InstanceIssue.self) { try draft.patch(mac: false) }
+    let mac = try draft.patch(mac: true)
+    #expect(mac.isEmpty)
+    draft.display = ":123.4"
+    let linux = try draft.patch(mac: false)
+    #expect(linux == ["display": .string(":123.4")])
+    draft.source = "vnc"
+    draft.password = "••••••fake"
+    #expect(throws: InstanceIssue.self) { try draft.patch(mac: true) }
+}
+
 @Test("Network port edits retain a custom listen host and never move an unrelated proxy")
 func instanceNetworkRebind() throws {
     var draft = InstanceNetworkDraft(.object([
@@ -59,6 +77,13 @@ func instanceNetworkRebind() throws {
     let moved = try InstanceNetworkDraft.movedEndpoints(endpoints, from: local, port: 9000)
     #expect(moved[0] == endpoints[0])
     #expect(moved[1].url.port == 9000 && moved[1].id == "lan" && moved[1].priority == 4)
+    let forwarded = InstanceNetworkDraft(.object([
+        "web": .object(["host": .string("127.0.0.1"), "port": .number(8800)]),
+        "network": .object(["local": .bool(true)])
+    ]))
+    #expect(!forwarded.direct(local))
+    let loopback = try #require(URL(string: "http://127.0.0.1:8800"))
+    #expect(forwarded.direct(loopback))
 }
 
 @Test("Saving a server display name leaves native endpoints intact; invalid or duplicate embed origins are rejected")
@@ -96,4 +121,50 @@ func instanceBackupTargetDelta() {
     #expect(changed == .array([.object(["id": .string("first"), "syncPrune": .bool(false)]), .object(["id": .string("second")])]))
     let deleted = InstanceBackupTarget.replacing([first, second], id: draft.existingID, with: nil)
     #expect(deleted == .array([.object(["id": .string("second")])]))
+}
+
+@Test("Changing a backup destination never carries credentials to another host, account or bucket")
+func instanceBackupCredentials() throws {
+    let stored: SettingValue = .object([
+        "id": .string("old"), "kind": .string("s3"), "name": .string("S3"), "hasSecret": .bool(true),
+        "endpoint": .string("https://example.org/"), "username": .string("account"), "bucket": .string("old-bucket"),
+        "region": .string("us-east-1"), "prefix": .string(""), "enabled": .bool(true), "syncPrune": .bool(false), "pathStyle": .string("auto")
+    ])
+    var target = InstanceBackupTarget(stored)
+    target.endpoint = "https://another.example.org/"
+    #expect(throws: InstanceIssue.self) { try target.validate() }
+    target = .init(stored)
+    target.username = "changed"
+    #expect(throws: InstanceIssue.self) { try target.validate() }
+    target = .init(stored)
+    target.bucket = "new-bucket"
+    #expect(throws: InstanceIssue.self) { try target.validate() }
+    target.secret = "new-secret"
+    try target.validate()
+    #expect(target.payload() == ["id": .string("old"), "bucket": .string("new-bucket"), "secret": .string("new-secret")])
+    target.prefix = "one/%2e%2e/other"
+    #expect(throws: InstanceIssue.self) { try target.validate() }
+}
+
+@Test("A new backup passphrase blocks syncing older plaintext even when plaintext uploads were allowed")
+func instanceBackupUploadPolicy() {
+    func blocked(password: Bool, plain: Bool, archiveEncrypted: Bool) -> Bool {
+        InstanceBackupPolicy.blocksUpload(.object([
+            "config": .object(["hasEncryptionPassword": .bool(password), "allowUnencryptedRemote": .bool(plain)]),
+            "last": .object(["encrypted": .bool(archiveEncrypted)])
+        ]))
+    }
+    #expect(blocked(password: true, plain: true, archiveEncrypted: false))
+    #expect(blocked(password: false, plain: false, archiveEncrypted: false))
+    #expect(!blocked(password: false, plain: true, archiveEncrypted: false))
+    #expect(!blocked(password: false, plain: false, archiveEncrypted: true))
+}
+
+@Test("Upgrade and device polling retry connection interruptions, not revoked permissions or invalid certificates")
+func instancePollingFailures() {
+    #expect(InstancePolling.transient(LoftAPIError.serverError(statusCode: 502, message: "重启中")))
+    #expect(InstancePolling.transient(URLError(.networkConnectionLost)))
+    #expect(!InstancePolling.transient(LoftAPIError.serverError(statusCode: 403, message: "权限已撤销")))
+    #expect(!InstancePolling.transient(LoftAPIError.unauthorized))
+    #expect(!InstancePolling.transient(URLError(.serverCertificateUntrusted)))
 }

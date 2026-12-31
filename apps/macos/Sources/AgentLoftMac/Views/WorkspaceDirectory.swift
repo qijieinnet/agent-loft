@@ -98,6 +98,14 @@ struct WorkspaceDirectoryBrowser: View {
 
     private var parts: [String] { (listing?.rel ?? "").split { $0 == "/" || $0 == "\\" }.map(String.init) }
 
+    static func relative(_ path: String, root: String?) -> String {
+        guard let root, !root.isEmpty else { return path }
+        let base = root.replacingOccurrences(of: "\\", with: "/")
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        let value = path.replacingOccurrences(of: "\\", with: "/")
+        return value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : ""
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("选择工作目录").font(.headline)
@@ -117,17 +125,18 @@ struct WorkspaceDirectoryBrowser: View {
             HStack {
                 Toggle("显示隐藏", isOn: $showHidden)
                 Spacer()
-                Button("新建文件夹", systemImage: "plus") { folder = ""; creating = true }.disabled(listing == nil)
-                if !parts.isEmpty { Button("删除文件夹…", role: .destructive) { deleting = true } }
+                Button("新建文件夹", systemImage: "plus") { folder = ""; creating = true }.disabled(listing == nil || creating)
+                if !parts.isEmpty { Button("删除文件夹…", role: .destructive) { deleting = true }.disabled(creating) }
             }
             if creating {
                 HStack {
-                    WorkspaceField("", text: $folder, placeholder: "文件夹名称").onSubmit(create)
+                    WorkspaceField("", text: $folder, placeholder: "文件夹名称", limit: 255, autofocus: true).onSubmit(create)
                     Button("取消") { creating = false }
                     Button("创建", action: create).disabled(folder.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            let rows = listing?.dirs.filter { showHidden || !$0.hidden } ?? []
+            let rows = showHidden ? listing?.dirs ?? [] : listing?.dirs.filter { !$0.hidden } ?? []
+            let relative = Self.relative(path, root: listing?.path)
             List {
                 if !parts.isEmpty { Button("上一级", systemImage: "arrow.turn.up.left") { load(parts.dropLast().joined(separator: "/")) } }
                 ForEach(rows) { dir in
@@ -136,12 +145,15 @@ struct WorkspaceDirectoryBrowser: View {
                             MessageGlyph.folder.image(18)
                             Text(dir.name).lineLimit(1)
                             Spacer()
-                            if path == (listing?.path as NSString?)?.appendingPathComponent(dir.name) { Text("当前").foregroundStyle(.secondary) }
+                            if relative == dir.name { Text("当前").foregroundStyle(.secondary) }
+                            else if relative.hasPrefix(dir.name + "/") { Text("当前在内").foregroundStyle(.secondary) }
                             Image(systemName: "chevron.right").font(.caption2)
                         }.frame(height: 30).contentShape(Rectangle())
                     }
                 }
-                if rows.isEmpty && !busy { Text("没有子目录").foregroundStyle(.secondary) }
+                if rows.isEmpty && !busy, let listing {
+                    Text(listing.dirs.isEmpty ? "没有子目录" : "\(listing.dirs.count) 个隐藏目录未显示").foregroundStyle(.secondary)
+                }
                 if listing?.truncated == true { Text("仅显示部分子目录，可输入路径直接访问").font(.caption) }
             }.buttonStyle(.plain)
             Text(listing?.path ?? "").lineLimit(2).truncationMode(.middle).textSelection(.enabled).foregroundStyle(.secondary)
@@ -151,16 +163,16 @@ struct WorkspaceDirectoryBrowser: View {
             VStack(spacing: 0) {
                 if let failure { Text(failure).foregroundStyle(.red).padding(.horizontal) }
                 Divider()
-                WorkspaceSheetActions(cancel: { dismiss() }, busy: busy) {
-                    Button("使用此目录") {
+                WorkspaceSheetActions(cancel: { if creating { creating = false } else { dismiss() } }, busy: busy) {
+                    Button(listing?.path == path ? "已是当前目录" : "使用此目录") {
                         if let directory = listing?.path { path = directory; dismiss() }
-                    }.keyboardShortcut(.defaultAction).disabled(listing?.path == nil || creating)
+                    }.keyboardShortcut(.defaultAction).disabled(listing?.path == nil || listing?.path == path || creating)
                 }.padding(14)
             }
         }
         .workspaceForm().frame(width: 500, height: 450)
         .interactiveDismissDisabled(busy)
-        .onAppear { load(path) }
+        .onAppear { load(Self.relative(path, root: fleet.workspaceRoots[server])) }
         .alert("删除项目？", isPresented: $deleting) {
             Button("取消", role: .cancel) {}
             Button("删除项目", role: .destructive) { remove() }
@@ -189,7 +201,7 @@ struct WorkspaceDirectoryBrowser: View {
             let response = try await api.settings(["dirs"], method: "DELETE", body: ["path": .string(directory)])
             guard try fleet.sessionClient(server) === api else { throw CancellationError() }
             await fleet.forgetProject(server: server, result: response)
-            if path == directory || path.hasPrefix(directory + "/") { path = "" }
+            if path == directory || path.hasPrefix(directory + "/") || path.hasPrefix(directory + "\\") { path = "" }
             listing = nil
             return parent
         }

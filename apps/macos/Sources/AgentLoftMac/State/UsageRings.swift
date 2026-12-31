@@ -1,6 +1,17 @@
 import Foundation
 import LoftKit
 
+struct QuotaPolicy: Equatable {
+    var enabled: Bool
+    var minutes: Int
+
+    func delay(afterTurn: Bool, lastUpdate: Date?, now: Date = .now) -> TimeInterval? {
+        guard enabled else { return nil }
+        if afterTurn { return max(10, 61 - (lastUpdate.map { now.timeIntervalSince($0) } ?? 61)) }
+        return minutes > 0 ? Double(minutes) * 60 : nil
+    }
+}
+
 /// Both surfaces use the same percentages. Quotas default to remaining, host resources
 /// always show consumption. Missing readings never turn into an apparently full allowance.
 struct UsageRing: Identifiable, Equatable, Sendable {
@@ -116,7 +127,7 @@ struct UsageRing: Identifiable, Equatable, Sendable {
         return result
     }
 
-    static func hostRings(_ sample: SystemMetricsDTO) -> [Self] {
+    static func hostRings(_ sample: SystemMetricsDTO, sidebar: Bool = false) -> [Self] {
         var result: [Self] = []
         func append(_ mark: String, _ title: String, _ value: Double, _ detail: String) {
             guard value.isFinite else { return }
@@ -131,6 +142,16 @@ struct UsageRing: Identifiable, Equatable, Sendable {
         append("mem", "内存", sample.memory.percent, capacity(sample.memory.usedBytes, sample.memory.totalBytes))
         if let disk = sample.disk {
             append("disk", "磁盘", disk.percent, capacity(disk.usedBytes, disk.totalBytes))
+        }
+        if sidebar {
+            if let load = sample.cpu.loadAvg?.first, sample.cpu.cores > 0 {
+                append("load", "负载", load * 100 / Double(sample.cpu.cores), String(format: "1 分钟 %.2f · %d 核", load, sample.cpu.cores))
+            }
+            if sample.memory.totalBytes > 0 {
+                let rss = sample.process.rssBytes
+                append("process", "服务进程", Double(rss) * 100 / Double(sample.memory.totalBytes),
+                       "RSS " + ByteCountFormatter.string(fromByteCount: rss, countStyle: .memory))
+            }
         }
         return result
     }
@@ -251,12 +272,26 @@ extension FleetStore {
         [server, currentUserByServer[server]?.id ?? "", agent, window.windowID ?? window.short ?? String(index)].joined(separator: "::")
     }
 
+    private func metricKey(_ server: String, _ metric: String) -> String {
+        [server, currentUserByServer[server]?.id ?? "", metric].joined(separator: "::")
+    }
+
+    func sidebarMetricEnabled(server: String, metric: String) -> Bool {
+        sidebarMetrics[metricKey(server, metric)] ?? (metric == "cpu" || metric == "mem")
+    }
+
+    func setSidebarMetric(server: String, metric: String, enabled: Bool) {
+        sidebarMetrics[metricKey(server, metric)] = enabled
+    }
+
     var orderedSidebarUsage: [UsageRing] {
         guard let server = usageProfile?.id, networkSnapshot.isSatisfied, statuses[server]?.isConnected == true else { return [] }
         var rings = UsageRing.quotaRings(quotasByServer[server] ?? [], used: showUsedQuota) { agent, window, index in
             sidebarQuotaWindows[quotaPreferenceKey(server: server, agent: agent, window: window, index: index)] ?? (index < 2)
         }
-        if canMonitor(server), let metrics = metricsByServer[server] { rings += UsageRing.hostRings(metrics) }
+        if canMonitor(server), let metrics = metricsByServer[server] {
+            rings += UsageRing.hostRings(metrics, sidebar: true).filter { sidebarMetricEnabled(server: server, metric: $0.mark) }
+        }
         return UsageRing.ordered(rings, savedOrder: sidebarUsageOrder)
     }
 

@@ -84,3 +84,44 @@ func workspaceRoutineTaskPatch() throws {
     #expect(dedicated["cwd"] == .string(""))
     #expect(dedicated["convPermission"] == nil)
 }
+
+@Test("编辑监听不会把已脱敏的凭据转发到新地址，重填或移除后才可保存")
+func workspaceTriggerMaskedHeaders() throws {
+    let item: SettingValue = .object(["name": .string("状态"), "kind": .string("http_poll"), "config": .object([
+        "url": .string("https://example.test/status"), "intervalMin": .number(15),
+        "headers": .object(["Authorization": .string("••••")])
+    ])])
+    var draft = BotRoutineTrigger.editing(item)
+    let preserving = try draft.payload(owner: true, admin: false, blocked: false)
+    #expect(preserving["config"]?["headers"]["Authorization"] == .string("••••"))
+    draft.url = "https://other.test/status"
+    #expect(throws: BotRoutineIssue.self) { try draft.payload(owner: true, admin: true, blocked: false) }
+    draft.headers = ""
+    let cleared = try draft.payload(owner: true, admin: false, blocked: false)
+    #expect(cleared["config"]?["headers"] == .object([:]))
+    draft.url = "http://other.test/status"
+    #expect(throws: BotRoutineIssue.self) { try draft.payload(owner: true, admin: true, blocked: false) }
+    draft.allowPrivate = true
+    #expect(throws: BotRoutineIssue.self) { try draft.payload(owner: true, admin: false, blocked: false) }
+}
+
+@Test("只修改已完成单次任务时不重交过期时间；时区与版本变化阻止旧表单提交")
+func workspaceTaskStaleForm() throws {
+    let task: SettingValue = .object(["id": .string("t"), "updatedAt": .number(1), "prompt": .string("检查"),
+        "schedule": .object(["kind": .string("once"), "at": .number(60_000)]), "agent": .string("claude"),
+        "target": .object(["kind": .string("conv"), "key": .string("c")]), "convPermissionMax": .string("full")])
+    let data: SettingValue = .object(["tz": .string("Asia/Shanghai"), "now": .number(120_000), "tasks": .array([task])])
+    var draft = BotRoutineTask(task: task, bot: .object(["id": .string("b")]), data: data, conversations: [])
+    draft.title = "稍后复盘"
+    draft.convPermission = "auto"
+    let body = try draft.payload(expert: .null, admin: true)
+    #expect(body["schedule"] == nil)
+    #expect(body["convPermission"] == .string("auto"))
+    var newer = data.object
+    newer["tz"] = .string("UTC")
+    #expect(throws: BotRoutineIssue.self) { try draft.validateSubmission(.object(newer), schedule: .null) }
+    newer["tz"] = data["tz"]
+    newer["tasks"] = .array([.object(["id": .string("t"), "updatedAt": .number(2)])])
+    #expect(throws: BotRoutineIssue.self) { try draft.validateSubmission(.object(newer), schedule: .null) }
+    #expect(throws: BotRoutineIssue.self) { try draft.validateSubmission(data, schedule: task["schedule"]) }
+}

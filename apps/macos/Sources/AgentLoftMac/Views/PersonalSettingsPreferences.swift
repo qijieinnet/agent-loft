@@ -9,6 +9,8 @@ struct PersonalPreferences: View {
     @ViewState private var about = ""
     @ViewState private var models: [ConversationModelItem] = []
     @ViewState private var modelError: String? = nil
+    @ViewState private var loadingModels = false
+    @ViewState private var running: String? = nil
 
     private var config: SettingValue { memory["curate"] }
     private var when: String { config["when"].string ?? "" }
@@ -29,32 +31,39 @@ struct PersonalPreferences: View {
                     HStack {
                         Text("\(about.utf16.count) / \(aboutLimit)").foregroundStyle(.secondary)
                         Spacer()
+                        Button("还原") { about = memory["about"].string ?? "" }.disabled(about == memory["about"].string)
                         Button("保存") { save(["about": .string(about)]) }
                             .disabled(about.utf16.count > aboutLimit || about == memory["about"].string)
                     }
-                }
-                automatic
+                }.settingsSection("about")
+                automatic.settingsSection("automatic")
                 consolidation
                 Section("历史聊天索引") {
                     Toggle("参考历史聊天", isOn: flag("chatHistory")).toggleStyle(.switch)
-                    if history != .null {
-                        HStack {
+                    HStack {
+                        if history != .null {
                             Text("\(history["conversations"].int ?? 0) 段对话 · \(history["count"].int ?? 0) 条")
-                            Spacer()
-                            Button("清空索引", role: .destructive) {
-                                action.confirm("清空聊天记录索引？", "历史检索索引与对话摘要将永久删除，不影响原对话列表。", "清空索引") {
-                                    _ = try await context.api.settings(["account", "history"], method: "DELETE")
-                                    history = try await context.api.settings(["account", "history"])
-                                    action.notice = "索引已清空"
-                                }
+                        } else { Text("暂未取得索引统计").foregroundStyle(.secondary) }
+                        Spacer()
+                        Button("清空索引", role: .destructive) {
+                            action.confirm("清空聊天记录索引？", "历史检索索引与对话摘要将永久删除，不影响原对话列表。以后只索引新的聊天。", "清空索引") {
+                                try await context.api.settings(["account", "history"], method: "DELETE")
+                                history = .null
+                                action.notice = "索引已清空"
+                                try await load()
                             }
                         }
                     }
                 }
             }
         }
-        .task(id: agent) { await loadModels() }
+        .task(id: modelEngine) { await loadModels() }
         .preference(key: SettingsDirty.self, value: memory != .null && about != (memory["about"].string ?? ""))
+    }
+
+    private var modelEngine: String? {
+        guard agent != "auto", when != "off" || config["consolidateWhen"].string != "off" else { return nil }
+        return agent
     }
 
     private var automatic: some View {
@@ -92,6 +101,7 @@ struct PersonalPreferences: View {
                 }
                 if agent != "auto" { modelPicker(false) }
             }
+            if loadingModels { ProgressView("正在获取模型…").controlSize(.small) }
             if let modelError {
                 HStack {
                     Text(modelError).foregroundStyle(.secondary).font(.caption)
@@ -104,16 +114,13 @@ struct PersonalPreferences: View {
     }
 
     private var expertChoices: some View {
-        let engines = (context.fleet.agentsByServer[context.server] ?? []).filter { $0.enabled && $0.allowed != false }
-        let custom = context.fleet.expertsByServer[context.server] ?? []
+        let choices = HandoffChoice.choices(agents: context.fleet.agentsByServer[context.server] ?? [],
+                                            experts: context.fleet.expertsByServer[context.server] ?? [],
+                                            order: context.fleet.expertOrderByServer[context.server] ?? [])
         return VStack(alignment: .leading, spacing: 6) {
-            ForEach(engines) { expert($0.id, $0.label) }
-            ForEach(custom, id: \.id) { item in
-                if let id = item.id, item.builtin != true, engines.contains(where: { $0.id == item.engine }) {
-                    expert(id, item.name ?? id)
-                }
-            }
-            if engines.isEmpty { Text("暂无可用专家").foregroundStyle(.secondary) }
+            ForEach(choices) { item in expert(item.id, (item.icon.map { $0 + " " } ?? "") + item.name) }
+            if choices.isEmpty { Text("暂无可用专家").foregroundStyle(.secondary) }
+            if config["experts"].array.count >= 100 { Text("最多选择 100 位专家").foregroundStyle(.secondary) }
         }.toggleStyle(.checkbox)
     }
 
@@ -122,7 +129,7 @@ struct PersonalPreferences: View {
             var values = config["experts"].array
             if on { values.append(.string(id)) } else { values.removeAll { $0 == .string(id) } }
             configure(["experts": .array(values)])
-        }))
+        })).disabled(config["experts"].array.count >= 100 && !config["experts"].array.contains(.string(id)))
     }
 
     private var consolidation: some View {
@@ -152,19 +159,22 @@ struct PersonalPreferences: View {
         let last = memory[consolidate ? "lastConsolidation" : "lastCuration"]
         let pending = memory["pending"].int ?? 0
         let title = consolidate ? "立即整顿" : pending > 0 ? "立即整理（\(pending)）" : "立即整理"
+        let operation = consolidate ? "consolidate" : "curate"
         return HStack {
             VStack(alignment: .leading) {
                 if last != .null { Text(last["at"].personalDate) }
                 Text(last == .null ? "尚未运行" : result(last, consolidate))
             }.font(.caption).foregroundStyle(.secondary)
             Spacer()
-            Button(title) {
+            Button(running == operation ? (consolidate ? "整顿中…" : "整理中…") : title) {
                 action.confirm(consolidate ? "立即整顿记忆？" : "立即整理对话？",
                                consolidate ? "模型将合并重复记忆，归档或移除过时条目。" : "将使用模型处理待整理的对话并更新记忆。",
                                title, destructive: false) {
-                    let operation = consolidate ? "consolidate" : "curate"
+                    running = operation
+                    defer { running = nil }
                     let reply = try await context.api.settings(["account", "memory", operation], method: "POST")
-                    action.notice = result(reply, consolidate)
+                    if let error = reply["error"].string { action.error = (consolidate ? "整顿失败：" : "整理失败：") + error }
+                    else { action.notice = result(reply, consolidate) }
                     try await load()
                 }
             }.disabled(!enabled || (!consolidate && when == "off"))
@@ -174,7 +184,11 @@ struct PersonalPreferences: View {
     private func result(_ log: SettingValue, _ consolidate: Bool) -> String {
         if let error = log["error"].string { return "失败：\(error)" }
         if let skipped = log["skipped"].string { return skipped }
-        if consolidate { return "整顿前后：\(log["before"].int ?? 0) → \(log["after"].int ?? 0) 条" }
+        if consolidate {
+            let before = log["before"].int ?? 0
+            let changed = ["merged", "updated", "archived", "removed"].contains { (log[$0].int ?? 0) > 0 }
+            return changed ? "整顿前后：\(before) → \(log["after"].int ?? 0) 条" : "记忆已很整洁（\(before) 条）"
+        }
         guard let count = log["conversations"].int, count > 0 else { return "暂无待整理对话" }
         return "\(count) 段对话 · 新增 \(log["added"].array.count) · 更新 \(log["updated"].array.count) · 删除 \(log["removed"].int ?? 0)"
     }
@@ -183,7 +197,7 @@ struct PersonalPreferences: View {
         Binding(get: { memory[key].bool == true }, set: { save([key: .bool($0)]) })
     }
     private func choice(_ key: String) -> Binding<String> {
-        Binding(get: { config[key].string ?? "" }, set: { next in
+        Binding(get: { config[key].string ?? (key == "consolidateWhen" ? "weekly" : "") }, set: { next in
             var patch: [String: SettingValue] = [key: .string(next)]
             if key == "agent" { patch["model"] = .string(""); patch["consolidateModel"] = .string("") }
             configure(patch)
@@ -192,32 +206,40 @@ struct PersonalPreferences: View {
     private func number(_ key: String) -> Binding<Int> {
         Binding(get: { config[key].int ?? 0 }, set: { configure([key: .number(Double($0))]) })
     }
-    private func configure(_ patch: [String: SettingValue]) { save(["curate": .object(patch)]) }
-    private func save(_ patch: [String: SettingValue]) {
-        action.run {
+    private func configure(_ patch: [String: SettingValue]) {
+        save(["curate": .object(patch)], refreshPending: patch["scope"] != nil || patch["experts"] != nil)
+    }
+    private func save(_ patch: [String: SettingValue], refreshPending: Bool = false) {
+        action.save {
+            let keepDraft = patch["about"] == nil && about != (memory["about"].string ?? "")
             let updated = try await context.api.settings(["account", "memory"], method: "PUT", body: patch)
             memory = .object(memory.object.merging(updated.object) { _, new in new })
-            if patch["about"] != nil { about = memory["about"].string ?? "" }
+            if !keepDraft { about = memory["about"].string ?? "" }
             action.notice = "已保存"
+            if refreshPending { try await loadMemory() }
         }
     }
     private func load() async throws {
-        let draft = memory != .null && about != memory["about"].string
-        memory = try await context.api.settings(["account", "memory"])
-        if !draft { about = memory["about"].string ?? "" }
+        try await loadMemory()
         history = try await context.api.settings(["account", "history"])
     }
+    private func loadMemory() async throws {
+        let draft = memory != .null && about != (memory["about"].string ?? "")
+        memory = try await context.api.settings(["account", "memory"])
+        if !draft { about = memory["about"].string ?? "" }
+    }
     private func loadModels() async {
-        let engine = agent
         models = []
         modelError = nil
-        guard engine != "auto" else { return }
+        loadingModels = modelEngine != nil
+        guard let engine = modelEngine else { return }
+        defer { if !Task.isCancelled && engine == modelEngine { loadingModels = false } }
         do {
             let items = try await context.fleet.agentModels(server: context.server, agent: engine)
-            guard !Task.isCancelled, engine == agent else { return }
+            guard !Task.isCancelled, engine == modelEngine else { return }
             models = items.filter { !$0.id.isEmpty && $0.id != "default" }
         } catch {
-            if !Task.isCancelled && engine == agent { modelError = error.localizedDescription }
+            if !Task.isCancelled && engine == modelEngine { modelError = error.localizedDescription }
         }
     }
 }

@@ -2,278 +2,390 @@ import AppKit
 import LoftKit
 import SwiftUI
 
-struct ToolEditorTarget: Identifiable {
-    enum Kind { case skill, mcp, variables, machine }
-    let kind: Kind
-    var existing: String? = nil
-    var id: String { "\(kind):\(existing ?? "")" }
-}
+struct AdminEditBar: View {
+    @Environment(\.dismiss) private var dismiss
+    let label: String
+    let dirty: Bool
+    let busy: Bool
+    let error: String?
+    let disabled: Bool
+    let save: () -> Void
+    @ViewState private var discarding = false
 
-struct ToolField: Identifiable {
-    let id = UUID()
-    var name = ""
-    var value = ""
-    var secret = false
-    var required = false
-    var hosts = ""
-    var set = false
-    var clear = false
-    var approve = false
-    var pending: [String] = []
-    var original = ""
-
-    init(_ data: SettingValue = .null, skill: Bool = false) {
-        name = data["name"].string ?? ""
-        secret = data["secret"].bool == true
-        required = data["required"].bool == true
-        set = data["set"].bool == true
-        hosts = data["hosts"].agentStrings.joined(separator: ", ")
-        value = skill ? data["description"].string ?? "" : secret ? "" : data["value"].string ?? ""
-        original = value
-    }
-
-    func definition(skill: Bool) -> SettingValue {
-        var item: AgentFields = ["name": .string(name.trimmingCharacters(in: .whitespaces)), "secret": .bool(secret)]
-        if skill {
-            item["description"] = .string(value)
-            item["required"] = .bool(required)
-            if secret && !hosts.isEmpty {
-                item["hosts"] = .agentList(hosts.split { ",，、".contains($0) || $0.isWhitespace }.map(String.init))
-            }
-        } else { item["value"] = .string(value) }
-        return .object(item)
-    }
-
-    var change: SettingValue? {
-        if clear { return .null }
-        guard value != original else { return nil }
-        return value.isEmpty ? .null : .string(value)
+    var body: some View {
+        Divider()
+        HStack {
+            Button("取消") { if dirty { discarding = true } else { dismiss() } }.keyboardShortcut(.cancelAction)
+            if let error { Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
+            Spacer()
+            if busy { ProgressView().controlSize(.small) }
+            Button(label, action: save).keyboardShortcut(.defaultAction).disabled(disabled)
+        }.padding(14).disabled(busy)
+        .alert("放弃未保存的修改？", isPresented: $discarding) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃修改", role: .destructive) { dismiss() }
+        }
+        .interactiveDismissDisabled(dirty || busy)
+        .preference(key: SettingsDirty.self, value: dirty)
+        .settingsSaving(busy)
     }
 }
 
 struct SettingsToolEditor: View {
     @Environment(\.dismiss) private var dismiss
-    let fleet: FleetStore
-    let server: String
+    let context: PersonalContext
     let target: ToolEditorTarget
-    let reload: () -> Void
-    @ViewState private var fields: AgentFields = [:]
-    @ViewState private var pairs: [ToolField] = []
-    @ViewState private var users: [SettingValue] = []
-    @ViewState private var stdio = false
-    @ViewState private var ready = false
-    @ViewState private var saving = false
+    let list: SettingValue
+    let reload: (String) -> Void
+    @ViewState private var mode: ToolEditorTarget.Kind? = nil
+    @ViewState private var item: SettingValue = .null
     @ViewState private var error: String? = nil
-    private var skill: Bool { target.kind == .skill || target.kind == .machine }
-    private var existing: Bool { target.existing != nil }
-    private var mine: Bool { !existing || fields["mine"]?.bool == true }
-    private var values: Bool { target.kind == .variables || (!skill && !mine) }
-    private var process: Bool { fields["type"]?.string == "stdio" }
+    @ViewState private var busy = false
+    @ViewState private var retry = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            Form {
-                if !ready && error == nil { ProgressView().controlSize(.small) }
-                if ready {
-                    if values { variableValues }
-                    else if !mine || target.kind == .machine {
-                        Section(fields["name"]?.string ?? "技能") {
-                            MarkdownBlocksView(text: fields["body"]?.string ?? "").textSelection(.enabled)
+            if let mode, mode != .detail && mode != .machine {
+                ToolEditForm(context: context, kind: mode, item: item, list: list, reload: reload)
+            } else {
+                VStack(spacing: 0) {
+                    if mode == .detail {
+                        SkillDetail(context: context, item: item, values: list["vars"]) { mode = .variables }
+                    } else if mode == .machine {
+                        Form {
+                            Section(item.agentName) {
+                                Text(item["dir"].string ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Text(verbatim: item["skillMd"].string ?? "").font(.body.monospaced())
+                            }
+                        }.formStyle(.grouped).textSelection(.enabled)
+                    } else if let error {
+                        ContentUnavailableView {
+                            Label("读取技能失败", systemImage: "exclamationmark.triangle")
+                        } description: { Text(error) } actions: { Button("重试") { retry += 1 } }
+                    } else { ProgressView("正在读取技能…").frame(maxHeight: .infinity) }
+                    Divider()
+                    HStack {
+                        Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                        if busy { ProgressView().controlSize(.small) }
+                        if let error, mode != nil { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                        Spacer()
+                        if mode == .detail {
+                            if item["mine"].bool == true {
+                                Button("共享…") { mode = .sharing }
+                                Button("编辑…") { mode = .skill }
+                            } else if item["updatePending"].bool == true {
+                                Button("确认使用新版") { Task { await install(accept: true) } }.buttonStyle(.borderedProminent)
+                            } else if item["installed"].bool != true && item["canInstall"].bool == true {
+                                Button("安装") { Task { await install(accept: false) } }.buttonStyle(.borderedProminent)
+                            }
                         }
-                    } else {
-                        Section {
-                            TextField("名称", text: $fields.agentText("name")).disabled(existing)
-                            TextField("说明", text: $fields.agentText("description"), axis: .vertical).lineLimit(2...4)
-                        }
-                        if skill { skillEditor } else { mcpEditor }
-                        pairEditor
+                    }.padding(14)
+                }.disabled(busy).interactiveDismissDisabled(busy).settingsSaving(busy)
+            }
+        }.frame(width: 610, height: 535)
+        .task(id: retry) {
+            error = nil
+            do {
+                let row = target.item
+                switch target.kind {
+                case .machine:
+                    item = try await context.api.settings(["skills", "machine"], query: [.init(name: "name", value: row.agentName)])
+                case .mcp, .variables: item = row
+                case .skill, .detail, .sharing:
+                    if row != .null {
+                        item = try await context.api.settings(["skills", row.agentID])
+                        if target.kind != .detail && item["mine"].bool != true { throw LoftAPIError.conflict("只有作者能编辑此技能") }
                     }
                 }
-                if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            }.formStyle(.grouped)
-            Divider()
-            HStack {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                if ready && (values || mine) && target.kind != .machine {
-                    Button("保存") { Task { await save() } }.keyboardShortcut(.defaultAction)
-                        .disabled(!values && (fields["name"]?.string ?? "").isEmpty)
+                mode = target.kind
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+
+    private func install(accept: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let next = try await context.api.settings(["skills", item.agentID, accept ? "accept" : "install"], method: "POST",
+                                                      body: accept ? [:] : ["on": .bool(true)])
+            reload(accept ? "已确认，新消息起加载新版" : "已安装 \(next.agentName)")
+            if next.skillAttention(list["vars"]) != nil { item = next; mode = .variables }
+            else { dismiss() }
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct SkillDetail: View {
+    let context: PersonalContext
+    let item: SettingValue
+    let values: SettingValue
+    let variables: () -> Void
+    @ViewState private var path: String? = nil
+    @ViewState private var preview: String? = nil
+    @ViewState private var error: String? = nil
+
+    var body: some View {
+        Form {
+            Section(item.agentName) {
+                let author = item["mine"].bool == true ? "我创建的" : (item["ownerName"].string ?? "") + " 创建"
+                Text("\(author) · \(item.skillVisibility) · 更新于 \(item["updatedAt"].personalDate)").font(.caption).foregroundStyle(.secondary)
+                if item["updatePending"].bool == true {
+                    Text("作者已更新技能。请检查说明、正文、变量和附带文件，确认之前会话不会加载此技能。")
+                        .foregroundStyle(.orange)
                 }
-            }.padding(14)
-        }.frame(width: 580, height: 510).disabled(saving).interactiveDismissDisabled(saving).task { await load() }
+                Text(item["description"].string ?? "")
+            }
+            if !item["vars"].array.isEmpty {
+                Section("变量") {
+                    ForEach(item["vars"].array, id: \.agentName) { field in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(field.agentName).monospaced()
+                                if field["required"].bool == true { Text("必填") }
+                                if values[field.agentName]["set"].bool == true { Text("已填").foregroundStyle(.green) }
+                            }
+                            if field["secret"].bool == true {
+                                let hosts = field["hosts"].agentStrings
+                                Text(hosts.isEmpty ? "密钥" : "受保护：只发往 " + hosts.joined(separator: "、")).font(.caption)
+                            }
+                            if let note = field["description"].string, !note.isEmpty { Text(note).foregroundStyle(.secondary) }
+                        }
+                    }
+                    if item["installed"].bool == true { Button("填写变量…", action: variables) }
+                }
+            }
+            Section("SKILL.md") {
+                MarkdownBlocksView(text: item["body"].string ?? "", approvalFontSize: 13)
+            }
+            let files = item["files"].array
+            if !files.isEmpty {
+                Section("附带文件（\(files.count)）") {
+                    ForEach(files, id: \.skillPath) { file in
+                        Button {
+                            preview = nil; error = nil; path = path == file.skillPath ? nil : file.skillPath
+                        } label: {
+                            HStack {
+                                Text(file.skillPath).monospaced()
+                                Spacer()
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(file["size"].int ?? 0), countStyle: .file))
+                            }
+                        }.buttonStyle(.link)
+                        if path == file.skillPath {
+                            if let preview { Text(verbatim: preview).font(.callout.monospaced()) }
+                            else if let error { Text(error).foregroundStyle(.red) }
+                            else { ProgressView().controlSize(.small) }
+                        }
+                    }
+                }
+            }
+        }.formStyle(.grouped).textSelection(.enabled)
+        .task(id: path) {
+            guard let path else { return }
+            do {
+                let response = try await context.api.settings(["skills", item.agentID, "file"], query: [.init(name: "path", value: path)])
+                try Task.checkCancellation()
+                preview = response["text"].string ?? "二进制文件，不预览"
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+}
+
+private extension SettingValue {
+    var skillPath: String { self["path"].string ?? "" }
+}
+
+private struct ToolEditForm: View {
+    @Environment(\.dismiss) private var dismiss
+    let context: PersonalContext
+    let kind: ToolEditorTarget.Kind
+    let item: SettingValue
+    let list: SettingValue
+    let reload: (String) -> Void
+    @ViewState private var draft: ToolDraft
+    @ViewState private var original: ToolDraft
+    @ViewState private var saving = false
+    @ViewState private var error: String? = nil
+    @ViewState private var confirm = false
+    private var creating: Bool { item == .null }
+    private var skill: Bool { kind == .skill }
+    private var values: Bool { kind == .variables || (kind == .mcp && item["mine"].bool == false) }
+    private var canStdio: Bool { list["stdio"].bool == true }
+    private var blocked: Bool { kind == .mcp && !values && draft.process && !canStdio }
+
+    init(context: PersonalContext, kind: ToolEditorTarget.Kind, item: SettingValue, list: SettingValue, reload: @escaping (String) -> Void) {
+        self.context = context
+        self.kind = kind
+        self.item = item
+        self.list = list
+        self.reload = reload
+        let initial = ToolDraft(kind: kind, item: item, list: list)
+        _draft = ViewState(wrappedValue: initial)
+        _original = ViewState(wrappedValue: initial)
+    }
+
+    var body: some View {
+        let dirty = draft != original
+        VStack(spacing: 0) {
+            Form {
+                if values { variableValues }
+                else if kind == .sharing { visibility }
+                else {
+                    Section(creating ? (skill ? "新建技能" : "添加 MCP") : "编辑 \(item.agentName)") {
+                        TextField("名称", text: $draft.fields.agentText("name"), prompt: Text(skill ? "例如 weather-report" : "例如 akshare")).disabled(!creating)
+                        TextField("说明", text: $draft.fields.agentText("description"), axis: .vertical).lineLimit(2...4)
+                        Text(skill ? "名称全站唯一，创建后不能修改。说明用于判断何时使用此技能。" : "创建后名称和类型不能修改。工具名为 mcp__名字__工具名。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if skill { skillEditor } else { mcpEditor }
+                    pairEditor(skill || !draft.process ? $draft.pairs : $draft.environment)
+                }
+            }.formStyle(.grouped).disabled(saving || blocked)
+            if blocked { Text("只有管理员能修改本机进程，请新建 HTTP 服务或删除此项。").foregroundStyle(.orange) }
+            AdminEditBar(label: creating ? (skill ? "创建" : "添加") : "保存", dirty: dirty,
+                         busy: saving, error: error, disabled: blocked || !dirty) {
+                if confirmation != nil { confirm = true } else { Task { await save() } }
+            }
+        }
+        .alert("确认保存修改？", isPresented: $confirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认保存", role: .destructive) { Task { await save() } }
+        } message: { Text(confirmation ?? "") }
+        .onChange(of: draft) { error = nil }
+    }
+
+    private var confirmation: String? {
+        if values {
+            let removed = draft.pairs.filter { $0.change == .null }.map(\.name)
+            if !removed.isEmpty { return "将清除 \(removed.joined(separator: "、"))。" + (kind == .variables ? "所有使用同名变量的技能都会受影响。" : "") }
+        } else if kind == .mcp {
+            if original.shared && !draft.shared { return "取消共享将删除其他人填写的密钥，其他专家将无法再使用这个服务。" }
+            if !original.shared && draft.shared { return "所有账号都将看到命令、地址、参数及普通变量和请求头。请先将敏感项标成密钥。" }
+        } else if !creating && (draft.fields["visibility"] != original.fields["visibility"] || draft.fields["sharedWith"] != original.fields["sharedWith"]) {
+            return "新的共享范围内可以查看并安装技能正文和所有附带文件，范围外的用户将无法再用。"
+        }
+        return nil
     }
 
     @ViewBuilder private var skillEditor: some View {
-        Section("SKILL.md") {
-            TextEditor(text: $fields.agentText("body")).font(.body.monospaced()).frame(minHeight: 170)
+        visibility
+        Section("正文（SKILL.md）") {
+            TextEditor(text: $draft.fields.agentText("body")).font(.body.monospaced()).frame(minHeight: 175)
+            if !item["files"].array.isEmpty {
+                Text("另有 \(item["files"].array.count) 个附带文件。如需更改，请用「用文件替换」上传完整技能包。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
-        Section("共享范围") {
-            Picker("可见性", selection: $fields.agentText("visibility", "private")) {
+    }
+
+    private var visibility: some View {
+        let users = list["users"].array
+        let missing = item["sharedWith"].agentStrings.filter { id in !users.contains { $0.agentID == id } }
+        return Section(kind == .sharing ? "共享 \(item.agentName)" : "共享范围") {
+            Picker("可见性", selection: $draft.fields.agentText("visibility", "private")) {
                 Text("仅自己可见").tag("private"); Text("指定用户").tag("users"); Text("所有人可见").tag("all")
             }
-            if fields["visibility"]?.string == "users" {
-                ForEach(users, id: \.agentID) { user in Toggle(user.agentName, isOn: $fields.agentContains("sharedWith", user.agentID)) }
+            if draft.fields["visibility"] == .string("users") {
+                if users.isEmpty && missing.isEmpty { Text("暂无其他用户，请先添加用户或选择所有人可见。") }
+                ForEach(users, id: \.agentID) { user in Toggle(user.agentName, isOn: $draft.fields.agentContains("sharedWith", user.agentID)) }
+                ForEach(missing, id: \.self) { id in Toggle("\(id)（当前不可登录）", isOn: $draft.fields.agentContains("sharedWith", id)) }
             }
+            Text("共享正文和附带文件，变量与密钥由每人单独填写。缩小范围后，不在范围内的用户无法再使用。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
     private var mcpEditor: some View {
-        Section {
-            Picker("类型", selection: $fields.agentText("type", "http")) {
+        Section("连接与授权") {
+            Picker("类型", selection: $draft.fields.agentText("type", "http")) {
+                if canStdio || draft.process { Text("本机进程（stdio）").tag("stdio") }
                 Text("HTTP").tag("http"); Text("SSE").tag("sse")
-                if stdio || process { Text("本机进程").tag("stdio") }
-            }.disabled(existing)
-            if process {
-                TextField("命令", text: $fields.agentText("command"))
-                TextField("参数（每行一个）", text: $fields.agentText("arguments"), axis: .vertical)
-            } else { TextField("地址", text: $fields.agentText("url")) }
-            Toggle("调用前询问", isOn: $fields.agentFlag("ask"))
-            Toggle("共享给所有人", isOn: $fields.agentFlag("shared"))
+            }.disabled(!creating)
+            if draft.process {
+                TextField("命令", text: $draft.fields.agentText("command"), prompt: Text("例如 npx、python"))
+                Text("参数（每行一个）")
+                TextEditor(text: $draft.fields.agentText("arguments")).font(.body.monospaced()).frame(minHeight: 65)
+            } else { TextField("地址", text: $draft.fields.agentText("url"), prompt: Text("https://example.com/mcp")) }
+            Toggle("自己的专家调用前先询问我", isOn: $draft.fields.agentFlag("ask"))
+            Toggle("共享给所有账号", isOn: $draft.fields.agentFlag("shared"))
+            Text("共享会公开命令、地址、参数和普通环境变量或请求头。标为密钥的值不会共享，每个人单独填写。取消共享会删除他人填写的密钥。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    private var pairEditor: some View {
-        Section(skill ? "技能变量" : process ? "环境变量" : "请求头") {
-            ForEach($pairs) { $pair in
+    private func pairEditor(_ pairs: Binding<[ToolField]>) -> some View {
+        Section(skill ? "技能变量" : draft.process ? "环境变量" : "请求头") {
+            ForEach(pairs) { $pair in
                 VStack(alignment: .leading) {
                     HStack {
-                        TextField("名称", text: $pair.name)
+                        TextField("名称", text: Binding(get: { pair.name }, set: { pair.name = skill ? ToolField.variableName($0) : $0 }))
                         if !skill && pair.secret { SecureField(pair.set ? "已填，留空不改" : "值", text: $pair.value) }
                         else { TextField(skill ? "说明" : "值", text: $pair.value) }
                         Toggle("密钥", isOn: $pair.secret).toggleStyle(.checkbox)
                         if skill { Toggle("必填", isOn: $pair.required).toggleStyle(.checkbox) }
-                        Button(role: .destructive) { pairs.removeAll { $0.id == pair.id } } label: { Image(systemName: "trash") }
+                        Button(role: .destructive) {
+                            let id = pair.id
+                            pairs.wrappedValue.removeAll { $0.id == id }
+                        } label: { Image(systemName: "trash") }.accessibilityLabel("删除此项")
                     }
-                    if skill && pair.secret { TextField("只允许发往（域名，逗号分隔）", text: $pair.hosts) }
-                }
+                    if skill && pair.secret { TextField("只允许发往", text: $pair.hosts, prompt: Text("域名或 IP，可带端口，逗号分隔")) }
+                }.textFieldStyle(.roundedBorder)
             }
-            Button("添加一项", systemImage: "plus") { pairs.append(ToolField()) }
+            Button("添加一项", systemImage: "plus") { pairs.wrappedValue.append(ToolField()) }
+            Text(skill ? "普通变量在环境中用 $变量名 引用。密钥填了发送地址才受保护，智能体看不到值；请用 skill_request 在地址或请求头中引用 {{变量名}}。" : "密钥不回显，同名密钥留空不改；删除该项即可移除。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
     private var variableValues: some View {
-        Section(fields["name"]?.string ?? "变量") {
-            if pairs.isEmpty { Text("无需填写变量").foregroundStyle(.secondary) }
-            ForEach($pairs) { $pair in
-                VStack(alignment: .leading) {
+        Section(item.agentName + (kind == .variables ? " 的变量" : " 的密钥")) {
+            Text(kind == .variables ? "同名变量共用一个值。普通变量会注入能跑命令的会话，智能体能读到。受保护密钥只能由 agent-loft 代发到指定地址。" : "\(item["ownerName"].string ?? "") 共享的 MCP。密钥只给你自己的会话用，作者看不到；不填就不带这一项。")
+                .font(.caption).foregroundStyle(.secondary)
+            if draft.pairs.isEmpty { Text("无需填写").foregroundStyle(.secondary) }
+            ForEach($draft.pairs) { $pair in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(pair.name + (pair.required ? " *" : "")).monospaced()
                     HStack {
-                        Text(pair.name).font(.body.monospaced())
-                        if pair.secret { SecureField(pair.set ? "已填写，留空不改" : "密钥", text: $pair.value).disabled(pair.clear) }
-                        else { TextField("值", text: $pair.value).disabled(pair.clear) }
+                        if pair.secret || pair.guarded {
+                            SecureField(pair.set ? "已填，留空不改" : "填你自己的值", text: $pair.value).disabled(pair.clear)
+                        } else { TextField(pair.set && pair.original.isEmpty ? "已填，留空不改" : "值", text: $pair.value).disabled(pair.clear) }
                         if pair.set { Toggle("清除", isOn: $pair.clear).toggleStyle(.checkbox) }
+                    }.textFieldStyle(.roundedBorder)
+                    if !pair.description.isEmpty { Text(pair.description).font(.caption).foregroundStyle(.secondary) }
+                    if pair.secret && !pair.hosts.isEmpty {
+                        if !pair.allowed.isEmpty { Text("已允许发往：" + pair.allowed.joined(separator: "、")).font(.caption) }
+                        Text("填写新值即同意发往 \(pair.hosts)，并需重新确认其他共享技能的地址。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if pair.guarded {
+                        Text("此值受保护，不会作为普通环境变量交给智能体。若要作为普通变量，需先解除同名技能变量的保护并重新填写。")
+                            .font(.caption).foregroundStyle(.orange)
                     }
-                    if !pair.pending.isEmpty {
-                        Toggle("允许密钥发往：" + pair.pending.joined(separator: "、"), isOn: $pair.approve)
+                    if !pair.pending.isEmpty && pair.value.isEmpty && !pair.clear {
+                        Toggle("保存后允许密钥发往：" + pair.pending.joined(separator: "、"), isOn: $pair.approve).toggleStyle(.checkbox)
                     }
                 }
             }
         }
-    }
-
-    nonisolated static func upload(_ url: URL) async throws -> SettingValue {
-        try readPackage(url)
-    }
-
-    private nonisolated static func readPackage(_ url: URL) throws -> SettingValue {
-        let attributes: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        var total = 0
-        func bytes(_ file: URL) throws -> SettingValue {
-            let value = try file.resourceValues(forKeys: attributes)
-            guard value.isRegularFile == true, value.isSymbolicLink != true else { throw LoftAPIError.conflict("请选择常规文件") }
-            total += value.fileSize ?? 0
-            guard total <= 10 * 1024 * 1024 else { throw LoftAPIError.conflict("技能包不能超过 10 MB") }
-            return .string(try Data(contentsOf: file).base64EncodedString())
-        }
-        if url.hasDirectoryPath {
-            guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(attributes),
-                                                             options: [.skipsHiddenFiles]) else { throw CocoaError(.fileReadUnknown) }
-            var items: [SettingValue] = []
-            for case let file as URL in files where !file.hasDirectoryPath {
-                let relative = file.pathComponents.dropFirst(url.pathComponents.count).joined(separator: "/")
-                items.append(.object(["path": .string(relative), "data": try bytes(file)]))
-            }
-            return .object(["files": .array(items)])
-        }
-        if ["zip", "skill"].contains(url.pathExtension.lowercased()) { return .object(["zip": try bytes(url)]) }
-        guard url.pathExtension.lowercased() == "md" else { throw LoftAPIError.conflict("请选择技能文件夹、SKILL.md 或压缩包") }
-        return .object(["files": .array([.object(["path": .string("SKILL.md"), "data": try bytes(url)])])])
-    }
-
-    private func load() async {
-        do {
-            let api = try fleet.sessionClient(server)
-            if target.kind == .machine, let name = target.existing {
-                fields = try await api.settings(["skills", "machine"], query: [.init(name: "name", value: name)]).object
-                fields["body"] = fields["skillMd"]
-            } else if target.kind == .mcp {
-                let result = try await api.settings(["mcp"])
-                stdio = result["stdio"].bool == true
-                if let id = target.existing {
-                    guard let row = result["servers"].array.first(where: { $0.agentID == id }) else { throw LoftAPIError.invalidResponse }
-                    fields = row.object
-                    fields["arguments"] = .string(row["args"].agentStrings.joined(separator: "\n"))
-                    pairs = row[process ? "env" : "headers"].array.filter { mine || $0["secret"].bool == true }.map { ToolField($0) }
-                }
-            } else {
-                let list = try await api.settings(["skills"])
-                users = list["users"].array
-                if let id = target.existing {
-                    let item = try await api.settings(["skills", id])
-                    fields = item.object
-                    if target.kind == .variables {
-                        let summary = list["skills"].array.first { $0.agentID == id } ?? item
-                        pairs = item["vars"].array.map { field in
-                            var pair = ToolField(field)
-                            let value = list["vars"][pair.name]
-                            pair.set = value["set"].bool == true
-                            pair.value = pair.secret ? "" : value["value"].string ?? ""
-                            pair.original = pair.value
-                            pair.pending = summary["hosts"][pair.name]["pending"].agentStrings
-                            return pair
-                        }
-                    } else { pairs = item["vars"].array.map { ToolField($0, skill: true) } }
-                }
-            }
-            ready = true
-        } catch { self.error = error.localizedDescription }
     }
 
     private func save() async {
+        guard !saving else { return }
         saving = true
         defer { saving = false }
         do {
-            let api = try fleet.sessionClient(server)
-            if values, let id = target.existing {
-                var changes: AgentFields = [:]
-                for pair in pairs { if let value = pair.change { changes[pair.name] = value } }
-                let approvals = pairs.filter(\.approve).map(\.name)
-                if !changes.isEmpty || !approvals.isEmpty {
-                    if target.kind == .variables {
-                        try await api.settings(["skills", "vars"], method: "PUT", body: ["values": .object(changes), "approve": .agentList(approvals), "skill": .string(id)])
-                    } else { try await api.settings(["mcp", id, "values"], method: "PUT", body: ["values": .object(changes)]) }
-                }
+            let api = try context.api
+            if values {
+                let skillID = kind == .variables ? item.agentID : nil
+                let payload = try draft.credentials(skillID: skillID)
+                if payload.isEmpty { dismiss(); return }
+                try await api.settings(skillID != nil ? ["skills", "vars"] : ["mcp", item.agentID, "values"], method: "PUT", body: payload)
+            } else if kind == .sharing {
+                try await api.settings(["skills", item.agentID], method: "PATCH", body: draft.visibility())
             } else {
-                var payload: AgentFields = ["description": fields["description"] ?? .string("")]
-                if !existing { payload["name"] = .string(fields["name"]?.string?.trimmingCharacters(in: .whitespaces).lowercased() ?? "") }
-                if skill {
-                    payload["body"] = fields["body"] ?? .string("")
-                    payload["visibility"] = fields["visibility"] ?? .string("private")
-                    payload["sharedWith"] = fields["visibility"] == .string("users") ? fields["sharedWith"] ?? .array([]) : .array([])
-                } else {
-                    if !existing { payload["type"] = fields["type"] ?? .string("http") }
-                    payload["ask"] = fields["ask"] ?? .bool(false)
-                    payload["shared"] = fields["shared"] ?? .bool(false)
-                    if process {
-                        payload["command"] = fields["command"]
-                        payload["args"] = .agentList((fields["arguments"]?.string ?? "").split(separator: "\n").map(String.init))
-                    } else { payload["url"] = fields["url"] }
-                }
-                payload[skill ? "vars" : process ? "env" : "headers"] = .array(pairs.filter { !$0.name.isEmpty }.map { $0.definition(skill: skill) })
-                try await api.settings([skill ? "skills" : "mcp"] + [target.existing].compactMap { $0 },
-                                       method: existing ? "PATCH" : "POST", body: payload)
+                let path = [skill ? "skills" : "mcp"] + (creating ? [] : [item.agentID])
+                try await api.settings(path, method: creating ? "POST" : "PATCH", body: draft.definition(skill: skill, creating: creating))
             }
-            reload()
+            reload(creating ? "已添加，可到「专家与引擎」中选择加载" : kind == .sharing ? "已更新共享范围" : "已保存，新消息起生效")
             dismiss()
         } catch { self.error = error.localizedDescription }
     }

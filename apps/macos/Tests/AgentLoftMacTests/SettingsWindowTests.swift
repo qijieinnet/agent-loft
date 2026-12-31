@@ -10,12 +10,55 @@ func settingsServerScope() {
     let member = PublicUser(id: "b", name: "Member", role: "member")
     let primary = SettingsPage.pages(server: "local", user: admin)
     let other = SettingsPage.pages(server: "other", user: member)
-    #expect(SettingsPage.search("全量备份", in: primary).map(\.id) == ["service"])
-    #expect(SettingsPage.search("全量备份", in: other).isEmpty)
-    #expect(SettingsPage.search("MCP", in: other).contains { $0.id == "mcp" })
-    #expect(SettingsPage.search("定时任务 时区", in: primary).contains { $0.id == "account" })
+    #expect(SettingsPage.search("全量备份", in: primary, usable: []).map(\.id) == ["service/backup"])
+    #expect(SettingsPage.search("全量备份", in: other, usable: []).isEmpty)
+    #expect(SettingsPage.search("MCP", in: other, usable: ["codex"]).first?.id == "mcp")
+    #expect(SettingsPage.search("定时任务 时区", in: primary, usable: []).first?.id == "account/timezone")
+    #expect(SettingsPage.search("改端口", in: primary, usable: []).first?.id == "network/port")
+    #expect(SettingsPage.search("改端口", in: other, usable: []).isEmpty)
+    #expect(SettingsPage.search("Codex沙箱", in: primary, usable: []).first?.id == "engines/codex-sandbox")
+    #expect(SettingsPage.search("Codex MCP", in: other, usable: ["claude"]).isEmpty)
+    #expect(SettingsPage.search("Codex MCP", in: other, usable: ["codex"]).first?.id == "defaults/codex-mcp")
+    #expect(SettingsTarget("engines/codex-sandbox").resolved(in: other, usable: ["codex"]).page == "account")
+    #expect(SettingsTarget("defaults/trae").resolved(in: other, usable: ["codex"]).page == "experts")
+    #expect(SettingsTarget("bots/b/memory").section == "b/memory")
     #expect(other.filter { $0.root == "bindings" }.map(\.id) == ["bindings"])
     #expect(SettingsPage.pages(server: nil, user: nil).allSatisfy { $0.local })
+}
+
+@Test("Usage includes unpriced tokens and idle dates, keeps reasoning inside output, and excludes direct CLI work from member totals")
+func settingsUsageReport() throws {
+    let raw = #"""
+    {"users":{"a":"同名","b":"同名"},"admin":true,"localUsageIncluded":true,"rows":[
+      {"owner":"a","day":"2024-02-01","agent":"codex","input":80,"output":20,"reasoning":12,"costUsd":0.1,"estimated":true},
+      {"owner":"b","day":"2024-02-01","agent":"codex","input":24,"cacheRead":16,"cacheWrite":10},
+      {"source":"cli","day":"2024-02-29","agent":"codex","input":50,"costUsd":0.2}]}
+    """#
+    let data = try JSONDecoder().decode(SettingValue.self, from: Data(raw.utf8))
+    let date = try #require(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2024, month: 2, day: 1)))
+    let month = UsageReport(data, period: .month, date: date, agents: [])
+    #expect(month.total.tokens == 200 && month.activeDays == 2 && month.reasoning == 12)
+    #expect(month.unpriced == 50 && month.estimated == 0.1)
+    #expect(month.members.map(\.value.tokens) == [100, 50])
+    #expect(month.engines.map(\.value.tokens) == [150, 50])
+    #expect(month.trend.count == 29 && month.trend[1].value.tokens == 0 && month.trend.last?.value.tokens == 50)
+    let year = UsageReport(data, period: .year, date: date, agents: [])
+    #expect(year.trend.count == 12 && year.trend[1].value.tokens == 200)
+    let member = UsageReport(.object(["rows": data["rows"]]), period: .day, date: date, agents: [])
+    #expect(member.trend.isEmpty && member.members.isEmpty && !member.includesLocal)
+}
+
+@Test("A zero interval stops idle requests but still allows post-turn refresh after the server cache expires")
+func settingsQuotaTiming() {
+    let now = Date(timeIntervalSince1970: 500)
+    var policy = QuotaPolicy(enabled: true, minutes: 0)
+    #expect(policy.delay(afterTurn: false, lastUpdate: nil, now: now) == nil)
+    #expect(policy.delay(afterTurn: true, lastUpdate: now.addingTimeInterval(-12), now: now) == 49)
+    #expect(policy.delay(afterTurn: true, lastUpdate: now.addingTimeInterval(-90), now: now) == 10)
+    policy.minutes = 1440
+    #expect(policy.delay(afterTurn: false, lastUpdate: nil, now: now) == 86_400)
+    policy.enabled = false
+    #expect(policy.delay(afterTurn: true, lastUpdate: nil, now: now) == nil)
 }
 
 @Test("Unchanged protected values are omitted, clearing a value is explicit, and partial updates retain boolean types")
@@ -55,6 +98,39 @@ func sidebarScopedDrag() {
     #expect(!drag.accepts(scope: "bots:mac", target: "bot:2", siblings: bots))
 }
 
+@MainActor @Observable private final class SettingsSaveState { var saving = true }
+
+@MainActor @Test("Settings protect pending writes, let users cancel closing, and restore the original window delegate")
+func settingsCloseProtection() async throws {
+    _ = NSApplication.shared
+    var closed = false
+    var confirm: (@MainActor () -> Void)?
+    struct Editor: View {
+        let form: SettingsSaveState
+        let confirm: (@escaping @MainActor () -> Void) -> Void
+        var body: some View {
+            Text("修改中的设置").frame(width: 460, height: 260)
+                .background(SettingsCloseGuard(dirty: true, saving: form.saving, requestClose: confirm))
+        }
+    }
+    let form = SettingsSaveState()
+    let panel = LoftPanel(title: "设置", content: Editor(form: form) { confirm = $0 }) { closed = true }
+    panel.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+    panel.orderBack(nil)
+    defer { if !closed { panel.close() } }
+    try await Task.sleep(for: .milliseconds(80))
+    let guardView = try #require(panel.delegate as? SettingsCloseGuard.GuardView)
+    #expect(!guardView.windowShouldClose(panel) && confirm == nil)
+    form.saving = false
+    for _ in 0..<40 where guardView.state?.saving == true { try await Task.sleep(for: .milliseconds(15)) }
+    #expect(!guardView.windowShouldClose(panel) && confirm != nil)
+    confirm = nil
+    #expect(!closed && panel.isVisible && !guardView.windowShouldClose(panel))
+    let proceed = try #require(confirm)
+    proceed()
+    #expect(closed && panel.delegate === panel)
+}
+
 @MainActor
 @Test("Native preferences and auxiliary panels expose actual titlebar controls in both appearances")
 func settingsWindowControls() async throws {
@@ -83,7 +159,7 @@ func settingsWindowControls() async throws {
     }
     for mode in [NSAppearance.Name.aqua, .darkAqua] {
         var didClose = false
-        let panel = LoftPanel(title: "设置", content: SettingsView(fleet: fleet, route: "quota")) { didClose = true }
+        let panel = LoftPanel(title: "设置", content: SettingsView(fleet: fleet, route: "quota", lastPage: .constant(""))) { didClose = true }
         panel.appearance = NSAppearance(named: mode)
         panel.setFrameOrigin(NSPoint(x: -4000, y: -4000))
         panel.orderBack(nil)

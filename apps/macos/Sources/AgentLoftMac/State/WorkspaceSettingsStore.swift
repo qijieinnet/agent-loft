@@ -9,6 +9,10 @@ struct WorkspaceSubject: Hashable {
     let id: String
     var convKey: String? = nil
     var isBot: Bool { kind == .bot }
+    var subpages: [WorkspacePage] {
+        isBot ? [.identity, .commands, .runner, .ops, .notebook, .routines, .requests, .activity, .members, .memory]
+              : [.bots, .members, .tasks, .memory, .commands, .rules, .folders, .feishu, .history]
+    }
     var path: [String] { [kind.rawValue, id] }
     var actionID: String { "\(server)::\(kind.rawValue)::\(convKey ?? id)" }
 }
@@ -70,6 +74,7 @@ final class WorkspaceSettingsStore {
     private(set) var page: WorkspacePage
     private(set) var revision = 0
     private(set) var busy = false
+    private(set) var needsRefresh = false
     private(set) var closed = false
     private(set) var returnTo: WorkspacePage?
     var error: String?
@@ -95,7 +100,7 @@ final class WorkspaceSettingsStore {
             guard let self else { return }
             returnTo = next == .overview ? page : nil
             page = next
-            error = nil
+            if !needsRefresh { error = nil }
             notice = nil
         }
     }
@@ -118,10 +123,35 @@ final class WorkspaceSettingsStore {
         }
     }
 
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var arrivals: [LoftWSEvent] = []
+
+    func receiveWork(_ event: LoftWSEvent, server source: String) {
+        guard !isBot, server == source, account == user?.id, !closed else { return }
+        var fields = detail.object
+        switch event {
+        case .channelTask(let channel, let task) where channel == id:
+            var tasks = detail["tasks"].array
+            if let index = tasks.firstIndex(where: { $0.agentID == task.agentID }) { tasks[index] = task }
+            else { tasks.insert(task, at: 0); if tasks.count > 40 { tasks.removeLast() } }
+            fields["tasks"] = .array(tasks)
+        case .channelSchedule(let channel, _, let runs) where channel == id:
+            if let runs { fields["delegations"] = .array(runs) }
+        default: return
+        }
+        if refreshing { arrivals.append(event) }
+        if detail != .null { detail = .object(fields) }
+    }
+
     func refreshDetail(_ api: LoftAPIClient) async throws {
+        refreshing = !isBot
+        defer { refreshing = false; arrivals.removeAll() }
         let data = try await api.settings(path, query: isBot ? [] : [.init(name: "topicId", value: "main")])
         try Task.checkCancellation()
         try apply(data, client: api)
+        // Do not roll back a task that finished while the detail request was in flight.
+        refreshing = false
+        for event in arrivals { receiveWork(event, server: server) }
     }
 
     private func apply(_ data: SettingValue, client: LoftAPIClient) throws {
@@ -155,20 +185,31 @@ final class WorkspaceSettingsStore {
         busy = true
         error = nil
         defer { busy = false }
-        do { try await refreshDetail(api) }
-        catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        do {
+            try await refreshDetail(api)
+            if needsRefresh { needsRefresh = false; didSave() }
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
     func reload() { Task { await load() } }
 
     func patch(_ fields: AgentFields, success: String = "已保存") {
         guard owner || (isBot && Set(fields.keys).isSubset(of: ["tools", "notifyPolicy"])) else { return }
+        let changedPrimary = isBot && fields["isPrimary"] == .bool(true) && entity["isPrimary"].bool != true
         perform(success, reload: false) { [self] api in
             let result = try await api.settings(path, method: "PATCH", body: fields)
             if isBot {
                 var updated = detail.object
                 updated["bot"] = result["bot"]
                 try apply(.object(updated), client: api)
+                if changedPrimary {
+                    do {
+                        let list = try await api.settings(["bots"])["bots"]
+                        let summaries = try JSONDecoder().decode([BotSummary].self, from: JSONEncoder().encode(list))
+                        guard try self.api === api else { return }
+                        fleet.botsByServer[server] = summaries
+                    } catch { self.error = "已保存，主 Bot 列表刷新失败：\(error.localizedDescription)" }
+                }
             } else {
                 try apply(result, client: api)
             }
@@ -194,7 +235,11 @@ final class WorkspaceSettingsStore {
                 guard try api === client else { return }
                 if reload && !closed {
                     do { try await refreshDetail(client); didSave() }
-                    catch { self.error = "操作已完成，重新加载失败：\(error.localizedDescription)"; return }
+                    catch {
+                        needsRefresh = true
+                        self.error = "操作已完成，重新加载失败：\(error.localizedDescription)"
+                        return
+                    }
                 }
                 if !success.isEmpty { notice = success }
             } catch { self.error = error.localizedDescription }

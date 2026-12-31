@@ -46,8 +46,19 @@ struct BotRoutineCreation {
     }
 }
 
+// Mutations here share the page with independent drafts. Refresh data without resetting view identity.
+extension WorkspaceSettingsStore {
+    func performBotChange(_ message: String, operation: @escaping @MainActor (LoftAPIClient) async throws -> Void) {
+        perform(message, reload: false) { [self] api in
+            try await operation(api)
+            do { try await refreshDetail(api) }
+            catch { throw BotRoutineIssue("操作已完成，刷新失败：\(error.localizedDescription)") }
+        }
+    }
+}
+
 private enum RoutineSheet {
-    case trigger, task(BotRoutineTask), credential(String), test(String)
+    case trigger(SettingValue?), task(BotRoutineTask), credential(String), test(String)
 }
 
 private struct RoutineConfirmation {
@@ -61,6 +72,7 @@ struct BotRoutinesPage: View {
     @ViewState private var sentence = ""
     @ViewState private var preview: SettingValue = .null
     @ViewState private var sheet: RoutineSheet? = nil
+    @ViewState private var copyResult = ""
     @ViewState private var confirmation: RoutineConfirmation? = nil
 
     private var blocked: Bool { store.entity["analysisBlocked"].bool == true }
@@ -76,6 +88,7 @@ struct BotRoutinesPage: View {
         let triggers = Dictionary(uniqueKeysWithValues: store.detail["triggers"].array.map { ($0.agentID, $0) })
         VStack(alignment: .leading, spacing: 18) {
             quickCreate
+            Button("刷新例行与事件", systemImage: "arrow.clockwise") { store.reload() }
             WorkspaceGroup("全部例行与监听（\(routines.count)）") {
                 if blocked { Text("Antigravity 不支持高频监控分析。监听仅限规则直推或仅记录；如需 AI 分析，请在概览配置其他 Scout 引擎。").foregroundStyle(.secondary) }
                 if routines.isEmpty { WorkspaceEmpty("clock", "还没有定时任务、目标或事件监听") }
@@ -112,10 +125,16 @@ struct BotRoutinesPage: View {
 
     @ViewBuilder private var modal: some View {
         switch sheet {
-        case .task(let initial): BotRoutineTaskEditor(store: store, initial: initial, cancel: { sheet = nil })
-        case .trigger:
-            BotRoutineTriggerEditor(store: store, cancel: { sheet = nil }) { body in
-                create(store.path + ["triggers"], body: body)
+        case .task(let initial): BotRoutineTaskEditor(store: store, initial: initial, cancel: closeEditor)
+        case .trigger(let trigger):
+            BotRoutineTriggerEditor(store: store, trigger: trigger, cancel: closeEditor) { body in
+                let path = store.path + ["triggers"]
+                if let trigger {
+                    store.performBotChange("已保存监听") { api in
+                        try await api.settings(path + [trigger.agentID], method: "PATCH", body: body.filter { $0.key != "kind" })
+                        closeEditor()
+                    }
+                } else { create(path, body: body) }
             }
         case .credential(let sample):
             VStack(alignment: .leading, spacing: 16) {
@@ -125,8 +144,9 @@ struct BotRoutinesPage: View {
                 HStack {
                     Button("复制 curl 示例") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(sample, forType: .string)
+                        copyResult = NSPasteboard.general.setString(sample, forType: .string) ? "已复制" : "复制失败"
                     }
+                    if !copyResult.isEmpty { Text(copyResult).font(.caption) }
                     Spacer()
                     Button("我已保存") { finishResult() }.buttonStyle(WorkspaceButtonStyle(primary: true))
                 }
@@ -140,6 +160,11 @@ struct BotRoutinesPage: View {
         }
     }
 
+    private func closeEditor() {
+        store.error = nil
+        sheet = nil
+    }
+
     private func finishResult() {
         sheet = nil
         store.reload()
@@ -149,11 +174,14 @@ struct BotRoutinesPage: View {
         WorkspaceGroup("一句话快速新建") {
             WorkspaceField("", text: $sentence, placeholder: "每天早上 9 点检查待办并汇总，直到 v1.2 发布完成", lines: 2, limit: 2000)
                 .onChange(of: sentence) { _, _ in preview = .null }
+            if let reason = store.entity["unavailable"].string { Text(reason).foregroundStyle(.secondary) }
             Button("解析预览") {
                 let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { store.error = "请先输入一句话描述"; return }
                 store.perform("", reload: false) { api in
-                    preview = try await api.settings(store.path + ["routines", "parse"], method: "POST", body: ["sentence": .string(text)])
+                    preview = .null
+                    let result = try await api.settings(store.path + ["routines", "parse"], method: "POST", body: ["sentence": .string(text)])
+                    if sentence.trimmingCharacters(in: .whitespacesAndNewlines) == text { preview = result }
                 }
             }.buttonStyle(WorkspaceButtonStyle(primary: true))
                 .disabled(unavailable || sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -169,7 +197,7 @@ struct BotRoutinesPage: View {
                     Button("确认创建") {
                         do {
                             let creation = try BotRoutineCreation(preview: preview, bot: store.entity)
-                            create(creation.path, body: creation.body)
+                            create(creation.path, body: creation.body, fromPreview: true)
                         } catch { store.error = error.localizedDescription }
                     }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(denied || unavailable)
                     Button("取消") { preview = .null }
@@ -189,27 +217,30 @@ struct BotRoutinesPage: View {
     @ViewBuilder private var createButtons: some View {
         Button("定时或目标任务", systemImage: "plus") { openTask(nil) }.disabled(unavailable)
         if store.owner {
-            Button("事件监听", systemImage: "plus") { store.error = nil; sheet = .trigger }
+            Button("事件监听", systemImage: "plus") { store.error = nil; sheet = .trigger(nil) }
         }
     }
 
-    private func create(_ path: [String], body: AgentFields) {
+    private func create(_ path: [String], body: AgentFields, fromPreview: Bool = false) {
         let webhook = body["kind"]?.string == "webhook"
-        store.perform("已创建", reload: !webhook) { api in
+        let submit: @MainActor (LoftAPIClient) async throws -> Void = { api in
             let result = try await api.settings(path, method: "POST", body: body)
+            if fromPreview { preview = .null; sentence = "" }
             if webhook { try await showCredential(result, api: api) }
             else { sheet = nil }
-            preview = .null
-            sentence = ""
         }
+        if webhook { store.perform("已创建", reload: false, operation: submit) }
+        else { store.performBotChange("已创建", operation: submit) }
     }
 
     private func showCredential(_ result: SettingValue, api: LoftAPIClient) async throws {
         let base = await api.currentBaseURL()
         guard let id = result["trigger"]["id"].string, let secret = result["secret"].string,
               let url = LoftURLBuilder.buildURL(baseURL: base, segments: ["api", "bot-hooks", id]) else {
-            throw BotRoutineIssue("未取得 Webhook 凭据，请刷新后轮换密钥")
+            sheet = nil
+            throw BotRoutineIssue("操作已完成，但未取得 Webhook 凭据，请刷新后轮换密钥")
         }
+        copyResult = ""
         let endpoint = url.absoluteString.replacingOccurrences(of: "'", with: "'\\''")
         sheet = .credential("""
         curl -X POST '\(endpoint)' \\
@@ -221,10 +252,11 @@ struct BotRoutinesPage: View {
 
     private func openTask(_ id: String?) {
         store.perform("", reload: false) { api in
+            async let targets = api.settings(["conversations"])
             let data = try await api.settings(["tasks"])
             let task = data["tasks"].array.first { $0.agentID == id }
             if id != nil && task == nil { throw BotRoutineIssue("这个任务不存在了") }
-            let conversations = try await api.settings(["conversations"])
+            let conversations = try await targets
             sheet = .task(BotRoutineTask(task: task, bot: store.entity, data: data, conversations: conversations.array))
         }
     }
@@ -260,30 +292,62 @@ struct BotRoutinesPage: View {
     @ViewBuilder private func taskActions(_ task: SettingValue) -> some View {
         let path = ["tasks", task.agentID]
         let name = task["title"].string ?? "任务"
+        let runs = task["runs"].array
+        let running = runs.contains { $0["status"].string == "running" }
+        let push = task["push"] == .null ? ["web"] : task["push"].agentStrings
+        let destinations = push.map { ["web": "Web", "feishu": "飞书", "weixin": "微信"][$0] ?? $0 }
+        Text((push.isEmpty ? "不推送" : "推送到" + destinations.joined(separator: "、")) + (task["freshContext"].bool == true ? " · 不带上下文" : ""))
+            .font(.caption).foregroundStyle(.secondary)
+        if task["target"]["kind"].string == "dedicated" && task["permission"].string == "full" {
+            Text("专用对话：完全允许").foregroundStyle(.orange)
+        }
         HStack(spacing: 5) {
-            Button("立即运行") {
-                store.perform("已开始运行，结果会发到对话里") { api in try await api.settings(path + ["run"], method: "POST") }
-            }
+            Button(running ? "运行中" : "立即运行") {
+                store.performBotChange("已开始运行，结果会发到对话里") { api in try await api.settings(path + ["run"], method: "POST") }
+            }.disabled(running)
             Button("编辑") { openTask(task.agentID) }
-            if task["goalStatus"].string != "completed" { toggle(task, path: path, resume: "恢复") }
+            if task["goalStatus"].string == "completed" {
+                Button("重启目标") {
+                    confirmation = RoutineConfirmation(title: "重新启用「\(name)」？", detail: "将清除已完成状态，继续按原计划运行。") {
+                        store.performBotChange("目标已重新启用") { api in
+                            try await api.settings(path, method: "PATCH", body: ["enabled": .bool(true)])
+                        }
+                    }
+                }
+            } else { toggle(task, path: path, resume: "恢复") }
+        }.controlSize(.small)
+        HStack {
+            if let key = task["target"]["key"].string { Button("打开对话") { store.openConversation(key: key) } }
             Button("删除", role: .destructive) { remove(path, name: name, detail: "删除后不再执行，已产生的对话仍保留。") }
         }.controlSize(.small)
-        let runs = task["runs"].array
-        DisclosureGroup("运行历史（\(runs.count)）") {
-            ForEach(runs, id: \.agentID) { run in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack { status(run); timestamp(run["at"]) }
-                    Text(run["preview"].string ?? run["note"].string ?? "").textSelection(.enabled)
-                    if let key = run["convKey"].string { Button("查看运行对话") { store.openConversation(key: key) } }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        if let latest = runs.first {
+            runLine(latest)
+            if runs.count > 1 {
+                DisclosureGroup("更早的 \(runs.count - 1) 次运行") {
+                    ForEach(runs.dropFirst(), id: \.agentID) { runLine($0) }
+                }
             }
-        }.disabled(runs.isEmpty)
+        } else { Text("还没有运行过").font(.caption).foregroundStyle(.secondary) }
+    }
+
+    private func runLine(_ run: SettingValue) -> some View {
+        let code = run["status"].string ?? ""
+        let preview = run["preview"].string ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                if code == "running" { ProgressView().controlSize(.mini) }
+                Text(["notified": "已提醒", "silent": "无需提醒"][code] ?? Self.labels[code] ?? code).font(.caption)
+                timestamp(run["at"])
+            }
+            Text(verbatim: preview.isEmpty ? run["note"].string ?? "" : preview).textSelection(.enabled)
+            if let key = run["convKey"].string { Button("查看运行对话") { store.openConversation(key: key) }.controlSize(.small) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func toggle(_ item: SettingValue, path: [String], resume: String) -> some View {
         let enabled = item["enabled"].bool == true
         return Button(enabled ? "暂停" : resume) {
-            store.perform(enabled ? "已暂停" : "已启用") { api in
+            store.performBotChange(enabled ? "已暂停" : "已启用") { api in
                 try await api.settings(path, method: "PATCH", body: ["enabled": .bool(!enabled)])
             }
         }
@@ -291,7 +355,7 @@ struct BotRoutinesPage: View {
 
     private func remove(_ path: [String], name: String, detail: String) {
         confirmation = RoutineConfirmation(title: "删除「\(name)」？", detail: detail) {
-            store.perform("已删除") { api in try await api.settings(path, method: "DELETE") }
+            store.performBotChange("已删除") { api in try await api.settings(path, method: "DELETE") }
         }
     }
 
@@ -300,6 +364,9 @@ struct BotRoutinesPage: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 toggle(trigger, path: path, resume: "启用")
+                if store.detail["isAdmin"].bool == true || (trigger["kind"].string != "internal" && trigger["config"]["allowPrivate"].bool != true) {
+                    Button("编辑") { store.error = nil; sheet = .trigger(trigger) }
+                }
                 Button("试运行") {
                     store.perform("", reload: false) { api in
                         let result = try await api.settings(path + ["test"], method: "POST")
@@ -335,7 +402,7 @@ struct BotRoutinesPage: View {
             if let key = event["analysisConvKey"].string { Button("查看分析会话") { store.openConversation(key: key) } }
             if ["failed", "cancelled"].contains(event["status"].string ?? ""), let id = event["id"].int {
                 Button("重试投递") {
-                    store.perform("已重新排队投递") { api in try await api.settings(store.path + ["events", String(id), "retry"], method: "POST") }
+                    store.performBotChange("已重新排队投递") { api in try await api.settings(store.path + ["events", String(id), "retry"], method: "POST") }
                 }
             }
         }.controlSize(.small)

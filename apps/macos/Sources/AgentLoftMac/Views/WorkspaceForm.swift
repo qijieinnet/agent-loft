@@ -144,6 +144,27 @@ struct WorkspaceSegments<Value: Hashable>: View {
     }
 }
 
+// Quiet hours are wall-clock values, not instants in the Mac's time zone.
+struct WorkspaceClock: View {
+    let label: String
+    @Binding var value: String
+
+    private func component(_ hours: Bool) -> Binding<Int> {
+        Binding(get: { Int(hours ? value.prefix(2) : value.suffix(2)) ?? 0 }, set: { number in
+            let hh = hours ? number : Int(value.prefix(2)) ?? 0
+            let mm = hours ? Int(value.suffix(2)) ?? 0 : number
+            value = String(format: "%02d:%02d", hh, mm)
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            WorkspaceCaption(title: label)
+            WorkspaceTime(label: label, hour: component(true), minute: component(false))
+        }
+    }
+}
+
 struct WorkspaceTime: View {
     let label: String
     @Binding var hour: Int

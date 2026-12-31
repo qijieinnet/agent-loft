@@ -48,6 +48,10 @@ private struct AgentEngineForm: View {
     @ViewState private var message = ""
     @ViewState private var failure = ""
     @ViewState private var prepare: SettingValue? = nil
+    @ViewState private var disabling = false
+    @ViewState private var confirmingSandbox = false
+    @ViewState private var credentialDraft = ""
+    @Environment(\.settingsAnchor) private var anchor
 
     private var enabled: Bool { saved["enabled"]?.bool ?? false }
     private var api: LoftAPIClient { context.api }
@@ -70,7 +74,11 @@ private struct AgentEngineForm: View {
     var body: some View {
         Form {
             Section {
-                Toggle("启用此引擎", isOn: Binding(get: { enabled }, set: { next in Task { await toggle(next) } }))
+                Toggle("启用此引擎", isOn: Binding(get: { enabled }, set: { next in
+                    if next { Task { await toggle(true) } } else { disabling = true }
+                }))
+                Text(!enabled && anchor?.hasPrefix(engine + "-") == true ? "此引擎未启用。启用后才能配置所选项目。" : "启停立即生效。模型和运行设置分别保存。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if engine == "agy" || engine == "trae" {
                     Text("首次启用将绑定到当前账号。" + (engine == "agy" ? "在服务器执行 agy acp --login 登录。" : "在服务账号下执行 traecli login 登录。"))
                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -82,20 +90,32 @@ private struct AgentEngineForm: View {
                     revision += 1
                 }
                 modelDefaults
-                if engine == "pi" { AgentPiCredentials(api: api) { revision += 1 } }
+                if engine == "pi" { AgentPiCredentials(api: api, key: $credentialDraft) { revision += 1 } }
                 if engine == "pi" || engine == "omp" {
                     AgentProviders(api: api, engine: engine) { revision += 1 }.id(providersRevision)
                 }
                 runtimeFields
                 modelVisibility
                 Section {
-                    Button("保存 \(title) 运行设置") { Task { await saveRuntime() } }
+                    Button("保存 \(title) 运行设置") {
+                        if engine == "codex" && runtimePatch["sandbox"] == .string("danger-full-access") { confirmingSandbox = true }
+                        else { Task { await saveRuntime() } }
+                    }
                         .buttonStyle(.borderedProminent).disabled(!runtimeChanged || loadingModels)
                 }
             }
         }
         .formStyle(.grouped)
         .disabled(busy)
+        .settingsSaving(busy)
+        .confirmationDialog("停用 \(title)？", isPresented: $disabling, titleVisibility: .visible) {
+            Button("停用", role: .destructive) { Task { await toggle(false) } }
+        } message: {
+            Text("立即影响所有使用此引擎的对话和定时任务。" + (dirty ? "未保存的修改将被放弃。" : ""))
+        }
+        .confirmationDialog("关闭 Codex 沙箱？", isPresented: $confirmingSandbox, titleVisibility: .visible) {
+            Button("关闭沙箱并保存", role: .destructive) { Task { await saveRuntime() } }
+        } message: { Text("完全访问将解除文件系统沙箱限制，可能修改工作区外的文件。") }
         .safeAreaInset(edge: .bottom) {
             if busy || !failure.isEmpty || !message.isEmpty {
                 HStack {
@@ -108,7 +128,7 @@ private struct AgentEngineForm: View {
         }
         .onAppear { if saved.isEmpty { saved = source.object; draft = saved } }
         .task(id: enabled ? revision : -1) { if enabled { await loadModels() } }
-        .onChange(of: defaultsChanged || runtimeChanged) { _, changed in dirty = changed; if changed { message = "" } }
+        .onChange(of: defaultsChanged || runtimeChanged || !credentialDraft.isEmpty) { _, changed in dirty = changed; if changed { message = "" } }
         .confirmationDialog("启用 \(title)？", isPresented: Binding(
             get: { prepare != nil }, set: { if !$0 { prepare = nil } }
         ), titleVisibility: .visible, presenting: prepare) { state in
@@ -142,6 +162,8 @@ private struct AgentEngineForm: View {
         if ["codex", "omp", "dsh", "agy", "trae"].contains(engine) {
             Section("运行路径") {
                 TextField("可执行文件", text: $draft.agentText("path", AgentEnginePolicy.path(engine)))
+                    .settingsSection(engine + "-path")
+                Text("系统服务的 PATH 可能不同，建议填写服务器上的绝对路径。").font(.caption).foregroundStyle(.secondary)
                 switch engine {
                 case "codex":
                     TextField("CODEX_HOME", text: $draft.agentText("home"), prompt: Text("~/.codex"))
@@ -150,12 +172,17 @@ private struct AgentEngineForm: View {
                         Text("工作区可写，越界需授权").tag("workspace-write")
                         Text("完全访问（关闭沙箱）").tag("danger-full-access")
                     }
+                    .settingsSection("codex-sandbox")
                 case "omp":
                     TextField("PI_CODING_AGENT_DIR", text: $draft.agentText("home"), prompt: Text("~/.omp/agent"))
-                    TextField("额外 config.yml 路径", text: $draft.agentText("config"))
+                    TextField("额外 config.yml 路径", text: $draft.agentText("config")).settingsSection("omp-config")
+                    Text("在服务器用 omp login 或 models.yml 配置凭据。修改目录并保存后，会重新读取该目录的模型配置。额外配置文件通过 --config 叠加。")
+                        .font(.caption).foregroundStyle(.secondary)
                 case "dsh":
                     TextField("DSH_HOME", text: $draft.agentText("home"), prompt: Text("~/.dsh"))
-                    TextField("额外 patch 文件", text: $draft.agentText("patch"))
+                    TextField("额外 patch 文件", text: $draft.agentText("patch")).settingsSection("dsh-patch")
+                    Text("使用服务器 ~/.dsh/.credentials.yaml 中的凭据。每个 dsh 进程都会加上 --patch 指定的文件，可用于接入其他模型。")
+                        .font(.caption).foregroundStyle(.secondary)
                 default: EmptyView()
                 }
             }
@@ -168,6 +195,9 @@ private struct AgentEngineForm: View {
                     Text("CodeBuddy 国际版").tag("external")
                     Text("腾讯 iOA").tag("ioa")
                 }
+                .settingsSection("workbuddy-site")
+                Text("登录和对话都使用所选站点。已在桌面版登录过，也需要在运行环境里再登录一次。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if (draft["environment"]?.string ?? "workbuddy") == "workbuddy" {
                     TextField("WorkBuddy CLI 路径", text: $draft.agentText("cliPath"), prompt: Text("留空自动查找"))
                 }
@@ -179,6 +209,7 @@ private struct AgentEngineForm: View {
                 if draft["autoTitle"]?.bool ?? (engine == "pi") {
                     AgentModelPicker(models: models, model: $draft.agentText("titleModel"),
                                      defaultLabel: engine == "pi" ? "跟随会话模型" : "跟随 config.toml")
+                    if engine == "pi" { Text("首轮回复后额外调用一次模型，手动改名不会被覆盖。").font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }
@@ -219,6 +250,11 @@ private struct AgentEngineForm: View {
             guard !Task.isCancelled else { return }
             let pending = visible != initialVisible ? Set(visible) : nil
             models = next
+            if ["agy", "omp", "trae"].contains(engine), let effort = draft["defaultEffort"]?.string, !effort.isEmpty {
+                let id = draft["defaultModel"]?.string ?? ""
+                let picked = next.first { id.isEmpty ? ($0.isDefault == true || $0.id == "default") : $0.id == id }
+                if let options = picked?.efforts, !options.contains(effort) { draft["defaultEffort"] = .string("") }
+            }
             if let pending { visible = models.compactMap { pending.contains($0.id) ? $0.id : nil } }
             else { visible = initialVisible }
         } catch { if !Task.isCancelled { modelFailure = error.localizedDescription } }
@@ -248,6 +284,7 @@ private struct AgentEngineForm: View {
                 }
             }
             try await update(["enabled": .bool(on)])
+            if !on { draft = saved; credentialDraft = ""; visible = initialVisible }
         } catch { failure = error.localizedDescription }
     }
 
@@ -261,6 +298,7 @@ private struct AgentEngineForm: View {
 
     private func saveRuntime() async {
         var change = runtimePatch
+        if !models.isEmpty && visible.isEmpty { failure = "请至少保留一个可选模型。"; return }
         if visible != initialVisible {
             guard let value = AgentEnginePolicy.modelSelection(visible, available: models.map(\.id)) else {
                 failure = "请至少保留一个可选模型。"; return
@@ -281,7 +319,7 @@ private struct AgentEngineForm: View {
         defer { busy = false }
         do {
             try await update(patch)
-            if patch["path"] != nil || patch["home"] != nil || patch["config"] != nil || patch["environment"] != nil {
+            if ["path", "home", "config", "environment", "cliPath", "patch"].contains(where: { patch[$0] != nil }) {
                 revision += 1; providersRevision += 1
             }
             message = "已保存"
@@ -290,8 +328,9 @@ private struct AgentEngineForm: View {
 
     private func update(_ patch: AgentFields) async throws {
         let result = try await api.settings(["config"], method: "PUT", body: ["agents": .object([engine: .object(patch)])])
-        let updated = result["agents"][engine].object
+        guard case .object(let updated) = result["agents"][engine] else { throw LoftAPIError.invalidResponse }
         for key in patch.keys { saved[key] = updated[key]; draft[key] = updated[key] }
+        if patch["models"] != nil { visible = initialVisible }
         if patch["enabled"] != nil && draft["path"] == saved["path"] {
             saved["path"] = updated["path"]; draft["path"] = updated["path"]
         }

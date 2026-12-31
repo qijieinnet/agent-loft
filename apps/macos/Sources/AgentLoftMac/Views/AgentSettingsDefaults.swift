@@ -41,6 +41,7 @@ enum AgentToolPolicy {
 }
 
 private struct AgentDefaultForm: View {
+    @Environment(\.openSettingsPage) private var openPage
     let context: AgentSettingsContext
     let engine: String
     let data: SettingValue
@@ -77,9 +78,18 @@ private struct AgentDefaultForm: View {
                     Text("自动改文件").tag("edit")
                     if AgentToolPolicy.supportsAuto(engine, admin: context.admin) { Text("自动判断").tag("auto") }
                 }
+                .settingsSection(engine)
                 Text(permissionNote).font(.caption).foregroundStyle(.secondary)
             }
             AgentToolFields(data: data, engine: engine, expert: engine, admin: context.admin, personal: true, savedMemo: savedMemo, fields: $draft)
+            Section {
+                Text("默认加载只影响此内置专家。自定义专家的工具单独选择，系统工具仍按功能设置提供。")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("管理技能") { openPage("skills") }
+                    if engine != "trae" { Button("管理 MCP 服务") { openPage("mcp") } }
+                }
+            }
         }
         .formStyle(.grouped)
         .safeAreaInset(edge: .bottom) {
@@ -92,11 +102,10 @@ private struct AgentDefaultForm: View {
             }.padding().background(.bar)
         }
         .disabled(busy)
+        .settingsSaving(busy)
         .onAppear {
             guard previous.isEmpty else { return }
-            previous = data["agents"][engine].object
-            draft = previous
-            if engine == "agy" && draft["mcp"] == .null { draft["mcp"] = .array([]); previous = draft }
+            populate(data["agents"][engine].object)
         }
         .onChange(of: patch) { _, changes in
             dirty = !changes.isEmpty
@@ -110,6 +119,8 @@ private struct AgentDefaultForm: View {
         switch engine {
         case "omp": return "高风险工具需确认，文件读写按 OMP 默认规则处理。"
         case "trae" where choice == "ask": return "使用只读沙箱，写入时在 Loft 确认。"
+        case "agy" where choice == "edit": return "使用 Antigravity 自动改文件模式，其余操作按本机规则处理。"
+        case "agy" where choice == "auto": return "使用 Antigravity 自动判断模式，需要确认的操作仍会询问。"
         case "agy": return "按 Antigravity 本机规则处理，已放行的操作可直接执行。"
         default:
             if choice == "auto" { return "Claude 逐个判断操作是否安全，拿不准时再询问。" }
@@ -117,13 +128,21 @@ private struct AgentDefaultForm: View {
         }
     }
 
+    private func populate(_ values: AgentFields) {
+        previous = values
+        if engine == "agy" && previous["mcp"] == .null { previous["mcp"] = .array([]) }
+        draft = previous
+    }
+
     private func save() async {
         busy = true; failure = ""
         defer { busy = false }
         do {
-            _ = try await context.api.settings(["agents", "defaults"], method: "PUT", body: ["agents": .object([engine: .object(patch)])])
-            if let changes = draft.removeValue(forKey: "memoAccess")?.object { savedMemo.merge(changes) { _, new in new } }
-            previous = draft
+            let result = try await context.api.settings(["agents", "defaults"], method: "PUT", body: ["agents": .object([engine: .object(patch)])])
+            guard case .object(let values) = result["agents"][engine] else { throw LoftAPIError.invalidResponse }
+            if let changes = draft["memoAccess"]?.object { savedMemo.merge(changes) { _, new in new } }
+            populate(values)
+            context.refresh()
             message = "已保存，下次发消息生效。"
         } catch { failure = error.localizedDescription }
     }
@@ -154,10 +173,12 @@ struct AgentToolFields: View {
             choices("skills", items: data["skills"].array, inherit: personal ? "全部已启用的个人技能（含以后新增）" : nil)
             if machine && personal { Toggle("同时加载机器上的技能", isOn: $fields.agentFlag("machineSkills")) }
         }
+        .settingsSection(engine + "-skills")
         if engine != "trae" {
             Section("我的 MCP") {
                 choices("mcp", items: servers, inherit: personal && machine ? "沿用机器上的 MCP 配置" : nil)
             }
+            .settingsSection(engine + "-mcp")
             Section("备忘录权限") {
                 if data["memoLibraries"].array.isEmpty { Text("可先在备忘录中连接自己的笔记库。").foregroundStyle(.secondary) }
                 ForEach(data["memoLibraries"].array, id: \.agentID) { library in
@@ -170,6 +191,7 @@ struct AgentToolFields: View {
                     }
                 }
             }
+            .settingsSection(engine + "-memos")
         } else { Text("TRAE 使用原生工具，不加载 Loft MCP。").foregroundStyle(.secondary) }
     }
 
@@ -201,6 +223,7 @@ struct AgentToolFields: View {
             let ids = Set(items.map(\.agentID))
             let missing = (fields[key]?.agentStrings ?? []).filter { !ids.contains($0) }
             if items.isEmpty && missing.isEmpty { Text("暂无可选项").foregroundStyle(.secondary) }
+            else { Text("已选 \(fields[key]?.array.count ?? 0) / \(items.count + missing.count)").font(.caption).foregroundStyle(.secondary) }
             ForEach(items, id: \.agentID) { item in
                 Toggle(item.agentName, isOn: $fields.agentContains(key, item.agentID)).help(item["description"].string ?? "")
             }

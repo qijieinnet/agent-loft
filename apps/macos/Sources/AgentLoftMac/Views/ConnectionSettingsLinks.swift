@@ -15,9 +15,14 @@ struct ConnectionAccess {
         return .object(["clientId": .string(id), "clientSecret": .string(secret)])
     }
 
+    static func validInvite(_ code: String) -> Bool {
+        code.utf8.count == 32 && code.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
     static func endpoint(_ raw: String) -> String? {
         let address = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URLComponents(string: address), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+        guard !address.contains("\\"), !address.contains(where: { $0.isNewline }),
+              let url = URLComponents(string: address), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
         return address
     }
@@ -55,6 +60,57 @@ private struct ScopeChecks: View {
     }
 }
 
+// Keep the originating sync form mounted while the user adds or repairs a channel.
+struct ConnectionLinkManager: View {
+    let parent: ConnectionSession
+    @ViewState private var session: ConnectionSession
+    @ViewState private var dirty = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(parent: ConnectionSession) {
+        self.parent = parent
+        _session = ViewState(wrappedValue: ConnectionSession(fleet: parent.fleet, server: parent.server, page: "links"))
+    }
+
+    var body: some View {
+        VStack {
+            HStack {
+                Text("实例通道").font(.headline)
+                if session.busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("刷新") { session.refresh() }
+                Button("返回同步设置") {
+                    if dirty {
+                        session.confirm("放弃未保存的通道修改？", "已保存的通道不会受影响。", destructive: true) { dismiss() }
+                    } else { dismiss() }
+                }.keyboardShortcut(.cancelAction)
+            }.padding(.horizontal).padding(.top)
+            if !session.failure.isEmpty { Text(verbatim: session.failure).foregroundStyle(.red) }
+            else if !session.notice.isEmpty { ConnectionCaption(session.notice) }
+            Form {
+                if session.data != .null { ConnectionLinks(session: session) }
+            }.formStyle(.grouped).disabled(session.stale)
+        }
+        .frame(width: 620, height: 510)
+        .disabled(session.busy)
+        .interactiveDismissDisabled(dirty || session.saving)
+        .onPreferenceChange(SettingsDirty.self) { [binding = $dirty] in binding.wrappedValue = $0 }
+        .alert(session.prompt?.title ?? "", isPresented: Binding(get: { session.prompt != nil }, set: { if !$0 { session.prompt = nil } }), presenting: session.prompt) { prompt in
+            Button("取消", role: .cancel) {}
+            Button("确认", role: prompt.destructive ? .destructive : nil, action: prompt.action)
+        } message: { prompt in Text(verbatim: prompt.message) }
+        .onAppear { session.refresh() }
+        .onDisappear { session.stop() }
+        .onChange(of: session.busy) { _, busy in
+            if !busy && !session.preferredLink.isEmpty {
+                parent.preferredLink = session.preferredLink
+                session.preferredLink = ""
+                if !dirty { dismiss() }
+            }
+        }
+    }
+}
+
 struct ConnectionLinks: View {
     let session: ConnectionSession
     @ViewState private var scopes = Set<String>()
@@ -65,13 +121,16 @@ struct ConnectionLinks: View {
 
     var body: some View {
         Section("已连接的实例 · 本机 \(state.cText("selfName"))") {
-            if state["outbound"].array.isEmpty { ConnectionCaption("暂无通道。配对后，请分别开启记忆和备忘录同步。") }
+            ConnectionCaption("记忆与备忘录可复用通道和服务令牌，但需分别授权和开启同步。")
+            if state["outbound"].array.isEmpty { ConnectionCaption("还没有连接到其他实例。") }
             ForEach(state["outbound"].array, id: \.cID) { item in
                 ConnectionOutbound(session: session, link: item, options: options)
             }
         }
+        .settingsSection("outbound")
         Section("连接新实例") { ConnectionNewLink(session: session) }
         Section("允许其他实例连入") {
+            ConnectionCaption("配对码 10 分钟内有效，仅可使用一次。请在另一台自己的实例填写本机 HTTPS 地址与配对码。")
             ScopeChecks(options: options, selected: $scopes)
             Button("生成配对码") {
                 let selection = selected
@@ -84,7 +143,8 @@ struct ConnectionLinks: View {
                 ConnectionCaption("此码授权：\(scopeSummary(invite["scopes"], options))。在另一实例填入本机 HTTPS 地址与此码，仅可使用一次。")
             }
         }
-        .onAppear { scopes = Set(options.map(\.cID)) }
+        .settingsSection("inbound")
+        .onChange(of: options, initial: true) { _, updated in scopes = Set(updated.map(\.cID)) }
         Section("已配对的连入实例") {
             if state["inbound"].array.isEmpty { ConnectionCaption("还没有其他实例连入本机。") }
             ForEach(state["inbound"].array, id: \.cDevice) { peer in
@@ -125,8 +185,15 @@ private struct ConnectionNewLink: View {
             }
         }
         if !address.isEmpty && url == nil { ConnectionCaption("请填写不含账号、密码或查询参数的 HTTPS 地址。") }
+        let duplicate = url.map { endpoint in
+            let normalized = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
+            return session.data["outbound"].array.contains { $0.cText("url") == normalized }
+        } ?? false
+        if duplicate { ConnectionCaption("该地址已有通道，请在「管理通道」中重新配对。") }
         TextField("通道名称（可选）", text: $name, prompt: Text("默认使用对方实例名称"))
+        if label.utf16.count > 60 { ConnectionCaption("通道名称不能超过 60 个字符。") }
         SecureField("对方实例配对码", text: $code)
+        if !code.isEmpty && !ConnectionAccess.validInvite(input) { ConnectionCaption("请输入对方生成的 32 位小写十六进制配对码。") }
         DisclosureGroup("Cloudflare Access 服务令牌（可选）") { AccessFields(token: $access) }
         Button("连接实例") {
             guard let url else { return }
@@ -134,11 +201,13 @@ private struct ConnectionNewLink: View {
                 var body: [String: SettingValue] = ["url": .string(url), "code": .string(input)]
                 if !label.isEmpty { body["name"] = .string(label) }
                 body["access"] = access.value
-                session.change([], body, notice: "已建立实例通道") { _ in
+                session.change([], body, notice: "已建立实例通道") { result in
+                    session.preferredLink = result["link"].cID
                     address = ""; name = ""; code = ""; access = ConnectionAccess()
                 }
             }
-        }.disabled(url == nil || input.isEmpty || label.count > 60 || (!access.empty && access.value == nil))
+        }.disabled(url == nil || duplicate || !ConnectionAccess.validInvite(input) || label.utf16.count > 60 || (!access.empty && access.value == nil))
+        .preference(key: SettingsDirty.self, value: !address.isEmpty || !name.isEmpty || !code.isEmpty || !access.empty)
     }
 }
 
@@ -158,8 +227,11 @@ private struct ConnectionOutbound: View {
                 Text(verbatim: link.cName).fontWeight(.medium)
                 Spacer()
                 Button("测试连通") {
-                    session.change([link.cID, "ping"], notice: "") { result in
-                        session.notice = "连通正常（\(result["latencyMs"].int ?? 0) ms）"
+                    session.run(writing: false) { api in
+                        do {
+                            let result = try await api.settings(session.path + [link.cID, "ping"], method: "POST", body: [:])
+                            session.notice = "连通正常（\(result["latencyMs"].int ?? 0) ms）"
+                        } catch { session.failure = connectionError(error) }
                     }
                 }
                 Button("移除通道", role: .destructive) {
@@ -173,6 +245,7 @@ private struct ConnectionOutbound: View {
             if let error = link["lastError"].string { Text(verbatim: error).foregroundStyle(.red) }
             DisclosureGroup("管理通道") { management }
         }
+        .preference(key: SettingsDirty.self, value: (name ?? link.cName) != link.cName || !access.empty || !code.isEmpty)
     }
 
     private var management: some View {
@@ -182,7 +255,7 @@ private struct ConnectionOutbound: View {
             HStack {
                 TextField("通道名称", text: Binding(get: { name ?? link.cName }, set: { name = $0 }))
                 Button("保存名称") { session.change([link.cID], ["name": .string(label)], method: "PATCH") { _ in name = nil } }
-                    .disabled(label.isEmpty || label == link.cName || label.count > 60)
+                    .disabled(label.isEmpty || label == link.cName || label.utf16.count > 60)
             }
             DisclosureGroup(configured ? "服务令牌（已配置）" : "服务令牌（未配置）") {
                 AccessFields(token: $access)
@@ -202,13 +275,14 @@ private struct ConnectionOutbound: View {
                     }
                 }
             }
+            ConnectionCaption("凭据撤销或授权变更后，可在对端生成新的 32 位配对码，无需删除通道。")
             HStack {
                 SecureField("新配对码", text: $code)
                 Button("重新配对") {
                     session.confirm("更新通道凭据？", "将用新配对码重新连接 \(link.cText("url"))，保留已有服务令牌。") {
                         session.change([link.cID, "repair"], ["code": .string(input)]) { _ in code = "" }
                     }
-                }.disabled(input.isEmpty)
+                }.disabled(!ConnectionAccess.validInvite(input))
             }
         }.padding(.vertical, 6)
     }
@@ -229,7 +303,7 @@ private struct ConnectionPeer: View {
                 Text(verbatim: title)
                 Spacer()
                 Button("撤销凭据", role: .destructive) {
-                    session.confirm("撤销「\(title)」的凭据？", "此实例将立即失去通道全部权限，本机数据保留。", destructive: true) {
+                    session.confirm("撤销「\(title)」的凭据？", "此实例将立即失去通道全部权限，本机数据保留。当前授权：\(scopeSummary(peer["scopes"], options))。", destructive: true) {
                         session.change(["inbound", peer.cDevice], method: "DELETE", notice: "已撤销凭据")
                     }
                 }
@@ -245,5 +319,6 @@ private struct ConnectionPeer: View {
                 }.disabled(selected.isEmpty || selected == current)
             }
         }
+        .preference(key: SettingsDirty.self, value: selected != current)
     }
 }

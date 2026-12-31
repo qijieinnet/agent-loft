@@ -54,7 +54,7 @@ struct ChannelBotsPage: View {
                 }
             }
         } message: { bot in
-            Text("将删除该 Bot 在本群的专属会话。" + (bot["isLead"].bool == true ? "负责人将由最早加入的剩余 Bot 接任。" : ""))
+            Text("将删除该 Bot 在本群的专属会话。" + (bots.count == 1 ? "移出后群组将没有执行任务的 Bot。" : bot["isLead"].bool == true ? "负责人将由最早加入的剩余 Bot 接任。" : ""))
         }
     }
 
@@ -120,6 +120,10 @@ struct ChannelBotsPage: View {
                 Text("没有更多可添加的 Bot").foregroundStyle(SidebarPalette.soft)
             } else {
                 WorkspaceSelect("选择 Bot", selection: $join.id, options: [("", "选择要加入的 Bot…")] + available.map { ($0.agentID, $0.agentName) }, showLabel: false)
+                if let candidate = available.first(where: { $0.agentID == join.id }),
+                   let description = candidate["description"].string, !description.isEmpty {
+                    Text(description).font(.callout).foregroundStyle(.secondary)
+                }
                 WorkspaceField("职责分工", text: $join.role, placeholder: "可选：该 Bot 在本群组的分工说明", limit: 400)
                 HStack {
                     if joining { Button("取消") { join = ChannelBotJoin() } }
@@ -166,6 +170,7 @@ struct ChannelTasksPage: View {
     let store: WorkspaceSettingsStore
     @ViewState private var draft = ChannelDailyDraft()
     @ViewState private var run: SettingValue? = nil
+    @ViewState private var instruction = ""
 
     private var bots: [SettingValue] { store.entity["bots"].array }
     private var scheduled: [SettingValue] { store.detail["scheduledTasks"].array }
@@ -173,45 +178,18 @@ struct ChannelTasksPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            WorkspaceGroup("群组定时任务（\(scheduled.count)）") {
-                if scheduled.isEmpty { WorkspaceEmpty("clock", "暂无定时任务") }
-                ForEach(scheduled, id: \.agentID) { task in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(task["title"].string ?? "").fontWeight(.medium)
-                            Text(task["enabled"].bool == true ? "已启用" : "已暂停")
-                                .font(.caption).foregroundStyle(SidebarPalette.soft)
-                        }
-                        Spacer(minLength: 0)
-                        if ChannelDailyDraft.canRun(task, userID: store.user?.id) {
-                            Button("立即运行") { run = task }.fixedSize()
-                        } else {
-                            Text("仅创建者可运行").font(.caption).foregroundStyle(SidebarPalette.soft)
-                        }
-                    }
-                }
+            HStack {
+                Text("时间按任务创建者的账号时区执行。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("刷新任务", systemImage: "arrow.clockwise") { store.reload() }
             }
+            ChannelWorkDelegations(store: store, instruction: $instruction)
+            scheduleList
             createTask
-            WorkspaceGroup("近期群组协作任务（\(tasks.count)）") {
-                if tasks.isEmpty { WorkspaceEmpty("checklist", "暂无协作任务记录") }
-                ForEach(tasks.prefix(15), id: \.agentID) { task in
-                    let id = task["ownerBotId"].string
-                    let name = bots.first { $0.channelWorkBotID == id }?.agentName
-                    if task.agentID != tasks.first?.agentID { Divider() }
-                    HStack {
-                        Text(name ?? id ?? "未分配").fontWeight(.medium)
-                        Spacer()
-                        let state = task["state"].string ?? ""
-                        Text(["completed": "已完成", "running": "进行中", "cancelled": "已取消", "failed": "失败", "queued": "排队中"][state] ?? state)
-                            .font(.caption).foregroundStyle(SidebarPalette.soft)
-                    }
-                    Text(String((task["instruction"].string ?? "").prefix(120)))
-                        .foregroundStyle(SidebarPalette.soft).textSelection(.enabled)
-                }
-            }
+            recentTasks
         }
         .buttonBorderShape(.capsule)
-        .preference(key: SettingsDirty.self, value: draft != ChannelDailyDraft())
+        .preference(key: SettingsDirty.self, value: draft != ChannelDailyDraft() || !instruction.isEmpty)
         .alert("立即运行「\(run?["title"].string ?? "")」？", isPresented: Binding(
             get: { run != nil }, set: { if !$0 { run = nil } }
         ), presenting: run) { task in
@@ -222,6 +200,78 @@ struct ChannelTasksPage: View {
                 }
             }
         } message: { _ in Text("本次执行会将任务发送到群组，不改变原定计划。") }
+    }
+
+    private var scheduleList: some View {
+            WorkspaceGroup("群组定时任务（\(scheduled.count)）") {
+                if scheduled.isEmpty { WorkspaceEmpty("clock", "暂无定时任务") }
+                ForEach(scheduled, id: \.agentID) { task in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(task["title"].string ?? "").fontWeight(.medium)
+                            Text(scheduleSummary(task)).font(.caption).foregroundStyle(SidebarPalette.soft)
+                            if let prompt = task["prompt"].string, !prompt.isEmpty {
+                                DisclosureGroup("执行指令") { Text(prompt).textSelection(.enabled) }.font(.callout)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if ChannelDailyDraft.canRun(task, userID: store.user?.id) {
+                            Button("立即运行") { run = task }.fixedSize()
+                        } else {
+                            Text("仅创建者可运行").font(.caption).foregroundStyle(SidebarPalette.soft)
+                        }
+                    }
+                }
+            }
+    }
+
+    private var recentTasks: some View {
+            WorkspaceGroup("近期群组协作任务（\(tasks.count)）") {
+                if tasks.isEmpty { WorkspaceEmpty("checklist", "暂无协作任务记录") }
+                ForEach(tasks, id: \.agentID) { task in
+                    let id = task["ownerBotId"].string
+                    let name = bots.first { $0.channelWorkBotID == id }?.agentName
+                    if task.agentID != tasks.first?.agentID { Divider() }
+                    HStack {
+                        Text(name ?? id ?? "未分配").fontWeight(.medium)
+                        Spacer()
+                        let state = task["state"].string ?? ""
+                        Text(["completed": "已完成", "running": "进行中", "cancelled": "已取消", "failed": "失败", "queued": "排队中", "waiting": "等待协作"][state] ?? state)
+                            .font(.caption).foregroundStyle(SidebarPalette.soft)
+                    }
+                    DisclosureGroup {
+                        Text(task["instruction"].string ?? "").textSelection(.enabled)
+                        if let result = task["resultText"].string, !result.isEmpty { Text(result).textSelection(.enabled) }
+                        if let error = task["error"].string, !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                        Text(task["updatedAt"].personalDate).font(.caption).foregroundStyle(.secondary)
+                        if let source = taskSource(task) { ChannelWorkTopic(store: store, source: source) }
+                    } label: {
+                        Text(task["instruction"].string ?? "").lineLimit(2).foregroundStyle(SidebarPalette.soft)
+                    }
+                }
+            }
+    }
+
+    private func taskSource(_ task: SettingValue) -> SettingValue? {
+        if let run = store.detail["delegations"].array.first(where: { $0["taskId"].string == task.agentID }) { return run }
+        if let schedule = store.fleet.channelScheduleById["\(store.server)::ch::\(store.id)"] {
+            if let item = schedule.first(where: { $0.taskId == task.agentID }) {
+                return .object(["topicId": item.topicId.map(SettingValue.string) ?? .null])
+            }
+        } else if let item = store.detail["schedule"].array.first(where: { $0["taskId"].string == task.agentID }) { return item }
+        return store.detail["messages"].array.first { $0["taskId"].string == task.agentID || $0.agentID == task["requestMsgId"].string }
+    }
+
+    private func scheduleSummary(_ task: SettingValue) -> String {
+        var parts = [task["enabled"].bool == true ? "已启用" : "已暂停"]
+        if let time = task["schedule"]["time"].string, task["schedule"]["kind"].string == "daily" { parts.append("每天 " + time) }
+        if let id = task["channelBotId"].string {
+            parts.append(bots.first(where: { $0.channelWorkBotID == id })?.agentName ?? "执行 Bot 已移出")
+        }
+        if task["enabled"].bool == true, let next = task["nextRunAt"].double, next > 0 {
+            parts.append("下次（本机）" + task["nextRunAt"].personalDate)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var createTask: some View {
@@ -235,10 +285,18 @@ struct ChannelTasksPage: View {
             }
             WorkspaceSelect("执行 Bot", selection: $draft.botID,
                             options: [("", "默认由群组负责人执行")] + bots.map { ($0.channelWorkBotID, $0.agentName) })
+            if !draft.botID.isEmpty && !bots.contains(where: { $0.channelWorkBotID == draft.botID }) {
+                Text("原执行 Bot 已移出，请重新选择。").foregroundStyle(.red)
+            }
+            if draft != ChannelDailyDraft() { Button("取消创建") { draft = ChannelDailyDraft() } }
             Button("创建群组定时任务") {
                 guard let fields = draft.payload(bots: bots) else { return }
-                store.perform("已创建群组定时任务") { api in
+                store.perform("", reload: false) { api in
                     try await api.settings(store.path + ["tasks"], method: "POST", body: fields)
+                    guard try store.api === api else { return }
+                    draft = ChannelDailyDraft()
+                    store.notice = "已创建群组定时任务"
+                    try await store.refreshDetail(api)
                 }
             }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(draft.payload(bots: bots) == nil)
         }

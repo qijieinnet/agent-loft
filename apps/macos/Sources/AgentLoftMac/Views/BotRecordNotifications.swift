@@ -8,6 +8,7 @@ struct BotNotificationsPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            Button("刷新绑定与记忆", systemImage: "arrow.clockwise") { store.reload() }
             BotRecordDelivery(store: store, openSettings: openSettings)
             BotRecordConnections(store: store, openSettings: openSettings)
             BotRecordMemory(store: store)
@@ -27,6 +28,15 @@ struct BotNotificationsPage: View {
 }
 
 extension PersonalDeliveryDraft {
+    // Unlinking a channel disables its checkbox, not the stored preference. Rebinding re-enables it.
+    static func botRecord(_ bot: SettingValue, options: SettingValue) -> Self {
+        var draft = Self(bot, isBot: true, options: options)
+        let policy = bot["notifyPolicy"]
+        if policy["channels"] != .null { draft.channels = policy["channels"].array }
+        draft.feishuBot = policy["feishuBot"].string ?? ""
+        return draft
+    }
+
     // This page lets members choose a Feishu bot independently of the delivery checkbox.
     var botRecordPatch: AgentFields {
         let fields = patch(isBot: true)
@@ -46,8 +56,8 @@ private struct BotRecordDelivery: View {
         let options = store.detail["pushOptions"]
         let feishu = options["feishu"].array
         let weixin = options["weixin"].bool == true
-        let initial = PersonalDeliveryDraft(store.entity, isBot: true, options: options)
-        let draft = Binding(get: { edited ?? initial }, set: { edited = $0 })
+        let initial = PersonalDeliveryDraft.botRecord(store.entity, options: options)
+        let draft = Binding(get: { edited ?? initial }, set: { edited = $0.botRecordPatch == initial.botRecordPatch ? nil : $0 })
         let dirty = edited.map { $0.botRecordPatch != initial.botRecordPatch } ?? false
         WorkspaceGroup("我的通知与安静时段") {
             if store.entity["isShared"].bool == true {
@@ -58,15 +68,18 @@ private struct BotRecordDelivery: View {
                 channel("飞书", "feishu", draft).disabled(feishu.isEmpty)
                 channel("微信", "weixin", draft).disabled(!weixin)
             }
-            if feishu.count > 1 {
+            let selected = draft.wrappedValue.feishuBot
+            let missing = !selected.isEmpty && !feishu.contains { $0.agentID == selected }
+            if feishu.count > 1 || !selected.isEmpty {
+                let extra = missing ? [(selected, "\(selected)（暂不可用）")] : []
                 WorkspaceSelect("飞书机器人", selection: draft.feishuBot,
-                                options: [("", "自动（第一个在线）")] + feishu.map { ($0.agentID, $0.agentName) })
+                                options: [("", "自动（第一个在线）")] + extra + feishu.map { ($0.agentID, $0.agentName) })
             }
             WorkspaceToggle("开启安静时段", isOn: draft.quiet, detail: "此时段内仅提醒紧急事件。")
             if draft.wrappedValue.quiet {
                 HStack(spacing: 16) {
-                    time("开始", draft.start)
-                    time("结束", draft.end)
+                    WorkspaceClock(label: "开始", value: draft.start)
+                    WorkspaceClock(label: "结束", value: draft.end)
                 }
             }
             WorkspaceToggle("渠道失败自动降级", isOn: draft.fallback, detail: "例如微信 24 小时过期后改推 Web 或飞书。")
@@ -79,16 +92,10 @@ private struct BotRecordDelivery: View {
             }
             WorkspaceSave(dirty: dirty) {
                 let body = draft.wrappedValue.botRecordPatch
-                store.perform("通知偏好已保存", reload: false) { api in
+                store.performBotChange("通知偏好已保存") { api in
                     try await api.settings(store.path, method: "PATCH", body: body)
-                    try await store.refreshDetail(api)
                     edited = nil
                 }
-            }
-        }
-        .onChange(of: options) { _, next in
-            if let edited {
-                self.edited = PersonalDeliveryDraft(.object(edited.botRecordPatch), isBot: true, options: next)
             }
         }
     }
@@ -103,23 +110,6 @@ private struct BotRecordDelivery: View {
         }))
     }
 
-    // Quiet hours are wall-clock values, not instants in the Mac's time zone.
-    private func time(_ title: String, _ value: Binding<String>) -> some View {
-        func component(_ index: Int) -> Binding<Int> {
-            Binding(get: {
-                let pair = value.wrappedValue.split(separator: ":")
-                return pair.indices.contains(index) ? Int(pair[index]) ?? 0 : 0
-            }, set: { number in
-                let hh = Int(value.wrappedValue.prefix(2)) ?? 0
-                let mm = Int(value.wrappedValue.suffix(2)) ?? 0
-                value.wrappedValue = String(format: "%02d:%02d", index == 0 ? number : hh, index == 1 ? number : mm)
-            })
-        }
-        return VStack(alignment: .leading, spacing: 7) {
-            WorkspaceCaption(title: title)
-            WorkspaceTime(label: title, hour: component(0), minute: component(1))
-        }
-    }
 }
 
 struct BotRecordWeixin {
@@ -194,9 +184,8 @@ private struct BotRecordConnections: View {
 
     private func change(_ wx: BotRecordWeixin) {
         guard let body = wx.body else { return }
-        store.perform(wx.bound ? "已解除微信绑定" : "已绑定到微信 ClawBot", reload: false) { api in
+        store.performBotChange(wx.bound ? "已解除微信绑定" : "已绑定到微信 ClawBot") { api in
             try await api.settings(["account", "weixin"], method: "PATCH", body: body)
-            try await store.refreshDetail(api)
         }
     }
 }
@@ -205,6 +194,8 @@ private struct BotRecordMemory: View {
     let store: WorkspaceSettingsStore
     @ViewState private var text = ""
     @ViewState private var deleting: String? = nil
+    @ViewState private var editing: SettingValue? = nil
+    @ViewState private var revision = ""
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool { !trimmed.isEmpty && text.utf16.count <= 200 }
@@ -222,21 +213,39 @@ private struct BotRecordMemory: View {
             LazyVStack(alignment: .leading, spacing: 10) {
                 ForEach(rows, id: \.personalID) { item in
                     Divider()
-                    HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: item["text"].string ?? "").textSelection(.enabled)
-                        Spacer(minLength: 4)
-                        Button("删除", role: .destructive) { deleting = item.personalID }.fixedSize()
+                        HStack {
+                            Button("编辑") { editing = item; revision = item["text"].string ?? "" }
+                            Button("删除", role: .destructive) { deleting = item.personalID }
+                        }.controlSize(.small).disabled(editing != nil)
                     }
                 }
             }
         }
-        .preference(key: SettingsDirty.self, value: !trimmed.isEmpty)
+        .preference(key: SettingsDirty.self, value: !trimmed.isEmpty || editing != nil)
+        .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            if let item = editing {
+                VStack(alignment: .leading, spacing: 14) {
+                    WorkspaceField("编辑 Bot 专属记忆", text: $revision, lines: 4, limit: 500)
+                    if let error = store.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                    let updated = revision.trimmingCharacters(in: .whitespacesAndNewlines)
+                    WorkspaceSheetActions(cancel: { editing = nil; store.error = nil }, busy: store.busy) {
+                        Button("保存") {
+                            store.performBotChange("已更新记忆") { api in
+                                try await api.settings(store.path + ["memories", item.personalID], method: "PATCH", body: ["text": .string(updated)])
+                                editing = nil
+                            }
+                        }.keyboardShortcut(.defaultAction).disabled(updated.isEmpty || updated == item["text"].string)
+                    }
+                }.padding(20).frame(width: 420).workspaceForm().disabled(store.busy).interactiveDismissDisabled()
+            }
+        }
         .confirmationDialog("删除这条 Bot 专属记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible, presenting: deleting) { id in
             Button("删除", role: .destructive) {
-                store.perform("已删除记忆", reload: false) { api in
+                store.performBotChange("已删除记忆") { api in
                     try await api.settings(store.path + ["memories", id], method: "DELETE")
-                    try await store.refreshDetail(api)
                 }
             }
         } message: { _ in Text("该记忆将移入你的回收站。") }
@@ -245,10 +254,9 @@ private struct BotRecordMemory: View {
     private func add() {
         guard !store.busy, valid else { return }
         let content = trimmed
-        store.perform("已记住", reload: false) { api in
+        store.performBotChange("已记住") { api in
             try await api.settings(store.path + ["memories"], method: "POST", body: ["text": .string(content)])
             text = ""
-            try await store.refreshDetail(api)
         }
     }
 }

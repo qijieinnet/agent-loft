@@ -403,6 +403,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public var busy: Bool?
     public let pending: Int?
     public let openRequestCount: Int?
+    public let isPrimary: Bool?
     public let isShared: Bool?
     public let unavailable: String?
     public var threads: [BotThreadSummary]?
@@ -1062,6 +1063,8 @@ public struct DirectoryResponse: Codable, Sendable {
 }
 
 public struct BootstrapResponse: Codable, Sendable {
+    public let quotaEnabled: Bool?
+    public let quotaRefreshMin: Int?
     public let experts: [BotExpertBadge]?
     public let expertOrder: [String]?
     public let workspaceRoot: String?

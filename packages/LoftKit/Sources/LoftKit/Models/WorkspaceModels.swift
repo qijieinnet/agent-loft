@@ -410,6 +410,12 @@ public struct SystemDiskMetricsDTO: Codable, Sendable {
     public let percent: Double
 }
 
+public struct SystemMetricsPointDTO: Codable, Sendable {
+    public let at: Int64
+    public let cpuPercent: Double
+    public let memPercent: Double
+}
+
 public struct SystemMetricsDTO: Codable, Sendable {
     public let at: Int64
     public let hostname: String
@@ -419,6 +425,7 @@ public struct SystemMetricsDTO: Codable, Sendable {
     public let memory: SystemMemoryMetricsDTO
     public let process: SystemProcessMetricsDTO
     public let disk: SystemDiskMetricsDTO?
+    public let history: [SystemMetricsPointDTO]?
 }
 
 // MARK: - Library & Albums (/api/library)

@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private struct ExpertSheet: Identifiable {
-    enum Mode { case create, edit, copy, inspect, tools, defaults, configuration }
+    enum Mode { case create, edit, copy, inspect, tools }
     let id = UUID()
     let mode: Mode
     var entry: SettingValue = .null
@@ -19,8 +19,8 @@ struct AgentExpertList: View {
     @ViewState private var loading = false
     @ViewState private var failure = ""
     @ViewState private var revision = 0
-    @ViewState private var sheetDirty = false
-    @ViewState private var discard = false
+    @Environment(\.openSettingsPage) private var openPage
+    @ViewState private var saving = false
 
     private var inactive: [AgentDescriptor] {
         guard context.admin else { return [] }
@@ -49,34 +49,19 @@ struct AgentExpertList: View {
                                 Text(AgentSettingsContext.label(agent.id))
                                 Text(agent.enabled ? "已绑定" : "未启用").foregroundStyle(.secondary)
                                 Spacer()
-                                Button("实例配置") { sheet = .init(mode: .configuration, entry: .object(["id": .string(agent.id)])) }
+                                Button("实例配置") { openPage("engines/" + agent.id) }
+                                Button("斜杠命令") { openPage("commands/" + agent.id) }
                             }
                         }
                     }
                 }
             }
         }
-        .disabled(loading)
+        .disabled(loading || saving)
+        .settingsSaving(saving)
         .task(id: revision) { await load() }
         .sheet(item: $sheet) { item in
-            switch item.mode {
-            case .defaults, .configuration:
-                VStack(spacing: 0) {
-                    Text(AgentSettingsContext.label(item.entry.agentID)).font(.headline).padding()
-                    if item.mode == .defaults { AgentPersonalDefaults(context: context, engine: item.entry.agentID, dirty: $sheetDirty) }
-                    else { AgentEngineConfiguration(context: context, engine: item.entry.agentID, dirty: $sheetDirty) }
-                    Divider()
-                    Button("完成") {
-                        if sheetDirty { discard = true } else { sheet = nil; revision += 1 }
-                    }.keyboardShortcut(.cancelAction).padding()
-                }.frame(width: 590, height: 540)
-                .interactiveDismissDisabled(sheetDirty)
-                .confirmationDialog("放弃未保存的修改？", isPresented: $discard, titleVisibility: .visible) {
-                    Button("放弃修改", role: .destructive) { sheetDirty = false; sheet = nil; revision += 1 }
-                }
-            default:
-                ExpertEditor(context: context, data: data, sheet: item) { sheet = nil; revision += 1; context.refresh() }
-            }
+            ExpertEditor(context: context, data: data, sheet: item) { sheet = nil; revision += 1; context.refresh() }
         }
         .confirmationDialog("删除专家「\(deleting?.agentName ?? "")」？", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
@@ -88,7 +73,6 @@ struct AgentExpertList: View {
     private func row(_ entry: SettingValue) -> some View {
         let builtin = entry["engine"].string == entry.agentID
         let editable = entry["editable"].bool != false
-        let index = entries.firstIndex { $0.agentID == entry.agentID } ?? 0
         let mode: ExpertSheet.Mode = editable ? .edit : .inspect
         return HStack(spacing: 10) {
             Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
@@ -105,7 +89,7 @@ struct AgentExpertList: View {
                 }
             }
             Spacer()
-            if builtin { Button("设置") { sheet = .init(mode: .defaults, entry: entry) } }
+            if builtin { Button("设置") { openPage("defaults/" + entry.agentID) } }
             else {
                 if entry["shared"].bool == true { Button("我的工具") { sheet = .init(mode: .tools, entry: entry) } }
                 Button(editable ? "编辑" : "查看") { sheet = .init(mode: mode, entry: entry) }
@@ -116,10 +100,11 @@ struct AgentExpertList: View {
                     if editable { Button("删除…", role: .destructive) { deleting = entry } }
                     Divider()
                 } else if context.admin {
-                    Button("实例配置…") { sheet = .init(mode: .configuration, entry: entry) }
+                    Button("实例配置…") { openPage("engines/" + entry.agentID) }
+                    Button("斜杠命令…") { openPage("commands/" + entry.agentID) }
                 }
-                Button("上移") { move(IndexSet(integer: index), index - 1) }.disabled(index == 0)
-                Button("下移") { move(IndexSet(integer: index), index + 2) }.disabled(index + 1 >= entries.count)
+                Button("上移") { move(entry, down: false) }.disabled(entries.first?.agentID == entry.agentID)
+                Button("下移") { move(entry, down: true) }.disabled(entries.last?.agentID == entry.agentID)
             } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
         }.padding(.vertical, 5)
     }
@@ -130,6 +115,10 @@ struct AgentExpertList: View {
         if let model = item["model"].string, !model.isEmpty { parts.append(model) }
         for (key, unit) in [("skills", "技能"), ("mcp", "MCP"), ("subagents", "子智能体")] where !item[key].array.isEmpty {
             parts.append("\(item[key].array.count) 个\(unit)")
+        }
+        if item["engine"] == .string("codex") {
+            let tools = item["codexTools"].agentStrings
+            parts += ExpertEditor.codexTools.compactMap { tools.contains($0.0) ? $0.1 : nil }
         }
         if item["memory"].bool == false { parts.append("不带记忆") }
         return parts.joined(separator: " · ")
@@ -145,30 +134,40 @@ struct AgentExpertList: View {
         } catch { failure = error.localizedDescription }
     }
 
+    private func move(_ entry: SettingValue, down: Bool) {
+        guard let index = entries.firstIndex(where: { $0.agentID == entry.agentID }) else { return }
+        move(IndexSet(integer: index), index + (down ? 2 : -1))
+    }
+
     private func move(_ from: IndexSet, _ to: Int) {
-        guard !loading else { return }
+        guard !loading, !saving else { return }
         let before = entries
         entries.move(fromOffsets: from, toOffset: to)
         guard entries != before else { return }
         let ids = entries.map(\.agentID)
         let visible = Set(ids)
         let order = ids + data["expertOrder"].agentStrings.filter { !visible.contains($0) }
-        loading = true; failure = ""
+        saving = true; failure = ""
         Task {
-            defer { loading = false }
+            defer { saving = false }
             do {
-                _ = try await context.api.settings(["experts", "order"], method: "PUT", body: ["order": .agentList(order)])
+                let result = try await context.api.settings(["experts", "order"], method: "PUT", body: ["order": .agentList(order)])
+                var updated = data.object
+                updated["expertOrder"] = result["order"]
+                data = .object(updated)
                 context.refresh()
             } catch { entries = before; failure = error.localizedDescription }
         }
     }
 
     private func remove(_ id: String) async {
-        loading = true
+        saving = true
+        defer { saving = false }
         do {
             _ = try await context.api.settings(["experts", id], method: "DELETE")
+            entries.removeAll { $0.agentID == id }
             context.refresh(); await load()
-        } catch { loading = false; failure = error.localizedDescription }
+        } catch { failure = error.localizedDescription }
     }
 }
 
@@ -218,7 +217,10 @@ private struct ExpertEditor: View {
     private var toolsOnly: Bool { sheet.mode == .tools }
     private var inspect: Bool { sheet.mode == .inspect }
     private var engines: [String] { data["engines"].agentStrings }
-    private static let codexTools = [("image_generation", "生图"), ("multi_agent", "子智能体"), ("browser", "操作浏览器"), ("computer_use", "操作桌面"), ("apps", "插件和应用")]
+    static let codexTools = [("image_generation", "生图"), ("multi_agent", "子智能体"), ("browser", "操作浏览器"), ("computer_use", "操作桌面"), ("apps", "插件和应用")]
+    @ViewState private var loadingModels = false
+    @ViewState private var modelRetry = 0
+    @ViewState private var unsharing = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -235,16 +237,21 @@ private struct ExpertEditor: View {
             if inspect {
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).padding()
             } else {
-                AgentSheetBar(action: creating ? "创建" : "保存", disabled: engine.isEmpty, busy: busy, failure: failure) {
-                    Task { await save() }
+                AgentSheetBar(action: creating ? "创建" : "保存", disabled: engine.isEmpty, busy: busy, failure: failure, dirty: fields != original) {
+                    if !creating && !toolsOnly && source["shared"].bool == true && fields["shared"] == .bool(false) { unsharing = true }
+                    else { Task { await save() } }
                 }
             }
         }
         .frame(width: 580, height: 560)
         .onAppear { if fields.isEmpty { initialize() } }
-        .task(id: engine) {
+        .confirmationDialog("取消共享后，其他账号的旧对话将无法继续调用此专家。", isPresented: $unsharing, titleVisibility: .visible) {
+            Button("取消共享并保存", role: .destructive) { Task { await save() } }
+        }
+        .task(id: "\(engine):\(modelRetry)") {
             guard !engine.isEmpty, !toolsOnly, !inspect else { return }
-            modelFailure = ""; models = []
+            loadingModels = true; modelFailure = ""; models = []
+            defer { if !Task.isCancelled { loadingModels = false } }
             do {
                 let list = try await context.api.fetchAgentModels(agent: engine)
                 if !Task.isCancelled { models = list }
@@ -299,8 +306,13 @@ private struct ExpertEditor: View {
                     ForEach(engines, id: \.self) { Text(AgentSettingsContext.label($0)).tag($0) }
                 }
             } else { LabeledContent("引擎", value: AgentSettingsContext.label(engine)) }
-            AgentModelPicker(models: models, model: $fields.agentText("model"), effort: $fields.agentText("effort"), expert: true)
-            if !modelFailure.isEmpty { Text(modelFailure).foregroundStyle(.secondary) }
+            if loadingModels { ProgressView("正在读取模型…").controlSize(.small) }
+            else {
+                AgentModelPicker(models: models, model: $fields.agentText("model"), effort: $fields.agentText("effort"), expert: true)
+                if !modelFailure.isEmpty {
+                    HStack { Text(modelFailure).foregroundStyle(.secondary); Button("重试") { modelRetry += 1 } }
+                }
+            }
             Text("提示词").font(.callout)
             TextEditor(text: $fields.agentText("prompt")).frame(minHeight: 120)
             if engine == "claude" || engine == "pi" {
@@ -323,6 +335,9 @@ private struct ExpertEditor: View {
                 Text("只读").tag("read")
                 Text("读写").tag("edit")
                 Text("读写并跑命令").tag("exec")
+            }
+            if fields["access"] == .string("exec") {
+                Text("执行命令可能修改任意文件；需要授权时会弹卡确认。").font(.caption).foregroundStyle(.secondary)
             }
             if fields["access"] != .string("web") {
                 HStack {
@@ -349,7 +364,11 @@ private struct ExpertEditor: View {
                 let others = data["experts"].array.filter { $0["engine"] == .string("claude") && $0["editable"].bool != false && (creating || $0.agentID != source.agentID) }
                 if others.isEmpty { Text("没有其他可用的 Claude 专家。").foregroundStyle(.secondary) }
                 ForEach(others, id: \.agentID) { item in
-                    Toggle(item.agentName, isOn: $fields.agentContains("subagents", item.agentID)).help(item["description"].string ?? "")
+                    let selected = fields["subagents"]?.agentStrings.contains(item.agentID) == true
+                    let reason = subagentRestriction(item)
+                    Toggle(item.agentName, isOn: $fields.agentContains("subagents", item.agentID))
+                        .disabled(!selected && reason != nil).help(item["description"].string ?? "")
+                    if let reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }
@@ -358,6 +377,14 @@ private struct ExpertEditor: View {
             Text("快捷提问 · 每行一条，支持「标题｜提示词」，用 ___ 留空待填").foregroundStyle(.secondary)
             TextEditor(text: $fields.agentText("quick")).frame(minHeight: 78)
         }
+    }
+
+    private func subagentRestriction(_ item: SettingValue) -> String? {
+        if fields["shared"] == .bool(true) && item["shared"].bool != true { return "共享专家只能选择已共享的子智能体。" }
+        let levels = data["access"].array.map(\.agentID)
+        if let child = levels.firstIndex(of: item["access"].string ?? ""),
+           let parent = levels.firstIndex(of: fields["access"]?.string ?? "web"), child > parent { return "文件权限超过主专家。" }
+        return nil
     }
 
     private func initialize() {
@@ -392,20 +419,13 @@ private struct ExpertEditor: View {
                 body["memoAccess"] = fields["memoAccess"]
                 _ = try await context.api.settings(["experts", source.agentID, "tools"], method: "PUT", body: body)
             } else {
+                if let problem = AgentExpertPolicy.validation(fields, limits: data["limits"]) { failure = problem; return }
                 let allowed: Set<String> = ["name", "description", "avatar", "engine", "model", "effort", "shared", "prompt", "basePrompt", "access", "cwd", "webSearch", "webFetch", "skills", "mcp", "memory", "memoAccess", "welcome", "quickPrompts", "subagents", "codexTools"]
                 var body = fields.filter { allowed.contains($0.key) && (creating || original[$0.key] != $0.value) }
                 if engine != "claude" { body.removeValue(forKey: "subagents") }
                 if engine != "codex" { body.removeValue(forKey: "codexTools") }
                 if fields["quick"] != original["quick"] {
-                    let lines = fields["quick"]?.string?.components(separatedBy: .newlines) ?? []
-                    body["quickPrompts"] = .array(lines.compactMap { line in
-                        let value = line.trimmingCharacters(in: .whitespaces)
-                        guard !value.isEmpty else { return nil }
-                        if let split = value.firstIndex(of: "｜") ?? value.firstIndex(of: "|"), split != value.startIndex {
-                            return .object(["title": .string(String(value[..<split])), "prompt": .string(String(value[value.index(after: split)...]))])
-                        }
-                        return .object(["prompt": .string(value)])
-                    })
+                    body["quickPrompts"] = .array(AgentExpertPolicy.quickPrompts(fields["quick"]?.string ?? ""))
                 }
                 if sheet.mode == .copy && body["avatar"] == nil && source["avatar"].string?.isEmpty == false {
                     let bytes = try await ExpertAvatar.fetch(source, api: context.api)
@@ -416,6 +436,33 @@ private struct ExpertEditor: View {
             }
             done()
         } catch { failure = error.localizedDescription }
+    }
+}
+
+enum AgentExpertPolicy {
+    static func quickPrompts(_ text: String) -> [SettingValue] {
+        text.components(separatedBy: .newlines).compactMap { line in
+            let value = line.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { return nil }
+            if let split = value.firstIndex(of: "｜") ?? value.firstIndex(of: "|"), split != value.startIndex {
+                return .object(["title": .string(value[..<split].trimmingCharacters(in: .whitespaces)),
+                                "prompt": .string(value[value.index(after: split)...].trimmingCharacters(in: .whitespaces))])
+            }
+            return .object(["prompt": .string(value)])
+        }
+    }
+
+    static func validation(_ fields: AgentFields, limits: SettingValue) -> String? {
+        if (fields["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "给专家起个名字。" }
+        for (key, label) in [("name", "名称"), ("description", "说明"), ("welcome", "欢迎语"), ("prompt", "提示词")] {
+            if let max = limits[key].int, let text = fields[key]?.string, text.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count > max {
+                return "\(label)最多 \(max) 个字。"
+            }
+        }
+        let quick = quickPrompts(fields["quick"]?.string ?? "")
+        if let max = limits["quickPrompts"].int, quick.count > max { return "快捷提问最多 \(max) 个。" }
+        if quick.contains(where: { $0["prompt"].string == "" }) { return "快捷提问的提示词不能为空。" }
+        return nil
     }
 }
 

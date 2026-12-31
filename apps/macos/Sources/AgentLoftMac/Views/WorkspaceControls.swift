@@ -63,9 +63,11 @@ struct WorkspaceField: View {
     let placeholder: String
     let lines: Int
     let limit: Int
+    let autofocus: Bool
     @FocusState private var focused: Bool
-    init(_ title: String, text: Binding<String>, placeholder: String = "", lines: Int = 1, limit: Int = 0) {
+    init(_ title: String, text: Binding<String>, placeholder: String = "", lines: Int = 1, limit: Int = 0, autofocus: Bool = false) {
         self.title = title; _text = text; self.placeholder = placeholder; self.lines = lines; self.limit = limit
+        self.autofocus = autofocus
     }
 
     var body: some View {
@@ -77,6 +79,7 @@ struct WorkspaceField: View {
                 .padding(.vertical, lines > 1 ? 10 : 0)
                 .frame(minHeight: lines > 1 ? CGFloat(lines) * 21 + 20 : 40, alignment: lines > 1 ? .topLeading : .leading)
                 .workspaceInput(focused: focused).onTapGesture { focused = true }
+                .onAppear { if autofocus { focused = true } }
                 .onChange(of: text) { _, value in
                     if limit > 0 && value.utf16.count > limit {
                         var size = 0
@@ -152,6 +155,7 @@ struct WorkspaceRows: View {
     let title: String
     let store: WorkspaceSettingsStore
     let links: [WorkspaceLink]
+    @FocusState private var focused: WorkspacePage?
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             if !title.isEmpty { WorkspaceCaption(title: title) }
@@ -160,8 +164,10 @@ struct WorkspaceRows: View {
                     if link.id != links.first?.id { Divider().padding(.leading, 48) }
                     WorkspaceRow(link.page.title(bot: store.isBot), link.glyph, summary: link.summary) {
                         store.go(link.page)
-                    }.id(link.id)
+                    }.id(link.id).focused($focused, equals: link.id)
                 }
+            }.onAppear {
+                if let previous = store.returnTo, links.contains(where: { $0.id == previous }) { focused = previous }
             }.clipShape(RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
         }

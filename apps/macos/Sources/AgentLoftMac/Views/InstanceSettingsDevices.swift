@@ -27,6 +27,12 @@ struct InstanceDevices: View {
     @ViewState private var deviceError: String? = nil
     @ViewState private var userError: String? = nil
     @ViewState private var loadedUsers = false
+    @Environment(\.openSettingsPage) private var openPage
+    private var dirty: Bool {
+        paths.contains { key, path in
+            path.trimmingCharacters(in: .whitespacesAndNewlines) != (tools[key]?["customPath"].string ?? "")
+        }
+    }
     private var polling: Bool { tools.values.contains { $0["busy"].bool == true } }
 
     var body: some View {
@@ -38,9 +44,13 @@ struct InstanceDevices: View {
                 ProgressView("正在检测设备工具…").controlSize(.small)
             }
             ForEach(InstanceDevice.allCases, id: \.rawValue) { tool in
-                if let status = tools[tool.rawValue] { card(tool, status) }
+                if let status = tools[tool.rawValue] { card(tool, status).settingsSection(tool.rawValue) }
             }
             Section("成员使用权限") {
+                HStack {
+                    Button("远程桌面") { openPage("remote") }
+                    Button("成员管理") { openPage("users") }
+                }.buttonStyle(.link)
                 if let userError {
                     Text(userError).foregroundStyle(.red)
                     Button("重新加载成员") { Task { await loadUsers() } }
@@ -56,21 +66,22 @@ struct InstanceDevices: View {
                             ForEach(InstanceDevice.allCases, id: \.rawValue) { tool in
                                 Toggle(tool.label, isOn: Binding(get: { user[tool.permission].bool == true }, set: {
                                     changeAccess(tool, user: user, enabled: $0)
-                                }))
+                                })).accessibilityLabel("\(user["name"].string ?? "") · \(tool.label)")
                             }
                         }.disabled(user["disabled"].bool == true)
                     }
                 }
-            }
+            }.settingsSection("members")
         }
         .formStyle(.grouped)
+        .preference(key: SettingsDirty.self, value: dirty)
         .toggleStyle(.switch)
         .task { await loadStatus(refresh: false) }
         .task { await loadUsers() }
         .task(id: polling && !scope.actions.busy && deviceError == nil) {
             while polling && !scope.actions.busy && deviceError == nil && !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
-                await loadStatus(refresh: false)
+                await loadStatus(refresh: false, fromPoll: true)
             }
         }
     }
@@ -93,6 +104,8 @@ struct InstanceDevices: View {
                     else { install(tool) }
                 })).labelsHidden().disabled(!installed && unsupported)
             }
+            Text(tool == .browser ? "全引擎可用 · 支持无头模式 · 按用户隔离" : "通过 MCP 调用 · 同时仅允许一个任务操作 · 需图形桌面")
+                .font(.caption).foregroundStyle(.secondary)
             diagnostics(status)
             Toggle("调用前弹授权卡", isOn: Binding(get: { status["ask"].bool != false }, set: { on in
                 patch(tool, "ask", .bool(on), confirm: on ? nil : "允许无需确认调用\(tool.label)？")
@@ -110,9 +123,12 @@ struct InstanceDevices: View {
                 let old = status["customPath"].string ?? ""
                 let path = (paths[key] ?? old).trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack {
-                    TextField("路径", text: Binding(get: { paths[key] ?? old }, set: { paths[key] = $0 }), prompt: Text("留空使用托管安装"))
+                    TextField("路径", text: Binding(get: { paths[key] ?? old }, set: { paths[key] = $0 == old ? nil : $0 }), prompt: Text("留空使用托管安装"))
+                        .accessibilityLabel("\(tool.label)自定义路径")
                     Button("保存路径") { patch(tool, "path", .string(path), confirm: "更改 \(tool.package) 可执行文件？") }.disabled(path == old)
                 }
+                Text("填写服务端命令名或绝对路径（支持 ~/），留空自动查找。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if let binary = status["binaryPath"].string {
                     Text(binary).font(.caption.monospaced()).textSelection(.enabled)
                 }
@@ -140,8 +156,10 @@ struct InstanceDevices: View {
 
     private func install(_ tool: InstanceDevice) {
         let target = tool == .browser ? "将安装 agent-browser 与 Chromium 到实例隔离目录。" : "macOS 优先安装到 /Applications/CuaDriver.app，否则使用实例目录。"
-        scope.actions.run(confirm: "安装并开启\(tool.label)？", detail: target + tool.risk) {
-            tools[tool.rawValue] = try await scope.client.settings(["device-control", tool.rawValue, "install"], method: "POST", body: ["autoEnable": .bool(true)])
+        scope.actions.run(confirm: "安装并开启\(tool.label)？", detail: target + "安装成功后将清除原有自定义路径，检测通过后自动开启。" + tool.risk) {
+            let value = try await scope.client.settings(["device-control", tool.rawValue, "install"], method: "POST", body: ["autoEnable": .bool(true)])
+            tools[tool.rawValue] = value
+            if value["busy"].bool != true { completionNotice(tool, value) }
             deviceError = nil
         }
     }
@@ -150,13 +168,23 @@ struct InstanceDevices: View {
         let files = tool == .browser ? "agent-browser 与用户浏览器配置" : tool.package
         scope.actions.run("已卸载 \(tool.package)", confirm: "卸载\(tool.label)？", detail: "将关闭并删除托管安装的 \(files)。") {
             tools[tool.rawValue] = try await scope.client.settings(["device-control", tool.rawValue, "uninstall"], method: "POST")
-            paths[tool.rawValue] = nil
+            deviceError = nil
         }
     }
 
     private func patch(_ tool: InstanceDevice, _ key: String, _ value: SettingValue, confirm: String?) {
+        if key == "path", let path = value.string {
+            guard path.utf16.count <= 500, path.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !path.contains("/") && !path.contains("\\") || path.hasPrefix("/") || path.hasPrefix("~/") || path.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil else {
+                scope.actions.error = "请填写不超过 500 个字符的命令名或服务端绝对路径，也可留空自动查找"
+                return
+            }
+        }
         scope.actions.run("已保存", confirm: confirm, detail: tool.risk) {
-            _ = try await scope.save(["deviceControl": .object([tool.rawValue: .object([key: value])])])
+            let result = try await scope.save(["deviceControl": .object([tool.rawValue: .object([key: value])])])
+            var status = tools[tool.rawValue]?.object ?? [:]
+            status[key == "path" ? "customPath" : key] = result["deviceControl"][tool.rawValue][key]
+            tools[tool.rawValue] = .object(status)
             if key == "path" { paths[tool.rawValue] = nil }
             await loadStatus(refresh: true)
         }
@@ -170,24 +198,45 @@ struct InstanceDevices: View {
         }
     }
 
-    private func refresh() { scope.actions.run { await loadStatus(refresh: true) } }
+    private func refresh() { scope.actions.run(writing: false) { await loadStatus(refresh: true) } }
 
-    private func loadStatus(refresh: Bool) async {
-        do {
-            let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
-            let result = try await scope.client.settings(["device-control"], query: query)
-            guard !Task.isCancelled else { return }
-            tools = result.object
-            deviceError = nil
-        } catch { if !Task.isCancelled { deviceError = error.localizedDescription } }
+    private func completionNotice(_ tool: InstanceDevice, _ status: SettingValue) {
+        guard status["installed"].bool == true, status["error"] == .null else { return }
+        scope.actions.notice = status["enabled"].bool == true ? "已安装并开启\(tool.label)" : "已安装\(tool.label)，请按提示完成环境或权限检查后再开启"
+    }
+
+    private func loadStatus(refresh: Bool, fromPoll: Bool = false) async {
+        let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        var retries = 0
+        while !Task.isCancelled {
+            do {
+                let result = try await scope.client.settings(["device-control"], query: query)
+                guard !Task.isCancelled else { return }
+                for tool in InstanceDevice.allCases where tools[tool.rawValue]?["busy"].bool == true && result[tool.rawValue]["busy"].bool == false {
+                    completionNotice(tool, result[tool.rawValue])
+                }
+                tools = result.object
+                deviceError = nil
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard fromPoll, retries < 3, InstancePolling.transient(error) else {
+                    deviceError = (fromPoll ? "状态轮询暂时断开：" : "") + error.localizedDescription
+                    return
+                }
+                retries += 1
+                do { try await Task.sleep(for: .seconds(2 * retries)) } catch { return }
+            }
+        }
     }
 
     private func loadUsers() async {
         userError = nil
         do {
             let value = try await scope.client.settings(["users"])
+            guard !Task.isCancelled else { return }
             users = value["users"].array.filter { $0["role"].string != "admin" }
             loadedUsers = true
-        } catch { userError = error.localizedDescription }
+        } catch { if !Task.isCancelled { userError = error.localizedDescription } }
     }
 }

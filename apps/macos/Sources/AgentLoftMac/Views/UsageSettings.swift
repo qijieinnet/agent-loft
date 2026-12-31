@@ -8,63 +8,83 @@ struct UsageSettings: View {
     let page: String
     @ViewState private var period = Calendar.Component.month
     @ViewState private var date = Date()
-    @ViewState private var data: SettingValue = .null
-    @ViewState private var enabled = false
-    @ViewState private var minutes = 10
+    @ViewState private var summary: UsageReport? = nil
+    @ViewState private var baseline: QuotaPolicy? = nil
+    @ViewState private var enabled = true
+    @ViewState private var minutes = ""
     @ViewState private var busy = false
     @ViewState private var error: String? = nil
     @ViewState private var saved = false
     @ViewState private var retry = 0
 
-    private var calendar: Calendar { Calendar(identifier: .gregorian) }
-    private var interval: DateInterval { calendar.dateInterval(of: period, for: date)! }
+    private var interval: DateInterval { Calendar(identifier: .gregorian).dateInterval(of: period, for: date)! }
     private var title: String {
-        let format = Date.FormatStyle(locale: Locale(identifier: "zh_CN"), calendar: calendar).year()
+        let format = Date.FormatStyle(locale: Locale(identifier: "zh_CN"), calendar: Calendar(identifier: .gregorian)).year()
         return date.formatted(period == .day ? format.month().day() : period == .month ? format.month() : format)
+    }
+    private var draft: QuotaPolicy? {
+        guard let baseline else { return nil }
+        if !enabled { return QuotaPolicy(enabled: false, minutes: baseline.minutes) }
+        guard let value = Int(minutes), (0...1440).contains(value) else { return nil }
+        return QuotaPolicy(enabled: true, minutes: value)
     }
 
     var body: some View {
         Form {
-            if page == "usage" {
-                HStack {
-                    Picker("周期", selection: $period) {
-                        Text("日").tag(Calendar.Component.day)
-                        Text("月").tag(Calendar.Component.month)
-                        Text("年").tag(Calendar.Component.year)
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 148)
-                    Spacer()
-                    Button { shift(-1) } label: { Image(systemName: "chevron.left") }.accessibilityLabel("上一个周期")
-                    Text(title).monospacedDigit().frame(minWidth: 108)
-                    Button { shift(1) } label: { Image(systemName: "chevron.right") }.accessibilityLabel("下一个周期")
-                        .disabled(interval.end > Date())
-                    Button("当前") { date = Date() }.disabled(interval.end > Date())
-                }
-            }
+            if page == "usage" { periodPicker }
             if let error {
-                HStack { Text(error).foregroundStyle(.red); Spacer(); Button("重试") { retry += 1 } }
+                HStack {
+                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    Spacer()
+                    if baseline == nil { Button("重试") { retry += 1 }.disabled(busy) }
+                }
             }
             if busy { ProgressView().progressViewStyle(.linear) }
             if page == "quota" { picker }
-            else if page == "quota-query" && data != .null {
-                Section("订阅额度查询") {
-                    Toggle("查询额度", isOn: $enabled)
-                    if enabled {
-                        Stepper(value: $minutes, in: 0...1440) {
-                            TextField("自动刷新间隔（分钟）", value: $minutes, format: .number.grouping(.never))
-                        }
-                        if minutes == 0 { Text("已停用自动刷新").foregroundStyle(.secondary) }
-                    }
-                    HStack {
-                        if saved { Label("已保存", systemImage: "checkmark").foregroundStyle(.secondary) }
-                        Spacer()
-                        Button("保存额度设置") { Task { await save() } }.buttonStyle(.borderedProminent)
-                            .disabled(busy || !(0...1440).contains(minutes))
-                    }
-                }.onChange(of: enabled) { saved = false }.onChange(of: minutes) { saved = false }
-            } else if page == "usage", data != .null { UsageSummary(data: data, period: period, agents: fleet.agentsByServer[server] ?? []) }
-        }.formStyle(.grouped).task(id: "\(period)-\(interval.start)-\(retry)") { await load() }
-            .preference(key: SettingsDirty.self, value: page == "quota-query" && data != .null &&
-                (minutes != (data["quotaRefreshMin"].int ?? 10) || enabled != (data["quotaEnabled"].bool ?? true)))
+            else if page == "quota-query", baseline != nil { query }
+            else if let summary { UsageSummary(report: summary) }
+        }
+        .formStyle(.grouped)
+        .task(id: "\(page)-\(period)-\(interval.start)-\(retry)") { await load() }
+        .settingsSaving(busy && baseline != nil)
+        .preference(key: SettingsDirty.self, value: baseline != nil && draft != baseline)
+    }
+
+    private var periodPicker: some View {
+        HStack {
+            Picker("周期", selection: Binding(get: { period }, set: { next in
+                if next != period { period = next; date = .now }
+            })) {
+                Text("按日").tag(Calendar.Component.day)
+                Text("按月").tag(Calendar.Component.month)
+                Text("按年").tag(Calendar.Component.year)
+            }.labelsHidden().pickerStyle(.segmented).frame(width: 168)
+            Spacer()
+            Button { shift(-1) } label: { Image(systemName: "chevron.left") }.accessibilityLabel("上一个周期")
+            Text(title).monospacedDigit().frame(minWidth: 108)
+            Button { shift(1) } label: { Image(systemName: "chevron.right") }.accessibilityLabel("下一个周期")
+                .disabled(interval.end > Date())
+            if interval.end <= Date() {
+                Button(period == .day ? "今天" : period == .month ? "本月" : "今年") { date = .now }
+            }
+        }
+    }
+
+    private var query: some View {
+        Section("订阅额度查询") {
+            Toggle("查询额度", isOn: $enabled)
+            if enabled {
+                TextField("自动刷新间隔（分钟）", text: $minutes)
+                if draft == nil { Text("请输入 0 至 1440 的整数").foregroundStyle(.red) }
+                else if draft?.minutes == 0 { Text("仅在会话完成后或手动刷新时查询").foregroundStyle(.secondary) }
+            }
+            HStack {
+                if saved { Label("已保存", systemImage: "checkmark").foregroundStyle(.secondary) }
+                Spacer()
+                Button("保存额度设置") { if let draft { Task { await save(draft) } } }
+                    .buttonStyle(.borderedProminent).disabled(draft == nil || draft == baseline).keyboardShortcut("s")
+            }
+        }.disabled(busy).onChange(of: draft) { if draft != baseline { saved = false } }
     }
 
     struct Choice: Identifiable {
@@ -89,27 +109,34 @@ struct UsageSettings: View {
                 Toggle(option.label, isOn: Binding(get: { fleet.sidebarQuotaWindows[option.id] ?? option.initial },
                                                    set: { fleet.sidebarQuotaWindows[option.id] = $0 }))
             }
-            if options.isEmpty && !busy { Text("暂无可显示的额度").foregroundStyle(.secondary) }
-            Button("刷新额度") { retry += 1 }.disabled(busy)
+            if fleet.quotaPolicyByServer[server]?.enabled == false {
+                Text("服务器已关闭额度查询").foregroundStyle(.secondary)
+            } else {
+                if options.isEmpty && !busy && error == nil { Text("暂无可显示的额度").foregroundStyle(.secondary) }
+                if error == nil { Button("刷新额度") { retry += 1 }.disabled(busy) }
+            }
         }
     }
 
     private func shift(_ offset: Int) {
-        if let next = calendar.date(byAdding: period, value: offset, to: interval.start) { date = next }
+        if let next = Calendar(identifier: .gregorian).date(byAdding: period, value: offset, to: interval.start) { date = next }
     }
 
     private func load() async {
-        error = nil; busy = true; data = .null
+        error = nil; busy = true; summary = nil
         defer { if !Task.isCancelled { busy = false } }
         do {
-            if page == "quota" { await fleet.refreshQuota(for: server); return }
+            if page == "quota" {
+                await fleet.refreshQuota(for: server)
+                if !Task.isCancelled { error = fleet.quotaErrors[server] }
+                return
+            }
             let api = try fleet.sessionClient(server)
             if page == "quota-query" {
+                guard fleet.currentUserByServer[server]?.role == "admin" else { return }
                 let cfg = try await api.settings(["config"])
-                guard !Task.isCancelled else { return }
-                enabled = cfg["web"]["quotaEnabled"].bool ?? true
-                minutes = cfg["web"]["quotaRefreshMin"].int ?? 10
-                data = cfg["web"]
+                try Task.checkCancellation()
+                apply(cfg["web"])
             } else {
                 let formatter = DateFormatter()
                 formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -118,94 +145,205 @@ struct UsageSettings: View {
                 let result = try await api.settings(["usage"], query: [
                     URLQueryItem(name: "from", value: formatter.string(from: range.start)),
                     URLQueryItem(name: "to", value: formatter.string(from: range.end.addingTimeInterval(-1)))])
-                if !Task.isCancelled { data = result }
+                try Task.checkCancellation()
+                summary = UsageReport(result, period: period, date: range.start, agents: fleet.agentsByServer[server] ?? [])
             }
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
-    private func save() async {
+    private func apply(_ web: SettingValue) {
+        let policy = QuotaPolicy(enabled: web["quotaEnabled"].bool ?? true, minutes: web["quotaRefreshMin"].int ?? 10)
+        baseline = policy; enabled = policy.enabled; minutes = String(policy.minutes)
+        fleet.configureQuota(for: server, policy: policy)
+    }
+
+    private func save(_ policy: QuotaPolicy) async {
+        guard !busy, fleet.currentUserByServer[server]?.role == "admin" else { return }
+        let owner = fleet.currentUserByServer[server]?.id
         busy = true; error = nil
         defer { busy = false }
         do {
-            let result = try await fleet.sessionClient(server).settings(["config"], method: "PUT", body: ["web": .object([
-                "quotaEnabled": .bool(enabled), "quotaRefreshMin": .number(Double(minutes))])])
-            data = result["web"]
+            let api = try fleet.sessionClient(server)
+            let result = try await api.settings(["config"], method: "PUT", body: ["web": .object([
+                "quotaEnabled": .bool(policy.enabled), "quotaRefreshMin": .number(Double(policy.minutes))])])
+            guard try fleet.sessionClient(server) === api, fleet.currentUserByServer[server]?.id == owner else { return }
+            apply(result["web"])
             saved = true
-            await fleet.refreshQuota(for: server)
+            if enabled { Task { await fleet.refreshQuota(for: server) } }
         } catch { self.error = error.localizedDescription }
     }
 }
 
-private struct UsageSummary: View {
-    let data: SettingValue
-    let period: Calendar.Component
-    let agents: [AgentDescriptor]
-
+struct UsageReport {
     struct Total {
         var tokens = 0
         var cost = 0.0
-        mutating func add(_ row: SettingValue) {
-            for key in ["input", "output", "cacheRead", "cacheWrite"] { tokens += row[key].int ?? 0 }
-            cost += row["costUsd"].double ?? 0
-        }
+        mutating func add(_ count: Int, _ usd: Double) { tokens += count; cost += usd }
+        var price: String { cost == 0 ? "—" : String(format: "$%.2f", cost) }
     }
+    struct Group: Identifiable {
+        let id, name: String
+        let value: Total
+    }
+    static let parts = [("input", "输入"), ("cacheWrite", "缓存写入"), ("cacheRead", "缓存读取"), ("output", "输出")]
+    let admin, includesLocal: Bool
+    var total = Total()
+    var unpriced = 0
+    var estimated = 0.0
+    var reasoning = 0
+    var composition: [String: Int] = [:]
+    let activeDays: Int
+    let trend, engines, models, members: [Group]
 
+    init(_ data: SettingValue, period: Calendar.Component, date: Date, agents: [AgentDescriptor]) {
+        admin = data["admin"].bool == true
+        includesLocal = admin && data["localUsageIncluded"].bool == true
+        var days = Set<String>()
+        var byEngine = [String: Total](), byModel = [String: Total](), byOwner = [String: Total](), buckets = [Int: Total]()
+        var hasLocal = false
+        for row in data["rows"].array {
+            var count = 0
+            for (key, _) in Self.parts {
+                let n = row[key].int ?? 0
+                composition[key, default: 0] += n; count += n
+            }
+            let usd = row["costUsd"].double ?? 0
+            reasoning += row["reasoning"].int ?? 0
+            if row["estimated"].bool == true { estimated += usd }
+            if usd == 0 { unpriced += count }
+            total.add(count, usd)
+            let source = row["source"].string ?? ""
+            if !source.isEmpty { hasLocal = true }
+            else if admin { byOwner[row["owner"].string ?? "", default: Total()].add(count, usd) }
+            let engine = row["agent"].string ?? "未知"
+            byEngine[engine + "/" + source, default: Total()].add(count, usd)
+            byModel[row["model"].string ?? "", default: Total()].add(count, usd)
+            if let day = row["day"].string {
+                days.insert(day)
+                let unit = period == .year ? day.prefix(7).suffix(2) : day.suffix(2)
+                if let index = Int(unit) { buckets[index, default: Total()].add(count, usd) }
+            }
+        }
+        activeDays = days.count
+        let range = Calendar(identifier: .gregorian).range(of: .day, in: .month, for: date)
+        let size = period == .year ? 12 : period == .month ? range?.count ?? 0 : 0
+        trend = (0..<size).map { i in
+            Group(id: String(i + 1), name: "\(i + 1)" + (period == .year ? "月" : "日"), value: buckets[i + 1] ?? Total())
+        }
+        func groups(_ values: [String: Total], name: (String) -> String) -> [Group] {
+            values.map { Group(id: $0.key, name: name($0.key), value: $0.value) }.sorted {
+                $0.value.tokens == $1.value.tokens ? $0.id < $1.id : $0.value.tokens > $1.value.tokens
+            }
+        }
+        engines = groups(byEngine) { key in
+            let pieces = key.components(separatedBy: "/")
+            let id = pieces[0], source = pieces[1]
+            let label = agents.first { $0.id == id }?.label ?? id
+            if source.isEmpty { return hasLocal ? label + " · Agent Loft" : label }
+            return label + " · " + (["desktop": "桌面端", "cli": "CLI", "other": "其他"][source] ?? source)
+        }
+        models = groups(byModel) { $0.isEmpty ? "未记录模型" : $0 }
+        members = byOwner.keys.contains(where: { !$0.isEmpty }) ? groups(byOwner) {
+            $0.isEmpty ? "未归属（飞书等）" : data["users"][$0].string ?? "已删除的用户"
+        } : []
+    }
+}
+
+private struct UsageSummary: View {
+    let report: UsageReport
+    private var total: UsageReport.Total { report.total }
     var body: some View {
-        let rows = data["rows"].array
-        let total = rows.reduce(into: Total()) { $0.add($1) }
-        Section(data["admin"].bool == true ? "实例用量与参考费用" : "我的用量与参考费用") {
+        Section(report.admin ? "实例用量与参考费用" : "我的用量与参考费用") {
             if total.tokens == 0 { Text("此周期没有用量记录").foregroundStyle(.secondary) }
             else {
-                HStack {
-                    LabeledContent("Token 合计", value: total.tokens.formatted())
-                    Divider().padding(.horizontal)
-                    LabeledContent("参考费用", value: total.cost.formatted(.currency(code: "USD")))
-                }.font(.headline).monospacedDigit()
-                if period != .day {
-                    let trend = grouped(rows) { String(($0["day"].string ?? "").prefix(period == .year ? 7 : 10)) }.sorted { $0.key < $1.key }
-                    Chart(trend, id: \.key) { item in
-                        BarMark(x: .value("日期", String(item.key.suffix(2))), y: .value("Tokens", item.value.tokens))
-                            .cornerRadius(3)
-                    }.frame(height: 130)
+                HStack(spacing: 16) {
+                    metric("Token 合计", total.tokens.formatted())
+                    Divider()
+                    metric("参考费用", total.price).help(String(format: "$%.4f，其中按单价估算 $%.4f", total.cost, report.estimated))
+                    Divider()
+                    if report.trend.isEmpty { metric("输出", (report.composition["output"] ?? 0).formatted()) }
+                    else { metric("日均 Token", Int((Double(total.tokens) / Double(max(1, report.activeDays))).rounded()).formatted())
+                        .help("按有用量的 \(report.activeDays) 天计算") }
                 }
-                ForEach(["input", "cacheRead", "cacheWrite", "output"], id: \.self) { key in
-                    let sum = rows.reduce(0) { $0 + ($1[key].int ?? 0) }
-                    let name = ["input": "输入", "output": "输出", "cacheRead": "缓存读取", "cacheWrite": "缓存写入"][key] ?? key
-                    HStack {
-                        Text(name).frame(width: 65, alignment: .leading)
-                        ProgressView(value: Double(sum), total: Double(total.tokens))
-                        Text(sum.formatted()).monospacedDigit().frame(minWidth: 96, alignment: .trailing)
+                if !report.trend.isEmpty { UsageTrend(items: report.trend) }
+                ForEach(UsageReport.parts, id: \.0) { key, name in
+                    if let sum = report.composition[key], sum > 0 {
+                        HStack {
+                            Text(name).frame(width: 65, alignment: .leading)
+                            if key == "output" && report.reasoning > 0 { Text("含推理 \(report.reasoning.formatted())").font(.caption).foregroundStyle(.secondary) }
+                            meter(sum)
+                        }
                     }
                 }
-                Text("按 API 单价估算，不代表订阅账单。未识别单价的模型不计入费用。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("按 API 价格估算，不代表订阅账单。")
+                if report.includesLocal { Text("包含服务端本机的桌面端和 CLI 历史用量，按服务器时区统计，已排除重复会话。") }
+                if report.unpriced > 0 { Text("\(report.unpriced.formatted()) Token 缺少单价，未计入金额。") }
+            }.font(.caption).foregroundStyle(.secondary)
         }
         if total.tokens > 0 {
-            breakdown("按引擎", grouped(rows) { row in
-                let engine = row["agent"].string ?? "未知"
-                let label = agents.first { $0.id == engine }?.label ?? engine
-                return label + (row["source"].string.map { " · " + $0 } ?? "")
-            })
-            breakdown("按模型", grouped(rows) { $0["model"].string ?? "未记录模型" })
-            if data["admin"].bool == true {
-                breakdown("按成员", grouped(rows.filter { $0["source"].string == nil }) { data["users"][$0["owner"].string ?? ""].string ?? "未归属" })
-            }
+            breakdown("按引擎", report.engines)
+            breakdown("按模型", report.models)
+            if !report.members.isEmpty { breakdown("按成员", report.members) }
         }
     }
 
-    private func grouped(_ rows: [SettingValue], key: (SettingValue) -> String) -> [String: Total] {
-        rows.reduce(into: [:]) { $0[key($1), default: Total()].add($1) }
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func breakdown(_ label: String, _ items: [String: Total]) -> some View {
+    @ViewBuilder private func meter(_ n: Int) -> some View {
+        let ratio = Double(n) / Double(total.tokens)
+        ProgressView(value: ratio).frame(minWidth: 40)
+        Text(n.formatted()).monospacedDigit().frame(minWidth: 80, alignment: .trailing)
+        Text(ratio > 0 && ratio < 0.01 ? "<1%" : ratio.formatted(.percent.precision(.fractionLength(0))))
+            .monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
+    }
+
+    private func breakdown(_ label: String, _ items: [UsageReport.Group]) -> some View {
         Section(label) {
-            ForEach(items.sorted { $0.value.tokens > $1.value.tokens }, id: \.key) { item in
+            ForEach(items) { item in
                 HStack {
-                    Text(item.key); Spacer(); Text(item.value.tokens.formatted() + " tokens")
-                    Text(item.value.cost.formatted(.currency(code: "USD"))).frame(minWidth: 96, alignment: .trailing)
-                }.monospacedDigit()
+                    Text(item.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 166, alignment: .leading).help(item.name)
+                    meter(item.value.tokens)
+                    Text(item.value.price).monospacedDigit().frame(minWidth: 80, alignment: .trailing)
+                }
             }
         }
+    }
+}
+
+private struct UsageTrend: View {
+    let items: [UsageReport.Group]
+    @ViewState private var hover: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let item = items.first(where: { $0.id == hover }) {
+                Text(item.name + " · " + (item.value.tokens > 0 ? item.value.tokens.formatted() + " tokens · " + item.value.price : "没有用量"))
+            } else { Text("最高 \(items.map(\.value.tokens).max()?.formatted() ?? "0") tokens").foregroundStyle(.secondary) }
+            Chart(items) { item in
+                BarMark(x: .value("日期", item.id), y: .value("Tokens", item.value.tokens))
+                    .cornerRadius(3).opacity(hover == nil || hover == item.id ? 1 : 0.35)
+            }
+            .chartXAxis {
+                AxisMarks(values: items.compactMap { item in
+                    items.count == 12 || item.id == "1" || (Int(item.id) ?? 0) % 5 == 0 ? item.id : nil
+                }) { AxisValueLabel() }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
+                        if case .active(let location) = phase, let plot = proxy.plotFrame, geo[plot].contains(location) {
+                            hover = proxy.value(atX: location.x - geo[plot].minX, as: String.self)
+                        } else { hover = nil }
+                    }
+                }
+            }.frame(height: 130)
+        }.font(.caption.monospacedDigit())
     }
 }

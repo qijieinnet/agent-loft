@@ -66,3 +66,72 @@ func connectionAccessValidation() {
     #expect(ConnectionAccess.endpoint("https://example.com/?key=1") == nil)
     #expect(ConnectionAccess.endpoint(" https://example.com/loft ") == "https://example.com/loft")
 }
+
+@Test("飞书保存前阻止被服务端静默忽略的掩码和白名单项")
+func connectionBotCredentialValidation() {
+    var draft = ConnectionBotDraft(.null, register: false)
+    draft.secret = " ••••••1234"
+    draft.owners = "ou_one,not_an_open_id"
+    #expect(draft.maskedSecret)
+    #expect(draft.invalidOwners)
+    draft.owners = "OU_ONE, ou_two\nou_three"
+    #expect(!draft.invalidOwners)
+    #expect(draft.payload([], register: false)["allowFrom"]?.cStrings == ["ou_one", "ou_two", "ou_three"])
+}
+
+@Test("实例配对码使用服务端的小写十六进制格式，不能用飞书绑定码或全角字符替代")
+func connectionInstanceInviteFormat() {
+    #expect(ConnectionAccess.validInvite("0123456789abcdef0123456789abcdef"))
+    #expect(!ConnectionAccess.validInvite("ABCDEFGH"))
+    #expect(!ConnectionAccess.validInvite("0123456789abcdef0123456789abcdeF"))
+    #expect(!ConnectionAccess.validInvite(String(repeating: "a", count: 29) + "１"))
+}
+
+@Test("记忆合并按服务端 UTF-16 长度校验，只有画像和关于我允许清空")
+func connectionMemoryResolutionLimits() {
+    let profile = ConnectionMemoryMerge(kind: "profile")
+    let about = ConnectionMemoryMerge(kind: "about")
+    let item = ConnectionMemoryMerge(kind: "scope_item")
+    #expect(profile.valid(""))
+    #expect(about.valid(""))
+    #expect(!item.valid(" \n"))
+    #expect(!ConnectionMemoryMerge(kind: "item").valid("\t"))
+    let text = String(repeating: "𠀀", count: 250)
+    #expect(item.valid(text))
+    #expect(!item.valid(text + "字"))
+    let long = String(repeating: "字", count: 2001)
+    #expect(!about.valid(long))
+    #expect(profile.valid(long))
+    #expect(!profile.valid(long + long))
+}
+
+@Test("备忘录同步范围不能取消有未处理冲突的库，其他库仍可停用并可还原草稿")
+func connectionMemoConflictSelection() throws {
+    let state = SettingValue.object([
+        "routes": .array([.object(["linkId": .string("link"), "keys": .array([.string("a"), .string("b")])])]),
+        "conflicts": .array([.object(["vaultKey": .string("a")])])
+    ])
+    let preview = SettingValue.object(["local": .array([
+        .object(["key": .string("a"), "name": .string("有冲突")]),
+        .object(["key": .string("b"), "name": .string("可停用")])
+    ])])
+    var plan = ConnectionMemoPlan(state: state, linkID: "link", preview: preview)
+    let a = try #require(plan.rows.first { $0.id == "a" })
+    let b = try #require(plan.rows.first { $0.id == "b" })
+    plan.choose(a, false)
+    plan.choose(b, false)
+    #expect(plan.body["keys"] == .array([.string("a")]))
+    #expect(plan.dirty && plan.canApply)
+    plan.choose(b, true)
+    #expect(!plan.dirty)
+    let changed = ConnectionMemoPlan(state: state, linkID: "link", preview: .object([:]))
+    #expect(!changed.canApply)
+}
+
+@Test("备忘录合并按 UTF-8 字节限制并拒绝空字符")
+func connectionMemoResolutionLimits() {
+    let text = String(repeating: "é", count: 1024 * 1024)
+    #expect(ConnectionMemoMerge.valid(text))
+    #expect(!ConnectionMemoMerge.valid(text + "a"))
+    #expect(!ConnectionMemoMerge.valid("笔记\0正文"))
+}

@@ -4,7 +4,6 @@ import SwiftUI
 struct ConnectionMemorySync: View {
     let session: ConnectionSession
     @Environment(\.openSettingsPage) private var openPage
-    @ViewState private var linkID = ""
     @ViewState private var filter = "all"
     private var state: SettingValue { session.data }
     private var scopes: SettingValue { state["scopes"] }
@@ -32,22 +31,27 @@ struct ConnectionMemorySync: View {
 
     private var setup: some View {
         let links = state["availableLinks"].array
-        let chosen = links.first { $0.cID == linkID } ?? links.first
+        let chosen = session.preferredLink.isEmpty ? links.first : links.first { $0.cID == session.preferredLink }
         return Group {
             Section("通过实例通道同步") {
-                if let chosen {
-                    Picker("中转通道", selection: Binding(get: { chosen.cID }, set: { linkID = $0 })) {
+                if chosen == nil && !session.preferredLink.isEmpty {
+                    Text("所选通道尚未授权记忆同步或已移除。请在中转端授权，再回本机测试连通。").foregroundStyle(.orange)
+                }
+                if !links.isEmpty {
+                    Picker("中转通道", selection: Binding(get: { chosen?.cID ?? "" }, set: { session.preferredLink = $0 })) {
+                        if chosen == nil { Text("请另选已授权的通道").tag("").disabled(true) }
                         ForEach(links, id: \.cID) { link in Text(verbatim: "\(link.cName)（\(link.cText("url"))）").tag(link.cID) }
                     }
                     Button("开始同步") {
+                        guard let chosen else { return }
                         session.confirm("开始跨实例同步？", "将通过「\(chosen.cName)」双向同步个人记忆和 L2 画像。Bot 和群组需单独绑定。") {
                             session.change(["connect"], ["linkId": chosen["id"]], notice: "已开始跨实例同步")
                         }
-                    }
+                    }.disabled(chosen == nil)
                 } else {
                     ConnectionCaption("没有已授权的通道。请先配对，在中转端授权记忆同步，再回本机测试连通。")
                 }
-                Button("管理实例通道") { openPage("links") }
+                Button("管理实例通道") { session.manageLinks = true }
             }
             Section("让其他实例连接本机") {
                 HStack {
@@ -56,7 +60,7 @@ struct ConnectionMemorySync: View {
                             session.change(["relay"], notice: "已设为记忆中转")
                         }
                     }
-                    Button("前往生成配对码") { openPage("links") }
+                    Button("前往生成配对码") { openPage("links/inbound") }
                 }
             }
         }
@@ -66,10 +70,16 @@ struct ConnectionMemorySync: View {
         Section(relay ? "本实例作为记忆中转" : "已通过通道同步 · " + state.cText("linkName")) {
             if let url = state["url"].string { ConnectionCaption(url) }
             ConnectionCaption("个人记忆\(state["v2Supported"].bool == false ? "" : "、L2 综合画像") · 最近同步 \(state["lastSync"].cTime) · 待发送 \(state["pending"].int ?? 0) · 冲突 \(state["conflicts"].array.count)")
+            if state["v2Supported"].bool != false {
+                let bots = scopes["localBots"].array.filter { !$0.cKey.isEmpty }.count
+                let channels = scopes["localChannels"].array.filter { !$0.cKey.isEmpty }.count
+                let pending = slots.filter { $0.cText("boundLocalId").isEmpty }.count
+                ConnectionCaption("已开启同步：Bot \(bots) · 群组 \(channels) · 远端待匹配 \(pending)")
+            }
             if let error = state["error"].string { Text(verbatim: error).foregroundStyle(.red) }
             HStack {
                 Button("立即同步") { session.syncNow() }
-                Button(relay ? "管理配对与权限" : "管理实例通道") { openPage("links") }
+                Button(relay ? "管理配对与权限" : "管理实例通道") { openPage(relay ? "links/inbound" : "links/outbound") }
                 Spacer()
                 Button("重置同步模式", role: .destructive) {
                     session.confirm("重置记忆同步模式？", "停止同步，清除进度和绑定关系。本机记忆、画像、聊天记录和实例通道将保留。", destructive: true) {
@@ -159,9 +169,11 @@ private struct ConnectionRemoteSlot: View {
         VStack(alignment: .leading) {
             ConnectionScopeLabel(item: slot, type: type)
             ConnectionCaption("远端待匹配 · #\(slot.cKey.suffix(6)) " + slot["meta"].cText(type == "bot" ? "description" : "title"))
+            if ordered.isEmpty { ConnectionCaption("本机暂无未绑定的同类对象。") }
+            else if !matches.isEmpty { ConnectionCaption("本机有同名对象，请核对后再绑定。") }
             HStack {
                 if !ordered.isEmpty {
-                    Picker("匹配到本机", selection: $localID) {
+                    Picker("匹配到本机", selection: Binding(get: { selected?.cID ?? "" }, set: { localID = $0 })) {
                         Text("请选择").tag("")
                         ForEach(ordered, id: \.cID) { local in
                             Text(verbatim: (matches.contains(local.cID) ? "同名 · " : "") + "\(local.cName)（\(local["itemCount"].int ?? 0) 条）").tag(local.cID)
@@ -188,15 +200,40 @@ private extension SettingValue {
     var connectionGID: String { "\(self["version"].int ?? 1):\(cText("gid"))" }
 }
 
+struct ConnectionMemoryMerge {
+    let kind: String
+    var limit: Int { kind == "profile" ? 4000 : (kind == "about" ? 2000 : 500) }
+    func valid(_ text: String) -> Bool {
+        text.utf16.count <= limit && (kind == "profile" || kind == "about" || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+    func title(_ conflict: SettingValue) -> String {
+        let name = conflict.cText("scopeName")
+        let scope = ["bot": "Bot", "channel": "群组"][conflict.cText("scopeType")] ?? "个人"
+        switch kind {
+        case "about": return "个人 · 关于我"
+        case "profile": return "\(scope) · \(name.isEmpty ? "综合画像" : name) · L2 画像"
+        case "scope_item": return "\(scope) · \(name.isEmpty ? "记忆" : name) · 记忆条目"
+        default: return "个人记忆"
+        }
+    }
+}
+
 private struct ConnectionMemoryConflict: View {
     let session: ConnectionSession
     let conflict: SettingValue
     @ViewState private var draft: String? = nil
+    @ViewState private var changed = false
     var body: some View {
-        let title = conflict.cText("scopeName") + (conflict.cText("kind") == "profile" ? " · L2 画像" : "")
+        let merge = ConnectionMemoryMerge(kind: conflict.cText("kind"))
+        let title = merge.title(conflict)
         let versions = conflict["choices"].cStrings
         let text = draft ?? conflict.cText("text")
         Section("同步冲突 · \(title)") {
+            if changed {
+                Text("冲突版本已变化。已保留你的合并草稿，请核对最新内容。").foregroundStyle(.orange)
+                Button("已核对最新版本") { changed = false }
+                Button("放弃草稿并使用最新正文") { draft = nil; changed = false }
+            }
             ForEach(versions.indices, id: \.self) { i in
                 HStack {
                     Text(verbatim: versions[i]).textSelection(.enabled)
@@ -204,13 +241,19 @@ private struct ConnectionMemoryConflict: View {
                     Button("选用") { draft = versions[i] }
                 }
             }
-            TextEditor(text: Binding(get: { text }, set: { draft = $0 })).frame(minHeight: 90).accessibilityLabel("合并后的正文")
+            TextEditor(text: Binding(get: { text }, set: { draft = $0 }))
+                .frame(minHeight: merge.kind == "profile" ? 180 : 90).accessibilityLabel("合并后的正文")
+            ConnectionCaption("合并后的正文 · \(text.utf16.count)/\(merge.limit)")
+            if !merge.valid(text) { Text("记忆条目不能为空，正文不能超过字数限制。").foregroundStyle(.red) }
             Button("保存合并结果") {
-                session.confirm("保存合并结果？", "将以编辑后的正文解决「\(title)」的冲突并同步。") {
+                let clearing = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                session.confirm(clearing ? "清空正文？" : "保存合并结果？", "将以编辑后的正文解决「\(title)」的冲突并同步。", destructive: clearing) {
                     session.change(["resolve"], ["gid": conflict["gid"], "choices": conflict["choices"], "text": .string(text),
-                                                "version": conflict["version"], "kind": conflict["kind"]], notice: "已保存合并结果")
+                                                "version": conflict["version"], "kind": conflict["kind"]], notice: "已保存合并结果") { _ in draft = nil }
                 }
-            }
-        }.onChange(of: versions) { draft = nil }
+            }.disabled(changed || !merge.valid(text))
+        }
+        .preference(key: SettingsDirty.self, value: text != conflict.cText("text"))
+        .onChange(of: versions) { changed = draft != nil && draft != conflict["text"].string }
     }
 }

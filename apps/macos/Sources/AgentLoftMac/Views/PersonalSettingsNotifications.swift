@@ -17,24 +17,37 @@ struct PersonalNotifications: View {
     @ViewState private var subscriptions: [SettingValue]? = nil
     @ViewState private var bots: SettingValue = .null
     @ViewState private var tasks: SettingValue = .null
+    @ViewState private var managingTasks = false
+    @Environment(\.controlActiveState) private var activeState
+    private var allowed: Bool { authorization == .authorized || authorization == .provisional }
+    private var testID: String { "loft.test.\(context.server)" }
 
     var body: some View {
         PersonalForm(action: action, load: load) {
             Section("这台 Mac") {
                 if let authorization {
-                    Toggle("接收此服务器的通知", isOn: Binding(get: { enabled }, set: { next in
-                        action.run {
-                            if next { try await requestAuthorization() }
+                    Toggle("接收此服务器的通知", isOn: Binding(get: { enabled && allowed }, set: { next in
+                        action.save {
+                            if next && !allowed { try await requestAuthorization() }
+                            guard !next || allowed else { return }
+                            if !next { UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [testID]) }
                             UserDefaults.standard.set(next, forKey: "notifications.enabled.\(context.server)")
                             enabled = next
                         }
-                    })).toggleStyle(.switch)
+                    })).toggleStyle(.switch).disabled(authorization == .denied)
+                    Text("本机通过应用连接接收提醒，应用在前台时不弹出。网页设备的推送需在对应浏览器开启。")
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         switch authorization {
                         case .notDetermined:
                             Button("允许系统通知") { action.run(requestAuthorization) }
                         case .denied:
                             Text("系统已阻止通知，请在 macOS 的「系统设置 → 通知」中允许 Agent Loft。")
+                            Button("打开系统设置") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
                         default:
                             Button("测试本机通知") { action.run(sendLocalTest) }.disabled(!enabled)
                         }
@@ -59,24 +72,34 @@ struct PersonalNotifications: View {
                             action.notice = "已发送到 \(result["sent"].int ?? 0) 台设备"
                             try await loadSubscriptions()
                         }
-                    }.disabled(subscriptions?.isEmpty == true)
+                    }.disabled(subscriptions?.isEmpty != false)
                     Spacer()
                     Button("刷新设备") { action.run(loadSubscriptions) }
                 }
             }
             if bots != .null {
                 PersonalDelivery(context: context, action: action, isBot: true,
-                                 items: bots["bots"].array.filter { $0["defaultConvKey"].string != nil },
+                                 items: bots["bots"].array.filter { $0["defaultConvKey"].string?.isEmpty == false },
                                  options: bots["pushOptions"], reload: loadBots)
+                    .settingsSection("bots")
             }
             if tasks != .null {
                 PersonalDelivery(context: context, action: action, isBot: false,
                                  items: tasks["tasks"].array, options: tasks["channels"], reload: loadTasks)
+                    .settingsSection("tasks")
             }
+            Button("管理定时任务") { managingTasks = true }
             HStack {
                 Button("微信连接") { openPage("weixin") }
                 Button("飞书绑定") { openPage("bindings") }
             }
+        }
+        .loftWindow("定时任务 · \(context.profile?.name ?? context.server)", isPresented: $managingTasks,
+                    onDismiss: { action.run(loadTasks) }) {
+            TasksMemorySheet(fleet: context.fleet, serverProfileId: context.server)
+        }
+        .onChange(of: activeState) { _, state in
+            if state == .key { Task { await refreshAuthorization() } }
         }
     }
 
@@ -94,6 +117,7 @@ struct PersonalNotifications: View {
                     _ = try await context.api.settings(["push", "unsubscribe"], method: "POST", body: [
                         "endpoint": item["endpoint"], "purpose": .string("workbench")
                     ])
+                    action.notice = "已移除「\(name)」的通知订阅"
                     try await loadSubscriptions()
                 }
             }
@@ -103,14 +127,11 @@ struct PersonalNotifications: View {
     private func load() async throws {
         enabled = PersonalSettings.notificationsEnabled(context.server)
         await refreshAuthorization()
-        try await loadBots()
-        try await loadTasks()
-        try await loadSubscriptions()
+        try await action.loadSections([loadSubscriptions, loadBots, loadTasks])
     }
 
     private func loadSubscriptions() async throws {
-        do { subscriptions = try await context.api.settings(["push"])["subscriptions"].array }
-        catch LoftAPIError.unauthorized { subscriptions = nil } // Older servers require a browser cookie.
+        subscriptions = try await context.api.settings(["push"])["subscriptions"].array
     }
     private func loadBots() async throws { bots = try await context.api.settings(["bots"]) }
     private func loadTasks() async throws { tasks = try await context.api.settings(["tasks"]) }
@@ -121,8 +142,9 @@ struct PersonalNotifications: View {
     }
 
     private func requestAuthorization() async throws {
-        _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+        let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
         await refreshAuthorization()
+        if !granted { action.error = "未获系统通知权限，请在系统设置中允许通知。" }
     }
 
     private func sendLocalTest() async throws {
@@ -130,14 +152,14 @@ struct PersonalNotifications: View {
         content.title = context.profile?.name ?? "Agent Loft"
         content.body = "这是一条本机测试通知。"
         content.sound = .default
-        let request = UNNotificationRequest(identifier: "loft.test.\(context.server)", content: content,
+        let request = UNNotificationRequest(identifier: testID, content: content,
                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false))
         try await UNUserNotificationCenter.current().add(request)
         action.notice = "已安排 5 秒后测试，请切换到其他应用以查看通知。"
     }
 }
 
-struct PersonalDeliveryDraft {
+struct PersonalDeliveryDraft: Equatable {
     var channels: [SettingValue]
     var feishuBot: String
     var quiet: Bool
@@ -181,29 +203,54 @@ private struct PersonalDelivery: View {
     let reload: PersonalAction.Operation
     @ViewState private var selected = ""
     @ViewState private var draft: PersonalDeliveryDraft? = nil
+    @ViewState private var saved: PersonalDeliveryDraft? = nil
+    @Environment(\.openSettingsPage) private var openPage
+    private var dirty: Bool { draft != saved }
 
     var body: some View {
         Section(isBot ? "Bot 通知与安静时段" : "定时任务投递") {
             if items.isEmpty {
                 Text(isBot ? "没有可配置的 Bot" : "暂无定时任务").foregroundStyle(.secondary)
             } else {
-                Picker(isBot ? "Bot" : "任务", selection: Binding(get: { selected }, set: { select($0) })) {
+                Picker(isBot ? "Bot" : "任务", selection: Binding(get: { selected }, set: { next in
+                    guard next != selected else { return }
+                    if dirty {
+                        action.confirm("有修改还没保存", "切换后将丢弃当前通知设置的修改。", "不保存") { select(next) }
+                    } else { select(next) }
+                })) {
                     if selected.isEmpty { Text("请选择").tag("") }
                     ForEach(items, id: \.personalID) { item in
                         Text(item[isBot ? "name" : "title"].string ?? item.personalID).tag(item.personalID)
                     }
                 }
+                if isBot && !selected.isEmpty {
+                    Button("打开 Bot 通知与记忆") { openPage("bots/\(selected)/memory") }
+                    Text("通知偏好只对自己生效，不影响其他成员。 ").font(.caption).foregroundStyle(.secondary)
+                }
                 if let value = Binding($draft) { editor(value) }
             }
         }
+        .preference(key: SettingsDirty.self, value: dirty)
         .onChange(of: items, initial: true) { _, list in
-            select(list.contains { $0.personalID == selected } ? selected : list.first?.personalID ?? "")
+            if !list.contains(where: { $0.personalID == selected }) { select(list.first?.personalID ?? "") }
+            else if !dirty { select(selected) }
+        }
+        .onChange(of: options) { _, next in
+            let edited = dirty ? draft : nil
+            select(selected)
+            if let edited {
+                let patch = isBot ? edited.botRecordPatch : edited.patch(isBot: false)
+                draft = isBot ? .botRecord(.object(patch), options: next) : PersonalDeliveryDraft(.object(patch), isBot: false, options: next)
+            }
         }
     }
 
     private func select(_ id: String) {
         selected = id
-        draft = items.first { $0.personalID == id }.map { PersonalDeliveryDraft($0, isBot: isBot, options: options) }
+        draft = items.first { $0.personalID == id }.map {
+            isBot ? .botRecord($0, options: options) : PersonalDeliveryDraft($0, isBot: false, options: options)
+        }
+        saved = draft
     }
 
     @ViewBuilder private func editor(_ value: Binding<PersonalDeliveryDraft>) -> some View {
@@ -219,40 +266,50 @@ private struct PersonalDelivery: View {
             channel("飞书", "feishu", value).disabled(feishu.isEmpty)
             channel("微信", "weixin", value).disabled(options["weixin"].bool != true)
         }.toggleStyle(.checkbox)
-        if value.wrappedValue.channels.contains(.string("feishu")) {
+        Text("都不选时不推送。飞书、微信需先在设置中绑定。 ").font(.caption).foregroundStyle(.secondary)
+        let selectedBot = value.wrappedValue.feishuBot
+        if (isBot && (feishu.count > 1 || !selectedBot.isEmpty)) || value.wrappedValue.channels.contains(.string("feishu")) {
             Picker("飞书机器人", selection: value.feishuBot) {
                 Text("自动（第一个在线）").tag("")
+                if !selectedBot.isEmpty && !feishu.contains(where: { $0.personalID == selectedBot }) {
+                    Text(selectedBot + "（暂不可用）").tag(selectedBot)
+                }
                 ForEach(feishu, id: \.personalID) { bot in Text(bot["name"].string ?? bot.personalID).tag(bot.personalID) }
             }
         }
         if isBot {
             Toggle("安静时段（仅紧急事件提醒）", isOn: value.quiet)
             if value.wrappedValue.quiet {
-                HStack {
-                    TextField("开始", text: value.start).frame(maxWidth: 130)
-                    TextField("结束", text: value.end).frame(maxWidth: 130)
-                    Text("24 小时制，HH:mm").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 16) {
+                    WorkspaceClock(label: "开始", value: value.start)
+                    WorkspaceClock(label: "结束", value: value.end)
                 }
             }
             Toggle("投递失败时自动改用其他渠道", isOn: value.fallback)
         }
+        if dirty { Button("放弃修改") { select(selected) } }
         Button(isBot ? "保存通知设置" : "保存任务投递") {
-            let patch = value.wrappedValue.patch(isBot: isBot)
+            let current = value.wrappedValue
+            let patch = isBot ? current.botRecordPatch : current.patch(isBot: false)
             let id = selected
-            action.run {
+            action.save {
                 _ = try await context.api.settings([isBot ? "bots" : "tasks", id], method: "PATCH", body: patch)
+                saved = current
                 action.notice = "通知偏好已保存"
                 try await reload()
             }
-        }.disabled(isBot && value.wrappedValue.quiet && ![value.wrappedValue.start, value.wrappedValue.end].allSatisfy {
+        }.disabled(!dirty || isBot && value.wrappedValue.quiet && ![value.wrappedValue.start, value.wrappedValue.end].allSatisfy {
             $0.range(of: #"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"#, options: .regularExpression) != nil
         })
     }
 
     private func channel(_ name: String, _ id: String, _ draft: Binding<PersonalDeliveryDraft>) -> some View {
         Toggle(name, isOn: Binding(get: { draft.wrappedValue.channels.contains(.string(id)) }, set: { enabled in
-            if enabled { draft.wrappedValue.channels.append(.string(id)) }
-            else { draft.wrappedValue.channels.removeAll { $0 == .string(id) } }
+            let selected = draft.wrappedValue.channels
+            draft.wrappedValue.channels = ["web", "feishu", "weixin"].compactMap { channel in
+                let on = channel == id ? enabled : selected.contains(.string(channel))
+                return on ? .string(channel) : nil
+            }
         }))
     }
 }

@@ -283,6 +283,9 @@ struct DeviceSettings: View {
     @ViewState private var confirmUninstallLocal = false
     @ViewState private var showSettingsLocalSetup = false
     @ViewState private var showSettingsLegacyImport = false
+    @ViewState private var syncing: String? = nil
+    @ViewState private var syncResult: String? = nil
+    @ViewState private var syncFailure = false
 
     var body: some View {
         Group {
@@ -293,6 +296,7 @@ struct DeviceSettings: View {
             default: serverList
             }
         }
+        .settingsSaving(syncing != nil || fleet.localServerAction != nil && page == "local-service")
         .sheet(isPresented: $adding, onDismiss: { editing = nil }) { AddServerSheet(fleet: fleet, editingProfile: editing) }
         .sheet(item: $upgrading) { profile in LegacyServerUpgradeSheet(fleet: fleet, profile: profile) }
         .alert("移除服务器「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { profile in
@@ -381,18 +385,30 @@ struct DeviceSettings: View {
                                 }
                                 .controlSize(.small)
                             }
-                            Button("同步目录") {
-                                Task { _ = await fleet.syncDirectoryFromServer(profileId: profile.id) }
+                            Button(syncing == profile.id ? "同步中…" : "同步目录") {
+                                syncing = profile.id; syncResult = nil
+                                Task {
+                                    defer { syncing = nil }
+                                    do {
+                                        let count = try await fleet.syncDirectoryFromServer(profileId: profile.id)
+                                        syncFailure = false
+                                        syncResult = "\(profile.name) · " + (count == 0 ? "没有新增服务器" : "已添加 \(count) 台服务器")
+                                    } catch { syncFailure = true; syncResult = error.localizedDescription }
+                                }
                             }
-                            .controlSize(.small)
+                            .controlSize(.small).disabled(syncing != nil || fleet.statuses[profile.id]?.isConnected != true)
                             Button(role: .destructive) {
                                 removing = profile
                             } label: {
                                 Image(systemName: "trash")
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.borderless).accessibilityLabel("移除服务器「\(profile.name)」")
                         }
                     }
+                }.disabled(syncing != nil)
+                if let syncResult {
+                    Text(syncResult).font(.callout).foregroundStyle(syncFailure ? Color.red : Color.secondary)
+                        .textSelection(.enabled).padding(10)
                 }
             }
     }
@@ -542,9 +558,7 @@ struct DeviceSettings: View {
             }
         }
         .formStyle(.grouped)
-        .task {
-            await fleet.refreshLocalServerStatus()
-        }
+        .task { await fleet.refreshLocalServerStatus() }
     }
 
     private func localStatusTitle(_ snap: LocalServerSnapshot) -> String {
@@ -804,6 +818,7 @@ private struct AboutAndUpdatesTab: View {
             }
         }
         .formStyle(.grouped)
+        .settingsSaving(installingUpdate)
     }
 
     private func installInPlace(_ update: ReleaseUpdateInfo) async {

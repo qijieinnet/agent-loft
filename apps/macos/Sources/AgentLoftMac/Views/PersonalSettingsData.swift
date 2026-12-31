@@ -14,13 +14,13 @@ struct PersonalData: View {
                     Button("导出记忆 (.json)") { export(history: false) }
                     Button("导出聊天记录 (.jsonl)") { export(history: true) }
                 }
-                Text("备份包含个人信息，未加密。请保存到安全的位置。")
+                Text("记忆备份包含「关于我」、记忆、改动记录与摘要，不含回收站。聊天记录仅导出已索引的消息。文件未加密，请保存到安全的位置。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("导入记忆") {
                 HStack {
                     Button("选择 JSON 文件…") { chooseImport() }
-                    Text("合并并跳过重复条目，不覆盖已有的「关于我」。")
+                    Text("合并并跳过重复条目，不覆盖已有的「关于我」或摘要，不导入改动记录。最大 50 MB。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -46,7 +46,8 @@ struct PersonalData: View {
         panel.nameFieldStringValue = history ? "agent-loft-chats-\(day).jsonl" : "agent-loft-memory-\(day).json"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        action.run {
+        action.save {
+            action.notice = history ? "正在导出聊天记录…" : "正在导出记忆…"
             let session = context.fleet.sessionFor(profile: profile)
             try await context.api.exportPersonalData(history: history, to: url, session: session)
             action.notice = "已保存到 \(url.lastPathComponent)"
@@ -61,8 +62,10 @@ struct PersonalData: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         action.confirm("合并到当前账号？", "将「\(url.lastPathComponent)」中的记忆和摘要导入「\(context.profile?.name ?? context.server)」。只导入可信的备份。", "导入", destructive: false) {
             do {
+                action.notice = "正在合并记忆…"
                 let result = try await context.api.importPersonalMemory(from: url)
-                action.notice = "已导入 \(result["added"].int ?? 0) 条记忆、\(result["summaries"].int ?? 0) 份摘要，跳过 \(result["skipped"].int ?? 0) 条"
+                let about = result["about"].bool == true ? "，已导入「关于我」" : ""
+                action.notice = "已导入 \(result["added"].int ?? 0) 条记忆、\(result["summaries"].int ?? 0) 份摘要，跳过 \(result["skipped"].int ?? 0) 条" + about
                 try await load()
             } catch CocoaError.fileReadCorruptFile { action.error = "请选择 Agent Loft 导出的记忆 JSON 文件。" }
             catch CocoaError.fileReadTooLarge { action.error = "记忆文件不能超过 50 MB。" }

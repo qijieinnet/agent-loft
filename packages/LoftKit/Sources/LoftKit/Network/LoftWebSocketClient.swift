@@ -24,7 +24,8 @@ public enum LoftWSEvent: Sendable {
     case channelMessageDeleted(channelId: String, messageId: String)
     case channelDelta(channelId: String, messageId: String, botId: String, delta: String, topicId: String?)
     case channelStep(channelId: String, messageId: String, botId: String, kind: String, text: String, topicId: String?)
-    case channelSchedule(channelId: String, items: [ChannelScheduleItem])
+    case channelSchedule(channelId: String, items: [ChannelScheduleItem], delegations: [SettingValue]?)
+    case channelTask(channelId: String, task: SettingValue)
     case channelsChanged(channelId: String?)
     case botsChanged(botId: String?)
     case notice(title: String, body: String, convKey: String)
@@ -412,14 +413,18 @@ public actor LoftWebSocketClient {
             }
 
         case "ch-schedule":
-            if let channelId = object["channelId"] as? String {
-                var items: [ChannelScheduleItem] = []
-                if let raw = object["schedule"],
-                   let sData = try? JSONSerialization.data(withJSONObject: raw),
-                   let decoded = try? decoder.decode([ChannelScheduleItem].self, from: sData) {
-                    items = decoded
-                }
-                continuation?.yield(.channelSchedule(channelId: channelId, items: items))
+            struct Schedule: Decodable {
+                let channelId: String
+                let schedule: [ChannelScheduleItem]
+                let delegations: [SettingValue]?
+            }
+            if let frame = try? decoder.decode(Schedule.self, from: data) {
+                continuation?.yield(.channelSchedule(channelId: frame.channelId, items: frame.schedule, delegations: frame.delegations))
+            }
+        case "ch-task":
+            struct Update: Decodable { let channelId: String; let task: SettingValue }
+            if let frame = try? decoder.decode(Update.self, from: data), frame.task["id"].string != nil {
+                continuation?.yield(.channelTask(channelId: frame.channelId, task: frame.task))
             }
 
         case "channels":

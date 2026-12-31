@@ -52,6 +52,24 @@ func workspaceChannelTaskRunAccess() {
     #expect(!ChannelDailyDraft.canRun(.object([:]), userID: nil))
 }
 
+@Test("委托操作仅限发起人，巡检中仍可纠偏，停止过程中禁止二次操作")
+func workspaceChannelDelegationAccess() {
+    var run: AgentFields = ["taskId": .string("task"), "actorId": .string("creator"),
+                            "canSteer": .bool(true), "canInspect": .bool(true)]
+    #expect(ChannelDelegationAction.inspect.allowed(.object(run), userID: "creator"))
+    #expect(!ChannelDelegationAction.stop.allowed(.object(run), userID: "channel-owner"))
+    run["checkinInFlight"] = .bool(true)
+    #expect(!ChannelDelegationAction.inspect.allowed(.object(run), userID: "creator"))
+    #expect(ChannelDelegationAction.steer.allowed(.object(run), userID: "creator"))
+    run["stopping"] = .bool(true)
+    #expect(!ChannelDelegationAction.steer.allowed(.object(run), userID: "creator"))
+    #expect(!ChannelDelegationAction.stop.allowed(.object(run), userID: "creator"))
+    run["stopping"] = .bool(false)
+    run["actorId"] = nil
+    #expect(!ChannelDelegationAction.stop.allowed(.object(run), userID: nil))
+    #expect(!ChannelDelegationAction.stop.allowed(.object(run), userID: "creator"))
+}
+
 @Test("群组状态本第一次写入版本号仍为 1，不能覆盖同时保存的不同内容")
 func workspaceChannelNotebookConflict() {
     let blank = ChannelNotebook(.object(["rev": .number(1), "content": .string(""), "updatedAt": .number(0)]))

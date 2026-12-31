@@ -343,7 +343,7 @@ private struct SidebarMetricsHoverBody: View {
 
     var body: some View {
         if let metrics = fleet.metricsByServer[profile.id] {
-            let rings = UsageRing.hostRings(metrics)
+            let rings = UsageRing.hostRings(metrics, sidebar: true)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     Text(metrics.hostname)

@@ -7,6 +7,7 @@ struct PersonalMemoryScope: Identifiable, Hashable {
     let key: String
     let name: String
     let owner: Bool
+    var count = 0
     var id: String { kind.rawValue + ":" + key }
     static let me = Self(kind: .user, key: "me", name: "个人", owner: true)
     var canClear: Bool { kind == .user || (kind == .channel && owner) }
@@ -23,12 +24,18 @@ struct PersonalMemoryScope: Identifiable, Hashable {
     func rows(_ data: SettingValue) -> [SettingValue] { data[kind == .channel ? "memories" : "items"].array }
 
     static func choices(_ data: SettingValue) -> [Self] {
+        func total(_ item: SettingValue) -> Int {
+            (item["counts"]["core"].int ?? 0) + (item["counts"]["active"].int ?? 0)
+        }
         var output = [Self.me]
+        output[0].count = total(data["user"])
         for item in data["channels"].array {
-            output.append(Self(kind: .channel, key: item.personalID, name: "#" + (item["name"].string ?? item.personalID), owner: item["isOwner"].bool == true))
+            output.append(Self(kind: .channel, key: item.personalID, name: "#" + (item["name"].string ?? item.personalID),
+                               owner: item["isOwner"].bool == true, count: total(item)))
         }
         for item in data["bots"].array {
-            output.append(Self(kind: .bot, key: item.personalID, name: "Bot · " + (item["name"].string ?? item.personalID), owner: item["isOwner"].bool == true))
+            output.append(Self(kind: .bot, key: item.personalID, name: "Bot · " + (item["name"].string ?? item.personalID),
+                               owner: item["isOwner"].bool == true, count: total(item)))
         }
         return output
     }
@@ -47,6 +54,22 @@ private enum PersonalMemoryMode: String {
 
 struct PersonalEvidenceID: Identifiable { let id: String }
 
+struct PersonalMemoryEdit {
+    let original: String
+    var text: String
+}
+
+@MainActor @Observable
+final class PersonalMemoryDraft {
+    var text = ""
+    var edits: [String: PersonalMemoryEdit] = [:]
+    var correction = ChannelProfileCorrection()
+    var dirty: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !correction.text.isEmpty ||
+            edits.values.contains { $0.original != $0.text }
+    }
+}
+
 struct PersonalMemory: View {
     let context: PersonalContext
     @Environment(\.openSettingsPage) private var openPage
@@ -60,6 +83,9 @@ struct PersonalMemory: View {
     @ViewState private var more = false
     @ViewState private var offset = 0
     @ViewState private var evidence: PersonalEvidenceID? = nil
+    @Environment(\.settingsAnchor) private var anchor
+    @ViewState private var draft = PersonalMemoryDraft()
+    @ViewState private var pendingMode: PersonalMemoryMode? = nil
 
     private var counts: SettingValue { memory["counts"] }
     private var totalSummaries: Int { (memory["summaries"]["conv"].int ?? 0) + (memory["summaries"]["month"].int ?? 0) }
@@ -76,17 +102,18 @@ struct PersonalMemory: View {
     }
 
     var body: some View {
-        PersonalForm(action: action, load: load) {
+        PersonalForm(action: action, load: refresh) {
             if memory != .null {
                 Section {
                     HStack {
                         Picker("记忆范围", selection: Binding(get: { scope }, set: { next in
-                            action.run { try await loadScope(next, preserve: false) }
+                            guard next.id != scope.id else { return }
+                            switching { try await loadScope(next, preserve: false) }
                         })) {
-                            ForEach(scopes) { Text($0.name).tag($0) }
+                            ForEach(scopes) { Text("\($0.name)（\($0.count)）").tag($0) }
                         }
                         if scope.kind == .user { Button(syncLabel) { openPage("memory-sync") } }
-                        Button { action.run(load) } label: { Image(systemName: "arrow.clockwise") }.help("刷新")
+                        Button { action.run(refresh) } label: { Image(systemName: "arrow.clockwise") }.help("刷新")
                     }
                     modePicker
                 }
@@ -94,27 +121,80 @@ struct PersonalMemory: View {
                     switch mode {
                     case .profile:
                         PersonalProfile(context: context, scope: scope, memory: memory, action: action,
-                                        evidence: $evidence, reload: reload)
+                                        evidence: $evidence, reload: reload, draft: draft)
                     case .live, .archive, .trash:
-                        PersonalLedger(context: context, scope: scope, mode: mode, items: records,
-                                       limit: memory["limits"]["item"].int ?? 500, action: action,
-                                       evidence: $evidence, reload: reload)
+                        if mode == .live, scope.kind != .bot, !records.isEmpty,
+                           (memory["profile"]["content"].string ?? "").isEmpty {
+                            HStack {
+                                Text("把 \(records.count) 条事实综合为可追溯、可纠偏的画像。")
+                                Spacer()
+                                Button("生成画像") { action.save { try await synthesize() } }.disabled(draft.dirty)
+                            }
+                        }
+                        if mode == .archive { ledger.settingsSection("archive") }
+                        else if mode == .trash { ledger.settingsSection("trash") }
+                        else { ledger }
                         if mode == .live && scope.canClear { clearButton }
                     case .log, .summaries: history
                     }
                 }.id(scope.id + mode.rawValue)
             }
         }
+        .preference(key: SettingsDirty.self, value: draft.dirty)
+        .onChange(of: anchor, initial: true) { _, value in
+            pendingMode = value == "archive" ? .archive : value == "trash" ? .trash : nil
+            followSearch()
+        }
+        .onChange(of: action.busy) { _, busy in if !busy { followSearch() } }
         .sheet(item: $evidence) { item in
             PersonalEvidence(context: context, path: scope.items + [item.id, "evidence"])
         }
     }
 
+    private var ledger: some View {
+        PersonalLedger(context: context, scope: scope, mode: mode, items: records,
+                       limit: memory["limits"]["item"].int ?? 500, action: action,
+                       evidence: $evidence, reload: reload, draft: draft)
+    }
+
+    private func followSearch() {
+        guard let next = pendingMode, !action.busy, memory != .null else { return }
+        pendingMode = nil
+        if next != mode { switching { try await show(next, in: scope, data: memory) } }
+    }
+
+    private func switching(_ operation: @escaping PersonalAction.Operation) {
+        let change: PersonalAction.Operation = {
+            try await operation()
+            draft = PersonalMemoryDraft()
+        }
+        if draft.dirty {
+            action.confirm("有修改还没保存", "继续将丢弃未保存的记忆修改。", "不保存", perform: change)
+        } else { action.run(change) }
+    }
+
+    private func refresh() async throws {
+        if draft.dirty { switching(load) }
+        else { try await load() }
+    }
+
+    private func synthesize() async throws {
+        let result = try await context.api.settings(scope.profile + ["synthesize"], method: "POST")
+        if let error = result["error"].string { action.error = error }
+        else if let skipped = result["skipped"].string { action.notice = skipped }
+        else { action.notice = "已生成综合画像" }
+        try await loadScope(scope, preserve: false)
+    }
+
     private var modePicker: some View {
         Picker("内容", selection: Binding(get: { mode }, set: { next in
-            action.run { try await show(next, in: scope, data: memory) }
+            if next != mode { switching { try await show(next, in: scope, data: memory) } }
         })) {
-            if scope.kind != .bot { Text("综合画像").tag(PersonalMemoryMode.profile) }
+            if scope.kind != .bot {
+                let pending = memory["unsynthesizedCount"].int ?? 0
+                let rev = memory["profile"]["rev"].int ?? 0
+                Text("综合画像" + (pending > 0 ? " +\(pending)" : rev > 0 ? " v\(rev)" : "")).tag(PersonalMemoryMode.profile)
+            }
             Text("事实 \(scope.rows(memory).count)").tag(PersonalMemoryMode.live)
             Text("归档 \(counts["archive"].int ?? 0)").tag(PersonalMemoryMode.archive)
             Text("回收站 \(counts["trash"].int ?? 0)").tag(PersonalMemoryMode.trash)
@@ -130,9 +210,11 @@ struct PersonalMemory: View {
             let warning = personal ? "将永久删除「关于我」、个人记忆、画像、改动记录和摘要。不影响 Bot 和群组记忆。" : "将永久删除「\(scope.name)」全部群组记忆、改动记录和画像，所有成员都会受到影响。"
             action.confirm(title + "？", warning, "永久清空") {
                 try await context.api.settings(scope.root, method: "DELETE")
+                draft = PersonalMemoryDraft()
+                action.notice = "已清空"
                 try await reload()
             }
-        }
+        }.disabled(draft.dirty)
     }
 
     private var history: some View {
@@ -180,10 +262,17 @@ struct PersonalMemory: View {
 
     private func load() async throws {
         let api = try context.api
-        let choices = PersonalMemoryScope.choices(try await api.settings(["account", "memory", "scopes"]))
+        let choices: [PersonalMemoryScope]
+        do { choices = PersonalMemoryScope.choices(try await api.settings(["account", "memory", "scopes"])) }
+        catch {
+            try Task.checkCancellation()
+            guard memory == .null else { throw error }
+            choices = [.me]
+            action.error = "未能获取其他记忆范围：\(error.localizedDescription)"
+        }
         let target = choices.first { $0.id == scope.id } ?? .me
         try await loadScope(target, preserve: memory != .null && target.id == scope.id)
-        scopes = choices
+        scopes = choices.map { $0.id == scope.id ? scope : $0 }
         sync = (try? await api.settings(["account", "memory", "sync"])) ?? .null
     }
 
@@ -192,7 +281,10 @@ struct PersonalMemory: View {
         let data = try await context.api.settings(next.root)
         let hasProfile = next.kind != .bot && data["profile"]["content"].string?.isEmpty == false
         try await show(preserve ? mode : hasProfile ? .profile : .live, in: next, data: data)
-        scope = next
+        var refreshed = next
+        refreshed.count = next.rows(data).count
+        if let index = scopes.firstIndex(where: { $0.id == next.id }) { scopes[index] = refreshed }
+        scope = refreshed
         memory = data
     }
 
@@ -239,19 +331,16 @@ private struct PersonalLedger: View {
     let action: PersonalAction
     @Binding var evidence: PersonalEvidenceID?
     let reload: PersonalAction.Operation
-    @ViewState private var draft = ""
+    @Bindable var draft: PersonalMemoryDraft
     @ViewState private var kind = PersonalMemoryKind.fact
     @ViewState private var search = ""
     @ViewState private var filter = ""
     @ViewState private var shown = 50
-    @ViewState private var editing = ""
-    @ViewState private var edit = ""
 
     private var filtered: [SettingValue] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty || !filter.isEmpty else { return items }
         return items.filter { item in
-            if item.personalID == editing { return true }
             return (filter.isEmpty || (item["kind"].string ?? "fact") == filter)
                 && (query.isEmpty || item["text"].string?.localizedCaseInsensitiveContains(query) == true)
         }
@@ -261,28 +350,35 @@ private struct PersonalLedger: View {
         if mode == .live {
             Section {
                 HStack {
-                    TextField("添加一条记忆…", text: $draft).textFieldStyle(.roundedBorder)
-                        .onSubmit { if valid(draft) { add() } }
+                    TextField("添加到\(scope.name)记忆…", text: $draft.text).textFieldStyle(.roundedBorder)
+                        .onSubmit { if valid(draft.text) { add() } }
                     Picker("类型", selection: $kind) {
                         ForEach(PersonalMemoryKind.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.labelsHidden().frame(width: 78)
-                    Button("添加", action: add).disabled(!valid(draft))
+                    Button("添加", action: add).disabled(!valid(draft.text))
                 }
-                if draft.utf16.count > limit { Text("最多 \(limit) 个字符").foregroundStyle(.red) }
+                if draft.text.utf16.count > limit { Text("最多 \(limit) 个字符").foregroundStyle(.red) }
             }
         }
         Section(mode.rawValue) {
             if !items.isEmpty {
                 HStack {
-                    TextField("搜索记忆", text: $search).textFieldStyle(.roundedBorder)
+                    TextField("搜索记忆", text: $search).textFieldStyle(.roundedBorder).onChange(of: search) { shown = 50 }
                     Picker("类型", selection: $filter) {
                         Text("全部").tag("")
-                        ForEach(PersonalMemoryKind.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 220)
+                        ForEach(PersonalMemoryKind.allCases, id: \.self) { type in
+                            let count = items.count { ($0["kind"].string ?? "fact") == type.rawValue }
+                            Text("\(type.title) \(count)").tag(type.rawValue)
+                        }
+                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 285).onChange(of: filter) { shown = 50 }
                 }
             }
             let rows = filtered
-            if rows.isEmpty { Text(items.isEmpty ? "暂无记忆" : "无匹配记忆").foregroundStyle(.secondary) }
+            if !draft.edits.isEmpty {
+                ForEach(draft.edits.keys.sorted(), id: \.self) { id in
+                    if !rows.prefix(shown).contains(where: { $0.personalID == id }) { editRow(id) }
+                }
+            } else if rows.isEmpty { Text(items.isEmpty ? "暂无记忆" : "无匹配记忆").foregroundStyle(.secondary) }
             ForEach(rows.prefix(shown), id: \.personalID) { item in row(item) }
             if rows.count > shown { Button("展开更多（剩余 \(rows.count - shown) 条）") { shown += 50 } }
         }
@@ -292,30 +388,51 @@ private struct PersonalLedger: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= limit
     }
 
+    @ViewBuilder private func editRow(_ id: String) -> some View {
+        if let edit = draft.edits[id] {
+            VStack(alignment: .leading) {
+                TextEditor(text: Binding(get: { draft.edits[id]?.text ?? "" }, set: { draft.edits[id]?.text = $0 }))
+                    .frame(minHeight: 70)
+                    .onExitCommand { draft.edits[id] = nil }
+                    .onKeyPress(keys: [.return], phases: .down) { key in
+                        guard key.modifiers.contains(.command) || key.modifiers.contains(.control) else { return .ignored }
+                        if valid(edit.text), edit.text != edit.original { patch(id, "text", edit.text) }
+                        return .handled
+                    }
+                HStack {
+                    Text("\(edit.text.utf16.count) / \(limit)").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") { draft.edits[id] = nil }
+                    Button("保存") { patch(id, "text", edit.text) }.disabled(!valid(edit.text) || edit.text == edit.original)
+                }
+            }
+        }
+    }
+
     private func row(_ item: SettingValue) -> some View {
         let id = item.personalID
         let text = item["text"].string ?? ""
         return HStack(alignment: .top) {
-            if editing == id {
-                VStack(alignment: .leading) {
-                    TextEditor(text: $edit).frame(minHeight: 70)
-                    HStack {
-                        Text("\(edit.utf16.count) / \(limit)").foregroundStyle(.secondary)
-                        Spacer()
-                        Button("取消") { editing = ""; edit = "" }
-                        Button("保存") { patch(id, "text", edit) }.disabled(!valid(edit) || edit == text)
-                    }
-                }
+            if draft.edits[id] != nil {
+                editRow(id)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    if mode == .live {
+                        Button { draft.edits[id] = PersonalMemoryEdit(original: text, text: text) } label: {
+                            Text(text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                        }.buttonStyle(.plain).help("编辑记忆")
+                    } else { Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                     Text(meta(item)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { evidence = PersonalEvidenceID(id: id) } label: { Image(systemName: "eye") }.help("来源追溯")
+                let sources = max(item["evidence"].array.count, item["sourceConv"].string == nil ? 0 : 1)
+                Button { evidence = PersonalEvidenceID(id: id) } label: {
+                    Image(systemName: "eye")
+                    if sources > 0 { Text("\(sources)") }
+                }.help(sources > 0 ? "查看 \(sources) 处对话来源" : "来源追溯")
                 if mode == .live {
                     Menu {
-                        Button("编辑") { editing = id; edit = text }.disabled(!editing.isEmpty)
+                        Button("编辑") { draft.edits[id] = PersonalMemoryEdit(original: text, text: text) }
                         let core = item["tier"].string == "core"
                         Button(core ? "取消置顶" : "置顶为核心") { patch(id, "tier", core ? "active" : "core") }
                         Menu("语义类型") {
@@ -331,7 +448,7 @@ private struct PersonalLedger: View {
                     Button("恢复") {
                         if mode == .archive { patch(id, "tier", "active") }
                         else {
-                            action.run {
+                            action.save {
                                 try await context.api.settings(scope.items + [id, "restore"], method: "POST")
                                 try await reload()
                             }
@@ -356,18 +473,17 @@ private struct PersonalLedger: View {
     }
 
     private func add() {
-        action.run {
-            if scope.kind == .user { try await context.api.addMemoryItem(text: draft, kind: kind.rawValue, tier: "core") }
-            else { try await context.api.settings(scope.items, method: "POST", body: ["text": .string(draft), "kind": .string(kind.rawValue)]) }
-            draft = ""; kind = .fact
+        action.save {
+            try await context.api.settings(scope.items, method: "POST", body: ["text": .string(draft.text), "kind": .string(kind.rawValue)])
+            draft.text = ""; kind = .fact
             try await reload()
         }
     }
 
     private func patch(_ id: String, _ key: String, _ value: String) {
-        action.run {
+        action.save {
             try await context.api.settings(scope.items + [id], method: "PATCH", body: [key: .string(value)])
-            if editing == id { editing = ""; edit = "" }
+            draft.edits[id] = nil
             try await reload()
         }
     }

@@ -79,7 +79,7 @@ func renderUsageFixture() throws {
     fleet.currentUserByServer["mac"] = PublicUser(id: "admin", name: "Admin", role: "admin")
     fleet.quotasByServer["mac"] = try fixtureQuotas()
     fleet.metricsByServer["mac"] = try fixtureMetrics()
-    #expect(UsageRingImage.marks.count == 6)
+    #expect(UsageRingImage.marks["load"] != nil && UsageRingImage.marks["process"] != nil)
     let strip = UsageRingImage.image(fleet.compactUsage)
     #expect(strip.isTemplate && strip.size == NSSize(width: 118, height: 22))
     let alert = UsageRingImage.image(fleet.compactUsage, alert: true)
@@ -116,8 +116,12 @@ func usagePanelSizing() throws {
     let sample = try fixtureMetrics()
     var payload = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(sample)) as? [String: Any])
     payload["disk"] = NSNull()
+    payload["cpu"] = ["percent": 23.6, "cores": 12, "loadAvg": [3.0, 2.0, 1.0]]
+    payload["history"] = [["at": 1, "cpuPercent": 32, "memPercent": 16]]
     let diskless = try JSONDecoder().decode(SystemMetricsDTO.self, from: JSONSerialization.data(withJSONObject: payload))
     #expect(UsageRing.hostRings(diskless).map(\.mark) == ["cpu", "mem"])
+    #expect(UsageRing.hostRings(diskless, sidebar: true).first { $0.mark == "load" }?.first.percent == 25)
+    #expect(diskless.history?.last?.cpuPercent == 32)
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     for index in 1...5 {
         let id = "server-\(index)"
@@ -175,6 +179,8 @@ func agentLoftLogoRendering() throws {
 func usageDragOrderMenuBarSelectionAndBusySync() throws {
     let ud = UserDefaults.standard
     let savedSidebarOrder = ud.stringArray(forKey: "usage.sidebarOrder")
+    let savedMetrics = ud.dictionary(forKey: "usage.sidebarMetrics")
+    defer { ud.set(savedMetrics, forKey: "usage.sidebarMetrics") }
     let savedCustom = ud.object(forKey: "usage.menuBarCustomSelection")
     let savedQuotaItems = ud.stringArray(forKey: "usage.menuBarQuotaItems")
     let savedMetricItems = ud.stringArray(forKey: "usage.menuBarMetricItems")
@@ -201,9 +207,19 @@ func usageDragOrderMenuBarSelectionAndBusySync() throws {
     fleet.metricsByServer["nas"] = try fixtureMetrics()
 
     // 1. Sidebar rings can be dragged freely across quota & host resources (no divider restriction)
+    fleet.sidebarMetrics = [:]
+    fleet.setSidebarMetric(server: "mac", metric: "disk", enabled: true)
+    fleet.setSidebarMetric(server: "mac", metric: "process", enabled: false)
     #expect(fleet.orderedSidebarUsage.map(\.id) == ["quota:claude:main", "quota:codex:main", "host:cpu", "host:mem", "host:disk"])
     fleet.moveSidebarUsageRing(from: "host:cpu", to: "quota:claude:main", after: false)
     #expect(fleet.orderedSidebarUsage.map(\.id) == ["host:cpu", "quota:claude:main", "quota:codex:main", "host:mem", "host:disk"])
+
+    fleet.setSidebarMetric(server: "mac", metric: "process", enabled: true)
+    #expect(fleet.orderedSidebarUsage.last?.mark == "process")
+    #expect(!fleet.sidebarMetricEnabled(server: "nas", metric: "process"))
+    fleet.setSidebarMetric(server: "mac", metric: "cpu", enabled: false)
+    #expect(!fleet.orderedSidebarUsage.contains { $0.mark == "cpu" })
+    #expect(fleet.compactUsage.contains { $0.mark == "cpu" })
 
     // 2. Custom multi-server menu bar selection builds independent status items with stable autosave names
     fleet.menuBarUseCustomSelection = true

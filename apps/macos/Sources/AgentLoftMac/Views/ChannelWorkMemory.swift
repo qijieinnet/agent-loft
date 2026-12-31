@@ -46,7 +46,11 @@ private struct ChannelSynthesisIssue: LocalizedError {
 struct ChannelMemoryPage: View {
     let store: WorkspaceSettingsStore
     @ViewState private var draft: String? = nil
-    @ViewState private var conflict: ChannelNotebook? = nil
+    @ViewState private var base: ChannelNotebook? = nil
+    private var conflict: ChannelNotebook? {
+        guard let base, let draft, base.conflicts(with: notebook, draft: draft) else { return nil }
+        return notebook
+    }
     @ViewState private var showProfile: Bool? = nil
     @ViewState private var newItem = ""
     @ViewState private var kind = PersonalMemoryKind.fact
@@ -100,7 +104,13 @@ struct ChannelMemoryPage: View {
         VStack(alignment: .leading, spacing: 7) {
             WorkspaceField("共享状态本 · 版本 \(notebook.rev)", text: Binding(
                 get: { draft ?? notebook.content },
-                set: { draft = $0 == notebook.content && conflict == nil ? nil : $0 }
+                set: { value in
+                    if value == notebook.content { discardNotebook() }
+                    else {
+                        if base == nil { base = notebook }
+                        draft = value
+                    }
+                }
             ), placeholder: "项目约定、进展与待办…", lines: 5, limit: 8000)
             if let conflict {
                 Text("状态本已被其他成员修改 · rev \(conflict.rev)").fontWeight(.medium)
@@ -108,13 +118,13 @@ struct ChannelMemoryPage: View {
                     .foregroundStyle(SidebarPalette.soft).textSelection(.enabled)
                 Button("放弃草稿并载入最新状态本") {
                     confirmation = .init(title: "放弃当前草稿？", message: "将重新载入共享状态本。", button: "放弃草稿") {
-                        store.reload()
+                        discardNotebook()
                     }
                 }
             }
             if let draft {
                 HStack {
-                    if conflict == nil { Button("取消") { self.draft = nil } }
+                    if conflict == nil { Button("取消") { discardNotebook() } }
                     WorkspaceSave(dirty: true) {
                         if conflict != nil || draft.isEmpty {
                             confirmation = .init(title: draft.isEmpty ? "清空共享状态本？" : "覆盖最新状态本？",
@@ -128,17 +138,22 @@ struct ChannelMemoryPage: View {
         }
     }
 
+    private func discardNotebook() {
+        draft = nil
+        base = nil
+        store.error = nil
+    }
+
     private func saveNotebook(_ text: String) {
-        let base = conflict ?? notebook
+        let expected = notebook
         store.perform("状态本已保存") { api in
-            // PUT only accepts content. Check the latest shared copy before replacing it.
-            let current = try await api.settings(store.path)
-            let latest = ChannelNotebook(current["notebook"])
-            if base.conflicts(with: latest, draft: text) {
-                conflict = latest
+            // Group PUT accepts only content. Compare against the exact copy the user reviewed.
+            try await store.refreshDetail(api)
+            if expected.conflicts(with: notebook, draft: text) {
+                base = expected
                 throw LoftAPIError.conflict("状态本有更新，请对照最新内容后再保存。")
             }
-            if latest.content != text {
+            if notebook.content != text {
                 try await api.settings(store.path + ["notebook"], method: "PUT", body: ["content": .string(text)])
             }
         }
@@ -162,8 +177,9 @@ struct ChannelMemoryPage: View {
                 Button(count > 0 ? "来源追溯 · \(count)" : "来源追溯") { evidence = PersonalEvidenceID(id: item.agentID) }
                 Button("删除", role: .destructive) {
                     confirmation = .init(title: "删除这条群组记忆？", message: item["text"].string ?? "", button: "删除") {
-                        store.perform("已删除群组记忆") { api in
+                        store.perform("", reload: false) { api in
                             try await api.settings(store.path + ["memories", item.agentID], method: "DELETE")
+                            try await refreshItems(api, notice: "已删除群组记忆")
                         }
                     }
                 }.disabled(editingMemory)
@@ -178,9 +194,19 @@ struct ChannelMemoryPage: View {
     private func addItem() {
         guard canAdd else { return }
         let fields: AgentFields = ["text": .string(trimmedItem), "kind": .string(kind.rawValue)]
-        store.perform("已添加群组记忆") { api in
+        store.perform("", reload: false) { api in
             try await api.settings(store.path + ["memories"], method: "POST", body: fields)
+            newItem = ""
+            kind = .fact
+            try await refreshItems(api, notice: "已添加群组记忆")
         }
+    }
+
+    private func refreshItems(_ api: LoftAPIClient, notice: String) async throws {
+        guard try store.api === api else { return }
+        showProfile = false
+        store.notice = notice
+        try await store.refreshDetail(api)
     }
 
     @ViewBuilder private var profileEditor: some View {
@@ -250,8 +276,15 @@ struct ChannelMemoryPage: View {
         return Button(title) {
             guard let fields else { return }
             confirmation = .init(title: title + "？", message: "将新增受保护的群组记忆，并归档所选段落引用的 \(selected.citations.count) 条旧记忆。", button: title) {
-                store.perform(forbid ? "已设为禁区" : "已更新画像") { api in
-                    try await api.settings(profilePath + ["correct"], method: "POST", body: fields)
+                store.perform("", reload: false) { api in
+                    let result = try await api.settings(profilePath + ["correct"], method: "POST", body: fields)
+                    guard try store.api === api else { return }
+                    let compiled = result["recompiled"].bool == true ? "已重编译" : "已局部更新"
+                    store.notice = "\(compiled)画像，已归档 \(result["archivedIds"].array.count) 条旧记忆"
+                    selection = nil
+                    correction = ChannelProfileCorrection()
+                    revisions = result["revisions"].array
+                    try await store.refreshDetail(api)
                 }
             }
         }.disabled(fields == nil)

@@ -27,12 +27,14 @@ struct AgentCommandList: Equatable {
     }
 
     mutating func update(_ command: AgentFields, at index: Int?) {
-        if let index {
-            rows[index] = .object(rows[index].object.merging(command) { _, new in new })
-        } else {
+        var row = index.map { rows[$0].object } ?? ["source": .string("custom"), "hidden": .bool(false), "runnable": .bool(true)]
+        row.merge(command) { _, new in new }
+        row["args"] = row["prompt"]?.string?.contains("$ARGUMENTS") == true ? .string("[参数]") : nil
+        if let index { rows[index] = .object(row) }
+        else {
             let last = rows.lastIndex { $0["source"] == .string("custom") }
                 ?? rows.lastIndex { $0["source"] == .string("agent-loft") }
-            rows.insert(.object(command.merging(["source": .string("custom"), "hidden": .bool(false)]) { _, new in new }), at: (last ?? -1) + 1)
+            rows.insert(.object(row), at: (last ?? -1) + 1)
         }
     }
 
@@ -59,7 +61,7 @@ struct AgentCommands: View {
     @ViewState private var editor = false
     @ViewState private var deleting: Int? = nil
     @ViewState private var resetting = false
-    @ViewState private var showingSync = false
+    @Environment(\.openSettingsPage) private var openPage
     @ViewState private var loaded = false
     @ViewState private var busy = false
     @ViewState private var failure = ""
@@ -103,8 +105,7 @@ struct AgentCommands: View {
             Divider()
             HStack {
                 Button("恢复默认") { resetting = true }.disabled(!loaded)
-                Button("飞书同步") { showingSync = true }
-                    .popover(isPresented: $showingSync) { AgentCommandSync(api: context.api) }
+                Button("飞书同步") { openPage("feishu/slash") }
                 if !failure.isEmpty { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
                 else { Text(saved ? "已保存" : "隐藏后仍可手动输入。保存后同步到飞书。").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
@@ -113,6 +114,7 @@ struct AgentCommands: View {
             }.padding()
         }
         .disabled(busy)
+        .settingsSaving(busy && loaded)
         .task { if !loaded { await load() } }
         .onChange(of: commands) { _, current in
             dirty = original != current
@@ -129,7 +131,7 @@ struct AgentCommands: View {
         .confirmationDialog("删除这条自定义命令？保存后生效。", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), titleVisibility: .visible, presenting: deleting) { i in
-            Button("删除", role: .destructive) { commands.rows.remove(at: i) }
+            Button("删除", role: .destructive) { commands.rows.remove(at: i); search = "" }
         }
     }
 
@@ -189,54 +191,6 @@ struct AgentCommands: View {
     }
 }
 
-private struct AgentCommandSync: View {
-    let api: LoftAPIClient
-    @ViewState private var bots: [SettingValue] = []
-    @ViewState private var failure = ""
-    @ViewState private var loading = true
-    @ViewState private var revision = 0
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("飞书指令面板").font(.headline)
-                Spacer()
-                if loading { ProgressView().controlSize(.small) }
-                Button("立即同步") { revision += 1 }.disabled(loading)
-            }
-            if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
-            else if !loading && bots.isEmpty { Text("没有运行中的飞书机器人。") }
-            ForEach(bots, id: \.agentID) { bot in
-                let status = bot["status"]
-                Text(bot.agentName).fontWeight(.medium)
-                switch status["state"].string {
-                case "syncing": Text("正在同步…")
-                case "error": Text(status["error"].string ?? "同步失败").foregroundStyle(.red)
-                case "done":
-                    Text("已同步 \(status["registered"].int ?? 0) 条，约 5～8 分钟后生效。")
-                    if !status["skipped"].array.isEmpty { Text("已跳过：" + status["skipped"].agentStrings.joined(separator: "、")).foregroundStyle(.secondary) }
-                default: Text("等待首次同步")
-                }
-            }
-        }.padding().frame(width: 340)
-        .task(id: revision) {
-            loading = true; failure = ""
-            defer { loading = false }
-            do {
-                if revision > 0 {
-                    _ = try await api.settings(["feishu", "slash", "sync"], method: "POST")
-                    try await Task.sleep(for: .milliseconds(500))
-                }
-                while !Task.isCancelled {
-                    bots = try await api.settings(["feishu", "slash"])["bots"].array
-                    guard bots.contains(where: { $0["status"]["state"] == .string("syncing") }) else { return }
-                    try await Task.sleep(for: .seconds(2))
-                }
-            } catch { if !Task.isCancelled { failure = error.localizedDescription } }
-        }
-    }
-}
-
 private struct AgentCommandEditor: View {
     let entry: SettingValue?
     let names: Set<String>
@@ -257,9 +211,9 @@ private struct AgentCommandEditor: View {
                     Text("$ARGUMENTS 会被替换为参数；不写则将参数附在末尾。").foregroundStyle(.secondary)
                 }
             }.formStyle(.grouped)
-            AgentSheetBar(action: "应用", failure: failure) { submit() }
+            AgentSheetBar(action: "应用", failure: failure, dirty: fields != (entry?.object ?? [:])) { submit() }
         }.frame(width: 480, height: 420)
-        .onAppear { fields = entry?.object ?? [:] }
+        .onAppear { if fields.isEmpty { fields = entry?.object ?? [:] } }
     }
 
     private func submit() {

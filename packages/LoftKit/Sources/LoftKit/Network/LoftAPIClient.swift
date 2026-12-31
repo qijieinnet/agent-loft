@@ -1476,9 +1476,15 @@ public actor LoftAPIClient {
             throw LoftAPIError.invalidResponse
         }
 
-        let waitsForModel = method == "POST" && segments.starts(with: ["api", "account", "memory"]) &&
-            ["curate", "consolidate", "synthesize", "correct"].contains(segments.last ?? "")
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: waitsForModel ? 180 : 25)
+        let timeout: TimeInterval
+        if method == "POST", segments.starts(with: ["api", "system", "backup"]) {
+            timeout = 600
+        } else if method == "POST", ["curate", "consolidate", "synthesize", "correct"].contains(segments.last ?? ""),
+                  segments.starts(with: ["api", "account", "memory"]) ||
+                  (segments.count == 5 && segments.starts(with: ["api", "channels"]) && segments[3] == "memory-profile") {
+            timeout = 180
+        } else { timeout = 25 }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (k, v) in gatewayHeaders {
@@ -1500,6 +1506,9 @@ public actor LoftAPIClient {
         }
         if let ct = http.value(forHTTPHeaderField: "Content-Type"),
            ct.lowercased().contains("text/html") {
+            if (500...599).contains(http.statusCode) {
+                throw LoftAPIError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+            }
             throw LoftAPIError.gatewayLoginRequired(baseURL)
         }
         if http.statusCode == 401 {

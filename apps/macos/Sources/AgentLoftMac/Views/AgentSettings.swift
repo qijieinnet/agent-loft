@@ -6,6 +6,8 @@ struct AgentSettings: View {
     let server: String
     let page: String
     var preferredEngine: String? = nil
+    @Environment(\.settingsEngineChanged) private var engineChanged
+    @ViewState private var saving = false
     @ViewState private var selection = ""
     @ViewState private var pending = ""
     @ViewState private var dirty = false
@@ -42,7 +44,7 @@ struct AgentSettings: View {
                     if dirty { pending = next } else { selection = next }
                 })) {
                     ForEach(options, id: \.self) { Text(AgentSettingsContext.label($0)).tag($0) }
-                }.padding(.horizontal, 20).padding(.vertical, 10)
+                }.padding(.horizontal, 20).padding(.vertical, 10).disabled(saving)
                 Divider()
                 Group {
                     switch page {
@@ -54,6 +56,8 @@ struct AgentSettings: View {
                 }.id(engine)
             }
             .onAppear { if selection.isEmpty { selection = engine } }
+            .onChange(of: engine, initial: true) { _, id in engineChanged(id) }
+            .onPreferenceChange(SettingsSaving.self) { [binding = $saving] value in binding.wrappedValue = value }
             .preference(key: SettingsDirty.self, value: dirty)
             .confirmationDialog("放弃未保存的修改并切换引擎？", isPresented: Binding(
                 get: { !pending.isEmpty }, set: { if !$0 { pending = "" } }
@@ -154,8 +158,11 @@ struct AgentModelPicker: View {
     var strict = false
 
     private var picked: ConversationModelItem? {
-        if !model.isEmpty, let item = models.first(where: { $0.id == model }) { return item }
-        return models.first { $0.isDefault == true || $0.id == "default" }
+        if !model.isEmpty {
+            let match = models.first { $0.id == model }
+            if match != nil || !expert { return match }
+        }
+        return models.first { $0.isDefault == true || (!expert && $0.id == "default") }
             ?? (expert ? models.first { $0.efforts?.isEmpty == false } : nil)
     }
 
@@ -165,7 +172,9 @@ struct AgentModelPicker: View {
             if let effort { TextField("思考程度", text: effort, prompt: Text("默认")) }
         } else {
             Picker("模型", selection: $model) {
-                Text(defaultLabel).tag("")
+                if expert, let item = models.first(where: { $0.isDefault == true }) ?? models.first(where: { $0.id == "default" }) {
+                    Text("默认（\(item.label.isEmpty ? item.id : item.label)）").tag("")
+                } else { Text(defaultLabel).tag("") }
                 if !model.isEmpty && (model == "default" || !models.contains(where: { $0.id == model })) {
                     Text("\(model)（当前值）").tag(model)
                 }
@@ -198,17 +207,24 @@ struct AgentSheetBar: View {
     var disabled = false
     var busy = false
     var failure: String?
+    var dirty = false
+    @ViewState private var discarding = false
     let submit: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Divider()
         HStack {
-            Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("取消") { if dirty { discarding = true } else { dismiss() } }.keyboardShortcut(.cancelAction)
             Spacer()
             if let failure { Text(failure).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             if busy { ProgressView().controlSize(.small) }
             Button(action, action: submit).keyboardShortcut(.defaultAction).disabled(disabled)
         }.padding(14).disabled(busy)
+        .interactiveDismissDisabled(dirty || busy)
+        .confirmationDialog("放弃未保存的修改？", isPresented: $discarding, titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
     }
 }

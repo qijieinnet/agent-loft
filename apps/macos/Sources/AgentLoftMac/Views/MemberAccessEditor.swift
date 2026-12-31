@@ -1,104 +1,230 @@
 import LoftKit
 import SwiftUI
 
+struct MemberTarget: Identifiable {
+    var user: SettingValue = .null
+    var devices = false
+    var id: String { user.agentID + (devices ? ":devices" : ":edit") }
+}
+
+struct MemberDraft: Equatable {
+    static let capabilities = [("remote", "远程终端与桌面"), ("files", "工作区面板"), ("gitRemote", "Git 远程操作"),
+                               ("deviceBrowser", "浏览器控制"), ("deviceDesktop", "电脑桌面控制")]
+    static let groups = [("experts", "共享专家"), ("agents", "内置 Agent"), ("servers", "服务器切换")]
+    var name: String
+    var password = ""
+    var role: String
+    var flags: AgentFields = [:]
+    var grants: AgentFields = [:]
+    var selections: AgentFields = [:]
+
+    init(_ user: SettingValue) {
+        name = user.agentName
+        role = user["role"].string ?? "member"
+        for (key, _) in Self.capabilities { flags[key] = .bool(user[key].bool == true) }
+        for (key, _) in Self.groups { grants[key] = user["permissions"][key] }
+    }
+
+    mutating func setUnlimited(_ unlimited: Bool, key: String, ids: [String]) {
+        if unlimited {
+            selections[key] = grants[key]
+            grants[key] = .null
+        } else {
+            grants[key] = selections[key] ?? .agentList(ids)
+        }
+    }
+
+    var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func validation(creating: Bool) -> String? {
+        if creating && trimmedName.wholeMatch(of: /[\p{L}\p{N}_.@-]{1,32}/.matchingSemantics(.unicodeScalar)) == nil {
+            return "用户名为 1～32 个文字、数字或 _ . @ -"
+        }
+        if (creating || !password.isEmpty) && !(8...256).contains(password.utf16.count) { return "密码需为 8～256 位" }
+        return nil
+    }
+
+    func payload(for user: SettingValue) -> AgentFields {
+        let creating = user == .null
+        var body: AgentFields = [:]
+        if creating { body["name"] = .string(trimmedName) }
+        if role != user["role"].string { body["role"] = .string(role) }
+        if !password.isEmpty { body["password"] = .string(password) }
+        if role == "member" {
+            for (key, value) in flags where creating || value.bool != (user[key].bool == true) { body[key] = value }
+            let changes = grants.filter { creating || $0.value != user["permissions"][$0.key] }
+            if !changes.isEmpty { body["permissions"] = .object(changes) }
+        }
+        return body
+    }
+
+    func warning(for user: SettingValue, isMe: Bool) -> String {
+        let patch = payload(for: user)
+        var lines: [String] = []
+        if patch["role"] == .string("admin") { lines.append("管理员能修改全部设置、管理用户，并可操作服务器和设备。只给完全信任的人开通。") }
+        if patch["remote"] == .bool(true) { lines.append("终端和桌面能以主机账号直接读写文件（包括其他人的对话和配置密钥）、安装软件、停止服务，不经过授权卡。") }
+        if patch["files"] == .bool(true) { lines.append("工作区面板允许读写、上传、删除工作区文件及操作 Git，不经过授权卡。") }
+        if patch["gitRemote"] == .bool(true) { lines.append("Git 远程操作会使用服务器账号和密钥获取、拉取、推送，不会强制推送。") }
+        if patch["deviceBrowser"] == .bool(true) { lines.append("全局启用 agent-browser 时，智能体可以通过内置浏览器操作网页。") }
+        if patch["deviceDesktop"] == .bool(true) { lines.append("全局启用 cua-driver 时，智能体能查看本机屏幕并模拟鼠键操作桌面。") }
+        if (user != .null && patch["deviceBrowser"] == .bool(false)) || (user["role"].string == "admin" && role == "member" && flags["deviceBrowser"] != .bool(true)) {
+            lines.append("失去浏览器控制权限将关闭会话并清除该账号的浏览器配置。")
+        }
+        if user != .null && !password.isEmpty { lines.append(isMe ? "其他设备将下线，本机会用新密码重新登录。" : "重置密码将让该账号的设备全部下线。") }
+        return lines.joined(separator: "\n\n")
+    }
+}
+
 struct MemberAccessEditor: View {
     @Environment(\.dismiss) private var dismiss
-    let fleet: FleetStore
-    let server: String
-    let member: UserAccountDTO
-    let onSave: () -> Void
-    @ViewState private var resources: SettingValue = .null
-    @ViewState private var fields: AgentFields = [:]
-    @ViewState private var original: AgentFields = [:]
-    @ViewState private var grants: AgentFields = [:]
-    @ViewState private var password = ""
+    let context: PersonalContext
+    let member: SettingValue
+    let resources: SettingValue
+    let isMe: Bool
+    let onSave: (String) -> Void
+    @ViewState private var draft: MemberDraft
     @ViewState private var confirm = false
     @ViewState private var error: String? = nil
     @ViewState private var busy = false
+    private var creating: Bool { member == .null }
 
-    private let capabilities = [("remote", "远程终端与桌面"), ("files", "工作区面板"), ("gitRemote", "Git 远程操作"),
-                                ("deviceBrowser", "浏览器控制"), ("deviceDesktop", "电脑桌面控制")]
-    private let groups = [("experts", "共享专家"), ("agents", "内置 Agent"), ("servers", "服务器切换")]
+    init(context: PersonalContext, member: SettingValue, resources: SettingValue, isMe: Bool, onSave: @escaping (String) -> Void) {
+        self.context = context
+        self.member = member
+        self.resources = resources
+        self.isMe = isMe
+        self.onSave = onSave
+        _draft = ViewState(wrappedValue: MemberDraft(member))
+    }
 
     var body: some View {
+        let validation = draft.validation(creating: creating)
+        let changed = creating ? draft != MemberDraft(.null) : !draft.payload(for: member).isEmpty
+        let warning = draft.warning(for: member, isMe: isMe)
         VStack(spacing: 0) {
             Form {
-                Section("成员 · \(member.name)") {
-                    Picker("身份", selection: $fields.agentText("role")) {
-                        Text("成员").tag("member")
-                        Text("管理员").tag("admin")
-                    }
-                    SecureField("重置密码（至少 8 位，留空不改）", text: $password)
-                }
-                if fields["role"] == .string("member") {
-                    Section("设备与工作区") {
-                        ForEach(capabilities, id: \.0) { key, title in
-                            Toggle(title, isOn: $fields.agentFlag(key))
-                                .disabled(key == "gitRemote" && fields["files"] != .bool(true) && fields[key] != .bool(true))
+                Section(creating ? "添加成员" : "账号 · \(member.agentName)") {
+                    if creating { TextField("用户名", text: $draft.name) }
+                    SecureField(creating ? "初始密码" : "重置密码（留空不改）", text: $draft.password).textContentType(.newPassword)
+                    if !isMe {
+                        Picker("身份", selection: $draft.role) {
+                            Text("成员").tag("member")
+                            Text("管理员").tag("admin")
                         }
                     }
-                    ForEach(groups, id: \.0) { key, title in scope(key, title) }
+                    Text(creating ? "密码 8～256 位。请让对方登录后在「账号与设备」里修改。" : "重置密码会让其他登录设备下线。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if let error { Text(error).foregroundStyle(.red) }
-            }.formStyle(.grouped).disabled(busy || resources == .null)
-            Divider()
-            HStack {
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { confirm = true }.keyboardShortcut(.defaultAction)
-                    .disabled(resources == .null || busy || (!password.isEmpty && !(8...256).contains(password.utf16.count)))
-            }.padding(14)
-        }.frame(width: 500, height: 540)
-        .task { await load() }
-        .alert("更新「\(member.name)」的权限？", isPresented: $confirm) {
+                if draft.role == "member" {
+                    Section("设备与工作区") {
+                        ForEach(MemberDraft.capabilities, id: \.0) { key, title in
+                            Toggle(title, isOn: $draft.flags.agentFlag(key))
+                                .disabled(key == "gitRemote" && !creating && draft.flags["files"] != .bool(true) && draft.flags[key] != .bool(true))
+                        }
+                        Text("Git 远程操作需要同时启用工作区面板。终端、桌面及设备控制还需打开实例总开关。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(MemberDraft.groups, id: \.0) { key, title in scope(key, title) }
+                    Text("自己创建的专家仍可使用。内置 Agent 权限不影响已授权的专家。当前服务器始终可用，其他服务器需要分别登录。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.formStyle(.grouped).disabled(busy)
+            AdminEditBar(label: creating ? "添加" : "保存", dirty: changed, busy: busy,
+                         error: error ?? (changed ? validation : nil), disabled: !changed || validation != nil) {
+                if warning.isEmpty { Task { await save() } } else { confirm = true }
+            }
+        }.frame(width: 530, height: isMe ? 250 : 540)
+        .alert("\(creating ? "添加" : "更新")「\(draft.trimmedName)」？", isPresented: $confirm) {
             Button("取消", role: .cancel) {}
-            Button("确认更新") { Task { await save() } }
-        } message: {
-            Text("远程控制可以读写服务器文件并以主机账号执行命令，Git 操作使用服务器的凭据，桌面控制可查看屏幕并操作鼠键。请只授权可信成员。重置密码会使其设备全部下线。")
-        }
+            Button("确认\(creating ? "添加" : "更新")", role: .destructive) { Task { await save() } }
+        } message: { Text(warning) }
+        .onChange(of: draft) { error = nil }
     }
 
     private func scope(_ key: String, _ title: String) -> some View {
         let known = resources[key].array
-        let ids = known.compactMap { $0["id"].string }
-        let missing = (grants[key]?.agentStrings ?? []).filter { !ids.contains($0) }
+        let ids = known.map(\.agentID)
+        let missing = member["permissions"][key].agentStrings.filter { !ids.contains($0) }
         return Section(title) {
-            Toggle("全部允许（含以后新增）", isOn: Binding(get: { grants[key] == .null || grants[key] == nil },
-                    set: { grants[key] = $0 ? .null : .agentList(ids) }))
-            if case .array = grants[key] {
-                ForEach(ids + missing, id: \.self) { id in
-                    let name = known.first { $0["id"].string == id }?["name"].string ?? "\(id)（暂不可用）"
-                    Toggle(name, isOn: $grants.agentContains(key, id))
-                }
+            Toggle("全部允许（含以后新增）", isOn: Binding(get: { draft.grants[key] == .null },
+                    set: { draft.setUnlimited($0, key: key, ids: ids) }))
+            if case .array = draft.grants[key] {
+                Text(ids.isEmpty && missing.isEmpty ? "暂无可选项" : "仅允许勾选项，可全部取消。")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(known, id: \.agentID) { item in Toggle(item.agentName, isOn: $draft.grants.agentContains(key, item.agentID)) }
+                ForEach(missing, id: \.self) { id in Toggle("\(id)（暂不可用）", isOn: $draft.grants.agentContains(key, id)) }
             }
         }
     }
 
-    private func load() async {
-        busy = true
-        defer { busy = false }
-        do {
-            let data = try await fleet.sessionClient(server).settings(["users"])
-            guard let row = data["users"].array.first(where: { $0["id"].string == member.id }),
-                  data["me"].string != member.id else { throw LoftAPIError.invalidResponse }
-            original = row.object
-            fields = original
-            grants = row["permissions"].object
-            resources = data["resources"]
-        } catch { self.error = error.localizedDescription }
-    }
-
     private func save() async {
+        guard !busy else { return }
         busy = true
         defer { busy = false }
         do {
-            var patch = fields.filter { original[$0.key] != $0.value }
-            if grants != (original["permissions"]?.object ?? [:]) { patch["permissions"] = .object(grants) }
-            if !password.isEmpty { patch["password"] = .string(password) }
-            if !patch.isEmpty { try await fleet.sessionClient(server).settings(["users", member.id], method: "PATCH", body: patch) }
-            onSave()
+            let result = try await context.api.settings(creating ? ["users"] : ["users", member.agentID],
+                                                        method: creating ? "POST" : "PATCH", body: draft.payload(for: member))
+            if isMe && !draft.password.isEmpty {
+                let password = draft.password
+                draft.password = ""
+                do { try await context.relogin(name: result.agentName, password: password) }
+                catch { self.error = "密码已修改，请用新密码重新登录：\(error.localizedDescription)"; return }
+            }
+            onSave("已\(creating ? "添加" : "更新")「\(result.agentName)」")
             dismiss()
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct MemberDevices: View {
+    @Environment(\.dismiss) private var dismiss
+    let context: PersonalContext
+    let user: SettingValue
+    let me: String
+    let changed: () -> Void
+    @ViewState private var sessions: [SettingValue]? = nil
+    @ViewState private var action = PersonalAction()
+
+    static func owned(_ sessions: [SettingValue], user: String, me: String) -> [SettingValue] {
+        sessions.filter { ($0["userId"].string ?? me) == user }.sorted {
+            let lhs = $0["current"].bool == true, rhs = $1["current"].bool == true
+            if lhs != rhs { return lhs }
+            return ($0["lastSeen"].double ?? 0) > ($1["lastSeen"].double ?? 0)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(user.agentName) · 登录设备").font(.headline)
+                Spacer()
+                Button("刷新") { action.run(load) }.disabled(action.busy)
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).disabled(action.saving)
+            }.padding()
+            Divider()
+            PersonalForm(action: action, load: load) {
+                if let sessions {
+                    Section("已登录的网页设备（\(sessions.count)）") {
+                        if sessions.isEmpty { Text("暂无登录设备").foregroundStyle(.secondary) }
+                        ForEach(sessions, id: \.agentID) { session in
+                            PersonalWebSessionRow(device: session, showOwner: false) {
+                                let label = String((session["userAgent"].string ?? "").prefix(80))
+                                action.confirm("让这台设备下线？", "\(label)（\(session["ip"].string ?? "")）需要重新登录。", "下线") {
+                                    let result = try await context.api.settings(["web-sessions", "revoke"], method: "POST", body: ["id": session["id"]])
+                                    action.notice = result["ok"].bool == true ? "已下线" : "设备已不在登录列表中"
+                                    changed()
+                                    try await load()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }.frame(width: 520, height: 410).interactiveDismissDisabled(action.saving)
+    }
+
+    private func load() async throws {
+        let result = try await context.api.settings(["web-sessions"])
+        sessions = Self.owned(result.array, user: user.agentID, me: me)
     }
 }

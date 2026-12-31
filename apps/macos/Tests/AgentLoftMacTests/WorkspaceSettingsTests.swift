@@ -4,13 +4,6 @@ import SwiftUI
 import Testing
 @testable import AgentLoftMac
 
-private extension WorkspaceSubject {
-    var subpages: [WorkspacePage] {
-        isBot ? [.identity, .commands, .runner, .ops, .notebook, .routines, .requests, .activity, .members, .memory]
-              : [.bots, .members, .tasks, .memory, .commands, .rules, .folders, .feishu, .history]
-    }
-}
-
 private let botJSON = #"""
 {"id":"b","isOwner":true,"agent":"codex","engine":"codex","expert":{"name":"Codex","builtin":true},
  "name":"马文","description":"代码审查与开发","cwd":"/workspace/agent-loft","soul":"专注可维护性，关注实际使用体验。",
@@ -45,6 +38,28 @@ private let groupDetail = #"""
  "tasks":[{"id":"w","ownerBotId":"b","state":"completed","instruction":"核对设置页面中的交互控件"}]}
 """#
 
+private enum SettingsFixtures {
+    private static let engines = AgentSettingsContext.engines
+    static let config: String = {
+        let agents = engines.map { #""\#($0)":{"enabled":true,"sandbox":"workspace-write","models":[]}"# }.joined(separator: ",")
+        return #"""
+        {"web":{"host":"127.0.0.1","port":8800,"quotaEnabled":true,"quotaRefreshMin":10},
+         "agents":{\#(agents)},"workspaceRoot":"/workspace","sessionTtlMs":3600000,"approvalTimeoutMs":300000,
+         "remote":{"terminal":true,"desktop":true,"desktopSource":"auto","display":"","keepAliveMin":30},
+         "network":{"local":true},"servers":{"selfName":"Studio","selfIcon":"","list":[],"embedders":[]},
+         "feishu":{"bots":[{"id":"f1","name":"构建通知","enabled":true,"experts":["codex"],"defaultExpert":"codex"}]}}
+        """#
+    }()
+    static let defaults: String = {
+        let agents = engines.map { #""\#($0)":{"skills":null,"mcp":[],"permission":"ask"}"# }.joined(separator: ",")
+        return #"{"agents":{\#(agents)},"skills":[{"id":"review","name":"代码检查"}],"mcp":[{"id":"docs","name":"资料服务"}]}"#
+    }()
+    static let health: String = {
+        let rows = engines.map { #"{"id":"\#($0)","label":"\#($0)","enabled":true,"installed":true,"loggedIn":true}"# }.joined(separator: ",")
+        return #"{"agents":[\#(rows)]}"#
+    }()
+}
+
 private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "workspace.invalid" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -66,8 +81,51 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
         let reply: String
         switch (request.httpMethod, url.path) {
         case ("GET", "/api/bots/b"): reply = botDetail
+        case ("GET", "/api/channels/g/memory-profile"):
+            status = 503; reply = "<html>upstream unavailable</html>"
+        case ("POST", "/api/channels/g/memory-profile/synthesize"), ("POST", "/api/system/backup/sync"), ("POST", "/api/account/memory/curate"):
+            reply = "{\"timeout\":\(request.timeoutInterval)}"
+        case ("GET", "/api/me"): reply = #"{"user":{"id":"me","name":"林青","role":"admin"}}"#
+        case ("GET", "/api/web-sessions"): reply = #"[{"id":"w1","userId":"me","userAgent":"Safari · macOS","lastSeen":1861848000000}]"#
+        case ("GET", "/api/auth/devices"): reply = #"{"devices":[{"id":"d1","userId":"me","deviceName":"Studio","platform":"macOS","current":true,"lastSeen":1861848000000}]}"#
+        case ("GET", "/api/tasks"): reply = #"{"tz":"Asia/Shanghai","tasks":[{"id":"t","title":"每日构建巡检","push":["web"],"notify":"smart"}]}"#
+        case ("GET", "/api/push"): reply = #"{"subscriptions":[{"label":"Safari · macOS","createdAt":1861848000000}]}"#
+        case ("GET", "/api/account/memory/scopes"): reply = #"{"user":{"counts":{"active":1}}}"#
+        case ("GET", "/api/account/memory"): reply = #"{"enabled":true,"about":"偏好简短的项目进度与清单。","chatHistory":true,"items":[{"id":"m_f","text":"使用中文交流","kind":"preference"}],"curate":{"when":"daily","dailyHour":9,"scope":"all","agent":"auto","consolidateWhen":"weekly"},"searchStats":{"searches":10,"empty":1}}"#
+        case ("GET", "/api/account/history"): reply = #"{"count":32,"conversations":4}"#
+        case ("GET", "/api/account/memory/items"): reply = #"{"items":[]}"#
+        case ("GET", "/api/account/memory/sync"), ("GET", "/api/account/memos/sync"): reply = #"{"mode":"off","links":[],"availableLinks":[]}"#
+        case ("GET", "/api/account/links"): reply = #"{"selfName":"Studio","availableScopes":[{"id":"memory","label":"记忆"},{"id":"memos","label":"备忘录"}]}"#
+        case ("GET", "/api/account/weixin"): reply = #"{"linked":true,"boundAt":\#(workspaceNow - 86400000),"lastInboundAt":\#(workspaceNow - 300000),"status":{"state":"connected"},"wechatShort":"工作账号","expert":"codex","experts":[{"id":"codex","label":"Codex"}],"bots":[{"botId":"b","convKey":"main","label":"马文"}]}"#
+        case ("GET", "/api/account/feishu"): reply = #"{"bots":[{"name":"构建通知","id":"f1"}]}"#
+        case ("GET", "/api/feishu/status"), ("GET", "/api/claude/allowlist"): reply = "[]"
+        case ("GET", "/api/feishu/slash"): reply = #"{"bots":[{"id":"f1","name":"构建通知","status":{"state":"done","registered":3}}]}"#
+        case ("GET", "/api/experts/brief"): reply = #"{"experts":[]}"#
+        case ("GET", "/api/pairing"): reply = #"{"pending":[],"approved":[]}"#
+        case ("GET", "/api/skills"): reply = #"{"skills":[{"id":"s","mine":true,"installed":true,"enabled":true,"name":"review","description":"检查代码变更"},{"id":"p","mine":false,"canInstall":true,"name":"release-notes","ownerName":"周宁"}],"machine":[]}"#
+        case ("GET", "/api/mcp"): reply = #"{"servers":[{"name":"docs","id":"docs","mine":true,"type":"http","url":"https://example.invalid/mcp","runnable":true}],"stdio":true}"#
+        case ("GET", "/api/users"): reply = #"{"users":[{"id":"me","name":"林青","role":"admin","devices":1,"createdAt":\#(workspaceNow - 86400000)},{"id":"other","name":"周宁","role":"member","createdAt":\#(workspaceNow - 600000)}],"me":"me"}"#
+        case ("GET", "/api/config"): reply = SettingsFixtures.config
+        case ("GET", "/api/device-control"): reply = #"{"browser":{"enabled":true,"ready":true,"installed":true},"desktop":{"enabled":false,"installed":false}}"#
+        case ("GET", "/api/remote"): reply = #"{"terminal":{"available":true},"desktop":{"available":true,"platform":"linux"}}"#
+        case ("GET", "/api/system"): reply = #"{"version":"0.2","node":"v24","uptimeMs":3600000,"underSystemd":true,"backup":{"count":2,"dir":"/data/backups","config":{"targets":[],"enabled":true}}}"#
+        case ("GET", "/api/system/metrics"): reply = #"{"at":1861848000000,"hostname":"Studio","platform":"darwin","arch":"arm64","cpu":{"percent":30,"cores":10,"loadAvg":[1,1.2,1]},"memory":{"totalBytes":16000000000,"availableBytes":8000000000,"usedBytes":8000000000,"percent":50},"history":[{"at":1,"cpuPercent":10,"memPercent":13},{"at":2,"cpuPercent":28,"memPercent":43}],"process":{"rssBytes":65536000,"heapUsedBytes":54000000,"uptimeSec":105}}"#
+        case ("GET", "/api/server/version"): reply = #"{"version":"0.2","latest":"0.2","service":"systemd"}"#
+        case ("GET", "/api/usage"):
+            let month = String(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value?.prefix(7) ?? "")
+            reply = #"{"admin":true,"users":{"me":"林青"},"rows":[{"day":"\#(month)-01","agent":"codex","model":"标准模型","input":13585,"output":3500,"reasoning":2000,"costUsd":0.08,"owner":"me"},{"day":"\#(month)-07","agent":"codex","input":2100,"cacheRead":2400,"output":100,"costUsd":0.03,"owner":"me"}]}"#
+        case ("GET", "/api/agents/health"): reply = SettingsFixtures.health
+        case ("GET", "/api/agents/omp/install"): reply = #"{"installed":true,"platformSupported":true}"#
+        case ("GET", "/api/agents/omp/models-config"), ("GET", "/api/agents/pi/providers"), ("GET", "/api/agents/pi/custom"): reply = #"{"providers":[]}"#
+        case ("GET", _) where url.path.hasPrefix("/api/engine-packages/"): reply = #"{"current":"1.0","latest":"1.0","checkedAt":\#(workspaceNow)}"#
+        case ("GET", _) where url.path.hasSuffix("/models"): reply = #"{"models":[{"id":"default","label":"默认"}]}"#
+        case ("GET", _) where url.path.hasSuffix("/commands"): reply = #"{"commands":[{"name":"help","description":"查看帮助","source":"agent-loft"},{"name":"review","description":"检查改动","source":"custom","prompt":"检查 $ARGUMENTS"}]}"#
+        case ("GET", "/api/experts"): reply = #"{"builtin":[{"id":"codex","name":"Codex","engine":"codex"}],"experts":[],"engines":["codex"]}"#
+        case ("GET", "/api/bots"): reply = #"{"bots":[{"id":"b","name":"马文","isPrimary":true,"defaultConvKey":"main","notifyPolicy":{"channels":["web"],"quietHours":{"enabled":true,"start":"22:00","end":"07:00"}}},{"id":"old","name":"旧主 Bot","isPrimary":false}],"pushOptions":{"feishu":[{"name":"构建提醒","id":"f1"}],"weixin":true}}"#
+        case ("PATCH", "/api/bots/b") where fields?.object == ["isPrimary": .bool(true)]:
+            reply = #"{"bot":{"id":"b","name":"马文","isPrimary":true,"isOwner":true}}"#
         case ("GET", "/api/channels/g"): reply = groupDetail
-        case ("GET", "/api/dirs"): reply = #"{"path":"/workspace/agent-loft","rel":"agent-loft","dirs":[{"name":"apps","hidden":false},{"name":"packages","hidden":false}],"truncated":false}"#
+        case ("GET", "/api/dirs"): reply = #"{"root":"/workspace","path":"/workspace/agent-loft","rel":"agent-loft","dirs":[{"name":"apps","hidden":false},{"name":"packages","hidden":false}],"truncated":false}"#
         case ("GET", "/api/channels/readonly"): reply = #"{"channel":{"id":"readonly","name":"只读群组","isOwner":false}}"#
         case ("PATCH", "/api/channels/g") where fields?.object == ["name": .string("项目群"), "title": .string("新简介")]:
             reply = #"{"channel":{"id":"g","name":"项目群","title":"新简介","isOwner":true,"autoRoute":true}}"#
@@ -79,11 +137,11 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
         case ("POST", "/api/channels/g/reset"):
             reply = #"{"divider":{"id":"new","channelId":"g","seq":2,"authorKind":"system","authorId":"me","authorName":"我","text":"已开启新对话","status":"divider","createdAt":2}}"#
         case ("POST", "/api/channels/g/compact"): reply = #"{"compactedCount":12}"#
-        case ("GET", "/api/agents/defaults"): reply = #"{"skills":[{"id":"review","name":"代码检查"}],"mcp":[{"id":"docs","name":"资料服务"}]}"#
+        case ("GET", "/api/agents/defaults"): reply = SettingsFixtures.defaults
         case ("GET", _) where url.path.hasSuffix("/delta"): reply = #"{"messages":[],"hasMore":false,"nextSeq":0,"key":"thread-1","channelId":"g"}"#
         default: status = 404; reply = #"{"error":"未支持的请求"}"#
         }
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": status == 503 ? "text/html" : "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(reply.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -104,7 +162,11 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
         config.protocolClasses = [WorkspaceProtocol.self]
         session = URLSession(configuration: config)
         let client = LoftAPIClient(profileId: "s", baseURL: URL(string: "https://workspace.invalid")!, credentialStore: credentials, session: session)
-        fleet = FleetStore(credentialStore: credentials, database: try LoftDatabase(path: ":memory:"), apiClients: ["s": client])
+        fleet = FleetStore(credentialStore: credentials, database: try LoftDatabase(path: ":memory:"), apiClients: ["s": client]) {
+            LocalServerSnapshot(homeDir: "/workspace/loft", port: 8800, url: URL(string: "http://local.invalid:8800")!,
+                                launchAgentInstalled: true, running: true, needsSetup: false, hasSetupToken: false,
+                                logsDir: "/workspace/logs", runWithDesktopOnly: true)
+        }
         channel = try JSONDecoder().decode(ChannelSummary.self, from: Data(groupJSON.utf8))
         fleet.currentUserByServer["s"] = PublicUser(id: "me", name: "用户", role: "admin")
         fleet.botsByServer["s"] = [try JSONDecoder().decode(BotSummary.self, from: Data(botJSON.utf8))]
@@ -114,12 +176,12 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-@MainActor private func settleWorkspace(_ condition: () -> Bool) async throws {
+@MainActor private func settleWorkspace(sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
     for _ in 0..<100 {
         if condition() { return }
         try await Task.sleep(for: .milliseconds(15))
     }
-    try #require(condition())
+    try #require(condition(), sourceLocation: sourceLocation)
 }
 
 @MainActor private func workspaceClick(_ window: NSWindow, x: CGFloat, fromTop: CGFloat, count: Int = 1) throws {
@@ -225,9 +287,34 @@ func workspacePatchIsolation() async throws {
     #expect(throws: LoftAPIError.self) { try restricted.api }
 }
 
+@MainActor @Test("Changing primary Bot also updates the former primary, and channel task updates preserve unsaved input")
+func workspaceLiveSettings() async throws {
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let bot = WorkspaceSettingsStore(fleet: f.fleet, subject: f.bot)
+    await bot.load()
+    bot.patch(["isPrimary": .bool(true)])
+    try await settleWorkspace { !bot.busy }
+    #expect(f.fleet.botsByServer["s"]?.map(\.isPrimary) == [true, false])
+    let group = WorkspaceSettingsStore(fleet: f.fleet, subject: f.group, page: .tasks)
+    await group.load()
+    group.dirty = true
+    let update = LoftWSEvent.channelTask(channelId: "g", task: .object(["id": .string("w"), "state": .string("failed")]))
+    group.receiveWork(update, server: "other")
+    #expect(group.detail["tasks"].array.first?["state"] == .string("completed"))
+    group.receiveWork(update, server: "s")
+    group.receiveWork(.channelSchedule(channelId: "g", items: [], delegations: [.object(["taskId": .string("w")])]), server: "s")
+    #expect(group.detail["tasks"].array.map { $0["state"] } == [.string("failed")])
+    #expect(group.detail["delegations"].array.first?["taskId"] == .string("w"))
+    #expect(group.dirty && group.revision == 0)
+}
+
 @MainActor @Test("Group folders reject duplicates and the ninth entry, and clearing history cannot erase a similarly named group's drafts")
 func workspaceFolderBoundary() throws {
     var folders = ["/workspace/a"]
+    #expect(WorkspaceDirectoryBrowser.relative("/workbench/a", root: "/work") == "")
+    #expect(WorkspaceDirectoryBrowser.relative("/work/sub", root: "/work/") == "sub")
+    #expect(WorkspaceDirectoryBrowser.relative(#"C:\work\sub\app"#, root: #"C:\work"#) == "sub/app")
     #expect(throws: LoftAPIError.self) { try WorkspaceFolders.append("/workspace/a", to: &folders) }
     for n in 1...7 { try WorkspaceFolders.append("/workspace/\(n)", to: &folders) }
     #expect(throws: LoftAPIError.self) { try WorkspaceFolders.append("/workspace/9", to: &folders) }
@@ -280,6 +367,156 @@ func workspaceSubpages() async throws {
         }
         try workspaceClick(window, x: 388, fromTop: 32)
         try await settleWorkspace { store.closed }
+    }
+}
+
+@MainActor @Test("Settings route long-running requests correctly and treat a restarting reverse proxy as transient")
+func settingsNetworkFailures() async throws {
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let client = try f.fleet.sessionClient("s")
+    let group = ["channels", "g", "memory-profile"]
+    do {
+        try await client.settings(group)
+        Issue.record("Expected proxy failure")
+    } catch let failure as LoftAPIError {
+        #expect(failure == .serverError(statusCode: 503, message: "HTTP 503"))
+    }
+    let synthesize = try await client.settings(group + ["synthesize"], method: "POST")
+    let curate = try await client.settings(["account", "memory", "curate"], method: "POST")
+    let backup = try await client.settings(["system", "backup", "sync"], method: "POST")
+    #expect(synthesize["timeout"].int == 180 && synthesize["timeout"] == curate["timeout"])
+    #expect(backup["timeout"].int == 600)
+}
+
+@MainActor @Test("An edited port survives section navigation and a temporary disconnect; changing pages prompts before discarding it")
+func settingsRouteDraft() async throws {
+    _ = NSApplication.shared
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let fleet = f.fleet
+    fleet.profiles = [.init(id: "s", name: "Studio", endpoints: [])]
+    fleet.statuses["s"] = .connected(.local, latencyMs: 1)
+    let window = LoftPanel(title: "设置", content: SettingsView(fleet: fleet, route: "network/port", lastPage: .constant(""))) {}
+    window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+    window.orderBack(nil)
+    defer { window.close() }
+    func field(_ view: NSView, value: String) -> NSTextField? {
+        if let text = view as? NSTextField, text.isEditable, text.stringValue == value { return text }
+        for child in view.subviews { if let hit = field(child, value: value) { return hit } }
+        return nil
+    }
+    let content = try #require(window.contentView)
+    try await settleWorkspace { field(content, value: "8800") != nil }
+    let port = try #require(field(content, value: "8800"))
+    window.makeFirstResponder(port)
+    let editor = try #require(port.currentEditor() as? NSTextView)
+    editor.selectAll(nil)
+    editor.insertText("8801", replacementRange: editor.selectedRange())
+    window.makeFirstResponder(nil)
+    try await settleWorkspace { window.delegate is SettingsCloseGuard.GuardView }
+    fleet.settingsDestination = .init(server: "s", page: "network/lan")
+    try await settleWorkspace { fleet.settingsDestination == nil }
+    #expect(window.attachedSheet == nil && field(content, value: "8801") != nil)
+    fleet.statuses["s"] = .connecting(.local)
+    try await Task.sleep(for: .milliseconds(60))
+    #expect(field(content, value: "8801") != nil)
+    fleet.statuses["s"] = .connected(.local, latencyMs: 3)
+    fleet.settingsDestination = .init(server: "s", page: "users")
+    try await settleWorkspace { window.attachedSheet != nil }
+    #expect(field(content, value: "8801") != nil)
+    func choose(_ title: String) throws {
+        func find(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == title { return button }
+            for child in view.subviews { if let match = find(child) { return match } }
+            return nil
+        }
+        let sheet = try #require(window.attachedSheet?.contentView)
+        try #require(find(sheet)).performClick(nil)
+    }
+    try choose("取消")
+    try await settleWorkspace { window.attachedSheet == nil }
+    #expect(field(content, value: "8801") != nil)
+    let delegate = try #require(window.delegate)
+    #expect(delegate.windowShouldClose?(window) == false)
+    try await settleWorkspace { window.attachedSheet != nil }
+    try choose("不保存")
+    try await settleWorkspace { !window.isVisible }
+}
+
+@MainActor @Test("Returning from an instance setting restores the Bot subpage last chosen in the browser")
+func settingsBotReturn() async throws {
+    _ = NSApplication.shared
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let fleet = f.fleet
+    fleet.profiles = [.init(id: "s", name: "Studio", endpoints: [])]
+    fleet.statuses["s"] = .connected(.local, latencyMs: 1)
+    let window = LoftPanel(title: "设置", content: SettingsView(fleet: fleet, route: "bots", lastPage: .constant(""))) {}
+    window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+    window.orderBack(nil)
+    defer { window.close() }
+    let content = try #require(window.contentView)
+    func hasField(_ view: NSView, _ value: String) -> Bool {
+        if let field = view as? NSTextField, field.isEditable, field.stringValue == value { return true }
+        return view.subviews.contains { hasField($0, value) }
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    try workspaceShot(content, "route-home")
+    try await settleWorkspace { hasField(content, "马文") }
+    try workspaceClick(window, x: content.bounds.width - 195, fromTop: 58 + 398 + 2 * 60)
+    try await Task.sleep(for: .milliseconds(150))
+    try workspaceShot(content, "route-selection")
+    try await settleWorkspace { hasField(content, "90") }
+    fleet.settingsDestination = .init(server: "s", page: "network/port")
+    try await settleWorkspace { hasField(content, "8800") }
+    try workspaceClick(window, x: 214 + 22 + 12, fromTop: 29)
+    try await Task.sleep(for: .milliseconds(150))
+    try workspaceShot(content, "route-return")
+    try await settleWorkspace { hasField(content, "90") }
+}
+
+@MainActor @Test("Native settings render without horizontal clipping or spurious dirty forms, including all engine configurations")
+func settingsPageLayout() async throws {
+    _ = NSApplication.shared
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let fleet = f.fleet
+    fleet.profiles = [.init(id: "s", name: "Studio", endpoints: [])]
+    fleet.statuses["s"] = .connected(.local, latencyMs: 1)
+    fleet.agentsByServer["s"] = AgentSettingsContext.engines.map { .init(id: $0, label: AgentSettingsContext.label($0), enabled: true) }
+    fleet.quotasByServer["s"] = try JSONDecoder().decode([AgentQuotaDTO].self, from: Data(#"[{"agent":"codex","label":"Codex","windows":[{"id":"5h","label":"5 小时","percent":23},{"id":"7d","label":"每周","percent":36}]}]"#.utf8))
+    var paths = SettingsPage.pages(server: "s", user: fleet.currentUserByServer["s"]).map(\.id).filter { $0 != "engines" }
+    paths += AgentSettingsContext.engines.map { "engines/" + $0 }
+    paths += ["network/port", "service/backup", "skills/shared", "account/password", "bots/b/memory", "bots/b/runner", "defaults/codex-mcp"]
+    let capture = ProcessInfo.processInfo.environment["LOFT_WORKSPACE_RENDER"] != nil
+    let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 816, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+    defer { window.orderOut(nil) }
+    window.orderBack(nil)
+    for path in paths {
+        let host = NSHostingView(rootView: SettingsView(fleet: fleet, route: path, lastPage: .constant("")).tint(SidebarPalette.text))
+        host.sizingOptions = []
+        window.contentView = host
+        window.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(capture ? 205 : 110))
+        host.layoutSubtreeIfNeeded()
+        #expect(!(window.delegate is SettingsCloseGuard.GuardView), "Unexpected unsaved form: \(path)")
+        func inspect(_ view: NSView) {
+            if let scroll = view as? NSScrollView, let doc = scroll.documentView, scroll.bounds.width > 250, scroll.bounds.height > 300 {
+                #expect(doc.bounds.width <= scroll.contentView.bounds.width + 1, "\(path): \(doc.bounds.width) > \(scroll.contentView.bounds.width)")
+            }
+            for child in view.subviews { inspect(child) }
+        }
+        inspect(host)
+        if capture {
+            let name = "settings-" + path.replacingOccurrences(of: "/", with: "-")
+            try workspaceShot(host, name)
+            if ["account", "usage", "service", "skills", "network/port", "bots/b/memory"].contains(path) {
+                window.appearance = NSAppearance(named: .darkAqua)
+                try await Task.sleep(for: .milliseconds(55))
+                try workspaceShot(host, name + "-dark")
+            }
+        }
     }
 }
 
@@ -346,7 +583,7 @@ func workspaceFormLayout() async throws {
             }
         }
         try await editor("command", ScopedCommandForm(store: store, entry: ScopedCommand(store.entity["commands"].array.first ?? .null)))
-        try await editor("folder", WorkspaceDirectoryBrowser(server: f.bot.server, fleet: f.fleet, path: .constant("/workspace/agent-loft")))
+        try await editor("folder", WorkspaceDirectoryBrowser(server: f.bot.server, fleet: f.fleet, path: .constant("/workspace/agent-loft/apps")))
         let task = BotRoutineTask(task: nil, bot: store.entity, data: .null, conversations: [])
         try await editor("routine", BotRoutineTaskEditor(store: store, initial: task, cancel: { store.close() }))
         try await editor("trigger", BotRoutineTriggerEditor(store: store, cancel: { store.close() }, submit: { store.patch($0) }))

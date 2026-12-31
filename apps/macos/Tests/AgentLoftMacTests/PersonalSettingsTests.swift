@@ -15,6 +15,7 @@ func personalSessionIsolation() {
     let member = PublicUser(id: "u1", name: "甲", role: "member")
     #expect(PersonalSessions.owned(input, by: admin).map(\.personalID) == ["current", "new", "legacy", "old"])
     #expect(PersonalSessions.owned(input, by: member).map(\.personalID) == ["current", "new", "old"])
+    #expect(PersonalSessions.owned(input, by: admin, native: true).map(\.personalID) == ["current", "new", "old"])
 }
 
 @Test("Correcting a repeated phrase archives only citations in the selected paragraph")
@@ -25,6 +26,35 @@ func personalProfileSelectionCitations() throws {
     #expect(selection.text == "同名")
     #expect(selection.citations == ["cmem_a1", "cmem_b2"])
     #expect(PersonalProfileSelection.extract(content, range: NSRange(location: 0, length: 0)) == nil)
+}
+
+@MainActor
+@Test("Rendered profile corrections strip only citation links and keep distinct evidence for repeated text")
+func personalRenderedProfileEvidence() throws {
+    let rendered = PersonalProfileText.render("## 项目\n**项目[23]** [^m_01]\n项目[23] [^m_a] [^m_a] [^m_b]")
+    let text = rendered.string as NSString
+    let prefix = text.range(of: "项目[23]", options: .backwards)
+    let line = text.lineRange(for: prefix)
+    let selection = try #require(PersonalProfileSelection.extract(rendered.string, range: line, rendered: rendered))
+    #expect(selection.text == "项目[23]")
+    #expect(selection.citations == ["m_a", "m_b"])
+    let link = text.range(of: "[3]")
+    #expect(link.location != NSNotFound)
+    #expect(PersonalProfileSelection.extract(rendered.string, range: link, rendered: rendered) == nil)
+}
+
+@MainActor
+@Test("A second unsaved memory edit keeps the page dirty after saving the first")
+func personalMemoryUnsubmittedChanges() {
+    let draft = PersonalMemoryDraft()
+    draft.edits["a"] = .init(original: "old", text: "new")
+    draft.edits["b"] = .init(original: "second", text: "")
+    draft.edits["a"] = nil
+    #expect(draft.dirty)
+    draft.edits["b"]?.text = "second"
+    #expect(!draft.dirty)
+    draft.correction.text = "修正内容"
+    #expect(draft.dirty)
 }
 
 @Test("Editing reminders keeps opt-out distinct from missing channels and clears obsolete bindings")

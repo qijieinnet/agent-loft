@@ -11,6 +11,8 @@ enum UsageRingImage {
         "cpu": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M1.5 1.5h7v7h-7Z M3 3h4v4H3Z M4 4h2v2H4Z M2.5 0h1v1.5h-1Z M2.5 8.5h1V10h-1Z M0 2.5h1.5v1H0Z M8.5 2.5H10v1H8.5Z M4.5 0h1v1.5h-1Z M4.5 8.5h1V10h-1Z M0 4.5h1.5v1H0Z M8.5 4.5H10v1H8.5Z M6.5 0h1v1.5h-1Z M6.5 8.5h1V10h-1Z M0 6.5h1.5v1H0Z M8.5 6.5H10v1H8.5Z"/></svg>"#,
         "mem": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M0 2H10V7.5H0Z M1 3h2v3H1Z M4 3h2v3H4Z M7 3h2v3H7Z M1 7.5h1v1h-1Z M2.5 7.5h1v1h-1Z M4 7.5h1v1h-1Z M6.5 7.5h1v1h-1Z M8 7.5h1v1h-1Z"/></svg>"#,
         "disk": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M0 5L2 1H8L10 5Z M0 6H10V9H0Z M6.5 7h2v1h-2Z"/></svg>"#,
+        "load": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path fill="none" stroke="black" stroke-width="1.4" d="M0 5h2l1-3 2 6 2-5 1 2h2"/></svg>"#,
+        "process": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path d="M1 1h8v2H1zM1 4h6v2H1zM1 7h4v2H1z"/></svg>"#,
     ].compactMapValues { NSImage(data: Data($0.utf8)) }
 
     static func image(_ rings: [UsageRing], alert: Bool = false) -> NSImage {

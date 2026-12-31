@@ -129,7 +129,7 @@ struct AgentLoftApp: App {
         .windowStyle(.hiddenTitleBar)
 
         Settings {
-            SettingsView(fleet: fleet)
+            SettingsSceneContent(fleet: fleet)
                 .tint(SidebarPalette.text)
         }
     }

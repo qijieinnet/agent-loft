@@ -5,597 +5,425 @@ import SwiftUI
 struct AdminCenterSheet: View {
     let serverProfileId: String
     @Bindable var fleet: FleetStore
-    enum Tab { case skills, mcp, users, system }
+    enum Tab: String { case skills, mcp, users }
     let section: Tab
-    @ViewState private var confirmUpgrade = false
-    @ViewState private var removingUser: UserAccountDTO? = nil
-    @ViewState private var selectedUser: UserAccountDTO? = nil
-    @ViewState private var statusBanner: String? = nil
-    @ViewState private var errorBanner: String? = nil
-
-    // Skills state
-    @ViewState private var skills: [SkillItemDTO] = []
-    @ViewState private var machineSkills: [MachineSkillDTO] = []
-    @ViewState private var skillQuery: String = ""
-    @ViewState private var loadingSkills: Bool = false
-
-    // MCP state
-    @ViewState private var mcpServers: [McpServerDTO] = []
-    @ViewState private var loadingMcp: Bool = false
+    @Environment(\.settingsAnchor) private var anchor
+    @Environment(\.openSettingsPage) private var openPage
+    @ViewState private var action = PersonalAction()
+    @ViewState private var data: SettingValue = .null
     @ViewState private var tool: ToolEditorTarget? = nil
-    @ViewState private var deleteTarget: ToolEditorTarget? = nil
-
-    // System & upgrade state
-    @ViewState private var sysMetrics: SystemMetricsDTO? = nil
-    @ViewState private var versionInfo: ServerVersionInfoDTO? = nil
-    @ViewState private var loadingSystem: Bool = false
-
-    // Users & password state
-    @ViewState private var users: [UserAccountDTO] = []
-    @ViewState private var currentUserId: String? = nil
-    @ViewState private var loadingUsers: Bool = false
-    @ViewState private var showAddUser: Bool = false
-    @ViewState private var newUserName: String = ""
-    @ViewState private var newUserPassword: String = ""
-    @ViewState private var newUserRole: String = "member"
+    @ViewState private var member: MemberTarget? = nil
+    @ViewState private var skillTab = "mine"
+    @ViewState private var skillQuery = ""
+    @ViewState private var installed: [SettingValue] = []
+    @ViewState private var shared: [SettingValue] = []
+    @ViewState private var loadedRevision: Int? = nil
+    @ViewState private var pendingRefresh = false
+    @ViewState private var pendingNotice: String? = nil
+    private var context: PersonalContext { PersonalContext(fleet: fleet, server: serverProfileId) }
+    private var revision: Int { section == .skills ? fleet.skillsRevisionByServer[serverProfileId] ?? 0 : 0 }
+    private var me: String { data["me"].string ?? "" }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let errorBanner {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    Text(errorBanner).font(.caption).foregroundStyle(.red)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
-            } else if let statusBanner {
-                HStack {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(statusBanner).font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
-            }
-
-            switch section {
-            case .skills:
-                skillsPane
-            case .mcp:
-                mcpPane
-            case .users:
-                usersPane
-            case .system:
-                systemPane
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .alert("升级并重启服务端？", isPresented: $confirmUpgrade) {
-            Button("取消", role: .cancel) {}
-            Button("升级", role: .destructive) { Task { await triggerUpgrade() } }
-        } message: { Text("服务器「\(fleet.profiles.first { $0.id == serverProfileId }?.name ?? serverProfileId)」的所有连接将短暂中断。") }
-        .alert("移除成员「\(removingUser?.name ?? "")」？", isPresented: Binding(get: { removingUser != nil }, set: { if !$0 { removingUser = nil } }), presenting: removingUser) { user in
-            Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) { Task { await removeUser(user) } }
-        }
-        .sheet(item: $selectedUser) { user in
-            MemberAccessEditor(fleet: fleet, server: serverProfileId, member: user) { Task { await loadUsers() } }
-        }
-        .task(id: section) {
-            errorBanner = nil
-            statusBanner = nil
-            switch section {
-            case .skills:
-                await loadSkills()
-            case .mcp:
-                await loadMcp()
-            case .users:
-                await loadUsers()
-            case .system:
-                await loadSystem(refreshVersion: false)
-            }
-        }
-        .sheet(item: $tool) { item in
-            SettingsToolEditor(fleet: fleet, server: serverProfileId, target: item) {
-                Task { if section == .mcp { await loadMcp() } else { await loadSkills() } }
-            }
-        }
-        .alert("确认删除？", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), presenting: deleteTarget) { target in
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) {
-                if target.kind == .skill, let skill = skills.first(where: { $0.id == target.existing }) {
-                    Task { await deleteSkill(skill) }
-                } else if target.kind == .mcp, let service = mcpServers.first(where: { $0.id == target.existing }) {
-                    Task { await deleteMcp(service) }
-                }
-            }
-        } message: { target in
-            Text("删除后，使用它的专家将无法再调用「" + (target.kind == .skill ? skills.first { $0.id == target.existing }?.name ?? "技能" : mcpServers.first { $0.id == target.existing }?.name ?? "MCP") + "」。")
-        }
-        .sheet(isPresented: $showAddUser) {
-            addUserSheet
-        }
-    }
-
-    // MARK: - Skills Pane
-
-    private var filteredSkills: [SkillItemDTO] {
-        let q = skillQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return skills }
-        return skills.filter {
-            $0.name.lowercased().contains(q) || ($0.description ?? "").lowercased().contains(q)
-        }
-    }
-
-    private var skillsPane: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                TextField("搜索技能名称或简介…", text: $skillQuery)
-                    .textFieldStyle(.roundedBorder)
-                Button("刷新") { Task { await loadSkills() } }
-                    .disabled(loadingSkills)
-                Button("上传…") { importSkill() }
-                Button("新建技能") { tool = .init(kind: .skill) }.buttonStyle(.borderedProminent)
-            }
-            .padding(10)
+            toolbar
             Divider()
-
-            if loadingSkills && skills.isEmpty {
-                ProgressView("加载技能列表…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List {
-                    Section("平台技能（\(filteredSkills.count)）") {
-                        ForEach(filteredSkills) { skill in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(skill.name).font(.callout.weight(.semibold))
-                                        if let vis = skill.visibility {
-                                            Text(vis)
-                                                .font(.caption2)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                                        }
-                                        if skill.updatePending == true {
-                                            Text("有更新").font(.caption2).foregroundStyle(.orange)
-                                        }
-                                    }
-                                    if let desc = skill.description, !desc.isEmpty {
-                                        Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    }
-                                }
-                                Spacer()
-                                if skill.installed == true {
-                                    Toggle("启用", isOn: Binding(
-                                        get: { skill.enabled ?? true },
-                                        set: { next in
-                                            Task { await toggleSkill(skill, enabled: next) }
-                                        }
-                                    ))
-                                    .toggleStyle(.switch)
-                                    .labelsHidden()
-                                } else if skill.canInstall == true {
-                                    Button("安装") {
-                                        Task { await installSkill(skill) }
-                                    }
-                                    .controlSize(.small)
-                                }
-                                Menu {
-                                    Button(skill.mine == true ? "编辑技能" : "查看技能") { tool = .init(kind: .skill, existing: skill.id) }
-                                    if skill.installed == true {
-                                        Button("填写变量…") { tool = .init(kind: .variables, existing: skill.id) }
-                                        if skill.mine != true {
-                                            Button("卸载") { Task { await changeInstallation(skill, update: false) } }
-                                        }
-                                    }
-                                    if skill.updatePending == true {
-                                        Button("接受更新") { Task { await changeInstallation(skill, update: true) } }
-                                    }
-                                    if skill.canDelete == true {
-                                        Button("删除", role: .destructive) { deleteTarget = .init(kind: .skill, existing: skill.id) }
-                                    }
-                                } label: { Image(systemName: "ellipsis") }
-                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                            }
-                        }
-                    }
-
-                    if !machineSkills.isEmpty {
-                        Section("宿主机本地技能（只读 · \(machineSkills.count)）") {
-                            ForEach(machineSkills) { m in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack {
-                                        Button(m.name) { tool = .init(kind: .machine, existing: m.name) }.buttonStyle(.link)
-                                        Spacer()
-                                        if let agents = m.agents, !agents.isEmpty {
-                                            Text(agents.joined(separator: ", "))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    if let desc = m.description, !desc.isEmpty {
-                                        Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    }
-                                }
-                            }
-                        }
+            PersonalForm(action: action, load: load) {
+                if data != .null {
+                    switch section {
+                    case .skills: skillList
+                    case .mcp: mcpList
+                    case .users: usersList
                     }
                 }
             }
         }
+        .sheet(item: $tool) { target in
+            SettingsToolEditor(context: context, target: target, list: data, reload: reloadAfterSave)
+        }
+        .sheet(item: $member) { target in
+            if target.devices {
+                MemberDevices(context: context, user: target.user, me: me) { action.run(load) }
+            } else {
+                MemberAccessEditor(context: context, member: target.user, resources: data["resources"],
+                                   isMe: target.user.agentID == me, onSave: reloadAfterSave)
+            }
+        }
+        .onChange(of: anchor, initial: true) { _, key in
+            if section == .skills { skillTab = key == "shared" ? "shared" : "mine"; skillQuery = "" }
+        }
+        .task(id: revision) {
+            guard section == .skills, loadedRevision != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard revision != loadedRevision else { return }
+            refreshSkills()
+        }
+        .onChange(of: action.busy) { _, busy in
+            guard !busy else { return }
+            if let notice = pendingNotice {
+                pendingNotice = nil
+                pendingRefresh = false
+                reloadAfterSave(notice)
+            } else if pendingRefresh { pendingRefresh = false; refreshSkills() }
+        }
     }
 
-    private func importSkill() {
+    private var toolbar: some View {
+        HStack {
+            if section == .skills {
+                TextField("搜索名称、说明或作者", text: $skillQuery).textFieldStyle(.roundedBorder)
+            } else if section == .mcp { Text("MCP 服务（\(data["servers"].array.count)）") }
+            else { Text("服务器账号（\(data["users"].array.count)）") }
+            Spacer()
+            Button("刷新") { action.run(load) }
+            Group {
+                switch section {
+                case .skills:
+                    Button("上传…") { pickUpload() }.settingsSection("upload")
+                    Button("新建技能") { tool = .init(kind: .skill) }.buttonStyle(.borderedProminent)
+                case .mcp:
+                    Button("添加 MCP…") { tool = .init(kind: .mcp) }.buttonStyle(.borderedProminent)
+                case .users:
+                    Button("添加成员…") { member = .init() }.buttonStyle(.borderedProminent)
+                }
+            }.disabled(data == .null)
+        }.padding(12).disabled(action.busy)
+    }
+
+    private func refreshSkills() {
+        guard !action.busy else { pendingRefresh = true; return }
+        guard revision != loadedRevision else { return }
+        action.run(load)
+    }
+
+    private func reloadAfterSave(_ notice: String) {
+        if action.busy { pendingNotice = notice; return }
+        action.run {
+            action.notice = notice
+            try await load()
+        }
+    }
+
+    private func load() async throws {
+        let requested = revision
+        let response = try await context.api.settings([section.rawValue])
+        try Task.checkCancellation()
+        if section == .skills {
+            let sorted = response["skills"].array.sorted { $0.agentName.localizedStandardCompare($1.agentName) == .orderedAscending }
+            installed = sorted.filter { $0["installed"].bool == true }
+            shared = sorted.filter { $0["mine"].bool == false }
+            if skillTab == "machine" && response["machine"] == .null { skillTab = "mine" }
+            loadedRevision = requested
+            if requested != revision { pendingRefresh = true }
+        }
+        data = response
+    }
+
+    private var expertLink: some View {
+        Button("选择加载的专家") { openPage("experts") }.buttonStyle(.link)
+    }
+
+    // MARK: Skills
+
+    @ViewBuilder private var skillList: some View {
+        let machines = data["machine"].array
+        Section {
+            HStack {
+                Text("技能由专家选择加载，共享技能的变量由每人单独填写。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                expertLink
+            }
+            Picker("技能来源", selection: $skillTab) {
+                Text("我的技能 \(installed.count)").tag("mine")
+                Text("共享技能 \(shared.count)").tag("shared")
+                if data["machine"] != .null { Text("本机技能 \(machines.count)").tag("machine") }
+            }.pickerStyle(.segmented).labelsHidden().settingsSection("shared")
+                .onChange(of: skillTab) { skillQuery = "" }
+            if skillTab == "machine" {
+                Text("服务器原有的技能，只有管理员的会话能用。要共享给别人，请新建或上传技能包再设置共享范围。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if skillTab == "shared" {
+                Text("安装前可查看正文和附带文件。作者更新后需确认新版，撤回共享后将无法使用。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        let source = skillTab == "machine" ? machines : skillTab == "shared" ? shared : installed
+        let query = skillQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = query.isEmpty ? source : source.filter { row in
+            row.agentName.localizedCaseInsensitiveContains(query) || row["description"].string?.localizedCaseInsensitiveContains(query) == true ||
+                row["ownerName"].string?.localizedCaseInsensitiveContains(query) == true
+        }
+        if rows.isEmpty {
+            if !query.isEmpty { Text("没有找到匹配的技能") }
+            else if skillTab == "shared" { Text("还没有别人共享给你的技能") }
+            else if skillTab == "machine" { Text("服务器上暂无本机技能") }
+            else { Text("还没有技能。可新建、上传技能包、安装共享技能，或在对话中让智能体把做法存成技能。") }
+        } else if skillTab == "machine" {
+            ForEach(rows, id: \.agentName) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Button(row.agentName) { tool = .init(kind: .machine, item: row) }.buttonStyle(.link)
+                        Spacer()
+                        Text(row["agents"].agentStrings.map { AgentSettingsContext.label($0) }.joined(separator: " · ")).font(.caption)
+                    }
+                    Text(row["dir"].string ?? "").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(row["description"].string ?? "").font(.callout)
+                }
+            }
+        } else {
+            ForEach(rows, id: \.agentID) { row in skillRow(row) }
+        }
+    }
+
+    private func skillRow(_ row: SettingValue) -> some View {
+        let mine = row["mine"].bool == true
+        let installed = row["installed"].bool == true
+        let pending = row["updatePending"].bool == true
+        let enabled = row["enabled"].bool == true
+        let canInstall = row["canInstall"].bool == true
+        let count = row["vars"].array.count
+        let author = row["ownerName"].string ?? ""
+        let detail = ToolEditorTarget(kind: .detail, item: row)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Button(row.agentName) { tool = detail }.buttonStyle(.link).fontWeight(.semibold)
+                Spacer()
+                if skillTab == "mine" {
+                    Toggle("启用 \(row.agentName)", isOn: Binding(get: { enabled }, set: { next in
+                        action.save {
+                            try await context.api.settings(["skills", row.agentID, "enable"], method: "POST", body: ["on": .bool(next)])
+                            action.notice = "\(row.agentName) 已\(next ? "启用" : "停用")"
+                            try await load()
+                        }
+                    })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                } else if installed {
+                    Text(enabled ? "已安装" : "已安装 · 已停用").font(.caption).foregroundStyle(.secondary)
+                } else if canInstall {
+                    Button("安装") { install(row) }.controlSize(.small)
+                }
+                Menu {
+                    Button("查看") { tool = detail }
+                    if installed && count > 0 { Button("填写变量…") { tool = .init(kind: .variables, item: row) } }
+                    if mine {
+                        Button("编辑…") { tool = .init(kind: .skill, item: row) }
+                        Button("共享…") { tool = .init(kind: .sharing, item: row) }
+                        Button("用文件替换…") { pickUpload(replacing: row) }
+                    } else if installed {
+                        Button("卸载…", role: .destructive) {
+                            action.confirm("卸载「\(row.agentName)」？", "此技能由 \(author) 创建。卸载后不再加载；只要作者仍共享给你，就能重新安装。", "卸载") {
+                                try await context.api.settings(["skills", row.agentID, "install"], method: "POST", body: ["on": .bool(false)])
+                                action.notice = "已卸载 \(row.agentName)"
+                                try await load()
+                            }
+                        }
+                    }
+                    if row["canDelete"].bool == true {
+                        Button(mine ? "删除…" : "下架…", role: .destructive) {
+                            let label = mine ? "删除" : "下架"
+                            let count = row["installs"].int ?? 0
+                            let impact = mine ? (count > 0 ? "安装它的 \(count) 人也将无法使用。" : "") : "作者和所有安装者都将无法再用。"
+                            action.confirm("\(label)技能「\(row.agentName)」？", "删除后无法恢复。" + impact, label) {
+                                try await context.api.settings(["skills", row.agentID], method: "DELETE")
+                                action.notice = "已\(label)技能 \(row.agentName)"
+                                try await load()
+                            }
+                        }
+                    }
+                } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("管理 \(row.agentName)")
+            }
+            Text(skillMetadata(row)).font(.caption).foregroundStyle(.secondary)
+            Text(row["description"].string ?? "").font(.callout).lineLimit(3)
+            if pending {
+                Button("作者已更新，查看并确认后才会继续加载") { tool = detail }.buttonStyle(.link)
+            } else if installed, let attention = row.skillAttention(data["vars"]) {
+                Button(attention) { tool = .init(kind: .variables, item: row) }.buttonStyle(.link)
+            }
+        }
+    }
+
+    private func skillMetadata(_ row: SettingValue) -> String {
+        let mine = row["mine"].bool == true
+        var parts = [mine ? "我创建的" : (row["ownerName"].string ?? "") + " 创建"]
+        parts.append(!mine && row["canInstall"].bool != true ? "分享给了别人（管理员可查看、下架）" : row.skillVisibility)
+        if let count = row["installs"].int, count > 0 { parts.append("\(count) 人安装") }
+        if row["source"].string == "agent" { parts.append("智能体生成") }
+        if !row["vars"].array.isEmpty { parts.append("\(row["vars"].array.count) 个变量") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func install(_ row: SettingValue) {
+        action.save {
+            let next = try await context.api.settings(["skills", row.agentID, "install"], method: "POST", body: ["on": .bool(true)])
+            action.notice = "已安装 \(next.agentName)"
+            try await load()
+            if next.skillAttention(data["vars"]) != nil { tool = .init(kind: .variables, item: next) }
+        }
+    }
+
+    private func pickUpload(replacing target: SettingValue? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
+        panel.prompt = target == nil ? "上传" : "选择"
+        panel.message = "请选择 .zip、.skill、SKILL.md 或技能文件夹（不含隐藏文件）。SKILL.md 开头要有 name 和 description；可在 agent-loft.json 声明 vars。"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            do {
-                let data = try await SettingsToolEditor.upload(url)
-                try await fleet.sessionClient(serverProfileId).settings(["skills"], method: "POST",
-                        body: ["upload": data, "visibility": .string("private")])
-                await loadSkills()
-            } catch { errorBanner = error.localizedDescription }
-        }
-    }
-
-    private func changeInstallation(_ item: SkillItemDTO, update: Bool) async {
-        do {
-            let client = try fleet.sessionClient(serverProfileId)
-            if update { try await client.settings(["skills", item.id, "accept"], method: "POST", body: [:]) }
-            else { _ = try await client.installSkill(id: item.id, on: false) }
-            await loadSkills()
-        } catch { errorBanner = error.localizedDescription }
-    }
-
-    private func loadSkills() async {
-        loadingSkills = true
-        defer { loadingSkills = false }
-        do {
-            let resp = try await fleet.fetchSkills(serverProfileId: serverProfileId)
-            skills = resp.skills
-            machineSkills = resp.machine ?? []
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func toggleSkill(_ skill: SkillItemDTO, enabled: Bool) async {
-        do {
-            let updated = try await fleet.setSkillEnabled(serverProfileId: serverProfileId, skillId: skill.id, on: enabled)
-            if let idx = skills.firstIndex(where: { $0.id == skill.id }) { skills[idx] = updated }
-            statusBanner = "\(skill.name) 已\(enabled ? "启用" : "停用")"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func installSkill(_ skill: SkillItemDTO) async {
-        do {
-            let updated = try await fleet.installSkill(serverProfileId: serverProfileId, skillId: skill.id, on: true)
-            if let idx = skills.firstIndex(where: { $0.id == skill.id }) { skills[idx] = updated }
-            statusBanner = "已安装 \(skill.name)"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func deleteSkill(_ skill: SkillItemDTO) async {
-        do {
-            try await fleet.deleteSkill(serverProfileId: serverProfileId, skillId: skill.id)
-            skills.removeAll { $0.id == skill.id }
-            statusBanner = "已删除技能 \(skill.name)"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    // MARK: - MCP Pane
-
-    private var mcpPane: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("已配置 MCP 服务（\(mcpServers.count)）")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("刷新") { Task { await loadMcp() } }
-                    .controlSize(.small)
-                Button("添加 MCP…") { tool = .init(kind: .mcp) }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+        if let target {
+            action.confirm("用文件替换「\(target.agentName)」？", "将用 \(url.lastPathComponent) 覆盖技能正文和附带文件，名称不变。已安装的用户需要确认新版。", "替换") {
+                let upload = try await SkillUpload.read(url)
+                try await context.api.settings(["skills", target.agentID], method: "PATCH", body: ["upload": upload])
+                action.notice = "已替换 \(target.agentName)"
+                try await load()
             }
-            .padding(10)
-            Divider()
+        } else {
+            action.save {
+                let upload = try await SkillUpload.read(url)
+                let result = try await context.api.settings(["skills"], method: "POST", body: ["upload": upload, "visibility": .string("private")])
+                action.notice = "已导入 \(result.agentName)，请确认说明和变量"
+                skillTab = "mine"; skillQuery = ""
+                tool = .init(kind: .skill, item: result)
+                try await load()
+            }
+        }
+    }
 
-            if loadingMcp && mcpServers.isEmpty {
-                ProgressView("加载 MCP 服务…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if mcpServers.isEmpty {
-                ContentUnavailableView("暂无自定义 MCP", systemImage: "network")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(mcpServers) { srv in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(srv.name).font(.callout.weight(.semibold))
-                                Text(srv.type.uppercased())
-                                    .font(.caption2.monospaced())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(SidebarPalette.text.opacity(0.14)))
-                                if srv.shared == true {
-                                    Text("共享").font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            if let target = srv.url ?? srv.command, !target.isEmpty {
-                                Text(target).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            if let desc = srv.description, !desc.isEmpty {
-                                Text(desc).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            }
+    // MARK: MCP
+
+    @ViewBuilder private var mcpList: some View {
+        Section {
+            Text("共享会公开地址、命令和普通参数，密钥由每人单独填写。其他用户调用共享工具时必须确认。")
+                .font(.callout).foregroundStyle(.secondary)
+            if data["stdio"].bool != true { Text("本机进程会在服务器上执行命令，只有管理员能添加。") }
+            expertLink
+        }
+        let servers = data["servers"].array
+        if servers.isEmpty { Text("还没有 MCP。点「添加 MCP」配置服务，再给专家勾选。") }
+        ForEach(servers, id: \.agentID) { server in mcpRow(server) }
+    }
+
+    private func mcpRow(_ server: SettingValue) -> some View {
+        let mine = server["mine"].bool == true
+        let type = server["type"].string ?? ""
+        let process = type == "stdio"
+        let secrets = server[process ? "env" : "headers"].array.filter { $0["secret"].bool == true }
+        let used = server["usedBy"].agentStrings.joined(separator: "、")
+        let address = process ? ([server["command"].string ?? ""] + server["args"].agentStrings).joined(separator: " ") : server["url"].string ?? ""
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(server.agentName).fontWeight(.semibold)
+                Text(process ? "本机进程" : type.uppercased()).font(.caption.monospaced())
+                if !mine { Text("\(server["ownerName"].string ?? "") 共享").font(.caption) }
+                else if server["shared"].bool == true { Text("已共享给所有人").font(.caption) }
+                Spacer()
+                if mine || !secrets.isEmpty {
+                    Button(mine ? "编辑…" : "填写我的密钥…") { tool = .init(kind: .mcp, item: server) }.controlSize(.small)
+                } else { Text("无需填写密钥").font(.caption).foregroundStyle(.secondary) }
+                if mine {
+                    Button(role: .destructive) {
+                        action.confirm("删除 MCP「\(server.agentName)」？", used.isEmpty ? "删除后无法恢复。" : "\(used) 正在使用它，删除后这些专家将失去此服务提供的工具。", "删除") {
+                            try await context.api.settings(["mcp", server.agentID], method: "DELETE")
+                            action.notice = "已删除 MCP：\(server.agentName)"
+                            try await load()
                         }
-                        Spacer()
-                        Button(srv.mine == true ? "编辑" : "我的密钥") { tool = .init(kind: .mcp, existing: srv.id) }
-                        if srv.mine == true {
-                            Button(role: .destructive) {
-                                deleteTarget = .init(kind: .mcp, existing: srv.id)
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
+                    } label: { Image(systemName: "trash") }.buttonStyle(.borderless).accessibilityLabel("删除 \(server.agentName)")
                 }
             }
+            Text(address).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            if let description = server["description"].string, !description.isEmpty { Text(description).font(.callout) }
+            Text((!mine || server["ask"].bool == true ? "调用前询问 · " : "") + (used.isEmpty ? "还没有专家使用" : used + " 在用"))
+                .font(.caption).foregroundStyle(.secondary)
+            if server["runnable"].bool == false { Text("已停用：本机进程只有管理员能管理，请新建 HTTP 服务或删除。").foregroundStyle(.orange) }
+            if !mine && secrets.contains(where: { $0["set"].bool != true }) { Text("尚有密钥未填写").foregroundStyle(.orange) }
         }
     }
 
-    private func loadMcp() async {
-        loadingMcp = true
-        defer { loadingMcp = false }
-        do {
-            let resp = try await fleet.fetchMcpServers(serverProfileId: serverProfileId)
-            mcpServers = resp.servers
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
+    // MARK: Members
 
-    private func deleteMcp(_ srv: McpServerDTO) async {
-        do {
-            try await fleet.deleteMcpServer(serverProfileId: serverProfileId, mcpId: srv.id)
-            mcpServers.removeAll { $0.id == srv.id }
-            statusBanner = "已删除 MCP：\(srv.name)"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    // MARK: - Users & Password Pane
-
-    private var usersPane: some View {
-        VStack(spacing: 0) {
+    @ViewBuilder private var usersList: some View {
+        Section {
+            Text("每个人只看得到自己的对话、授权和通知。管理员能改所有设置，还能看到飞书机器人的对话。")
+            Label("仅给信任的人开通账号。所有智能体共用服务器系统用户和模型订阅，成员可能通过智能体读取他人的对话和配置密钥。", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
             HStack {
-                Text("服务器账号与权限（\(users.count)）")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("刷新") { Task { await loadUsers() } }
-                    .controlSize(.small)
-                Button("添加成员…") {
-                    newUserName = ""
-                    newUserPassword = ""
-                    newUserRole = "member"
-                    showAddUser = true
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-            .padding(10)
-            Divider()
+                Button("终端与桌面总开关") { openPage("remote") }
+                Button("设备控制总开关") { openPage("device-control") }
+            }.buttonStyle(.link)
+        }.font(.callout)
+        ForEach(data["users"].array, id: \.agentID) { user in memberRow(user) }
+    }
 
-            Form {
-                if loadingUsers && users.isEmpty {
-                    ProgressView("加载用户列表…").controlSize(.small)
-                } else if !users.isEmpty {
-                    Section("成员列表（管理员可见）") {
-                        ForEach(users) { user in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(user.name).font(.callout.weight(.semibold))
-                                        Text(user.role == "admin" ? "管理员" : "成员")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Capsule().fill(user.role == "admin" ? SidebarPalette.text.opacity(0.16) : Color.secondary.opacity(0.14)))
-                                        if user.id == currentUserId {
-                                            Text("当前账号").font(.caption2).foregroundStyle(.green)
-                                        }
-                                        if user.disabled == true {
-                                            Text("已停用").font(.caption2).foregroundStyle(.red)
-                                        }
-                                    }
-                                    Text("设备 \(user.devices ?? 0) · 飞书绑定 \(user.feishuLinks ?? 0)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if user.id != currentUserId {
-                                    Button("权限") { selectedUser = user }.controlSize(.small)
-                                    Button(user.disabled == true ? "启用" : "停用") {
-                                        Task { await toggleUserDisabled(user) }
-                                    }
-                                    .controlSize(.small)
-                                    Button(role: .destructive) {
-                                        removingUser = user
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
+    private func memberRow(_ user: SettingValue) -> some View {
+        let isMe = user.agentID == me
+        let admin = user["role"].string == "admin"
+        let disabled = user["disabled"].bool == true
+        let name = user.agentName
+        let path = ["users", user.agentID]
+        let linked = user["feishuLinks"].int ?? 0
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(name).fontWeight(.semibold)
+                Text(admin ? "管理员" : "成员").font(.caption)
+                if isMe { Text("当前账号").font(.caption).foregroundStyle(.green) }
+                if disabled { Text("已停用").font(.caption).foregroundStyle(.red) }
+                Spacer()
+                if !isMe { Button(admin ? "身份与密码…" : "使用权限…") { member = .init(user: user) }.controlSize(.small) }
+                Menu("管理") {
+                    Button("登录设备…") { member = .init(user: user, devices: true) }
+                    Button(isMe ? "重置密码…" : "修改身份、权限或密码…") { member = .init(user: user) }
+                    if !isMe {
+                        if disabled {
+                            Button("启用账号") { action.save { try await setDisabled(false, path: path) } }
+                        } else {
+                            Button("停用账号…", role: .destructive) {
+                                action.confirm("停用「\(name)」？", "设备会立刻下线，之后无法登录。对话和记忆保留，浏览器控制会话和配置将被清除。随时可以再启用。", "停用") {
+                                    try await setDisabled(true, path: path)
                                 }
                             }
                         }
                     }
-                }
-
-            }
-            .formStyle(.grouped)
-        }
-    }
-
-    private var addUserSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("添加服务器成员").font(.headline)
-            Form {
-                TextField("用户名", text: $newUserName)
-                SecureField("初始密码", text: $newUserPassword)
-                Picker("角色", selection: $newUserRole) {
-                    Text("成员").tag("member")
-                    Text("管理员").tag("admin")
-                }
-            }
-            .formStyle(.grouped)
-            HStack {
-                Spacer()
-                Button("取消") { showAddUser = false }
-                Button("创建") {
-                    Task {
-                        do {
-                            let created = try await fleet.createUser(
-                                serverProfileId: serverProfileId,
-                                name: newUserName.trimmingCharacters(in: .whitespacesAndNewlines),
-                                password: newUserPassword,
-                                role: newUserRole
-                            )
-                            users.append(created)
-                            showAddUser = false
-                            statusBanner = "已创建用户：\(created.name)"
-                        } catch {
-                            errorBanner = error.localizedDescription
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(newUserName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newUserPassword.isEmpty)
-            }
-        }
-        .padding(16)
-        .frame(width: 400, height: 260)
-    }
-
-    private func loadUsers() async {
-        loadingUsers = true
-        defer { loadingUsers = false }
-        do {
-            let resp = try await fleet.fetchUsers(serverProfileId: serverProfileId)
-            users = resp.users
-            currentUserId = resp.me
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func toggleUserDisabled(_ user: UserAccountDTO) async {
-        do {
-            let updated = try await fleet.updateUser(serverProfileId: serverProfileId, userId: user.id, disabled: !(user.disabled ?? false))
-            if let idx = users.firstIndex(where: { $0.id == user.id }) { users[idx] = updated }
-            statusBanner = "\(user.name) 已\(updated.disabled == true ? "停用" : "启用")"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func removeUser(_ user: UserAccountDTO) async {
-        do {
-            try await fleet.deleteUser(serverProfileId: serverProfileId, userId: user.id)
-            users.removeAll { $0.id == user.id }
-            statusBanner = "已删除用户：\(user.name)"
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    // MARK: - System Metrics & Upgrade Pane
-
-    private var systemPane: some View {
-        Form {
-            Section("宿主机实时指标") {
-                if let m = sysMetrics {
-                    LabeledContent("主机与平台", value: "\(m.hostname) · \(m.platform) (\(m.arch))")
-                    LabeledContent("CPU 使用率", value: String(format: "%.1f%%（%d 核）", m.cpu.percent, m.cpu.cores))
-                    LabeledContent("系统内存", value: "\(formatBytes(m.memory.usedBytes)) / \(formatBytes(m.memory.totalBytes)) (\(String(format: "%.1f%%", m.memory.percent)))")
-                    LabeledContent("服务端进程 RSS", value: "\(formatBytes(m.process.rssBytes)) · 运行 \(Int(m.process.uptimeSec / 60)) 分钟")
-                    if let disk = m.disk {
-                        LabeledContent("工作区磁盘", value: "\(formatBytes(disk.usedBytes)) / \(formatBytes(disk.totalBytes)) (\(String(format: "%.1f%%", disk.percent)))")
-                    }
-                } else if loadingSystem {
-                    ProgressView("正在采样…").controlSize(.small)
-                } else {
-                    Text("无权限或服务端暂未返回系统指标").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            Section("服务端版本与在线升级") {
-                if let v = versionInfo {
-                    LabeledContent("当前版本", value: "v\(v.version)")
-                    if let latest = v.latest {
-                        LabeledContent("最新版本", value: "v\(latest)\(v.updateAvailable == true ? "（可升级）" : "（已最新）")")
-                    }
-                    if let kind = v.installKind {
-                        LabeledContent("安装方式", value: kind)
-                    }
-                    if let reason = v.reason, !reason.isEmpty {
-                        Text(reason).font(.caption).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 10) {
-                        Button("刷新指标与版本") {
-                            Task { await loadSystem(refreshVersion: true) }
-                        }
-                        if v.canUpgrade == true && v.updateAvailable == true {
-                            Button(v.upgrading == true ? "升级中…" : "触发后台升级") {
-                                confirmUpgrade = true
+                    Divider()
+                    if linked > 0 {
+                        Button("解除飞书绑定…", role: .destructive) {
+                            action.confirm("解除「\(name)」的飞书绑定？", "将解绑 \(linked) 个飞书账号，和机器人的私聊交还管理员。", "解除绑定") {
+                                try await remove(path + ["feishu"], notice: "已解除飞书绑定")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(v.upgrading == true)
                         }
                     }
-                } else {
-                    Button("检查服务端版本") {
-                        Task { await loadSystem(refreshVersion: true) }
+                    Button("清空记忆…", role: .destructive) {
+                        action.confirm("清空「\(name)」的记忆？", "「关于我」和所有记住的事都会删除，不能恢复。管理员看不到记忆内容，只能清空。", "清空") {
+                            try await remove(path + ["memory"], notice: "已清空记忆")
+                        }
                     }
+                    if !isMe {
+                        Button("删除用户…", role: .destructive) {
+                            action.confirm("删除用户「\(name)」？", "设备会下线，私人记忆、Bot 私聊和个人归档会删除。共用 Bot 优先交给最早加入的可用成员，只有停用成员时交给其中最早加入者；无其他成员的 Bot 会删除。工作台对话归管理员。", "删除") {
+                                try await remove(path, notice: "已删除用户 \(name)")
+                            }
+                        }
+                    }
+                }.fixedSize().controlSize(.small)
+            }
+            Text("创建于 \(user["createdAt"].personalDate) · \(user["devices"].int ?? 0) 台设备已登录 · 飞书绑定 \(linked)")
+                .font(.caption).foregroundStyle(.secondary)
+            if !admin {
+                let access = MemberDraft.capabilities.compactMap { key, title in
+                    user[key].bool == true && (key != "gitRemote" || user["files"].bool == true) ? title : nil
                 }
+                if !access.isEmpty { Text(access.joined(separator: " · ")).font(.caption) }
             }
         }
-        .formStyle(.grouped)
     }
 
-    private func loadSystem(refreshVersion: Bool) async {
-        loadingSystem = true
-        defer { loadingSystem = false }
-        async let metricsTask = try? fleet.fetchSystemMetrics(serverProfileId: serverProfileId)
-        async let versionTask = try? fleet.fetchServerVersion(serverProfileId: serverProfileId, refresh: refreshVersion)
-        sysMetrics = await metricsTask
-        versionInfo = await versionTask
+    private func setDisabled(_ disabled: Bool, path: [String]) async throws {
+        try await context.api.settings(path, method: "PATCH", body: ["disabled": .bool(disabled)])
+        action.notice = disabled ? "已停用" : "已启用"
+        try await load()
     }
 
-    private func triggerUpgrade() async {
-        do {
-            let status = try await fleet.triggerServerUpgrade(serverProfileId: serverProfileId)
-            statusBanner = status.upgrading == true ? "已开始后台升级服务端…" : "升级请求已提交"
-            await loadSystem(refreshVersion: true)
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    private func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .memory)
+    private func remove(_ path: [String], notice: String) async throws {
+        try await context.api.settings(path, method: "DELETE")
+        action.notice = notice
+        try await load()
     }
 }

@@ -74,3 +74,24 @@ func workspacePersonalNotificationPolicy() {
     #expect(draft.botRecordPatch["notifyPolicy"]?["channels"] == .array([]))
     #expect(draft.botRecordPatch["notifyPolicy"]?["feishuBot"] == .string("mine"))
 }
+
+@Test("在渠道临时断开时只修改安静时段，不会清掉推送偏好")
+func workspaceBotUnlinkedPreferences() {
+    let bot: SettingValue = .object(["notifyPolicy": .object([
+        "channels": .agentList(["feishu", "weixin"]), "feishuBot": .string("owned")
+    ])])
+    var draft = PersonalDeliveryDraft.botRecord(bot, options: .object(["weixin": .bool(false)]))
+    draft.quiet = true
+    let patch = draft.botRecordPatch["notifyPolicy"]
+    #expect(patch?["channels"] == .agentList(["feishu", "weixin"]))
+    #expect(patch?["feishuBot"] == .string("owned"))
+    #expect(patch?["quietHours"]["enabled"] == .bool(true))
+}
+
+@Test("尚未刷新的过期请求不能再提交回复或忽略")
+func workspaceBotExpiredRequest() {
+    let request = BotRecordRequest(value: .object(["kind": .string("question"), "state": .string("open"), "expiresAt": .number(60_000)]))
+    let now = Date(timeIntervalSince1970: 60)
+    #expect(request.payload(.answer, owner: true, answer: "回复", now: now) == nil)
+    #expect(request.payload(.dismiss, owner: false, now: now) == nil)
+}

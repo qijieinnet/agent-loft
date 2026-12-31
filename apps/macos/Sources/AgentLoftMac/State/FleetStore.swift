@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import ImageIO
 import LoftKit
@@ -120,6 +121,12 @@ final class FleetStore {
     var loadingProjectDirs: Set<String> = []
     var loadedProjectDirs: Set<String> = []
     var quotasByServer: [String: [AgentQuotaDTO]] = [:]
+    var skillsRevisionByServer: [String: Int] = [:]
+    private(set) var quotaPolicyByServer: [String: QuotaPolicy] = [:]
+    private(set) var quotaErrors: [String: String] = [:]
+    var sidebarMetrics = UserDefaults.standard.dictionary(forKey: "usage.sidebarMetrics") as? [String: Bool] ?? [:] {
+        didSet { UserDefaults.standard.set(sidebarMetrics, forKey: "usage.sidebarMetrics") }
+    }
     var metricsByServer: [String: SystemMetricsDTO] = [:]
     var quotaUpdatedAtByServer: [String: Date] = [:]
     var metricsUpdatedAtByServer: [String: Date] = [:]
@@ -195,7 +202,8 @@ final class FleetStore {
     var settingsDestination: SettingsDestination?
     var requestedWorkspace: WorkspaceSubject?
     var sessionFeedback: [String: String] = [:]
-    @ObservationIgnored var workspaceActions: Set<String> = []
+    var workspaceActions: Set<String> = []
+    let channelWorkEvents = PassthroughSubject<(server: String, event: LoftWSEvent), Never>()
     @ObservationIgnored var channelRevisions: [String: Int] = [:]
     var showLibrarySheet: Bool = false
     var scheduledByConv: [String: [ScheduledMessageDTO]] = [:]
@@ -260,15 +268,18 @@ final class FleetStore {
     @ObservationIgnored var pendingChannelDeltas: [String: (text: String, steps: [ChannelMessageStep])] = [:]
     @ObservationIgnored var deletedChannelMessages: Set<String> = []
     private var netMonitorTask: Task<Void, Never>?
-    private var quotaTimerTask: Task<Void, Never>?
+    private var quotaTimers: [String: Task<Void, Never>] = [:]
     private var bootstrapped = false
+    private let inspectLocalServer: @Sendable () async -> LocalServerSnapshot
 
     init(
         credentialStore: CredentialStore = KeychainCredentialStore(),
         database: LoftDatabase? = nil,
         reconnectBaseDelaySeconds: Double = 1.0,
-        apiClients: [String: LoftAPIClient] = [:]
+        apiClients: [String: LoftAPIClient] = [:],
+        inspectLocalServer: @escaping @Sendable () async -> LocalServerSnapshot = LocalServerManager.inspect
     ) {
+        self.inspectLocalServer = inspectLocalServer
         self.apiClients = apiClients
         self.credentialStore = credentialStore
         self.database = database
@@ -651,7 +662,6 @@ final class FleetStore {
         self.legacyImportPlan = LegacyDesktopImporter.inspect(existingProfiles: profiles)
 
         startNetworkWatcher()
-        startQuotaPoller()
         startMetricsPoller()
         await reconnectAll()
     }
@@ -994,6 +1004,7 @@ final class FleetStore {
         resultReadsByServer.removeValue(forKey: profile.id)
         currentUserByServer.removeValue(forKey: profile.id)
         clearUsage(for: profile.id)
+        skillsRevisionByServer[profile.id] = nil
         menuBarQuotaItems.removeAll { $0.hasPrefix("\(profile.id):") }
         menuBarMetricItems.removeAll { $0.hasPrefix("\(profile.id):") }
         sidebarRemoteByServer.removeValue(forKey: profile.id)
@@ -1224,8 +1235,6 @@ final class FleetStore {
 
         statuses[profile.id] = .probing
         clearUsage(for: profile.id)
-        menuBarQuotaItems.removeAll { $0.hasPrefix("\(profile.id):") }
-        menuBarMetricItems.removeAll { $0.hasPrefix("\(profile.id):") }
         let runtimeProfile = profile.withRuntimeScopedGateway()
         let cfSecret = loadBoundCFSecret(for: runtimeProfile)
         let session = sessionFor(profile: runtimeProfile)
@@ -1413,7 +1422,9 @@ final class FleetStore {
 
     private func refreshBootstrapThrowing(for profileId: String, api: LoftAPIClient? = nil) async throws {
         guard let client = api ?? apiClients[profileId] else { return }
+        let generation = connectionGenerations[profileId]
         let bootstrap = try await client.fetchBootstrap()
+        guard apiClients[profileId] === client, generation == connectionGenerations[profileId] else { throw CancellationError() }
         expertsByServer[profileId] = bootstrap.experts ?? []
         expertOrderByServer[profileId] = bootstrap.expertOrder ?? []
         workspaceRoots[profileId] = bootstrap.workspaceRoot
@@ -1441,6 +1452,7 @@ final class FleetStore {
             clearUsage(for: profileId)
         }
         currentUserByServer[profileId] = bootstrap.user
+        configureQuota(for: profileId, policy: QuotaPolicy(enabled: bootstrap.quotaEnabled ?? true, minutes: bootstrap.quotaRefreshMin ?? 10))
         sidebarRemoteByServer[profileId] = bootstrap.remote
         if let nav = bootstrap.sidebarNav {
             sidebarNavByServer[profileId] = nav
@@ -2061,6 +2073,10 @@ final class FleetStore {
         metricsByServer.removeValue(forKey: id)
         quotasByServer.removeValue(forKey: id)
         quotaUpdatedAtByServer.removeValue(forKey: id)
+        quotaPolicyByServer[id] = nil
+        quotaErrors[id] = nil
+        quotaTimers.removeValue(forKey: id)?.cancel()
+        quotaInFlight[id] = nil
         metricsUpdatedAtByServer.removeValue(forKey: id)
         metricsUnavailable.remove(id)
     }
@@ -2113,19 +2129,57 @@ final class FleetStore {
         }
     }
 
+    func configureQuota(for id: String, policy: QuotaPolicy) {
+        guard quotaPolicyByServer[id] != policy else { return }
+        quotaPolicyByServer[id] = policy
+        quotaErrors[id] = nil
+        if !policy.enabled {
+            quotasByServer[id] = []
+            quotaUpdatedAtByServer[id] = nil
+        }
+        scheduleQuota(for: id)
+    }
+
+    // One deadline per host. A completed turn may bring the next refresh forward,
+    // but never asks a slow CLI twice during the server's one-minute cache window.
+    private func scheduleQuota(for id: String, afterTurn: Bool = false) {
+        quotaTimers.removeValue(forKey: id)?.cancel()
+        guard statuses[id]?.isConnected == true, let policy = quotaPolicyByServer[id],
+              let delay = policy.delay(afterTurn: afterTurn, lastUpdate: quotaUpdatedAtByServer[id]) else { return }
+        quotaTimers[id] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled, self.statuses[id]?.isConnected == true else { return }
+            self.quotaTimers[id] = nil
+            await self.refreshQuota(for: id)
+        }
+    }
+
     func refreshQuota(for profileId: String) async {
-        guard let api = apiClients[profileId], let generation = connectionGenerations[profileId],
-              quotaInFlight[profileId] != generation else { return }
+        guard let api = apiClients[profileId], quotaPolicyByServer[profileId]?.enabled != false,
+              let generation = connectionGenerations[profileId], quotaInFlight[profileId] != generation else { return }
         let user = currentUserByServer[profileId]?.id
         quotaInFlight[profileId] = generation
         defer {
-            if quotaInFlight[profileId] == generation { quotaInFlight.removeValue(forKey: profileId) }
+            if quotaInFlight[profileId] == generation {
+                quotaInFlight[profileId] = nil
+                scheduleQuota(for: profileId)
+            }
         }
-        if let resp = try? await api.fetchQuotas(), apiClients[profileId] === api,
-           connectionGenerations[profileId] == generation, user == currentUserByServer[profileId]?.id {
-            quotasByServer[profileId] = resp.quotas
-            quotaUpdatedAtByServer[profileId] = Date()
+        func current() -> Bool {
+            apiClients[profileId] === api && connectionGenerations[profileId] == generation &&
+                user == currentUserByServer[profileId]?.id && quotaPolicyByServer[profileId]?.enabled != false
         }
+        do {
+            let response = try await api.fetchQuotas()
+            guard current() else { return }
+            quotaErrors[profileId] = nil
+            if response.disabled == true {
+                configureQuota(for: profileId, policy: .init(enabled: false, minutes: quotaPolicyByServer[profileId]?.minutes ?? 10))
+            } else {
+                quotasByServer[profileId] = response.quotas
+                quotaUpdatedAtByServer[profileId] = Date()
+            }
+        } catch { if current() && !Task.isCancelled { quotaErrors[profileId] = error.localizedDescription } }
     }
 
     func refreshAllQuotas() async {
@@ -2243,11 +2297,10 @@ final class FleetStore {
         return try await api.saveMemoFile(sourceId: sourceId, path: path, text: text, version: version)
     }
 
-    func syncDirectoryFromServer(profileId: String) async -> Int {
-        guard let api = apiClients[profileId],
-              let dir = try? await api.fetchDirectory() else {
-            return 0
-        }
+    func syncDirectoryFromServer(profileId: String) async throws -> Int {
+        let api = try sessionClient(profileId)
+        let dir = try await api.fetchDirectory()
+        guard try sessionClient(profileId) === api else { throw CancellationError() }
         var added = 0
         for item in dir.list {
             let exists = profiles.contains { p in
@@ -2268,18 +2321,17 @@ final class FleetStore {
                 icon: item.icon ?? "🌐",
                 endpoints: endpoints
             )
-            try? await database?.upsertServerProfile(peer)
+            try await database?.upsertServerProfile(peer)
             profiles.append(peer)
             added += 1
-        }
-        if added > 0 {
-            await reconnectAll()
+            Task { await connectServer(peer) }
         }
         return added
     }
 
     func refreshLocalServerStatus() async {
-        localServerSnapshot = await LocalServerManager.inspect()
+        let snapshot = await inspectLocalServer()
+        if !Task.isCancelled { localServerSnapshot = snapshot }
     }
 
     var localServerProfile: ServerProfile? {
@@ -2569,17 +2621,6 @@ final class FleetStore {
         }
     }
 
-    private func startQuotaPoller() {
-        quotaTimerTask?.cancel()
-        quotaTimerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))
-                guard let self, !Task.isCancelled else { return }
-                await self.refreshAllQuotas()
-            }
-        }
-    }
-
     private func startWSListener(profileId: String, generation: UInt64, kind: EndpointKind, latencyMs: Int, ws: LoftWebSocketClient) {
         wsTasks[profileId]?.cancel()
         wsTasks[profileId] = Task { [weak self] in
@@ -2620,6 +2661,7 @@ final class FleetStore {
                     await self.flushOutbox(forServerProfileId: profileId)
 
                 case .disconnected(let reason, let revoked, let failedToken):
+                    self.quotaTimers.removeValue(forKey: profileId)?.cancel()
                     if self.voiceCall.activeServerProfileId == profileId {
                         self.voiceCall.stop()
                     }
@@ -2650,6 +2692,7 @@ final class FleetStore {
                 case .streamDelta, .streamText, .streamStep, .streamStatus, .streamState, .streamResult,
                      .streamError, .streamInterrupted, .streamUser, .queueState, .turnUpdated:
                     await self.receiveDirectEvent(event, profileId: profileId)
+                    if case .streamResult = event { self.scheduleQuota(for: profileId, afterTurn: true) }
 
                 case .historyReset(let convKey):
                     await self.resetHistory(server: profileId, key: convKey, from: 0)
@@ -2754,9 +2797,12 @@ final class FleetStore {
                     self.appendChannelProgress(.step(ChannelMessageStep(kind: kind, text: text)), profileId: profileId,
                                                channelId: channelId, messageId: messageId, topicId: topicId)
 
-                case .channelSchedule(let channelId, let items):
+                case .channelSchedule(let channelId, let items, _):
                     self.channelScheduleById["\(profileId)::ch::\(channelId)"] = items
                     self.syncChannelBusy(profileId: profileId, channelId: channelId)
+                    self.channelWorkEvents.send((profileId, event))
+                case .channelTask:
+                    self.channelWorkEvents.send((profileId, event))
 
                 case .channelsChanged, .botsChanged:
                     await self.refreshBootstrap(for: profileId)
@@ -2785,6 +2831,10 @@ final class FleetStore {
                         self.voiceCall.stop()
                     }
 
+                case .rawFrame("skills", _):
+                    self.skillsRevisionByServer[profileId, default: 0] += 1
+                case .rawFrame("experts", _), .rawFrame("remote", _):
+                    await self.refreshBootstrap(for: profileId)
                 case .rawFrame:
                     break
                 }

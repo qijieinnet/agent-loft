@@ -1,7 +1,7 @@
 import LoftKit
 import SwiftUI
 
-struct BotIdentityDraft {
+struct BotIdentityDraft: Equatable {
     var engine: String
     var custom: Bool
     var tools: AgentFields
@@ -103,10 +103,17 @@ struct BotIdentityPage: View {
     private var legacy: String? { BotIdentityDraft.legacyExpert(store.entity) }
     private var shared: Bool { store.entity["isShared"].bool == true }
     private var needsCatalog: Bool { !draft.engine.isEmpty && draft.custom && catalog == nil }
+    private var monitoringConflict: Bool {
+        guard draft.engine == "agy", (store.entity["scoutAgent"].string ?? "").isEmpty else { return false }
+        return store.entity["heartbeat"]["enabled"].bool == true || store.detail["triggers"].array.contains { $0["mode"].string == "analyze_and_notify" }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             enginePicker
+            if monitoringConflict {
+                Text("AGY 不支持当前后台巡检或 AI 分析监听。请先设置其他 Scout 引擎，或关闭巡检并修改监听模式。").foregroundStyle(.red)
+            }
             if legacy != nil {
                 note("选择引擎并保存后，此 Bot 将使用自己的工具和人设。原专家的提示词和权限限制将停止应用。")
             }
@@ -123,9 +130,19 @@ struct BotIdentityPage: View {
                 WorkspaceSave(dirty: draft.changed(from: original)) {
                     if legacy != nil && !draft.engine.isEmpty { confirmMigration = true }
                     else { save() }
-                }.disabled(needsCatalog)
+                }.disabled(needsCatalog || monitoringConflict)
             }
         }
+        .onChange(of: original) { previous, current in
+            if !draft.changed(from: previous) { draft = current }
+            else if previous.engine != current.engine {
+                draft.engine = current.engine
+                draft.custom = current.custom
+                draft.tools = current.tools
+                store.error = "绑定引擎已在别处更改，工具已更新，请核对后再保存。"
+            }
+        }
+        .onChange(of: store.owner) { draft = original; catalog = nil }
         .confirmationDialog("不再沿用旧专家？", isPresented: $confirmMigration, titleVisibility: .visible) {
             Button("切换引擎", role: .destructive) { save() }
             Button("取消", role: .cancel) {}
@@ -179,6 +196,8 @@ struct BotIdentityPage: View {
                         Label("查看 \(agent.label.isEmpty ? agent.id : agent.label) 默认配置", systemImage: "arrow.up.right")
                     }.controlSize(.small)
                 }
+            } else if store.entity["memberToolsCustom"].bool == true {
+                note("保存后将取消个人指定，改为继承共享工具中你可用的部分。")
             } else if store.entity["tools"] != .null {
                 let tools = store.entity["tools"]
                 note("当前已继承 \(tools["skills"].array.count) 个技能、\(tools["mcp"].array.count) 个 MCP（均使用你自己的变量与密钥）。")
@@ -191,7 +210,9 @@ struct BotIdentityPage: View {
     @ViewBuilder private func checklist(_ title: String, _ key: String, _ items: [SettingValue]) -> some View {
         let selected = draft.tools[key]?.array ?? []
         let known = Set(items.map(\.agentID))
-        let missing = (draft.tools[key]?.agentStrings ?? []).filter { !known.contains($0) }
+        let previous = original.tools[key]?.agentStrings ?? []
+        let extra = (draft.tools[key]?.agentStrings ?? []).filter { !previous.contains($0) }
+        let missing = (previous + extra).filter { !known.contains($0) }
         let total = items.count + missing.count
         HStack {
             Text(title).fontWeight(.medium)
@@ -200,8 +221,12 @@ struct BotIdentityPage: View {
         }
         ForEach(items, id: \.agentID) { item in
             let name = item["label"].string ?? item.agentName
-            Toggle(name, isOn: $draft.tools.agentContains(key, item.agentID))
-                .help(item["hint"].string ?? item["description"].string ?? name)
+            Toggle(isOn: $draft.tools.agentContains(key, item.agentID)) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name)
+                    if let hint = item["hint"].string, !hint.isEmpty { note(hint) }
+                }
+            }.help(item["hint"].string ?? item["description"].string ?? name)
         }
         ForEach(missing, id: \.self) { id in
             Toggle("\(id)（暂不可用，可取消）", isOn: $draft.tools.agentContains(key, id))

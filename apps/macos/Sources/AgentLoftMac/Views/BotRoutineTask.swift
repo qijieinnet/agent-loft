@@ -1,7 +1,7 @@
 import Foundation
 import LoftKit
 
-struct BotRoutineSchedule {
+struct BotRoutineSchedule: Equatable {
     static let week = [1, 2, 3, 4, 5, 6, 0]
     var kind: String
     var days: Set<Int>
@@ -19,11 +19,12 @@ struct BotRoutineSchedule {
         minute = source["minute"].int ?? 0
         expression = source["expr"].string ?? "0 9 * * *"
         once = source["at"].double.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date().addingTimeInterval(3600)
-        days = Set(source["days"].array.compactMap(\.int))
+        days = source["days"] == .null ? [1] : Set(source["days"].array.compactMap(\.int))
         let clocks = source["times"].agentStrings
         times = (clocks.isEmpty ? [source["time"].string ?? "09:00"] : clocks).map { clock in
             let parts = clock.split(separator: ":")
-            guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return -1 }
+            guard parts.count == 2, let hour = Int(parts[0]), (0...23).contains(hour),
+                  let minute = Int(parts[1]), (0...59).contains(minute) else { return -1 }
             return hour * 60 + minute
         }
         applyPreset()
@@ -77,7 +78,7 @@ struct BotRoutineSchedule {
     }
 }
 
-struct BotRoutineTask {
+struct BotRoutineTask: Equatable {
     let original: SettingValue
     let botID: String
     let zone: String
@@ -127,6 +128,7 @@ struct BotRoutineTask {
         if let key {
             let fallback: SettingValue = .object(["key": .string(key), "title": task == nil ? bot["name"] : item["convTitle"],
                 "cwd": task == nil ? bot["cwd"] : item["convCwd"], "expert": task == nil ? bot["expert"] : item["convExpert"],
+                "agent": task == nil ? bot["agent"] : item["agent"],
                 "permission": item["convPermission"], "permissionMax": item["convPermissionMax"]])
             list.insert(conversations.first { $0["key"].string == key } ?? fallback, at: 0)
         }
@@ -136,6 +138,35 @@ struct BotRoutineTask {
     var editing: Bool { original != .null }
     var dedicated: Bool { target.isEmpty }
     var conversation: SettingValue { conversations.first { $0["key"].string == target } ?? .null }
+    var conversationEngine: String? { conversation["agent"].string ?? conversation["expert"]["engine"].string }
+
+    static func choices(_ data: SettingValue, agents: [AgentDescriptor]) -> [SettingValue] {
+        let enabled = agents.filter(\.enabled)
+        let available = enabled.filter { $0.available != false }
+        let usable = Set((available.isEmpty ? enabled : available).map(\.id))
+        let order = data["expertOrder"].agentStrings
+        let all = data["builtin"].array + data["experts"].array
+        return all.filter { agents.isEmpty || usable.contains($0["engine"].string ?? "") }.sorted {
+            (order.firstIndex(of: $0.agentID) ?? .max) < (order.firstIndex(of: $1.agentID) ?? .max)
+        }
+    }
+
+    func validateSubmission(_ data: SettingValue, schedule: SettingValue) throws {
+        guard data["tz"].string == zone else { throw BotRoutineIssue("任务时区已改变，请重新打开表单。") }
+        if editing {
+            guard let latest = data["tasks"].array.first(where: { $0.agentID == original.agentID }) else {
+                throw BotRoutineIssue("这个任务不存在了。")
+            }
+            guard latest["updatedAt"] == original["updatedAt"] else {
+                throw BotRoutineIssue("任务已在别处修改，请保留需要的内容后重新打开。")
+            }
+        }
+        if let at = schedule["at"].double, let now = data["now"].double {
+            guard at > now else { throw BotRoutineIssue("运行时间要在现在之后") }
+            guard at - now <= 366 * 86_400_000 else { throw BotRoutineIssue("最多只能排到一年以后") }
+        }
+    }
+
     var availablePush: [String] {
         var options = ["web"]
         if !channels["feishu"].array.isEmpty { options.append("feishu") }
@@ -155,21 +186,20 @@ struct BotRoutineTask {
             guard conversation["taskId"] == .null, let max = conversation["permissionMax"].string else { return [] }
             cap = max
         }
-        let engine = dedicated ? choice["engine"].string : conversation["agent"].string
-        let order = ["ask", "edit", "auto", "full"]
-        guard let index = order.firstIndex(of: cap) else { return [] }
-        return order[...index].filter { level in
-            if level == "auto" { return engine == "claude" || engine == "agy" }
-            return level != "full" || admin
-        }
+        let engine = dedicated ? choice["engine"].string : conversationEngine
+        guard ChatPermissionRule.order.contains(cap) else { return [] }
+        return ChatPermissionRule.permissionsUpTo(max: cap, agent: engine ?? "").filter { $0 != "full" || admin }
     }
 
     func payload(expert choice: SettingValue, admin: Bool) throws -> AgentFields {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BotRoutineIssue("写一下要让 agent 做什么") }
         let selected = availablePush.filter(push.contains)
-        var fields: AgentFields = ["title": .string(title), "prompt": .string(prompt), "schedule": try schedule.payload(),
+        let timing = try schedule.payload()
+        var fields: AgentFields = ["title": .string(title), "prompt": .string(prompt),
             "notify": .string(notify), "push": .agentList(selected), "feishuBot": .string(selected.contains("feishu") ? feishuBot : ""),
             "freshContext": .bool(fresh), "botId": .string(botID)]
+        // A past one-shot can still be renamed or edited. Re-sending its time would reject the entire PATCH.
+        if timing["kind"].string != "once" || timing != original["schedule"] { fields["schedule"] = timing }
         let condition = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         if condition != (original["goalCondition"].string ?? "") { fields["goalCondition"] = .string(condition) }
         let levels = permissions(expert: choice, admin: admin)

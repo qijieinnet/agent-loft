@@ -79,7 +79,7 @@ func workspaceBotScoutHeartbeat() {
     var draft = BotRunnerDraft(.object([
         "agent": .string("agy"), "scoutAgent": .string("codex"), "scoutModel": .string(" custom "),
         "heartbeat": .object(["enabled": .bool(true), "prompt": .string("检查构建"), "lastRunAt": .number(123)])
-    ]), agents: agents)
+    ]))
     #expect(draft.suggestions(agents) == ["custom", "gpt-5.4-mini", "claude-haiku-4-5", "deepseek-chat"])
     #expect(draft.patch?["scoutModel"] == .string("custom"))
     draft.interval.text = "14"
@@ -94,6 +94,17 @@ func workspaceBotScoutHeartbeat() {
     ])])
     draft.scout = "codex"
     #expect(!draft.enabled)
+}
+
+@Test("Scout 临时停用时编辑巡检内容不会改用主引擎，个人绑定引擎不可越权选择")
+func workspaceBotScoutUnavailable() {
+    let agents = [AgentDescriptor(id: "trae", label: "TRAE", enabled: true, allowed: false)]
+    var draft = BotRunnerDraft(.object(["agent": .string("agy"), "scoutAgent": .string("claude"),
+                                         "heartbeat": .object(["enabled": .bool(true)])]))
+    draft.prompt = "提醒待办"
+    #expect(draft.patch?["scoutAgent"] == .string("claude"))
+    #expect(draft.patch?["heartbeat"]?["enabled"] == .bool(true))
+    #expect(BotRunnerDraft.engines(agents, shared: false).isEmpty)
 }
 
 @Test("滚存及本机调用不越界提交，折叠后仍保留自定义值和关闭的摘要开关")

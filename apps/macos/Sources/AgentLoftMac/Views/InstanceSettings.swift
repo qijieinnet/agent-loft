@@ -44,8 +44,10 @@ struct InstanceSettings: View {
 
     private func load(_ scope: InstanceScope) async {
         loadError = nil
-        do { config = try await scope.client.settings(["config"]) }
-        catch { loadError = error.localizedDescription }
+        do {
+            let value = try await scope.client.settings(["config"])
+            if !Task.isCancelled { config = value }
+        } catch { if !Task.isCancelled { loadError = error.localizedDescription } }
     }
 }
 
@@ -72,21 +74,23 @@ final class InstanceActions {
     }
     var prompt: Prompt?
     var busy = false
+    var saving = false
     var notice: String?
     var error: String?
 
-    func run(_ message: String? = nil, confirm: String? = nil, detail: String = "",
+    func run(_ message: String? = nil, confirm: String? = nil, detail: String = "", writing: Bool = true,
              _ operation: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
         if let confirm {
-            prompt = Prompt(title: confirm, message: detail) { [weak self] in self?.run(message, operation) }
+            prompt = Prompt(title: confirm, message: detail) { [weak self] in self?.run(message, writing: writing, operation) }
             return
         }
-        guard !busy else { return }
         error = nil
         notice = nil
         busy = true
+        saving = writing
         Task {
-            defer { busy = false }
+            defer { busy = false; saving = false }
             do {
                 try await operation()
                 if let message { notice = message }
@@ -98,6 +102,7 @@ final class InstanceActions {
 extension View {
     func instanceFeedback(_ actions: InstanceActions) -> some View {
         disabled(actions.busy)
+            .settingsSaving(actions.saving)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if actions.busy || actions.error != nil || actions.notice != nil {
                     HStack {
@@ -125,6 +130,18 @@ extension View {
     }
 }
 
+// Only retry interrupted polling requests, never mutations or permission failures.
+enum InstancePolling {
+    static func transient(_ error: Error) -> Bool {
+        if case LoftAPIError.serverError(let status, _) = error { return (500...599).contains(status) }
+        guard let network = error as? URLError else { return false }
+        switch network.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed, .notConnectedToInternet: return true
+        default: return false
+        }
+    }
+}
+
 struct InstanceIssue: LocalizedError {
     let errorDescription: String?
     init(_ text: String) { errorDescription = text }
@@ -145,7 +162,7 @@ struct InstanceRulesDraft {
 
     private static func units(_ ms: SettingValue, _ divisor: Double) -> String {
         guard let value = ms.double else { return "" }
-        return String(Int((value / divisor).rounded()))
+        return Int(exactly: (value / divisor).rounded()).map(String.init) ?? ""
     }
 
     // Compare displayed units first so a workspace-only edit cannot round a custom timeout.
@@ -184,6 +201,7 @@ private struct InstanceSessions: View {
         Form {
             Section("工作区与期限") {
                 TextField("工作目录", text: $draft.root)
+                    .settingsSection("workspace")
                 TextField("闲置后开启新会话（小时）", text: $draft.hours)
                 Text("/cd 仅限工作目录内。闲置时间为 0 时永不过期。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -191,6 +209,7 @@ private struct InstanceSessions: View {
             }
             Section("操作授权") {
                 TextField("授权卡等待时间（分钟）", text: $draft.minutes)
+                    .settingsSection("approval")
                 Text("超时未处理将自动拒绝。").font(.caption).foregroundStyle(.secondary)
                 save(true)
             }
@@ -199,7 +218,7 @@ private struct InstanceSessions: View {
                     Text(listError).foregroundStyle(.red)
                     Button("重新加载名单") { Task { await loadList() } }
                 } else if savedList != nil {
-                    Text("每行一条，例如 Bash:git 或 Edit:/路径。删除即撤销。")
+                    Text("授权卡中选过「总是允许」的操作不再弹卡。Bash:git 放行以 git 开头的命令，Edit:/路径 放行该目录内的修改。每行一条，删除并保存即撤销。")
                         .font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $list).font(.body.monospaced()).frame(minHeight: 110)
                         .accessibilityLabel("Claude 总是允许名单")
@@ -212,9 +231,9 @@ private struct InstanceSessions: View {
                         }
                     }.disabled(list == savedList)
                 } else { ProgressView().controlSize(.small) }
-            }
-        }.formStyle(.grouped).task { await loadList() }
-            .preference(key: SettingsDirty.self, value: list != savedList || (try? draft.patch(approval: true).isEmpty) != true || (try? draft.patch(approval: false).isEmpty) != true)
+            }.settingsSection("allowlist")
+        }.formStyle(.grouped).task { if savedList == nil { await loadList() } }
+            .preference(key: SettingsDirty.self, value: (savedList != nil && list != savedList) || (try? draft.patch(approval: true).isEmpty) != true || (try? draft.patch(approval: false).isEmpty) != true)
     }
 
     private func save(_ approval: Bool) -> some View {
@@ -232,8 +251,10 @@ private struct InstanceSessions: View {
 
     private func loadList() async {
         listError = nil
-        do { setList(try await scope.client.settings(["claude", "allowlist"])) }
-        catch { listError = error.localizedDescription }
+        do {
+            let value = try await scope.client.settings(["claude", "allowlist"])
+            if !Task.isCancelled { setList(value) }
+        } catch { if !Task.isCancelled { listError = error.localizedDescription } }
     }
 
     private func setList(_ value: SettingValue) {

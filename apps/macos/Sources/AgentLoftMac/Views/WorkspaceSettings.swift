@@ -84,13 +84,15 @@ struct WorkspaceSettingsHost: ViewModifier {
 struct BotSettingsBrowser: View {
     let fleet: FleetStore
     let server: String
+    let destination: String?
+    let onSelection: (String) -> Void
     @ViewState private var selected: WorkspaceSettingsStore? = nil
     private var bots: [BotSummary] { fleet.botsByServer[server] ?? [] }
 
-    private func select(_ bot: BotSummary) {
+    private func select(_ bot: BotSummary, page: WorkspacePage = .overview) {
         guard selected?.id != bot.id else { return }
         let next = WorkspaceSubject(server: server, kind: .bot, id: bot.id, convKey: bot.primaryConvKey)
-        let change = { selected = WorkspaceSettingsStore(fleet: fleet, subject: next) }
+        let change = { selected = WorkspaceSettingsStore(fleet: fleet, subject: next, page: next.subpages.contains(page) ? page : .overview) }
         if let selected { selected.leave(change) } else { change() }
     }
 
@@ -105,6 +107,7 @@ struct BotSettingsBrowser: View {
                                     SidebarAvatar(source: bot.avatar, fallback: bot.displayEmoji, size: 22)
                                     Text(bot.name).lineLimit(1)
                                     Spacer(minLength: 0)
+                                    if bot.isPrimary == true { Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("主 Bot") }
                                 }.padding(9).contentShape(Rectangle())
                                     .background(selected?.id == bot.id ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 10))
                             }.buttonStyle(.plain)
@@ -113,13 +116,25 @@ struct BotSettingsBrowser: View {
                 }.frame(minWidth: 150, idealWidth: 180, maxWidth: 220)
                 Divider()
                 if let selected { WorkspaceDrawer(store: selected).id(selected.subject).frame(minWidth: 310) }
+                else { ContentUnavailableView("此 Bot 已移除或不再共享", systemImage: "person.slash") }
             } else { ContentUnavailableView("暂无 Bot", systemImage: "person.2") }
         }
         .onChange(of: bots.map(\.id), initial: true) { _, ids in
             if let id = selected?.id, ids.contains(id) { return }
+            let initial = selected == nil
             selected = nil
-            if let first = bots.first { select(first) }
+            if initial, let destination {
+                let pair = destination.split(separator: "/", maxSplits: 1)
+                if let id = pair.first, let bot = bots.first(where: { $0.id == id }) {
+                    let page = pair.count == 2 ? WorkspacePage(rawValue: String(pair[1])) : nil
+                    select(bot, page: page ?? .overview)
+                }
+            } else if let first = bots.first { select(first) }
         }
+        .onChange(of: selected.map { $0.id + "/" + $0.page.rawValue }) { _, path in
+            if let path { onSelection(path) }
+        }
+        .settingsSaving(selected?.busy == true && selected?.detail != .null)
         .onChange(of: selected?.closed) {
             if selected?.closed == true { selected = nil; if let first = bots.first { select(first) } }
         }
@@ -152,7 +167,8 @@ struct WorkspaceDrawer: View {
                 HStack {
                     Text(message).foregroundStyle(.red).textSelection(.enabled)
                     Spacer()
-                    if store.detail != .null { ChatIcon("xmark", "关闭提示", size: 24) { store.error = nil } }
+                    if store.needsRefresh { Button("重新加载") { store.reload() }.disabled(store.busy) }
+                    else if store.detail != .null { ChatIcon("xmark", "关闭提示", size: 24) { store.error = nil } }
                 }.font(.callout).padding(12)
             }
             if store.detail == .null {
@@ -167,9 +183,9 @@ struct WorkspaceDrawer: View {
                             page
                         }.frame(maxWidth: .infinity, alignment: .leading).workspaceForm()
                             .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 32)
-                            .id(store.revision)
+                            .id(store.page == .commands ? 0 : store.revision)
                     }
-                    .disabled(store.busy)
+                    .disabled(store.busy || store.needsRefresh)
                     .id(store.page)
                     .onAppear {
                         if home, let previous = store.returnTo { proxy.scrollTo(previous) }
@@ -197,6 +213,7 @@ struct WorkspaceDrawer: View {
             Button("取消", role: .cancel) { store.pending = nil }
             Button("不保存", role: .destructive) { store.dirty = false; store.pending = nil; proceed() }
         } message: { _ in Text("离开后将丢弃当前表单的修改。") }
+        .onReceive(store.fleet.channelWorkEvents) { update in store.receiveWork(update.event, server: update.server) }
         .task(id: store.subject) { if store.detail == .null { await store.load() } }
     }
 
