@@ -23,6 +23,7 @@ import {
   latestConvSeq,
   listConvMessages,
   listConvMessagesAfter,
+  listIsolatedConvMessageBlocks,
   seedConvMessagesIfEmpty,
   truncateConvMessagesBefore,
   updateConvMessageAnchor,
@@ -329,11 +330,17 @@ const LIVE_SWEEP_MS = 60 * 1000;
  */
 function mergeSessionHistory(blocks: HistoryMessage[][], main: HistoryMessage[]): HistoryMessage[] {
   const out = [...main];
+  const mainHasTs = out.some((m) => m.ts !== undefined);
   let floor = 0;
   for (const block of blocks) {
     const at = block.find((m) => m.ts !== undefined)?.ts;
-    const after = at === undefined ? -1 : out.findLastIndex((m) => m.ts !== undefined && m.ts <= at);
-    const index = Math.max(floor, after + 1);
+    let index: number;
+    if (at !== undefined && !mainHasTs) {
+      index = out.length;
+    } else {
+      const after = at === undefined ? -1 : out.findLastIndex((m) => m.ts !== undefined && m.ts <= at);
+      index = Math.max(floor, after + 1);
+    }
     out.splice(index, 0, ...block);
     floor = index + block.length;
   }
@@ -1118,9 +1125,26 @@ class Hub extends EventEmitter<{
           const usedEffort = active?.effort ?? rt.effort;
           const sid = holder.session?.sessionId ?? (conv ? agentBinding(conv, agent).sessionId : undefined);
           let assistantConvMsgId: string | undefined;
-          if (conv && this.persistsConvMessages(conv) && !tag?.isolated && !silent) {
+          if (conv && this.persistsConvMessages(conv) && !silent) {
+            if (tag?.isolated && active?.rawInput) {
+              const promptText = stripContext(active.rawInput.text);
+              if (promptText || active.rawInput.attachments.length) {
+                appendConvMessage(key, {
+                  id: `iso:u:${tag.runId}`,
+                  role: "user",
+                  agent,
+                  ...(usedModel ? { model: usedModel } : {}),
+                  ...(usedEffort ? { effort: usedEffort } : {}),
+                  text: promptText,
+                  attachments: active.rawInput.attachments.map(attachmentInfo),
+                  ...(sid ? { sessionId: sid } : {}),
+                  ts: Math.max(1, at - 1),
+                });
+              }
+            }
             const extras = this.collectTurnExtras(key);
             const row = appendConvMessage(key, {
+              ...(tag?.isolated ? { id: `iso:a:${tag.runId}` } : {}),
               role: "assistant",
               agent,
               ...(usedModel ? { model: usedModel } : {}),
@@ -1130,11 +1154,13 @@ class Hub extends EventEmitter<{
               ...(extras.todos ? { todos: extras.todos } : {}),
               footer,
               ...(sid ? { sessionId: sid } : {}),
-              ...(result.anchor ? { anchor: result.anchor } : {}),
+              ...(!tag?.isolated && result.anchor ? { anchor: result.anchor } : {}),
               ts: at,
             });
             assistantConvMsgId = row.id;
-            updateAgentBinding(key, agent, { syncedSeq: row.seq, pendingHandoff: undefined, contextHash: staticContextHash });
+            if (!tag?.isolated) {
+              updateAgentBinding(key, agent, { syncedSeq: row.seq, pendingHandoff: undefined, contextHash: staticContextHash });
+            }
           } else if (conv && !tag?.isolated) {
             updateAgentBinding(key, agent, { contextHash: staticContextHash });
           }
@@ -1686,6 +1712,12 @@ class Hub extends EventEmitter<{
         }
         if (task?.isolated) {
           if (this.isBusy(key)) return gone("对话正在回复，这次没有运行");
+          const convBeforePark = getConversation(key);
+          if (convBeforePark && this.persistsConvMessages(convBeforePark) && !hasConvMessages(key)) {
+            await this.ensureConvMessagesSeeded(convBeforePark);
+          }
+          if (waiting.cancelled) return;
+          if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
           await this.drop(key, "定时任务开始独立运行");
           if (waiting.cancelled) return;
           if (cancelled()) return gone("没有发出（停止了或者会话被切换了）");
@@ -1748,6 +1780,7 @@ class Hub extends EventEmitter<{
   private endIsolatedRun(e: TaskTurnEnd): void {
     if (this.isolatedRuns.get(e.key)?.runId !== e.runId) return;
     const existing = this.live.get(e.key);
+    const liveSessionId = existing?.session.sessionId;
     if (existing) {
       this.rememberRuntime(e.key, existing);
       // 这之后它晚到的回调都不算数（alive() 为假）。可能正在它自己的回调里，dispose 放到下一拍
@@ -1756,18 +1789,31 @@ class Hub extends EventEmitter<{
       setImmediate(() => void existing.session.dispose().catch(() => {}));
     }
     const conv = getConversation(e.key);
-    if (conv) this.restoreChatSession(e.key, conv.agent, e.status === "notified" ? { title: e.title, text: e.text.slice(0, TASK_RESULT_MAX), at: Date.now() } : undefined);
+    if (conv) {
+      this.restoreChatSession(
+        e.key,
+        conv.agent,
+        e.status === "notified" ? { title: e.title, text: e.text.slice(0, TASK_RESULT_MAX), at: Date.now() } : undefined,
+        liveSessionId,
+      );
+    }
     const run = this.isolatedRuns.get(e.key);
     this.isolatedRuns.delete(e.key);
     run?.finish();
   }
 
   /** 临时会话记进历史（页面上接着显示），聊天的会话换回来 */
-  private restoreChatSession(key: string, agent: string, result?: NonNullable<AgentBinding["taskResults"]>[number]): void {
+  private restoreChatSession(
+    key: string,
+    agent: string,
+    result?: NonNullable<AgentBinding["taskResults"]>[number],
+    fallbackSessionId?: string,
+  ): void {
     const conv = getConversation(key);
     if (!conv) return;
-    const { parked, sessionId: run, pastSessions = [], taskResults = [] } = agentBinding(conv, agent);
+    const { parked, sessionId, pastSessions = [], taskResults = [] } = agentBinding(conv, agent);
     if (!parked) return;
+    const run = sessionId ?? fallbackSessionId;
     updateAgentBinding(key, agent, {
       parked: undefined,
       sessionId: parked.sessionId,
@@ -1914,21 +1960,38 @@ class Hub extends EventEmitter<{
     return { ...(steps.length ? { steps } : {}), ...(todos?.length ? { todos } : {}) };
   }
 
-  private async readDriverHistoryRaw(conv: Conversation): Promise<HistoryMessage[]> {
+  private async readDriverHistoryRaw(conv: Conversation, loadedSessions?: Set<string>): Promise<HistoryMessage[]> {
     const { sessionId, pastSessions = [], parked } = agentBinding(conv);
     const main = parked ? parked.sessionId : sessionId;
     const others = parked && sessionId ? [...pastSessions, sessionId] : pastSessions;
     if (!main && !others.length) return [];
     const driver = this.drivers.get(conv.agent);
     if (!driver) return [];
-    if (!main) return (await this.pastHistory(conv, others)).flat();
+    const readPast = async (): Promise<HistoryMessage[][]> => {
+      if (others.length === 0) return [];
+      const segments = await Promise.all(
+        others.map(async (id) => {
+          try {
+            const list = attachFooters(id, await driver.readHistory(id, conv.cwd)).map(({ anchor: _anchor, ...m }) => m);
+            if (list.length) loadedSessions?.add(id);
+            return list;
+          } catch (err) {
+            console.error(`[历史] 读取旧会话 ${id} 失败:`, err);
+            return null;
+          }
+        }),
+      );
+      return segments.filter((s): s is HistoryMessage[] => s !== null);
+    };
+    if (!main) return (await readPast()).flat();
     const [past, mainMessages] = await Promise.all([
-      this.pastHistory(conv, others),
+      readPast(),
       driver.readHistory(main, conv.cwd).catch((err) => {
         console.error(`[历史] 读取 ${conv.key} 失败:`, err);
         return null;
       }),
     ]);
+    if (mainMessages?.length) loadedSessions?.add(main);
     if (!mainMessages) return past.flat();
     return mergeSessionHistory(past, attachFooters(main, mainMessages));
   }
@@ -2974,7 +3037,8 @@ class Hub extends EventEmitter<{
       if (stored.some((m) => m.agent && m.agent !== conv.agent)) return stored;
       // 单引擎对话优先读取底层原生历史以保持原有 anchor / 定时任务穿插 / 回退语义；
       // 若原生历史不可读（换账号、session 过期或被删）则自动无缝兜底到 conv_messages，确保历史永不丢失
-      const fromDriver = await this.readDriverHistoryRaw(conv).catch(() => []);
+      const loadedSessions = new Set<string>();
+      const fromDriver = await this.readDriverHistoryRaw(conv, loadedSessions).catch(() => []);
       if (fromDriver.length) {
         if (!stored.length) {
           const binding = agentBinding(conv);
@@ -2985,8 +3049,14 @@ class Hub extends EventEmitter<{
           if (seededSeq > 0 && binding.sessionId && !(binding.syncedSeq && binding.syncedSeq >= seededSeq)) {
             updateAgentBinding(conv.key, conv.agent, { syncedSeq: seededSeq });
           }
+          return fromDriver;
         }
-        return fromDriver;
+        // 独立上下文定时任务的临时会话若未被底层 driver 读回（例如无 sessionId、文件不可读或已滚动淘汰），
+        // 从 conv_messages 补回缺失的任务结果块，确保 Web 端始终可见
+        const missingIsolated = listIsolatedConvMessageBlocks(key)
+          .filter((b) => !b.sessionId || !loadedSessions.has(b.sessionId))
+          .map((b) => b.messages);
+        return missingIsolated.length ? mergeSessionHistory(missingIsolated, fromDriver) : fromDriver;
       }
       if (stored.length) return stored;
       return [];

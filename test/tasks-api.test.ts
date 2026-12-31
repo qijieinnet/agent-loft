@@ -137,4 +137,31 @@ test("定时任务接口：发到已有对话时专家和目录以对话为准�
     schedule: { kind: "weekly", days: [1], times: ["08:00", "08:10"] },
   });
   assert.equal(tooClose.status, 400);
+
+  // 修改投递目标到另一个 Bot 对话时，自动同步归属 botId；切到普通对话时清空旧 botId
+  const { createBot } = await import("../src/core/bots.js");
+  const botA = createBot(member.id, { name: "奥托", engine: "claude" });
+  const botB = createBot(member.id, { name: "大白", engine: "claude" });
+  const botTaskRes = await call("POST", "/api/tasks", {
+    title: "AI热点新闻",
+    prompt: "汇总今日新闻",
+    schedule,
+    target: { kind: "dedicated" },
+    botId: botA.id,
+  });
+  assert.equal(botTaskRes.status, 200);
+  const botTask = (await botTaskRes.json()) as { id: string };
+  assert.equal(getTask(member.id, botTask.id)!.botId, botA.id);
+
+  const retargeted = await call("PATCH", `/api/tasks/${botTask.id}`, {
+    target: { kind: "conv", key: botB.mainConvKey },
+  });
+  assert.equal(retargeted.status, 200);
+  assert.equal(getTask(member.id, botTask.id)!.botId, botB.id, "改投大白对话时同步更新任务归属为大白");
+
+  const toPlainConv = await call("PATCH", `/api/tasks/${botTask.id}`, {
+    target: { kind: "conv", key: "web:mine" },
+  });
+  assert.equal(toPlainConv.status, 200);
+  assert.equal(getTask(member.id, botTask.id)!.botId, undefined, "改投非 Bot 对话时清空旧 Bot 归属");
 });

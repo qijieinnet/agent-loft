@@ -305,3 +305,26 @@ export function copyConvMessages(fromConvKey: string, toConvKey: string, upToAnc
     return seq;
   });
 }
+
+/** 列出对话中独立上下文定时任务落盘的消息块（按 runId 归组，供原生历史缺漏时补回展示） */
+export function listIsolatedConvMessageBlocks(convKey: string): { runId: string; sessionId?: string; messages: HistoryMessage[] }[] {
+  const rows = sql("SELECT * FROM conv_messages WHERE conv_key = ? AND id LIKE 'iso:%' ORDER BY seq ASC").all(
+    convKey,
+  ) as ConvMessageRow[];
+  const byRun = new Map<string, { runId: string; sessionId?: string; messages: HistoryMessage[] }>();
+  for (const r of rows) {
+    const m = /^iso:[ua]:(.+)$/.exec(r.id);
+    if (!m) continue;
+    const runId = m[1]!;
+    let entry = byRun.get(runId);
+    if (!entry) {
+      entry = { runId, ...(r.session_id ? { sessionId: r.session_id } : {}), messages: [] };
+      byRun.set(runId, entry);
+    } else if (!entry.sessionId && r.session_id) {
+      entry.sessionId = r.session_id;
+    }
+    const { anchor: _anchor, ...msg } = rowToHistoryMessage(r);
+    entry.messages.push(msg);
+  }
+  return [...byRun.values()].filter((b) => b.messages.length > 0);
+}

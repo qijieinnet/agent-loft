@@ -48,7 +48,9 @@ function checkInput(user: User, body: TaskBody): TaskInput {
   const conv = target?.kind === "conv" && target.key ? getConversation(target.key) : undefined;
   if (target?.kind === "conv" && (!conv || conv.hidden || memoryOwnerOf(conv) !== user.id)) throw new HttpError(400, "回复到的那条对话不存在了，改成专用对话吧");
   if (conv) {
-    if (conv.botId && !out.botId) out.botId = conv.botId;
+    // 投递目标指向具体对话时，归属 Bot 必须与目标对话保持一致（避免改投其他 Bot 对话后仍挂在旧 Bot 名下）
+    if (conv.botId) out.botId = conv.botId;
+    else if (body.botId === undefined) out.botId = "";
     if (convPermission !== undefined) {
       if (!isPermissionLevel(convPermission)) throw new HttpError(400, "权限级别不对");
       if (conv.taskId) throw new HttpError(400, "这是另一个定时任务的专用对话，权限在那个任务里改");

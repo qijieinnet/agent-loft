@@ -487,6 +487,87 @@ test("发到聊天对话、不携带上下文：借临时会话跑，跑完换�
   }
 });
 
+test("独立上下文定时任务在跨引擎 conv_messages 或原生历史读不到临时会话时，Web 端仍能看到完整结果", async () => {
+  const { hub } = await import("../src/core/hub.js");
+  const { createUser } = await import("../src/core/users.js");
+  const { appendConvMessage } = await import("../src/core/conv-messages.js");
+  const runner = await import("../src/core/task-runner.js");
+  let seq = 0;
+  const driverEvents = new EventEmitter();
+  hub.registerDriver({
+    id: "claude",
+    label: "Claude",
+    capabilities: { effort: false, fork: false, cost: false, streaming: false },
+    async start() {},
+    async stop() {},
+    async listSessions() { return []; },
+    async sessionExists() { return true; },
+    // 主会话 s1 没有 ts（模拟 ACP 历史），且临时会话 s2 无法从底层读回（模拟文件缺失/未写入）
+    async readHistory(id: string) {
+      if (id === "s1") return [{ role: "user", text: "老聊天" }, { role: "assistant", text: "老回复" }];
+      return [];
+    },
+    async catalog() { return []; },
+    async listModels() { return []; },
+    async defaults() { return {}; },
+    async commands() { return []; },
+    async statusLines() { return []; },
+    diagnose(err: unknown) { return { kind: "unknown", consoleHint: String(err), chatMessage: String(err) }; },
+    createSession(opts, events) {
+      let sid = opts.resumeId;
+      return {
+        get sessionId() { return sid; },
+        send(input: { text: string }) {
+          const isTask = input.text.includes("生成今日 AI 日报");
+          setImmediate(() => {
+            if (!sid) {
+              sid = `s${++seq}`;
+              events.onSessionId(sid);
+            }
+            events.onResult({ text: isTask ? "今日 AI 热点新闻 5040 字完整日报" : "普通回复", durationMs: 10 });
+            driverEvents.emit(isTask ? "task-done" : "chat-done");
+          });
+        },
+        async interrupt() {},
+        async setModel() {},
+        async describeRuntime() { return {}; },
+        async dispose() {},
+      };
+    },
+  });
+  const waitFor = (ev: string, fn: () => void) =>
+    new Promise<void>((resolve) => {
+      driverEvents.once(ev, resolve);
+      fn();
+    });
+  const owner = createUser({ name: "iso-web-owner", password: "password-123", role: "admin" });
+  const key = "web:iso-web";
+  hub.ensure({ key, channel: "web", channelId: "web", defaultAgent: "claude", owner: owner.id });
+  runner.startTaskRunner();
+  try {
+    const task = tasks.createTask(
+      owner.id,
+      { title: "AI热点新闻", prompt: "生成今日 AI 日报", schedule: { kind: "daily", time: "10:00" }, target: { kind: "conv", key }, freshContext: true },
+      "user",
+    );
+    await waitFor("chat-done", () => hub.send(key, { text: "老聊天", attachments: [] }, { channel: "web", channelId: "web" }));
+    await waitFor("task-done", () => assert.equal(runner.runTaskNow(task), undefined));
+
+    // 1. 单引擎场景下即使临时会话读不到、主会话无 ts，仍应从 conv_messages 补回并排在聊天末尾
+    const singleHistory = await hub.history(key);
+    assert.equal(singleHistory.at(-1)?.role, "assistant");
+    assert.equal(singleHistory.at(-1)?.text, "今日 AI 热点新闻 5040 字完整日报");
+
+    // 2. 跨引擎场景（conv_messages 含其他引擎记录时走权威时间线）同样完整保留独立上下文定时任务结果
+    appendConvMessage(key, { role: "assistant", agent: "codex", text: "切到 Codex 后的回复" });
+    const crossHistory = await hub.history(key);
+    assert.ok(crossHistory.some((m) => m.role === "assistant" && m.text === "今日 AI 热点新闻 5040 字完整日报"));
+  } finally {
+    runner.stopTaskRunner();
+    tasks.deleteUserTasks(owner.id);
+  }
+});
+
 test("任务按人隔离：别人的任务看不到、改不了、删不掉", () => {
   const a = tasks.createTask(ownerA!, { prompt: "每天看新闻", schedule: { kind: "daily", time: "08:00" } }, "user");
   tasks.createTask(ownerB!, { prompt: "B 的任务", schedule: { kind: "daily", time: "09:00" } }, "user");

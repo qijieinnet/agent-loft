@@ -15,6 +15,7 @@ import { hub, type EventEnvelope, type Origin } from "../../core/hub.js";
 import { parseCommand } from "../../core/commands.js";
 import { interactions, unansweredCount, type Interaction } from "../../core/interactions.js";
 import { assistantSessionOwner, getConversation, sessionOwner } from "../../core/store.js";
+import { findTask, taskPush } from "../../core/tasks.js";
 import { getUser, isAdmin, ownedBy, type User } from "../../core/users.js";
 import { patchWeixinAccount, weixinAccountEvents, weixinKey, type WeixinAccount } from "../../core/weixin-accounts.js";
 import { IlinkClient, IlinkError, isTimeout, newClientId, SESSION_EXPIRED, type WeixinMessage } from "./client.js";
@@ -584,8 +585,18 @@ export class WeixinBot {
       case "result": {
         void this.stopTyping();
         if (ev.silent) return;
-        // 非本人微信说的话（Web、飞书或共享 Bot 其他成员），回复留在原渠道；定时任务的结果要发过来
-        if (!this.isOwnOrigin(ev.origin) && !ev.task) return;
+        if (ev.task) {
+          // 定时任务严格遵守其推送渠道配置：未勾选微信（或非本账号任务）时不因绑定 Bot 而绕过转发
+          const task = findTask(ev.task.id);
+          if (task) {
+            if (task.owner !== this.account.userId || !taskPush(task).includes("weixin")) return;
+          } else if (this.key !== this.ownKey) {
+            return;
+          }
+        } else if (!this.isOwnOrigin(ev.origin)) {
+          // 非本人微信说的话（Web、飞书或共享 Bot 其他成员），回复留在原渠道
+          return;
+        }
         const body = ev.task ? `⏰ ${ev.task.title}\n\n${ev.text}` : ev.text;
         if (body.trim()) this.reply(body);
         return;

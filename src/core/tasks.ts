@@ -351,6 +351,10 @@ export function updateTask(owner: string, id: string, patch: TaskInput, now = Da
     Object.assign(next, fields);
   }
   if (patch.target !== undefined) next.target = cleanTarget(patch.target, task.target);
+  if (patch.botId !== undefined) {
+    if (str(patch.botId)) next.botId = str(patch.botId);
+    else delete next.botId;
+  }
   const pick = patch.expert ?? patch.agent;
   if (pick !== undefined && str(pick)) {
     const picked = cleanExpert(owner, pick);

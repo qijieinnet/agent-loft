@@ -715,6 +715,64 @@ test("微信 ClawBot 绑定个人/共享 Bot、/bot 切换、/detach 退回与�
   assert.equal(accounts.getWeixinAccount(admin.id)?.boundBotId, undefined);
 });
 
+test("绑定 Bot 的定时任务严格遵守推送渠道配置：仅勾选 Web 时不转发到微信，勾选微信时正常转发", async () => {
+  const { listBotsForUser } = await import("../src/core/bots.js");
+  const { createTask, deleteTask } = await import("../src/core/tasks.js");
+  const bot = listBotsForUser(admin.id)[0]!.bot;
+  accounts.patchWeixinAccount(admin.id, { boundBotId: bot.id, boundConvKey: bot.mainConvKey });
+  await tick(50);
+
+  const webOnly = createTask(
+    admin.id,
+    {
+      title: "仅 Web 日报",
+      prompt: "整理今日要点",
+      schedule: { kind: "daily", time: "10:00" },
+      target: { kind: "conv", key: bot.mainConvKey },
+      push: ["web"],
+    },
+    "user",
+  );
+  const withWeixin = createTask(
+    admin.id,
+    {
+      title: "微信日报",
+      prompt: "整理今日要点",
+      schedule: { kind: "daily", time: "10:30" },
+      target: { kind: "conv", key: bot.mainConvKey },
+      push: ["web", "weixin"],
+    },
+    "user",
+  );
+  try {
+    const before = sends().length;
+    hub.emitEvent(bot.mainConvKey, {
+      type: "result",
+      text: "仅 Web 可见的日报内容",
+      footer: "",
+      at: Date.now(),
+      task: { id: webOnly.id, title: webOnly.title },
+    });
+    await tick(120);
+    assert.equal(sends().length, before, "未勾选微信推送的定时任务不得转发到微信");
+
+    hub.emitEvent(bot.mainConvKey, {
+      type: "result",
+      text: "允许发微信的日报内容",
+      footer: "",
+      at: Date.now(),
+      task: { id: withWeixin.id, title: withWeixin.title },
+    });
+    await until(() => sends().length > before, "勾选微信推送的定时任务正常送达");
+    assert.ok(sentTexts().at(-1)!.includes("⏰ 微信日报"));
+    assert.ok(sentTexts().at(-1)!.includes("允许发微信的日报内容"));
+  } finally {
+    deleteTask(admin.id, webOnly.id);
+    deleteTask(admin.id, withWeixin.id);
+    accounts.patchWeixinAccount(admin.id, { boundBotId: undefined, boundConvKey: undefined });
+  }
+});
+
 test("-14 标记登录失效并提示重新扫码", async () => {
   webNotices.length = 0;
   fake.updatesResp = { ret: -14, errmsg: "session timeout" };
