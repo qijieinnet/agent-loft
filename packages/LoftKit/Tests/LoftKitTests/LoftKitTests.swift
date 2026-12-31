@@ -612,13 +612,16 @@ func mermaidParserSupportsCoreDiagramTypes() throws {
 @Test("ChannelMessage decodes backend BotChannelMessage authorKind/authorName/steps")
 func channelMessageDecodesBackendWireFormat() throws {
     let json = """
-    {"id":"cmsg_1","channelId":"ch_1","seq":5,"authorKind":"bot","authorId":"bot_1","authorName":"莫斯","text":"已完成","steps":[{"kind":"tool","text":"npm test"}],"attachments":[],"status":"completed","topicId":"read_1","quoteText":"原话","createdAt":1700000}
+    {"id":"cmsg_1","channelId":"ch_1","convKey":"ch:ch_1:bot_1:topic:read_1","seq":5,"authorKind":"bot","authorId":"bot_1","authorName":"莫斯","text":"已完成","steps":[{"kind":"tool","text":"npm test"}],"attachments":[],"status":"completed","topicId":"read_1","quoteText":"原话","createdAt":1700000}
     """
     let msg = try JSONDecoder().decode(ChannelMessage.self, from: Data(json.utf8))
     #expect(msg.authorKind == "bot")
     #expect(msg.authorName == "莫斯")
     #expect(msg.steps.count == 1)
     #expect(msg.topicId == "read_1")
+    #expect(msg.convKey == "ch:ch_1:bot_1:topic:read_1")
+    let roundTrip = try JSONDecoder().decode(ChannelMessage.self, from: JSONEncoder().encode(msg))
+    #expect(roundTrip.convKey == msg.convKey)
     #expect(msg.quoteText == "原话")
     #expect(msg.isStreaming == false)
 }
@@ -1051,6 +1054,11 @@ private final class ChatFixtureProtocol: URLProtocol, @unchecked Sendable {
             let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             let result: String
             switch (request.httpMethod, url.path) {
+            case ("GET", "/api/conversations/ch:g:b:topic:ask_1/file"), ("GET", "/api/conversations/web:dm/file"):
+                guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                      parts.queryItems == [URLQueryItem(name: "path", value: "/tmp/图 + 1 & 2 #3.png")],
+                      parts.percentEncodedQuery?.contains("%2B") == true else { throw URLError(.badURL) }
+                result = url.pathComponents[3]
             case ("POST", "/api/channels/group/topics"):
                 guard json?["mode"] as? String == "ask" else { throw URLError(.badURL) }
                 result = #"{"topic":{"id":"ask_1","title":"独立问答","mode":"ask"}}"#
@@ -1135,6 +1143,10 @@ func sessionMenuRequests() async throws {
     try store.saveCredentials(.init(deviceId: "test", accessToken: "fixture", refreshToken: "unused",
                                     expiresAt: .max, refreshExpiresAt: .max), forServerProfileId: "chat")
     let api = LoftAPIClient(profileId: "chat", baseURL: URL(string: "https://chat.invalid")!, credentialStore: store, session: session)
+    for key in ["ch:g:b:topic:ask_1", "web:dm"] {
+        let file = try await api.downloadReplyFile(convKey: key, path: "/tmp/图 + 1 & 2 #3.png")
+        #expect(String(decoding: file, as: UTF8.self) == key)
+    }
     let topic = try await api.openTopic(channel: "group", mode: "ask")
     let restored = try await api.openTopic(channel: "group", restore: "read_1")
     #expect(topic.isReadOnly && restored.id == "read_1")

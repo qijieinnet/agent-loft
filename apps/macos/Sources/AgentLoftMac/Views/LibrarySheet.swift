@@ -168,22 +168,10 @@ struct LibrarySheet: View {
             set: { if !$0 { previewImageData = nil } }
         )) {
             if let data = previewImageData, let nsImage = NSImage(data: data) {
-                VStack(spacing: 0) {
-                    HStack {
-                        Text(previewTitle).font(.headline)
-                        Spacer()
-                        Button("关闭") { previewImageData = nil }
-                            .keyboardShortcut(.cancelAction)
-                    }
-                    .padding(12)
-                    Divider()
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .padding(16)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(minWidth: 640, minHeight: 480)
+                ChatPhotoViewer(source: .memory(nsImage, data: data), items: [ChatPhotoItem(path: previewTitle)])
+            } else {
+                ContentUnavailableView("图片无法加载", systemImage: "photo.badge.exclamationmark")
+                    .overlay(alignment: .topTrailing) { ChatIcon("xmark", "关闭") { previewImageData = nil }.padding() }
             }
         }
         .sheet(isPresented: Binding(

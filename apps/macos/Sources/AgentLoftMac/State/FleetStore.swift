@@ -1691,22 +1691,28 @@ final class FleetStore {
         }
     }
 
-    func cachedThumbnail(server: String, path: String) -> NSImage? {
-        thumbnails.object(forKey: "\(server)\0\(path)" as NSString)
+    func cachedThumbnail(server: String, path: String, convKey: String? = nil) -> NSImage? {
+        thumbnails.object(forKey: "\(server)\0\(convKey ?? "")\0\(path)" as NSString)
     }
 
-    func cacheThumbnail(_ image: NSImage, server: String, path: String) {
+    func cacheThumbnail(_ image: NSImage, server: String, path: String, convKey: String? = nil) {
         let rep = image.representations.first
         let cost = max(1, rep?.pixelsWide ?? 0) * max(1, rep?.pixelsHigh ?? 0) * 4
-        thumbnails.setObject(image, forKey: "\(server)\0\(path)" as NSString, cost: cost)
+        thumbnails.setObject(image, forKey: "\(server)\0\(convKey ?? "")\0\(path)" as NSString, cost: cost)
     }
 
-    func fetchAttachmentImage(serverProfileId: String, path: String, thumbnail: Bool) async -> NSImage? {
-        if thumbnail, let cached = cachedThumbnail(server: serverProfileId, path: path) { return cached }
-        guard let api = apiClients[serverProfileId],
-              let data = try? await api.downloadFileData(path: path),
-              !Task.isCancelled, apiClients[serverProfileId] === api else { return nil }
-        guard thumbnail else { return NSImage(data: data) }
+    func chatImageData(server: String, path: String, convKey: String?) async throws -> Data {
+        let api = try sessionClient(server)
+        let data: Data
+        if let convKey { data = try await api.downloadReplyFile(convKey: convKey, path: path) }
+        else { data = try await api.downloadFileData(path: path) }
+        guard !Task.isCancelled, apiClients[server] === api else { throw CancellationError() }
+        return data
+    }
+
+    func fetchThumbnail(server: String, path: String, convKey: String?) async -> NSImage? {
+        if let cached = cachedThumbnail(server: server, path: path, convKey: convKey) { return cached }
+        guard let data = try? await chatImageData(server: server, path: path, convKey: convKey) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1715,7 +1721,7 @@ final class FleetStore {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         let image = NSImage(cgImage: bitmap, size: .zero)
-        cacheThumbnail(image, server: serverProfileId, path: path)
+        cacheThumbnail(image, server: server, path: path, convKey: convKey)
         return image
     }
 

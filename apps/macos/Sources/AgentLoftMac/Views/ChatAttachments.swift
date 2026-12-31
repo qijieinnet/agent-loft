@@ -85,21 +85,17 @@ private struct ChatAlbum: View {
     let photos: [AttachmentInfo]
     let fleet: FleetStore
     @ViewState private var preview = false
-    @ViewState private var index = 0
-    @ViewState private var zoom: CGFloat = 1
 
     var body: some View {
         let count = min(photos.count, 3)
         let stacked = count > 1
         let rise = CGFloat(count - 1) * 10
         Button {
-            index = 0
-            zoom = 1
             preview = true
         } label: {
             ZStack {
                 ForEach(Array((0..<count).reversed()), id: \.self) { i in
-                    ChatPhoto(server: server, photo: photos[i], fleet: fleet, thumbnail: true)
+                    ChatThumbnail(source: .server(fleet, server, convKey: nil), item: ChatPhotoItem(photos[i]))
                         .clipShape(RoundedRectangle(cornerRadius: stacked ? 16 : 12))
                         .overlay(RoundedRectangle(cornerRadius: stacked ? 16 : 12).strokeBorder(SidebarPalette.border))
                         .shadow(color: .black.opacity(stacked ? 0.1 : 0), radius: 3, y: 1)
@@ -123,73 +119,7 @@ private struct ChatAlbum: View {
         .buttonStyle(.plain)
         .help("查看图片")
         .sheet(isPresented: $preview) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text(photos[index].name).lineLimit(1)
-                    Spacer()
-                    if stacked {
-                        ChatIcon("chevron.left", "上一张") { index -= 1 }
-                            .keyboardShortcut(.leftArrow, modifiers: []).disabled(index == 0)
-                        Text("\(index + 1) / \(photos.count)").monospacedDigit()
-                        ChatIcon("chevron.right", "下一张") { index += 1 }
-                            .keyboardShortcut(.rightArrow, modifiers: []).disabled(index + 1 >= photos.count)
-                    }
-                    ChatIcon("minus.magnifyingglass", "缩小") { zoom -= 0.5 }.disabled(zoom <= 1)
-                    Button("\(Int(zoom * 100))%") { zoom = 1 }
-                        .buttonStyle(.plain).monospacedDigit().help("适应窗口")
-                    ChatIcon("plus.magnifyingglass", "放大") { zoom += 0.5 }.disabled(zoom >= 5)
-                    ChatIcon("arrow.down.to.line", "另存为") {
-                        let item = photos[index]
-                        Task { await fleet.saveAttachment(server: server, item: item) }
-                    }
-                    ChatIcon("xmark", "关闭") { preview = false }.keyboardShortcut(.cancelAction)
-                }.padding(10)
-                Divider()
-                ChatPhoto(server: server, photo: photos[index], fleet: fleet, thumbnail: false, zoom: zoom)
-                    .id(photos[index].path).padding(12)
-                    .onChange(of: index) { _, _ in zoom = 1 }
-            }
-            .frame(minWidth: 480, idealWidth: 840, minHeight: 360, idealHeight: 600)
-        }
-    }
-}
-
-private struct ChatPhoto: View {
-    let server: String
-    let photo: AttachmentInfo
-    let fleet: FleetStore
-    let thumbnail: Bool
-    var zoom: CGFloat = 1
-    @ViewState private var image: NSImage? = nil
-    @ViewState private var failed = false
-    @ViewState private var retry = 0
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                ChatColor.soft
-                if let image = image ?? (thumbnail ? fleet.cachedThumbnail(server: server, path: photo.path) : nil) {
-                    if thumbnail {
-                        Image(nsImage: image).resizable().scaledToFill()
-                            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-                    } else {
-                        ScrollView([.vertical, .horizontal]) {
-                            Image(nsImage: image).resizable().scaledToFit()
-                                .frame(width: proxy.size.width * zoom, height: proxy.size.height * zoom)
-                        }.defaultScrollAnchor(.center)
-                    }
-                } else if failed {
-                    if thumbnail { Image(systemName: "photo.badge.exclamationmark") }
-                    else { Button("重新加载图片") { retry += 1 } }
-                } else { ProgressView().controlSize(.small) }
-            }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
-        }
-        .task(id: retry) {
-            failed = false
-            let result = await fleet.fetchAttachmentImage(serverProfileId: server, path: photo.path, thumbnail: thumbnail)
-            guard !Task.isCancelled else { return }
-            image = result
-            failed = result == nil
+            ChatPhotoViewer(source: .server(fleet, server, convKey: nil), items: photos.map(ChatPhotoItem.init))
         }
     }
 }

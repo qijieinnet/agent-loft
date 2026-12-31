@@ -558,6 +558,7 @@ public struct ChannelMessageStep: Codable, Sendable, Hashable {
 
 public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
     public let id: String
+    public let convKey: String?
     public let channelId: String
     public let seq: Int64
     public let authorKind: String // "user" | "bot" | "system" | "task"
@@ -577,7 +578,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
     public var isStreaming: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, channelId, seq
+        case id, channelId, seq, convKey
         case authorKind, authorId, authorName
         case senderType, senderId, senderName
         case text, steps, attachments, status, topicId, replyToId, quoteText, footer, engine, model, createdAt, isStreaming
@@ -591,6 +592,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         authorId: String,
         authorName: String,
         text: String,
+        convKey: String? = nil,
         steps: [ChannelMessageStep] = [],
         attachments: [AttachmentInfo] = [],
         status: String? = nil,
@@ -609,6 +611,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         self.authorKind = authorKind
         self.authorId = authorId
         self.authorName = authorName
+        self.convKey = convKey
         self.text = text
         self.steps = steps
         self.attachments = attachments
@@ -627,6 +630,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
         self.channelId = try c.decodeIfPresent(String.self, forKey: .channelId) ?? ""
+        self.convKey = try c.decodeIfPresent(String.self, forKey: .convKey)
         self.seq = try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0
         self.authorKind = try c.decodeIfPresent(String.self, forKey: .authorKind)
             ?? c.decodeIfPresent(String.self, forKey: .senderType)
@@ -657,6 +661,7 @@ public struct ChannelMessage: Codable, Sendable, Hashable, Identifiable {
         try c.encode(channelId, forKey: .channelId)
         try c.encode(seq, forKey: .seq)
         try c.encode(authorKind, forKey: .authorKind)
+        try c.encodeIfPresent(convKey, forKey: .convKey)
         try c.encode(authorId, forKey: .authorId)
         try c.encode(authorName, forKey: .authorName)
         try c.encode(text, forKey: .text)

@@ -230,7 +230,8 @@ public enum OpenUIParser {
         var pos: Int = 0
         var nodeCount: Int = 0
         static let maxDepth = 24
-        static let maxNodes = 600
+        // A full 200-image gallery needs six nodes per item (object plus five fields).
+        static let maxNodes = 1536
 
         var current: Token { pos < tokens.count ? tokens[pos] : .eof }
 

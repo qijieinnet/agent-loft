@@ -52,6 +52,10 @@ public enum LoftURLBuilder {
         components.percentEncodedPath = encodedPath
         if !query.isEmpty {
             components.queryItems = query
+            // URLSearchParams on the server interprets a literal + as a space.
+            if let encoded = components.percentEncodedQuery, encoded.contains("+") {
+                components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+            }
         }
         return components.url
     }
@@ -549,16 +553,22 @@ public actor LoftAPIClient {
         try await downloadData(segments: ["api", "file"], query: [URLQueryItem(name: "path", value: filePath)])
     }
 
+    public func downloadReplyFile(convKey: String, path: String) async throws -> Data {
+        try await downloadData(segments: ["api", "conversations", convKey, "file"],
+                               query: [URLQueryItem(name: "path", value: path)], cachePolicy: .reloadIgnoringLocalCacheData)
+    }
+
     public func expertAvatar(id: String, version: String) async throws -> Data {
         try await downloadData(segments: ["api", "experts", id, "avatar"], query: [URLQueryItem(name: "v", value: version)])
     }
 
-    private func downloadData(segments: [String], query: [URLQueryItem]) async throws -> Data {
+    private func downloadData(segments: [String], query: [URLQueryItem],
+                              cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad) async throws -> Data {
         let token = try await validAccessToken()
         guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
         }
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
+        var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: 30)
         request.httpMethod = "GET"
         for (k, v) in gatewayHeaders { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

@@ -362,12 +362,7 @@ private struct StagedPreview: View {
         .help("预览待发送图片")
         .sheet(isPresented: $preview) {
             if let image {
-                Image(nsImage: image).resizable().scaledToFit().padding(16)
-                    .frame(minWidth: 420, idealWidth: 720, minHeight: 300, idealHeight: 540)
-                    .overlay(alignment: .topTrailing) {
-                        ChatIcon("xmark", "关闭") { preview = false }.keyboardShortcut(.cancelAction)
-                            .background(ChatColor.background, in: Circle()).padding(8)
-                    }
+                ChatPhotoViewer(source: .memory(image, data: nil), items: [ChatPhotoItem(path: path)])
             }
         }
     }

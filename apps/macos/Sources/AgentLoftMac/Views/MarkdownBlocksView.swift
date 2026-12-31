@@ -161,6 +161,8 @@ struct MarkdownBlocksView: View {
     let text: String
     // Approval details are read-only. Show code literally, including UI/HTML payloads.
     var approvalFontSize: CGFloat? = nil
+    var media: ChatPhotoSource? = nil
+    var streaming = false
     var onToAssistant: ((String, [String: String]) -> Void)? = nil
 
     var body: some View {
@@ -174,14 +176,14 @@ struct MarkdownBlocksView: View {
                         .padding(.top, block.id == 0 ? 0 : 8)
 
                 case .paragraph(_, let content):
-                    inlineMarkdownText(content)
+                    paragraph(content)
                         .font(.system(size: approvalFontSize ?? 15))
                         .lineSpacing(5)
 
                 case .listItem(_, let marker, let content, let depth):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(marker).frame(minWidth: 14, alignment: .trailing)
-                        inlineMarkdownText(content).lineSpacing(5)
+                        paragraph(content).lineSpacing(5)
                     }
                     .font(.system(size: approvalFontSize ?? 15))
                     .padding(.leading, CGFloat(4 + 18 * depth))
@@ -219,7 +221,7 @@ struct MarkdownBlocksView: View {
 
                 case .code(_, let language, let code):
                     if approvalFontSize == nil && language.lowercased() == "openui" {
-                        OpenUIRendererView(source: code, onToAssistant: onToAssistant)
+                        OpenUIRendererView(source: code, media: media, streaming: streaming, onToAssistant: onToAssistant)
                     } else if approvalFontSize == nil && language.lowercased() == "mermaid" {
                         MermaidRendererView(source: code)
                     } else {
@@ -229,6 +231,21 @@ struct MarkdownBlocksView: View {
             }
         }
         .textSelection(.enabled)
+    }
+
+    @ViewBuilder private func paragraph(_ text: String) -> some View {
+        if let media, text.contains("!["), let parts = ReplyGallery.markdown(text) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(parts.indices, id: \.self) { i in
+                    switch parts[i] {
+                    case .text(let raw): inlineMarkdownText(raw)
+                    case .photos(let gallery):
+                        if streaming { ProgressView().controlSize(.small) }
+                        else { ReplyGalleryView(gallery: gallery, source: media).id(gallery) }
+                    }
+                }
+            }
+        } else { inlineMarkdownText(text) }
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {

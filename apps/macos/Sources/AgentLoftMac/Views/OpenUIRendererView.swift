@@ -6,6 +6,8 @@ import SwiftUI
 /// Native SwiftUI + Apple Charts renderer for OpenUI Lang blocks (zero WebView).
 struct OpenUIRendererView: View {
     let source: String
+    var media: ChatPhotoSource? = nil
+    var streaming = false
     var onToAssistant: ((String, [String: String]) -> Void)? = nil
 
     @ViewState private var reactiveState: [String: OpenUIValue] = [:]
@@ -74,6 +76,15 @@ struct OpenUIRendererView: View {
         }
 
         switch name {
+        case "Image", "ImageGallery":
+            if streaming { return AnyView(ProgressView().controlSize(.small)) }
+            guard let media else { return AnyView(Text("当前消息缺少图片所属的会话").foregroundStyle(.secondary)) }
+            do {
+                let gallery = try ReplyGallery(component: name, args: args) { eval($0, in: doc) }
+                return AnyView(ReplyGalleryView(gallery: gallery, source: media).id(gallery))
+            } catch {
+                return AnyView(Text(error.localizedDescription).foregroundStyle(.secondary))
+            }
         case "Stack":
             let children = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
             let direction = args.count > 1 ? eval(args[1], in: doc).stringValue ?? "vertical" : "vertical"

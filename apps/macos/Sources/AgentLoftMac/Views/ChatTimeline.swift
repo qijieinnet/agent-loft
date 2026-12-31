@@ -232,6 +232,10 @@ struct ChatRow: View {
     private var working: Bool {
         group?.status == "streaming" || group?.status == "waiting" || group?.isStreaming == true || message?.isStreaming == true
     }
+    private var replyMedia: ChatPhotoSource? {
+        guard let key = group?.convKey ?? target.conversation?.key, !key.isEmpty else { return nil }
+        return .server(fleet, target.server, convKey: key)
+    }
     private var rawText: String { group?.text ?? message?.text ?? "" }
     private var steps: [String] { group?.steps.map(\.text) ?? message?.steps ?? [] }
     private var attachments: [AttachmentInfo] { group?.attachments ?? message?.attachments ?? [] }
@@ -375,7 +379,7 @@ struct ChatRow: View {
             if isSilent {
                 silentReplyBlock(bodyText)
             } else if !bodyText.isEmpty {
-                MarkdownBlocksView(text: bodyText, onToAssistant: submitForm)
+                MarkdownBlocksView(text: bodyText, media: replyMedia, streaming: working, onToAssistant: submitForm)
             }
             if !attachments.isEmpty { attachmentList }
             if working {
@@ -441,7 +445,7 @@ struct ChatRow: View {
             .buttonStyle(.plain)
             .disabled(body.isEmpty)
             if silentExpanded && !body.isEmpty {
-                MarkdownBlocksView(text: body, onToAssistant: submitForm)
+                MarkdownBlocksView(text: body, media: replyMedia, streaming: working, onToAssistant: submitForm)
             }
         }
     }
