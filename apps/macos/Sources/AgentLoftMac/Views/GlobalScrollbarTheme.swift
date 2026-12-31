@@ -120,12 +120,18 @@ final class AppScrollbarCoordinator {
 private struct ScrollbarStyleBridge: NSViewRepresentable {
     func makeNSView(context: Context) -> ProbeView { ProbeView() }
     func updateNSView(_ nsView: ProbeView, context: Context) {
-        nsView.scheduleApply()
+        if !nsView.hasAppliedInWindow {
+            nsView.scheduleApply()
+        }
     }
 
     final class ProbeView: NSView {
+        private var pending = false
+        private(set) var hasAppliedInWindow = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            hasAppliedInWindow = false
             scheduleApply()
         }
 
@@ -135,10 +141,14 @@ private struct ScrollbarStyleBridge: NSViewRepresentable {
         }
 
         func scheduleApply() {
+            guard !pending else { return }
+            pending = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.pending = false
                 AppScrollbarCoordinator.shared.install()
                 if let window = self.window {
+                    self.hasAppliedInWindow = true
                     AppScrollbarCoordinator.shared.apply(in: window)
                 } else if let root = self.superview {
                     AppScrollbarCoordinator.shared.apply(in: root)

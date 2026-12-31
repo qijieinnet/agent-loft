@@ -322,3 +322,102 @@ func renderRepliesThinkingStepsAndScrollbars() throws {
         }
     }
 }
+
+@Observable
+@MainActor
+private final class EditorTestModel {
+    var text = ""
+    var height: CGFloat = ChatEditor.minEditorHeight
+}
+
+private struct EditorTestHarness: View {
+    @Bindable var model: EditorTestModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear
+            ChatEditor(
+                text: $model.text,
+                height: $model.height,
+                placeholder: "输入消息…",
+                submit: {},
+                navigate: { _ in false },
+                dismissSuggestions: { false },
+                pasteImage: { _ in },
+                addFiles: { _ in },
+                focusRequest: 0
+            )
+            .frame(height: model.height)
+            .padding(.horizontal, 16)
+        }
+        .frame(width: 800, height: 480)
+    }
+}
+
+@MainActor
+@Test("ChatEditor stays locked to overlay scroller and never oscillates on multi-line boundary wraps")
+func chatEditorMultiLineStability() async throws {
+    _ = NSApplication.shared
+    let model = EditorTestModel()
+
+    let window = NSWindow(
+        contentRect: NSRect(x: -4000, y: -4000, width: 800, height: 480),
+        styleMask: [.titled, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    let host = NSHostingView(rootView: EditorTestHarness(model: model))
+    window.contentView = host
+    window.orderBack(nil)
+    window.layoutIfNeeded()
+    defer { window.orderOut(nil) }
+    try await Task.sleep(for: .milliseconds(60))
+
+    func findEditorScroll(in view: NSView) -> EditorScrollView? {
+        if let s = view as? EditorScrollView { return s }
+        for child in view.subviews {
+            if let found = findEditorScroll(in: child) { return found }
+        }
+        return nil
+    }
+    let scroll = try #require(findEditorScroll(in: host))
+    let input = try #require(scroll.documentView as? ChatEditor.Input)
+
+    // Even if AppKit tries to set legacy style, EditorScrollView stays `.overlay`.
+    scroll.scrollerStyle = .legacy
+    #expect(scroll.scrollerStyle == .overlay)
+
+    // Phase 1: Exact boundary-wrap width text via live typing path (previously triggered >4000 frame changes & >1000 height oscillations).
+    let boundaryLine = String(repeating: "测", count: 47) + "A"
+    input.string = [boundaryLine, boundaryLine, boundaryLine].joined(separator: "\n")
+    input.didChangeText()
+    try await Task.sleep(for: .milliseconds(120))
+    host.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(120))
+    let boundaryHeight = model.height
+    #expect(boundaryHeight > ChatEditor.minEditorHeight && boundaryHeight < ChatEditor.maxEditorHeight)
+    #expect(scroll.hasVerticalScroller == false)
+    #expect(scroll.contentView.bounds.origin.y == 0, "scroll=\(scroll.frame) clip=\(scroll.contentView.bounds) input=\(input.frame) modelH=\(model.height)")
+
+    // Phase 2: Exceed max height (20 lines) -> clamps cleanly to maxEditorHeight and enables overlay scroller without width shift.
+    input.string = (1...20).map { "第 \($0) 行测试多行输入稳定性" }.joined(separator: "\n")
+    input.didChangeText()
+    try await Task.sleep(for: .milliseconds(120))
+    host.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(model.height == ChatEditor.maxEditorHeight)
+    #expect(scroll.hasVerticalScroller == true)
+    #expect(scroll.scrollerStyle == .overlay)
+    #expect(scroll.verticalScroller is ThinOverlayScroller)
+
+    // Phase 3: Clear draft externally -> shrinks cleanly back to minEditorHeight and hides vertical scroller.
+    model.text = ""
+    host.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(model.height == ChatEditor.minEditorHeight)
+    #expect(scroll.hasVerticalScroller == false)
+
+    // Assert zero oscillation: width changed only on initial layout and measure count stayed tiny.
+    #expect(input.widthChangeCount <= 2)
+    #expect(input.layoutMeasureCount <= 12)
+}

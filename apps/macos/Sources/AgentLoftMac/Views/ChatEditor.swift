@@ -1,8 +1,63 @@
 import AppKit
 import SwiftUI
 
+/// Scroll view permanently locked to `.overlay` scroller style so macOS never reverts
+/// to `.legacy` (e.g. when an external mouse is attached) and steals horizontal width
+/// from the auto-sizing `NSTextView`, which otherwise causes an infinite height-oscillation loop.
+final class EditorScrollView: NSScrollView {
+    private var isTiling = false
+
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        super.scrollerStyle = .overlay
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        super.scrollerStyle = .overlay
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        super.scrollerStyle = .overlay
+    }
+
+    override func tile() {
+        guard !isTiling else { return }
+        isTiling = true
+        defer { isTiling = false }
+        if super.scrollerStyle != .overlay {
+            super.scrollerStyle = .overlay
+        }
+        super.tile()
+        if !hasVerticalScroller, contentView.bounds.origin.y != 0 {
+            contentView.setBoundsOrigin(.zero)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if !hasVerticalScroller, contentView.bounds.origin.y != 0 {
+            contentView.setBoundsOrigin(.zero)
+            reflectScrolledClipView(contentView)
+        }
+    }
+}
+
 /// Use AppKit for IME composition, plain-text paste and Return vs Shift-Return.
 struct ChatEditor: NSViewRepresentable {
+    static let minEditorHeight: CGFloat = 26
+    static let maxEditorHeight: CGFloat = 180
+
     @Binding var text: String
     @Binding var height: CGFloat
     let placeholder: String
@@ -16,6 +71,9 @@ struct ChatEditor: NSViewRepresentable {
     final class Input: NSTextView {
         var owner: ChatEditor?
         var focusRequest = 0
+        private var pendingResize = false
+        private(set) var layoutMeasureCount = 0
+        private(set) var widthChangeCount = 0
 
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
@@ -64,24 +122,63 @@ struct ChatEditor: NSViewRepresentable {
         override func setFrameSize(_ newSize: NSSize) {
             let oldWidth = frame.width
             super.setFrameSize(newSize)
-            if oldWidth != newSize.width { resizeEditor() }
+            if abs(oldWidth - newSize.width) > 0.5 {
+                widthChangeCount += 1
+                resizeEditor()
+            }
         }
 
         func resizeEditor() {
+            guard !pendingResize else { return }
+            pendingResize = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, let layoutManager, let textContainer, let owner else { return }
-                layoutManager.ensureLayout(for: textContainer)
-                let size = min(180, max(26, ceil(layoutManager.usedRect(for: textContainer).height) + 3))
-                if owner.height != size { owner.height = size }
+                guard let self else { return }
+                self.pendingResize = false
+                self.measureAndUpdateHeight()
+            }
+        }
+
+        private func measureAndUpdateHeight() {
+            guard let layoutManager, let textContainer, let owner else { return }
+            guard textContainer.containerSize.width > 1 else { return }
+            layoutMeasureCount += 1
+            layoutManager.ensureLayout(for: textContainer)
+            var usedHeight = layoutManager.usedRect(for: textContainer).height
+            let extra = layoutManager.extraLineFragmentRect
+            if extra.height > 0 {
+                usedHeight = max(usedHeight, extra.maxY)
+            }
+            let contentHeight = ceil(usedHeight) + 3
+            let size = min(ChatEditor.maxEditorHeight, max(ChatEditor.minEditorHeight, contentHeight))
+            if let scroll = enclosingScrollView {
+                let needsScroll = contentHeight > ChatEditor.maxEditorHeight
+                if scroll.hasVerticalScroller != needsScroll {
+                    scroll.hasVerticalScroller = needsScroll
+                }
+                if needsScroll, !(scroll.verticalScroller is ThinOverlayScroller) {
+                    let scroller = ThinOverlayScroller()
+                    scroller.controlSize = .small
+                    scroll.verticalScroller = scroller
+                }
+                if !needsScroll, scroll.contentView.bounds.origin.y != 0 {
+                    scroll.contentView.setBoundsOrigin(.zero)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
+            }
+            if abs(owner.height - size) > 0.5 {
+                owner.height = size
             }
         }
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    func makeNSView(context: Context) -> EditorScrollView {
+        let scroll = EditorScrollView()
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
+        scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
+        let scroller = ThinOverlayScroller()
+        scroller.controlSize = .small
+        scroll.verticalScroller = scroller
         let input = Input(frame: .zero)
         input.isRichText = false
         input.allowsUndo = true
@@ -95,14 +192,15 @@ struct ChatEditor: NSViewRepresentable {
         input.isHorizontallyResizable = false
         input.isVerticallyResizable = true
         input.autoresizingMask = [.width]
-        input.minSize = NSSize(width: 0, height: 26)
+        input.minSize = NSSize(width: 0, height: Self.minEditorHeight)
         input.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         input.setAccessibilityLabel("消息")
         scroll.documentView = input
+        input.setFrameOrigin(.zero)
         return scroll
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ scroll: EditorScrollView, context: Context) {
         guard let input = scroll.documentView as? Input else { return }
         input.owner = self
         if input.string != text && !input.hasMarkedText() {
@@ -110,7 +208,12 @@ struct ChatEditor: NSViewRepresentable {
             input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
             input.undoManager?.removeAllActions(withTarget: input)
             input.resizeEditor()
-            input.scrollRangeToVisible(input.selectedRange())
+            if scroll.hasVerticalScroller {
+                input.scrollRangeToVisible(input.selectedRange())
+            }
+            if text.isEmpty {
+                input.needsDisplay = true
+            }
         }
         if input.focusRequest != focusRequest {
             input.focusRequest = focusRequest
