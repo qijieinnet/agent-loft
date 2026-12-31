@@ -117,23 +117,22 @@ struct BotRunnerPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             WorkspaceGroup("Scout 引擎") {
-                Text("用于事件分析与周期自主巡检（无新事项时 0 Token 自动跳过）。")
-                    .font(.caption).foregroundStyle(SidebarPalette.soft)
-                Picker("Scout 引擎", selection: $draft.scout) {
-                    Text(draft.main == "agy" ? "不单独指定（AGY 不支持后台巡检/事件分析）" : "跟随 Bot 主引擎").tag("")
-                    ForEach(BotRunnerDraft.engines(agents, shared: store.entity["isShared"].bool == true)) { agent in
-                        Text(agent.label).tag(agent.id)
-                    }
-                }.labelsHidden()
+                let engines = BotRunnerDraft.engines(agents, shared: store.entity["isShared"].bool == true)
+                let fallback = draft.main == "agy" ? "不单独指定（AGY 不支持后台巡检/事件分析）" : "跟随 Bot 主引擎"
+                WorkspaceSelect("Scout 引擎", selection: $draft.scout, options: [("", fallback)] + engines.map { ($0.id, $0.label) }, showLabel: false)
                 HStack(alignment: .bottom) {
-                    WorkspaceField("Scout 模型（可选）", text: $draft.model, placeholder: "可选低成本模型名，点选或手动输入")
+                    WorkspaceField("Scout 模型（可选）", text: $draft.model, placeholder: "输入或选择模型")
                     Menu {
                         ForEach(draft.suggestions(agents), id: \.self) { model in
                             Button(model) { draft.model = model }
                         }
-                    } label: { Image(systemName: "chevron.down.circle") }
-                    .menuIndicator(.hidden).fixedSize().help("选择 Scout 模型").accessibilityLabel("选择 Scout 模型")
+                    } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium))
+                            .frame(width: 40, height: 40).background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 10))
+                    }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).help("选择 Scout 模型").accessibilityLabel("选择 Scout 模型")
                 }
+                Text("用于事件分析和周期巡检，无新事项时不消耗 Token。")
+                    .font(.callout).foregroundStyle(SidebarPalette.soft)
             }
             WorkspaceGroup("后台巡检") {
                 WorkspaceToggle("启用周期自主巡检（Heartbeat）", isOn: $draft.enabled).disabled(draft.blocked)
@@ -179,8 +178,8 @@ struct BotAutomationPage: View {
                 if draft.threshold.value == nil { Text("触发阈值须为 50–95 的整数").foregroundStyle(.red) }
             }.disabled(!store.owner)
             WorkspaceGroup("本机脚本自动化") {
-                WorkspaceToggle("允许本机脚本 / CLI 调用（仅回环 127.0.0.1）", isOn: $draft.automation,
-                                detail: "开启后可用 agent-loft bot run 从终端、CI 或本地脚本向该 Bot 派活并等待结果；Agent 无法自行开关此项。")
+                WorkspaceToggle("允许本机脚本 / CLI 调用", isOn: $draft.automation,
+                                detail: "仅限 127.0.0.1。可从本机终端、CI 或脚本派发任务，Agent 无法自行开启。")
                     .disabled(!store.owner)
                 if draft.automation {
                     WorkspaceField("每小时最大脚本触发次数（1–300）", text: $draft.rate.text, placeholder: "30").disabled(!store.owner)
@@ -190,7 +189,7 @@ struct BotAutomationPage: View {
                         NSPasteboard.general.clearContents()
                         copied = NSPasteboard.general.setString(command, forType: .string)
                         if !copied { store.error = "复制命令失败" }
-                    }.buttonStyle(.bordered).buttonBorderShape(.capsule)
+                    }.controlSize(.small)
                 }
                 if draft.rate.value == nil { Text("每小时最大脚本触发次数须为 1–300 的整数").foregroundStyle(.red) }
             }

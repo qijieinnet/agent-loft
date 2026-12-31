@@ -70,10 +70,9 @@ struct ChannelMemoryPage: View {
         VStack(alignment: .leading, spacing: 18) {
             notebookEditor.disabled(editingMemory)
             WorkspaceGroup(store.entity["isolated"].bool == true ? "群组记忆 · 已隔离" : "群组记忆 · 共享") {
-                Picker("群组记忆", selection: Binding(get: { profileActive }, set: { showProfile = $0; selection = nil })) {
-                    Text(pending > 0 ? "综合画像 · +\(pending)" : "综合画像").tag(true)
-                    Text("条目 \(items.count)").tag(false)
-                }.labelsHidden().pickerStyle(.segmented).disabled(editingMemory)
+                WorkspaceSegments(title: "群组记忆", selection: Binding(get: { profileActive }, set: { showProfile = $0; selection = nil }),
+                                  options: [(true, pending > 0 ? "综合画像 · +\(pending)" : "综合画像"), (false, "条目 \(items.count)")])
+                    .disabled(editingMemory)
                 if content.isEmpty && (profileActive || !items.isEmpty) {
                     Text("将 \(items.count) 条记忆综合为 MEMORY.md，生成后可划词纠偏。")
                         .font(.callout).foregroundStyle(SidebarPalette.soft)
@@ -98,8 +97,8 @@ struct ChannelMemoryPage: View {
     }
 
     private var notebookEditor: some View {
-        WorkspaceGroup("共享状态本 · rev \(notebook.rev)") {
-            WorkspaceField("内容", text: Binding(
+        VStack(alignment: .leading, spacing: 7) {
+            WorkspaceField("共享状态本 · 版本 \(notebook.rev)", text: Binding(
                 get: { draft ?? notebook.content },
                 set: { draft = $0 == notebook.content && conflict == nil ? nil : $0 }
             ), placeholder: "项目约定、进展与待办…", lines: 5, limit: 8000)
@@ -149,12 +148,10 @@ struct ChannelMemoryPage: View {
         WorkspaceField("添加群组记忆", text: $newItem, placeholder: "输入内容，回车保存…", limit: 500)
             .onSubmit { addItem() }
         HStack {
-            Picker("类型", selection: $kind) {
-                ForEach(PersonalMemoryKind.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
-            Button("添加") { addItem() }.disabled(!canAdd)
+            WorkspaceSegments(title: "类型", selection: $kind, options: PersonalMemoryKind.allCases.map { ($0, $0.title) })
+            Button("添加") { addItem() }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(!canAdd)
         }
-        if items.isEmpty { Text("暂无群组记忆").foregroundStyle(SidebarPalette.soft) }
+        if items.isEmpty { WorkspaceEmpty("bookmark", "暂无群组记忆") }
         ForEach(items, id: \.agentID) { item in
             Divider()
             let count = max(item["evidence"].array.count, item["sourceConv"].string == nil ? 0 : 1)

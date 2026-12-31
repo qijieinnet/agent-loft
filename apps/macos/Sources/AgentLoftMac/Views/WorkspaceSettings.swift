@@ -163,9 +163,9 @@ struct WorkspaceDrawer: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
+                        VStack(alignment: .leading, spacing: 20) {
                             page
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxWidth: .infinity, alignment: .leading).workspaceForm()
                             .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 32)
                             .id(store.revision)
                     }
@@ -189,6 +189,7 @@ struct WorkspaceDrawer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(SidebarPalette.text).tint(SidebarPalette.text).background(ChatColor.background)
+        .scrollContentBackground(.hidden)
         .loftScrollbars()
         .onPreferenceChange(SettingsDirty.self) { [binding = $store.dirty] value in binding.wrappedValue = value }
         .onExitCommand { if !home { store.go(.overview) } else if windowInset != nil { store.close() } }

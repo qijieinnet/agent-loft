@@ -57,12 +57,10 @@ private struct BotRecordDelivery: View {
                 channel("Web / 桌面", "web", draft)
                 channel("飞书", "feishu", draft).disabled(feishu.isEmpty)
                 channel("微信", "weixin", draft).disabled(!weixin)
-            }.toggleStyle(.checkbox)
+            }
             if feishu.count > 1 {
-                Picker("飞书机器人", selection: draft.feishuBot) {
-                    Text("自动（第一个在线）").tag("")
-                    ForEach(feishu, id: \.agentID) { bot in Text(bot.agentName).tag(bot.agentID) }
-                }
+                WorkspaceSelect("飞书机器人", selection: draft.feishuBot,
+                                options: [("", "自动（第一个在线）")] + feishu.map { ($0.agentID, $0.agentName) })
             }
             WorkspaceToggle("开启安静时段", isOn: draft.quiet, detail: "此时段内仅提醒紧急事件。")
             if draft.wrappedValue.quiet {
@@ -107,19 +105,19 @@ private struct BotRecordDelivery: View {
 
     // Quiet hours are wall-clock values, not instants in the Mac's time zone.
     private func time(_ title: String, _ value: Binding<String>) -> some View {
-        let selection = Binding<Date>(get: {
-            let hours = Int(value.wrappedValue.prefix(2)) ?? 0
-            let minutes = Int(value.wrappedValue.suffix(2)) ?? 0
-            return Date(timeIntervalSinceReferenceDate: TimeInterval(hours * 3600 + minutes * 60))
-        }, set: { date in
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = .gmt
-            value.wrappedValue = String(format: "%02d:%02d", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
-        })
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundStyle(SidebarPalette.soft)
-            DatePicker(title, selection: selection, displayedComponents: .hourAndMinute)
-                .labelsHidden().datePickerStyle(.field).environment(\.timeZone, .gmt)
+        func component(_ index: Int) -> Binding<Int> {
+            Binding(get: {
+                let pair = value.wrappedValue.split(separator: ":")
+                return pair.indices.contains(index) ? Int(pair[index]) ?? 0 : 0
+            }, set: { number in
+                let hh = Int(value.wrappedValue.prefix(2)) ?? 0
+                let mm = Int(value.wrappedValue.suffix(2)) ?? 0
+                value.wrappedValue = String(format: "%02d:%02d", index == 0 ? number : hh, index == 1 ? number : mm)
+            })
+        }
+        return VStack(alignment: .leading, spacing: 7) {
+            WorkspaceCaption(title: title)
+            WorkspaceTime(label: title, hour: component(0), minute: component(1))
         }
     }
 }
@@ -147,7 +145,7 @@ private struct BotRecordConnections: View {
         let bots = store.detail["boundFeishuBots"].array
         let wx = BotRecordWeixin(bot: store.entity, binding: store.detail["weixinBinding"])
         WorkspaceGroup("聊天渠道接入") {
-            Text("飞书 1:1 专属接入").fontWeight(.medium)
+            HStack { MessageGlyph.feishu.image(17); Text("飞书 1:1 专属接入").fontWeight(.medium) }
             if bots.isEmpty {
                 ConnectionCaption("在已绑定账号的飞书私聊发送 /bot 可随时切换到此 Bot；也可由管理员配置 1:1 专属飞书机器人。")
             } else {
@@ -159,6 +157,7 @@ private struct BotRecordConnections: View {
             }
             Divider()
             HStack {
+                MessageGlyph.weixin.image(17)
                 Text("微信 ClawBot 接入").fontWeight(.medium)
                 if wx.bound { Text("已绑定").font(.caption).foregroundStyle(SidebarPalette.soft) }
             }
@@ -216,10 +215,10 @@ private struct BotRecordMemory: View {
             ConnectionCaption("仅归你本人可见，只在你与本 Bot 聊天时注入和检索，不会与其他成员共享。")
             HStack(alignment: .bottom) {
                 WorkspaceField("添加记忆", text: $text, placeholder: "回车直接保存", limit: 200).onSubmit(add)
-                Button("记住", action: add).disabled(!valid)
+                Button("记住", action: add).buttonStyle(WorkspaceButtonStyle(primary: true)).controlSize(.large).disabled(!valid)
             }
             if text.utf16.count > 200 { Text("记忆超过长度限制，请缩短内容。").font(.caption) }
-            if rows.isEmpty { Text("暂无条目。").foregroundStyle(SidebarPalette.soft) }
+            if rows.isEmpty { WorkspaceEmpty("bookmark", "暂无记忆条目") }
             LazyVStack(alignment: .leading, spacing: 10) {
                 ForEach(rows, id: \.personalID) { item in
                     Divider()

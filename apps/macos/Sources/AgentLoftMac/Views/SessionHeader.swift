@@ -27,18 +27,22 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if !avatarAtTrailingEdge { SessionAvatar(title: title, doubleAction: nil, icon: icon, card: card) }
+            if !avatarAtTrailingEdge { avatar }
             Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 .truncationMode(.tail).help(title).allowsHitTesting(false)
             tabs()
             Spacer(minLength: 8)
-            if avatarAtTrailingEdge { SessionAvatar(title: title, doubleAction: doubleAction, icon: icon, card: card) }
+            if avatarAtTrailingEdge { avatar }
             actions()
         }
         .padding(.leading, detached ? 82 : 10)
         .padding(.trailing, 12)
         .frame(height: 44)
         .background(DragRegion())
+    }
+
+    private var avatar: some View {
+        SessionAvatar(title: title, doubleAction: doubleAction, icon: icon, card: card)
     }
 }
 

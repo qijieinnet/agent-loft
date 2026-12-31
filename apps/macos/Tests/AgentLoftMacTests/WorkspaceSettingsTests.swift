@@ -4,8 +4,46 @@ import SwiftUI
 import Testing
 @testable import AgentLoftMac
 
-private let botJSON = #"{"id":"b","isOwner":true,"agent":"codex","engine":"codex","expert":{"name":"Codex","builtin":true},"name":"马文","description":"代码审查与开发","cwd":"/workspace/agent-loft","soul":"专注可维护性，关注实际使用体验。","defaultConvKey":"main","notebook":{"rev":2,"content":"等待验收"},"heartbeat":{"enabled":true,"intervalMin":90},"commands":[{"name":"检查","prompt":"检查 $ARGUMENTS"}],"members":[{"name":"用户","role":"owner","userId":"me"}]}"#
-private let groupJSON = #"{"id":"g","name":"Agent Loft","title":"开发群","isOwner":true,"isolated":true,"autoRoute":true,"botCount":2,"userCount":1,"cwd":"/workspace/agent-loft","bots":[{"botId":"b1","name":"莫斯","agent":"claude","isLead":true,"roleNote":"架构设计与协作"},{"botId":"b","name":"马文","agent":"codex","roleNote":"代码审查与开发"}]}"#
+private extension WorkspaceSubject {
+    var subpages: [WorkspacePage] {
+        isBot ? [.identity, .commands, .runner, .ops, .notebook, .routines, .requests, .activity, .members, .memory]
+              : [.bots, .members, .tasks, .memory, .commands, .rules, .folders, .feishu, .history]
+    }
+}
+
+private let botJSON = #"""
+{"id":"b","isOwner":true,"agent":"codex","engine":"codex","expert":{"name":"Codex","builtin":true},
+ "name":"马文","description":"代码审查与开发","cwd":"/workspace/agent-loft","soul":"专注可维护性，关注实际使用体验。",
+ "defaultConvKey":"main","notebook":{"rev":2,"content":"本轮验收\n\n· 核对设置抽屉的表单布局\n· 检查深浅主题与键盘操作"},
+ "heartbeat":{"enabled":true,"intervalMin":90},"autoRollover":{"enabled":true,"thresholdPct":85},
+ "notifyPolicy":{"channels":["web","feishu"],"quietHours":{"enabled":true,"start":"22:00","end":"07:00"}},
+ "commands":[{"name":"检查","description":"检查指定目录的改动","prompt":"检查 $ARGUMENTS"},{"name":"日报","prompt":"汇总今天的开发进展"}],
+ "members":[{"name":"林青","role":"owner","userId":"me"}]}
+"""#
+private let groupJSON = #"""
+{"id":"g","name":"Agent Loft","title":"开发群","isOwner":true,"isolated":true,"autoRoute":true,"botCount":2,"userCount":2,
+ "instructions":"先确认改动范围，合并前完成回归测试。","cwd":"/workspace/agent-loft","folders":["/workspace/design"],
+ "bots":[{"botId":"b1","name":"莫斯","agent":"claude","isLead":true,"roleNote":"架构设计与协作","throughSeq":338},
+         {"botId":"b","name":"马文","agent":"codex","roleNote":"代码审查与开发","throughSeq":336}]}
+"""#
+
+private let workspaceNow = Int(Date.now.timeIntervalSince1970 * 1000)
+private let botDetail = #"""
+{"bot":\#(botJSON),"tasks":[{"id":"build","enabled":true}],"routines":[{"id":"morning","taskId":"build","kind":"schedule","title":"每日构建巡检","status":"active",
+ "parts":{"what":"核对最近的构建结果","starts":"每天 09:00","does":"有异常时通知我","until":"手动暂停"}}],
+ "requests":[{"id":"r1","title":"选择测试范围","body":"本次需要验证哪些设备？","state":"open","kind":"question","createdAt":\#(workspaceNow - 600_000),"options":["仅本机","本机与远程设备"]}],
+ "activities":[{"id":"a","kind":"rollover","summary":"已开启新话题","detail":"保留聊天记录与工作状态本","outcome":"ok","actor":"林青","createdAt":\#(workspaceNow - 300_000)},
+ {"id":"b","kind":"routine","summary":"每日构建巡检","detail":"完成 3 个构建检查","outcome":"ok","actor":"马文","createdAt":\#(workspaceNow - 3_600_000)}],
+ "pushOptions":{"feishu":[{"name":"构建提醒","id":"f1"}],"weixin":true},"memories":[{"id":"mem","text":"发布前确认更新日志。"}],
+ "shareableUsers":[{"name":"周宁","id":"peer","role":"member"}],"triggers":[],"events":[]}
+"""#
+private let groupDetail = #"""
+{"channel":\#(groupJSON),"feishuBots":[{"name":"发布助手","id":"f1"}],"availableBots":[{"id":"b3","name":"阿莫"}],
+ "members":[{"name":"林青","userId":"me","role":"owner"},{"name":"周宁","userId":"peer","role":"member"}],
+ "shareableUsers":[{"name":"陈晨","id":"other","role":"member"}],"notebook":{"rev":4,"content":"验收重点：消息顺序、附件、滚动体验。"},
+ "memories":[{"id":"m1","kind":"fact","text":"项目使用 main 分支。"}],"scheduledTasks":[{"id":"t","title":"每日项目检查","enabled":true,"owner":"me"}],
+ "tasks":[{"id":"w","ownerBotId":"b","state":"completed","instruction":"核对设置页面中的交互控件"}]}
+"""#
 
 private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "workspace.invalid" }
@@ -27,8 +65,9 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
         var status = 200
         let reply: String
         switch (request.httpMethod, url.path) {
-        case ("GET", "/api/bots/b"): reply = "{\"bot\":\(botJSON),\"tasks\":[],\"routines\":[],\"triggers\":[],\"events\":[]}"
-        case ("GET", "/api/channels/g"): reply = "{\"channel\":\(groupJSON),\"feishuBots\":[{\"name\":\"发布助手\",\"id\":\"f1\"}]}"
+        case ("GET", "/api/bots/b"): reply = botDetail
+        case ("GET", "/api/channels/g"): reply = groupDetail
+        case ("GET", "/api/dirs"): reply = #"{"path":"/workspace/agent-loft","rel":"agent-loft","dirs":[{"name":"apps","hidden":false},{"name":"packages","hidden":false}],"truncated":false}"#
         case ("GET", "/api/channels/readonly"): reply = #"{"channel":{"id":"readonly","name":"只读群组","isOwner":false}}"#
         case ("PATCH", "/api/channels/g") where fields?.object == ["name": .string("项目群"), "title": .string("新简介")]:
             reply = #"{"channel":{"id":"g","name":"项目群","title":"新简介","isOwner":true,"autoRoute":true}}"#
@@ -125,7 +164,9 @@ func workspaceAvatarClicks() async throws {
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(100))
-        let x = host.bounds.width - 63
+        // Bot next to its title on the left, group next to More on the right.
+        try workspaceShot(host, subject.isBot ? "bot-header" : "group-header")
+        let x: CGFloat = subject.isBot ? 24 : host.bounds.width - 63
         try workspaceClick(window, x: x, fromTop: 22)
         try await Task.sleep(for: .milliseconds(400))
         #expect(f.fleet.sessionFeedback[subject.actionID] == nil && f.fleet.lastActionError == nil)
@@ -226,19 +267,88 @@ func workspaceSubpages() async throws {
         window.contentView = host
         window.orderBack(nil)
         defer { window.orderOut(nil) }
-        let pages: [WorkspacePage] = subject.isBot ? [.identity, .runner, .ops, .commands, .routines, .requests, .activity, .memory, .notebook, .members] : [.bots, .members, .memory, .commands, .rules, .folders, .tasks, .feishu, .history]
+        let pages = subject.subpages
         try await Task.sleep(for: .milliseconds(100))
-        try workspaceClick(window, x: 150, fromTop: 430)
+        try workspaceClick(window, x: 150, fromTop: 398)
         try await settleWorkspace { store.page == pages[0] }
         for page in pages {
             store.go(page)
             try await Task.sleep(for: .milliseconds(55))
-            try workspaceShot(host, subject.kind.rawValue + "-" + page.rawValue)
             try workspaceClick(window, x: 32, fromTop: 32)
             try await settleWorkspace { store.page == .overview }
             #expect(!store.closed && !store.dirty)
         }
         try workspaceClick(window, x: 388, fromTop: 32)
         try await settleWorkspace { store.closed }
+    }
+}
+
+@MainActor private func formScroll(_ view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView { return scroll }
+    for subview in view.subviews {
+        if let scroll = formScroll(subview) { return scroll }
+    }
+    return nil
+}
+
+@MainActor @Test("Bot and group forms fit the narrowest drawer in both appearances without horizontal clipping")
+func workspaceFormLayout() async throws {
+    _ = NSApplication.shared
+    let f = try WorkspaceFixture()
+    defer { f.session.invalidateAndCancel() }
+    let capture = ProcessInfo.processInfo.environment["LOFT_WORKSPACE_RENDER"] != nil
+    for subject in [f.bot, f.group] {
+        let store = WorkspaceSettingsStore(fleet: f.fleet, subject: subject)
+        await store.load()
+        let pages = [WorkspacePage.overview] + subject.subpages
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 320, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let host = NSHostingView(rootView: WorkspaceDrawer(store: store, windowInset: 0))
+        host.sizingOptions = []
+        window.contentView = host
+        window.orderBack(nil)
+        for page in pages {
+            store.go(page)
+            window.setContentSize(NSSize(width: 320, height: 720))
+            try await Task.sleep(for: .milliseconds(45))
+            host.layoutSubtreeIfNeeded()
+            try #require(store.page == page && store.error == nil)
+            let scroll = try #require(formScroll(host))
+            let document = try #require(scroll.documentView)
+            #expect(document.frame.width <= scroll.contentView.bounds.width + 1, "\(subject.kind) \(page) width=\(document.frame.width) viewport=\(scroll.contentView.bounds.width)")
+            guard capture else { continue }
+            window.setContentSize(NSSize(width: 420, height: 720))
+            try await Task.sleep(for: .milliseconds(45))
+            // A tall window captures the actual form below the normal scroll fold, not a stitched preview.
+            let overflow = ceil(document.frame.height - scroll.contentView.bounds.height)
+            if overflow > 0 { window.setContentSize(NSSize(width: 420, height: 722 + overflow)) }
+            for mode in [NSAppearance.Name.aqua, .darkAqua] {
+                window.appearance = NSAppearance(named: mode)
+                try await Task.sleep(for: .milliseconds(45))
+                try workspaceShot(host, "\(subject.kind.rawValue)-\(page.rawValue)-\(mode == .aqua ? "light" : "dark")")
+            }
+        }
+    }
+    if capture {
+        let store = WorkspaceSettingsStore(fleet: f.fleet, subject: f.bot)
+        await store.load()
+        func editor<V: View>(_ name: String, _ form: V) async throws {
+            let host = NSHostingView(rootView: form.workspaceForm().background(ChatColor.background))
+            let panel = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
+            panel.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+            panel.contentView = host
+            panel.orderBack(nil)
+            defer { panel.orderOut(nil) }
+            for mode in [NSAppearance.Name.aqua, .darkAqua] {
+                panel.appearance = NSAppearance(named: mode)
+                try await Task.sleep(for: .milliseconds(100))
+                try workspaceShot(host, "editor-\(name)-\(mode == .aqua ? "light" : "dark")")
+            }
+        }
+        try await editor("command", ScopedCommandForm(store: store, entry: ScopedCommand(store.entity["commands"].array.first ?? .null)))
+        try await editor("folder", WorkspaceDirectoryBrowser(server: f.bot.server, fleet: f.fleet, path: .constant("/workspace/agent-loft")))
+        let task = BotRoutineTask(task: nil, bot: store.entity, data: .null, conversations: [])
+        try await editor("routine", BotRoutineTaskEditor(store: store, initial: task, cancel: { store.close() }))
+        try await editor("trigger", BotRoutineTriggerEditor(store: store, cancel: { store.close() }, submit: { store.patch($0) }))
     }
 }

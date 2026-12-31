@@ -76,21 +76,15 @@ struct BotRoutineTriggerEditor: View {
                 VStack(alignment: .leading, spacing: 14) {
                     presets
                     WorkspaceField("名称", text: $draft.name, placeholder: "如：NAS 备份状态", limit: 60)
-                    Picker("事件来源", selection: $draft.kind) {
-                        Text("Webhook（外部推送，独立 Bearer 令牌）").tag("webhook")
-                        Text("HTTP 轮询（游标 / 哈希预检）").tag("http_poll")
-                        if admin { Text("内部事件（本机数据库备份）").tag("internal") }
-                    }
-                    Picker("响应方式", selection: $draft.mode) {
-                        Text("规则直推（命中立即推送）").tag("notify_direct")
-                        Text("AI 分析后推送（隔离会话，权限封顶询问）").tag("analyze_and_notify").disabled(blocked)
-                        Text("仅记录到收件箱").tag("record_only")
-                    }
-                    if blocked { Text("Antigravity 不允许高频事件 AI 分析，请在概览中先配置其他 Scout 引擎。").foregroundStyle(.secondary) }
-                    Picker("提醒级别", selection: $draft.severity) {
-                        Text("普通（遵循安静时段）").tag("normal")
-                        Text("紧急（穿透安静时段）").tag("urgent")
-                    }
+                    WorkspaceSelect("事件来源", selection: $draft.kind, options: [
+                        ("webhook", "Webhook（外部推送，独立 Bearer 令牌）"), ("http_poll", "HTTP 轮询（游标 / 哈希预检）")
+                    ] + (admin ? [("internal", "内部事件（本机数据库备份）")] : []))
+                    WorkspaceSelect("响应方式", selection: $draft.mode, options: [
+                        ("notify_direct", "规则直推（命中立即推送）"), ("analyze_and_notify", "AI 分析后推送（隔离会话，权限封顶询问）"),
+                        ("record_only", "仅记录到收件箱")
+                    ], disabled: { blocked && $0 == "analyze_and_notify" })
+                    if blocked { Text("Antigravity 不允许高频事件 AI 分析，请在概览中先配置其他 Scout 引擎。 ").foregroundStyle(.secondary) }
+                    WorkspaceSelect("提醒级别", selection: $draft.severity, options: [("normal", "普通（遵循安静时段）"), ("urgent", "紧急（穿透安静时段）")])
                     sourceFields
                     if draft.mode == "analyze_and_notify" {
                         WorkspaceField("AI 分析补充说明（可选）", text: $draft.analysis, placeholder: "关注重点和输出格式", lines: 2)
@@ -98,9 +92,7 @@ struct BotRoutineTriggerEditor: View {
                 }.padding(4)
             }
             if let error = store.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            HStack {
-                Spacer()
-                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+            WorkspaceSheetActions(cancel: cancel) {
                 Button("创建监听") {
                     do { submit(try draft.payload(owner: store.owner, admin: admin, blocked: blocked)) }
                     catch { store.error = error.localizedDescription }
@@ -128,12 +120,10 @@ struct BotRoutineTriggerEditor: View {
     @ViewBuilder private var sourceFields: some View {
         switch draft.kind {
         case "webhook":
-            Picker("匹配规则", selection: $draft.match) {
-                Text("全部放行（仅去重）").tag("any")
-                Text("状态字段等于指定值").tag("equals")
-                Text("状态字段不等于指定值").tag("not_equals")
-                Text("状态字段发生变化时").tag("status_changed")
-            }
+            WorkspaceSelect("匹配规则", selection: $draft.match, options: [
+                ("any", "全部放行（仅去重）"), ("equals", "状态字段等于指定值"),
+                ("not_equals", "状态字段不等于指定值"), ("status_changed", "状态字段发生变化时")
+            ])
             Text("默认读取 JSON 的 status / eventId / message。").font(.caption).foregroundStyle(.secondary)
             if draft.needsValue { WorkspaceField("匹配值", text: $draft.value, placeholder: "failed / error") }
             WorkspaceField("冷却时间（秒，防重复告警）", text: $draft.cooldown)

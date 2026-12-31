@@ -39,7 +39,7 @@ struct WorkspaceOverview: View {
         if let issue = store.entity["unavailable"].string, !issue.isEmpty {
             Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.callout)
         }
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             avatar
             WorkspaceField(store.isBot ? "名称" : "群组名称", text: $draft.name, limit: store.isBot ? 40 : 60)
             WorkspaceField(store.isBot ? "简介" : "群组简介", text: $draft.summary,
@@ -84,7 +84,7 @@ struct WorkspaceOverview: View {
                             .overlay(Circle().stroke(ChatColor.background, lineWidth: 2)).offset(x: 4, y: 2)
                     }
                 }
-        }.buttonStyle(.plain).frame(maxWidth: .infinity).padding(.top, 4).padding(.bottom, 8)
+        }.buttonStyle(.plain).frame(maxWidth: .infinity).padding(.vertical, 4)
             .accessibilityLabel(store.isBot ? "更换头像" : "更换群组图标")
             .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in
                 do {

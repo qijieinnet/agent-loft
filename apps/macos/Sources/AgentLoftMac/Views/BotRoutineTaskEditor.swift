@@ -35,9 +35,7 @@ struct BotRoutineTaskEditor: View {
                 }.padding(4)
             }
             if let error = store.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            HStack {
-                Spacer()
-                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+            WorkspaceSheetActions(cancel: cancel) {
                 Button(draft.editing ? "保存" : "创建") { save() }.keyboardShortcut(.defaultAction)
             }
         }
@@ -49,23 +47,16 @@ struct BotRoutineTaskEditor: View {
     }
 
     @ViewBuilder private var schedule: some View {
-        Picker("频率", selection: $draft.schedule.kind) {
-            Text("一次").tag("once")
-            Text("每天").tag("daily")
-            Text("工作日（周一到周五）").tag("weekdays")
-            Text("每周").tag("weekly")
-            Text("每月").tag("monthly")
-            Text("每隔几小时").tag("hourly")
-            Text("自定义（cron）").tag("cron")
-        }.onChange(of: draft.schedule.kind) { _, _ in draft.schedule.applyPreset() }
+        WorkspaceSelect("频率", selection: $draft.schedule.kind, options: [
+            ("once", "一次"), ("daily", "每天"), ("weekdays", "工作日（周一到周五）"), ("weekly", "每周"),
+            ("monthly", "每月"), ("hourly", "每隔几小时"), ("cron", "自定义（cron）")
+        ]).onChange(of: draft.schedule.kind) { _, _ in draft.schedule.applyPreset() }
         switch draft.schedule.kind {
         case "once":
             DatePicker("执行时刻", selection: $draft.schedule.once, displayedComponents: [.date, .hourAndMinute])
                 .environment(\.timeZone, TimeZone(identifier: draft.zone) ?? .current)
         case "hourly":
-            Picker("间隔小时数", selection: $draft.schedule.every) {
-                ForEach(1...23, id: \.self) { Text("\($0)").tag($0) }
-            }
+            WorkspaceSelect("间隔小时数", selection: $draft.schedule.every, options: (1...23).map { ($0, "\($0) 小时") })
             Stepper("第 \(draft.schedule.minute) 分钟", value: $draft.schedule.minute, in: 0...59)
         case "cron": WorkspaceField("cron 表达式", text: $draft.schedule.expression, placeholder: "分 时 日 月 周")
         default:
@@ -78,14 +69,16 @@ struct BotRoutineTaskEditor: View {
                         Button("周" + ["日", "一", "二", "三", "四", "五", "六"][day]) {
                             draft.schedule.kind = "weekly"
                             if selected { draft.schedule.days.remove(day) } else { draft.schedule.days.insert(day) }
-                        }.buttonStyle(.borderedProminent).tint(selected ? SidebarPalette.text : SidebarPalette.faint)
+                        }.buttonStyle(WorkspaceButtonStyle(primary: selected)).accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }.controlSize(.small)
             }
             ForEach(draft.schedule.times.indices, id: \.self) { index in
                 HStack {
-                    DatePicker("执行时刻 \(index + 1)", selection: clock(index), displayedComponents: .hourAndMinute)
-                        .environment(\.timeZone, .gmt)
+                    let label = "执行时刻 \(index + 1)"
+                    WorkspaceCaption(title: label)
+                    Spacer()
+                    WorkspaceTime(label: label, hour: clock(index, hours: true), minute: clock(index, hours: false))
                     if draft.schedule.times.count > 1 {
                         Button("删除") { draft.schedule.times.remove(at: index) }
                     }
@@ -98,18 +91,18 @@ struct BotRoutineTaskEditor: View {
     }
 
     // Recurring times are wall-clock minutes, independent of the Mac's time zone and DST.
-    private func clock(_ index: Int) -> Binding<Date> {
-        let minutes = draft.schedule.times[index]
-        return Binding(get: { Date(timeIntervalSince1970: Double(minutes * 60)) }, set: { date in
-            draft.schedule.times[index] = (Int(date.timeIntervalSince1970 / 60) % 1440 + 1440) % 1440
+    private func clock(_ index: Int, hours: Bool) -> Binding<Int> {
+        Binding(get: {
+            let time = draft.schedule.times[index]
+            return hours ? time / 60 : time % 60
+        }, set: { part in
+            let time = draft.schedule.times[index]
+            draft.schedule.times[index] = hours ? part * 60 + time % 60 : time / 60 * 60 + part
         })
     }
 
     @ViewBuilder private var notifications: some View {
-        Picker("提醒", selection: $draft.notify) {
-            Text("有需要才提醒（agent 判断）").tag("smart")
-            Text("每次都提醒").tag("always")
-        }
+        WorkspaceSelect("提醒", selection: $draft.notify, options: [("smart", "有需要才提醒（Agent 判断）"), ("always", "每次都提醒")])
         HStack {
             ForEach(draft.availablePush, id: \.self) { channel in
                 Toggle(["web": "Web", "feishu": "飞书", "weixin": "微信"][channel] ?? channel, isOn: Binding(
@@ -121,23 +114,18 @@ struct BotRoutineTaskEditor: View {
         Text("都不选就只留在对话里。飞书、微信需先在设置里绑定。").font(.caption).foregroundStyle(.secondary)
         let bots = draft.channels["feishu"].array
         if draft.push.contains("feishu") && bots.count > 1 {
-            Picker("飞书机器人", selection: $draft.feishuBot) {
-                Text("自动（第一个在线的）").tag("")
-                ForEach(bots, id: \.agentID) { Text($0.agentName).tag($0.agentID) }
-            }
+            WorkspaceSelect("飞书机器人", selection: $draft.feishuBot, options: [("", "自动（第一个在线的）")] + bots.map { ($0.agentID, $0.agentName) })
             Text("选定的机器人不在线时不会改用别的。").font(.caption).foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder private var destination: some View {
-        Picker("结果发到", selection: $draft.target) {
-            Text("专用对话（首次运行时新建，之后复用）").tag("")
-            ForEach(draft.conversations.indices, id: \.self) { index in
-                let item = draft.conversations[index]
-                let title = item["title"].string ?? ""
-                Text(title.isEmpty ? "未命名对话" : title).tag(item["key"].string ?? "")
-            }
-        }.onChange(of: draft.target) { _, _ in draft.convPermission = "" }
+        let conversations = draft.conversations.map { item in
+            let title = item["title"].string ?? ""
+            return (item["key"].string ?? "", title.isEmpty ? "未命名对话" : title)
+        }
+        WorkspaceSelect("结果发到", selection: $draft.target, options: [("", "专用对话（首次运行时新建，之后复用）")] + conversations)
+            .onChange(of: draft.target) { _, _ in draft.convPermission = "" }
         if draft.dedicated { dedicatedFields } else { conversationFields }
         WorkspaceToggle("每次从头开始，不携带上下文", isOn: $draft.fresh,
                         detail: draft.dedicated ? "结果保留在对话里，但无法和上次对比。" : "在独立会话运行，结果仍显示在这条对话里。")
@@ -149,19 +137,15 @@ struct BotRoutineTaskEditor: View {
         if conversation["expert"]["access"].string != "web", let cwd = conversation["cwd"].string { Text("工作目录：\(cwd)").textSelection(.enabled) }
         let current = labels[conversation["permission"].string ?? ""] ?? "默认"
         if levels.count > 1 {
-            Picker("对话权限", selection: $draft.convPermission) {
-                Text("保持当前（\(current)）").tag("")
-                ForEach(levels, id: \.self) { Text(labels[$0] ?? $0).tag($0) }
-            }
+            WorkspaceSelect("对话权限", selection: $draft.convPermission,
+                            options: [("", "保持当前（\(current)）")] + levels.map { ($0, labels[$0] ?? $0) })
             Text("修改的是对话本身的权限，在这条对话中聊天也按这一级。").font(.caption).foregroundStyle(.secondary)
         } else { Text("权限：\(current)（跟随对话）") }
     }
 
     @ViewBuilder private var dedicatedFields: some View {
-        Picker("专家", selection: $draft.expert) {
-            if choice == .null { Text("请选择可用专家").tag(draft.expert) }
-            ForEach(experts, id: \.agentID) { Text($0.agentName).tag($0.agentID) }
-        }
+        let entries = experts.map { ($0.agentID, $0.agentName) }
+        WorkspaceSelect("专家", selection: $draft.expert, options: choice == .null ? [(draft.expert, "请选择可用专家")] + entries : entries)
         .task {
             guard experts.isEmpty else { return }
             do {
@@ -193,10 +177,8 @@ struct BotRoutineTaskEditor: View {
                 WorkspaceDirectory(server: store.server, fleet: store.fleet, path: $draft.cwd, disabled: false)
             }
             if !levels.isEmpty {
-                Picker("权限", selection: $draft.permission) {
-                    Text("默认（跟随引擎设置）").tag("")
-                    ForEach(levels, id: \.self) { Text(labels[$0] ?? $0).tag($0) }
-                }
+                WorkspaceSelect("权限", selection: $draft.permission,
+                                options: [("", "默认（跟随引擎设置）")] + levels.map { ($0, labels[$0] ?? $0) })
                 Text(draft.permission == "full" ? "无人值守执行，不会询问任何操作。" : "需要授权时会推送给你，没人处理就按拒绝。")
                     .font(.caption).foregroundStyle(.secondary)
             }

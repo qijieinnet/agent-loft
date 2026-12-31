@@ -78,9 +78,9 @@ struct BotRoutinesPage: View {
             quickCreate
             WorkspaceGroup("全部例行与监听（\(routines.count)）") {
                 if blocked { Text("Antigravity 不支持高频监控分析。监听仅限规则直推或仅记录；如需 AI 分析，请在概览配置其他 Scout 引擎。").foregroundStyle(.secondary) }
-                if routines.isEmpty { Text("还没有定时任务、目标或事件监听。") }
+                if routines.isEmpty { WorkspaceEmpty("clock", "还没有定时任务、目标或事件监听") }
                 ForEach(routines, id: \.agentID) { item in
-                    Divider()
+                    if item.agentID != routines.first?.agentID { Divider() }
                     routine(item)
                     if let id = item["taskId"].string, let task = tasks[id] {
                         taskActions(task)
@@ -92,7 +92,7 @@ struct BotRoutinesPage: View {
                 }
             }
             WorkspaceGroup("事件收件箱（最近 \(events.count) 条）") {
-                if events.isEmpty { Text("暂无捕获到的事件。") }
+                if events.isEmpty { WorkspaceEmpty("tray", "暂无捕获到的事件") }
                 ForEach(events.indices, id: \.self) { index in
                     if index > 0 { Divider() }
                     event(events[index])
@@ -102,7 +102,7 @@ struct BotRoutinesPage: View {
         .buttonBorderShape(.capsule)
         .preference(key: SettingsDirty.self, value: !sentence.isEmpty)
         .sheet(isPresented: Binding(get: { sheet != nil }, set: { if !$0 { sheet = nil } })) {
-            modal.interactiveDismissDisabled().disabled(store.busy)
+            modal.workspaceForm().interactiveDismissDisabled().disabled(store.busy)
         }
         .alert(confirmation?.title ?? "", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { request in
             Button("取消", role: .cancel) {}
@@ -128,7 +128,7 @@ struct BotRoutinesPage: View {
                         NSPasteboard.general.setString(sample, forType: .string)
                     }
                     Spacer()
-                    Button("我已保存") { finishResult() }.buttonStyle(.borderedProminent)
+                    Button("我已保存") { finishResult() }.buttonStyle(WorkspaceButtonStyle(primary: true))
                 }
             }.padding(24).frame(width: 500)
         case .test(let result):
@@ -147,7 +147,7 @@ struct BotRoutinesPage: View {
 
     private var quickCreate: some View {
         WorkspaceGroup("一句话快速新建") {
-            WorkspaceField("描述", text: $sentence, placeholder: "每天早上 9 点检查待办并汇总，直到 v1.2 发布完成", lines: 2, limit: 2000)
+            WorkspaceField("", text: $sentence, placeholder: "每天早上 9 点检查待办并汇总，直到 v1.2 发布完成", lines: 2, limit: 2000)
                 .onChange(of: sentence) { _, _ in preview = .null }
             Button("解析预览") {
                 let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,7 +155,8 @@ struct BotRoutinesPage: View {
                 store.perform("", reload: false) { api in
                     preview = try await api.settings(store.path + ["routines", "parse"], method: "POST", body: ["sentence": .string(text)])
                 }
-            }.disabled(unavailable)
+            }.buttonStyle(WorkspaceButtonStyle(primary: true))
+                .disabled(unavailable || sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if preview["outcome"].string == "ready" {
                 let draft = preview["draft"]
                 Text(preview["summary"].string ?? "").bold()
@@ -170,7 +171,7 @@ struct BotRoutinesPage: View {
                             let creation = try BotRoutineCreation(preview: preview, bot: store.entity)
                             create(creation.path, body: creation.body)
                         } catch { store.error = error.localizedDescription }
-                    }.buttonStyle(.borderedProminent).disabled(denied || unavailable)
+                    }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(denied || unavailable)
                     Button("取消") { preview = .null }
                 }
             } else if let detail = preview["detail"].string {
@@ -178,8 +179,17 @@ struct BotRoutinesPage: View {
                 Text(detail)
             }
             Divider()
-            Button("新建定时/目标任务") { openTask(nil) }.disabled(unavailable)
-            if store.owner { Button("添加事件监听") { store.error = nil; sheet = .trigger } }
+            ViewThatFits(in: .horizontal) {
+                HStack { createButtons }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) { createButtons }
+            }
+        }
+    }
+
+    @ViewBuilder private var createButtons: some View {
+        Button("定时或目标任务", systemImage: "plus") { openTask(nil) }.disabled(unavailable)
+        if store.owner {
+            Button("事件监听", systemImage: "plus") { store.error = nil; sheet = .trigger }
         }
     }
 
@@ -232,7 +242,9 @@ struct BotRoutinesPage: View {
                 Spacer()
                 status(item)
             }
-            Text(item["fact"].string ?? "").foregroundStyle(.secondary)
+            if let fact = item["fact"].string, !fact.isEmpty {
+                Text(fact).foregroundStyle(.secondary)
+            }
             Grid(alignment: .topLeading, horizontalSpacing: 12) {
                 ForEach(["what", "starts", "does", "until"], id: \.self) { key in
                     GridRow {
@@ -248,7 +260,7 @@ struct BotRoutinesPage: View {
     @ViewBuilder private func taskActions(_ task: SettingValue) -> some View {
         let path = ["tasks", task.agentID]
         let name = task["title"].string ?? "任务"
-        HStack {
+        HStack(spacing: 5) {
             Button("立即运行") {
                 store.perform("已开始运行，结果会发到对话里") { api in try await api.settings(path + ["run"], method: "POST") }
             }

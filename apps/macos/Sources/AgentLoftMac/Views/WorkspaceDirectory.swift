@@ -20,13 +20,13 @@ struct WorkspaceDirectory: View {
                         .lineLimit(2).truncationMode(.middle).font(.system(size: 13))
                         .foregroundStyle(path.isEmpty ? SidebarPalette.soft : SidebarPalette.text)
                     Spacer(minLength: 0)
-                }.frame(minHeight: 48).contentShape(Rectangle())
+                }.frame(minHeight: 40).contentShape(Rectangle())
             }.buttonStyle(.plain).focused($focus, equals: .open).help(path.isEmpty ? "点击选择工作目录" : path)
             if !path.isEmpty && !disabled {
                 WorkspaceIcon(.x, "清除工作目录") { path = "" }.focused($focus, equals: .clear)
                     .opacity(hovered || focus != nil ? 1 : 0)
             }
-        }.padding(.leading, 14).padding(.trailing, 6).background(ChatColor.background, in: RoundedRectangle(cornerRadius: 14))
+        }.workspaceInput()
             .disabled(disabled).onHover { hovered = $0 }
             .sheet(isPresented: $browsing) { WorkspaceDirectoryBrowser(server: server, fleet: fleet, path: $path) }
     }
@@ -52,7 +52,8 @@ struct WorkspaceFolders: View {
     }
 
     var body: some View {
-        WorkspaceGroup("默认工作目录") {
+        VStack(alignment: .leading, spacing: 7) {
+            WorkspaceCaption(title: "默认工作目录")
             WorkspaceDirectory(server: store.server, fleet: store.fleet, path: $path, disabled: !store.owner)
         }
         WorkspaceGroup("共享目录（\(folders.count) / 8）") {
@@ -110,18 +111,18 @@ struct WorkspaceDirectoryBrowser: View {
                 }.buttonStyle(.plain)
             }.frame(height: 24)
             HStack {
-                TextField("直接输入路径（相对工作区）", text: $manual).onSubmit { load(manual) }
+                WorkspaceField("", text: $manual, placeholder: "直接输入路径（相对工作区）").onSubmit { load(manual) }
                 Button("前往") { load(manual) }
             }
             HStack {
-                Toggle("显示隐藏", isOn: $showHidden).toggleStyle(.checkbox)
+                Toggle("显示隐藏", isOn: $showHidden)
                 Spacer()
                 Button("新建文件夹", systemImage: "plus") { folder = ""; creating = true }.disabled(listing == nil)
                 if !parts.isEmpty { Button("删除文件夹…", role: .destructive) { deleting = true } }
             }
             if creating {
                 HStack {
-                    TextField("文件夹名称", text: $folder).onSubmit(create)
+                    WorkspaceField("", text: $folder, placeholder: "文件夹名称").onSubmit(create)
                     Button("取消") { creating = false }
                     Button("创建", action: create).disabled(folder.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -149,12 +150,15 @@ struct WorkspaceDirectoryBrowser: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if let failure { Text(failure).foregroundStyle(.red).padding(.horizontal) }
-                AgentSheetBar(action: "使用此目录", disabled: listing?.path == nil || creating, busy: busy) {
-                    if let directory = listing?.path { path = directory; dismiss() }
-                }
+                Divider()
+                WorkspaceSheetActions(cancel: { dismiss() }, busy: busy) {
+                    Button("使用此目录") {
+                        if let directory = listing?.path { path = directory; dismiss() }
+                    }.keyboardShortcut(.defaultAction).disabled(listing?.path == nil || creating)
+                }.padding(14)
             }
         }
-        .frame(width: 500, height: 450)
+        .workspaceForm().frame(width: 500, height: 450)
         .interactiveDismissDisabled(busy)
         .onAppear { load(path) }
         .alert("删除项目？", isPresented: $deleting) {

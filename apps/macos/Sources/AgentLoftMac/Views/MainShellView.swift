@@ -264,7 +264,7 @@ struct ConversationDetailView: View {
         let doubleAction: (() -> Void)? = conversation.allowsBotRollover ? subject.map { item in
             { fleet.startWorkspaceSession(item) }
         } : nil
-        return SessionHeader(title: title, detached: detached, avatarAtTrailingEdge: botSummary != nil, doubleAction: doubleAction) {
+        return SessionHeader(title: title, detached: detached, doubleAction: doubleAction) {
             SessionIcon(fleet: fleet, conv: conversation, bot: botSummary, size: 22)
         } card: {
             ConversationInfoCard(fleet: fleet, conv: conversation, bot: botSummary)

@@ -50,23 +50,23 @@ struct WorkspaceCommands: View {
             term.isEmpty || [command.name, command.description, command.prompt].contains { $0.localizedCaseInsensitiveContains(term) }
         }
         let ids = store.owner && term.isEmpty ? rows.map(\.name) : []
-        HStack {
-            if commands.count > 4 || !term.isEmpty {
-                TextField("筛选指令", text: $filter).textFieldStyle(.roundedBorder)
-            } else { Text(commands.isEmpty ? "输入 / 呼出" : "\(commands.count) 条指令").foregroundStyle(SidebarPalette.soft) }
-            Spacer()
-            if store.owner {
-                Button("新建指令", systemImage: "plus") { editor = .init() }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        if !commands.isEmpty {
+            HStack {
+                if commands.count > 4 || !term.isEmpty {
+                    WorkspaceField("", text: $filter, placeholder: "筛选指令")
+                } else { WorkspaceCaption(title: "\(commands.count) 条指令") }
+                Spacer(minLength: 0)
+                if store.owner {
+                    Button("新建指令", systemImage: "plus") { editor = .init() }.buttonStyle(WorkspaceButtonStyle(primary: true)).fixedSize()
+                }
             }
         }
         if rows.isEmpty {
             if commands.isEmpty {
-                ContentUnavailableView {
-                    Text("/").font(.largeTitle.monospaced().bold())
-                    Text(store.owner ? "配置\(store.isBot ? "Bot" : "群组")专属斜杠指令" : "尚未配置快捷指令").font(.headline)
-                } actions: {
-                    if store.owner { Button("添加第一条指令") { editor = .init() } }
-                }
+                VStack(spacing: 8) {
+                    WorkspaceEmpty("terminal", "暂无快捷指令")
+                    if store.owner { Button("新建指令", systemImage: "plus") { editor = .init() }.buttonStyle(WorkspaceButtonStyle(primary: true)) }
+                }.padding(.vertical, 20)
             } else { Button("没有匹配的指令 · 清除") { filter = "" } }
         }
         VStack(spacing: 10) {
@@ -93,7 +93,7 @@ struct WorkspaceCommands: View {
                     HStack {
                         Text("/" + item.name).font(.body.monospaced().weight(.medium)).lineLimit(1)
                         if item.prompt.contains("$ARGUMENTS") {
-                            Text("参数").font(.caption).padding(.horizontal, 6).padding(.vertical, 2).background(ChatColor.background, in: Capsule())
+                            Text("参数").font(.caption).padding(.horizontal, 6).padding(.vertical, 2).background(ChatColor.soft, in: Capsule())
                         }
                     }
                     Text(item.description.isEmpty ? item.prompt : item.description).lineLimit(2).font(.callout).foregroundStyle(SidebarPalette.soft)
@@ -107,7 +107,7 @@ struct WorkspaceCommands: View {
                     Button("删除", role: .destructive) { removing = item }
                 }
             }
-        }.padding(12).background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 14))
+        }.padding(14).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
     }
 
     private func move(_ index: Int, to target: Int) {
@@ -119,7 +119,7 @@ struct WorkspaceCommands: View {
     private func save(_ list: [SettingValue]) { store.patch(["commands": .array(list)]) }
 }
 
-private struct ScopedCommandForm: View {
+struct ScopedCommandForm: View {
     let store: WorkspaceSettingsStore
     @ViewState private var draft: ScopedCommand
     @Environment(\.dismiss) private var dismiss
@@ -140,11 +140,9 @@ private struct ScopedCommandForm: View {
                 if store.owner { Button("+ $ARGUMENTS") { editor.insert() }.buttonStyle(.plain) }
             }
             CommandPrompt(selection: editor, text: $draft.prompt, editable: store.owner)
-                .frame(height: 146).padding(8).background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 14))
+                .frame(height: 146).padding(.vertical, 8).workspaceInput()
             if let problem = validation ?? store.error { Text(problem).foregroundStyle(.red) }
-            HStack {
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer()
+            WorkspaceSheetActions(cancel: { dismiss() }) {
                 if store.owner {
                     Button(draft.id.isEmpty ? "添加" : "保存") {
                         do {
@@ -161,7 +159,7 @@ private struct ScopedCommandForm: View {
                     }
                 }
             }
-        }.disabled(store.busy).padding(20).frame(width: 440).interactiveDismissDisabled(store.busy)
+        }.workspaceForm().disabled(store.busy).padding(20).frame(width: 440).interactiveDismissDisabled(store.busy)
             .onChange(of: store.revision) { dismiss() }
     }
 }

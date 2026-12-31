@@ -106,20 +106,19 @@ struct BotIdentityPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            WorkspaceGroup("绑定引擎") {
-                enginePicker
-                if legacy != nil {
-                    note("选择引擎并保存后，此 Bot 将使用自己的工具和人设。原专家的提示词和权限限制将停止应用。")
-                }
+            enginePicker
+            if legacy != nil {
+                note("选择引擎并保存后，此 Bot 将使用自己的工具和人设。原专家的提示词和权限限制将停止应用。")
             }
             if !draft.engine.isEmpty { toolPicker }
-            WorkspaceGroup("工作目录（切换后下条消息开启新会话）") {
+            VStack(alignment: .leading, spacing: 7) {
+                WorkspaceCaption(title: "工作目录")
                 WorkspaceDirectory(server: store.server, fleet: store.fleet, path: $draft.cwd, disabled: !store.owner)
+                note("更换目录后，下一条消息将开启新会话。")
             }
-            WorkspaceGroup("身份") {
-                WorkspaceField("补充人设（Soul）", text: $draft.soul, placeholder: "补充职责边界、回复语气、主动汇报格式…", lines: 4, limit: 4000)
-                WorkspaceToggle("设为主 Bot", isOn: $draft.primary, detail: "支持统筹委托其他 Bot 协作")
-            }.disabled(!store.owner)
+            WorkspaceField("补充人设（Soul）", text: $draft.soul, placeholder: "补充职责边界、回复语气、主动汇报格式…", lines: 4, limit: 4000)
+                .disabled(!store.owner)
+            WorkspaceToggle("设为主 Bot", isOn: $draft.primary, detail: "支持统筹委托其他 Bot 协作").disabled(!store.owner)
             if store.owner || !original.engine.isEmpty {
                 WorkspaceSave(dirty: draft.changed(from: original)) {
                     if legacy != nil && !draft.engine.isEmpty { confirmMigration = true }
@@ -139,25 +138,24 @@ struct BotIdentityPage: View {
             guard !BotIdentityDraft.restricted(id, shared: shared, current: original.engine) else { return }
             draft.engine = id
         })
-        return Picker("绑定引擎", selection: selection) {
-            if let legacy { Text("沿用旧专家：" + legacy).tag("") }
-            else if original.engine.isEmpty || !engines.contains(where: { $0.id == original.engine }) {
-                Text(original.engine.isEmpty ? "暂无可选引擎" : original.engine).tag(original.engine).disabled(true)
-            }
-            ForEach(engines) { agent in
-                Text(agent.label.isEmpty ? agent.id : agent.label).tag(agent.id)
-                    .disabled(BotIdentityDraft.restricted(agent.id, shared: shared, current: original.engine))
-            }
-        }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading).disabled(!store.owner)
+        var options = engines.map { ($0.id, $0.label.isEmpty ? $0.id : $0.label) }
+        if let legacy { options.insert(("", "沿用旧专家：" + legacy), at: 0) }
+        else if !engines.contains(where: { $0.id == original.engine }) {
+            options.insert((original.engine, original.engine.isEmpty ? "暂无可选引擎" : original.engine), at: 0)
+        }
+        return WorkspaceSelect("绑定引擎", selection: selection, options: options) { id in
+            if id.isEmpty { return legacy == nil }
+            return !engines.contains { $0.id == id } || BotIdentityDraft.restricted(id, shared: shared, current: original.engine)
+        }.disabled(!store.owner)
     }
 
     @ViewBuilder private var toolPicker: some View {
         let label = store.owner ? "工具加载方式" : "我的工具加载方式"
-        WorkspaceGroup(label) {
-            Picker(label, selection: $draft.custom) {
-                Text(store.owner ? "跟随账号的引擎设置" : "跟随 Bot 共享工具（仅生效我可用的）").tag(false)
-                Text(store.owner ? "为这个 Bot 指定" : "为我的私聊单独指定").tag(true)
-            }.labelsHidden()
+        VStack(alignment: .leading, spacing: 10) {
+            WorkspaceSelect(label, selection: $draft.custom, options: [
+                (false, store.owner ? "跟随账号的引擎设置" : "跟随 Bot 共享工具（仅生效我可用的）"),
+                (true, store.owner ? "为这个 Bot 指定" : "为我的私聊单独指定")
+            ])
             if draft.custom {
                 if let catalog {
                     checklist("技能", "skills", catalog["skills"].array)
@@ -171,15 +169,15 @@ struct BotIdentityPage: View {
                     VStack(alignment: .leading) {
                         if let failure {
                             Text(failure).foregroundStyle(.red)
-                            Button("重试") { retry += 1 }.buttonStyle(.bordered).buttonBorderShape(.capsule)
+                            Button("重试") { retry += 1 }
                         } else { ProgressView("加载可用工具").controlSize(.small) }
                     }.task(id: retry) { await loadTools() }
                 }
             } else if store.owner {
                 if let agent = choices.first(where: { $0.id == draft.engine }) {
-                    Button("查看来源 · \(agent.label.isEmpty ? agent.id : agent.label) 我的默认") {
-                        store.openDefaults(engine: agent.id)
-                    }.buttonStyle(.bordered).buttonBorderShape(.capsule)
+                    Button { store.openDefaults(engine: agent.id) } label: {
+                        Label("查看 \(agent.label.isEmpty ? agent.id : agent.label) 默认配置", systemImage: "arrow.up.right")
+                    }.controlSize(.small)
                 }
             } else if store.entity["tools"] != .null {
                 let tools = store.entity["tools"]
@@ -203,10 +201,10 @@ struct BotIdentityPage: View {
         ForEach(items, id: \.agentID) { item in
             let name = item["label"].string ?? item.agentName
             Toggle(name, isOn: $draft.tools.agentContains(key, item.agentID))
-                .toggleStyle(.checkbox).help(item["hint"].string ?? item["description"].string ?? name)
+                .help(item["hint"].string ?? item["description"].string ?? name)
         }
         ForEach(missing, id: \.self) { id in
-            Toggle("\(id)（暂不可用，可取消）", isOn: $draft.tools.agentContains(key, id)).toggleStyle(.checkbox)
+            Toggle("\(id)（暂不可用，可取消）", isOn: $draft.tools.agentContains(key, id))
         }
     }
 

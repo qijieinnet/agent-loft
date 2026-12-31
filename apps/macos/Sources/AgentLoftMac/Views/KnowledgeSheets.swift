@@ -14,12 +14,12 @@ struct WorkspaceNotebook: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            WorkspaceField("工作状态本", text: $text, placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文…", lines: 5, limit: 4000)
+            WorkspaceField("内容", text: $text, placeholder: "记录进行中的待办、巡检结论和需要长期跟踪的上下文…", lines: 6, limit: 4000)
             HStack {
-                Text(notebook["updatedAt"].double == nil ? "空白" : "rev \(notebook["rev"].int ?? 0)")
+                Text(notebook["rev"].int.map { "版本 \($0)" } ?? "空白")
                 Spacer()
                 Text("\(text.utf16.count) / 4000").monospacedDigit()
-            }.font(.caption).foregroundStyle(SidebarPalette.soft).padding(.horizontal, 12)
+            }.font(.caption).foregroundStyle(SidebarPalette.soft)
             WorkspaceSave(dirty: text != (notebook["content"].string ?? "")) {
                 store.perform("工作状态本已保存") { api in
                     _ = try await api.updateBotNotebook(botId: store.id, content: text, rev: notebook["rev"].int)
@@ -29,7 +29,8 @@ struct WorkspaceNotebook: View {
         if let key = store.convKey {
             WorkspaceRow("开启新话题", .chat, summary: "保留聊天记录和状态本") {
                 store.leave { rollover = true }
-            }.clipShape(RoundedRectangle(cornerRadius: 16))
+            }.clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
                 .alert("开启新话题（无感滚存上下文）？", isPresented: $rollover) {
                     Button("取消", role: .cancel) {}
                     Button("滚存上下文") {
@@ -57,8 +58,11 @@ struct WorkspaceRules: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             WorkspaceField("群组专属指令", text: $draft.agentText("instructions"), placeholder: "约定项目规范、术语或协作方式…", lines: 4)
-            WorkspaceToggle("群组记忆隔离", isOn: $draft.agentFlag("isolated"), detail: "成员在这里学到的记忆仅保存在本群组。")
-            WorkspaceToggle("多 Bot 自动路由", isOn: $draft.agentFlag("autoRoute"), detail: "未 @ 点名时，由负责人决定直接处理或转交其他成员。")
+            WorkspaceGroup("记忆与路由") {
+                WorkspaceToggle("群组记忆隔离", isOn: $draft.agentFlag("isolated"), detail: "成员在这里学到的记忆仅保存在本群组。")
+                Divider()
+                WorkspaceToggle("多 Bot 自动路由", isOn: $draft.agentFlag("autoRoute"), detail: "未 @ 点名时，由负责人决定直接处理或转交其他成员。")
+            }
             WorkspaceSave(dirty: draft != original) {
                 var patch = draft
                 patch["instructions"] = .string(draft["instructions"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
@@ -82,14 +86,11 @@ struct WorkspaceFeishu: View {
     var body: some View {
         let choices = store.detail["feishuBots"].array
         let changed = bot != (store.entity["feishuBotId"].string ?? "") || chat != (store.entity["feishuChatId"].string ?? "")
+        let missing = !bot.isEmpty && !choices.contains { $0.agentID == bot }
+        let options = [("", "不绑定飞书机器人")] + (missing ? [(bot, "\(bot)（不可用）")] : []) + choices.map { ($0.agentID, $0.agentName) }
         VStack(alignment: .leading, spacing: 18) {
-            WorkspaceGroup("飞书机器人") {
-                Picker("飞书机器人", selection: $bot) {
-                    Text("不绑定飞书机器人").tag("")
-                    if !bot.isEmpty && !choices.contains(where: { $0.agentID == bot }) { Text("\(bot)（不可用）").tag(bot) }
-                    ForEach(choices, id: \.agentID) { Text($0.agentName).tag($0.agentID) }
-                }.labelsHidden().onChange(of: bot) { if bot.isEmpty { chat = "" } }
-            }
+            WorkspaceSelect("飞书机器人", selection: $bot, options: options)
+                .onChange(of: bot) { if bot.isEmpty { chat = "" } }
             WorkspaceField("飞书群 chat_id", text: $chat, placeholder: "oc_…")
             WorkspaceSave(dirty: changed) {
                 let value = chat.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,7 +110,8 @@ struct WorkspaceHistory: View {
                 WorkspaceRow("开启新对话", .chat) { store.fleet.startWorkspaceSession(store.subject) }
                 Divider().padding(.leading, 48)
                 WorkspaceRow("压缩上下文", .outline) { store.fleet.startWorkspaceSession(store.subject, compact: true) }
-            }.clipShape(RoundedRectangle(cornerRadius: 16))
+            }.clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
         }
         if store.owner {
             WorkspaceRow("清空历史", .trash, danger: true) { clearing = true }
@@ -163,17 +165,14 @@ struct WorkspaceMembers: View {
                     Text("暂无可邀请的其他用户").foregroundStyle(.secondary)
                 } else {
                     HStack {
-                        Picker("邀请成员", selection: $inviteID) {
-                            Text("选择站内用户…").tag("")
-                            ForEach(choices, id: \.agentID) { user in
-                                Text("\(user.agentName)（\(user["role"].string == "admin" ? "管理员" : "成员")）").tag(user.agentID)
-                            }
-                        }.labelsHidden()
+                        WorkspaceSelect("邀请成员", selection: $inviteID, options: [("", "选择站内用户…")] + choices.map { user in
+                            (user.agentID, "\(user.agentName)（\(user["role"].string == "admin" ? "管理员" : "成员")）")
+                        }, showLabel: false)
                         Button("邀请") {
                             store.perform("已邀请成员加入") { api in
                                 try await api.settings(store.path + ["members"], method: "POST", body: ["userId": .string(inviteID)])
                             }
-                        }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(inviteID.isEmpty)
+                        }.buttonStyle(WorkspaceButtonStyle(primary: true)).controlSize(.large).disabled(inviteID.isEmpty)
                     }
                 }
             }

@@ -17,17 +17,13 @@ struct BotActivityPage: View {
         let activities = store.detail["activities"].array
         let rows = kind.isEmpty ? activities : activities.filter { $0["kind"].string == kind }
         WorkspaceGroup("活动审计记录（\(rows.count)）") {
-            Text("按时间线只读记录 Bot 的审批、委托、监听、例行任务、请求处理与滚存轨迹。")
-                .font(.callout).foregroundStyle(SidebarPalette.soft)
-            Picker("活动类型", selection: $kind) {
-                ForEach(Self.filters, id: \.id) { filter in Text(filter.title).tag(filter.id) }
-            }.pickerStyle(.menu)
+            WorkspaceSelect("活动类型", selection: $kind, options: Self.filters)
             if rows.isEmpty {
-                Text("当前筛选下暂无活动记录。").foregroundStyle(SidebarPalette.soft)
+                WorkspaceEmpty("clock", "当前筛选下暂无活动记录")
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(rows, id: \.personalID) { record in
-                        Divider()
+                        if record.personalID != rows.first?.personalID { Divider() }
                         item(record)
                     }
                 }
@@ -42,14 +38,18 @@ struct BotActivityPage: View {
                 Text(verbatim: record["summary"].string ?? "").fontWeight(.medium).textSelection(.enabled)
                 Spacer(minLength: 4)
                 Text(Self.outcomes[outcome] ?? outcome).font(.caption).fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 3).background(ChatColor.background, in: Capsule())
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(ChatColor.soft, in: Capsule())
             }
             if let detail = record["detail"].string, !detail.isEmpty {
                 Text(verbatim: String(detail.prefix(220))).font(.callout).foregroundStyle(SidebarPalette.soft)
                     .textSelection(.enabled)
             }
-            Text("\(record["createdAt"].recordTime) · \(record["actor"].string ?? "")")
-                .font(.caption).foregroundStyle(SidebarPalette.soft)
+            let time = record["createdAt"].recordTime
+            let actor = record["actor"].string ?? ""
+            if !time.isEmpty || !actor.isEmpty {
+                Text(time.isEmpty ? actor : actor.isEmpty ? time : "\(time) · \(actor)")
+                    .font(.caption).foregroundStyle(SidebarPalette.soft)
+            }
         }
     }
 }

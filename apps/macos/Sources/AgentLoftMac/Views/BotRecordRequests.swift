@@ -49,9 +49,7 @@ struct BotRequestsPage: View {
         let closed = requests.filter { $0["state"].string != "open" }
         VStack(alignment: .leading, spacing: 18) {
             WorkspaceGroup("待处理请求（\(open.count)）") {
-                Text("Bot 在后台巡检或执行任务时发起的请求会保留在这里。你的回复会自动送回对话，让 Bot 继续执行。")
-                    .font(.callout).foregroundStyle(SidebarPalette.soft)
-                if open.isEmpty { Text("当前没有待处理请求。").foregroundStyle(SidebarPalette.soft) }
+                if open.isEmpty { WorkspaceEmpty("tray", "暂无待处理请求") }
                 cards(open)
             }
             if !closed.isEmpty {
@@ -74,7 +72,7 @@ struct BotRequestsPage: View {
 
     private func cards(_ rows: [SettingValue]) -> some View {
         ForEach(rows, id: \.personalID) { row in
-            Divider()
+            if row.personalID != rows.first?.personalID { Divider() }
             BotRecordCard(store: store, request: BotRecordRequest(value: row), receipt: $receipt)
         }
     }
@@ -99,7 +97,7 @@ private struct BotRecordCard: View {
                     .fontWeight(.medium).textSelection(.enabled)
                 Spacer(minLength: 4)
                 Text(Self.states[request.state] ?? request.state).font(.caption).fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 3).background(ChatColor.background, in: Capsule())
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(ChatColor.soft, in: Capsule())
             }
             if request.state == "open" { openCard } else { closedCard }
         }
@@ -131,13 +129,14 @@ private struct BotRecordCard: View {
             Text(store.owner ? "请在安全的设置页面配置凭据，不要在回复中粘贴明文密钥。" : "只有 Bot 所有者可以确认凭据或权限已配置。")
                 .font(.callout).foregroundStyle(SidebarPalette.soft)
         }
-        Text("发起于 \(value["createdAt"].recordTime) · 7 天内有效").font(.caption).foregroundStyle(SidebarPalette.soft)
+        let created = value["createdAt"].recordTime
+        Text(created.isEmpty ? "7 天内有效" : "发起于 \(created) · 7 天内有效").font(.caption).foregroundStyle(SidebarPalette.soft)
         HStack {
             if request.isQuestion {
-                Button("提交回复") { respond(.answer) }.buttonStyle(.borderedProminent)
+                Button("提交回复") { respond(.answer) }.buttonStyle(WorkspaceButtonStyle(primary: true))
                     .disabled(request.payload(.answer, owner: store.owner, answer: answer) == nil)
             } else if request.payload(.done, owner: store.owner) != nil {
-                Button(request.kind == "notice" ? "知道了" : "我已完成") { respond(.done) }.buttonStyle(.borderedProminent)
+                Button(request.kind == "notice" ? "知道了" : "我已完成") { respond(.done) }.buttonStyle(WorkspaceButtonStyle(primary: true))
             }
             Button("忽略") { confirmDismiss = true }
         }
@@ -147,7 +146,8 @@ private struct BotRecordCard: View {
         if let text = value["answerText"].string, !text.isEmpty {
             Text("处理记录：\(text)").foregroundStyle(SidebarPalette.soft).textSelection(.enabled)
         }
-        Text("更新于 \(value["updatedAt"].recordTime)").font(.caption).foregroundStyle(SidebarPalette.soft)
+        let updated = value["updatedAt"].recordTime
+        if !updated.isEmpty { Text("更新于 \(updated)").font(.caption).foregroundStyle(SidebarPalette.soft) }
         if request.payload(.reopen, owner: store.owner) != nil {
             Button("重新打开") { respond(.reopen) }
         }

@@ -26,7 +26,7 @@ struct WorkspaceCaption: View {
     let title: String
     var body: some View {
         Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(SidebarPalette.soft)
-            .padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -41,9 +41,9 @@ struct WorkspaceGroup<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             if !title.isEmpty { WorkspaceCaption(title: title) }
-            VStack(alignment: .leading, spacing: 12, content: content)
-                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 16))
+            VStack(alignment: .leading, spacing: 14, content: content)
+                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
                 .environment(\.inWorkspaceGroup, true)
         }
     }
@@ -64,7 +64,6 @@ struct WorkspaceField: View {
     let lines: Int
     let limit: Int
     @FocusState private var focused: Bool
-    @Environment(\.inWorkspaceGroup) private var nested
     init(_ title: String, text: Binding<String>, placeholder: String = "", lines: Int = 1, limit: Int = 0) {
         self.title = title; _text = text; self.placeholder = placeholder; self.lines = lines; self.limit = limit
     }
@@ -73,13 +72,11 @@ struct WorkspaceField: View {
         VStack(alignment: .leading, spacing: 7) {
             if !title.isEmpty { WorkspaceCaption(title: title) }
             TextField(placeholder, text: $text, axis: lines > 1 ? .vertical : .horizontal)
-                .accessibilityLabel(title).font(.system(size: 14)).textFieldStyle(.plain)
-                .lineLimit(lines > 1 ? nil : 1).lineSpacing(5).focused($focused)
-                .padding(.horizontal, 14).padding(.vertical, 12)
-                .frame(maxWidth: .infinity, minHeight: max(48, CGFloat(lines) * 22 + 24), alignment: lines > 1 ? .topLeading : .leading)
-                .background(nested ? ChatColor.background : ChatColor.soft, in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(focused ? SidebarPalette.soft : .clear))
-                .contentShape(Rectangle()).onTapGesture { focused = true }
+                .accessibilityLabel(title.isEmpty ? placeholder : title).textFieldStyle(.plain)
+                .lineLimit(lines > 1 ? nil : 1).lineSpacing(4).focused($focused)
+                .padding(.vertical, lines > 1 ? 10 : 0)
+                .frame(minHeight: lines > 1 ? CGFloat(lines) * 21 + 20 : 40, alignment: lines > 1 ? .topLeading : .leading)
+                .workspaceInput(focused: focused).onTapGesture { focused = true }
                 .onChange(of: text) { _, value in
                     if limit > 0 && value.utf16.count > limit {
                         var size = 0
@@ -104,12 +101,14 @@ struct WorkspaceToggle: View {
                 Text(title).font(.system(size: 14, weight: .medium))
                 if !detail.isEmpty { Text(detail).font(.system(size: 12)).foregroundStyle(SidebarPalette.soft) }
             }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-        }.toggleStyle(WorkspaceSwitch()).padding(nested ? 0 : 14).background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 14))
+        }.toggleStyle(WorkspaceSwitch()).padding(nested ? 0 : 16)
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(nested ? .clear : SidebarPalette.border).allowsHitTesting(false))
     }
 }
 
 private struct WorkspaceSwitch: ToggleStyle {
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 12) {
@@ -122,7 +121,7 @@ private struct WorkspaceSwitch: ToggleStyle {
                     .frame(width: 38, height: 23)
                     .animation(reduced ? nil : .easeOut(duration: 0.14), value: configuration.isOn)
             }.contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityValue(configuration.isOn ? "开" : "关")
+        }.buttonStyle(.plain).opacity(enabled ? 1 : 0.55).accessibilityValue(configuration.isOn ? "开" : "关")
     }
 }
 
@@ -132,7 +131,7 @@ struct WorkspaceSave: View {
     var body: some View {
         if dirty {
             Button("保存更改", action: action)
-                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+                .buttonStyle(WorkspaceButtonStyle(primary: true))
                 .keyboardShortcut("s").frame(maxWidth: .infinity, alignment: .trailing)
                 .preference(key: SettingsDirty.self, value: true)
         }
@@ -163,7 +162,8 @@ struct WorkspaceRows: View {
                         store.go(link.page)
                     }.id(link.id)
                 }
-            }.clipShape(RoundedRectangle(cornerRadius: 16))
+            }.clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
         }
     }
 }
@@ -192,7 +192,7 @@ struct WorkspaceRow: View {
                 Spacer(minLength: 0)
                 if !danger { Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).foregroundStyle(SidebarPalette.faint) }
             }.padding(.vertical, 12).padding(.horizontal, 16).frame(minHeight: 50)
-                .background(hovered ? SidebarPalette.hover : ChatColor.soft).contentShape(Rectangle())
+                .background(hovered ? ChatColor.soft : danger ? Color.red.opacity(0.055) : ChatColor.background).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }
     }
 }

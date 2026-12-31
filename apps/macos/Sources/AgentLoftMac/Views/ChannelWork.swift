@@ -34,7 +34,7 @@ struct ChannelBotsPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             WorkspaceGroup("成员 Bot（\(bots.count)）") {
-                if bots.isEmpty { Text("暂无成员 Bot").foregroundStyle(SidebarPalette.soft) }
+                if bots.isEmpty { WorkspaceEmpty("person.2", "暂无成员 Bot") }
                 ForEach(bots, id: \.channelWorkBotID) { bot in
                     if bot.channelWorkBotID != bots.first?.channelWorkBotID { Divider() }
                     member(bot)
@@ -76,7 +76,7 @@ struct ChannelBotsPage: View {
             }
             Spacer(minLength: 0)
             if store.owner {
-                Menu("管理") {
+                Menu {
                     if !lead {
                         Button("设为负责人") {
                             store.perform("已将「\(bot.agentName)」设为负责人") { api in
@@ -85,7 +85,10 @@ struct ChannelBotsPage: View {
                         }
                     }
                     Button("移出群组", role: .destructive) { removing = bot }
-                }.fixedSize().disabled(joining || editing != nil)
+                } label: {
+                    MessageGlyph.more.image(17).frame(width: 30, height: 30).background(ChatColor.soft, in: Circle())
+                }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).accessibilityLabel("管理" + bot.agentName)
+                    .disabled(joining || editing != nil)
             }
         }
         if store.owner {
@@ -116,10 +119,7 @@ struct ChannelBotsPage: View {
             } else if available.isEmpty {
                 Text("没有更多可添加的 Bot").foregroundStyle(SidebarPalette.soft)
             } else {
-                Picker("选择 Bot", selection: $join.id) {
-                    Text("选择要加入的 Bot…").tag("")
-                    ForEach(available, id: \.agentID) { Text($0.agentName).tag($0.agentID) }
-                }.labelsHidden()
+                WorkspaceSelect("选择 Bot", selection: $join.id, options: [("", "选择要加入的 Bot…")] + available.map { ($0.agentID, $0.agentName) }, showLabel: false)
                 WorkspaceField("职责分工", text: $join.role, placeholder: "可选：该 Bot 在本群组的分工说明", limit: 400)
                 HStack {
                     if joining { Button("取消") { join = ChannelBotJoin() } }
@@ -128,7 +128,7 @@ struct ChannelBotsPage: View {
                         store.perform("已添加到群组") { api in
                             try await api.settings(path, method: "POST", body: fields)
                         }
-                    }.disabled(join.payload(in: store.detail) == nil)
+                    }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(join.payload(in: store.detail) == nil)
                 }
             }
         }
@@ -174,7 +174,7 @@ struct ChannelTasksPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             WorkspaceGroup("群组定时任务（\(scheduled.count)）") {
-                if scheduled.isEmpty { Text("暂无定时任务").foregroundStyle(SidebarPalette.soft) }
+                if scheduled.isEmpty { WorkspaceEmpty("clock", "暂无定时任务") }
                 ForEach(scheduled, id: \.agentID) { task in
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -193,7 +193,7 @@ struct ChannelTasksPage: View {
             }
             createTask
             WorkspaceGroup("近期群组协作任务（\(tasks.count)）") {
-                if tasks.isEmpty { Text("暂无协作任务记录").foregroundStyle(SidebarPalette.soft) }
+                if tasks.isEmpty { WorkspaceEmpty("checklist", "暂无协作任务记录") }
                 ForEach(tasks.prefix(15), id: \.agentID) { task in
                     let id = task["ownerBotId"].string
                     let name = bots.first { $0.channelWorkBotID == id }?.agentName
@@ -201,7 +201,9 @@ struct ChannelTasksPage: View {
                     HStack {
                         Text(name ?? id ?? "未分配").fontWeight(.medium)
                         Spacer()
-                        Text(task["state"].string ?? "").font(.caption).foregroundStyle(SidebarPalette.soft)
+                        let state = task["state"].string ?? ""
+                        Text(["completed": "已完成", "running": "进行中", "cancelled": "已取消", "failed": "失败", "queued": "排队中"][state] ?? state)
+                            .font(.caption).foregroundStyle(SidebarPalette.soft)
                     }
                     Text(String((task["instruction"].string ?? "").prefix(120)))
                         .foregroundStyle(SidebarPalette.soft).textSelection(.enabled)
@@ -226,27 +228,19 @@ struct ChannelTasksPage: View {
         WorkspaceGroup("新建每日群组定时任务") {
             WorkspaceField("任务名称", text: $draft.title, placeholder: "可选，例如：每日代码与依赖健康巡检", limit: 60)
             WorkspaceField("执行指令", text: $draft.prompt, placeholder: "到点时在群组内执行的指令…", lines: 3, limit: 4000)
-            HStack(spacing: 4) {
-                Text("每天时间")
+            HStack {
+                WorkspaceCaption(title: "每天执行时间")
                 Spacer()
-                Picker("时", selection: $draft.hour) {
-                    ForEach(0..<24) { Text(String(format: "%02d", $0)).tag($0) }
-                }.labelsHidden().fixedSize()
-                Text(":")
-                Picker("分", selection: $draft.minute) {
-                    ForEach(0..<60) { Text(String(format: "%02d", $0)).tag($0) }
-                }.labelsHidden().fixedSize()
+                WorkspaceTime(label: "执行时间", hour: $draft.hour, minute: $draft.minute)
             }
-            Picker("执行 Bot", selection: $draft.botID) {
-                Text("默认由群组负责人执行").tag("")
-                ForEach(bots, id: \.channelWorkBotID) { Text($0.agentName).tag($0.channelWorkBotID) }
-            }
+            WorkspaceSelect("执行 Bot", selection: $draft.botID,
+                            options: [("", "默认由群组负责人执行")] + bots.map { ($0.channelWorkBotID, $0.agentName) })
             Button("创建群组定时任务") {
                 guard let fields = draft.payload(bots: bots) else { return }
                 store.perform("已创建群组定时任务") { api in
                     try await api.settings(store.path + ["tasks"], method: "POST", body: fields)
                 }
-            }.disabled(draft.payload(bots: bots) == nil)
+            }.buttonStyle(WorkspaceButtonStyle(primary: true)).disabled(draft.payload(bots: bots) == nil)
         }
     }
 }
