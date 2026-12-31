@@ -40,24 +40,8 @@ struct AgentLoftApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Agent Loft") {
-            MainShellView(fleet: fleet)
-                .frame(minWidth: 960, minHeight: 620)
-                .task {
-                    await fleet.bootstrapIfNeeded()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    LocalServerManager.stopWithDesktopSyncIfNeeded()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
-                    // Release non-active message caches when the main window closes while keeping WS & notifications alive
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        let visibleMain = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
-                        if !visibleMain {
-                            fleet.trimMemoryForBackgroundWindow()
-                        }
-                    }
-                }
+        WindowGroup("Agent Loft", id: "main-workspace") {
+            MainShellHost(fleet: fleet)
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -143,29 +127,36 @@ struct AgentLoftApp: App {
         Settings {
             SettingsView(fleet: fleet)
         }
+    }
+}
 
-        MenuBarExtra {
-            MenuBarView(fleet: fleet)
-        } label: {
-            let rings = fleet.compactUsage
-            let pending = fleet.totalPendingApprovals
-            if rings.isEmpty {
-                let description = pending > 0 ? "Agent Loft · \(pending) 待审批" : "Agent Loft"
-                Image(nsImage: AgentLoftLogoImage.menuBarTemplate(alert: pending > 0))
-                    .renderingMode(.template)
-                    .accessibilityLabel(description)
-                    .help(description)
-            } else {
-                let source = fleet.usageProfile?.name ?? ""
-                let mode = fleet.showUsedQuota ? "已用额度" : "剩余额度"
-                let description = (["Agent Loft", source, mode] + rings.map(\.help) +
-                                   (pending > 0 ? ["\(pending) 待审批"] : [])).joined(separator: "\n")
-                Image(nsImage: UsageRingImage.image(rings, alert: pending > 0))
-                    .renderingMode(.template)
-                    .accessibilityLabel(description)
-                    .help(description)
+private struct MainShellHost: View {
+    @Bindable var fleet: FleetStore
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        MainShellView(fleet: fleet)
+            .frame(minWidth: 960, minHeight: 620)
+            .task {
+                MenuBarStatusController.shared.attach(
+                    fleet: fleet,
+                    openMainWindow: { openWindow(id: "main-workspace") },
+                    openSettings: { openSettings() }
+                )
+                await fleet.bootstrapIfNeeded()
             }
-        }
-        .menuBarExtraStyle(.window)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                LocalServerManager.stopWithDesktopSyncIfNeeded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+                // Release non-active message caches when the main window closes while keeping WS & notifications alive
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    let visibleMain = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
+                    if !visibleMain {
+                        fleet.trimMemoryForBackgroundWindow()
+                    }
+                }
+            }
     }
 }

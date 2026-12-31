@@ -137,8 +137,22 @@ final class FleetStore {
     var loadedProjectDirs: Set<String> = []
     var quotasByServer: [String: [AgentQuotaDTO]] = [:]
     var metricsByServer: [String: SystemMetricsDTO] = [:]
+    var quotaUpdatedAtByServer: [String: Date] = [:]
+    var metricsUpdatedAtByServer: [String: Date] = [:]
     var showUsedQuota = UserDefaults.standard.bool(forKey: "usage.showUsedQuota") {
         didSet { UserDefaults.standard.set(showUsedQuota, forKey: "usage.showUsedQuota") }
+    }
+    var sidebarUsageOrder: [String] = UserDefaults.standard.stringArray(forKey: "usage.sidebarOrder") ?? [] {
+        didSet { UserDefaults.standard.set(sidebarUsageOrder, forKey: "usage.sidebarOrder") }
+    }
+    var menuBarUseCustomSelection: Bool = UserDefaults.standard.bool(forKey: "usage.menuBarCustomSelection") {
+        didSet { UserDefaults.standard.set(menuBarUseCustomSelection, forKey: "usage.menuBarCustomSelection") }
+    }
+    var menuBarQuotaItems: [String] = UserDefaults.standard.stringArray(forKey: "usage.menuBarQuotaItems") ?? [] {
+        didSet { UserDefaults.standard.set(menuBarQuotaItems, forKey: "usage.menuBarQuotaItems") }
+    }
+    var menuBarMetricItems: [String] = UserDefaults.standard.stringArray(forKey: "usage.menuBarMetricItems") ?? [] {
+        didSet { UserDefaults.standard.set(menuBarMetricItems, forKey: "usage.menuBarMetricItems") }
     }
     private var metricsInFlight: [String: UInt64] = [:]
     private var quotaInFlight: [String: UInt64] = [:]
@@ -577,7 +591,11 @@ final class FleetStore {
             self.database = db
             let loadedProfiles = try await db.listServerProfiles()
             self.profiles = await sanitizeLegacyProfiles(loadedProfiles, in: db)
-            self.conversations = try await db.listConversations()
+            self.conversations = try await db.listConversations().map { conv in
+                var cleared = conv
+                cleared.busy = false
+                return cleared
+            }
             await reloadOutbox()
         } catch {
             self.database = try? LoftDatabase(path: ":memory:")
@@ -919,6 +937,8 @@ final class FleetStore {
         resultReadsByServer.removeValue(forKey: profile.id)
         currentUserByServer.removeValue(forKey: profile.id)
         clearUsage(for: profile.id)
+        menuBarQuotaItems.removeAll { $0.hasPrefix("\(profile.id):") }
+        menuBarMetricItems.removeAll { $0.hasPrefix("\(profile.id):") }
         sidebarRemoteByServer.removeValue(forKey: profile.id)
         sidebarNavByServer.removeValue(forKey: profile.id)
         if selectedServerFilterId == profile.id { selectedServerFilterId = nil }
@@ -1147,6 +1167,8 @@ final class FleetStore {
 
         statuses[profile.id] = .probing
         clearUsage(for: profile.id)
+        menuBarQuotaItems.removeAll { $0.hasPrefix("\(profile.id):") }
+        menuBarMetricItems.removeAll { $0.hasPrefix("\(profile.id):") }
         let runtimeProfile = profile.withRuntimeScopedGateway()
         let cfSecret = loadBoundCFSecret(for: runtimeProfile)
         let session = sessionFor(profile: runtimeProfile)
@@ -1916,6 +1938,8 @@ final class FleetStore {
     private func clearUsage(for id: String) {
         metricsByServer.removeValue(forKey: id)
         quotasByServer.removeValue(forKey: id)
+        quotaUpdatedAtByServer.removeValue(forKey: id)
+        metricsUpdatedAtByServer.removeValue(forKey: id)
         metricsUnavailable.remove(id)
     }
 
@@ -1935,6 +1959,7 @@ final class FleetStore {
             let sample = try await api.fetchSystemMetrics()
             guard stillConnected() else { return }
             metricsByServer[id] = sample
+            metricsUpdatedAtByServer[id] = Date()
         } catch {
             guard stillConnected(), !Task.isCancelled else { return }
             metricsByServer.removeValue(forKey: id)
@@ -1950,7 +1975,18 @@ final class FleetStore {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
                 guard let self else { return }
-                if let id = self.usageProfile?.id { await self.refreshMetrics(for: id) }
+                var targetIds = Set<String>()
+                if let id = self.usageProfile?.id { targetIds.insert(id) }
+                if self.menuBarUseCustomSelection {
+                    for key in self.menuBarMetricItems {
+                        if let serverId = key.split(separator: ":", maxSplits: 1).first {
+                            targetIds.insert(String(serverId))
+                        }
+                    }
+                }
+                for id in targetIds where self.canMonitor(id) {
+                    await self.refreshMetrics(for: id)
+                }
             }
         }
     }
@@ -1966,6 +2002,7 @@ final class FleetStore {
         if let resp = try? await api.fetchQuotas(), apiClients[profileId] === api,
            connectionGenerations[profileId] == generation, user == currentUserByServer[profileId]?.id {
             quotasByServer[profileId] = resp.quotas
+            quotaUpdatedAtByServer[profileId] = Date()
         }
     }
 
@@ -2506,6 +2543,7 @@ final class FleetStore {
                 case .streamDelta(let convKey, let delta):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: true)
                     let partial = (self.directStreamPartialByConv[fullId] ?? "") + delta
                     self.directStreamPartialByConv[fullId] = partial
                     let committed = self.directStreamCommittedByConv[fullId] ?? ""
@@ -2515,6 +2553,7 @@ final class FleetStore {
                 case .streamText(let convKey, let text):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: true)
                     let prev = self.directStreamCommittedByConv[fullId] ?? ""
                     let nextCommitted = prev.isEmpty ? text : (prev + "\n\n" + text)
                     self.directStreamCommittedByConv[fullId] = nextCommitted
@@ -2523,6 +2562,7 @@ final class FleetStore {
 
                 case .streamStep(let convKey, _, let text):
                     let fullId = "\(profileId)::\(convKey)"
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: true)
                     var list = self.messagesByConv[fullId] ?? []
                     if let lastIdx = list.indices.last, list[lastIdx].isStreaming {
                         list[lastIdx].steps.append(text)
@@ -2543,9 +2583,17 @@ final class FleetStore {
                 case .streamStatus(let convKey, let text):
                     self.liveStatusByConv["\(profileId)::\(convKey)"] = text
 
+                case .streamState(let convKey, let busy):
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: busy)
+                    if !busy {
+                        let fullId = "\(profileId)::\(convKey)"
+                        self.liveStatusByConv[fullId] = nil
+                    }
+
                 case .streamResult(let convKey, let text, let footer):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = nil
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: false)
                     self.directStreamCommittedByConv.removeValue(forKey: fullId)
                     self.directStreamPartialByConv.removeValue(forKey: fullId)
                     await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey, clearStreaming: true)
@@ -2564,6 +2612,7 @@ final class FleetStore {
                 case .streamError(let convKey, let message):
                     let fullId = "\(profileId)::\(convKey)"
                     self.liveStatusByConv[fullId] = "错误：\(message)"
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: false)
                     self.directStreamCommittedByConv.removeValue(forKey: fullId)
                     self.directStreamPartialByConv.removeValue(forKey: fullId)
                     if var list = self.messagesByConv[fullId],
@@ -2580,7 +2629,6 @@ final class FleetStore {
                     let fullId = "\(profileId)::\(convKey)"
                     if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
                         if let title { self.conversations[idx].title = title }
-                        if let busy { self.conversations[idx].busy = busy }
                         if let agent { self.conversations[idx].agent = agent }
                         if let model { self.conversations[idx].model = model }
                         if let effort { self.conversations[idx].effort = effort }
@@ -2588,6 +2636,9 @@ final class FleetStore {
                         if let permissionMax { self.conversations[idx].permissionMax = permissionMax }
                         if let plan { self.conversations[idx].plan = plan }
                         if let context { self.conversations[idx].context = context }
+                    }
+                    if let busy {
+                        self.setConversationBusy(profileId: profileId, convKey: convKey, busy: busy)
                     }
                     if var meta = self.convMetadataById[fullId] {
                         if let permission { meta.permission = permission }
@@ -2616,9 +2667,7 @@ final class FleetStore {
                     if seq > (self.lastHubSeqByConv[fullId] ?? 0) {
                         self.lastHubSeqByConv[fullId] = seq
                     }
-                    if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
-                        self.conversations[idx].busy = busy
-                    }
+                    self.setConversationBusy(profileId: profileId, convKey: convKey, busy: busy)
                     self.mergePendingInteractions(profileId: profileId, convKey: convKey, incoming: pending)
                     if reset {
                         self.directStreamCommittedByConv.removeValue(forKey: fullId)
@@ -2665,6 +2714,7 @@ final class FleetStore {
                         list.sort { $0.seq < $1.seq }
                     }
                     self.channelMessagesById[bucket] = list
+                    self.syncChannelBusy(profileId: profileId, channelId: channelId)
 
                 case .channelDelta(let channelId, let messageId, let botId, let delta, let frameTopicId):
                     // Strict topic binding: NEVER guess current topic for unmapped messages! (fixes P1-05)
@@ -2707,6 +2757,7 @@ final class FleetStore {
                         ))
                     }
                     self.channelMessagesById[bucket] = list
+                    self.syncChannelBusy(profileId: profileId, channelId: channelId)
 
                 case .channelStep(let channelId, let messageId, let botId, let kind, let text, let frameTopicId):
                     let msgKey = "\(profileId)::\(channelId)::\(messageId)"
@@ -2751,6 +2802,7 @@ final class FleetStore {
 
                 case .channelSchedule(let channelId, let items):
                     self.channelScheduleById["\(profileId)::ch::\(channelId)"] = items
+                    self.syncChannelBusy(profileId: profileId, channelId: channelId)
 
                 case .channelsChanged, .botsChanged:
                     await self.refreshBootstrap(for: profileId)
@@ -2782,6 +2834,74 @@ final class FleetStore {
                 }
             }
         }
+    }
+
+    func setConversationBusy(profileId: String, convKey: String, busy: Bool) {
+        let fullId = "\(profileId)::\(convKey)"
+        if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
+            self.conversations[idx].busy = busy
+        }
+        if var bots = self.botsByServer[profileId] {
+            var changed = false
+            for i in bots.indices {
+                var matched = false
+                if var threads = bots[i].threads {
+                    for j in threads.indices where threads[j].key == convKey {
+                        threads[j].busy = busy
+                        matched = true
+                    }
+                    if matched {
+                        bots[i].threads = threads
+                    }
+                }
+                if matched || bots[i].allConvKeys.contains(convKey) {
+                    let anyThreadBusy = bots[i].threads?.contains(where: { $0.busy == true }) == true
+                    let anyConvBusy = bots[i].allConvKeys.contains { key in
+                        self.conversations.first(where: { $0.serverProfileId == profileId && $0.key == key })?.busy == true
+                    }
+                    bots[i].busy = busy ? true : (anyThreadBusy || anyConvBusy)
+                    changed = true
+                }
+            }
+            if changed {
+                self.botsByServer[profileId] = bots
+            }
+        }
+    }
+
+    func syncChannelBusy(profileId: String, channelId: String) {
+        guard var channels = self.channelsByServer[profileId],
+              let idx = channels.firstIndex(where: { $0.id == channelId }) else {
+            return
+        }
+        let schedule = self.channelScheduleById["\(profileId)::ch::\(channelId)"] ?? []
+        let activeStates: Set<String> = ["running", "streaming", "queued", "waiting"]
+        var busyBotIds = Set(schedule.compactMap { item -> String? in
+            guard let state = item.state, activeStates.contains(state), let bid = item.botId, !bid.isEmpty else { return nil }
+            return bid
+        })
+        let prefix = "\(profileId)::ch::\(channelId)::"
+        var anyStreamingMsg = false
+        for (bucket, msgs) in self.channelMessagesById where bucket.hasPrefix(prefix) {
+            for m in msgs where m.status == "streaming" || m.status == "waiting" || m.isStreaming == true {
+                anyStreamingMsg = true
+                if m.authorKind == "bot", !m.authorId.isEmpty {
+                    busyBotIds.insert(m.authorId)
+                }
+            }
+        }
+        let anyActiveSchedule = schedule.contains { item in
+            guard let state = item.state else { return false }
+            return activeStates.contains(state)
+        }
+        channels[idx].busy = anyActiveSchedule || anyStreamingMsg || !busyBotIds.isEmpty
+        if var bots = channels[idx].bots {
+            for j in bots.indices {
+                bots[j].busy = busyBotIds.contains(bots[j].botId)
+            }
+            channels[idx].bots = bots
+        }
+        self.channelsByServer[profileId] = channels
     }
 
     private func upsertDirectStreamingText(fullId: String, convKey: String, text: String) {
@@ -2938,6 +3058,7 @@ final class FleetStore {
                 current.sort { $0.seq < $1.seq }
                 channelMessagesById[bucket] = current
                 channelHasMoreById[bucket] = page.hasMore
+                syncChannelBusy(profileId: serverProfileId, channelId: channelId)
                 return
             }
         }
@@ -2980,6 +3101,7 @@ final class FleetStore {
                 break
             }
         }
+        syncChannelBusy(profileId: serverProfileId, channelId: channelId)
     }
 
     // Coalesce overlapping sends and reconnects without uploading a local file twice.

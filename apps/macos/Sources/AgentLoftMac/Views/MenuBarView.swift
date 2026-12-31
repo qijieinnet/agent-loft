@@ -4,87 +4,134 @@ import SwiftUI
 
 struct MenuBarView: View {
     @Bindable var fleet: FleetStore
+    var onOpenServer: ((String?) -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
+    var onPreferredHeightChange: (() -> Void)? = nil
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+    @ViewState private var refreshing: Bool = false
     private var awake: AwakeManager { AwakeManager.shared }
 
+    private var latestUpdateDate: Date? {
+        let dates = Array(fleet.quotaUpdatedAtByServer.values) + Array(fleet.metricsUpdatedAtByServer.values)
+        return dates.max()
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                HStack(spacing: 6) {
-                    AgentLoftBrandMark(size: 16)
-                    Text("Agent Loft")
-                        .font(.headline)
+        let duplicates = UsageRing.duplicateQuotaMap(profiles: fleet.profiles, quotasByServer: fleet.quotasByServer)
+        VStack(alignment: .leading, spacing: 0) {
+            // Header (matches Electron `popover.js` `.head`)
+            HStack(spacing: 6) {
+                AgentLoftBrandMark(size: 16)
+                Text("Agent Loft")
+                    .font(.system(size: 13.5, weight: .semibold))
+                if let updated = latestUpdateDate {
+                    Text(UsageFormatting.relativeUpdateLabel(updated))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     awake.toggle()
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: awake.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
                             .font(.caption2)
-                        Text(awake.isEnabled ? "防休眠" : "休眠默认")
+                        Text(awake.isEnabled ? "防休眠" : "休眠")
                             .font(.caption2)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(awake.isEnabled ? Color.green.opacity(0.2) : Color.secondary.opacity(0.12)))
+                    .background(Capsule().fill(awake.isEnabled ? Color.green.opacity(0.18) : Color.secondary.opacity(0.12)))
                     .foregroundStyle(awake.isEnabled ? .green : .secondary)
                 }
                 .buttonStyle(.plain)
                 .help("开启后阻止 macOS 空闲休眠，保障后台长任务持续运行")
-                if fleet.totalPendingApprovals > 0 {
-                    Text("\(fleet.totalPendingApprovals) 待审批")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.orange.opacity(0.2)))
-                        .foregroundStyle(.orange)
-                }
-                Text("\(fleet.connectedCount)/\(fleet.profiles.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
 
-            Divider()
-
-            UsagePanel {
-                VStack(spacing: 14) {
-                    ForEach(fleet.profiles) { profile in
-                        serverSection(profile)
-                    }
-                }
-            }
-
-            Divider()
-
-            HStack {
-                Button("打开主窗口") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NotificationManager.shared.clearAllDelivered()
-                    if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
-                        win.makeKeyAndOrderFront(nil)
-                    } else {
-                        openWindow(id: "Agent Loft")
-                    }
-                }
-                Spacer()
-                Button("刷新") {
+                Button {
                     Task {
+                        refreshing = true
                         for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected != true {
                             await fleet.connectServer(profile)
                         }
                         await refreshUsage(force: true)
+                        refreshing = false
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12))
+                        .rotationEffect(.degrees(refreshing ? 360 : 0))
+                        .animation(refreshing ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default, value: refreshing)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("刷新额度和设备资源")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            Divider()
+
+            // Flush-edge scroll area: padding lives INSIDE the ScrollView so the overlay scrollbar hugs the popover edge.
+            UsagePanel(maxHeight: 430) {
+                VStack(spacing: 8) {
+                    if fleet.profiles.isEmpty {
+                        Text("尚未连接服务器")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                    } else {
+                        ForEach(fleet.profiles) { profile in
+                            serverCard(profile, duplicates: duplicates)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button("打开主窗口") {
+                    if let onOpenServer {
+                        onOpenServer(nil)
+                    } else {
+                        NSApp.activate(ignoringOtherApps: true)
+                        NotificationManager.shared.clearAllDelivered()
+                        if let win = NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
+                            win.makeKeyAndOrderFront(nil)
+                        } else {
+                            openWindow(id: "main-workspace")
+                        }
+                    }
+                }
+                Spacer()
+                Button("设置…") {
+                    if let onOpenSettings {
+                        onOpenSettings()
+                    } else {
+                        NSApp.activate(ignoringOtherApps: true)
+                        openSettings()
                     }
                 }
                 Button("退出") {
                     NSApp.terminate(nil)
                 }
             }
+            .font(.system(size: 12))
             .buttonStyle(.borderless)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        .padding(12)
-        .frame(width: 326)
+        .frame(width: 344)
         .task { await refreshUsage() }
+        .onChange(of: fleet.profiles.count) { _, _ in onPreferredHeightChange?() }
+        .onChange(of: fleet.quotasByServer.count) { _, _ in onPreferredHeightChange?() }
+        .onChange(of: fleet.metricsByServer.count) { _, _ in onPreferredHeightChange?() }
     }
 
     private func refreshUsage(force: Bool = false) async {
@@ -96,25 +143,119 @@ struct MenuBarView: View {
                 }
             }
         }
+        onPreferredHeightChange?()
     }
 
-    private func serverSection(_ profile: ServerProfile) -> some View {
+    private func serverCard(_ profile: ServerProfile, duplicates: [String: String]) -> some View {
         let connected = fleet.statuses[profile.id]?.isConnected == true
+        let quotas = fleet.quotasByServer[profile.id] ?? []
+        let pending = (fleet.pendingInteractionsByServer[profile.id] ?? []).filter { $0.settled == nil }
+        let busyCount = fleet.conversations.filter { $0.serverProfileId == profile.id && $0.busy }.count
+            + (fleet.channelsByServer[profile.id] ?? []).filter { $0.busy == true }.count
+
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle().fill(connected ? Color.green : Color.orange).frame(width: 7, height: 7)
-                Text("\(profile.icon) \(profile.name)").font(.callout.weight(.medium)).lineLimit(1)
-                if fleet.profiles.count > 1 && profile.id == fleet.usageProfile?.id {
-                    Image(systemName: "menubar.rectangle").font(.caption).help("菜单栏和侧边栏显示此服务器")
+            Button {
+                if let onOpenServer {
+                    onOpenServer(profile.id)
+                } else {
+                    fleet.selectedServerFilterId = profile.id
+                    NSApp.activate(ignoringOtherApps: true)
+                    if let win = NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
+                        win.makeKeyAndOrderFront(nil)
+                    } else {
+                        openWindow(id: "main-workspace")
+                    }
                 }
-                Spacer()
-                Text(statusLabel(fleet.statuses[profile.id]))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } label: {
+                HStack(spacing: 6) {
+                    Circle().fill(connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Text("\(profile.icon) \(profile.name)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if busyCount > 0 {
+                        Text("\(busyCount) 运行中")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                    }
+                    if !connected {
+                        Text(statusLabel(fleet.statuses[profile.id]))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+
             if connected {
-                UsageDetailRows(fleet: fleet, profile: profile)
+                if quotas.isEmpty {
+                    Text(fleet.quotaUpdatedAtByServer[profile.id] != nil ? "没有可显示的额度" : "正在读取额度…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(quotas) { quota in
+                            if let firstServer = duplicates["\(profile.id):\(quota.agent)"] {
+                                HStack(spacing: 6) {
+                                    EngineBrandIcon(agent: quota.agent, size: 14)
+                                    Text("\(quota.label)：和「\(firstServer)」是同一个账号")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                QuotaAgentProgressSection(quota: quota, showUsed: fleet.showUsedQuota)
+                            }
+                        }
+                    }
+                }
+
+                // Compact per-server resource footer at the bottom of the server card (matches Electron `metricsBlock`)
+                if fleet.canMonitor(profile.id), let metrics = fleet.metricsByServer[profile.id] {
+                    ServerCompactMetricsFooter(metrics: metrics)
+                }
+
+                if !pending.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(pending.prefix(3)) { ix in
+                            Button {
+                                if let onOpenServer { onOpenServer(profile.id) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                    Text(ix.spec.title)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if pending.count > 3 {
+                            Text("还有 \(pending.count - 3) 项待处理…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
         }
+        .padding(10)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+        )
     }
 
     private func statusLabel(_ status: ServerConnectionStatus?) -> String {
@@ -466,15 +607,130 @@ private struct ResourcesAndCacheTab: View {
     @ViewState private var metrics: AppResourceMetrics? = nil
     @ViewState private var actionMessage: String = ""
 
+    private var quotaScopes: [(id: String, label: String, quotasList: [[AgentQuotaDTO]])] {
+        var rows: [(String, String, [[AgentQuotaDTO]])] = [
+            ("*", "全部（最高）", fleet.profiles.compactMap { fleet.quotasByServer[$0.id] })
+        ]
+        for profile in fleet.profiles {
+            rows.append((profile.id, "\(profile.icon) \(profile.name)", [fleet.quotasByServer[profile.id] ?? []]))
+        }
+        return rows
+    }
+
+    private let metricDefinitions: [(id: String, label: String)] = [
+        ("cpu", "CPU"),
+        ("mem", "内存"),
+        ("disk", "磁盘")
+    ]
+
     var body: some View {
         Form {
-            Section("菜单栏与侧边栏额度") {
+            Section("菜单栏与侧边栏显示") {
                 LabeledContent("额度显示方式") {
                     UsageModePicker(fleet: fleet)
                 }
-                Text("控制菜单栏和侧边栏左下角额度圆环显示剩余或已用百分比；CPU / 内存 / 磁盘圆环始终显示当前占用率。")
+
+                LabeledContent("顶部菜单栏图标") {
+                    HStack(spacing: 8) {
+                        Picker("", selection: Binding(
+                            get: { fleet.menuBarUseCustomSelection },
+                            set: { custom in
+                                if custom {
+                                    if !fleet.menuBarUseCustomSelection {
+                                        fleet.menuBarUseCustomSelection = true
+                                    }
+                                } else {
+                                    fleet.resetMenuBarSelectionToAuto()
+                                }
+                            }
+                        )) {
+                            Text("跟随当前服").tag(false)
+                            Text("自定义多服").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(width: 176)
+
+                        Text("\(fleet.menuBarRingItems.count) 个图标")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("每个图标独立显示在顶部菜单栏，按住 ⌘ 可自由拖动排序并自动记住位置；悬停即可查看详情浮窗。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("菜单栏订阅额度") {
+                ForEach(quotaScopes, id: \.id) { scope in
+                    let choices = UsageRing.quotaChoices(from: scope.quotasList)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(scope.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        FlowChipsLayout(spacing: 6) {
+                            ForEach(choices) { choice in
+                                let fullKey = "\(scope.id):\(choice.key)"
+                                let selected = fleet.menuBarUseCustomSelection && fleet.menuBarQuotaItems.contains(fullKey)
+                                Toggle(isOn: Binding(
+                                    get: { selected },
+                                    set: { _ in fleet.toggleMenuBarQuotaItem(fullKey) }
+                                )) {
+                                    HStack(spacing: 4) {
+                                        EngineBrandIcon(agent: choice.agent, size: 12)
+                                        Text(choice.label).font(.caption)
+                                    }
+                                }
+                                .toggleStyle(.button)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Section("菜单栏服务器资源") {
+                if fleet.profiles.isEmpty {
+                    Text("连接服务器后可勾选 CPU / 内存 / 磁盘图标")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(fleet.profiles) { profile in
+                        let connected = fleet.statuses[profile.id]?.isConnected == true
+                        let canMon = fleet.canMonitor(profile.id)
+                        let reason: String? = !connected ? "离线" : (canMon ? nil : "需管理员")
+                        HStack(spacing: 8) {
+                            Text("\(profile.icon) \(profile.name)")
+                                .font(.callout)
+                                .lineLimit(1)
+                            if let reason {
+                                Text(reason)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                            }
+                            Spacer()
+                            HStack(spacing: 6) {
+                                ForEach(metricDefinitions, id: \.id) { m in
+                                    let fullKey = "\(profile.id):\(m.id)"
+                                    let selected = fleet.menuBarUseCustomSelection && fleet.menuBarMetricItems.contains(fullKey)
+                                    Toggle(m.label, isOn: Binding(
+                                        get: { selected },
+                                        set: { _ in fleet.toggleMenuBarMetricItem(fullKey) }
+                                    ))
+                                    .toggleStyle(.button)
+                                    .controlSize(.small)
+                                    .disabled(reason != nil && !selected)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Section("实时进程资源（Apple Silicon arm64 · 零浏览器内核）") {
@@ -618,6 +874,45 @@ private struct AboutAndUpdatesTab: View {
             }
         } catch {
             updateStatus = "检查失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct FlowChipsLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 480
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: maxWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
         }
     }
 }

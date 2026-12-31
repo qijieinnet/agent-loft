@@ -25,6 +25,57 @@ struct UsageRing: Identifiable, Equatable, Sendable {
             .joined(separator: "\n")
     }
 
+    static func windowSlot(_ w: QuotaWindowDTO) -> String? {
+        for raw in [w.windowID, w.short] {
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            let lower = text.lowercased()
+            if lower == "5h" || lower.hasSuffix("-5h") || lower.hasSuffix("_5h") || lower.hasSuffix(" 5h") {
+                return "5h"
+            }
+            if lower == "7d" || lower == "weekly"
+                || lower.hasSuffix("-7d") || lower.hasSuffix("_7d") || lower.hasSuffix(" 7d")
+                || lower.hasSuffix("-weekly") || lower.hasSuffix("_weekly") || lower.hasSuffix(" weekly") {
+                return "7d"
+            }
+        }
+        return nil
+    }
+
+    static func agyGroup(_ w: QuotaWindowDTO) -> String {
+        let id = (w.windowID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let short = (w.short ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if id == "gemini" || id.hasPrefix("gemini-") || id.hasPrefix("gemini_") || short == "g" || short.hasPrefix("g ") {
+            return "gemini"
+        }
+        if id == "3p" || id.hasPrefix("3p-") || id.hasPrefix("3p_") || short == "3p" || short.hasPrefix("3p ") {
+            return "3p"
+        }
+        return "other"
+    }
+
+    static func resetDescription(for w: QuotaWindowDTO) -> String? {
+        if let text = w.resetText, !text.isEmpty { return text }
+        guard let ts = w.resetsAt else { return nil }
+        let target = Date(timeIntervalSince1970: Double(ts) / 1000)
+        if target <= Date() { return "即将重置" }
+        let cal = Calendar.current
+        let timeFmt = DateFormatter()
+        timeFmt.locale = Locale(identifier: "zh_CN")
+        timeFmt.dateFormat = "HH:mm"
+        let hm = timeFmt.string(from: target)
+        if cal.isDateInToday(target) {
+            return "\(hm) 重置"
+        }
+        if cal.isDateInTomorrow(target) {
+            return "明天 \(hm) 重置"
+        }
+        let dateFmt = DateFormatter()
+        dateFmt.locale = Locale(identifier: "zh_CN")
+        dateFmt.dateFormat = cal.component(.year, from: target) == cal.component(.year, from: Date())
+            ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm"
+        return "\(dateFmt.string(from: target)) 重置"
+    }
+
     static func quotaRings(_ quotas: [AgentQuotaDTO], used: Bool) -> [Self] {
         var result: [Self] = []
         for quota in quotas {
@@ -33,12 +84,11 @@ struct UsageRing: Identifiable, Equatable, Sendable {
             }
             func reading(_ w: QuotaWindowDTO) -> Reading {
                 let percent = Int(w.displayPercentUsed.rounded())
-                let reset = w.resetText ?? w.resetsAt.map {
-                    Date(timeIntervalSince1970: Double($0) / 1000)
-                        .formatted(.dateTime.month().day().hour().minute()) + " 重置"
-                }
-                return Reading(label: w.label ?? w.short ?? w.name ?? "额度",
-                               percent: used ? percent : 100 - percent, detail: reset)
+                return Reading(
+                    label: w.label ?? w.short ?? w.name ?? "额度",
+                    percent: used ? percent : 100 - percent,
+                    detail: resetDescription(for: w)
+                )
             }
             // Scoped weekly limits (e.g. Opus) must not replace the primary 7d arc.
             func slot(_ w: QuotaWindowDTO) -> String {
@@ -88,6 +138,94 @@ struct UsageRing: Identifiable, Equatable, Sendable {
         let quotas = rings.filter { !$0.isMetric && seen.insert($0.mark).inserted }
         return Array(quotas.prefix(4)) + rings.filter(\.isMetric)
     }
+
+    /// Applies user's persisted drag order while keeping any newly added items appended at the end.
+    static func ordered(_ rings: [Self], savedOrder: [String]) -> [Self] {
+        guard !savedOrder.isEmpty else { return rings }
+        let byId = Dictionary(uniqueKeysWithValues: rings.map { ($0.id, $0) })
+        var seen = Set<String>()
+        var out: [Self] = []
+        for id in savedOrder {
+            if let ring = byId[id], seen.insert(id).inserted {
+                out.append(ring)
+            }
+        }
+        for ring in rings where seen.insert(ring.id).inserted {
+            out.append(ring)
+        }
+        return out
+    }
+
+    /// Matches Electron `quotaChoices`: provides canonical Claude/Codex 5h & 7d options plus all discovered windows.
+    struct QuotaChoice: Identifiable, Equatable, Sendable {
+        let key: String // "<agent>:<windowId>"
+        let agent: String
+        let windowId: String
+        let label: String
+        var id: String { key }
+    }
+
+    static func quotaChoices(from quotasList: [[AgentQuotaDTO]]) -> [QuotaChoice] {
+        var seen = Set<String>()
+        var result: [QuotaChoice] = []
+        func add(agent: String, name: String, windowId: String, label: String) {
+            let trimmed = windowId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? trimmed
+            let key = "\(agent):\(encoded)"
+            guard seen.insert(key).inserted else { return }
+            result.append(QuotaChoice(key: key, agent: agent, windowId: trimmed, label: "\(name) · \(label)"))
+        }
+        add(agent: "claude", name: "Claude", windowId: "5h", label: "5 小时")
+        add(agent: "claude", name: "Claude", windowId: "7d", label: "每周")
+        add(agent: "codex", name: "Codex", windowId: "5h", label: "5 小时")
+        add(agent: "codex", name: "Codex", windowId: "7d", label: "每周")
+        for quotas in quotasList {
+            for q in quotas {
+                for w in q.windows ?? [] {
+                    let wid = w.windowID ?? w.short ?? ""
+                    let wLabel = w.label ?? w.short ?? w.name ?? wid
+                    add(agent: q.agent, name: q.label, windowId: wid, label: wLabel)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Matches Electron `duplicateQuotas`: maps `"<serverId>:<agent>"` -> first server's name when identical account/quota appears on multiple hosts.
+    static func duplicateQuotaMap(profiles: [ServerProfile], quotasByServer: [String: [AgentQuotaDTO]]) -> [String: String] {
+        var seen: [String: String] = [:]
+        var dup: [String: String] = [:]
+        for profile in profiles {
+            for q in quotasByServer[profile.id] ?? [] {
+                let winSig = (q.windows ?? []).map { w in
+                    "\(w.short ?? w.windowID ?? ""):\(Int(w.displayPercentUsed.rounded())):\((w.resetsAt ?? 0) / 60_000)"
+                }.joined(separator: "|")
+                let sig = "\(q.agent)::\(q.plan ?? "")::\(winSig)"
+                if let firstServer = seen[sig] {
+                    dup["\(profile.id):\(q.agent)"] = firstServer
+                } else {
+                    seen[sig] = profile.name
+                }
+            }
+        }
+        return dup
+    }
+}
+
+/// Represents one independent status-bar ring item in the macOS top menu bar (`NSStatusItem`).
+struct MenuBarRingItem: Identifiable, Equatable, Sendable {
+    /// Globally stable identifier used for `NSStatusItem.autosaveName` so macOS remembers `⌘`-dragged position.
+    let id: String
+    let serverId: String?
+    let serverName: String?
+    let ring: UsageRing
+
+    var signature: String {
+        let p1 = ring.first.percent
+        let p2 = ring.second?.percent ?? -1
+        return "\(ring.mark):\(p1):\(p2)"
+    }
 }
 
 extension FleetStore {
@@ -103,5 +241,236 @@ extension FleetStore {
     var compactUsage: [UsageRing] {
         guard let profile = usageProfile else { return [] }
         return UsageRing.compact(usageRings(for: profile.id))
+    }
+
+    /// Sidebar bottom-left rings ordered according to the user's persisted drag arrangement (no divider, mixed freely).
+    var orderedSidebarUsage: [UsageRing] {
+        UsageRing.ordered(compactUsage, savedOrder: sidebarUsageOrder)
+    }
+
+    func moveSidebarUsageRing(from fromId: String, to targetId: String, after: Bool) {
+        guard fromId != targetId else { return }
+        let visible = orderedSidebarUsage.map(\.id)
+        var full: [String] = []
+        var seen = Set<String>()
+        for id in sidebarUsageOrder + visible where seen.insert(id).inserted {
+            full.append(id)
+        }
+        guard let fromIdx = full.firstIndex(of: fromId) else { return }
+        full.remove(at: fromIdx)
+        if let targetIdx = full.firstIndex(of: targetId) {
+            full.insert(fromId, at: after ? targetIdx + 1 : targetIdx)
+        } else {
+            full.append(fromId)
+        }
+        sidebarUsageOrder = full
+    }
+
+    /// Builds the independent status-bar items for the macOS menu bar.
+    /// - When `menuBarUseCustomSelection` is `false`, mirrors the active server's compact rings.
+    /// - When `menuBarUseCustomSelection` is `true`, builds exact per-server / global-highest items from `menuBarQuotaItems` & `menuBarMetricItems`.
+    var menuBarRingItems: [MenuBarRingItem] {
+        guard networkSnapshot.isSatisfied else { return [] }
+        if !menuBarUseCustomSelection {
+            guard let profile = usageProfile else { return [] }
+            return orderedSidebarUsage.map { ring in
+                MenuBarRingItem(
+                    id: "auto:\(ring.id)",
+                    serverId: profile.id,
+                    serverName: profile.name,
+                    ring: ring
+                )
+            }
+        }
+
+        var result: [MenuBarRingItem] = []
+
+        // 1. Selected subscription quota items (grouped by scope + agent + agy group, pairing 5h + 7d into dual arcs)
+        struct QuotaCandidate {
+            let scope: String
+            let serverName: String?
+            let agent: String
+            let label: String
+            let window: QuotaWindowDTO
+            let usedPercent: Double
+        }
+
+        let selectedQuotaSet = Set(menuBarQuotaItems)
+        var bestByKey: [String: QuotaCandidate] = [:]
+        for profile in profiles where statuses[profile.id]?.isConnected == true {
+            for q in quotasByServer[profile.id] ?? [] {
+                for w in q.windows ?? [] {
+                    guard [w.percent, w.usedPercent, w.remainingPercent].contains(where: { $0?.isFinite == true }) else { continue }
+                    let rawId = (w.windowID ?? w.short ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !rawId.isEmpty else { continue }
+                    let encoded = rawId.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? rawId
+                    let suffix = "\(q.agent):\(encoded)"
+                    let used = w.displayPercentUsed
+                    for scope in ["*", profile.id] {
+                        let key = "\(scope):\(suffix)"
+                        guard selectedQuotaSet.contains(key) else { continue }
+                        if let existing = bestByKey[key], existing.usedPercent >= used { continue }
+                        bestByKey[key] = QuotaCandidate(
+                            scope: scope,
+                            serverName: scope == "*" ? "全部服务器" : profile.name,
+                            agent: q.agent,
+                            label: q.label,
+                            window: w,
+                            usedPercent: used
+                        )
+                    }
+                }
+            }
+        }
+
+        struct GroupedQuota {
+            let key: String
+            let scope: String
+            let serverName: String?
+            let agent: String
+            let title: String
+            var top: UsageRing.Reading?
+            var bottom: UsageRing.Reading?
+            var single: UsageRing.Reading?
+        }
+
+        var groupedOrder: [String] = []
+        var groupedMap: [String: GroupedQuota] = [:]
+        for key in menuBarQuotaItems {
+            guard let cand = bestByKey[key] else { continue }
+            let slot = UsageRing.windowSlot(cand.window)
+            let group: String
+            if cand.agent == "agy" {
+                group = UsageRing.agyGroup(cand.window)
+            } else if slot != nil {
+                group = "main"
+            } else {
+                group = cand.window.windowID ?? cand.window.short ?? "other"
+            }
+            let groupKey = "quota:\(cand.scope):\(cand.agent):\(group)"
+            let usedInt = Int(cand.usedPercent.rounded())
+            let reading = UsageRing.Reading(
+                label: cand.window.label ?? cand.window.short ?? cand.window.name ?? "额度",
+                percent: showUsedQuota ? usedInt : 100 - usedInt,
+                detail: UsageRing.resetDescription(for: cand.window)
+            )
+            var entry = groupedMap[groupKey] ?? GroupedQuota(
+                key: groupKey,
+                scope: cand.scope,
+                serverName: cand.serverName,
+                agent: cand.agent,
+                title: cand.label
+            )
+            if groupedMap[groupKey] == nil {
+                groupedOrder.append(groupKey)
+            }
+            if slot == "5h" {
+                entry.top = reading
+            } else if slot == "7d" {
+                entry.bottom = reading
+            } else {
+                entry.single = reading
+            }
+            groupedMap[groupKey] = entry
+        }
+
+        for gKey in groupedOrder {
+            guard let g = groupedMap[gKey] else { continue }
+            let first: UsageRing.Reading
+            let second: UsageRing.Reading?
+            if let t = g.top, let b = g.bottom {
+                first = t
+                second = b
+            } else if let only = g.single ?? g.top ?? g.bottom {
+                first = only
+                second = nil
+            } else {
+                continue
+            }
+            let ring = UsageRing(id: g.key, mark: g.agent, title: g.title, first: first, second: second)
+            result.append(MenuBarRingItem(
+                id: g.key,
+                serverId: g.scope == "*" ? nil : g.scope,
+                serverName: g.serverName,
+                ring: ring
+            ))
+        }
+
+        // 2. Selected per-server host resource items (`<serverId>:cpu|mem|disk`)
+        var seenMetrics = Set<String>()
+        for key in menuBarMetricItems where seenMetrics.insert(key).inserted {
+            let parts = key.split(separator: ":")
+            guard parts.count == 2 else { continue }
+            let serverId = String(parts[0])
+            let metric = String(parts[1])
+            guard canMonitor(serverId),
+                  let profile = profiles.first(where: { $0.id == serverId }),
+                  let sample = metricsByServer[serverId],
+                  let ring = UsageRing.hostRings(sample).first(where: { $0.mark == metric }) else {
+                continue
+            }
+            result.append(MenuBarRingItem(
+                id: "metric:\(serverId):\(metric)",
+                serverId: serverId,
+                serverName: profile.name,
+                ring: ring
+            ))
+        }
+
+        return result
+    }
+
+    func toggleMenuBarQuotaItem(_ key: String) {
+        if !menuBarUseCustomSelection {
+            seedCustomMenuBarSelectionFromCurrent()
+        }
+        if let idx = menuBarQuotaItems.firstIndex(of: key) {
+            menuBarQuotaItems.remove(at: idx)
+        } else {
+            menuBarQuotaItems.append(key)
+        }
+    }
+
+    func toggleMenuBarMetricItem(_ key: String) {
+        if !menuBarUseCustomSelection {
+            seedCustomMenuBarSelectionFromCurrent()
+        }
+        if let idx = menuBarMetricItems.firstIndex(of: key) {
+            menuBarMetricItems.remove(at: idx)
+        } else {
+            menuBarMetricItems.append(key)
+            if let serverId = key.split(separator: ":").first.map(String.init) {
+                Task { await refreshMetrics(for: serverId) }
+            }
+        }
+    }
+
+    func resetMenuBarSelectionToAuto() {
+        menuBarUseCustomSelection = false
+        menuBarQuotaItems = []
+        menuBarMetricItems = []
+    }
+
+    private func seedCustomMenuBarSelectionFromCurrent() {
+        menuBarUseCustomSelection = true
+        guard menuBarQuotaItems.isEmpty && menuBarMetricItems.isEmpty,
+              let profile = usageProfile else { return }
+        var qKeys: [String] = []
+        for q in quotasByServer[profile.id] ?? [] {
+            for w in (q.windows ?? []).prefix(2) {
+                let rawId = (w.windowID ?? w.short ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawId.isEmpty else { continue }
+                let encoded = rawId.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? rawId
+                qKeys.append("\(profile.id):\(q.agent):\(encoded)")
+            }
+        }
+        var mKeys: [String] = []
+        if canMonitor(profile.id), let sample = metricsByServer[profile.id] {
+            for r in UsageRing.hostRings(sample) {
+                mKeys.append("\(profile.id):\(r.mark)")
+            }
+        }
+        menuBarQuotaItems = qKeys
+        menuBarMetricItems = mKeys
     }
 }

@@ -1,4 +1,4 @@
-import { h } from "../lib/dom.js";
+import { agentIcon, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { usageRingSvg } from "../lib/usage-ring.js";
@@ -295,21 +295,6 @@ function buildRingSpecs(q, windows, mode) {
   return rings;
 }
 
-function detailRingForAgent(q, mode) {
-  const all = q.windows ?? [];
-  if (!all.length) return { mark: q.agent, title: q.label, first: 0, second: null };
-  const preferred = q.agent === "agy" ? (all.filter((w) => agyGroup(w) === "gemini").length ? all.filter((w) => agyGroup(w) === "gemini") : all) : all;
-  const w5h = preferred.find((w) => windowSlot(w) === "5h");
-  const w7d = preferred.find((w) => windowSlot(w) === "7d");
-  if (w5h && w7d) {
-    return { mark: q.agent, title: q.label, first: displayPct(w5h.percent, mode), second: displayPct(w7d.percent, mode) };
-  }
-  if (preferred.length >= 2) {
-    return { mark: q.agent, title: q.label, first: displayPct(preferred[0].percent, mode), second: displayPct(preferred[1].percent, mode) };
-  }
-  return { mark: q.agent, title: q.label, first: displayPct(preferred[0].percent, mode), second: null };
-}
-
 function updatePicker(box, list, prefs) {
   const signature = JSON.stringify(list.map(q => [q.agent, q.label, q.windows.map(w => [w.id, w.short, w.label])]));
   if (box.dataset.windows === signature) return;
@@ -422,11 +407,10 @@ export function renderQuota(keepTipOpen = false) {
     "div",
     { class: "quota-tip", id: "quota-detail", role: "tooltip" },
     list.map((q) => {
-      const detailRing = detailRingForAgent(q, mode);
       return h(
         "div",
         { class: "qt-agent qt-ring-agent" },
-        h("span", { class: "qt-ring-icon", "aria-hidden": "true" }, usageRingSvg({ ...detailRing, size: 26 })),
+        h("span", { class: "qt-ring-icon", "aria-hidden": "true" }, agentIcon(q.agent, "qt-agent-icon")),
         h(
           "div",
           { class: "qt-ring-body" },

@@ -339,7 +339,7 @@ public struct BotThreadSummary: Codable, Sendable, Hashable, Identifiable {
     public var id: String { key }
     public let key: String
     public let title: String?
-    public let busy: Bool?
+    public var busy: Bool?
     public let pending: Int?
     public let unread: Bool?
     public let createdAt: Int64?
@@ -379,12 +379,12 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let mainConvKey: String?
     public let dmConvKey: String?
     public let defaultConvKey: String?
-    public let busy: Bool?
+    public var busy: Bool?
     public let pending: Int?
     public let openRequestCount: Int?
     public let isShared: Bool?
     public let unavailable: String?
-    public let threads: [BotThreadSummary]?
+    public var threads: [BotThreadSummary]?
     public let commands: [CustomSlashCommand]?
 
     public var primaryConvKey: String? {
@@ -480,7 +480,7 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
     public var effort: String?
     public let unavailableReason: String?
     public let isLead: Bool?
-    public let busy: Bool?
+    public var busy: Bool?
     public var agent: String?
     public var model: String?
 }
@@ -496,11 +496,11 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let cwd: String?
     public let archivedAt: Int64?
     public let botCount: Int?
-    public let busy: Bool?
+    public var busy: Bool?
     public let unreadCount: Int?
     public let pendingCount: Int?
     public var bots: [ChannelBotItem]?
-    public let topics: [ChannelTopicItem]?
+    public var topics: [ChannelTopicItem]?
     public let commands: [CustomSlashCommand]?
 
     /// Matches Web `channels.js`: `name` is the primary channel name (e.g. "Agent Loft"),

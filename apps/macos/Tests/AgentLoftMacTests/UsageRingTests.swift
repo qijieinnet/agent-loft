@@ -129,7 +129,7 @@ func usagePanelSizing() throws {
     }
     let host = NSHostingView(rootView: MenuBarView(fleet: fleet))
     let size = host.fittingSize
-    #expect(size.width == 326 && size.height > 450 && size.height < 600)
+    #expect(size.width == 344 && size.height > 450 && size.height < 620)
 }
 
 @MainActor
@@ -168,4 +168,78 @@ func agentLoftLogoRendering() throws {
         #expect(data.count > 1000)
         try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent("logo-preview.png"))
     }
+}
+
+@MainActor
+@Test("Sidebar drag order, multi-server menu bar custom selection, and busy indicator clearing")
+func usageDragOrderMenuBarSelectionAndBusySync() throws {
+    let ud = UserDefaults.standard
+    let savedSidebarOrder = ud.stringArray(forKey: "usage.sidebarOrder")
+    let savedCustom = ud.object(forKey: "usage.menuBarCustomSelection")
+    let savedQuotaItems = ud.stringArray(forKey: "usage.menuBarQuotaItems")
+    let savedMetricItems = ud.stringArray(forKey: "usage.menuBarMetricItems")
+    defer {
+        if let savedSidebarOrder { ud.set(savedSidebarOrder, forKey: "usage.sidebarOrder") } else { ud.removeObject(forKey: "usage.sidebarOrder") }
+        if let savedCustom { ud.set(savedCustom, forKey: "usage.menuBarCustomSelection") } else { ud.removeObject(forKey: "usage.menuBarCustomSelection") }
+        if let savedQuotaItems { ud.set(savedQuotaItems, forKey: "usage.menuBarQuotaItems") } else { ud.removeObject(forKey: "usage.menuBarQuotaItems") }
+        if let savedMetricItems { ud.set(savedMetricItems, forKey: "usage.menuBarMetricItems") } else { ud.removeObject(forKey: "usage.menuBarMetricItems") }
+    }
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    fleet.sidebarUsageOrder = []
+    fleet.resetMenuBarSelectionToAuto()
+    fleet.profiles = [
+        ServerProfile(id: "mac", name: "Mac", icon: "🖥️", endpoints: []),
+        ServerProfile(id: "nas", name: "NAS", icon: "🗄️", endpoints: [])
+    ]
+    fleet.statuses["mac"] = .connected(.local, latencyMs: 1)
+    fleet.statuses["nas"] = .connected(.lan, latencyMs: 8)
+    fleet.currentUserByServer["mac"] = PublicUser(id: "admin", name: "Admin", role: "admin")
+    fleet.currentUserByServer["nas"] = PublicUser(id: "admin", name: "Admin", role: "admin")
+    fleet.quotasByServer["mac"] = try fixtureQuotas()
+    fleet.quotasByServer["nas"] = try fixtureQuotas()
+    fleet.metricsByServer["mac"] = try fixtureMetrics()
+    fleet.metricsByServer["nas"] = try fixtureMetrics()
+
+    // 1. Sidebar rings can be dragged freely across quota & host resources (no divider restriction)
+    #expect(fleet.orderedSidebarUsage.map(\.id) == ["quota:claude:main", "quota:codex:main", "host:cpu", "host:mem", "host:disk"])
+    fleet.moveSidebarUsageRing(from: "host:cpu", to: "quota:claude:main", after: false)
+    #expect(fleet.orderedSidebarUsage.map(\.id) == ["host:cpu", "quota:claude:main", "quota:codex:main", "host:mem", "host:disk"])
+
+    // 2. Custom multi-server menu bar selection builds independent status items with stable autosave names
+    fleet.menuBarUseCustomSelection = true
+    fleet.menuBarQuotaItems = ["*:claude:5h", "*:claude:7d", "nas:codex:5h"]
+    fleet.menuBarMetricItems = ["mac:cpu", "nas:mem"]
+    let barItems = fleet.menuBarRingItems
+    #expect(barItems.map(\.id) == ["quota:*:claude:main", "quota:nas:codex:main", "metric:mac:cpu", "metric:nas:mem"])
+    #expect(barItems[0].ring.second != nil)
+    #expect(barItems[1].ring.second == nil)
+    #expect(MenuBarStatusController.autosaveName(for: barItems[0].id) == MenuBarStatusController.autosaveName(for: barItems[0].id))
+    #expect(MenuBarStatusController.autosaveName(for: barItems[0].id) != MenuBarStatusController.autosaveName(for: barItems[1].id))
+
+    // 3. Duplicate quota detection across servers
+    let dups = UsageRing.duplicateQuotaMap(profiles: fleet.profiles, quotasByServer: fleet.quotasByServer)
+    #expect(dups["nas:claude"] == "Mac")
+    #expect(dups["mac:claude"] == nil)
+
+    // 4. Sidebar busy indicator clears cleanly for conversations, bots, and channels
+    fleet.conversations = [
+        ConversationSummary(serverProfileId: "mac", key: "bot:b1", title: "莫斯", botId: "b1", busy: true, updatedAt: 100)
+    ]
+    let botJSON = #"{"id":"b1","name":"莫斯","mainConvKey":"bot:b1","busy":true,"threads":[{"key":"bot:b1","busy":true}]}"#
+    fleet.botsByServer["mac"] = [try JSONDecoder().decode(BotSummary.self, from: Data(botJSON.utf8))]
+    fleet.setConversationBusy(profileId: "mac", convKey: "bot:b1", busy: false)
+    #expect(fleet.conversations[0].busy == false)
+    #expect(fleet.botsByServer["mac"]?[0].busy == false)
+    #expect(fleet.botsByServer["mac"]?[0].threads?[0].busy == false)
+
+    let chJSON = #"{"id":"ch_1","name":"Agent Loft","busy":true,"bots":[{"botId":"b1","name":"莫斯","busy":true}]}"#
+    fleet.channelsByServer["mac"] = [try JSONDecoder().decode(ChannelSummary.self, from: Data(chJSON.utf8))]
+    let bucket = fleet.channelMessageBucketKey(serverProfileId: "mac", channelId: "ch_1", topicId: nil)
+    fleet.channelMessagesById[bucket] = [
+        ChannelMessage(id: "m1", channelId: "ch_1", seq: 1, authorKind: "bot", authorId: "b1", authorName: "莫斯", text: "done", status: "completed", createdAt: 10, isStreaming: false)
+    ]
+    fleet.channelScheduleById["mac::ch::ch_1"] = []
+    fleet.syncChannelBusy(profileId: "mac", channelId: "ch_1")
+    #expect(fleet.channelsByServer["mac"]?[0].busy == false)
+    #expect(fleet.channelsByServer["mac"]?[0].bots?[0].busy == false)
 }

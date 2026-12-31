@@ -9,6 +9,7 @@ public enum LoftWSEvent: Sendable {
     case streamText(convKey: String, text: String)
     case streamStep(convKey: String, kind: String, text: String)
     case streamStatus(convKey: String, text: String)
+    case streamState(convKey: String, busy: Bool)
     case streamResult(convKey: String, text: String, footer: String?)
     case streamError(convKey: String, message: String)
     case streamUser(convKey: String, text: String)
@@ -489,6 +490,10 @@ public actor LoftWebSocketClient {
         case "status":
             let text = ev["text"] as? String ?? ""
             continuation?.yield(.streamStatus(convKey: convKey, text: text))
+        case "state":
+            if let busy = ev["busy"] as? Bool {
+                continuation?.yield(.streamState(convKey: convKey, busy: busy))
+            }
         case "result":
             let text = ev["text"] as? String ?? ""
             let footer = ev["footer"] as? String

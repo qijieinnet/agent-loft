@@ -9,7 +9,7 @@ final class ThinOverlayScroller: NSScroller {
         for controlSize: NSControl.ControlSize,
         scrollerStyle: NSScroller.Style
     ) -> CGFloat {
-        9
+        7
     }
 
     override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
@@ -22,18 +22,18 @@ final class ThinOverlayScroller: NSScroller {
         let isVertical = bounds.height >= bounds.width
         let pill: NSRect
         if isVertical {
-            let w: CGFloat = 5
+            let w: CGFloat = 4.5
             pill = NSRect(
-                x: bounds.maxX - w - 2,
+                x: bounds.maxX - w - 1,
                 y: knobRect.minY + 2,
                 width: w,
                 height: max(20, knobRect.height - 4)
             )
         } else {
-            let h: CGFloat = 5
+            let h: CGFloat = 4.5
             pill = NSRect(
                 x: knobRect.minX + 2,
-                y: bounds.maxY - h - 2,
+                y: bounds.maxY - h - 1,
                 width: max(20, knobRect.width - 4),
                 height: h
             )

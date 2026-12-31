@@ -661,9 +661,25 @@ button.conv-group:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 22px;
+  height: 22px;
   padding-top: 2px;
   color: var(--fg);
   flex-shrink: 0;
+}
+
+.qt-ring-icon .qt-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.qt-ring-icon .qt-agent-icon svg {
+  width: 20px;
+  height: 20px;
+  display: block;
 }
 
 .qt-ring-body {
