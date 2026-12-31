@@ -172,11 +172,15 @@ func approvalInline() async throws {
     _ = NSApplication.shared
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let conv = ConversationSummary(serverProfileId: "mac", key: "web:test", title: "Agent Loft", agent: "codex", model: "GPT-5.4")
-    fleet.messagesByConv[conv.id] = [
-        ChatMessage(id: "history", convKey: conv.key, seq: 1, role: .assistant,
-                    text: String(repeating: "历史消息\n\n", count: 40), ts: 0),
-        ChatMessage(id: "u", convKey: conv.key, seq: 2, role: .user, text: "帮我检查一下原生客户端的测试结果", ts: 0),
-        ChatMessage(id: "a", convKey: conv.key, seq: 3, role: .assistant, text: "我会先运行 macOS 测试，检查授权卡片的布局和操作。", ts: 0)
+    // Use comparable row heights so the lazy stack's initial estimate doesn't
+    // shrink by more than the inserted card while measuring the final rows.
+    let history = (1...14).map { number in
+        ChatMessage(id: "history\(number)", convKey: conv.key, seq: Int64(number), role: .assistant,
+                    text: "历史消息 \(number)", ts: 0)
+    }
+    fleet.messagesByConv[conv.id] = history + [
+        ChatMessage(id: "u", convKey: conv.key, seq: 15, role: .user, text: "帮我检查一下原生客户端的测试结果", ts: 0),
+        ChatMessage(id: "a", convKey: conv.key, seq: 16, role: .assistant, text: "我会先运行 macOS 测试，检查授权卡片的布局和操作。", ts: 0)
     ]
     let window = NSWindow(contentRect: NSRect(x: -4400, y: -4400, width: 760, height: 570),
                           styleMask: [.titled], backing: .buffered, defer: false)

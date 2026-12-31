@@ -1318,12 +1318,12 @@ private struct SidebarTitle: View {
                 let distance = max(0, width - geo.size.width)
                 let scrolling = hovered && !reduceMotion && distance > 2
                 TimelineView(.animation(minimumInterval: 1 / 30, paused: !scrolling)) { context in
-                    let run = distance / 45
+                    let run = TimeInterval(distance) / 45
                     let t = max(0, context.date.timeIntervalSince(started)).truncatingRemainder(dividingBy: 2 * (0.7 + run))
                     let x = min(run, max(0, min(t - 0.7, 2 * (run + 0.7) - t))) * 45
                     label
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-                        .offset(x: scrolling ? -x : 0)
+                        .offset(x: scrolling ? -CGFloat(x) : 0)
                         .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
                         .mask {
                             if scrolling { Rectangle() }
