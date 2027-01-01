@@ -494,6 +494,8 @@ private struct UserBubble: View {
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: Bool.self) { $0.size.height > 260 } action: { long = $0 }
             .frame(maxHeight: expanded ? nil : 260, alignment: .top)
+            // Measure the capped bubble at its intrinsic height even when the pinned timeline has room to spare.
+            .fixedSize(horizontal: false, vertical: true)
             .mask {
                 if long && !expanded {
                     LinearGradient(stops: [.init(color: .black, location: 0.78), .init(color: .clear, location: 1)],

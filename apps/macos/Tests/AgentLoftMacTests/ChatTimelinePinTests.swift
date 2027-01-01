@@ -18,7 +18,7 @@ private struct PinWindow {
     let timeline: NSScrollView
     let rows: PinRows
 
-    init(_ view: some View) throws {
+    init(_ view: some View, height: CGFloat = 600) throws {
         let rows = PinRows()
         self.rows = rows
         let host = NSHostingView(rootView: view.overlayPreferenceValue(ChatRowBounds.self) { anchors in
@@ -29,7 +29,7 @@ private struct PinWindow {
             .allowsHitTesting(false)
         })
         self.host = host
-        let window = NSWindow(contentRect: NSRect(x: -4200, y: -4200, width: 740, height: 600),
+        let window = NSWindow(contentRect: NSRect(x: -4200, y: -4200, width: 740, height: height),
                               styleMask: [.titled], backing: .buffered, defer: false)
         self.window = window
         window.contentView = host
@@ -202,4 +202,65 @@ func channelSendPin() async throws {
     try await chat.settle { chat.aligned("third") && abs(chat.endGap) < 4 }
     #expect(chat.offset > firstOffset + 20)
     try chat.capture("group")
+}
+
+@MainActor
+@Test("Pinned user bubbles cap long text and shrink to fit short edits")
+func pinnedBubbleHeight() async throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let conv = ConversationSummary(serverProfileId: "mac", key: "dm", title: "私聊")
+    fleet.messagesByConv[conv.id] = [ChatMessage(id: "edit", convKey: conv.key, seq: 1, role: .user,
+        text: String(repeating: "折叠长消息。\n", count: 40), ts: 0)]
+    fleet.sentMessagePins[conv.id] = "edit"
+    let chat = try PinWindow(ConversationDetailView(fleet: fleet, conversation: conv), height: 900)
+    defer { chat.window.orderOut(nil) }
+    try await chat.settle { chat.aligned("edit") && (280...340).contains(chat.rows.frames["edit"]?.height ?? 0) }
+    fleet.messagesByConv[conv.id]?[0].text = "已修改。"
+    try await chat.settle { chat.aligned("edit") && (chat.rows.frames["edit"]?.height ?? .infinity) < 100 }
+}
+
+@MainActor
+@Test("Queued group photo stays compact below the live reply and pins only when it starts")
+func queuedChannelPhotoLayout() async throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let channel = try JSONDecoder().decode(ChannelSummary.self, from: Data(
+        #"{"id":"group","name":"设计组","busy":true,"bots":[{"botId":"b","name":"马文"}]}"#.utf8))
+    let bucket = ChatTarget.group("mac", channel, nil).bucket
+    fleet.currentUserByServer["mac"] = PublicUser(id: "me", name: "用户", role: "admin")
+    let user = ChannelMessage(id: "first", channelId: "group", seq: 1, authorKind: "user", authorId: "me",
+                              authorName: "用户", text: "检查这次改动。", createdAt: 1)
+    let reply = ChannelMessage(id: "live", channelId: "group", seq: 2, authorKind: "bot", authorId: "b",
+                               authorName: "马文", text: "", steps: [.init(kind: "tool", text: "检查布局")],
+                               status: "streaming", replyToId: user.id, createdAt: Int64(Date().timeIntervalSince1970 * 1000))
+    func question(_ status: String) -> ChannelMessage {
+        ChannelMessage(id: "photo", channelId: "group", seq: 3, authorKind: "user", authorId: "me",
+                       authorName: "用户", text: "这条消息也请看一下。\n附上截图。",
+                       attachments: [.init(kind: "image", name: "截图.png", path: "test.png")],
+                       status: status, createdAt: 3)
+    }
+    let history = ChannelMessage(id: "history", channelId: "group", seq: 0, authorKind: "bot", authorId: "b",
+                                 authorName: "马文", text: String(repeating: "之前的讨论。\n\n", count: 28), createdAt: 0)
+    fleet.channelMessagesById[bucket] = [history, user, reply]
+    fleet.sentMessagePins[bucket] = user.id
+    let chat = try PinWindow(ChannelDetailView(serverProfileId: "mac", channel: channel, fleet: fleet), height: 1120)
+    defer { chat.window.orderOut(nil) }
+    try await chat.settle { chat.aligned("first") }
+    fleet.channelScheduleById["mac::ch::group"] = try JSONDecoder().decode([ChannelScheduleItem].self, from: Data(
+        #"[{"taskId":"q","botId":"b","messageId":"photo","state":"queued","reason":"等待当前回复","mayJump":true,"blockerIds":["a"]}]"#.utf8))
+    fleet.channelMessagesById[bucket]?.append(question("queued"))
+    fleet.sentMessagePins[bucket] = "photo"
+    try await chat.settle { chat.rows.frames["photo"] != nil && chat.offset > 0 && abs(chat.endGap) < 4 }
+    try chat.capture("queued-photo")
+    let photo = try #require(chat.rows.frames["photo"])
+    let live = try #require(chat.rows.frames["live"])
+    #expect(photo.height < 250)
+    #expect(live.minY >= 0 && abs(photo.minY - live.maxY - 6) < 2)
+    let viewport = chat.timeline.convert(chat.timeline.bounds, to: chat.host)
+    #expect(abs(viewport.maxY - photo.maxY - 26) < 4)
+    fleet.channelScheduleById["mac::ch::group"] = []
+    fleet.channelMessagesById[bucket]?[3] = question("completed")
+    try await chat.settle { chat.aligned("photo") && abs(chat.endGap) < 4 }
+    #expect((chat.rows.frames["photo"]?.height ?? .infinity) < 250)
 }

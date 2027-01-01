@@ -39,13 +39,18 @@ struct ChannelDetailView: View {
             .filter { $0.channelTopic == activeTopicId }
         let latestId = latestAssistantMessageId(in: messages)
         let streaming = messages.firstIndex { $0.isStreaming == true || $0.status == "streaming" }
+        // A queued send belongs below the current reply. Keep its ID until the server starts it,
+        // regardless of whether the POST acknowledgement or the message arrived first.
+        let pin = fleet.sentMessagePins[target.bucket].flatMap { id in
+            messages.last { $0.id == id && $0.status != "queued" && $0.status != "cancelled" }?.id
+        }
 
         VStack(spacing: 0) {
             header
             if !detached { SessionNotices(fleet: fleet) }
             ChatTimeline(lastID: messages.last?.id,
                          ruler: ChatRulerIndex(messages), interactionIDs: pending.map(\.id),
-                         pinID: fleet.sentMessagePins[target.bucket]) {
+                         pinID: pin) {
                 if hasMore {
                     Button("加载更早消息") {
                         Task {
