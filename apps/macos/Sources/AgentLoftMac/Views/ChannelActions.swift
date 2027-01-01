@@ -75,7 +75,7 @@ struct SessionSheet<Content: View>: View {
             if busy { ProgressView().progressViewStyle(.linear) }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled).padding(10) }
             Form { content() }.formStyle(.grouped).disabled(busy)
-        }.frame(minWidth: 480, idealWidth: 520, minHeight: 400, idealHeight: 510).navigationTitle(title).loftScrollbars()
+        }.frame(minWidth: 480, idealWidth: 520, minHeight: 400, idealHeight: 510).navigationTitle(title)
     }
 }
 

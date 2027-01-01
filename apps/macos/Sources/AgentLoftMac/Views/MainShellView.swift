@@ -69,7 +69,6 @@ struct MainShellView: View {
             .ignoresSafeArea(.container, edges: .top)
             .overlay { ApprovalTray(fleet: fleet) }
         }
-        .loftScrollbars()
         .background(WorkspaceWindowChrome())
         .sheet(isPresented: $fleet.showAddServerSheet, onDismiss: {
             fleet.editingServerProfile = nil

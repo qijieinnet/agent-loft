@@ -169,7 +169,8 @@ func settingsWindowControls() async throws {
         let content = try #require(panel.contentView)
         try capture(content, mode == .aqua ? "settings" : "settings-dark")
         if mode == .aqua {
-            let point = NSPoint(x: content.bounds.width - 184, y: content.bounds.height - 29)
+            // The server tabs now end at the header's trailing padding.
+            let point = NSPoint(x: content.bounds.width - 70, y: content.bounds.height - 29)
             func quotaTabs(_ view: NSView) -> NSSegmentedControl? {
                 if let control = view as? NSSegmentedControl,
                    (0..<control.segmentCount).contains(where: { control.label(forSegment: $0) == "侧栏额度" }) {

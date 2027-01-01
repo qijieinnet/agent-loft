@@ -210,7 +210,6 @@ struct WorkspaceDrawer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(SidebarPalette.text).tint(SidebarPalette.text).background(ChatColor.background)
         .scrollContentBackground(.hidden)
-        .loftScrollbars()
         .onPreferenceChange(SettingsDirty.self) { [binding = $store.dirty] value in binding.wrappedValue = value }
         .onExitCommand { if !home { store.go(.overview) } else if windowInset != nil { store.close() } }
         .alert("有修改还没保存", isPresented: Binding(get: { store.pending != nil }, set: { if !$0 { store.pending = nil } }), presenting: store.pending) { proceed in

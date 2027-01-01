@@ -82,7 +82,7 @@ struct ApprovalTray: View {
                     if expanded {
                         ViewThatFits(in: .vertical) {
                             rows(entries, limit: limit).fixedSize(horizontal: false, vertical: true)
-                            ScrollView { rows(entries, limit: limit) }.loftScrollbars()
+                            ScrollView { rows(entries, limit: limit) }
                         }
                         .frame(maxHeight: height - 42)
                         .fixedSize(horizontal: false, vertical: true)

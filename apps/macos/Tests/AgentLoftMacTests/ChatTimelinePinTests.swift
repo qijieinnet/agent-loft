@@ -93,6 +93,33 @@ func approvalDuringHistoryScroll() {
 }
 
 @MainActor
+@Test("Starting a live scroll keeps the native timeline scroller and its original size")
+func nativeTimelineScroller() async throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let conv = ConversationSummary(serverProfileId: "mac", key: "dm", title: "私聊")
+    fleet.messagesByConv[conv.id] = [ChatMessage(id: "history", convKey: conv.key, seq: 1, role: .assistant,
+        text: String(repeating: "滚动测试。\n\n", count: 30), ts: 0)]
+    let chat = try PinWindow(ConversationDetailView(fleet: fleet, conversation: conv))
+    defer { chat.window.orderOut(nil) }
+    try await chat.settle { chat.offset > 100 }
+    let scroll = chat.timeline
+    let original = try #require(scroll.verticalScroller)
+    let style = scroll.scrollerStyle
+    let size = original.controlSize
+    let native = NSScrollView()
+    native.hasVerticalScroller = true
+    #expect(size == native.verticalScroller?.controlSize)
+    #expect(style == native.scrollerStyle)
+    NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+    chat.scroll(to: 60)
+    chat.window.layoutIfNeeded()
+    #expect(scroll.verticalScroller === original)
+    #expect(original.controlSize == size && scroll.scrollerStyle == style)
+    NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+}
+
+@MainActor
 @Test("Direct sends pin the prompt, consume blank space, and respect reading history until the next send")
 func directSendPin() async throws {
     _ = NSApplication.shared

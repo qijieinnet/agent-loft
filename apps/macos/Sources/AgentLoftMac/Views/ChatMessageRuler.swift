@@ -185,7 +185,6 @@ struct ChatMessageRuler: View {
                 }.padding(6)
             }
             .frame(width: min(260, max(0, viewport.width - 46)), height: height)
-            .loftScrollbars()
             .background(ChatColor.background, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
             .shadow(color: .black.opacity(0.12), radius: 10, y: 3)

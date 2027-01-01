@@ -175,11 +175,6 @@ struct ChatEditor: NSViewRepresentable {
                 if scroll.hasVerticalScroller != needsScroll {
                     scroll.hasVerticalScroller = needsScroll
                 }
-                if needsScroll, !(scroll.verticalScroller is ThinOverlayScroller) {
-                    let scroller = ThinOverlayScroller()
-                    scroller.controlSize = .small
-                    scroll.verticalScroller = scroller
-                }
                 if !needsScroll, scroll.contentView.bounds.origin.y != 0 {
                     scroll.contentView.setBoundsOrigin(.zero)
                     scroll.reflectScrolledClipView(scroll.contentView)
@@ -196,9 +191,6 @@ struct ChatEditor: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
-        let scroller = ThinOverlayScroller()
-        scroller.controlSize = .small
-        scroll.verticalScroller = scroller
         let input = Input(frame: .zero)
         input.isRichText = false
         input.insertionPointColor = NSColor(SidebarPalette.text)

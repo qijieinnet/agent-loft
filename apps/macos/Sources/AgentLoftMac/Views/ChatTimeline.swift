@@ -117,7 +117,6 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         if ruler.visible { activity.mark() }
                     }
                 }
-                .loftScrollbars()
                 .coordinateSpace(name: coordinateSpace)
                 .overlayPreferenceValue(ChatRowBounds.self) { anchors in
                     if ruler.visible {

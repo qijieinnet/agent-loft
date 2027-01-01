@@ -259,22 +259,13 @@ func renderComposerAndModelPicker() throws {
 }
 
 @MainActor
-@Test("Web-faithful reply actions, spinning LoftThinkingView, max-height steps, and ThinOverlayScroller")
-func renderRepliesThinkingStepsAndScrollbars() throws {
+@Test("Web-faithful reply actions, spinning LoftThinkingView and max-height steps")
+func renderRepliesThinkingSteps() throws {
     _ = NSApplication.shared
     #expect(ChatReplyFormat.splitSilent("[[静默]] 检查无异常") == (true, "检查无异常"))
     #expect(ChatReplyFormat.splitSilent("普通回复") == (false, "普通回复"))
     #expect(LoftThinkingView.formatElapsed(45) == "45 秒")
     #expect(LoftThinkingView.formatElapsed(125) == "2 分 5 秒")
-
-    // Verify ThinOverlayScroller styling applies globally to NSScrollView
-    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
-    scrollView.hasVerticalScroller = true
-    scrollView.scrollerStyle = .overlay
-    AppScrollbarCoordinator.shared.style(scrollView)
-    #expect(scrollView.scrollerStyle == .legacy)
-    #expect(scrollView.autohidesScrollers == true)
-    #expect(scrollView.verticalScroller is ThinOverlayScroller)
 
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let channelJson = #"""
@@ -294,7 +285,7 @@ func renderRepliesThinkingStepsAndScrollbars() throws {
         ChannelMessage(id: "1", channelId: "group", seq: 1, authorKind: "user", authorId: "u", authorName: "qijie",
                        text: "消息展示、加载动画、执行步骤和右上角也对齐 Web", createdAt: nowMs - 45_000),
         ChannelMessage(id: "2", channelId: "group", seq: 2, authorKind: "bot", authorId: "b", authorName: "莫斯",
-                       text: "已全面对齐 Web 端样式：最新回复底部常驻工具栏，步骤展开限高内部滚动，全局采用极简 overlay 滚动条。",
+                       text: "最新回复底部常驻工具栏，步骤展开后可以在区域内滚动。",
                        steps: manySteps, footer: "用时 18 秒　12450 tokens", model: "gemini-4-neon", createdAt: nowMs - 15_000),
         ChannelMessage(id: "3", channelId: "group", seq: 3, authorKind: "bot", authorId: "b", authorName: "莫斯",
                        text: "", status: "streaming", createdAt: nowMs - 8_000)
@@ -418,7 +409,11 @@ func chatEditorMultiLineStability() async throws {
     #expect(model.height == ChatEditor.maxEditorHeight)
     #expect(scroll.hasVerticalScroller == true)
     #expect(scroll.scrollerStyle == .overlay)
-    #expect(scroll.verticalScroller is ThinOverlayScroller)
+    let native = NSScrollView()
+    native.scrollerStyle = .overlay
+    native.hasVerticalScroller = true
+    let editorScroller = try #require(scroll.verticalScroller)
+    #expect(editorScroller.controlSize == native.verticalScroller?.controlSize)
 
     // Phase 3: Clear draft externally -> shrinks cleanly back to minEditorHeight and hides vertical scroller.
     model.text = ""

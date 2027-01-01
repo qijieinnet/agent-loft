@@ -79,7 +79,6 @@ struct ComposerModelPicker: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
         .shadow(color: SidebarPalette.text.opacity(0.09), radius: 9, y: 6)
         .disabled(selection.pending)
-        .loftScrollbars()
         .onAppear { openingEffort = options.effort }
         .onChange(of: selection.active.agent) { _, new in
             if !selection.pending { browsing = new }
@@ -187,7 +186,6 @@ struct ComposerModelPicker: View {
                 }
                 .frame(height: min(CGFloat(items.count) * 29, height))
                 .padding(.trailing, -5)
-                .loftScrollbars()
                 .onChange(of: agent, initial: true) { _, _ in
                     let id = items.first { $0.value == picked }?.value ?? items[0].value
                     proxy.scrollTo(id)

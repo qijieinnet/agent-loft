@@ -131,7 +131,7 @@ struct SettingsView: View {
                     }
                     Spacer()
                     if page.local { Label("此 Mac", systemImage: "desktopcomputer").foregroundStyle(.secondary) }
-                    else if let profile { serverMenu(profile, user: user) }
+                    else if let profile { serverMenu(profile) }
                 }.padding(.horizontal, 22).frame(height: 58).disabled(saving)
                 if tabs.count > 1 {
                     Picker(root.label, selection: Binding(get: { page.id }, set: { id in
@@ -334,7 +334,7 @@ struct SettingsView: View {
         }.frame(width: 214).background(.regularMaterial)
     }
 
-    @ViewBuilder private func serverMenu(_ profile: ServerProfile, user: PublicUser?) -> some View {
+    @ViewBuilder private func serverMenu(_ profile: ServerProfile) -> some View {
         if (2...3).contains(fleet.profiles.count) {
             HStack(spacing: 2) {
                 ForEach(fleet.profiles) { item in
@@ -350,20 +350,25 @@ struct SettingsView: View {
                         .accessibilityAddTraits(profile.id == item.id ? .isSelected : [])
                 }
             }.padding(3).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-        }
-        Menu {
-            ForEach(fleet.profiles) { server in
-                Button { switchTo(server) } label: {
-                    let account = fleet.currentUserByServer[server.id]?.name ?? "未连接"
-                    Label("\(server.name) · \(account)", systemImage: profile.id == server.id ? "checkmark" : "server.rack")
+            .contextMenu { manageConnections }
+        } else {
+            Menu {
+                ForEach(fleet.profiles) { server in
+                    Button { switchTo(server) } label: {
+                        let account = fleet.currentUserByServer[server.id]?.name ?? "未连接"
+                        Label("\(server.name) · \(account)", systemImage: profile.id == server.id ? "checkmark" : "server.rack")
+                    }
                 }
-            }
-            Divider()
-            Button("管理服务器连接…") { navigate("profiles", mode: .follow) }
-        } label: {
-            Text((2...3).contains(fleet.profiles.count) ? user?.name ?? "服务器" : profile.name)
-                .lineLimit(1).truncationMode(.middle)
-        }.menuStyle(.borderlessButton).frame(width: 104).accessibilityLabel("切换设置服务器")
+                Divider()
+                manageConnections
+            } label: {
+                Text(profile.name).lineLimit(1).truncationMode(.middle)
+            }.menuStyle(.borderlessButton).frame(width: 104).accessibilityLabel("切换设置服务器")
+        }
+    }
+
+    private var manageConnections: some View {
+        Button("管理服务器连接…") { navigate("profiles", mode: .follow) }
     }
 
     private func disconnected(_ profile: ServerProfile) -> some View {

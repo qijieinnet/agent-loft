@@ -247,17 +247,21 @@ func workspaceAvatarClicks() async throws {
         f.fleet.requestedWorkspace = subject
         try await Task.sleep(for: .milliseconds(380))
         try workspaceShot(host, subject.isBot ? "bot-panel" : "group-panel")
+
+        // Closing the window clears transient feedback. Verify compaction while the group is visible.
+        if !subject.isBot {
+            #expect(f.fleet.messagesByConv[f.conversation.id]?.first?.text == "历史记录")
+            #expect(f.fleet.channelMessagesById[main]?.last?.status == "divider")
+            #expect(f.fleet.channelTopicIdByKey["s::ch::g"] == nil)
+            #expect(f.fleet.mentionedBotIdsByChannelBucket[main] == nil && f.fleet.draftTextByChannelBucket[main] == nil)
+            #expect(f.fleet.draftTextByChannelBucket[parallel] == "并行草稿")
+            f.fleet.draftTextByChannelBucket[main] = "保留草稿"
+            f.fleet.startWorkspaceSession(f.group, compact: true)
+            try await settleWorkspace { f.fleet.sessionFeedback[f.group.actionID] != nil }
+            #expect(f.fleet.sessionFeedback[f.group.actionID] == "已压缩 12 条消息")
+            #expect(f.fleet.draftTextByChannelBucket[main] == "保留草稿")
+        }
     }
-    #expect(f.fleet.messagesByConv[f.conversation.id]?.first?.text == "历史记录")
-    #expect(f.fleet.channelMessagesById[main]?.last?.status == "divider")
-    #expect(f.fleet.channelTopicIdByKey["s::ch::g"] == nil)
-    #expect(f.fleet.mentionedBotIdsByChannelBucket[main] == nil && f.fleet.draftTextByChannelBucket[main] == nil)
-    #expect(f.fleet.draftTextByChannelBucket[parallel] == "并行草稿")
-    f.fleet.draftTextByChannelBucket[main] = "保留草稿"
-    f.fleet.startWorkspaceSession(f.group, compact: true)
-    try await settleWorkspace { f.fleet.sessionFeedback[f.group.actionID] != nil }
-    #expect(f.fleet.sessionFeedback[f.group.actionID] == "已压缩 12 条消息")
-    #expect(f.fleet.draftTextByChannelBucket[main] == "保留草稿")
 }
 
 @MainActor @Test("Workspace scoped patches retain failed drafts, preserve unrelated fields, and cannot replay on a different account")

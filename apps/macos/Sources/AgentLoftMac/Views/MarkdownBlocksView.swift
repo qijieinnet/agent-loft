@@ -498,7 +498,6 @@ struct CollapsibleStepsView: View {
                         .padding(.leading, 14)
                         .padding(.trailing, 8)
                     }
-                    .loftScrollbars()
                     .frame(maxHeight: 320)
                     .fixedSize(horizontal: false, vertical: true)
                     .overlay(alignment: .leading) {

@@ -188,7 +188,7 @@ private struct ApprovalDetail: View {
     var body: some View {
         ViewThatFits(in: .vertical) {
             detail
-            ScrollView { detail }.loftScrollbars()
+            ScrollView { detail }
         }
         .frame(maxHeight: trayLimit ?? (batch ? 240 : 340))
         .fixedSize(horizontal: false, vertical: true)
