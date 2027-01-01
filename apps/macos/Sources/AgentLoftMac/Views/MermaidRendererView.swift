@@ -6,6 +6,7 @@ import SwiftUI
 struct MermaidRendererView: View {
     let source: String
     @ViewState private var showSource: Bool = false
+    @ViewState private var expanded = false
     @ViewState private var copied: Bool = false
 
     var body: some View {
@@ -26,6 +27,9 @@ struct MermaidRendererView: View {
                     .labelsHidden()
                     .frame(width: 100)
                     .controlSize(.mini)
+                    if !showSource {
+                        ChatIcon("arrow.up.left.and.arrow.down.right", "放大查看", size: 22) { expanded = true }
+                    }
                 }
                 Button {
                     NSPasteboard.general.clearContents()
@@ -52,16 +56,16 @@ struct MermaidRendererView: View {
                 }
             } else if let diagram {
                 ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                    switch diagram {
-                    case .flowchart(let direction, let nodes, let edges):
-                        FlowGraphCanvasView(direction: direction, nodes: nodes, edges: edges)
-                            .padding(14)
-                    case .state(let nodes, let edges):
-                        FlowGraphCanvasView(direction: .td, nodes: nodes, edges: edges)
-                            .padding(14)
-                    case .sequence(let participants, let messages):
-                        SequenceDiagramCanvasView(participants: participants, messages: messages)
-                            .padding(14)
+                    Button { expanded = true } label: {
+                        canvas(diagram).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .textSelection(.disabled)
+                    .accessibilityLabel("放大查看图形")
+                }
+                .sheet(isPresented: $expanded) {
+                    DiagramViewer(title: diagramBadgeTitle(diagram), fitCanvas: true) {
+                        canvas(diagram)
                     }
                 }
                 .frame(maxHeight: 420)
@@ -70,6 +74,20 @@ struct MermaidRendererView: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.02)))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func canvas(_ diagram: MermaidDiagram) -> some View {
+        Group {
+            switch diagram {
+            case .flowchart(let direction, let nodes, let edges):
+                FlowGraphCanvasView(direction: direction, nodes: nodes, edges: edges)
+            case .state(let nodes, let edges):
+                FlowGraphCanvasView(direction: .td, nodes: nodes, edges: edges)
+            case .sequence(let participants, let messages):
+                SequenceDiagramCanvasView(participants: participants, messages: messages)
+            }
+        }
+        .padding(14)
     }
 
     private func diagramBadgeTitle(_ diagram: MermaidDiagram?) -> String {

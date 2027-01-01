@@ -1,5 +1,4 @@
 import AppKit
-import Charts
 import LoftKit
 import SwiftUI
 
@@ -478,13 +477,6 @@ struct OpenUIRendererView: View {
         )
     }
 
-    private struct ChartPoint: Identifiable {
-        let id: String
-        let series: String
-        let label: String
-        let value: Double
-    }
-
     private func renderChart(args: [OpenUIValue], in doc: OpenUIDocument) -> AnyView {
         let chartType = args.first.flatMap { eval($0, in: doc).stringValue } ?? "bar"
         let seriesArr = args.count > 1 ? (eval(args[1], in: doc).arrayValue ?? []) : []
@@ -492,7 +484,7 @@ struct OpenUIRendererView: View {
         let xLabels = (args.count > 3 ? (eval(args[3], in: doc).arrayValue ?? []) : []).compactMap { eval($0, in: doc).stringValue }
         let unit = args.count > 4 ? (eval(args[4], in: doc).stringValue ?? "") : ""
 
-        var points: [ChartPoint] = []
+        var points: [ReplyChart.Point] = []
         for (sIdx, sVal) in seriesArr.enumerated() {
             guard let obj = eval(sVal, in: doc).objectDict else { continue }
             let seriesName = obj["name"]?.stringValue ?? "系列\(sIdx + 1)"
@@ -501,61 +493,15 @@ struct OpenUIRendererView: View {
                 if let dict = item.objectDict {
                     let name = dict["name"]?.stringValue ?? "#\(dIdx + 1)"
                     let val = dict["value"]?.doubleValue ?? 0
-                    points.append(ChartPoint(id: "\(sIdx)-\(dIdx)-\(name)", series: seriesName, label: name, value: val))
+                    points.append(ReplyChart.Point(id: "\(sIdx)-\(dIdx)-\(name)", series: seriesName, label: name, value: val))
                 } else if let num = item.doubleValue {
                     let label = dIdx < xLabels.count ? xLabels[dIdx] : "#\(dIdx + 1)"
-                    points.append(ChartPoint(id: "\(sIdx)-\(dIdx)-\(label)", series: seriesName, label: label, value: num))
+                    points.append(ReplyChart.Point(id: "\(sIdx)-\(dIdx)-\(label)", series: seriesName, label: label, value: num))
                 }
             }
         }
 
-        return AnyView(
-            VStack(alignment: .leading, spacing: 6) {
-                if let title, !title.isEmpty {
-                    HStack {
-                        Text(title).font(.caption.weight(.semibold))
-                        Spacer()
-                        if !unit.isEmpty {
-                            Text(unit).font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                if chartType == "pie" {
-                    Chart(points) { pt in
-                        SectorMark(
-                            angle: .value("值", pt.value),
-                            innerRadius: .ratio(0.45),
-                            angularInset: 1.5
-                        )
-                        .foregroundStyle(by: .value("类别", pt.label))
-                    }
-                    .frame(height: 180)
-                } else if chartType == "line" || chartType == "area" {
-                    Chart(points) { pt in
-                        if chartType == "area" {
-                            AreaMark(x: .value("项", pt.label), y: .value("值", pt.value))
-                                .foregroundStyle(by: .value("系列", pt.series))
-                                .opacity(0.25)
-                        }
-                        LineMark(x: .value("项", pt.label), y: .value("值", pt.value))
-                            .foregroundStyle(by: .value("系列", pt.series))
-                        PointMark(x: .value("项", pt.label), y: .value("值", pt.value))
-                            .foregroundStyle(by: .value("系列", pt.series))
-                    }
-                    .frame(height: 180)
-                } else {
-                    Chart(points) { pt in
-                        BarMark(x: .value("项", pt.label), y: .value("值", pt.value))
-                            .foregroundStyle(by: .value("系列", pt.series))
-                            .cornerRadius(4)
-                    }
-                    .frame(height: 180)
-                }
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.025)))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-        )
+        return AnyView(ReplyChart(type: chartType, points: points, title: title ?? "", unit: unit))
     }
 
     private func renderTabs(args: [OpenUIValue], in doc: OpenUIDocument, depth: Int, budget: RenderBudget) -> AnyView {
