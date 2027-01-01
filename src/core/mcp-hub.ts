@@ -25,7 +25,16 @@ import {
 import { canUseExpert, expertTools, getExpert, isBuiltin, resolveMcp, type ResolvedMcp } from "./experts.js";
 import { hub } from "./hub.js";
 import { interactions } from "./interactions.js";
-import { mcpEvents } from "./mcp.js";
+import { getMcp, mcpEvents, type McpServer } from "./mcp.js";
+import {
+  createRuntimeMcpOAuthProvider,
+  ensureFreshMcpOAuthTokens,
+  getMcpOAuthStatus,
+  hasMcpOAuthTokens,
+  isOAuthUnauthorizedError,
+  mcpOAuthEvents,
+  McpOAuthRequiredError,
+} from "./mcp-oauth.js";
 import { memoryOwnerOf } from "./personal.js";
 import { getConversation } from "./store.js";
 import { TASK_TOOL_TIMEOUT_SEC } from "./tasks-mcp.js";
@@ -122,8 +131,15 @@ function scopeOf(userId: string, convKey: string) {
     mcp: Object.fromEntries(Object.entries(resolved.mcp).filter(([name]) => Object.hasOwn(resolved.descriptions, name))),
     ask: new Set(resolved.ask),
     descriptions: resolved.descriptions,
+    serverIds: resolved.serverIds ?? {},
     deviceActor,
   };
+}
+
+function oauthTargetFor(serverId: string | undefined): McpServer | undefined {
+  if (!serverId) return undefined;
+  const s = getMcp(serverId);
+  return s && s.type !== "stdio" && s.oauth?.enabled ? s : undefined;
 }
 
 /** 设备控制服务按真实发起人 deviceActor 归属连接池与缓存，普通外接 MCP 仍按会话 owner 归属 */
@@ -131,11 +147,11 @@ function poolOwnerFor(userId: string, server: string, deviceActor: string | null
   return DEVICE_MCP_SERVERS.has(server) && deviceActor ? deviceActor : userId;
 }
 
-function fingerprint(userId: string, name: string, spec: ResolvedMcp): string {
+function fingerprint(userId: string, name: string, spec: ResolvedMcp, oauthServer?: McpServer): string {
   const sorted = (values: Record<string, string>) => Object.fromEntries(Object.keys(values).sort().map((key) => [key, values[key]]));
   const canonical = spec.type === "stdio"
     ? { type: spec.type, command: spec.command, args: spec.args, env: sorted(spec.env) }
-    : { type: spec.type, url: spec.url, headers: sorted(spec.headers) };
+    : { type: spec.type, url: spec.url, headers: sorted(spec.headers), ...(oauthServer ? { oauth: oauthServer.id } : {}) };
   return crypto.createHash("sha256").update(`${userId}\n${name}\n${JSON.stringify(canonical)}`).digest("hex");
 }
 
@@ -191,7 +207,7 @@ function retireOrDeferDesktop(entry: PoolEntry): void {
   void retire(entry, entry.server === DEVICE_DESKTOP_MCP_NAME);
 }
 
-mcpEvents.on("changed", (users) => {
+function invalidateUserExternalMcp(users: string[]): void {
   const affected = new Set(users);
   for (const [key, listing] of discovery) {
     if (DEVICE_MCP_SERVERS.has(listing.server) || !affected.has(listing.userId)) continue;
@@ -208,7 +224,10 @@ mcpEvents.on("changed", (users) => {
     changed = toolCache().delete(key) || changed;
   }
   if (changed) saveCache();
-});
+}
+
+mcpEvents.on("changed", invalidateUserExternalMcp);
+mcpOAuthEvents.on("changed", invalidateUserExternalMcp);
 
 const DEVICE_MCP_SERVERS = new Set([DEVICE_BROWSER_MCP_NAME, DEVICE_DESKTOP_MCP_NAME]);
 
@@ -405,7 +424,7 @@ async function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<
   }
 }
 
-async function connect(entry: PoolEntry, spec: ResolvedMcp): Promise<Client> {
+async function connect(entry: PoolEntry, spec: ResolvedMcp, oauthServer?: McpServer): Promise<Client> {
   const signal = AbortSignal.any([entry.abort.signal, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)]);
   const open = async (transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport) => {
     signal.throwIfAborted();
@@ -487,24 +506,38 @@ async function connect(entry: PoolEntry, spec: ResolvedMcp): Promise<Client> {
 
   const url = new URL(spec.url);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("MCP 地址必须使用 HTTP 或 HTTPS。");
-  const requestInit = { headers: spec.headers };
+  let headers = spec.headers;
+  let authProvider: ReturnType<typeof createRuntimeMcpOAuthProvider> | undefined;
+  if (oauthServer?.oauth?.enabled) {
+    if (!hasMcpOAuthTokens(entry.userId, oauthServer)) {
+      throw new McpOAuthRequiredError(`MCP「${entry.server}」尚未完成 OAuth 登录授权，请在「设置 → MCP」中点击「登录授权」后再试。`);
+    }
+    const fresh = await untilAbort(ensureFreshMcpOAuthTokens(entry.userId, oauthServer), signal);
+    if (!fresh?.access_token) {
+      throw new McpOAuthRequiredError(`MCP「${entry.server}」的 OAuth 授权已过期或失效，请在「设置 → MCP」中重新登录授权。`);
+    }
+    // 防止静态 Authorization 头覆盖 OAuthClientProvider 动态注入的 Bearer 令牌
+    headers = Object.fromEntries(Object.entries(spec.headers).filter(([k]) => k.toLowerCase() !== "authorization"));
+    authProvider = createRuntimeMcpOAuthProvider(entry.userId, oauthServer);
+  }
+  const requestInit = { headers };
   if (spec.type === "http") {
     try {
-      return await open(new StreamableHTTPClientTransport(url, { requestInit }));
+      return await open(new StreamableHTTPClientTransport(url, { requestInit, ...(authProvider ? { authProvider } : {}) }));
     } catch (err) {
       // 旧版 SSE 地址不接受 Streamable HTTP 的初始化 POST。
       if (!(err instanceof StreamableHTTPError) || ![-1, 400, 404, 405, 406, 415, 501].includes(err.code ?? 0)) throw err;
     }
   }
-  return open(new SSEClientTransport(url, { requestInit }));
+  return open(new SSEClientTransport(url, { requestInit, ...(authProvider ? { authProvider } : {}) }));
 }
 
-function acquire(userId: string, server: string, key: string, spec: ResolvedMcp): PoolEntry {
+function acquire(userId: string, server: string, key: string, spec: ResolvedMcp, oauthServer?: McpServer): PoolEntry {
   let entry = pool.get(key);
   if (!entry) {
     const fresh: PoolEntry = {
       key, userId, server, abort: new AbortController(), stderr: "", active: 0,
-      ready: Promise.resolve().then(() => connect(fresh, spec)).catch((err) => {
+      ready: Promise.resolve().then(() => connect(fresh, spec, oauthServer)).catch((err) => {
         retire(fresh);
         throw err;
       }),
@@ -532,10 +565,13 @@ function connectionFailed(entry: PoolEntry, err: unknown): boolean {
 }
 
 function diagnostic(spec: ResolvedMcp, err: unknown, stderr = ""): string {
+  if (err instanceof McpOAuthRequiredError) return err.message;
+  if (isOAuthUnauthorizedError(err)) return "OAuth 授权已过期或无效，请在「设置 → MCP」中重新登录授权";
   if (err instanceof Error && (err.name === "TimeoutError" || (err instanceof McpError && err.code === ErrorCode.RequestTimeout))) {
     return "请求超时";
   }
   if (err instanceof StreamableHTTPError || err instanceof SseError) {
+    if (err.code === 401) return "HTTP 401（需要认证；如果该服务支持 OAuth，请在「设置 → MCP」中开启 OAuth 登录并授权）";
     return err.code && err.code > 0 ? `HTTP ${err.code}` : "HTTP/SSE 协议错误";
   }
   if (spec.type !== "stdio") return err instanceof McpError ? `MCP 协议错误（${err.code}）` : "HTTP/SSE 连接或请求失败";
@@ -546,10 +582,10 @@ function diagnostic(spec: ResolvedMcp, err: unknown, stderr = ""): string {
   return message.replace(/\s+/g, " ").trim().slice(0, 320);
 }
 
-async function listTools(userId: string, server: string, key: string, spec: ResolvedMcp, signal: AbortSignal): Promise<IndexedTool[]> {
+async function listTools(userId: string, server: string, key: string, spec: ResolvedMcp, signal: AbortSignal, oauthServer?: McpServer): Promise<IndexedTool[]> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
-    const entry = acquire(userId, server, key, spec);
+    const entry = acquire(userId, server, key, spec, oauthServer);
     try {
       const client = await untilAbort(entry.ready, signal);
       const tools: IndexedTool[] = [];
@@ -566,6 +602,10 @@ async function listTools(userId: string, server: string, key: string, spec: Reso
       } while (cursor);
       return tools;
     } catch (err) {
+      if (isOAuthUnauthorizedError(err)) {
+        retire(entry);
+        throw new Error(diagnostic(spec, err, entry.stderr));
+      }
       const failed = connectionFailed(entry, err);
       if (failed && !signal.aborted) retire(entry);
       if (!failed || signal.aborted || attempt > 0) {
@@ -577,7 +617,7 @@ async function listTools(userId: string, server: string, key: string, spec: Reso
   }
 }
 
-function getIndex(userId: string, server: string, key: string, spec: ResolvedMcp, refresh: boolean): Promise<ToolIndex> {
+function getIndex(userId: string, server: string, key: string, spec: ResolvedMcp, refresh: boolean, oauthServer?: McpServer): Promise<ToolIndex> {
   const saved = toolCache().get(key);
   if (saved && !refresh) return Promise.resolve(saved);
   const running = discovery.get(key);
@@ -585,7 +625,7 @@ function getIndex(userId: string, server: string, key: string, spec: ResolvedMcp
   const abort = new AbortController();
   const ready = Promise.resolve().then(async () => {
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)]);
-    const tools = await listTools(userId, server, key, spec, signal);
+    const tools = await listTools(userId, server, key, spec, signal, oauthServer);
     signal.throwIfAborted();
     const index = { userId, server, updatedAt: Date.now(), tools };
     toolCache().set(key, index);
@@ -664,12 +704,13 @@ async function callUpstream(
   args: Record<string, unknown>,
   spec: ResolvedMcp,
   ask: boolean,
+  oauthServer?: McpServer,
 ): Promise<Reply> {
   if (server === DEVICE_BROWSER_MCP_NAME) {
     assertIsolatedBrowserArgs(args);
   }
   const subjectId = poolOwnerFor(userId, server, deviceActor);
-  const key = fingerprint(subjectId, server, spec);
+  const key = fingerprint(subjectId, server, spec, oauthServer);
   const sessionId = hub.liveSessionId(convKey);
   const toolKey = server === DEVICE_BROWSER_MCP_NAME ? DEVICE_BROWSER_TOOL_KEY :
     server === DEVICE_DESKTOP_MCP_NAME ? DEVICE_DESKTOP_TOOL_KEY : undefined;
@@ -689,8 +730,9 @@ async function callUpstream(
     }
     const current = scopeOf(userId, convKey);
     const next = Object.hasOwn(current.mcp, server) ? current.mcp[server] : undefined;
+    const nextOAuth = oauthTargetFor(current.serverIds[server]);
     const nextSubject = poolOwnerFor(userId, server, current.deviceActor);
-    if (startedIn !== generation || !next || fingerprint(nextSubject, server, next) !== key || (!ask && current.ask.has(server)) ||
+    if (startedIn !== generation || !next || fingerprint(nextSubject, server, next, nextOAuth) !== key || (!ask && current.ask.has(server)) ||
         hub.liveSessionId(convKey) !== sessionId) {
       throw new Error("会话或 MCP 授权已变更，请重新发起调用。");
     }
@@ -756,7 +798,7 @@ async function callUpstream(
 
   const runCall = async (holdLockUntil?: (tail: Promise<unknown>) => void): Promise<Reply> => {
     stillAllowed();
-    const entry = acquire(subjectId, server, key, spec);
+    const entry = acquire(subjectId, server, key, spec, oauthServer);
     if (activeRec) activeRec.entry = entry;
     let handOffRelease = false;
     try {
@@ -876,7 +918,7 @@ async function callUpstream(
 
 export async function mcpHubToolCall(userId: string, convKey: string, tool: string, args: Record<string, unknown>): Promise<Reply> {
   try {
-    const { mcp, ask, descriptions, deviceActor } = scopeOf(userId, convKey);
+    const { mcp, ask, descriptions, serverIds, deviceActor } = scopeOf(userId, convKey);
     const server = typeof args.server === "string" ? args.server.trim() : "";
     const spec = server && Object.hasOwn(mcp, server) ? mcp[server] : undefined;
     if (server && !spec) throw new Error(`MCP「${server}」未绑定到当前对话。`);
@@ -885,8 +927,16 @@ export async function mcpHubToolCall(userId: string, convKey: string, tool: stri
       case "list_mcp_servers": {
         const servers = Object.keys(mcp).sort().map((name) => {
           const subjectId = poolOwnerFor(userId, name, deviceActor);
-          const index = toolCache().get(fingerprint(subjectId, name, mcp[name]!));
-          return { server: name, description: descriptions[name], ask: ask.has(name), cached: !!index, toolCount: index?.tools.length ?? 0 };
+          const oauthServer = oauthTargetFor(serverIds[name]);
+          const index = toolCache().get(fingerprint(subjectId, name, mcp[name]!, oauthServer));
+          return {
+            server: name,
+            description: descriptions[name],
+            ask: ask.has(name),
+            cached: !!index,
+            toolCount: index?.tools.length ?? 0,
+            ...(oauthServer ? { oauth: getMcpOAuthStatus(subjectId, oauthServer) } : {}),
+          };
         });
         return { text: JSON.stringify({ servers }) };
       }
@@ -897,16 +947,18 @@ export async function mcpHubToolCall(userId: string, convKey: string, tool: stri
           ? Math.min(20, Math.max(1, Math.trunc(args.limit))) : 5;
         const targets = (server ? [server] : Object.keys(mcp).sort()).map((name) => {
           const spec = mcp[name]!;
+          const oauthServer = oauthTargetFor(serverIds[name]);
           const subjectId = poolOwnerFor(userId, name, deviceActor);
-          const key = fingerprint(subjectId, name, spec);
-          return { name, key, index: getIndex(subjectId, name, key, spec, args.refresh === true) };
+          const key = fingerprint(subjectId, name, spec, oauthServer);
+          return { name, key, index: getIndex(subjectId, name, key, spec, args.refresh === true, oauthServer) };
         });
         const indices = await Promise.allSettled(targets.map(({ index }) => index));
         const current = scopeOf(userId, convKey);
         const warnings: string[] = [];
         const matches = targets.flatMap(({ name, key }, i) => {
           const nextSubject = poolOwnerFor(userId, name, current.deviceActor);
-          if (!Object.hasOwn(current.mcp, name) || fingerprint(nextSubject, name, current.mcp[name]!) !== key) {
+          const nextOAuth = oauthTargetFor(current.serverIds[name]);
+          if (!Object.hasOwn(current.mcp, name) || fingerprint(nextSubject, name, current.mcp[name]!, nextOAuth) !== key) {
             warnings.push(`${name} · MCP 配置已更新，请重新搜索。`);
             return [];
           }
@@ -934,7 +986,17 @@ export async function mcpHubToolCall(userId: string, convKey: string, tool: stri
         if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) {
           throw new Error("arguments 必须是 JSON 对象。");
         }
-        return await callUpstream(userId, convKey, deviceActor, server, name, (input ?? {}) as Record<string, unknown>, spec, ask.has(server));
+        return await callUpstream(
+          userId,
+          convKey,
+          deviceActor,
+          server,
+          name,
+          (input ?? {}) as Record<string, unknown>,
+          spec,
+          ask.has(server),
+          oauthTargetFor(serverIds[server]),
+        );
       }
       default:
         throw new Error(`没有工具 ${tool}`);

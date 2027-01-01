@@ -26,14 +26,60 @@ import { hub } from "../../core/hub.js";
 import { config } from "../../core/config.js";
 import { shellInfo } from "../../core/servers.js";
 import { canUseMcp, claudeMachineMcp, createMcp, deleteMcp, getMcp, listUsableMcp, MACHINE_PREFIX, MCP_LIMITS, mcpView, setMcpUserValues, updateMcp, type McpInput, type McpServer } from "../../core/mcp.js";
+import { cancelMcpOAuthFlow, completeMcpOAuthManual, disconnectMcpOAuth, getMcpOAuthFlow, getMcpOAuthView, startMcpOAuthFlow } from "../../core/mcp-oauth.js";
 import { activeSkills } from "../../core/skills.js";
 import { memoSources, parseExpertMemoChanges, setExpertMemoAccess, sourceSettings } from "../../core/memo-sources.js";
 import { syncMemoIndexAccess } from "../../core/memo-index.js";
 import { getUser, isAdmin, type User } from "../../core/users.js";
 import { getExpertOrder, setExpertOrder } from "../../core/ui-prefs.js";
-import { HttpError, readJsonBody, sendJson } from "./http.js";
+import { HttpError, isHttps, readJsonBody, sameOrigin, sendJson, viaTrustedProxy } from "./http.js";
+import { listening } from "./listen.js";
 
 const bad = (err: unknown) => (err instanceof HttpError ? err : new HttpError(400, err instanceof Error ? err.message : String(err)));
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
+
+/**
+ * 推导 OAuth 回调地址：
+ * - 优先取当前浏览器/客户端同源 origin（支持反代 HTTPS 与 localhost/127.0.0.1 自动回调）；
+ * - 若当前为局域网纯 HTTP 访问（如 http://192.168.x.x:3800），多数 OAuth 服务（如 Notion）会拒绝非 HTTPS 非回环回调，
+ *   因此自动回退为 RFC 8252 回环地址 http://127.0.0.1:<port>/api/mcp/oauth/callback 并提示用户粘贴回调地址。
+ */
+function resolveMcpOAuthRedirect(req: IncomingMessage, requestedOrigin?: unknown): { redirectUri: string; manualRecommended: boolean } {
+  const fwdHost = viaTrustedProxy(req) ? req.headers["x-forwarded-host"] : undefined;
+  const allowedHosts = [req.headers.host, ...(Array.isArray(fwdHost) ? fwdHost : fwdHost ? [fwdHost] : [])]
+    .map((h) => h?.split(",")[0]?.trim())
+    .filter((h): h is string => !!h);
+
+  let originUrl: URL | undefined;
+  if (typeof req.headers.origin === "string" && sameOrigin(req)) {
+    try {
+      const parsed = new URL(req.headers.origin);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") originUrl = parsed;
+    } catch {}
+  }
+  if (!originUrl && typeof requestedOrigin === "string" && requestedOrigin.trim()) {
+    try {
+      const parsed = new URL(requestedOrigin.trim());
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && allowedHosts.includes(parsed.host)) {
+        originUrl = parsed;
+      }
+    } catch {}
+  }
+  if (!originUrl) {
+    const host = allowedHosts[0] || `127.0.0.1:${listening()?.port ?? 3800}`;
+    originUrl = new URL(`${isHttps(req) ? "https" : "http"}://${host}`);
+  }
+
+  if (originUrl.protocol === "https:" || isLoopbackHostname(originUrl.hostname)) {
+    return { redirectUri: `${originUrl.origin}/api/mcp/oauth/callback`, manualRecommended: false };
+  }
+  const port = listening()?.port || originUrl.port || "3800";
+  return { redirectUri: `http://127.0.0.1:${port}/api/mcp/oauth/callback`, manualRecommended: true };
+}
 
 function prepareMemoAccess(owner: string, raw: unknown) {
   const changes = parseExpertMemoChanges(owner, raw);
@@ -276,6 +322,60 @@ export async function handleExpertsApi(req: IncomingMessage, res: ServerResponse
       throw bad(err);
     }
     return true;
+  }
+
+  const mo = /^\/api\/mcp\/(m_[a-f0-9]+)\/oauth(?:\/(start|status|callback|cancel))?$/.exec(p);
+  if (mo) {
+    const server = getMcp(mo[1]!);
+    if (!server || !canUseMcp(user.id, server)) throw new HttpError(404, "这个 MCP 不存在");
+    const action = mo[2];
+    if (action === "start" && method === "POST") {
+      const body = await readJsonBody<{ redirectOrigin?: unknown }>(req);
+      const { redirectUri, manualRecommended } = resolveMcpOAuthRedirect(req, body.redirectOrigin);
+      try {
+        const flow = await startMcpOAuthFlow({ userId: user.id, server, redirectUri, manualRecommended });
+        sendJson(res, 200, { flow, oauth: getMcpOAuthView(server, user.id, server.owner === user.id) });
+      } catch (err) {
+        throw bad(err);
+      }
+      return true;
+    }
+    if (action === "status" && method === "GET") {
+      const parsed = new URL(req.url ?? "/", "http://local");
+      const flowId = parsed.searchParams.get("flowId") ?? undefined;
+      sendJson(res, 200, {
+        flow: getMcpOAuthFlow(user.id, server.id, flowId),
+        oauth: getMcpOAuthView(server, user.id, server.owner === user.id),
+      });
+      return true;
+    }
+    if (action === "callback" && method === "POST") {
+      const body = await readJsonBody<{ flowId?: unknown; input?: unknown }>(req);
+      try {
+        await completeMcpOAuthManual({
+          userId: user.id,
+          serverId: server.id,
+          flowId: typeof body.flowId === "string" ? body.flowId : "",
+          input: typeof body.input === "string" ? body.input : "",
+        });
+        sendJson(res, 200, { ok: true, oauth: getMcpOAuthView(server, user.id, server.owner === user.id) });
+      } catch (err) {
+        throw bad(err);
+      }
+      return true;
+    }
+    if (action === "cancel" && method === "POST") {
+      const body = await readJsonBody<{ flowId?: unknown }>(req);
+      cancelMcpOAuthFlow(user.id, server.id, typeof body.flowId === "string" ? body.flowId : undefined);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if (!action && method === "DELETE") {
+      disconnectMcpOAuth(user.id, server.id);
+      sendJson(res, 200, { ok: true, oauth: getMcpOAuthView(server, user.id, server.owner === user.id) });
+      return true;
+    }
+    return false;
   }
 
   const mv = /^\/api\/mcp\/(m_[a-f0-9]+)\/values$/.exec(p);

@@ -14,6 +14,7 @@ export const CORE_CONFIG_FILES = [
   "expert-tools.json",
   "mcp.json",
   "mcp-values.json",
+  "mcp-oauth.json",
   "tasks.json",
   "scheduled.json",
   "feishu-links.json",

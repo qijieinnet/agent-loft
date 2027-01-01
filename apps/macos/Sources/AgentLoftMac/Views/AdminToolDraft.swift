@@ -82,6 +82,7 @@ struct ToolDraft: Equatable {
     var environment: [ToolField] = []
     var process: Bool { fields["type"] == .string("stdio") }
     var shared: Bool { fields["shared"] == .bool(true) }
+    var oauthEnabled: Bool { !process && fields["oauthEnabled"] == .bool(true) }
 
     init(kind: ToolEditorTarget.Kind, item: SettingValue, list: SettingValue) {
         fields = item.object
@@ -89,6 +90,13 @@ struct ToolDraft: Equatable {
         case .mcp:
             if item == .null { fields["type"] = .string(list["stdio"].bool == true ? "stdio" : "http") }
             fields["arguments"] = .string(item["args"].agentStrings.joined(separator: "\n"))
+            let oauth = item["oauth"]
+            fields["oauthEnabled"] = .bool(oauth["enabled"].bool == true)
+            fields["oauthClientId"] = .string(oauth["clientId"].string ?? "")
+            fields["oauthClientSecret"] = .string("")
+            fields["oauthClearSecret"] = .bool(false)
+            fields["oauthHasSecret"] = .bool(oauth["hasClientSecret"].bool == true)
+            fields["oauthScope"] = .string(oauth["scope"].string ?? "")
             if item["mine"].bool == false {
                 pairs = item[process ? "env" : "headers"].array.filter { $0["secret"].bool == true }.map { ToolField($0) }
             } else {
@@ -169,6 +177,21 @@ struct ToolDraft: Equatable {
                 guard let address = URL(string: raw), ["http", "https"].contains(address.scheme?.lowercased() ?? ""),
                       address.host?.isEmpty == false else { throw LoftAPIError.conflict("请填写完整的 http:// 或 https:// 地址") }
                 payload["url"] = .string(raw)
+                if oauthEnabled {
+                    var oauthPayload: AgentFields = [
+                        "enabled": .bool(true),
+                        "clientId": .string((fields["oauthClientId"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
+                        "scope": .string((fields["oauthScope"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
+                    ]
+                    if fields["oauthClearSecret"] == .bool(true) {
+                        oauthPayload["clientSecret"] = .null
+                    } else if let secret = fields["oauthClientSecret"]?.string, !secret.isEmpty {
+                        oauthPayload["clientSecret"] = .string(secret)
+                    }
+                    payload["oauth"] = .object(oauthPayload)
+                } else {
+                    payload["oauth"] = .object(["enabled": .bool(false)])
+                }
             }
         }
         payload["description"] = .string(description)

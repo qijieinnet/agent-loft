@@ -117,11 +117,16 @@ export function resolveBuiltinMcp(
   deviceUserId: string | null = owner,
 ) {
   const picked = bot?.tools ? bot.tools.mcp : builtinAgentDefaults(owner)[engine].mcp;
-  const base = resolveMcp({ owner, engine, mcp: picked ?? [] }, getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner));
+  const base = resolveMcp(
+    { owner, engine, mcp: picked ?? [] },
+    getUser(owner)?.role === "admin" && (!bot?.tools || owner === bot.owner),
+    { includeOAuthToken: process.env.AGENT_LOFT_MCP_HUB === "0" },
+  );
   const device = engine === "trae" ? { mcp: {}, descriptions: {}, ask: [] } : resolvedDeviceControlMcp(deviceUserId);
   return {
     mcp: { ...base.mcp, ...device.mcp },
     descriptions: { ...base.descriptions, ...device.descriptions },
+    serverIds: base.serverIds,
     ask: [...new Set([...base.ask, ...device.ask])],
     machine: base.machine,
   };

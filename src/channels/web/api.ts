@@ -167,6 +167,7 @@ import { handleLibraryApi } from "./library-api.js";
 import { attachToConversation, canSeeFile, deleteConversationFiles, getLibraryFile } from "../../core/library.js";
 import { handleSkillsApi } from "./skills-api.js";
 import { handleExpertsApi } from "./experts-api.js";
+import { completeMcpOAuthByState } from "../../core/mcp-oauth.js";
 import { availableExperts, canUseExpert, expertWorkspacePath, getExpert, isBuiltin } from "../../core/experts.js";
 import { botExpertSelection } from "../../core/feishu-experts.js";
 import { expertBrief } from "./experts-api.js";
@@ -871,6 +872,77 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const user = currentUser(req);
 
   // ----- 无需登录 -----
+  if (p === "/api/mcp/oauth/callback" && method === "GET") {
+    const result = await completeMcpOAuthByState({
+      state: url.searchParams.get("state"),
+      code: url.searchParams.get("code"),
+      error: url.searchParams.get("error"),
+      errorDescription: url.searchParams.get("error_description"),
+    });
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const title = result.ok ? "授权成功" : "授权未完成";
+    const heading = result.ok
+      ? `已完成「${result.serverName ?? "MCP"}」授权`
+      : result.serverName
+        ? `「${result.serverName}」授权失败`
+        : "OAuth 授权失败";
+    const detail = result.ok
+      ? "令牌已安全保存到 Agent Loft，你可以关闭此页面并返回应用。"
+      : result.error ?? "请回到 Agent Loft 重新发起登录。";
+    const payload = JSON.stringify({
+      type: "agent-loft:mcp-oauth",
+      ok: result.ok,
+      serverId: result.serverId ?? "",
+      error: result.error ?? "",
+    }).replace(/</g, "\\u003c");
+    const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${esc(title)} · Agent Loft</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f6f7f9; color: #181a1f; padding: 24px; box-sizing: border-box; }
+  @media (prefers-color-scheme: dark) { body { background: #14161a; color: #eceff4; } .card { background: #1c1f26; border-color: #2c313c; } .sub { color: #9aa3b2; } }
+  .card { width: min(440px, 100%); background: #fff; border: 1px solid #e4e7ec; border-radius: 16px; padding: 28px 24px; text-align: center; box-shadow: 0 8px 30px rgba(0,0,0,0.06); }
+  .badge { width: 48px; height: 48px; margin: 0 auto 14px; border-radius: 999px; display: grid; place-items: center; font-size: 24px; font-weight: 600; background: ${result.ok ? "rgba(22,163,74,.14)" : "rgba(220,38,38,.14)"}; color: ${result.ok ? "#16a34a" : "#dc2626"}; }
+  h1 { margin: 0 0 8px; font-size: 18px; line-height: 1.4; }
+  .sub { margin: 0; font-size: 14px; line-height: 1.6; color: #5b6472; word-break: break-word; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${result.ok ? "✓" : "!"}</div>
+    <h1>${esc(heading)}</h1>
+    <p class="sub">${esc(detail)}</p>
+  </div>
+  <script nonce="${nonce}">
+    try {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(${payload}, window.location.origin);
+      }
+      if (${result.ok ? "true" : "false"}) {
+        setTimeout(function () { try { window.close(); } catch (_) {} }, 900);
+      }
+    } catch (_) {}
+  </script>
+</body>
+</html>`;
+    res.writeHead(result.ok ? 200 : 400, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+      "Content-Length": Buffer.byteLength(html),
+    });
+    res.end(html);
+    return;
+  }
   if (p === "/api/server/identity" && method === "GET") {
     const cfg = config().servers;
     sendJson(res, 200, { ...serverIdentity(), name: selfName(cfg), icon: cfg.selfIcon, version: RUNNING_VERSION, authModes: ["cookie", "device-token"] });

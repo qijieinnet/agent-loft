@@ -507,9 +507,10 @@ export type ExpertRuntime = {
 };
 
 /** 专家选中的 MCP 解析成启动参数。机器上的：Claude 读 ~/.claude.json，Codex 只要名字（由它自己按 config.toml 起） */
-export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, admin: boolean) {
+export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, admin: boolean, opts: { includeOAuthToken?: boolean } = {}) {
   const mcp = new Map<string, ResolvedMcp>();
   const descriptions = new Map<string, string>();
+  const serverIds = new Map<string, string>();
   const ask = new Set<string>();
   const machine: string[] = [];
   const claudeMachine = admin && expert.engine === "claude" && expert.mcp.some(isMachineId) ? claudeMachineMcp() : {};
@@ -521,6 +522,7 @@ export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, adm
       else if (Object.hasOwn(claudeMachine, name)) {
         mcp.set(name, claudeMachine[name]!);
         descriptions.delete(name);
+        serverIds.delete(name);
         ask.delete(name);
       }
       continue;
@@ -528,13 +530,20 @@ export function resolveMcp(expert: Pick<Expert, "owner" | "engine" | "mcp">, adm
     // expert.owner 在这里是用这个专家的人（见 expertRuntime）
     const s = getMcp(id);
     if (!s || !canUseMcp(expert.owner, s)) continue;
-    mcp.set(s.name, specOf(s, expert.owner));
+    mcp.set(s.name, specOf(s, expert.owner, opts));
     descriptions.set(s.name, s.description ?? "");
+    serverIds.set(s.name, s.id);
     // 别人共享的：调用前一律先问
     if (s.ask || s.owner !== expert.owner) ask.add(s.name);
     else ask.delete(s.name);
   }
-  return { mcp: Object.fromEntries(mcp), ask: [...ask], machine, descriptions: Object.fromEntries(descriptions) };
+  return {
+    mcp: Object.fromEntries(mcp),
+    ask: [...ask],
+    machine,
+    descriptions: Object.fromEntries(descriptions),
+    serverIds: Object.fromEntries(serverIds),
+  };
 }
 
 /** 专家名转成子智能体的短名：Agent 工具里模型用它来点名 */
@@ -565,7 +574,11 @@ export function expertRuntime(
   const tools = expertTools(owner, expert);
   const admin = getUser(owner)?.role === "admin";
   const active = new Map(activeSkills(owner).map((s) => [s.id, s]));
-  const baseMcp = resolveMcp({ owner, engine: expert.engine, mcp: tools.mcp }, admin);
+  const baseMcp = resolveMcp(
+    { owner, engine: expert.engine, mcp: tools.mcp },
+    admin,
+    { includeOAuthToken: process.env.AGENT_LOFT_MCP_HUB === "0" },
+  );
   const deviceUserId = opts.deviceUserId !== undefined ? opts.deviceUserId : owner;
   const device = expert.access === "exec" && expert.engine !== "trae" ? resolvedDeviceControlMcp(deviceUserId) : { mcp: {}, descriptions: {}, ask: [] };
   const mcp = { ...baseMcp.mcp, ...device.mcp };
@@ -582,7 +595,7 @@ export function expertRuntime(
       if ((expert.shared && !sub.shared) || !canUseExpert(owner, sub.id)) continue;
       const subTools = expertTools(owner, sub);
       const access = accessRank(sub.access) > accessRank(expert.access) ? expert.access : sub.access;
-      const subMcp = resolveMcp({ owner, engine: sub.engine, mcp: subTools.mcp }, admin).mcp;
+      const subMcp = resolveMcp({ owner, engine: sub.engine, mcp: subTools.mcp }, admin, { includeOAuthToken: true }).mcp;
       subagents.push({
         key: subagentKey(sub.name, taken),
         name: sub.name,

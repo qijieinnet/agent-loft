@@ -349,3 +349,312 @@
 .avatar-field .btn[hidden] {
   display: none;
 }
+
+/* ---- MCP OAuth 登录与状态 ---- */
+
+.mcp-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mcp-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mcp-oauth-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  background: var(--bg-soft);
+  color: var(--fg-soft);
+}
+
+.mcp-oauth-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.mcp-oauth-pill.ok {
+  color: var(--ok, #16a34a);
+  background: color-mix(in srgb, var(--ok, #16a34a) 12%, transparent);
+}
+
+.mcp-oauth-pill.pending,
+.mcp-oauth-pill.warn {
+  color: #d97706;
+  background: color-mix(in srgb, #d97706 12%, transparent);
+}
+
+.mcp-oauth-pill.err {
+  color: var(--danger, #dc2626);
+  background: color-mix(in srgb, var(--danger, #dc2626) 12%, transparent);
+}
+
+.mcp-auth-seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  align-self: flex-start;
+  gap: 2px;
+}
+
+.mcp-auth-seg button {
+  padding: 6px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--fg-soft);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.mcp-auth-seg button.on {
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.mcp-oauth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-soft);
+}
+
+.mcp-oauth-box[hidden] {
+  display: none;
+}
+
+.mcp-oauth-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-soft);
+}
+
+.mcp-oauth-strip > span:not(.mcp-oauth-arrow) {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+
+.mcp-oauth-arrow {
+  color: var(--fg-faint);
+}
+
+.mcp-oauth-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mcp-oauth-status-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mcp-oauth-issuer {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--fg-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.mcp-oauth-adv {
+  font-size: 13px;
+}
+
+.mcp-oauth-adv > summary {
+  cursor: pointer;
+  color: var(--fg-soft);
+  user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-oauth-adv > summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.mcp-oauth-adv[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.mcp-oauth-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.mcp-oauth-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.mcp-oauth-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mcp-oauth-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.mcp-oauth-step.active {
+  border-color: var(--accent, var(--fg));
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.mcp-oauth-step.done {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 40%, var(--border));
+  color: var(--ok, #16a34a);
+}
+
+.mcp-oauth-step.err {
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 45%, var(--border));
+  color: var(--danger, #dc2626);
+}
+
+.mcp-oauth-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  flex-shrink: 0;
+  background: var(--bg-soft);
+}
+
+.mcp-oauth-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 12px;
+  border-radius: 12px;
+  background: var(--bg-soft);
+  text-align: center;
+}
+
+.mcp-oauth-waiting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.mcp-oauth-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.mcp-oauth-sub {
+  font-size: 12px;
+  color: var(--fg-faint);
+  word-break: break-all;
+}
+
+.mcp-oauth-cta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.mcp-oauth-error {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger, #dc2626) 8%, transparent);
+  color: var(--danger, #dc2626);
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.mcp-oauth-manual {
+  font-size: 13px;
+}
+
+.mcp-oauth-manual > summary {
+  cursor: pointer;
+  color: var(--fg-soft);
+  user-select: none;
+}
+
+.mcp-oauth-manual-title {
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+.mcp-oauth-manual-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mcp-oauth-manual-row {
+  display: flex;
+  gap: 8px;
+}
+
+.mcp-oauth-manual-row input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.mcp-oauth-inline-err {
+  color: var(--danger, #dc2626);
+  font-size: 12px;
+}

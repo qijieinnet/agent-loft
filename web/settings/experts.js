@@ -610,6 +610,20 @@ function mcpTypeLabel(type) {
   return type === "stdio" ? "本机进程" : type.toUpperCase();
 }
 
+function mcpOAuthMeta(oauth) {
+  if (!oauth?.enabled) return null;
+  if (oauth.status === "authorized") return { cls: "ok", label: "OAuth 已授权" };
+  if (oauth.status === "expired") return { cls: "warn", label: "授权已过期" };
+  if (oauth.status === "error") return { cls: "err", label: "授权异常" };
+  return { cls: "pending", label: "待授权" };
+}
+
+function mcpOAuthPill(oauth) {
+  const meta = mcpOAuthMeta(oauth);
+  if (!meta) return null;
+  return h("span", { class: `mcp-oauth-pill ${meta.cls}` }, h("i", { class: "mcp-oauth-dot" }), meta.label);
+}
+
 /** 这个账号能不能添加本机进程（stdio）MCP：只有管理员 */
 let canStdio = true;
 
@@ -623,8 +637,8 @@ function renderMcp(box, data, reload) {
       h(
         "p",
         { class: "skill-note" },
-        "添加服务后，在「专家与引擎」选择使用它的专家。共享时会公开地址和命令，标为密钥的值由每人单独填写。其他人调用共享工具前需要确认。" +
-          (canStdio ? "" : "本机进程（stdio）会在服务器上直接执行命令，只有管理员能添加。"),
+        "添加服务后，在「专家与引擎」中选择启用。远程 MCP 支持 OAuth 登录与共享（各自独立授权 / 填写密钥）。" +
+          (canStdio ? "" : "本机进程仅管理员可添加。"),
       ),
       h("div", { class: "skill-head-btns" }, settingsLink("experts", "选择加载的专家"), h("button", { class: "btn primary", onclick: () => openMcpEditor(null, reload) }, icon("plus"), "添加")),
     ),
@@ -634,37 +648,300 @@ function renderMcp(box, data, reload) {
           { class: "task-list" },
           data.servers.map((s) => {
             const secrets = [...(s.env ?? []), ...(s.headers ?? [])].filter((p) => p.secret);
-            const open = () => (s.mine ? openMcpEditor(s, reload) : secrets.length ? openMcpValues(s, secrets, reload) : null);
+            const oauthOn = s.oauth?.enabled === true;
+            const oauthAuthed = oauthOn && s.oauth.status === "authorized";
+            const open = () => (s.mine ? openMcpEditor(s, reload) : oauthOn && !oauthAuthed ? openMcpOAuthModal(s, reload) : secrets.length ? openMcpValues(s, secrets, reload) : null);
             const more = h("button", { class: "icon-btn", title: "更多" }, icon("more"));
-            more.onclick = () =>
-              showMenu(
-                more,
-                s.mine
-                  ? [{ label: "编辑…", onclick: () => openMcpEditor(s, reload) }, "sep", { label: "删除", danger: true, onclick: () => removeMcp(s, reload) }]
-                  : [{ label: secrets.length ? "填写我的密钥…" : "不需要填写密钥", onclick: () => secrets.length && openMcpValues(s, secrets, reload) }],
-              );
+            more.onclick = () => {
+              const items = [];
+              if (oauthOn) {
+                items.push({ label: oauthAuthed ? "重新授权…" : "登录授权…", onclick: () => openMcpOAuthModal(s, reload) });
+                if (oauthAuthed || s.oauth.status === "expired" || s.oauth.status === "error") {
+                  items.push({ label: "断开授权", danger: true, onclick: () => disconnectMcpOAuthUi(s, reload) });
+                }
+                items.push("sep");
+              }
+              if (s.mine) {
+                items.push({ label: "编辑…", onclick: () => openMcpEditor(s, reload) }, "sep", { label: "删除", danger: true, onclick: () => removeMcp(s, reload) });
+              } else if (secrets.length) {
+                items.push({ label: "填写我的密钥…", onclick: () => openMcpValues(s, secrets, reload) });
+              } else if (!oauthOn) {
+                items.push({ label: "不需要填写密钥", onclick: () => {} });
+              }
+              showMenu(more, items);
+            };
             const missing = !s.mine && secrets.some((p) => !p.set);
+            const loginBtn = oauthOn && !oauthAuthed
+              ? h("button", { class: "btn small primary", onclick: () => openMcpOAuthModal(s, reload) }, s.oauth.status === "expired" || s.oauth.status === "error" ? "重新授权" : "登录授权")
+              : null;
             return h(
               "div",
               { class: "task-card skill-card" },
-              h("div", { class: "task-top" }, h("button", { class: "task-title skill-name", onclick: open }, s.name), more),
+              h(
+                "div",
+                { class: "task-top" },
+                h("div", { class: "mcp-card-title" }, h("button", { class: "task-title skill-name", onclick: open }, s.name), mcpOAuthPill(s.oauth)),
+                h("div", { class: "mcp-card-actions" }, loginBtn, more),
+              ),
               h(
                 "div",
                 { class: "task-meta" },
-                s.mine ? (s.shared ? h("span", {}, "已共享给所有人") : null) : h("span", {}, `${s.ownerName} 共享`),
+                s.mine ? (s.shared ? h("span", {}, "已共享") : null) : h("span", {}, `${s.ownerName} 共享`),
                 h("span", {}, mcpTypeLabel(s.type)),
                 h("span", { class: "mono" }, s.type === "stdio" ? [s.command, ...s.args].join(" ") : s.url),
-                !s.runnable ? h("span", { class: "skill-warn" }, "已停用：本机进程只有管理员能用，请改用 HTTP 或删除") : null,
-                missing ? h("span", { class: "skill-warn" }, "密钥没填") : null,
+                !s.runnable ? h("span", { class: "skill-warn" }, "已停用：本机进程仅管理员可用") : null,
+                missing ? h("span", { class: "skill-warn" }, "密钥未填") : null,
+                oauthOn && s.oauth.lastError && !oauthAuthed ? h("span", { class: "skill-warn" }, s.oauth.lastError) : null,
                 s.ask || !s.mine ? h("span", {}, "调用前询问") : null,
-                h("span", {}, s.usedBy.length ? `${s.usedBy.join("、")} 在用` : "还没有专家用它"),
+                h("span", {}, s.usedBy.length ? `${s.usedBy.join("、")} 在用` : "未分配专家"),
               ),
               s.description ? h("div", { class: "task-prompt" }, s.description) : null,
             );
           }),
         )
-      : h("div", { class: "tasks-empty" }, h("div", { class: "t" }, "还没有 MCP"), h("div", { class: "s" }, "点「添加」：本机进程（比如 npx -y some-mcp、python -m server）或者 HTTP 地址。")),
+      : h("div", { class: "tasks-empty" }, h("div", { class: "t" }, "还没有 MCP"), h("div", { class: "s" }, "点击「添加」接入远程 OAuth MCP（如 Notion）或本机进程。")),
   );
+}
+
+async function disconnectMcpOAuthUi(s, reload) {
+  const sure = await confirmDialog({
+    title: `断开「${s.name}」的 OAuth 授权？`,
+    message: "将清除你保存的访问令牌，重新授权前该 MCP 无法调用。",
+    confirmText: "断开授权",
+    danger: true,
+  });
+  if (!sure) return;
+  try {
+    await api(`/api/mcp/${s.id}/oauth`, { method: "DELETE" });
+    toast("已断开 OAuth 授权");
+    void reload();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function openMcpOAuthModal(s, reload) {
+  let flow = null;
+  let timer = null;
+  let closed = false;
+  let popup = null;
+  let manualSubmitting = false;
+
+  const stop = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    window.removeEventListener("message", onMessage);
+  };
+
+  const body = h("div", { class: "modal-body mcp-oauth-modal" });
+  const foot = h("div", { class: "modal-foot" });
+
+  const cleanupOnClose = async () => {
+    if (closed) return true;
+    closed = true;
+    stop();
+    if (flow && flow.status === "pending") {
+      void api(`/api/mcp/${s.id}/oauth/cancel`, { method: "POST", body: { flowId: flow.flowId } }).catch(() => {});
+    }
+    return true;
+  };
+
+  const close = modal({
+    title: `${s.name} · OAuth 登录`,
+    body,
+    foot,
+    beforeClose: cleanupOnClose,
+  });
+
+  const finishSuccess = () => {
+    if (closed) return;
+    closed = true;
+    stop();
+    try { popup?.close(); } catch {}
+    close();
+    toast(`已完成「${s.name}」OAuth 授权`);
+    void reload();
+  };
+
+  const onMessage = (e) => {
+    if (e.origin !== window.location.origin) return;
+    const msg = e.data;
+    if (!msg || msg.type !== "agent-loft:mcp-oauth" || msg.serverId !== s.id) return;
+    if (msg.ok) finishSuccess();
+    else renderState("error", msg.error || "授权未完成");
+  };
+  window.addEventListener("message", onMessage);
+
+  const openAuthWindow = (url) => {
+    popup = window.open(url, "agent_loft_mcp_oauth", "width=620,height=760");
+  };
+
+  const renderStepper = (activeIdx, failed = false) => {
+    const steps = ["发现服务端", "浏览器授权", "保存令牌"];
+    return h(
+      "div",
+      { class: "mcp-oauth-steps" },
+      steps.map((label, idx) => {
+        const cls = idx < activeIdx ? "done" : idx === activeIdx ? (failed ? "err" : "active") : "";
+        return h("div", { class: `mcp-oauth-step ${cls}` }, h("span", { class: "mcp-oauth-num" }, idx < activeIdx ? "✓" : String(idx + 1)), h("span", {}, label));
+      }),
+    );
+  };
+
+  const renderState = (stage, errText = "") => {
+    if (closed) return;
+    if (stage === "starting") {
+      fill(
+        body,
+        renderStepper(0),
+        h("div", { class: "mcp-oauth-center" }, h("span", { class: "spinner" }), h("div", { class: "mcp-oauth-title" }, "正在发现 OAuth 配置并注册客户端…"), h("div", { class: "mcp-oauth-sub mono" }, s.url ?? "")),
+      );
+      fill(foot, h("button", { class: "btn", onclick: () => { void cleanupOnClose(); close(); } }, "取消"));
+      return;
+    }
+
+    if (stage === "error") {
+      stop();
+      fill(
+        body,
+        renderStepper(flow ? 1 : 0, true),
+        h("div", { class: "mcp-oauth-error" }, errText || "授权失败，请重试"),
+      );
+      fill(
+        foot,
+        h("button", { class: "btn", onclick: () => { void cleanupOnClose(); close(); } }, "关闭"),
+        h("button", { class: "btn primary", onclick: () => void startFlow() }, "重新授权"),
+      );
+      return;
+    }
+
+    if (stage === "pending" && flow) {
+      const manualInput = h("input", {
+        type: "text",
+        autocomplete: "off",
+        spellcheck: "false",
+        placeholder: "粘贴跳转后的完整回调地址（包含 code=...）",
+      });
+      const manualErr = h("div", { class: "mcp-oauth-inline-err", hidden: true });
+      const manualBtn = h("button", { type: "button", class: "btn small primary" }, "提交");
+      const submitManual = async () => {
+        const val = manualInput.value.trim();
+        if (!val || manualSubmitting) return;
+        manualSubmitting = true;
+        manualBtn.disabled = true;
+        manualErr.hidden = true;
+        try {
+          await api(`/api/mcp/${s.id}/oauth/callback`, { method: "POST", body: { flowId: flow.flowId, input: val } });
+          finishSuccess();
+        } catch (err) {
+          manualErr.textContent = err.message;
+          manualErr.hidden = false;
+        } finally {
+          manualSubmitting = false;
+          manualBtn.disabled = false;
+        }
+      };
+      manualBtn.onclick = () => void submitManual();
+      manualInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void submitManual();
+        }
+      });
+
+      const copyBtn = h("button", {
+        type: "button",
+        class: "btn small ghost",
+        onclick: async () => {
+          try {
+            await navigator.clipboard.writeText(flow.authorizationUrl);
+            toast("已复制授权链接");
+          } catch {
+            toast("复制失败");
+          }
+        },
+      }, "复制链接");
+
+      const manualBox = h(
+        "div",
+        { class: "mcp-oauth-manual-body" },
+        h("div", { class: "mcp-oauth-manual-row" }, manualInput, manualBtn),
+        manualErr,
+      );
+
+      const manualSection = flow.manualRecommended
+        ? h("div", { class: "mcp-oauth-manual open" }, h("div", { class: "mcp-oauth-manual-title" }, "完成授权后粘贴浏览器跳转地址"), manualBox)
+        : h("details", { class: "mcp-oauth-manual" }, h("summary", {}, "没有自动返回？手动粘贴回调地址"), manualBox);
+
+      fill(
+        body,
+        renderStepper(1),
+        h(
+          "div",
+          { class: "mcp-oauth-center" },
+          h("div", { class: "mcp-oauth-waiting" }, h("span", { class: "spinner" }), h("span", {}, "等待在浏览器中完成授权…")),
+          h(
+            "div",
+            { class: "mcp-oauth-cta" },
+            h("button", { type: "button", class: "btn primary", onclick: () => openAuthWindow(flow.authorizationUrl) }, "打开授权页"),
+            copyBtn,
+          ),
+        ),
+        manualSection,
+      );
+      fill(foot, h("button", { class: "btn", onclick: () => { void cleanupOnClose(); close(); } }, "取消"));
+    }
+  };
+
+  const poll = async () => {
+    if (closed || !flow) return;
+    try {
+      const res = await api(`/api/mcp/${s.id}/oauth/status?flowId=${encodeURIComponent(flow.flowId)}`);
+      if (closed) return;
+      if (res.flow?.status === "done" || (!res.flow && res.oauth?.status === "authorized")) {
+        finishSuccess();
+        return;
+      }
+      if (res.flow?.status === "error") {
+        renderState("error", res.flow.error || "授权失败");
+        return;
+      }
+      if (res.flow?.status === "cancelled") {
+        renderState("error", "授权已取消");
+        return;
+      }
+    } catch {
+      // 网络波动，继续轮询
+    }
+    if (!closed) timer = setTimeout(() => void poll(), 1500);
+  };
+
+  const startFlow = async () => {
+    flow = null;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    window.addEventListener("message", onMessage);
+    renderState("starting");
+    try {
+      const res = await api(`/api/mcp/${s.id}/oauth/start`, {
+        method: "POST",
+        body: { redirectOrigin: window.location.origin },
+      });
+      if (closed) return;
+      flow = res.flow;
+      renderState("pending");
+      openAuthWindow(flow.authorizationUrl);
+      timer = setTimeout(() => void poll(), 1500);
+    } catch (err) {
+      renderState("error", err.message);
+    }
+  };
+
+  void startFlow();
 }
 
 /** 别人共享的 MCP：填自己的密钥（作者的不会给你） */
@@ -741,8 +1018,8 @@ function pairsEditor(list, what) {
 }
 
 function openMcpEditor(s, reload) {
-  const name = h("input", { value: s?.name ?? "", disabled: !!s, placeholder: "小写字母、数字、- 和 _，比如 akshare", spellcheck: "false" });
-  const desc = h("input", { value: s?.description ?? "", maxlength: "500", placeholder: "它提供什么工具（给自己看）" });
+  const name = h("input", { value: s?.name ?? "", disabled: !!s, placeholder: "小写字母、数字、- 和 _，比如 notion", spellcheck: "false" });
+  const desc = h("input", { value: s?.description ?? "", maxlength: "500", placeholder: "它提供什么工具（可选）" });
   const type = h(
     "select",
     { disabled: !!s },
@@ -753,19 +1030,144 @@ function openMcpEditor(s, reload) {
   const command = h("input", { value: s?.command ?? "", placeholder: "比如 npx、python、/usr/local/bin/xxx-mcp", spellcheck: "false" });
   const args = h("textarea", { rows: 3, placeholder: "一行一个参数，比如：\n-y\n@modelcontextprotocol/server-fetch", spellcheck: "false" });
   args.value = (s?.args ?? []).join("\n");
-  const url = h("input", { value: s?.url ?? "", placeholder: "https://example.com/mcp", spellcheck: "false" });
+  const url = h("input", { value: s?.url ?? "", placeholder: "https://mcp.notion.com/mcp", spellcheck: "false" });
   const env = pairsEditor(s?.env, "env");
   const headers = pairsEditor(s?.headers, "header");
   const ask = h("input", { type: "checkbox", checked: !!s?.ask });
   const shared = h("input", { type: "checkbox", checked: !!s?.shared });
-  const stdioPart = h("div", { class: "field-group" }, field("命令", command), field("参数", args), field("环境变量", env.el, "比如 API 密钥。标成密钥的网页上不回显，只交给这个 MCP 进程，agent 看不到"));
-  const httpPart = h("div", { class: "field-group" }, field("地址", url), field("请求头", headers.el, "比如 Authorization: Bearer xxx。标成密钥的网页上不回显"));
+
+  // OAuth 认证模式切换（请求头 / OAuth 2.1）
+  let oauthEnabled = s?.oauth?.enabled === true;
+  const authHeaderBtn = h("button", { type: "button" }, "请求头 / 无认证");
+  const authOAuthBtn = h("button", { type: "button" }, "OAuth 登录");
+  const authSeg = h("div", { class: "mcp-auth-seg" }, authHeaderBtn, authOAuthBtn);
+
+  const oauthClientId = h("input", { value: s?.oauth?.clientId ?? "", placeholder: "留空自动动态注册（DCR）", spellcheck: "false" });
+  const oauthClientSecret = h("input", {
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: s?.oauth?.hasClientSecret ? "已保存（不回显），留空不改" : "可选",
+  });
+  let clearSecret = false;
+  const clearSecretBtn = s?.oauth?.hasClientSecret
+    ? h("button", {
+        type: "button",
+        class: "btn small ghost",
+        onclick: () => {
+          clearSecret = true;
+          oauthClientSecret.value = "";
+          oauthClientSecret.placeholder = "保存后将清除";
+          clearSecretBtn.hidden = true;
+        },
+      }, "清除")
+    : null;
+  const oauthScope = h("input", { value: s?.oauth?.scope ?? "", placeholder: "留空按服务端元数据自动协商", spellcheck: "false" });
+
+  const oauthFlowStrip = h(
+    "div",
+    { class: "mcp-oauth-strip" },
+    h("span", {}, "1 自动发现"),
+    h("span", { class: "mcp-oauth-arrow" }, "→"),
+    h("span", {}, "2 浏览器授权"),
+    h("span", { class: "mcp-oauth-arrow" }, "→"),
+    h("span", {}, "3 自动刷新令牌"),
+  );
+
+  const oauthAdvanced = h(
+    "details",
+    { class: "mcp-oauth-adv", open: !!(s?.oauth?.clientId || s?.oauth?.scope) },
+    h("summary", {}, "高级选项（预注册客户端，可选）"),
+    h(
+      "div",
+      { class: "mcp-oauth-adv-body" },
+      field("Client ID", oauthClientId),
+      field("Client Secret", h("div", { class: "skill-var-row" }, oauthClientSecret, clearSecretBtn)),
+      field("Scope", oauthScope),
+    ),
+  );
+
+  const headersField = field("请求头", headers.el, "标成密钥后不回显");
+  const extraHeadersDetails = h("details", { class: "mcp-oauth-adv", open: (s?.headers?.length ?? 0) > 0 }, h("summary", {}, "附加请求头（可选）"), headers.el);
+
+  const oauthCard = h(
+    "div",
+    { class: "mcp-oauth-box" },
+    s?.oauth?.enabled
+      ? h(
+          "div",
+          { class: "mcp-oauth-status-row" },
+          h("div", { class: "mcp-oauth-status-info" }, mcpOAuthPill(s.oauth), s.oauth.issuer ? h("span", { class: "mono mcp-oauth-issuer" }, s.oauth.issuer) : null),
+          h(
+            "div",
+            { class: "mcp-card-actions" },
+            h("button", {
+              type: "button",
+              class: s.oauth.status === "authorized" ? "btn small" : "btn small primary",
+              onclick: () => {
+                close();
+                openMcpOAuthModal(s, reload);
+              },
+            }, s.oauth.status === "authorized" ? "重新授权" : "登录授权"),
+            s.oauth.status === "authorized" || s.oauth.status === "expired" || s.oauth.status === "error"
+              ? h("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  onclick: async () => {
+                    close();
+                    await disconnectMcpOAuthUi(s, reload);
+                  },
+                }, "断开")
+              : null,
+          ),
+        )
+      : oauthFlowStrip,
+    oauthAdvanced,
+  );
+
+  const stdioPart = h("div", { class: "field-group" }, field("命令", command), field("参数", args), field("环境变量", env.el, "标成密钥后不回显，仅注入该 MCP 进程"));
+  const httpHeadersSlot = h("div", { class: "field-group" });
+  const httpPart = h(
+    "div",
+    { class: "field-group" },
+    field("地址", url),
+    field("认证方式", authSeg),
+    oauthCard,
+    httpHeadersSlot,
+  );
+
+  const save = h("button", { class: "btn primary" }, s ? "保存" : "添加");
+
   const sync = () => {
-    stdioPart.hidden = type.value !== "stdio";
-    httpPart.hidden = type.value === "stdio";
+    const isStdio = type.value === "stdio";
+    stdioPart.hidden = !isStdio;
+    httpPart.hidden = isStdio;
+    authHeaderBtn.classList.toggle("on", !oauthEnabled);
+    authOAuthBtn.classList.toggle("on", oauthEnabled);
+    oauthCard.hidden = isStdio || !oauthEnabled;
+    if (!isStdio) {
+      if (oauthEnabled) {
+        extraHeadersDetails.append(headers.el);
+        fill(httpHeadersSlot, extraHeadersDetails);
+      } else {
+        headersField.insertBefore(headers.el, headersField.children[1] ?? null);
+        fill(httpHeadersSlot, headersField);
+      }
+    }
+    save.textContent = s ? "保存" : (!isStdio && oauthEnabled ? "添加并登录" : "添加");
+  };
+
+  authHeaderBtn.onclick = () => {
+    oauthEnabled = false;
+    sync();
+  };
+  authOAuthBtn.onclick = () => {
+    oauthEnabled = true;
+    sync();
   };
   type.onchange = sync;
   sync();
+
   const body = h(
     "div",
     { class: "modal-body task-form" },
@@ -774,22 +1176,27 @@ function openMcpEditor(s, reload) {
     field("类型", type),
     stdioPart,
     httpPart,
-    field("授权", h("label", { class: "check-item" }, ask, h("span", {}, "调用它的工具前先问我（不勾就直接用：这是你自己给专家挂的）"))),
-    field(
-      "共享",
-      h("label", { class: "check-item" }, shared, h("span", {}, "共享给所有账号")),
-      "别人拿到命令、地址和普通的环境变量 / 请求头；标成「密钥」的项各自填自己的值，你填的不会给出去。取消共享后别人填的值一起删掉",
-    ),
+    field("授权", h("label", { class: "check-item" }, ask, h("span", {}, "调用工具前先询问我"))),
+    field("共享", h("label", { class: "check-item" }, shared, h("span", {}, "共享给所有账号（密钥与 OAuth 各自独立）"))),
   );
-  const save = h("button", { class: "btn primary" }, s ? "保存" : "添加");
+
   const close = modal({ editor: true, title: s ? `编辑 ${s.name}` : "添加 MCP", wide: true, body, foot: h("div", { class: "modal-foot" }, save) });
   (s ? desc : name).focus();
   save.onclick = async () => {
+    const isStdio = type.value === "stdio";
+    const oauthPayload = oauthEnabled
+      ? {
+          enabled: true,
+          clientId: oauthClientId.value.trim(),
+          ...(clearSecret ? { clientSecret: null } : oauthClientSecret.value ? { clientSecret: oauthClientSecret.value } : {}),
+          scope: oauthScope.value.trim(),
+        }
+      : { enabled: false };
     const payload = {
       description: desc.value,
       ask: ask.checked,
       shared: shared.checked,
-      ...(type.value === "stdio"
+      ...(isStdio
         ? {
             command: command.value,
             args: args.value
@@ -798,15 +1205,21 @@ function openMcpEditor(s, reload) {
               .filter(Boolean),
             env: env.value(),
           }
-        : { url: url.value, headers: headers.value() }),
+        : { url: url.value, headers: headers.value(), oauth: oauthPayload }),
     };
     save.disabled = true;
     try {
-      if (s) await api(`/api/mcp/${s.id}`, { method: "PATCH", body: payload });
-      else await api("/api/mcp", { method: "POST", body: { name: name.value.trim().toLowerCase(), type: type.value, ...payload } });
+      const saved = s
+        ? await api(`/api/mcp/${s.id}`, { method: "PATCH", body: payload })
+        : await api("/api/mcp", { method: "POST", body: { name: name.value.trim().toLowerCase(), type: type.value, ...payload } });
       close();
-      toast(s ? "已保存，用它的专家下一条消息起生效" : "已添加，到「专家」里给专家勾上");
-      void reload();
+      if (!s && !isStdio && oauthEnabled) {
+        void reload();
+        openMcpOAuthModal(saved, reload);
+      } else {
+        toast(s ? "已保存，新消息起生效" : "已添加，可到「专家与引擎」中选择加载");
+        void reload();
+      }
     } catch (err) {
       save.disabled = false;
       toast(err.message);

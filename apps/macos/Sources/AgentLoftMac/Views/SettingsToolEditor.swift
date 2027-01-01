@@ -37,6 +37,7 @@ struct SettingsToolEditor: View {
     let target: ToolEditorTarget
     let list: SettingValue
     let reload: (String) -> Void
+    var onOAuthStart: ((SettingValue) -> Void)? = nil
     @ViewState private var mode: ToolEditorTarget.Kind? = nil
     @ViewState private var item: SettingValue = .null
     @ViewState private var error: String? = nil
@@ -46,7 +47,7 @@ struct SettingsToolEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             if let mode, mode != .detail && mode != .machine {
-                ToolEditForm(context: context, kind: mode, item: item, list: list, reload: reload)
+                ToolEditForm(context: context, kind: mode, item: item, list: list, reload: reload, onOAuthStart: onOAuthStart)
             } else {
                 VStack(spacing: 0) {
                     if mode == .detail {
@@ -202,26 +203,33 @@ private struct ToolEditForm: View {
     let item: SettingValue
     let list: SettingValue
     let reload: (String) -> Void
+    let onOAuthStart: ((SettingValue) -> Void)?
     @ViewState private var draft: ToolDraft
     @ViewState private var original: ToolDraft
     @ViewState private var saving = false
     @ViewState private var error: String? = nil
     @ViewState private var confirm = false
+    @ViewState private var oauthAdvancedExpanded: Bool
+    @ViewState private var extraHeadersExpanded: Bool
     private var creating: Bool { item == .null }
     private var skill: Bool { kind == .skill }
     private var values: Bool { kind == .variables || (kind == .mcp && item["mine"].bool == false) }
     private var canStdio: Bool { list["stdio"].bool == true }
     private var blocked: Bool { kind == .mcp && !values && draft.process && !canStdio }
 
-    init(context: PersonalContext, kind: ToolEditorTarget.Kind, item: SettingValue, list: SettingValue, reload: @escaping (String) -> Void) {
+    init(context: PersonalContext, kind: ToolEditorTarget.Kind, item: SettingValue, list: SettingValue, reload: @escaping (String) -> Void, onOAuthStart: ((SettingValue) -> Void)? = nil) {
         self.context = context
         self.kind = kind
         self.item = item
         self.list = list
         self.reload = reload
+        self.onOAuthStart = onOAuthStart
         let initial = ToolDraft(kind: kind, item: item, list: list)
         _draft = ViewState(wrappedValue: initial)
         _original = ViewState(wrappedValue: initial)
+        let hasAdv = !(initial.fields["oauthClientId"]?.string ?? "").isEmpty || !(initial.fields["oauthScope"]?.string ?? "").isEmpty
+        _oauthAdvancedExpanded = ViewState(wrappedValue: hasAdv)
+        _extraHeadersExpanded = ViewState(wrappedValue: !initial.pairs.isEmpty)
     }
 
     var body: some View {
@@ -242,7 +250,7 @@ private struct ToolEditForm: View {
                 }
             }.formStyle(.grouped).disabled(saving || blocked)
             if blocked { Text("只有管理员能修改本机进程，请新建 HTTP 服务或删除此项。").foregroundStyle(.orange) }
-            AdminEditBar(label: creating ? (skill ? "创建" : "添加") : "保存", dirty: dirty,
+            AdminEditBar(label: creating ? (skill ? "创建" : (draft.oauthEnabled ? "添加并登录" : "添加")) : "保存", dirty: dirty,
                          busy: saving, error: error, disabled: blocked || !dirty) {
                 if confirmation != nil { confirm = true } else { Task { await save() } }
             }
@@ -296,7 +304,7 @@ private struct ToolEditForm: View {
     }
 
     private var mcpEditor: some View {
-        Section("连接与授权") {
+        Section("连接与认证") {
             Picker("类型", selection: $draft.fields.agentText("type", "http")) {
                 if canStdio || draft.process { Text("本机进程（stdio）").tag("stdio") }
                 Text("HTTP").tag("http"); Text("SSE").tag("sse")
@@ -305,16 +313,61 @@ private struct ToolEditForm: View {
                 TextField("命令", text: $draft.fields.agentText("command"), prompt: Text("例如 npx、python"))
                 Text("参数（每行一个）")
                 TextEditor(text: $draft.fields.agentText("arguments")).font(.body.monospaced()).frame(minHeight: 65)
-            } else { TextField("地址", text: $draft.fields.agentText("url"), prompt: Text("https://example.com/mcp")) }
-            Toggle("自己的专家调用前先询问我", isOn: $draft.fields.agentFlag("ask"))
-            Toggle("共享给所有账号", isOn: $draft.fields.agentFlag("shared"))
-            Text("共享会公开命令、地址、参数和普通环境变量或请求头。标为密钥的值不会共享，每个人单独填写。取消共享会删除他人填写的密钥。")
-                .font(.caption).foregroundStyle(.secondary)
+            } else {
+                TextField("地址", text: $draft.fields.agentText("url"), prompt: Text("https://mcp.notion.com/mcp"))
+                Picker("认证方式", selection: $draft.fields.agentFlag("oauthEnabled")) {
+                    Text("请求头 / 无认证").tag(false)
+                    Text("OAuth 登录").tag(true)
+                }.pickerStyle(.segmented)
+                if draft.oauthEnabled {
+                    if !creating && item["oauth"]["enabled"].bool == true {
+                        HStack {
+                            McpOAuthPill(oauth: item["oauth"])
+                            if let issuer = item["oauth"]["issuer"].string, !issuer.isEmpty {
+                                Text(issuer).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            if let onOAuthStart {
+                                Button(item["oauth"]["status"].string == "authorized" ? "重新授权…" : "登录授权…") {
+                                    let target = item
+                                    dismiss()
+                                    onOAuthStart(target)
+                                }.controlSize(.small)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("1 自动发现").padding(.horizontal, 8).padding(.vertical, 3).background(.quaternary.opacity(0.6), in: Capsule())
+                            Text("→").foregroundStyle(.tertiary)
+                            Text("2 浏览器授权").padding(.horizontal, 8).padding(.vertical, 3).background(.quaternary.opacity(0.6), in: Capsule())
+                            Text("→").foregroundStyle(.tertiary)
+                            Text("3 自动刷新令牌").padding(.horizontal, 8).padding(.vertical, 3).background(.quaternary.opacity(0.6), in: Capsule())
+                        }.font(.caption)
+                    }
+                    DisclosureGroup("高级选项（预注册客户端，可选）", isExpanded: $oauthAdvancedExpanded) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("Client ID", text: $draft.fields.agentText("oauthClientId"), prompt: Text("留空自动动态注册（DCR）"))
+                            HStack {
+                                SecureField(
+                                    draft.fields["oauthHasSecret"] == .bool(true) ? "已保存，留空不改" : "Client Secret（可选）",
+                                    text: $draft.fields.agentText("oauthClientSecret")
+                                ).disabled(draft.fields["oauthClearSecret"] == .bool(true))
+                                if draft.fields["oauthHasSecret"] == .bool(true) {
+                                    Toggle("清除", isOn: $draft.fields.agentFlag("oauthClearSecret")).toggleStyle(.checkbox)
+                                }
+                            }
+                            TextField("Scope", text: $draft.fields.agentText("oauthScope"), prompt: Text("留空按服务端元数据自动协商"))
+                        }.padding(.top, 4)
+                    }
+                }
+            }
+            Toggle("调用工具前先询问我", isOn: $draft.fields.agentFlag("ask"))
+            Toggle("共享给所有账号（密钥与 OAuth 各自独立）", isOn: $draft.fields.agentFlag("shared"))
         }
     }
 
     private func pairEditor(_ pairs: Binding<[ToolField]>) -> some View {
-        Section(skill ? "技能变量" : draft.process ? "环境变量" : "请求头") {
+        let content = VStack(alignment: .leading, spacing: 8) {
             ForEach(pairs) { $pair in
                 VStack(alignment: .leading) {
                     HStack {
@@ -334,6 +387,15 @@ private struct ToolEditForm: View {
             Button("添加一项", systemImage: "plus") { pairs.wrappedValue.append(ToolField()) }
             Text(skill ? "普通变量在环境中用 $变量名 引用。密钥填了发送地址才受保护，智能体看不到值；请用 skill_request 在地址或请求头中引用 {{变量名}}。" : "密钥不回显，同名密钥留空不改；删除该项即可移除。")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        return Section(skill ? "技能变量" : draft.process ? "环境变量" : draft.oauthEnabled ? "附加请求头" : "请求头") {
+            if !skill && draft.oauthEnabled {
+                DisclosureGroup("附加请求头（可选）", isExpanded: $extraHeadersExpanded) {
+                    content.padding(.top, 6)
+                }
+            } else {
+                content
+            }
         }
     }
 
@@ -383,7 +445,13 @@ private struct ToolEditForm: View {
                 try await api.settings(["skills", item.agentID], method: "PATCH", body: draft.visibility())
             } else {
                 let path = [skill ? "skills" : "mcp"] + (creating ? [] : [item.agentID])
-                try await api.settings(path, method: creating ? "POST" : "PATCH", body: draft.definition(skill: skill, creating: creating))
+                let saved = try await api.settings(path, method: creating ? "POST" : "PATCH", body: draft.definition(skill: skill, creating: creating))
+                if !skill && creating && draft.oauthEnabled, let onOAuthStart {
+                    reload("已添加「\(saved.agentName)」，请完成 OAuth 授权")
+                    dismiss()
+                    onOAuthStart(saved)
+                    return
+                }
             }
             reload(creating ? "已添加，可到「专家与引擎」中选择加载" : kind == .sharing ? "已更新共享范围" : "已保存，新消息起生效")
             dismiss()

@@ -22,6 +22,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { dataDir, readJson, writeJsonAtomic } from "../home.js";
+import { currentMcpOAuthAccessToken, getMcpOAuthView, purgeMcpOAuth, type McpOAuthConfig } from "./mcp-oauth.js";
 import { MEMORY_MCP_NAME } from "./memory-mcp.js";
 import { DEVICE_BROWSER_MCP_NAME, DEVICE_DESKTOP_MCP_NAME } from "./device-control.js";
 import { MCP_HUB_NAME, MEMOS_MCP_NAME, SKILLS_MCP_NAME, TASKS_MCP_NAME } from "./tasks-mcp.js";
@@ -43,6 +44,8 @@ export type McpServer = {
   env: McpPair[];
   /** http 的请求头 */
   headers: McpPair[];
+  /** 可选：OAuth 2.1 登录配置（仅 http / sse） */
+  oauth?: McpOAuthConfig;
   /** 调用这个服务的工具前先弹授权卡（默认不问：是用户自己给专家挂的）。别人用共享的一律要问 */
   ask: boolean;
   /** 共享给所有账号：别人能选它，密钥项填自己的值 */
@@ -176,6 +179,7 @@ export type McpInput = {
   url?: unknown;
   env?: unknown;
   headers?: unknown;
+  oauth?: unknown;
   ask?: unknown;
   shared?: unknown;
 };
@@ -211,6 +215,31 @@ function cleanPairs(raw: unknown, prev: McpPair[], what: string): McpPair[] {
   return out;
 }
 
+function cleanOAuth(raw: unknown, prev?: McpOAuthConfig): McpOAuthConfig | undefined {
+  if (raw === undefined) return prev;
+  if (raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("OAuth 配置格式不对");
+  const obj = raw as Record<string, unknown>;
+  const enabled = obj.enabled === undefined ? prev?.enabled === true : obj.enabled === true;
+  if (!enabled) return undefined;
+  const clientId = obj.clientId === undefined ? (prev?.clientId ?? "") : str(obj.clientId, 500, "Client ID");
+  let clientSecret = prev?.clientSecret ?? "";
+  if (obj.clientSecret === null || obj.clearClientSecret === true) {
+    clientSecret = "";
+  } else if (typeof obj.clientSecret === "string") {
+    if (obj.clientSecret.length > MCP_LIMITS.value) throw new Error("Client Secret 太长");
+    if (obj.clientSecret !== "") clientSecret = obj.clientSecret;
+  }
+  if (!clientId) clientSecret = "";
+  const scope = obj.scope === undefined ? (prev?.scope ?? "") : str(obj.scope, 1000, "Scope");
+  return {
+    enabled: true,
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(scope ? { scope } : {}),
+  };
+}
+
 function validate(owner: string, input: McpInput, prev?: McpServer): Omit<McpServer, "id" | "owner" | "createdAt" | "updatedAt"> {
   const name = prev ? prev.name : str(input.name, 32, "名字").toLowerCase();
   if (!MCP_NAME.test(name)) throw new Error("名字只能用小写字母、数字、- 和 _，以字母或数字开头，最长 32 个字");
@@ -223,6 +252,9 @@ function validate(owner: string, input: McpInput, prev?: McpServer): Omit<McpSer
   const shared = input.shared === undefined && prev ? prev.shared === true : input.shared === true;
   if (type === "stdio") {
     if (getUser(owner)?.role !== "admin") throw new Error("本机进程（stdio）会在服务器上直接执行命令，只有管理员能添加或修改；可以改用 HTTP 地址");
+    if (input.oauth && typeof input.oauth === "object" && (input.oauth as { enabled?: unknown }).enabled === true) {
+      throw new Error("本机进程（stdio）不支持 OAuth 登录，请改用 HTTP 或 SSE 地址");
+    }
     const command = input.command === undefined && prev?.command ? prev.command : str(input.command, MCP_LIMITS.command, "命令");
     if (!command) throw new Error("stdio 要填启动命令");
     let args = prev?.args ?? [];
@@ -242,7 +274,8 @@ function validate(owner: string, input: McpInput, prev?: McpServer): Omit<McpSer
     throw new Error("地址不对：要写完整的 http:// 或 https:// 地址");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("地址只能是 http:// 或 https://");
-  return { name, description, type, url, env: [], headers: cleanPairs(input.headers, prev?.headers ?? [], "请求头"), ask, shared };
+  const oauth = cleanOAuth(input.oauth, prev?.oauth);
+  return { name, description, type, url, env: [], headers: cleanPairs(input.headers, prev?.headers ?? [], "请求头"), ...(oauth ? { oauth } : {}), ask, shared };
 }
 
 export function createMcp(owner: string, input: McpInput): McpServer {
@@ -260,11 +293,27 @@ export function updateMcp(owner: string, id: string, input: McpInput): McpServer
   const idx = list.findIndex((s) => s.id === id && s.owner === owner);
   if (idx < 0) throw new Error("这个 MCP 不存在");
   const prev = list[idx]!;
-  const next: McpServer = { ...prev, ...validate(owner, input, prev), updatedAt: Date.now() };
+  const validated = validate(owner, input, prev);
+  const next: McpServer = {
+    id: prev.id,
+    owner: prev.owner,
+    ...validated,
+    createdAt: prev.createdAt,
+    updatedAt: Date.now(),
+  };
   list[idx] = next;
   save();
-  // 取消共享：别人填的密钥也删掉
-  if (prev.shared && !next.shared) dropValues((_u, x) => x === id);
+  // 取消共享：别人填的密钥和 OAuth 授权一并删掉
+  if (prev.shared && !next.shared) {
+    dropValues((_u, x) => x === id);
+    purgeMcpOAuth((u, x) => x === id && u !== owner);
+  }
+  // 地址、OAuth 开关或预注册客户端变更：作废旧的 OAuth 令牌与注册信息
+  const oauthReset =
+    prev.url !== next.url ||
+    (prev.oauth?.enabled === true) !== (next.oauth?.enabled === true) ||
+    (prev.oauth?.clientId ?? "") !== (next.oauth?.clientId ?? "");
+  if (oauthReset) purgeMcpOAuth((_u, x) => x === id);
   mcpEvents.emit("changed", touched(next, prev.shared), id);
   return next;
 }
@@ -276,6 +325,7 @@ export function deleteMcp(owner: string, id: string): void {
   const [gone] = list.splice(idx, 1);
   save();
   dropValues((_u, x) => x === id);
+  purgeMcpOAuth((_u, x) => x === id);
   mcpEvents.emit("changed", touched(gone!), id);
 }
 
@@ -284,6 +334,7 @@ export function purgeUserMcp(owner: string): void {
   const mine = list.filter((s) => s.owner === owner);
   const ids = new Set(mine.map((s) => s.id));
   dropValues((u, id) => u === owner || ids.has(id));
+  purgeMcpOAuth((u, id) => u === owner || ids.has(id));
   if (!mine.length) return;
   cache = list.filter((s) => s.owner !== owner);
   save();
@@ -296,12 +347,14 @@ export function mcpView(s: McpServer, viewer: string = s.owner) {
   const own = mine ? {} : mcpUserValues(viewer, s.id);
   const pairs = (list: McpPair[]) =>
     list.map((p) => (p.secret ? { name: p.name, secret: true, set: mine ? p.value !== "" : !!own[p.name] } : { name: p.name, value: p.value, secret: false }));
+  const oauth = getMcpOAuthView(s, viewer, mine);
   return {
     id: s.id,
     name: s.name,
     description: s.description,
     type: s.type,
     ...(s.type === "stdio" ? { command: s.command ?? "", args: s.args ?? [], env: pairs(s.env) } : { url: s.url ?? "", headers: pairs(s.headers) }),
+    ...(oauth ? { oauth } : {}),
     ask: s.ask,
     shared: s.shared === true,
     mine,
@@ -313,12 +366,28 @@ export function mcpView(s: McpServer, viewer: string = s.owner) {
 }
 
 /** 交给 agent 的启动参数。user 不是作者（用的是共享的）：密钥项换成他自己填的，没填就不带 */
-export function specOf(s: McpServer, user: string = s.owner): McpSpec {
+export function specOf(s: McpServer, user: string = s.owner, opts: { includeOAuthToken?: boolean } = {}): McpSpec {
   const own = user === s.owner ? undefined : mcpUserValues(user, s.id);
   const value = (p: McpPair) => (own && p.secret ? (own[p.name] ?? "") : p.value);
-  return s.type === "stdio"
-    ? { type: "stdio", command: s.command ?? "", args: s.args ?? [], env: Object.fromEntries(s.env.filter((p) => !own || !p.secret || value(p) !== "").map((p) => [p.name, value(p)])) }
-    : { type: s.type, url: s.url ?? "", headers: Object.fromEntries(s.headers.filter((p) => value(p) !== "").map((p) => [p.name, value(p)])) };
+  if (s.type === "stdio") {
+    return {
+      type: "stdio",
+      command: s.command ?? "",
+      args: s.args ?? [],
+      env: Object.fromEntries(s.env.filter((p) => !own || !p.secret || value(p) !== "").map((p) => [p.name, value(p)])),
+    };
+  }
+  const headers = Object.fromEntries(s.headers.filter((p) => value(p) !== "").map((p) => [p.name, value(p)]));
+  if (opts.includeOAuthToken && s.oauth?.enabled) {
+    const token = currentMcpOAuthAccessToken(user, s);
+    if (token) {
+      for (const k of Object.keys(headers)) {
+        if (k.toLowerCase() === "authorization") delete headers[k];
+      }
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return { type: s.type, url: s.url ?? "", headers };
 }
 
 // ---------- 机器上原有的 ----------

@@ -12,6 +12,7 @@ struct AdminCenterSheet: View {
     @ViewState private var action = PersonalAction()
     @ViewState private var data: SettingValue = .null
     @ViewState private var tool: ToolEditorTarget? = nil
+    @ViewState private var oauthTarget: McpOAuthTarget? = nil
     @ViewState private var member: MemberTarget? = nil
     @ViewState private var skillTab = "mine"
     @ViewState private var skillQuery = ""
@@ -39,7 +40,12 @@ struct AdminCenterSheet: View {
             }
         }
         .sheet(item: $tool) { target in
-            SettingsToolEditor(context: context, target: target, list: data, reload: reloadAfterSave)
+            SettingsToolEditor(context: context, target: target, list: data, reload: reloadAfterSave) { server in
+                oauthTarget = .init(server: server)
+            }
+        }
+        .sheet(item: $oauthTarget) { target in
+            McpOAuthSheet(context: context, server: target.server, onAuthorized: reloadAfterSave)
         }
         .sheet(item: $member) { target in
             if target.devices {
@@ -292,13 +298,13 @@ struct AdminCenterSheet: View {
 
     @ViewBuilder private var mcpList: some View {
         Section {
-            Text("共享会公开地址、命令和普通参数，密钥由每人单独填写。其他用户调用共享工具时必须确认。")
+            Text("远程 MCP 支持 OAuth 登录与共享（密钥和 OAuth 各自独立）。其他用户调用共享工具时必须确认。")
                 .font(.callout).foregroundStyle(.secondary)
-            if data["stdio"].bool != true { Text("本机进程会在服务器上执行命令，只有管理员能添加。") }
+            if data["stdio"].bool != true { Text("本机进程仅管理员可添加。") }
             expertLink
         }
         let servers = data["servers"].array
-        if servers.isEmpty { Text("还没有 MCP。点「添加 MCP」配置服务，再给专家勾选。") }
+        if servers.isEmpty { Text("还没有 MCP。点击「添加 MCP」接入远程 OAuth MCP（如 Notion）或本机进程。") }
         ForEach(servers, id: \.agentID) { server in mcpRow(server) }
     }
 
@@ -307,18 +313,43 @@ struct AdminCenterSheet: View {
         let type = server["type"].string ?? ""
         let process = type == "stdio"
         let secrets = server[process ? "env" : "headers"].array.filter { $0["secret"].bool == true }
+        let oauth = server["oauth"]
+        let oauthOn = oauth["enabled"].bool == true
+        let oauthStatus = oauth["status"].string ?? "disconnected"
+        let oauthAuthed = oauthOn && oauthStatus == "authorized"
         let used = server["usedBy"].agentStrings.joined(separator: "、")
         let address = process ? ([server["command"].string ?? ""] + server["args"].agentStrings).joined(separator: " ") : server["url"].string ?? ""
         return VStack(alignment: .leading, spacing: 5) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(server.agentName).fontWeight(.semibold)
-                Text(process ? "本机进程" : type.uppercased()).font(.caption.monospaced())
-                if !mine { Text("\(server["ownerName"].string ?? "") 共享").font(.caption) }
-                else if server["shared"].bool == true { Text("已共享给所有人").font(.caption) }
+                McpOAuthPill(oauth: oauth)
+                Text(process ? "本机进程" : type.uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
+                if !mine { Text("\(server["ownerName"].string ?? "") 共享").font(.caption).foregroundStyle(.secondary) }
+                else if server["shared"].bool == true { Text("已共享").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
+                if oauthOn && !oauthAuthed {
+                    Button(oauthStatus == "expired" || oauthStatus == "error" ? "重新授权" : "登录授权") {
+                        oauthTarget = .init(server: server)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                if oauthOn && (oauthAuthed || oauthStatus == "expired" || oauthStatus == "error") {
+                    Menu("OAuth") {
+                        Button("重新授权…") { oauthTarget = .init(server: server) }
+                        Divider()
+                        Button("断开授权…", role: .destructive) {
+                            action.confirm("断开「\(server.agentName)」的 OAuth 授权？", "将清除你保存的访问令牌，重新授权前该 MCP 无法调用。", "断开授权") {
+                                try await context.api.settings(["mcp", server.agentID, "oauth"], method: "DELETE")
+                                action.notice = "已断开 OAuth 授权：\(server.agentName)"
+                                try await load()
+                            }
+                        }
+                    }.fixedSize().controlSize(.small)
+                }
                 if mine || !secrets.isEmpty {
                     Button(mine ? "编辑…" : "填写我的密钥…") { tool = .init(kind: .mcp, item: server) }.controlSize(.small)
-                } else { Text("无需填写密钥").font(.caption).foregroundStyle(.secondary) }
+                } else if !oauthOn { Text("无需填写密钥").font(.caption).foregroundStyle(.secondary) }
                 if mine {
                     Button(role: .destructive) {
                         action.confirm("删除 MCP「\(server.agentName)」？", used.isEmpty ? "删除后无法恢复。" : "\(used) 正在使用它，删除后这些专家将失去此服务提供的工具。", "删除") {
@@ -331,10 +362,11 @@ struct AdminCenterSheet: View {
             }
             Text(address).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             if let description = server["description"].string, !description.isEmpty { Text(description).font(.callout) }
-            Text((!mine || server["ask"].bool == true ? "调用前询问 · " : "") + (used.isEmpty ? "还没有专家使用" : used + " 在用"))
+            Text((!mine || server["ask"].bool == true ? "调用前询问 · " : "") + (used.isEmpty ? "未分配专家" : used + " 在用"))
                 .font(.caption).foregroundStyle(.secondary)
             if server["runnable"].bool == false { Text("已停用：本机进程只有管理员能管理，请新建 HTTP 服务或删除。").foregroundStyle(.orange) }
             if !mine && secrets.contains(where: { $0["set"].bool != true }) { Text("尚有密钥未填写").foregroundStyle(.orange) }
+            if oauthOn && !oauthAuthed, let err = oauth["lastError"].string, !err.isEmpty { Text(err).font(.caption).foregroundStyle(.orange) }
         }
     }
 
