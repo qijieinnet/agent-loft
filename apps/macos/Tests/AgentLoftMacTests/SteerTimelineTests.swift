@@ -132,3 +132,77 @@ func steerChannelStreamingOrder() async throws {
     #expect(result.isStreaming != true)
     #expect(final.first(where: { $0.id == "other" })?.text == "另一项")
 }
+
+/// Deliver a summary captured while "chat" was running and "next" was idle.
+private final class TimelineBootstrapProtocol: URLProtocol, @unchecked Sendable {
+    @MainActor static var beforeReply: (() -> Void)?
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "bootstrap.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.path == "/api/bootstrap" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        Task { @Sendable [self] in
+            await MainActor.run { Self.beforeReply?() }
+            let body = #"""
+            {"conversations":[{"key":"chat","busy":true,"title":"刷新后"},{"key":"next","busy":false}],
+             "personalBots":[{"id":"bot","name":"Test","mainConvKey":"chat","busy":true,"threads":[{"key":"chat","busy":true}]}]}
+            """#
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+}
+
+@MainActor @Test("A second server refresh and a delayed bootstrap cannot reverse live turn completion or a new turn")
+func directBusyDuringBootstrap() async throws {
+    let credentials = InMemoryCredentialStore()
+    try credentials.saveCredentials(.init(deviceId: "test", accessToken: "fixture", refreshToken: "unused",
+                                          expiresAt: .max, refreshExpiresAt: .max), forServerProfileId: "mac")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [TimelineBootstrapProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { TimelineBootstrapProtocol.beforeReply = nil; session.invalidateAndCancel() }
+    let api = LoftAPIClient(profileId: "mac", baseURL: URL(string: "https://bootstrap.invalid")!,
+                            credentialStore: credentials, session: session)
+    let db = try LoftDatabase(path: ":memory:")
+    let fleet = FleetStore(credentialStore: credentials, database: db, apiClients: ["mac": api])
+    let initial = try JSONDecoder().decode([BootstrapConversationDTO].self, from: Data(
+        #"[{"key":"chat","busy":true},{"key":"next","busy":false}]"#.utf8))
+    await fleet.importSessions(initial, server: "nas")
+    fleet.activeTab = .conversation(serverProfileId: "nas", convKey: "chat")
+    await fleet.receiveDirectEvent(.streamResult(convKey: "chat", text: "完成", footer: "用时 4 分钟",
+        anchor: nil, at: 300, agent: nil, model: nil), profileId: "nas")
+    await fleet.receiveDirectEvent(.turnUpdated(convKey: "next", turnId: "u", steerId: nil, startedAt: 301), profileId: "nas")
+    #expect(fleet.activeConversation?.busy == false)
+    await fleet.refreshBootstrap(for: "mac")
+    #expect(fleet.conversations.first { $0.id == "mac::chat" }?.busy == true)
+    #expect(fleet.activeConversation?.busy == false)
+    #expect(fleet.messagesByConv["nas::chat"]?.last?.footer == "用时 4 分钟")
+    #expect(fleet.conversations.first { $0.id == "nas::next" }?.busy == true)
+
+    await fleet.receiveDirectEvent(.turnUpdated(convKey: "chat", turnId: "u2", steerId: "u2", startedAt: 310), profileId: "mac")
+    await fleet.receiveDirectEvent(.streamStatus(convKey: "chat", text: "生成中"), profileId: "mac")
+    TimelineBootstrapProtocol.beforeReply = {
+        fleet.receiveDirectState(profileId: "mac", key: "chat", busy: false)
+        fleet.receiveDirectState(profileId: "mac", key: "next", busy: true)
+    }
+    await fleet.refreshBootstrap(for: "mac")
+    #expect(fleet.conversations.first { $0.id == "mac::chat" }?.busy == false)
+    #expect(fleet.conversations.first { $0.id == "mac::next" }?.busy == true)
+    #expect(fleet.botsByServer["mac"]?.first?.busy == false)
+    #expect(fleet.botsByServer["mac"]?.first?.threads?.first?.busy == false)
+    #expect(fleet.messagesByConv["mac::chat"]?.isEmpty == true)
+    #expect(fleet.liveStatusByConv["mac::chat"] == nil && fleet.activeTurnIdByConv["mac::chat"] == nil)
+    #expect(fleet.messagesByConv["nas::next"]?.last?.isStreaming == true)
+
+    // Fresh server state must still be accepted after the previous reply finishes.
+    TimelineBootstrapProtocol.beforeReply = nil
+    await fleet.refreshBootstrap(for: "mac")
+    #expect(fleet.conversations.first { $0.id == "mac::chat" }?.busy == true)
+    #expect(fleet.conversations.first { $0.id == "mac::next" }?.busy == false)
+}

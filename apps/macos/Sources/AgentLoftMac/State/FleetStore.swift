@@ -160,6 +160,10 @@ final class FleetStore {
     var devicesByServer: [String: [DeviceSessionInfo]] = [:]
 
     var conversations: [ConversationSummary] = []
+    // Order HTTP snapshots by request start, and live events by delivery, independently for each conversation.
+    @ObservationIgnored private var activityClock: UInt64 = 0
+    @ObservationIgnored private var activityByConv: [String: (revision: UInt64, busy: Bool)] = [:]
+
     var messagesByConv: [String: [ChatMessage]] = [:]
     var channelMessagesById: [String: [ChannelMessage]] = [:]
     var channelTopicIdByKey: [String: String] = [:]
@@ -418,11 +422,13 @@ final class FleetStore {
         loadingProjectDirs.insert(token)
         defer { loadingProjectDirs.remove(token) }
         do {
+            let revision = nextActivityRevision()
+            let generation = connectionGenerations[serverProfileId]
             let page = try await api.fetchConversationsPage(scope: "dir", dir: dir, limit: limit)
-            let mapped = page.conversations.map { mapConversationDTO($0, serverProfileId: serverProfileId) }
-            try? await database?.upsertConversations(mapped)
-            mergeConversationsIntoState(mapped)
+            guard apiClients[serverProfileId] === api, connectionGenerations[serverProfileId] == generation else { return }
+            let mapped = mergeConversationPage(page.conversations, server: serverProfileId, revision: revision)
             loadedProjectDirs.insert(token)
+            try? await database?.upsertConversations(mapped)
         } catch {
             // Non-fatal: keep cached items visible
         }
@@ -1070,6 +1076,7 @@ final class FleetStore {
     }
 
     private func clearSidebarData(for profile: ServerProfile) {
+        activityByConv = activityByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
         sessionInfo = sessionInfo.filter { !$0.key.hasPrefix("\(profile.id)::") }
         scheduledByConv = scheduledByConv.filter { !$0.key.hasPrefix("\(profile.id)::") }
         expertsByServer[profile.id] = nil
@@ -1473,36 +1480,47 @@ final class FleetStore {
         return conv
     }
 
-    private func mergeConversationsIntoState(_ incoming: [ConversationSummary]) {
-        var byId = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
-        for conv in incoming {
-            byId[conv.id] = conv
-        }
-        conversations = byId.values
-            .map { enrichConversationMetadata($0) }
-            .sorted { $0.updatedAt > $1.updatedAt }
+    private func nextActivityRevision() -> UInt64 {
+        activityClock &+= 1
+        return activityClock
     }
 
-    private func enrichConversationMetadata(_ conv: ConversationSummary) -> ConversationSummary {
-        guard let meta = convMetadataById[conv.id] else { return conv }
-        var copy = conv
-        copy.channel = meta.channel
-        copy.channelId = meta.channelId
-        copy.forkOf = meta.forkOf
-        copy.projectCwd = meta.projectCwd
-        copy.worktreeBranch = meta.worktreeBranch
-        copy.taskId = meta.taskId
-        copy.resultAt = meta.resultAt
-        if copy.permission == nil { copy.permission = meta.permission }
-        if copy.permissionMax == nil { copy.permissionMax = meta.permissionMax }
-        if !copy.plan { copy.plan = meta.plan }
-        if copy.context == nil { copy.context = meta.context }
-        return copy
+    /// SQLite is the cold-start cache. Refreshing one server must never restore cached busy flags
+    /// for other servers or for conversations outside this page. Publish before awaiting the disk write.
+    private func mergeConversationPage(_ items: [BootstrapConversationDTO], server: String,
+                                       revision: UInt64? = nil, refreshBots: Bool = false) -> [ConversationSummary] {
+        guard !items.isEmpty else { return [] }
+        var byId = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
+        var mapped: [ConversationSummary] = []
+        var newer: [ConversationSummary] = []
+        for dto in items {
+            var conv = mapConversationDTO(dto, serverProfileId: server)
+            let previous = byId[conv.id]
+            conv.syncedSeq = previous?.syncedSeq ?? 0
+            conv.effort = conv.effort ?? previous?.effort
+            if let activity = activityByConv[conv.id], activity.revision > (revision ?? 0) {
+                conv.busy = activity.busy
+                if refreshBots { newer.append(conv) }
+            } else if let revision, let busy = dto.busy {
+                activityByConv[conv.id] = (revision, busy)
+            } else {
+                // Search results and imported sessions have no reliable request timestamp.
+                conv.busy = previous?.busy ?? conv.busy
+            }
+            byId[conv.id] = conv
+            mapped.append(conv)
+        }
+        conversations = byId.values.sorted { $0.updatedAt > $1.updatedAt }
+        for conv in newer {
+            updateBotBusy(profileId: server, convKey: conv.key, busy: conv.busy)
+        }
+        return mapped
     }
 
     private func refreshBootstrapThrowing(for profileId: String, api: LoftAPIClient? = nil) async throws {
         guard let client = api ?? apiClients[profileId] else { return }
         let generation = connectionGenerations[profileId]
+        let revision = nextActivityRevision()
         let bootstrap = try await client.fetchBootstrap()
         guard apiClients[profileId] === client, generation == connectionGenerations[profileId] else { throw CancellationError() }
         expertsByServer[profileId] = bootstrap.experts ?? []
@@ -1537,13 +1555,8 @@ final class FleetStore {
         sidebarNavByServer[profileId] = bootstrap.sidebarNav
         pendingInteractionsByServer[profileId] = bootstrap.pending ?? []
 
-        let mapped = bootstrap.conversations.map { mapConversationDTO($0, serverProfileId: profileId) }
+        let mapped = mergeConversationPage(bootstrap.conversations, server: profileId, revision: revision, refreshBots: true)
         try? await database?.upsertConversations(mapped)
-        if let db = database, let all = try? await db.listConversations() {
-            conversations = all.map { enrichConversationMetadata($0) }
-        } else {
-            mergeConversationsIntoState(mapped)
-        }
     }
 
     // MARK: - Messaging, Unified Outbox (P1-03), Attachments, Engine Switch, Interactions
@@ -1818,6 +1831,7 @@ final class FleetStore {
         sessionInfo[id] = nil
         scheduledByConv[id] = nil
         convMetadataById[id] = nil
+        activityByConv[id] = nil
         messagesByConv[id] = nil
         draftTextByConv[id] = nil
         quoteByConv[id] = nil
@@ -1838,8 +1852,7 @@ final class FleetStore {
     }
 
     func importSessions(_ items: [BootstrapConversationDTO], server: String) async {
-        let mapped = items.map { mapConversationDTO($0, serverProfileId: server) }
-        mergeConversationsIntoState(mapped)
+        let mapped = mergeConversationPage(items, server: server)
         try? await database?.upsertConversations(mapped)
     }
 
@@ -1983,6 +1996,7 @@ final class FleetStore {
         }
     }
 
+    // Permission and plan responses can predate a newer turn. They do not own the busy flag.
     private func applyConversationInfoDTO(_ dto: BootstrapConversationDTO, serverProfileId: String) {
         let fullId = "\(serverProfileId)::\(dto.key)"
         if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
@@ -1994,7 +2008,6 @@ final class FleetStore {
             if let permissionMax = dto.permissionMax { conversations[idx].permissionMax = permissionMax }
             conversations[idx].plan = dto.plan ?? false
             if let context = dto.context { conversations[idx].context = context }
-            if let busy = dto.busy { conversations[idx].busy = busy }
         }
         if var meta = convMetadataById[fullId] {
             if let permission = dto.permission { meta.permission = permission }
@@ -2811,7 +2824,7 @@ final class FleetStore {
                         if let context { self.conversations[idx].context = context }
                     }
                     if let busy = info.busy {
-                        self.setConversationBusy(profileId: profileId, convKey: info.key, busy: busy)
+                        self.receiveDirectState(profileId: profileId, key: info.key, busy: busy)
                     }
                     if var meta = self.convMetadataById[fullId] {
                         if let permission { meta.permission = permission }
@@ -2924,9 +2937,14 @@ final class FleetStore {
 
     func setConversationBusy(profileId: String, convKey: String, busy: Bool) {
         let fullId = "\(profileId)::\(convKey)"
-        if let idx = self.conversations.firstIndex(where: { $0.id == fullId }) {
-            self.conversations[idx].busy = busy
+        activityByConv[fullId] = (nextActivityRevision(), busy)
+        if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
+            conversations[idx].busy = busy
         }
+        updateBotBusy(profileId: profileId, convKey: convKey, busy: busy)
+    }
+
+    private func updateBotBusy(profileId: String, convKey: String, busy: Bool) {
         if var bots = self.botsByServer[profileId] {
             var changed = false
             for i in bots.indices {

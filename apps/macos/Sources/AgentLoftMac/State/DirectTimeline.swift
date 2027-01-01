@@ -114,6 +114,13 @@ extension FleetStore {
         await invalidateQueuedHistory(server: profileId, key: key, seq: user.seq)
     }
 
+    // Both the subscribed state event and the conversation summary can be the last frame
+    // seen for a turn. Clear the live row as well as the composer's stop button on idle.
+    func receiveDirectState(profileId: String, key: String, busy: Bool) {
+        setConversationBusy(profileId: profileId, convKey: key, busy: busy)
+        if !busy { endDirectTurn("\(profileId)::\(key)") }
+    }
+
     func receiveDirectEvent(_ event: LoftWSEvent, profileId: String) async {
         switch event {
         case .streamUser(let user, let queued, let supplement, let fromWeb):
@@ -131,8 +138,7 @@ extension FleetStore {
         case .streamStatus(let key, let text):
             liveStatusByConv["\(profileId)::\(key)"] = text
         case .streamState(let key, let busy):
-            setConversationBusy(profileId: profileId, convKey: key, busy: busy)
-            if !busy { endDirectTurn("\(profileId)::\(key)") }
+            receiveDirectState(profileId: profileId, key: key, busy: busy)
         case .streamStep(let key, _, let text):
             let bucket = "\(profileId)::\(key)"
             let i = currentReply(bucket, key: key)
