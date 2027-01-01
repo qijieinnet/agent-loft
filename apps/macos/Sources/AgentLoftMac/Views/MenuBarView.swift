@@ -158,7 +158,7 @@ struct MenuBarView: View {
                 if let onOpenServer {
                     onOpenServer(profile.id)
                 } else {
-                    fleet.selectedServerFilterId = profile.id
+                    fleet.switchServer(to: profile.id)
                     NSApp.activate(ignoringOtherApps: true)
                     if let win = NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
                         win.makeKeyAndOrderFront(nil)

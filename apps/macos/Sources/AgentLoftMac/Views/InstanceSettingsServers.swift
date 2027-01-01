@@ -310,7 +310,7 @@ struct InstanceServers: View {
                         p.id != scope.server && p.endpoints.contains { $0.canonicalOrigin == row.address }
                     }
                     if let profile, scope.fleet.statuses[profile.id]?.isConnected == true {
-                        Button("切换工作台") { scope.fleet.selectedServerFilterId = profile.id }
+                        Button("切换工作台") { scope.fleet.switchServer(to: profile.id) }
                         if scope.fleet.currentUserByServer[profile.id]?.role == "admin" {
                             Button("授权嵌入") { authorize(profile, origin: row.address) }
                                 .disabled(current == nil || current == row.address)

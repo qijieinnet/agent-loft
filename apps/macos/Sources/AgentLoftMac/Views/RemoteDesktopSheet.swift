@@ -19,6 +19,7 @@ struct RemoteDesktopSheet: View {
     @ViewState private var frameCount: Int = 0
     @ViewState private var client: LoftDesktopClient? = nil
     @ViewState private var streamTask: Task<Void, Never>? = nil
+    @ViewState private var liveID = UUID()
     @ViewState private var backingContext: CGContext? = nil
 
     var body: some View {
@@ -113,6 +114,7 @@ struct RemoteDesktopSheet: View {
     }
 
     private func disconnectDesktop() {
+        fleet.liveRemoteSessions[liveID] = nil
         streamTask?.cancel()
         streamTask = nil
         let existing = client
@@ -125,6 +127,7 @@ struct RemoteDesktopSheet: View {
         statusText = "正在初始化远程桌面会话…"
         do {
             _ = try await fleet.prepareDesktopSession(serverProfileId: serverProfileId, mode: "vnc")
+            try Task.checkCancellation()
             guard let desktopClient = fleet.makeDesktopClient(serverProfileId: serverProfileId) else {
                 statusText = "当前服务器尚未登录"
                 return
@@ -132,6 +135,7 @@ struct RemoteDesktopSheet: View {
             client = desktopClient
             let stream = await desktopClient.events()
             streamTask = Task {
+                defer { if client === desktopClient { fleet.liveRemoteSessions[liveID] = nil } }
                 for await event in stream {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
@@ -150,6 +154,7 @@ struct RemoteDesktopSheet: View {
     private func handleEvent(_ event: DesktopStreamEvent) {
         switch event {
         case .ready(let w, let h, let name):
+            fleet.liveRemoteSessions[liveID] = serverProfileId
             desktopTitle = name.isEmpty ? "远程桌面" : name
             resizeBackingContext(width: w, height: h)
             statusText = "已连接（原生 RFB Tight-JPEG）"
@@ -192,6 +197,7 @@ struct RemoteDesktopSheet: View {
             publishFrame(from: ctx)
 
         case .disconnected(let reason):
+            fleet.liveRemoteSessions[liveID] = nil
             statusText = "已断开：\(reason)"
         }
     }

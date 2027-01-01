@@ -31,7 +31,11 @@ struct WorkspaceSettingsHost: ViewModifier {
     private func show(_ page: WorkspacePage) {
         guard let subject else { return }
         if let store { store.go(page) }
-        else { store = WorkspaceSettingsStore(fleet: fleet, subject: subject, page: page) }
+        else {
+            let drawer = WorkspaceSettingsStore(fleet: fleet, subject: subject, page: page)
+            store = drawer
+            if !detached { fleet.workspaceDrawer = drawer }
+        }
     }
 
     func body(content: Content) -> some View {

@@ -191,6 +191,10 @@ final class FleetStore {
     var pendingModels: [String: ChannelEngine] = [:]
 
     var selectedServerFilterId: String? = nil // nil = 全部融合视图
+    private var lastStageServer: String?
+    @ObservationIgnored weak var workspaceDrawer: WorkspaceSettingsStore?
+    var liveRemoteSessions: [UUID: String] = [:]
+    var activeSettingsServer: String?
     var sidebarSearch: String = ""
     var openTabs: [WorkspaceTab] = []
     var activeTab: WorkspaceTab? = nil
@@ -354,15 +358,17 @@ final class FleetStore {
     }
 
     func openNewConversation(serverProfileId: String? = nil, cwd: String? = nil) {
-        newConversationPresetServerId = serverProfileId ?? selectedServerFilterId ?? activeTab?.serverProfileId ?? profiles.first?.id
+        newConversationPresetServerId = serverProfileId ?? workspaceServerId
         newConversationPresetCwd = cwd
         showNewConversationSheet = true
     }
 
     func saveSidebarNavigation(_ items: [SidebarNavItemDTO], for id: String) async throws {
         guard let client = apiClients[id] else { throw URLError(.notConnectedToInternet) }
+        let user = currentUserByServer[id]?.id
         let saved = try await client.saveSidebarNavigation(items)
-        if apiClients[id] === client { sidebarNavByServer[id] = saved }
+        guard apiClients[id] === client, currentUserByServer[id]?.id == user else { throw LoftAPIError.missingCredentials }
+        sidebarNavByServer[id] = saved
     }
 
     func saveSidebarOrder(_ order: [String], for id: String, botItems: Bool) {
@@ -476,6 +482,7 @@ final class FleetStore {
                 if selectedServerFilterId == dup.id {
                     selectedServerFilterId = combined.id
                 }
+                if lastStageServer == dup.id { lastStageServer = combined.id }
                 // Remap open tabs pointing to duplicate onto canonical profile (deduplicated)
                 var remappedTabs: [WorkspaceTab] = []
                 for tab in openTabs {
@@ -659,6 +666,11 @@ final class FleetStore {
         }
 
         _ = await mergeDuplicateProfilesByServerId()
+        if activeTab == nil, let stage = UserDefaults.standard.string(forKey: "sidebar.stage"),
+           profiles.contains(where: { $0.id == stage }) {
+            lastStageServer = stage
+            if profiles.count > 1 && UserDefaults.standard.bool(forKey: "sidebar.singleServer") { selectedServerFilterId = stage }
+        }
         self.legacyImportPlan = LegacyDesktopImporter.inspect(existingProfiles: profiles)
 
         startNetworkWatcher()
@@ -668,13 +680,71 @@ final class FleetStore {
 
     // MARK: - Navigation & Tabs
 
+    var workspaceServerId: String? {
+        selectedServerFilterId ?? activeTab?.serverProfileId ?? lastStageServer ?? profiles.first?.id
+    }
+
+    private func rememberStage(_ id: String?) {
+        if let previous = activeTab?.serverProfileId, previous != id, let socket = wsClients[previous] {
+            Task { [weak self] in
+                guard self?.activeTab?.serverProfileId != previous else { return }
+                await socket.sendPresence(visible: false, foreground: false, viewingKey: "")
+            }
+        }
+        lastStageServer = id
+        guard bootstrapped else { return }
+        UserDefaults.standard.set(id, forKey: "sidebar.stage")
+        UserDefaults.standard.set(selectedServerFilterId != nil, forKey: "sidebar.singleServer")
+    }
+
+    func switchServer(to id: String?) {
+        guard id != selectedServerFilterId else { return }
+        let change = { [weak self] in
+            guard let self, id == nil || profiles.contains(where: { $0.id == id }) else { return }
+            let stage = id ?? workspaceServerId
+            selectedServerFilterId = id
+            rememberStage(stage)
+            // “全部” changes only the sidebar; keep the current document and its draft mounted.
+            guard let id, activeTab?.serverProfileId != id else { return }
+            activeTab = nil
+            restoreWorkspace(on: id)
+        }
+        if let id, id != activeTab?.serverProfileId, let drawer = workspaceDrawer, !drawer.closed {
+            drawer.leave(change)
+        } else { change() }
+    }
+
+    private func restoreWorkspace(on id: String) {
+        guard activeTab == nil, workspaceServerId == id else { return }
+        let prior = openTabs.last { $0.serverProfileId == id }
+        guard prior != nil || statuses[id]?.isConnected == true else { return }
+        guard let target = prior.map({ SidebarLanding(tab: $0, topic: nil) }) ?? sidebarLanding(on: id) else { return }
+        Task { [weak self] in
+            guard let self, activeTab == nil, workspaceServerId == id else { return }
+            switch target.tab {
+            case .conversation(_, let key): await openConversation(serverProfileId: id, convKey: key)
+            case .channel(_, let channel):
+                if prior == nil { channelTopicIdByKey["\(id)::ch::\(channel)"] = target.topic }
+                await openChannel(serverProfileId: id, channelId: channel)
+            }
+        }
+    }
+
+    private func activate(_ tab: WorkspaceTab) {
+        if let selectedServerFilterId, selectedServerFilterId != tab.serverProfileId { self.selectedServerFilterId = tab.serverProfileId }
+        if lastStageServer != tab.serverProfileId { rememberStage(tab.serverProfileId) }
+        activeTab = tab
+        // Keep openTabs in visit order, not creation order, so returning restores the last selection.
+        if openTabs.last != tab {
+            openTabs.removeAll { $0 == tab }
+            openTabs.append(tab)
+        }
+    }
+
     func openConversation(serverProfileId: String, convKey: String) async {
         clearSentPin(bucket: "\(serverProfileId)::\(convKey)")
         let tab = WorkspaceTab.conversation(serverProfileId: serverProfileId, convKey: convKey)
-        activeTab = tab
-        if !openTabs.contains(tab) {
-            openTabs.append(tab)
-        }
+        activate(tab)
         let fullId = "\(serverProfileId)::\(convKey)"
         if messagesByConv[fullId] == nil {
             lastHubSeqByConv[fullId] = nil
@@ -690,7 +760,7 @@ final class FleetStore {
         if let ws = wsClients[serverProfileId] {
             let since = lastHubSeqByConv[fullId] ?? 0
             try? await ws.subscribe(convKey: convKey, since: since)
-            await ws.sendPresence(visible: true, foreground: true, viewingKey: convKey)
+            if activeTab == tab { await ws.sendPresence(visible: true, foreground: true, viewingKey: convKey) }
         }
         await syncConversationDelta(serverProfileId: serverProfileId, convKey: convKey, fromStart: backfillAnchors)
     }
@@ -706,20 +776,17 @@ final class FleetStore {
 
     func openChannel(serverProfileId: String, channelId: String) async {
         let tab = WorkspaceTab.channel(serverProfileId: serverProfileId, channelId: channelId)
-        activeTab = tab
-        if !openTabs.contains(tab) {
-            openTabs.append(tab)
-        }
+        activate(tab)
         let topicId = channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"]
         clearSentPin(bucket: channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId))
         if let ws = wsClients[serverProfileId] {
             try? await ws.subscribeChannel(channelId: channelId)
             let viewing = topicId.map { "channel/\(channelId)/\($0)" } ?? "channel/\(channelId)"
-            await ws.sendPresence(visible: true, foreground: true, viewingKey: viewing)
+            if activeTab == tab { await ws.sendPresence(visible: true, foreground: true, viewingKey: viewing) }
         }
         Task { await loadSchedule(server: serverProfileId, channel: channelId) }
         await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
-        if let api = apiClients[serverProfileId] {
+        if activeTab == tab, topicId == channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"], let api = apiClients[serverProfileId] {
             try? await api.markChannelRead(channelId: channelId, topicId: topicId)
         }
     }
@@ -763,7 +830,8 @@ final class FleetStore {
     func closeTab(_ tab: WorkspaceTab) {
         openTabs.removeAll { $0 == tab }
         if activeTab == tab {
-            activeTab = openTabs.last
+            activeTab = openTabs.last { selectedServerFilterId == nil || $0.serverProfileId == selectedServerFilterId }
+            rememberStage(activeTab?.serverProfileId ?? selectedServerFilterId)
         }
         // Unsubscribe server stream when tab closes (fixes P2-05)
         if let ws = wsClients[tab.serverProfileId] {
@@ -1010,6 +1078,8 @@ final class FleetStore {
         sidebarRemoteByServer.removeValue(forKey: profile.id)
         sidebarNavByServer.removeValue(forKey: profile.id)
         if selectedServerFilterId == profile.id { selectedServerFilterId = nil }
+        if lastStageServer == profile.id { rememberStage(nil) }
+        liveRemoteSessions = liveRemoteSessions.filter { $0.value != profile.id }
         if sidebarCreationServerId == profile.id { sidebarCreationServerId = nil }
         loadedProjectDirs = loadedProjectDirs.filter { !$0.hasPrefix("\(profile.id)::") }
     }
@@ -1454,9 +1524,7 @@ final class FleetStore {
         currentUserByServer[profileId] = bootstrap.user
         configureQuota(for: profileId, policy: QuotaPolicy(enabled: bootstrap.quotaEnabled ?? true, minutes: bootstrap.quotaRefreshMin ?? 10))
         sidebarRemoteByServer[profileId] = bootstrap.remote
-        if let nav = bootstrap.sidebarNav {
-            sidebarNavByServer[profileId] = nav
-        }
+        sidebarNavByServer[profileId] = bootstrap.sidebarNav
         pendingInteractionsByServer[profileId] = bootstrap.pending ?? []
 
         let mapped = bootstrap.conversations.map { mapConversationDTO($0, serverProfileId: profileId) }
@@ -2058,7 +2126,7 @@ final class FleetStore {
     // Never combine resource percentages from different hosts. The menu follows the sidebar
     // filter, then the selected conversation, even while the main window is closed.
     var usageProfile: ServerProfile? {
-        if let id = selectedServerFilterId ?? activeTab?.serverProfileId {
+        if let id = selectedServerFilterId ?? activeTab?.serverProfileId ?? lastStageServer {
             return profiles.first { $0.id == id }
         }
         return profiles.first { statuses[$0.id]?.isConnected == true } ?? profiles.first
@@ -2641,6 +2709,7 @@ final class FleetStore {
                     }
                     self.reconnectAttempts[profileId] = 0
                     self.statuses[profileId] = .connected(kind, latencyMs: latencyMs)
+                    if self.lastStageServer == profileId { self.restoreWorkspace(on: profileId) }
                     Task { await self.refreshQuota(for: profileId) }
                     if self.usageProfile?.id == profileId {
                         Task { await self.refreshMetrics(for: profileId) }

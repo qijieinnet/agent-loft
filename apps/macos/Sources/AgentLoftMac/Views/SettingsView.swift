@@ -95,9 +95,10 @@ struct SettingsView: View {
     @Binding var lastPage: String
     @FocusState private var searching: Bool
     @Environment(\.closeLoftWindow) private var closeWindow
+    @Environment(\.controlActiveState) private var activeState
 
     private var profile: ServerProfile? {
-        let preferred = selected ?? fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId
+        let preferred = selected ?? fleet.workspaceServerId
         return fleet.profiles.first { $0.id == preferred } ?? fleet.profiles.first
     }
     private var usable: [String] {
@@ -165,23 +166,29 @@ struct SettingsView: View {
             Button("不保存", role: .destructive) { pending = nil; dirty = false; proceed() }
         } message: { _ in Text("离开后将丢弃当前表单的修改。") }
         .onAppear {
+            fleet.activeSettingsServer = profile?.id
             if selected == nil { selected = profile?.id }
             if route.isEmpty { route = profile == nil ? "profiles" : lastPage.isEmpty ? "account" : lastPage }
         }
+        .onChange(of: activeState) { _, state in fleet.activeSettingsServer = state == .key ? profile?.id : nil }
+        .onDisappear { fleet.activeSettingsServer = nil }
         .onChange(of: fleet.showAdminCenterSheet, initial: true) { _, requested in
             if requested {
-                let server = fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
-                if let server { navigate("bots", server: server) }
+                if let server = fleet.workspaceServerId { navigate("bots", server: server) }
                 fleet.showAdminCenterSheet = false
             }
         }
         .onChange(of: fleet.settingsDestination, initial: true) { _, destination in
             guard let destination else { return }
             fleet.settingsDestination = nil
-            let path = destination.page + (destination.engine.map { "/" + $0 } ?? "")
-            navigate(path, mode: .follow, server: destination.server)
+            if let page = destination.page {
+                navigate(page + (destination.engine.map { "/" + $0 } ?? ""), mode: .follow, server: destination.server)
+            } else if destination.server != profile?.id {
+                navigate(target.page, server: destination.server)
+            }
         }
         .onChange(of: profile?.id) { _, value in
+            fleet.activeSettingsServer = value
             selected = value
             trail.removeAll()
             if value == nil { route = "profiles" }

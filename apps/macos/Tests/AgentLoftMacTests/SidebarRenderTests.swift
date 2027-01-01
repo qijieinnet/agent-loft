@@ -37,9 +37,7 @@ func renderSidebarFixture() throws {
     fleet.quotasByServer["mac"] = try JSONDecoder().decode([AgentQuotaDTO].self, from: Data(quota.utf8))
     for (mode, width) in [(ColorScheme.light, 272), (ColorScheme.dark, 236), (ColorScheme.light, 270)] {
         if width == 270 { fleet.profiles.removeLast() }
-        let view = WebFaithfulSidebarView(
-            fleet: fleet, onOpenMemos: {}, onOpenTasks: {}, onOpenTerminal: { _ in }, onOpenDesktop: { _ in }
-        )
+        let view = WebFaithfulSidebarView(fleet: fleet, tools: SidebarWindows())
         .frame(width: CGFloat(width), height: 970)
         .environment(\.colorScheme, mode)
         let host = NSHostingView(rootView:view)

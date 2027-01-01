@@ -5,24 +5,14 @@ import UniformTypeIdentifiers
 
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
-    @ViewState private var remoteServerId: String? = nil
-    @ViewState private var showTerminalSheet = false
-    @ViewState private var showDesktopSheet = false
-    @ViewState private var showMemosSheet = false
-    @ViewState private var showTasksMemorySheet = false
+    @ViewState private var tools = SidebarWindows()
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            WebFaithfulSidebarView(
-                fleet: fleet,
-                onOpenMemos: { showMemosSheet = true },
-                onOpenTasks: { showTasksMemorySheet = true },
-                onOpenTerminal: { remoteServerId = $0; showTerminalSheet = true },
-                onOpenDesktop: { remoteServerId = $0; showDesktopSheet = true }
-            )
-            .toolbar(removing: .sidebarToggle)
-            .navigationSplitViewColumnWidth(min: 236, ideal: 272, max: 420)
+            WebFaithfulSidebarView(fleet: fleet, tools: tools)
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 272, max: 420)
         } detail: {
             VStack(spacing: 0) {
                 if let activeChannel = fleet.activeChannel {
@@ -81,22 +71,15 @@ struct MainShellView: View {
             NewConversationSheet(fleet: fleet)
         }
         .sheet(isPresented: $fleet.showCommandPalette) {
-            CommandPaletteSheet(
-                fleet: fleet,
-                onOpenMemos: { showMemosSheet = true },
-                onOpenTerminal: { showTerminalSheet = true },
-                onOpenDesktop: { showDesktopSheet = true },
-                onOpenTasksMemory: { showTasksMemorySheet = true }
-            )
+            CommandPaletteSheet(fleet: fleet, tools: tools)
         }
-        .loftWindow("远程桌面", isPresented: $showDesktopSheet, onDismiss: { remoteServerId = nil }) {
-            if let srvId = remoteServerId ?? activeServerIdForTerminal {
-                RemoteDesktopSheet(fleet: fleet, serverProfileId: srvId)
-            }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if let window = note.object as? NSWindow { tools.activated(window) }
         }
+        .onChange(of: fleet.profiles.map(\.id)) { _, ids in tools.closeRemovedServers(ids) }
         .loftWindow("快速提问", isPresented: $fleet.showQuickAskSheet, onDismiss: { fleet.queuedQuestion = nil }) {
             QuickAskSheet(fleet: fleet, conversation: fleet.queuedQuestion?.conversation ?? fleet.activeConversation,
-                          channel: fleet.activeChannel?.channel.id, server: activeServerIdForTerminal,
+                          channel: fleet.activeChannel?.channel.id, server: fleet.workspaceServerId,
                           initialQuestion: fleet.queuedQuestion?.text ?? "")
         }
         .onChange(of: fleet.showAdminCenterSheet) { _, requested in
@@ -105,9 +88,10 @@ struct MainShellView: View {
         .onChange(of: fleet.settingsDestination) { _, destination in
             if destination != nil { openSettings() }
         }
-        .loftWindow("资料库与相册", isPresented: $fleet.showLibrarySheet) {
-            if let srvId = activeServerIdForTerminal {
-                LibrarySheet(serverProfileId: srvId, fleet: fleet)
+        .onChange(of: fleet.showLibrarySheet) { _, requested in
+            if requested {
+                fleet.showLibrarySheet = false
+                tools.open(.library, fleet: fleet)
             }
         }
         .sheet(isPresented: $fleet.showCreateBotSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
@@ -115,21 +99,6 @@ struct MainShellView: View {
         }
         .sheet(isPresented: $fleet.showCreateChannelSheet, onDismiss: { fleet.sidebarCreationServerId = nil }) {
             CreateChannelSheet(fleet: fleet)
-        }
-        .loftWindow("备忘录", isPresented: $showMemosSheet) {
-            if let srvId = activeServerIdForTerminal {
-                MemosWorkbenchView(fleet: fleet, serverProfileId: srvId)
-            }
-        }
-        .loftWindow("定时任务与记忆", isPresented: $showTasksMemorySheet) {
-            if let srvId = activeServerIdForTerminal {
-                TasksMemorySheet(fleet: fleet, serverProfileId: srvId)
-            }
-        }
-        .loftWindow("终端", isPresented: $showTerminalSheet, onDismiss: { remoteServerId = nil }) {
-            if let srvId = remoteServerId ?? activeServerIdForTerminal {
-                TerminalSheetView(fleet: fleet, serverProfileId: srvId, defaultCwd: fleet.activeConversation?.serverProfileId == srvId ? fleet.activeConversation?.cwd : nil)
-            }
         }
         .alert(
             "确认信任自签名 TLS 证书",
@@ -146,10 +115,6 @@ struct MainShellView: View {
         } message: { prompt in
             Text("服务器「\(prompt.serverName)」(\(prompt.host)) 返回了未受系统信任的 TLS 证书。\nSHA-256 指纹：\n\(prompt.fingerprint)")
         }
-    }
-
-    private var activeServerIdForTerminal: String? {
-        fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
     }
 
 }
@@ -290,7 +255,7 @@ private struct EmptyCanvasView: View {
 
             if !fleet.profiles.isEmpty {
                 HStack(spacing: 10) {
-                    ForEach(fleet.profiles) { profile in
+                    ForEach(fleet.sidebarProfiles) { profile in
                         Button {
                             if case .setupRequired = fleet.statuses[profile.id] {
                                 fleet.showLocalSetupSheet = true

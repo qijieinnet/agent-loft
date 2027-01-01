@@ -47,7 +47,7 @@ enum WorkspacePage: String, Identifiable {
 
 struct SettingsDestination: Equatable {
     let server: String
-    let page: String
+    var page: String? = nil
     var engine: String? = nil
 }
 

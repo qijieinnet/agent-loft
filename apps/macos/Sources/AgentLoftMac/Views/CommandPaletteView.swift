@@ -14,10 +14,7 @@ struct CommandPaletteItem: Identifiable {
 struct CommandPaletteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var fleet: FleetStore
-    var onOpenMemos: () -> Void
-    var onOpenTerminal: () -> Void
-    var onOpenDesktop: () -> Void = {}
-    var onOpenTasksMemory: () -> Void
+    let tools: SidebarWindows
 
     @ViewState private var query: String = ""
     @ViewState private var selectedIndex: Int = 0
@@ -29,9 +26,9 @@ struct CommandPaletteSheet: View {
         var result: [CommandPaletteItem] = []
 
         // 1. Quick Actions
-        let actions: [CommandPaletteItem] = [
+        var actions: [CommandPaletteItem] = [
             CommandPaletteItem(id: "act:new-conv", icon: "square.and.pencil", title: "新建会话", subtitle: "选择服务器、引擎和项目目录", badge: "动作") {
-                fleet.showNewConversationSheet = true
+                fleet.openNewConversation()
             },
             CommandPaletteItem(id: "act:new-bot", icon: "cpu", title: "新建 Bot", subtitle: "创建常驻专属智能体", badge: "动作") {
                 fleet.showCreateBotSheet = true
@@ -40,13 +37,7 @@ struct CommandPaletteSheet: View {
                 fleet.showCreateChannelSheet = true
             },
             CommandPaletteItem(id: "act:memos", icon: "note.text", title: "打开备忘录工作台", subtitle: "原生 Markdown 笔记浏览与编辑", badge: "工具") {
-                onOpenMemos()
-            },
-            CommandPaletteItem(id: "act:term", icon: "terminal", title: "打开原生终端", subtitle: "直连服务端交互式 Shell", badge: "工具") {
-                onOpenTerminal()
-            },
-            CommandPaletteItem(id: "act:desktop", icon: "display", title: "打开原生远程桌面", subtitle: "RFB 3.8 Tight-JPEG 原生画面控制", badge: "工具") {
-                onOpenDesktop()
+                tools.open(.memos, fleet: fleet)
             },
             CommandPaletteItem(id: "act:quickask", icon: "bolt.circle", title: "打开快速提问浮窗", subtitle: "轻量级划词/随手问答（⌘⇧Q）", badge: "工具") {
                 fleet.openQuickAsk()
@@ -67,7 +58,7 @@ struct CommandPaletteSheet: View {
                 AwakeManager.shared.toggle()
             },
             CommandPaletteItem(id: "act:tasks", icon: "brain", title: "定时任务与长期记忆", subtitle: "管理自动化任务与记忆条目", badge: "工具") {
-                onOpenTasksMemory()
+                tools.open(.tasks, fleet: fleet)
             },
             CommandPaletteItem(id: "act:add-srv", icon: "server.rack", title: "添加或连接服务器", subtitle: "多地址选路与网关配置", badge: "系统") {
                 fleet.editingServerProfile = nil
@@ -81,8 +72,15 @@ struct CommandPaletteSheet: View {
             }
         ]
 
-        // 2. Bots across all servers
-        for profile in fleet.profiles {
+        let profiles = fleet.sidebarProfiles
+        for profile in profiles where fleet.statuses[profile.id]?.isConnected == true {
+            for tool in [SidebarWindows.Tool.terminal, .desktop] where tool.allowed(on: profile.id, fleet: fleet) {
+                actions.append(CommandPaletteItem(id: "act:\(tool):\(profile.id)", icon: tool == .terminal ? "terminal" : "display",
+                    title: "打开" + tool.title, subtitle: profile.name, badge: "工具") { tools.open(tool, fleet: fleet, on: profile.id) })
+            }
+        }
+
+        for profile in profiles {
             for bot in fleet.botsByServer[profile.id] ?? [] {
                 guard let key = bot.primaryConvKey else { continue }
                 result.append(CommandPaletteItem(
@@ -97,8 +95,7 @@ struct CommandPaletteSheet: View {
             }
         }
 
-        // 3. Channels across all servers
-        for profile in fleet.profiles {
+        for profile in profiles {
             for ch in fleet.channelsByServer[profile.id] ?? [] {
                 result.append(CommandPaletteItem(
                     id: "ch:\(profile.id):\(ch.id)",
@@ -112,8 +109,7 @@ struct CommandPaletteSheet: View {
             }
         }
 
-        // 4. Conversations across all servers
-        for conv in fleet.conversations.filter({ $0.botRole != "channel" }).sorted(by: { $0.updatedAt > $1.updatedAt }).prefix(60) {
+        for conv in fleet.filteredConversations.prefix(60) {
             let srvName = fleet.profiles.first(where: { $0.id == conv.serverProfileId })?.name ?? ""
             result.append(CommandPaletteItem(
                 id: "conv:\(conv.id)",

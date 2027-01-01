@@ -630,6 +630,21 @@ func channelMessageDecodesBackendWireFormat() throws {
     #expect(msg.isStreaming == false)
 }
 
+@Test("Sidebar bootstrap preserves shared Bot sessions, remote availability, and group topic times")
+func sidebarBootstrap() throws {
+    let response = try JSONDecoder().decode(BootstrapResponse.self, from: Data(#"""
+    {"conversations":[{"key":"hidden","botThreadArchivedAt":21}],"personalBots":[{"id":"b","name":"Bot","sharedConvKey":"shared"}],
+     "remote":{"allowed":true,"desktop":{"allowed":true,"available":false},"terminal":{"allowed":true}},
+     "botChannels":[{"id":"g","name":"Group","mainState":{"busy":true,"lastMessageAt":41},"topics":[{"id":"t","title":"Topic","lastMessageAt":51}]}]}
+    """#.utf8))
+    #expect(response.conversations.first?.botThreadArchivedAt == 21)
+    #expect(response.personalBots?.first?.primaryConvKey == "shared")
+    #expect(response.personalBots?.first?.allConvKeys == ["shared"])
+    #expect(response.remote?.canOpenTerminal == true && response.remote?.canOpenDesktop == false)
+    #expect(response.botChannels?.first?.mainState?.lastMessageAt == 41)
+    #expect(response.botChannels?.first?.topics?.first?.lastMessageAt == 51)
+}
+
 // MARK: - Full Live Node <-> Swift End-to-End Verification
 
 @Test("Live M0 backend <-> LoftKit full E2E (REST paths, Git, Dirs, Channel Topics, Memo 409, WS 4401 Revoke)")

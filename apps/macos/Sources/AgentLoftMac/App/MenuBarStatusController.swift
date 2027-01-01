@@ -422,7 +422,7 @@ final class MenuBarStatusController: NSObject {
             fleet: fleet,
             onOpenServer: { [weak self] serverId in
                 if let serverId {
-                    fleet.selectedServerFilterId = serverId
+                    fleet.switchServer(to: serverId)
                 }
                 self?.hidePopover()
                 self?.openMainWindow()

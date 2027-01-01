@@ -398,6 +398,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let cwd: String?
     public let expert: BotExpertBadge?
     public let mainConvKey: String?
+    public let sharedConvKey: String?
     public let dmConvKey: String?
     public let defaultConvKey: String?
     public var busy: Bool?
@@ -410,12 +411,12 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let commands: [CustomSlashCommand]?
 
     public var primaryConvKey: String? {
-        defaultConvKey ?? mainConvKey ?? dmConvKey ?? threads?.first?.key
+        defaultConvKey ?? mainConvKey ?? sharedConvKey ?? dmConvKey ?? threads?.first?.key
     }
 
     public var allConvKeys: [String] {
         var keys: [String] = []
-        for k in [defaultConvKey, mainConvKey, dmConvKey] + (threads?.map(\.key) ?? []) {
+        for k in [defaultConvKey, mainConvKey, sharedConvKey, dmConvKey] + (threads?.map(\.key) ?? []) {
             if let k, !k.isEmpty, !keys.contains(k) { keys.append(k) }
         }
         return keys
@@ -435,6 +436,10 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
 public struct ChannelTopicItem: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let title: String
+    public let createdAt: Int64?
+    public let updatedAt: Int64?
+    public let archivedAt: Int64?
+    public let lastMessageAt: Int64?
     public let mode: String?
     public let readOnly: Bool?
     public let busy: Bool?
@@ -533,6 +538,17 @@ public struct ChannelBotItem: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
+    public struct MainState: Codable, Sendable, Hashable {
+        public let busy: Bool?
+        public let lastMessageAt: Int64?
+    }
+    public struct LastMessage: Codable, Sendable, Hashable {
+        public let createdAt: Int64?
+    }
+    public let mainState: MainState?
+    public let lastMessage: LastMessage?
+    public let createdAt: Int64?
+    public let updatedAt: Int64?
     public let isOwner: Bool?
     public let userCount: Int?
     public let isolated: Bool?
@@ -977,6 +993,7 @@ public struct BootstrapConversationDTO: Codable, Sendable {
     public let canFork: Bool?
     public let canHandoff: Bool?
     public let hidden: Bool?
+    public let botThreadArchivedAt: Int64?
     public let tasks: [ScheduledTaskItem]?
     public let scheduled: [ScheduledMessageDTO]?
     public let key: String
@@ -1032,9 +1049,14 @@ public struct SidebarNavItemDTO: Codable, Sendable, Hashable, Identifiable {
 public struct SidebarRemoteAccess: Codable, Sendable {
     public struct Capability: Codable, Sendable {
         public let allowed: Bool?
+        public let available: Bool?
     }
+    public let allowed: Bool?
     public let desktop: Capability?
     public let terminal: Capability?
+
+    public var canOpenTerminal: Bool { allowed != false && terminal?.allowed == true }
+    public var canOpenDesktop: Bool { allowed != false && desktop?.allowed == true && desktop?.available == true }
 }
 
 public struct ConversationsPageResponse: Codable, Sendable {

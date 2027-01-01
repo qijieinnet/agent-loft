@@ -13,6 +13,7 @@ struct TerminalSheetView: View {
     @ViewState private var statusText: String = "未连接"
     @ViewState private var terminalClient: LoftTerminalClient? = nil
     @ViewState private var consumerTask: Task<Void, Never>? = nil
+    @ViewState private var liveID = UUID()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -102,9 +103,7 @@ struct TerminalSheetView: View {
             await loadTerminals()
         }
         .onDisappear {
-            consumerTask?.cancel()
-            consumerTask = nil
-            Task { await terminalClient?.disconnect() }
+            detach()
         }
     }
 
@@ -131,15 +130,22 @@ struct TerminalSheetView: View {
         }
     }
 
-    private func attachTo(_ id: String) async {
+    private func detach() {
         consumerTask?.cancel()
         consumerTask = nil
-        await terminalClient?.disconnect()
-        guard let client = fleet.makeTerminalClient(serverProfileId: serverProfileId) else { return }
+        fleet.liveRemoteSessions[liveID] = nil
+        let previous = terminalClient
+        terminalClient = nil
+        Task { await previous?.disconnect() }
+    }
+
+    private func attachTo(_ id: String) async {
+        detach()
+        guard !Task.isCancelled, let client = fleet.makeTerminalClient(serverProfileId: serverProfileId) else { return }
         terminalClient = client
         activeTerminalId = id
         outputBufferReset()
-        statusText = "已连接 \(id)"
+        statusText = "连接中…"
 
         let stream = await client.events()
         do {
@@ -149,23 +155,36 @@ struct TerminalSheetView: View {
             return
         }
 
+        guard terminalClient === client, !Task.isCancelled else { await client.disconnect(); return }
         consumerTask = Task {
+            defer { if terminalClient === client { fleet.liveRemoteSessions[liveID] = nil } }
             for await event in stream {
                 if Task.isCancelled { break }
                 switch event {
                 case .snapshot(let text, let reset, _):
+                    connected(id)
                     rawOutputBuffer = reset ? text : (rawOutputBuffer + text)
                 case .output(let chunk):
+                    connected(id)
                     rawOutputBuffer += chunk
                     if rawOutputBuffer.count > 120_000 {
                         rawOutputBuffer = String(rawOutputBuffer.suffix(100_000))
                     }
                 case .exited(let code, let reason):
                     statusText = "已退出 (\(code ?? 0)) \(reason ?? "")"
+                    return
                 case .disconnected(let reason):
                     statusText = "已断开：\(reason)"
+                    return
                 }
             }
+        }
+    }
+
+    private func connected(_ id: String) {
+        if fleet.liveRemoteSessions[liveID] == nil {
+            fleet.liveRemoteSessions[liveID] = serverProfileId
+            statusText = "已连接 \(id)"
         }
     }
 
@@ -174,7 +193,7 @@ struct TerminalSheetView: View {
     }
 
     private func killActive(_ id: String) async {
-        await terminalClient?.disconnect()
+        detach()
         await fleet.killTerminal(serverProfileId: serverProfileId, id: id)
         terminals.removeAll { $0.id == id }
         activeTerminalId = terminals.first?.id

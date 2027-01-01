@@ -162,17 +162,8 @@ private enum BotAvatarImageCache {
 
 struct WebFaithfulSidebarView: View {
     @Bindable var fleet: FleetStore
-    let onOpenMemos: () -> Void
-    let onOpenTasks: () -> Void
-    let onOpenTerminal: (String) -> Void
-    let onOpenDesktop: (String) -> Void
-
+    let tools: SidebarWindows
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
-    @ViewState private var editorProfile: ServerProfile? = nil
-    @ViewState private var serverMenu = false
-    @ViewState private var moreMenu = false
-    @ViewState private var remoteMenu = false
     @ViewState private var drag = SidebarDrag()
     @ViewState private var foldedSections = Set(UserDefaults.standard.stringArray(forKey: "sidebar.folded") ?? [])
     @ViewState private var openProjectDirs = Set(UserDefaults.standard.stringArray(forKey: "sidebar.open") ?? [])
@@ -186,12 +177,7 @@ struct WebFaithfulSidebarView: View {
         fleet.selectedServerFilterId == nil && fleet.profiles.count > 1
     }
 
-    private var visibleProfiles: [ServerProfile] {
-        if let filterId = fleet.selectedServerFilterId {
-            return fleet.profiles.filter { $0.id == filterId }
-        }
-        return fleet.profiles
-    }
+    private var visibleProfiles: [ServerProfile] { fleet.sidebarProfiles }
 
     private var problemProfiles: [ServerProfile] {
         visibleProfiles.filter { profile in
@@ -202,11 +188,7 @@ struct WebFaithfulSidebarView: View {
         }
     }
 
-    private var activeServerId: String? {
-        fleet.selectedServerFilterId ?? fleet.activeTab?.serverProfileId ?? fleet.profiles.first?.id
-    }
-
-    private var preferenceProfile: ServerProfile? { visibleProfiles.first }
+    private var preferenceProfile: ServerProfile? { fleet.sidebarPreferenceProfile }
 
     private var groupOrder: [String] {
         guard !isAllServerMode, let profile = preferenceProfile else { return ["bots", "recent", "projects", "im"] }
@@ -216,13 +198,7 @@ struct WebFaithfulSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if fleet.profiles.count > 1 {
-                serverSwitcherHeader.padding(.horizontal, 10).padding(.top, 10)
-            }
-            functionalNavSection
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
+            SidebarNavigation(fleet: fleet, tools: tools)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
@@ -259,7 +235,6 @@ struct WebFaithfulSidebarView: View {
             onlyActiveRecent = false
             recentLimit = 0
         }
-        .sheet(item: $editorProfile) { profile in SidebarEditor(fleet: fleet, profile: profile) }
         .alert("重命名会话", isPresented: Binding(
             get: { renamingConv != nil },
             set: { if !$0 { renamingConv = nil } }
@@ -275,63 +250,6 @@ struct WebFaithfulSidebarView: View {
                 }
                 renamingConv = nil
             }
-        }
-    }
-
-    // MARK: 1. Server Switcher Header
-
-    private var serverSwitcherHeader: some View {
-        SidebarNavRow(icon: "", title: fleet.selectedServerFilterId == nil ? "全部" : preferenceProfile?.name ?? "全部",
-                      isSwitcher: true) { serverMenu.toggle() }
-            .popover(isPresented: $serverMenu, arrowEdge: .trailing) {
-                VStack(alignment: .leading, spacing: 3) {
-                    SidebarNavRow(icon: fleet.selectedServerFilterId == nil ? "checkmark" : "square.stack", title: "全部") {
-                        serverMenu = false
-                        fleet.selectedServerFilterId = nil
-                    }
-                    ForEach(fleet.profiles) { profile in
-                        SidebarNavRow(icon: fleet.selectedServerFilterId == profile.id ? "checkmark" : "server.rack",
-                                      title: profile.name + serverLatencySuffix(profile)) {
-                            serverMenu = false
-                            fleet.selectedServerFilterId = profile.id
-                        }
-                    }
-                    Divider()
-                    serverActions
-                }.padding(6).frame(width: 254)
-            }
-    }
-
-    @ViewBuilder private var serverActions: some View {
-        SidebarNavRow(icon: "plus", title: "添加服务器…") {
-            serverMenu = false
-            moreMenu = false
-            fleet.editingServerProfile = nil
-            fleet.showAddServerSheet = true
-        }
-        if let plan = fleet.legacyImportPlan, plan.hasImportableServers {
-            SidebarNavRow(icon: "square.and.arrow.down", title: "从旧版桌面端导入…") {
-                serverMenu = false
-                moreMenu = false
-                fleet.showLegacyImportSheet = true
-            }
-        }
-        SidebarNavRow(icon: "arrow.clockwise", title: "重新连接全部") {
-            serverMenu = false
-            moreMenu = false
-            Task { await fleet.reconnectAll() }
-        }
-    }
-
-    private func serverLatencySuffix(_ profile: ServerProfile) -> String {
-        switch fleet.statuses[profile.id] {
-        case .connected(let kind, let ms): return " · \(kind.displayLabel) \(ms)ms"
-        case .setupRequired: return " · 需设密码"
-        case .serverUpgradeRequired: return " · 需升级"
-        case .authRequired: return " · 需登录"
-        case .gatewayAuthRequired: return " · 网关登录"
-        case .error: return " · 离线"
-        default: return ""
         }
     }
 
@@ -395,114 +313,7 @@ struct WebFaithfulSidebarView: View {
         }
     }
 
-    // MARK: 2. Functional Navigation (Matches Web `sidebar-nav.js`)
-
-    private var commands: [SidebarNavItemDTO] {
-        let saved = preferenceProfile.flatMap { fleet.sidebarNavByServer[$0.id] } ?? []
-        return SidebarLayoutHelper.navigation(saved).filter { item in
-            item.id != "remote" || !remoteTargets.isEmpty
-        }
-    }
-
-    private var remoteTargets: [ServerProfile] {
-        visibleProfiles.filter { profile in
-            guard let access = fleet.sidebarRemoteByServer[profile.id] else { return true }
-            return access.terminal?.allowed == true || access.desktop?.allowed == true
-        }
-    }
-
-    private var functionalNavSection: some View {
-        let items = commands
-        return VStack(spacing: 4) {
-            ForEach(items.filter { $0.visible != false }) { item in
-                commandRow(item)
-            }
-            SidebarNavRow(icon: "ellipsis", title: "更多") { moreMenu.toggle() }
-                .popover(isPresented: $moreMenu, arrowEdge: .trailing) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(items.filter { $0.visible == false }) { item in
-                            commandRow(item)
-                        }
-                        if let profile = preferenceProfile {
-                            SidebarNavRow(icon: "pencil", title: "编辑侧边栏") {
-                                moreMenu = false
-                                editorProfile = profile
-                            }
-                        }
-                        Divider()
-                        SidebarNavRow(icon: "slider.horizontal.3", title: "管理中心", disabled: activeServerId == nil) {
-                            moreMenu = false
-                            fleet.showAdminCenterSheet = true
-                        }
-                        SidebarNavRow(icon: "bolt.circle", title: "快速提问", disabled: activeServerId == nil) {
-                            moreMenu = false
-                            fleet.openQuickAsk()
-                        }
-                        SidebarNavRow(icon: "cpu", title: "新建 Bot…", disabled: activeServerId == nil) {
-                            moreMenu = false
-                            fleet.showCreateBotSheet = true
-                        }
-                        SidebarNavRow(icon: "bubble.left.and.bubble.right", title: "新建群组…", disabled: activeServerId == nil) {
-                            moreMenu = false
-                            fleet.showCreateChannelSheet = true
-                        }
-                        if fleet.profiles.count < 2 {
-                            Divider()
-                            serverActions
-                        }
-                    }
-                    .padding(6).frame(width: 210)
-                }
-        }
-    }
-
-    @ViewBuilder private func commandRow(_ item: SidebarNavItemDTO) -> some View {
-        if let command = SidebarCommand(rawValue: item.id) {
-            if command == .remote {
-                SidebarNavRow(icon: command.icon, title: command.label) { remoteMenu.toggle() }
-                    .popover(isPresented: $remoteMenu, arrowEdge: .trailing) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(remoteTargets) { profile in
-                                let access = fleet.sidebarRemoteByServer[profile.id]
-                                if isAllServerMode {
-                                    Text(profile.name).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10)
-                                }
-                                if access?.terminal?.allowed != false {
-                                    SidebarNavRow(icon: "terminal", title: "交互式终端") {
-                                        remoteMenu = false
-                                        moreMenu = false
-                                        onOpenTerminal(profile.id)
-                                    }
-                                }
-                                if access?.desktop?.allowed != false {
-                                    SidebarNavRow(icon: "display", title: "远程桌面") {
-                                        remoteMenu = false
-                                        moreMenu = false
-                                        onOpenDesktop(profile.id)
-                                    }
-                                }
-                            }
-                        }.padding(6).frame(width: 190)
-                    }
-            } else {
-                SidebarNavRow(icon: command.icon, title: command.label,
-                              disabled: activeServerId == nil && [.tasks, .library, .memos].contains(command)) {
-                    moreMenu = false
-                    switch command {
-                    case .new: fleet.openNewConversation()
-                    case .search: fleet.showCommandPalette = true
-                    case .tasks: onOpenTasks()
-                    case .library: fleet.showLibrarySheet = true
-                    case .memos: onOpenMemos()
-                    case .settings: openSettings()
-                    case .remote: break
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: 3. Bot & Channel Section (Unified, Real Avatars, Ordered by `botItemOrder`)
+    // MARK: Bot & Channel Section (Unified, Real Avatars, Ordered by `botItemOrder`)
 
     @ViewBuilder
     private var botsAndChannelsSection: some View {
@@ -1164,39 +975,6 @@ struct WebFaithfulSidebarView: View {
 }
 
 // MARK: - Subcomponents
-
-private struct SidebarNavRow: View {
-    let icon: String
-    let title: String
-    var disabled = false
-    var isSwitcher = false
-    let action: () -> Void
-    @ViewState private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                if !icon.isEmpty {
-                    Image(systemName: icon).font(.system(size: 14)).frame(width: 16)
-                }
-                Text(title).font(.system(size: isSwitcher ? 15 : 14, weight: isSwitcher ? .semibold : .regular))
-                    .lineLimit(1)
-                if isSwitcher {
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(SidebarPalette.soft)
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(height: 32)
-            .padding(.horizontal, 10)
-            .background(hovered ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .onHover { hovered = $0 }
-    }
-}
 
 private struct SidebarServerTag: View {
     let name: String

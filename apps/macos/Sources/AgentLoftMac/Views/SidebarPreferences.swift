@@ -117,66 +117,144 @@ struct SidebarEditor: View {
     let profile: ServerProfile
     @Environment(\.dismiss) private var dismiss
     @ViewState private var items: [SidebarNavItemDTO] = []
-    @ViewState private var drag = SidebarDrag()
+    @ViewState private var original: [SidebarNavItemDTO] = []
+    @ViewState private var moving: String? = nil
+    @ViewState private var hovered: String? = nil
     @ViewState private var saving = false
     @ViewState private var errorMessage: String? = nil
+    @FocusState private var focus: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("编辑侧边栏").font(.headline)
+                Text("编辑侧边栏").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text(profile.name).foregroundStyle(.secondary)
+                Text(profile.name).foregroundStyle(SidebarPalette.soft).lineLimit(1)
+                WorkspaceIcon(.x, "关闭") { dismiss() }
             }
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if let command = SidebarCommand(rawValue: item.id) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("拖动排序")
-                        Image(systemName: command.icon).frame(width: 18)
-                        Text(command.label)
-                        Spacer()
-                        Button { items.swapAt(index, index - 1) } label: {
-                            Image(systemName: "chevron.up")
-                        }.disabled(index == 0).help("上移")
-                        Button { items.swapAt(index, index + 1) } label: {
-                            Image(systemName: "chevron.down")
-                        }.disabled(index + 1 == items.count).help("下移")
-                        Toggle(command.label, isOn: Binding(get: { item.visible != false }, set: { shown in
-                            items[index] = .init(id: item.id, visible: shown)
-                        })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    }
-                    .buttonStyle(.borderless)
-                    .frame(height: 28)
-                    .modifier(SidebarReorder(drag: drag, scope: "nav", id: item.id, ids: items.map(\.id)) { from, to, after in
-                        guard let i = items.firstIndex(where: { $0.id == from }),
-                              let j = items.firstIndex(where: { $0.id == to }) else { return }
-                        items.move(fromOffsets: [i], toOffset: j + (after ? 1 : 0))
-                    })
+            VStack(spacing: 4) {
+                ForEach(items) { item in
+                    if let command = SidebarCommand(rawValue: item.id) { row(item, command) }
                 }
             }
-            if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            if let errorMessage {
+                Text("侧边栏保存失败：" + errorMessage).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             HStack {
                 Button("恢复默认") { items = SidebarLayoutHelper.navigation([]) }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") {
-                    saving = true
-                    Task {
-                        defer { saving = false }
-                        do {
-                            try await fleet.saveSidebarNavigation(items, for: profile.id)
-                            dismiss()
-                        } catch { errorMessage = error.localizedDescription }
-                    }
-                }.keyboardShortcut(.defaultAction)
+                Button("取消") { dismiss() }
+                Button(saving ? "保存中…" : "完成", action: save)
+                    .keyboardShortcut(.defaultAction).buttonStyle(WorkspaceButtonStyle(primary: true))
             }
         }
-        .onAppear { items = SidebarLayoutHelper.navigation(fleet.sidebarNavByServer[profile.id] ?? []) }
-        .disabled(saving)
-        .interactiveDismissDisabled(saving)
-        .padding(20)
-        .frame(width: 340)
+        .onAppear {
+            original = SidebarLayoutHelper.navigation(fleet.sidebarNavByServer[profile.id] ?? [])
+            items = original
+            focus = items.first?.id
+        }
+        .onChange(of: fleet.currentUserByServer[profile.id]?.id) { dismiss() }
+        .onChange(of: fleet.profiles.contains { $0.id == profile.id }) { _, present in if !present { dismiss() } }
+        .disabled(saving).interactiveDismissDisabled(saving || items != original)
+        .onExitCommand { if !saving && items == original { dismiss() } }
+        .workspaceForm().padding(20).frame(width: 420).background(ChatColor.background)
+    }
+
+    private func row(_ item: SidebarNavItemDTO, _ command: SidebarCommand) -> some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: Binding(get: { item.visible != false }, set: { visible in
+                guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+                items[index] = .init(id: item.id, visible: visible)
+            })) {
+                HStack(spacing: 12) {
+                    Image(systemName: command.icon).frame(width: 17).foregroundStyle(SidebarPalette.soft)
+                    Text(command.label)
+                    Spacer(minLength: 0)
+                    if item.visible == false { Text("更多").font(.callout).foregroundStyle(SidebarPalette.faint) }
+                }.padding(.leading, 5).font(.system(size: 14)).frame(height: 44).contentShape(Rectangle())
+            }.focused($focus, equals: item.id).accessibilityLabel(command.label)
+            SidebarGrip(enabled: !saving, command: command.label, move: { move(item.id, by: $0) },
+                        dragging: { moving = $0 ? item.id : nil })
+            .frame(width: 36, height: 40)
+            .accessibilityLabel("调整\(command.label)顺序").help("拖动排序，也可用上下方向键调整")
+            .accessibilityAdjustableAction { direction in move(item.id, by: direction == .increment ? 1 : -1) }
+        }
+        .padding(.leading, 10).padding(.trailing, 4).frame(height: 44)
+        .background(hovered == item.id || moving == item.id ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .opacity(moving == item.id ? 0.65 : 1)
+        .onHover { inside in if inside { hovered = item.id } else if hovered == item.id { hovered = nil } }
+    }
+
+    private func move(_ id: String, by delta: Int) {
+        guard !saving, let from = items.firstIndex(where: { $0.id == id }) else { return }
+        let to = max(0, min(items.count - 1, from + delta))
+        guard to != from else { return }
+        items.move(fromOffsets: [from], toOffset: to > from ? to + 1 : to)
+    }
+
+    private func save() {
+        guard !saving else { return }
+        saving = true
+        errorMessage = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await fleet.saveSidebarNavigation(items.map { .init(id: $0.id, visible: $0.visible != false) }, for: profile.id)
+                dismiss()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+private struct SidebarGrip: NSViewRepresentable {
+    let enabled: Bool
+    let command: String
+    let move: (Int) -> Void
+    let dragging: (Bool) -> Void
+
+    func makeNSView(context: Context) -> GripView { GripView() }
+    func updateNSView(_ view: GripView, context: Context) {
+        view.grip = self
+        view.setAccessibilityLabel("调整\(command)顺序")
+        view.needsDisplay = true
+    }
+
+    final class GripView: NSView {
+        var grip: SidebarGrip?
+        override var acceptsFirstResponder: Bool { grip?.enabled == true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
+        override func resignFirstResponder() -> Bool { needsDisplay = true; return true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func mouseDown(with event: NSEvent) {
+            guard acceptsFirstResponder else { return }
+            window?.makeFirstResponder(self)
+            grip?.dragging(true)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard acceptsFirstResponder else { return }
+            let y = convert(event.locationInWindow, from: nil).y
+            // Recompute the offset from the grip after every move, including a drag back over the original row.
+            let distance = isFlipped ? y - bounds.midY : bounds.midY - y
+            let rows = Int((distance / 48).rounded())
+            if rows != 0 { grip?.move(rows) }
+        }
+        override func mouseUp(with event: NSEvent) { grip?.dragging(false) }
+        override func keyDown(with event: NSEvent) {
+            if event.keyCode == 125 || event.keyCode == 126 { grip?.move(event.keyCode == 125 ? 1 : -1) }
+            else { super.keyDown(with: event) }
+        }
+        override func draw(_ dirtyRect: NSRect) {
+            let selected = window?.firstResponder === self
+            (selected ? NSColor.labelColor : NSColor.secondaryLabelColor).setFill()
+            for x in [-3, 3] {
+                for y in [-6, 0, 6] {
+                    NSBezierPath(ovalIn: NSRect(x: bounds.midX + CGFloat(x) - 1.5, y: bounds.midY + CGFloat(y) - 1.5,
+                                                width: 3, height: 3)).fill()
+                }
+            }
+        }
     }
 }
 

@@ -138,6 +138,11 @@ private final class WorkspaceProtocol: URLProtocol, @unchecked Sendable {
             reply = #"{"divider":{"id":"new","channelId":"g","seq":2,"authorKind":"system","authorId":"me","authorName":"我","text":"已开启新对话","status":"divider","createdAt":2}}"#
         case ("POST", "/api/channels/g/compact"): reply = #"{"compactedCount":12}"#
         case ("GET", "/api/agents/defaults"): reply = SettingsFixtures.defaults
+        case ("PUT", "/api/ui/sidebar-nav"):
+            let items = fields?["items"].array ?? []
+            if items.first?["id"].string == "search", items.allSatisfy({ $0["visible"].bool != nil }) {
+                reply = String(decoding: body, as: UTF8.self)
+            } else { status = 409; reply = #"{"error":"菜单顺序已变更"}"# }
         case ("GET", _) where url.path.hasSuffix("/delta"): reply = #"{"messages":[],"hasMore":false,"nextSeq":0,"key":"thread-1","channelId":"g"}"#
         default: status = 404; reply = #"{"error":"未支持的请求"}"#
         }
@@ -474,6 +479,74 @@ func settingsBotReturn() async throws {
     try await Task.sleep(for: .milliseconds(150))
     try workspaceShot(content, "route-return")
     try await settleWorkspace { hasField(content, "90") }
+}
+
+@MainActor @Test("Sidebar save errors keep the prior configuration; a retry can fold every item in user order")
+func sidebarPreferencesRetry() async throws {
+    let fixture = try WorkspaceFixture()
+    defer { fixture.session.invalidateAndCancel() }
+    let fleet = fixture.fleet
+    fleet.profiles = [.init(id: "s", name: "Studio", endpoints: [])]
+    let original = SidebarLayoutHelper.navigation([])
+    fleet.sidebarNavByServer["s"] = original
+    var draft = original.map { SidebarNavItemDTO(id: $0.id, visible: false) }
+    await #expect(throws: LoftAPIError.self) { try await fleet.saveSidebarNavigation(draft, for: "s") }
+    #expect(fleet.sidebarNavByServer["s"] == original)
+    draft.swapAt(0, 1)
+    try await fleet.saveSidebarNavigation(draft, for: "s")
+    let nav = SidebarNavigation(fleet: fleet, tools: SidebarWindows())
+    #expect(nav.commands.allSatisfy { $0.visible == false })
+    #expect(nav.moreItems(nav.commands).map(\.title) == ["搜索", "新建", "定时任务", "资料库", "备忘录", "设置", "编辑侧边栏"])
+}
+
+@MainActor @Test("The sidebar editor saves a dragged command and moves the unchecked item into More")
+func sidebarEditorDrag() async throws {
+    _ = NSApplication.shared
+    let fixture = try WorkspaceFixture()
+    defer { fixture.session.invalidateAndCancel() }
+    let fleet = fixture.fleet
+    let profile = ServerProfile(id: "s", name: "Studio", endpoints: [])
+    fleet.profiles = [profile]
+    fleet.sidebarNavByServer["s"] = SidebarLayoutHelper.navigation([])
+    let window = LoftPanel(title: "编辑侧边栏", content: SidebarEditor(fleet: fleet, profile: profile)) {}
+    window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+    window.orderBack(nil)
+    defer { window.close() }
+    try await Task.sleep(for: .milliseconds(160))
+    let content = try #require(window.contentView)
+    try workspaceClick(window, x: 52, fromTop: 92)
+    let start = NSPoint(x: 378, y: content.bounds.height - 140)
+    let parent = try #require(content.superview)
+    let handle = try #require(content.hitTest(parent.convert(start, from: nil)))
+    try #require(handle.accessibilityLabel() == "调整搜索顺序")
+    let sequence: [(NSEvent.EventType, CGFloat)] = [(.leftMouseDown, 140), (.leftMouseDragged, 132),
+                                                   (.leftMouseDragged, 110), (.leftMouseDragged, 84), (.leftMouseUp, 84)]
+    for (type, y) in sequence {
+        let event = try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: 378, y: content.bounds.height - y),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 2, clickCount: 1, pressure: 1))
+        NSApp.sendEvent(event)
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try workspaceShot(content, "editor-drag")
+    func grip(at y: CGFloat) -> String? {
+        let location = NSPoint(x: 378, y: content.bounds.height - y)
+        return content.hitTest(parent.convert(location, from: nil))?.accessibilityLabel()
+    }
+    #expect(grip(at: 92) == "调整搜索顺序")
+    try #require(window.makeFirstResponder(handle))
+    for (code, text, expected) in [(125, "\u{f701}", "调整新建顺序"), (126, "\u{f700}", "调整搜索顺序")] {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: UInt16(code)))
+        window.sendEvent(event)
+        try await settleWorkspace { grip(at: 92) == expected }
+    }
+    try workspaceClick(window, x: 372, fromTop: content.bounds.height - 37)
+    try await settleWorkspace { fleet.sidebarNavByServer["s"]?.first?.id == "search" }
+    let nav = SidebarNavigation(fleet: fleet, tools: SidebarWindows())
+    #expect(nav.commands.map(\.id) == ["search", "new", "tasks", "library", "memos", "settings"])
+    #expect(nav.moreItems(nav.commands).map(\.id) == [.command(.new), .edit])
 }
 
 @MainActor @Test("Native settings render without horizontal clipping or spurious dirty forms, including all engine configurations")

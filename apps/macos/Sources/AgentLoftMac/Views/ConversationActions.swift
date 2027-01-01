@@ -27,7 +27,7 @@ struct SessionPermissions {
          info: BootstrapConversationDTO?, hasFeishu: Bool) {
         files = fleetUser?.files == true
         workspace = files && (conv.botId == nil || conv.botRole == "thread")
-        terminal = remote?.terminal?.allowed == true && conv.cwd?.isEmpty == false && info?.hidden != true
+        terminal = remote?.canOpenTerminal == true && conv.cwd?.isEmpty == false && info?.hidden != true
         botSessions = conv.allowsBotRollover
         feishu = conv.channel == "web" && hasFeishu
         history = (conv.channel == "feishu" || conv.channel == "weixin") && conv.channelId != nil
