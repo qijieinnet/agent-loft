@@ -79,7 +79,7 @@ struct ChannelDetailView: View {
     }
 
     private var header: some View {
-        SessionHeader(title: channel.displayTitle, detached: detached, avatarAtTrailingEdge: true,
+        SessionHeader(title: channel.displayTitle, detached: detached,
                       doubleAction: { fleet.startWorkspaceSession(subject) }) {
             ChannelBadgeView(channel: channel, size: 22)
         } card: {

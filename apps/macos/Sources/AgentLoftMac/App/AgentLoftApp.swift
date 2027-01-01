@@ -44,7 +44,7 @@ struct AgentLoftApp: App {
             MainShellHost(fleet: fleet)
                 .tint(SidebarPalette.text)
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .newItem) {
@@ -132,6 +132,8 @@ struct AgentLoftApp: App {
             SettingsSceneContent(fleet: fleet)
                 .tint(SidebarPalette.text)
         }
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 980, height: 710)
     }
 }
 

@@ -221,10 +221,42 @@ func usageDragOrderMenuBarSelectionAndBusySync() throws {
     #expect(!fleet.orderedSidebarUsage.contains { $0.mark == "cpu" })
     #expect(fleet.compactUsage.contains { $0.mark == "cpu" })
 
+    func checkMenuContinuity() {
+        var continuity = MenuBarContinuity()
+        let now = ContinuousClock.now
+        let original = fleet.menuBarRingItems.map(\.id)
+        #expect(!original.isEmpty)
+        func snapshot(_ seconds: Int) -> [String] {
+            continuity.resolve(fleet.menuBarRingItems, selection: .init(fleet),
+                               now: now.advanced(by: .seconds(seconds))).map(\.id)
+        }
+        #expect(snapshot(0) == original)
+        let metrics = fleet.metricsByServer
+        fleet.metricsByServer = [:]
+        #expect(snapshot(1) == original && continuity.waiting.isEmpty && continuity.nextUpdate != nil)
+        #expect(snapshot(40) == original && !continuity.waiting.isEmpty)
+        #expect(snapshot(62) == fleet.menuBarRingItems.map(\.id))
+        fleet.metricsByServer = metrics
+        #expect(snapshot(63) == original && continuity.nextUpdate == nil)
+        let statuses = fleet.statuses
+        fleet.statuses = ["mac": .probing, "nas": .probing]
+        #expect(snapshot(64) == original)
+        fleet.statuses = statuses
+        #expect(snapshot(65) == original && continuity.nextUpdate == nil)
+        let users = fleet.currentUserByServer
+        fleet.statuses = ["mac": .probing, "nas": .probing]
+        fleet.currentUserByServer = [:]
+        #expect(snapshot(66).isEmpty)
+        fleet.currentUserByServer = users
+        fleet.statuses = statuses
+    }
+    checkMenuContinuity()
+
     // 2. Custom multi-server menu bar selection builds independent status items with stable autosave names
     fleet.menuBarUseCustomSelection = true
     fleet.menuBarQuotaItems = ["*:claude:5h", "*:claude:7d", "nas:codex:5h"]
     fleet.menuBarMetricItems = ["mac:cpu", "nas:mem"]
+    checkMenuContinuity()
     let barItems = fleet.menuBarRingItems
     #expect(barItems.map(\.id) == ["quota:*:claude:main", "quota:nas:codex:main", "metric:mac:cpu", "metric:nas:mem"])
     #expect(barItems[0].ring.second != nil)

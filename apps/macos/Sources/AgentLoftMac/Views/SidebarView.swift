@@ -174,7 +174,7 @@ struct WebFaithfulSidebarView: View {
     @ViewState private var renameText: String = ""
 
     private var isAllServerMode: Bool {
-        fleet.selectedServerFilterId == nil && fleet.profiles.count > 1
+        fleet.isAllServerMode
     }
 
     private var visibleProfiles: [ServerProfile] { fleet.sidebarProfiles }
@@ -190,8 +190,45 @@ struct WebFaithfulSidebarView: View {
 
     private var preferenceProfile: ServerProfile? { fleet.sidebarPreferenceProfile }
 
-    private var groupOrder: [String] {
-        guard !isAllServerMode, let profile = preferenceProfile else { return ["bots", "recent", "projects", "im"] }
+    private typealias BotBucket = (profile: ServerProfile, items: [UnifiedBotOrChannel])
+    private typealias ProjectBucket = (profile: ServerProfile, dirs: [String], byDir: [String: [ConversationSummary]])
+
+    private enum SectionRow: Identifiable {
+        case bots(BotBucket), recent, projects(ProjectBucket), im([IMEntry])
+        var id: String {
+            switch self {
+            case .bots(let bucket): "bots::" + bucket.profile.id
+            case .projects(let bucket): "projects::" + bucket.profile.id
+            case .recent: "recent"
+            case .im: "im"
+            }
+        }
+        var category: String { String(id.prefix { $0 != ":" }) }
+    }
+
+    // Every visible header is one drop target, even with a single non-empty Bot or project server.
+    @ViewBuilder private var sections: some View {
+        let entries = imEntries
+        let rows = botBuckets.map(SectionRow.bots) + [.recent] + projectBuckets.map(SectionRow.projects)
+            + (entries.isEmpty ? [] : [.im(entries)])
+        let order = isAllServerMode ? fleet.localSidebarOrders["allSections"] : singleServerOrder
+        let sorted = SidebarLayoutHelper.ordered(rows, by: order) { isAllServerMode ? $0.id : $0.category }
+        let ids = sorted.map(\.id)
+        ForEach(sorted) { row in
+            let modifier = isAllServerMode
+                ? localReorder("allSections", id: row.id, ids: ids)
+                : reorder(profile: preferenceProfile, category: "groups", id: row.category, ids: singleServerOrder)
+            switch row {
+            case .bots(let bucket): botsAndChannelsSection(bucket, header: modifier)
+            case .recent: recentConversationsSection(header: modifier)
+            case .projects(let bucket): projectsSection(bucket, header: modifier)
+            case .im(let entries): imSection(entries, header: modifier)
+            }
+        }
+    }
+
+    private var singleServerOrder: [String] {
+        guard let profile = preferenceProfile else { return [] }
         return SidebarLayoutHelper.groups(saved: fleet.dirOrderByServer[profile.id] ?? [],
                                          directories: Set((fleet.sidebarDirsByServer[profile.id] ?? []).map(\.dir)))
     }
@@ -203,14 +240,7 @@ struct WebFaithfulSidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if !problemProfiles.isEmpty { serverAttentionStrip.padding(.bottom, 4) }
-                    ForEach(groupOrder, id: \.self) { group in
-                        switch group {
-                        case "bots": botsAndChannelsSection
-                        case "recent": recentConversationsSection
-                        case "projects": projectsSection
-                        default: imSection
-                        }
-                    }
+                    sections
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
@@ -315,10 +345,9 @@ struct WebFaithfulSidebarView: View {
 
     // MARK: Bot & Channel Section (Unified, Real Avatars, Ordered by `botItemOrder`)
 
-    @ViewBuilder
-    private var botsAndChannelsSection: some View {
+    private var botBuckets: [BotBucket] {
         let profiles = SidebarLayoutHelper.ordered(visibleProfiles, by: fleet.localSidebarOrders["botServers"], key: \.id)
-        let serverBuckets: [(profile: ServerProfile, items: [UnifiedBotOrChannel])] = profiles.compactMap { profile in
+        return profiles.compactMap { profile in
             let bots = fleet.botsByServer[profile.id] ?? []
             let channels = fleet.channelsByServer[profile.id] ?? []
             let order = (isAllServerMode ? fleet.localSidebarOrders["bots:" + profile.id] : nil) ?? fleet.botItemOrderByServer[profile.id] ?? []
@@ -331,55 +360,48 @@ struct WebFaithfulSidebarView: View {
             if merged.isEmpty && visibleProfiles.count > 1 { return nil }
             return (profile, merged)
         }
+    }
 
-        ForEach(serverBuckets, id: \.profile.id) { bucket in
-            let id = bucket.profile.id
-            let foldKey = "bots::\(id)"
-            let folded = foldedSections.contains(foldKey)
-            SidebarSectionHeader(
-                title: "Bot", serverBadge: isAllServerMode ? bucket.profile.name : nil,
-                folded: folded, foldedStatus: folded ? rollupBotAndChannelStatus(bucket.items) : .idle,
-                onToggle: { toggleFold(foldKey) },
-                trailingContent: {
-                    Menu {
-                        Button("新建 Bot") {
-                            fleet.sidebarCreationServerId = id
-                            fleet.showCreateBotSheet = true
-                        }
-                        Button("新建群组") {
-                            fleet.sidebarCreationServerId = id
-                            fleet.showCreateChannelSheet = true
-                        }
-                    } label: {
-                        Image(systemName: "plus").frame(width: 24, height: 24)
+    @ViewBuilder private func botsAndChannelsSection(_ bucket: BotBucket, header: SidebarReorder) -> some View {
+        let id = bucket.profile.id
+        let foldKey = "bots::\(id)"
+        let folded = foldedSections.contains(foldKey)
+        SidebarSectionHeader(
+            title: "Bot", serverBadge: isAllServerMode ? bucket.profile.name : nil,
+            folded: folded, foldedStatus: folded ? rollupBotAndChannelStatus(bucket.items) : .idle,
+            onToggle: { toggleFold(foldKey) },
+            trailingContent: {
+                Menu {
+                    Button("新建 Bot") {
+                        fleet.sidebarCreationServerId = id
+                        fleet.showCreateBotSheet = true
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("新建 Bot 或群组")
+                    Button("新建群组") {
+                        fleet.sidebarCreationServerId = id
+                        fleet.showCreateChannelSheet = true
+                    }
+                } label: {
+                    Image(systemName: "plus").frame(width: 24, height: 24)
                 }
-            )
-            .modifier(groupReorder("bots", profile: bucket.profile, servers: serverBuckets.map { $0.profile.id }))
-            if !folded {
-                let ids = bucket.items.map(\.orderKey)
-                ForEach(bucket.items) { item in
-                    botOrChannelRow(item)
-                        .modifier(reorder(profile: bucket.profile, category: "bots", id: item.orderKey,
-                                          ids: ids))
-                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("新建 Bot 或群组")
+            }
+        )
+        .modifier(header)
+        if !folded {
+            let ids = bucket.items.map(\.orderKey)
+            ForEach(bucket.items) { item in
+                botOrChannelRow(item)
+                    .modifier(reorder(profile: bucket.profile, category: "bots", id: item.orderKey,
+                                      ids: ids))
             }
         }
     }
 
-    private func groupReorder(_ id: String, profile: ServerProfile?, servers: [String] = []) -> SidebarReorder {
-        if isAllServerMode && !servers.isEmpty {
-            return localReorder(id == "bots" ? "botServers" : "projectServers", id: profile?.id ?? "", ids: servers)
-        }
-        return reorder(profile: profile, category: "groups", id: id, ids: isAllServerMode ? [] : groupOrder)
-    }
-
     private func localReorder(_ scope: String, id: String, ids: [String]) -> SidebarReorder {
-        SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
+        SidebarReorder(drag: drag, scope: scope, id: id, ids: ids, showGrip: true) { from, to, after in
             let saved = fleet.localSidebarOrders[scope] ?? []
             if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
                 fleet.localSidebarOrders[scope] = next
@@ -391,7 +413,7 @@ struct WebFaithfulSidebarView: View {
         let server = profile?.id ?? ""
         let scope = category + ":" + server
         if isAllServerMode { return localReorder(scope, id: id, ids: ids) }
-        return SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
+        return SidebarReorder(drag: drag, scope: scope, id: id, ids: ids, showGrip: true) { from, to, after in
             let bots = category == "bots"
             let saved = (bots ? fleet.botItemOrderByServer[server] : fleet.dirOrderByServer[server]) ?? []
             if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
@@ -512,7 +534,7 @@ struct WebFaithfulSidebarView: View {
     // MARK: 4. Recent Conversations Section (Non-Bot Web Only, Matches Web `recent`)
 
     @ViewBuilder
-    private var recentConversationsSection: some View {
+    private func recentConversationsSection(header: SidebarReorder) -> some View {
         let scope = "recent:" + (isAllServerMode ? "*" : preferenceProfile?.id ?? "")
         let allWebConvs = SidebarLayoutHelper.ordered(fleet.webConversations(), by: fleet.localSidebarOrders[scope], key: \.id)
         let active = allWebConvs.filter { convStatus($0) != .idle }
@@ -551,7 +573,7 @@ struct WebFaithfulSidebarView: View {
                 }
             }
         )
-        .modifier(groupReorder("recent", profile: preferenceProfile))
+        .modifier(header)
 
         if !folded {
             if filteredWebConvs.isEmpty {
@@ -596,10 +618,9 @@ struct WebFaithfulSidebarView: View {
 
     // MARK: 5. Projects Section (Collapsible Folder Tree + Hover `+` + Fork Trees)
 
-    @ViewBuilder
-    private var projectsSection: some View {
+    private var projectBuckets: [ProjectBucket] {
         let profiles = SidebarLayoutHelper.ordered(visibleProfiles, by: fleet.localSidebarOrders["projectServers"], key: \.id)
-        let serverDirBuckets: [(profile: ServerProfile, dirs: [String], byDir: [String: [ConversationSummary]])] = profiles.compactMap { profile in
+        return profiles.compactMap { profile in
             let webConvs = fleet.webConversations(serverProfileId: profile.id)
             let byDir = Dictionary(grouping: webConvs) { $0.effectiveProjectDir ?? "" }.filter { !$0.key.isEmpty }
             let dirs = SidebarLayoutHelper.orderedProjectDirs(
@@ -610,19 +631,19 @@ struct WebFaithfulSidebarView: View {
             guard !dirs.isEmpty else { return nil }
             return (profile, dirs, byDir)
         }
+    }
 
-        ForEach(serverDirBuckets, id: \.profile.id) { bucket in
-            let foldKey = "projects::\(bucket.profile.id)"
-            let folded = foldedSections.contains(foldKey)
-            SidebarSectionHeader(
-                title: "项目", serverBadge: isAllServerMode ? bucket.profile.name : nil,
-                folded: folded, foldedStatus: folded ? rollupConvStatus(bucket.byDir.values.flatMap { $0 }) : .idle,
-                onToggle: { toggleFold(foldKey) }
-            )
-            .modifier(groupReorder("projects", profile: bucket.profile, servers: serverDirBuckets.map { $0.profile.id }))
-            if !folded {
-                projectFolderList(profile: bucket.profile, dirs: bucket.dirs, byDir: bucket.byDir)
-            }
+    @ViewBuilder private func projectsSection(_ bucket: ProjectBucket, header: SidebarReorder) -> some View {
+        let foldKey = "projects::\(bucket.profile.id)"
+        let folded = foldedSections.contains(foldKey)
+        SidebarSectionHeader(
+            title: "项目", serverBadge: isAllServerMode ? bucket.profile.name : nil,
+            folded: folded, foldedStatus: folded ? rollupConvStatus(bucket.byDir.values.flatMap { $0 }) : .idle,
+            onToggle: { toggleFold(foldKey) }
+        )
+        .modifier(header)
+        if !folded {
+            projectFolderList(profile: bucket.profile, dirs: bucket.dirs, byDir: bucket.byDir)
         }
     }
 
@@ -673,7 +694,7 @@ struct WebFaithfulSidebarView: View {
                     .padding(.leading, 28)
                     .padding(.vertical, 3)
                 } else {
-                    forkRows(forest, scope: "project:" + dirKey, limit: cap, depth: 0)
+                    forkRows(forest, scope: (isAllServerMode ? "allProject:" : "project:") + dirKey, limit: cap, depth: 0)
                         .padding(.leading, 26)
                     if forest.count > cap {
                         Button {
@@ -717,7 +738,7 @@ struct WebFaithfulSidebarView: View {
                 .modifier(localReorder(scope, id: node.id, ids: ids))
                 if !node.children.isEmpty {
                     VStack(alignment: .leading, spacing: 1) {
-                        forkRows(node.children, scope: "fork:" + node.id, limit: node.children.count, depth: depth + 1)
+                        forkRows(node.children, scope: (isAllServerMode ? "allFork:" : "fork:") + node.id, limit: node.children.count, depth: depth + 1)
                     }
                     .padding(.leading, 12)
                     .overlay(alignment: .leading) {
@@ -763,21 +784,18 @@ struct WebFaithfulSidebarView: View {
         return SidebarLayoutHelper.ordered(entries, by: saved) { isAllServerMode ? $0.id : $0.orderKey }
     }
 
-    @ViewBuilder private var imSection: some View {
-        let entries = imEntries
-        if !entries.isEmpty {
-            let folded = foldedSections.contains("im")
-            SidebarSectionHeader(title: "IM", serverBadge: nil, folded: folded,
-                                 foldedStatus: folded ? rollupConvStatus(entries.flatMap(\.conversations)) : .idle,
-                                 onToggle: { toggleFold("im") })
-                .modifier(groupReorder("im", profile: preferenceProfile))
-            if !folded {
-                let ids = entries.map { isAllServerMode ? $0.id : $0.orderKey }
-                ForEach(entries) { entry in
-                    imRow(entry)
-                        .modifier(isAllServerMode ? localReorder("allIM", id: entry.id, ids: ids)
-                                  : reorder(profile: entry.server, category: "im", id: entry.orderKey, ids: ids))
-                }
+    @ViewBuilder private func imSection(_ entries: [IMEntry], header: SidebarReorder) -> some View {
+        let folded = foldedSections.contains("im")
+        SidebarSectionHeader(title: "IM", serverBadge: nil, folded: folded,
+                             foldedStatus: folded ? rollupConvStatus(entries.flatMap(\.conversations)) : .idle,
+                             onToggle: { toggleFold("im") })
+            .modifier(header)
+        if !folded {
+            let ids = entries.map { isAllServerMode ? $0.id : $0.orderKey }
+            ForEach(entries) { entry in
+                imRow(entry)
+                    .modifier(isAllServerMode ? localReorder("allIM", id: entry.id, ids: ids)
+                              : reorder(profile: entry.server, category: "im", id: entry.orderKey, ids: ids))
             }
         }
     }

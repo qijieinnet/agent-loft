@@ -8,8 +8,8 @@ private func sidebarJSON<T: Decodable>(_ value: String) throws -> T {
     try JSONDecoder().decode(T.self, from: Data(value.utf8))
 }
 
-@MainActor private func sidebarFleet() throws -> FleetStore {
-    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+@MainActor private func sidebarFleet(defaults: UserDefaults = UserDefaults(suiteName: "SidebarTests." + UUID().uuidString)!) throws -> FleetStore {
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"), sidebarDefaults: defaults)
     fleet.profiles = [.init(id: "a", name: "Mac Studio", endpoints: []), .init(id: "b", name: "开发服务器", endpoints: []),
                       .init(id: "c", name: "家庭 NAS", endpoints: [])]
     fleet.statuses = ["a": .connected(.local, latencyMs: 2), "b": .connected(.lan, latencyMs: 3), "c": .offline]
@@ -85,7 +85,10 @@ func sidebarSwitchWorkspace() async throws {
 
 @MainActor @Test("Sidebar totals count unsettled interactions, not unread messages or duplicate group work; permissions filter actions")
 func sidebarMenuScope() throws {
-    let fleet = try sidebarFleet()
+    let suite = "SidebarTests." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let fleet = try sidebarFleet(defaults: defaults)
     let nav = SidebarNavigation(fleet: fleet, tools: SidebarWindows())
     let rows = nav.servers
     #expect(rows.map(\.title) == ["全部", "Mac Studio", "开发服务器", "家庭 NAS", "管理服务器…"])
@@ -93,6 +96,8 @@ func sidebarMenuScope() throws {
     #expect(rows[2].activity == SidebarActivity(pending: 2, busy: 1) && rows[3].down)
     #expect(nav.remoteItems.map(\.id) == [.terminal("a")])
     fleet.liveRemoteSessions[UUID()] = "a"
+    #expect(nav.moreItems(nav.commands).map(\.id) == [.edit])
+    fleet.allSidebarNavigation = fleet.sidebarNavByServer["a"] ?? []
     let folded = nav.moreItems(nav.commands)
     #expect(folded.map(\.title) == ["资料库", "定时任务", "远程控制", "设置", "编辑侧边栏"])
     #expect(folded[2].live && folded[4].separator)
@@ -232,4 +237,49 @@ func sidebarPopupWindow() async throws {
     try key(36, "\r")
     try await waitSidebar { fleet.settingsDestination?.page == "servers" }
     #expect(fleet.settingsDestination?.server == "a")
+}
+
+@MainActor @Test("All has independent shortcuts and draggable sections that survive relaunch and profile reordering")
+func sidebarAllLayout() async throws {
+    _ = NSApplication.shared
+    let suite = "SidebarTests." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let fleet = try sidebarFleet(defaults: defaults)
+    let scope = try #require(fleet.sidebarScope)
+    #expect(scope.title == "全部" && scope.profile == nil)
+    let original = fleet.sidebarNavByServer
+    try await fleet.saveNavigation([.init(id: "settings"), .init(id: "new"), .init(id: "search", visible: false)], in: scope)
+    #expect(fleet.sidebarNavByServer == original)
+    let content = WebFaithfulSidebarView(fleet: fleet, tools: SidebarWindows()).frame(width: 272, height: 900)
+    let window = LoftPanel(title: "全部", content: content) {}
+    window.setFrameOrigin(.init(x: -4000, y: -4000))
+    window.orderBack(nil)
+    defer { window.close() }
+    try await Task.sleep(for: .milliseconds(160))
+    func handles(_ view: NSView) -> [NSView] {
+        if view.identifier?.rawValue == "SidebarReorderGrip" { return [view] }
+        return view.subviews.flatMap { handles($0) }
+    }
+    let root = try #require(window.contentView)
+    let grips = handles(root).sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
+    try #require(grips.count >= 2)
+    let start = grips[0].convert(NSPoint(x: 5, y: 16), to: nil)
+    let dest = grips[1].convert(NSPoint(x: 5, y: 26), to: nil)
+    for (type, point) in [(NSEvent.EventType.leftMouseDown, start), (.leftMouseDragged, dest), (.leftMouseUp, dest)] {
+        let event = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1))
+        window.sendEvent(event)
+    }
+    try await waitSidebar { fleet.localSidebarOrders["allSections"] == ["recent", "bots::b"] }
+    #expect(fleet.dirOrderByServer.isEmpty)
+    let restored = try sidebarFleet(defaults: defaults)
+    restored.profiles.reverse()
+    let nav = SidebarNavigation(fleet: restored, tools: SidebarWindows())
+    #expect(nav.commands.first?.id == "settings")
+    #expect(nav.moreItems(nav.commands).map(\.id) == [.command(.search), .edit])
+    #expect(restored.localSidebarOrders["allSections"] == ["recent", "bots::b"])
+    restored.switchServer(to: "a")
+    #expect(nav.commands.first?.id == "new" && nav.commands[1].visible != false)
 }

@@ -83,14 +83,19 @@ func renderSessionHeaders() async throws {
         fleet.activeTab = group ? .channel(serverProfileId: "mac", channelId: ch.id) : .conversation(serverProfileId: "mac", convKey: conv.key)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
                               styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for kind in buttons { window.standardWindowButton(kind)?.isHidden = true }
         let host = NSHostingView(rootView: MainShellView(fleet: fleet))
         window.appearance = NSAppearance(named: group ? .darkAqua : .aqua)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(100))
         host.layoutSubtreeIfNeeded()
+        #expect(window.styleMask.contains(.miniaturizable))
+        for kind in buttons {
+            let button = try #require(window.standardWindowButton(kind))
+            #expect(!button.isHiddenOrHasHiddenAncestor && button.isEnabled && button.window === window)
+        }
         let bar = try #require(descendant(NSView.self, in: host) { $0.identifier?.rawValue == "SessionTitleBar" })
         let frame = bar.convert(bar.bounds, to: nil)
         let gap = window.frame.height - frame.maxY
@@ -119,7 +124,7 @@ func renderSessionHeaders() async throws {
                 let file = "\(group ? "group" : "conv")-\(name).png"
                 try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(file))
             }
-            try capture(host, name: "window")
+            try capture(host.superview ?? host, name: "window")
             try capture(content, name: "card")
             if !group {
                 // Leave a text row crossing the fade so its lower edge is visible in the snapshot.

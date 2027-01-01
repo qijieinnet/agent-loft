@@ -521,3 +521,76 @@ extension FleetStore {
         menuBarMetricItems = mKeys
     }
 }
+
+/// Hold existing NSStatusItems across a short sampling gap, never across a change of owner or selection.
+struct MenuBarContinuity {
+    struct Selection: Equatable {
+        let follow: String?
+        let quotaKeys, metricKeys: [String]
+        let metrics, windows: [String: Bool]
+        let accounts: [String: String]
+        let disabledQuotas, disabledMetrics: Set<String>
+
+        @MainActor init(_ fleet: FleetStore) {
+            let custom = fleet.menuBarUseCustomSelection
+            let followed = custom ? nil : fleet.usageProfile?.id
+            follow = followed
+            quotaKeys = custom ? fleet.menuBarQuotaItems : []
+            metricKeys = custom ? fleet.menuBarMetricItems : []
+            metrics = custom ? [:] : fleet.sidebarMetrics
+            windows = custom ? [:] : fleet.sidebarQuotaWindows
+            let servers = fleet.profiles.map(\.id).filter { custom || $0 == followed }
+            var users = [String: String]()
+            var disabled = Set<String>()
+            for id in servers {
+                guard let user = fleet.currentUserByServer[id] else { continue }
+                switch fleet.statuses[id] {
+                case .authRequired, .gatewayAuthRequired, .setupRequired, .serverUpgradeRequired: continue
+                default: users[id] = user.id
+                }
+                if user.role != "admin" || fleet.metricsUnavailable.contains(id) { disabled.insert(id) }
+            }
+            accounts = users
+            disabledMetrics = disabled
+            disabledQuotas = Set(servers.filter { fleet.quotaPolicyByServer[$0]?.enabled == false })
+        }
+    }
+
+    private var selection: Selection?
+    private var last: [MenuBarRingItem] = []
+    private var missingSince: [String: ContinuousClock.Instant] = [:]
+    private(set) var waiting = Set<String>()
+    private(set) var nextUpdate: ContinuousClock.Instant?
+
+    mutating func resolve(_ live: [MenuBarRingItem], selection next: Selection,
+                          now: ContinuousClock.Instant = .now) -> [MenuBarRingItem] {
+        defer { selection = next }
+        waiting.removeAll()
+        nextUpdate = nil
+        guard selection == next else {
+            missingSince.removeAll()
+            last = live
+            return live
+        }
+        let active = Set(live.map(\.id))
+        var result = live
+        for (index, item) in last.enumerated() where !active.contains(item.id) {
+            // Brief reconnects should not even redraw the ring. Longer gaps show an empty track.
+            let start = missingSince[item.id] ?? now
+            let placeholder = start.advanced(by: .seconds(3))
+            let expiry = start.advanced(by: .seconds(60))
+            guard now < expiry else {
+                missingSince[item.id] = nil
+                continue
+            }
+            missingSince[item.id] = start
+            if now >= placeholder { waiting.insert(item.id) }
+            let deadline = now < placeholder ? placeholder : expiry
+            nextUpdate = min(nextUpdate ?? deadline, deadline)
+            result.insert(item, at: min(index, result.count))
+        }
+        for id in active { missingSince[id] = nil }
+        last = result
+        return result
+    }
+}

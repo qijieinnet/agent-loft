@@ -114,8 +114,12 @@ final class FleetStore {
     var sidebarCreationServerId: String?
     private struct OrderKey: Hashable { let server: String; let bots: Bool }
     private var savingSidebarOrder: Set<OrderKey> = []
-    var localSidebarOrders = UserDefaults.standard.dictionary(forKey: "sidebar.orders") as? [String: [String]] ?? [:] {
-        didSet { UserDefaults.standard.set(localSidebarOrders, forKey: "sidebar.orders") }
+    private let sidebarDefaults: UserDefaults
+    var localSidebarOrders: [String: [String]] {
+        didSet { sidebarDefaults.set(localSidebarOrders, forKey: "sidebar.orders") }
+    }
+    var allSidebarNavigation: [SidebarNavItemDTO] {
+        didSet { sidebarDefaults.set(try? JSONEncoder().encode(allSidebarNavigation), forKey: "sidebar.allNavigation") }
     }
     var sidebarNavByServer: [String: [SidebarNavItemDTO]] = [:]
     var loadingProjectDirs: Set<String> = []
@@ -150,7 +154,7 @@ final class FleetStore {
     }
     private var metricsInFlight: [String: UInt64] = [:]
     private var quotaInFlight: [String: UInt64] = [:]
-    private var metricsUnavailable: Set<String> = []
+    private(set) var metricsUnavailable: Set<String> = []
     private var metricsTimerTask: Task<Void, Never>?
     var pendingInteractionsByServer: [String: [InteractionRecord]] = [:]
     var devicesByServer: [String: [DeviceSessionInfo]] = [:]
@@ -281,8 +285,14 @@ final class FleetStore {
         database: LoftDatabase? = nil,
         reconnectBaseDelaySeconds: Double = 1.0,
         apiClients: [String: LoftAPIClient] = [:],
+        sidebarDefaults: UserDefaults = .standard,
         inspectLocalServer: @escaping @Sendable () async -> LocalServerSnapshot = LocalServerManager.inspect
     ) {
+        self.sidebarDefaults = sidebarDefaults
+        self.localSidebarOrders = sidebarDefaults.dictionary(forKey: "sidebar.orders") as? [String: [String]] ?? [:]
+        self.allSidebarNavigation = sidebarDefaults.data(forKey: "sidebar.allNavigation").flatMap {
+            try? JSONDecoder().decode([SidebarNavItemDTO].self, from: $0)
+        } ?? []
         self.inspectLocalServer = inspectLocalServer
         self.apiClients = apiClients
         self.credentialStore = credentialStore
@@ -2711,7 +2721,8 @@ final class FleetStore {
                     self.statuses[profileId] = .connected(kind, latencyMs: latencyMs)
                     if self.lastStageServer == profileId { self.restoreWorkspace(on: profileId) }
                     Task { await self.refreshQuota(for: profileId) }
-                    if self.usageProfile?.id == profileId {
+                    if self.usageProfile?.id == profileId ||
+                        (self.menuBarUseCustomSelection && self.menuBarMetricItems.contains(where: { $0.hasPrefix(profileId + ":") })) {
                         Task { await self.refreshMetrics(for: profileId) }
                     }
                     for tab in self.openTabs where tab.serverProfileId == profileId {

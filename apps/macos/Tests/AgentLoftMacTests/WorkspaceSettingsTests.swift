@@ -231,9 +231,9 @@ func workspaceAvatarClicks() async throws {
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(100))
-        // Bot next to its title on the left, group next to More on the right.
+        // Both avatars precede the session title.
         try workspaceShot(host, subject.isBot ? "bot-header" : "group-header")
-        let x: CGFloat = subject.isBot ? 24 : host.bounds.width - 63
+        let x: CGFloat = 24
         try workspaceClick(window, x: x, fromTop: 22)
         try await Task.sleep(for: .milliseconds(400))
         #expect(f.fleet.sessionFeedback[subject.actionID] == nil && f.fleet.lastActionError == nil)
@@ -508,7 +508,7 @@ func sidebarEditorDrag() async throws {
     let profile = ServerProfile(id: "s", name: "Studio", endpoints: [])
     fleet.profiles = [profile]
     fleet.sidebarNavByServer["s"] = SidebarLayoutHelper.navigation([])
-    let window = LoftPanel(title: "编辑侧边栏", content: SidebarEditor(fleet: fleet, profile: profile)) {}
+    let window = LoftPanel(title: "编辑侧边栏", content: SidebarEditor(fleet: fleet, scope: .server(profile))) {}
     window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
     window.orderBack(nil)
     defer { window.close() }

@@ -132,6 +132,8 @@ final class MenuBarStatusController: NSObject {
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var isObserving = false
+    private var continuity = MenuBarContinuity()
+    private var expiryTask: Task<Void, Never>?
 
     func attach(
         fleet: FleetStore,
@@ -162,6 +164,7 @@ final class MenuBarStatusController: NSObject {
         }
         withObservationTracking {
             guard let fleet = self.fleet else { return }
+            _ = MenuBarContinuity.Selection(fleet)
             _ = fleet.menuBarRingItems
             _ = fleet.totalPendingApprovals
             _ = fleet.showUsedQuota
@@ -176,7 +179,14 @@ final class MenuBarStatusController: NSObject {
 
     func reconcileStatusItems() {
         guard let fleet else { return }
-        let items = fleet.menuBarRingItems
+        let items = continuity.resolve(fleet.menuBarRingItems, selection: .init(fleet))
+        expiryTask?.cancel()
+        if let expiry = continuity.nextUpdate {
+            expiryTask = Task { [weak self] in
+                do { try await Task.sleep(until: expiry, clock: .continuous) } catch { return }
+                self?.reconcileStatusItems()
+            }
+        }
         let pending = fleet.totalPendingApprovals
 
         if items.isEmpty {
@@ -240,9 +250,13 @@ final class MenuBarStatusController: NSObject {
         // Reverse insertion order so default placement reads naturally left-to-right before user `⌘`-drags.
         for item in items.reversed() {
             if let existing = managedItems[item.id] {
-                if existing.signature != item.signature {
-                    existing.statusItem.button?.image = UsageRingImage.image([item.ring])
-                    existing.signature = item.signature
+                let waiting = continuity.waiting.contains(item.id)
+                let signature = waiting ? "waiting" : item.signature
+                if existing.signature != signature {
+                    let button = existing.statusItem.button
+                    button?.image = UsageRingImage.image([item.ring], waiting: waiting)
+                    button?.toolTip = waiting ? item.ring.title + " · 等待读数" : nil
+                    existing.signature = signature
                 }
             } else {
                 let statusItem = NSStatusBar.system.statusItem(withLength: 24)

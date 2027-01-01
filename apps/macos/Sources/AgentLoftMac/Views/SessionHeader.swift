@@ -18,7 +18,6 @@ struct DragRegion: NSViewRepresentable {
 struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
     let title: String
     let detached: Bool
-    var avatarAtTrailingEdge = false
     var doubleAction: (() -> Void)? = nil
     @ViewBuilder let icon: () -> Icon
     @ViewBuilder let card: () -> Card
@@ -27,12 +26,11 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if !avatarAtTrailingEdge { avatar }
+            avatar
             Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 .truncationMode(.tail).help(title).allowsHitTesting(false)
             tabs()
             Spacer(minLength: 8)
-            if avatarAtTrailingEdge { avatar }
             actions()
         }
         .padding(.leading, detached ? 82 : 10)

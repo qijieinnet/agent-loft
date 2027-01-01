@@ -11,9 +11,43 @@ struct SidebarActivity: Equatable {
     var busy = 0
 }
 
+enum SidebarScope: Identifiable {
+    case all
+    case server(ServerProfile)
+
+    var profile: ServerProfile? {
+        if case .server(let profile) = self { return profile }
+        return nil
+    }
+    var id: String { profile.map { "server:" + $0.id } ?? "all" }
+    var title: String { profile?.name ?? "全部" }
+}
+
 extension FleetStore {
+    var isAllServerMode: Bool { selectedServerFilterId == nil && profiles.count > 1 }
+
+    var sidebarScope: SidebarScope? {
+        if isAllServerMode { return .all }
+        return sidebarPreferenceProfile.map(SidebarScope.server)
+    }
+
+    func navigation(for scope: SidebarScope) -> [SidebarNavItemDTO] {
+        switch scope {
+        case .all: SidebarLayoutHelper.navigation(allSidebarNavigation)
+        case .server(let profile): SidebarLayoutHelper.navigation(sidebarNavByServer[profile.id] ?? [])
+        }
+    }
+
+    func saveNavigation(_ draft: [SidebarNavItemDTO], in scope: SidebarScope) async throws {
+        let items = SidebarLayoutHelper.navigation(draft).map { SidebarNavItemDTO(id: $0.id, visible: $0.visible != false) }
+        switch scope {
+        case .all: allSidebarNavigation = items
+        case .server(let profile): try await saveSidebarNavigation(items, for: profile.id)
+        }
+    }
+
     var sidebarPreferenceProfile: ServerProfile? {
-        guard let id = selectedServerFilterId else { return profiles.first }
+        guard let id = selectedServerFilterId else { return profiles.count == 1 ? profiles.first : nil }
         return profiles.first { $0.id == id }
     }
 
@@ -23,7 +57,7 @@ extension FleetStore {
     }
 
     var sidebarManager: String? {
-        guard let id = sidebarPreferenceProfile?.id, currentUserByServer[id]?.role == "admin" else { return nil }
+        guard let id = sidebarProfiles.first?.id, currentUserByServer[id]?.role == "admin" else { return nil }
         return id
     }
 

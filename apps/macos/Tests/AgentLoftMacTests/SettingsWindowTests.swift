@@ -193,6 +193,12 @@ func settingsWindowControls() async throws {
             #expect(try labels() == ["用量统计", "侧栏额度"])
             #expect(fleet.selectedServerFilterId == "mac")
         }
+        #expect(panel.styleMask.contains(.resizable))
+        for size in [NSSize(width: 1150, height: 790), NSSize(width: 830, height: 600)] {
+            panel.setContentSize(size)
+            content.layoutSubtreeIfNeeded()
+            #expect(content.bounds.size == size)
+        }
         close.performClick(nil)
         #expect(didClose && !panel.isVisible)
     }

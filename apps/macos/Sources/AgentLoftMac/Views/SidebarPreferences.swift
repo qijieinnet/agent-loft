@@ -114,7 +114,7 @@ extension SidebarLayoutHelper {
 
 struct SidebarEditor: View {
     let fleet: FleetStore
-    let profile: ServerProfile
+    let scope: SidebarScope
     @Environment(\.dismiss) private var dismiss
     @ViewState private var items: [SidebarNavItemDTO] = []
     @ViewState private var original: [SidebarNavItemDTO] = []
@@ -129,7 +129,7 @@ struct SidebarEditor: View {
             HStack {
                 Text("编辑侧边栏").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text(profile.name).foregroundStyle(SidebarPalette.soft).lineLimit(1)
+                Text(scope.title).foregroundStyle(SidebarPalette.soft).lineLimit(1)
                 WorkspaceIcon(.x, "关闭") { dismiss() }
             }
             VStack(spacing: 4) {
@@ -150,12 +150,12 @@ struct SidebarEditor: View {
             }
         }
         .onAppear {
-            original = SidebarLayoutHelper.navigation(fleet.sidebarNavByServer[profile.id] ?? [])
+            original = fleet.navigation(for: scope)
             items = original
             focus = items.first?.id
         }
-        .onChange(of: fleet.currentUserByServer[profile.id]?.id) { dismiss() }
-        .onChange(of: fleet.profiles.contains { $0.id == profile.id }) { _, present in if !present { dismiss() } }
+        .onChange(of: scope.profile.flatMap { fleet.currentUserByServer[$0.id]?.id }) { dismiss() }
+        .onChange(of: scope.profile.map { profile in fleet.profiles.contains { $0.id == profile.id } } ?? fleet.isAllServerMode) { _, present in if !present { dismiss() } }
         .disabled(saving).interactiveDismissDisabled(saving || items != original)
         .onExitCommand { if !saving && items == original { dismiss() } }
         .workspaceForm().padding(20).frame(width: 420).background(ChatColor.background)
@@ -200,7 +200,7 @@ struct SidebarEditor: View {
         Task {
             defer { saving = false }
             do {
-                try await fleet.saveSidebarNavigation(items.map { .init(id: $0.id, visible: $0.visible != false) }, for: profile.id)
+                try await fleet.saveNavigation(items, in: scope)
                 dismiss()
             } catch { errorMessage = error.localizedDescription }
         }
@@ -260,6 +260,7 @@ private struct SidebarGrip: NSViewRepresentable {
 
 /// Private pasteboard type per sidebar. The payload never includes server IDs, paths or titles.
 final class SidebarDrag {
+    fileprivate let handles = NSHashTable<SidebarRowGrip.Handle>.weakObjects()
     let type = "app.agent-loft.row-" + UUID().uuidString.lowercased()
     var source: (scope: String, id: String)?
 
@@ -292,6 +293,8 @@ struct SidebarReorder: ViewModifier {
     let scope: String
     let id: String
     let ids: [String]
+    var showGrip = false
+    @ViewState private var hovered = false
     let move: (String, String, Bool) -> Void
     @ViewState private var after: Bool? = nil
     @ViewState private var height: CGFloat = 32
@@ -303,6 +306,13 @@ struct SidebarReorder: ViewModifier {
                 .onDrag { drag.start(scope: scope, id: id) }
                 .onDrop(of: [drag.type], delegate: Destination(drag: drag, scope: scope, id: id, ids: ids,
                                                                height: height, move: move, position: $after))
+                .overlay(alignment: .leading) {
+                    if showGrip {
+                        SidebarRowGrip(row: self, visible: hovered, position: $after)
+                            .frame(width: 10).help("拖动排序")
+                    }
+                }
+                .onHover { if showGrip { hovered = $0 } }
                 .overlay(alignment: after == true ? .bottom : .top) {
                     if after != nil { Capsule().fill(SidebarPalette.accent).frame(height: 2).allowsHitTesting(false) }
                 }
@@ -328,6 +338,73 @@ struct SidebarReorder: ViewModifier {
         func performDrop(info: DropInfo) -> Bool {
             position = nil
             return drag.drop(scope: scope, target: id, siblings: ids, y: info.location.y, height: height, move: move)
+        }
+    }
+}
+
+/// A dedicated drag target in the leading inset avoids competing with row buttons and context menus.
+private struct SidebarRowGrip: NSViewRepresentable {
+    let row: SidebarReorder
+    let visible: Bool
+    @Binding var position: Bool?
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) {
+        if view.grip?.row.drag !== row.drag {
+            view.grip?.row.drag.handles.remove(view)
+            row.drag.handles.add(view)
+        }
+        view.grip = self
+        view.identifier = NSUserInterfaceItemIdentifier("SidebarReorderGrip")
+        view.needsDisplay = true
+    }
+
+    final class Handle: NSView {
+        var grip: SidebarRowGrip?
+        weak var target: Handle?
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func draw(_ dirtyRect: NSRect) {
+            guard grip?.visible == true else { return }
+            NSColor.tertiaryLabelColor.setFill()
+            for x in [-2, 2] {
+                for y in [-4, 0, 4] {
+                    NSBezierPath(ovalIn: NSRect(x: bounds.midX + CGFloat(x) - 1, y: bounds.midY + CGFloat(y) - 1,
+                                                width: 2, height: 2)).fill()
+                }
+            }
+        }
+        override func mouseDown(with event: NSEvent) {
+            guard let row = grip?.row else { return }
+            row.drag.source = (row.scope, row.id)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            autoscroll(with: event)
+            guard let row = grip?.row else { return }
+            let point = event.locationInWindow
+            let next = row.drag.handles.allObjects.first { handle in
+                guard handle.window === window, let dest = handle.grip?.row,
+                      row.drag.accepts(scope: dest.scope, target: dest.id, siblings: dest.ids),
+                      let scroll = handle.enclosingScrollView, scroll.bounds.contains(scroll.convert(point, from: nil))
+                else { return false }
+                let y = handle.convert(point, from: nil).y
+                return y >= handle.bounds.minY && y < handle.bounds.maxY
+            }
+            if next !== target { target?.grip?.position = nil }
+            target = next
+            if let next { next.grip?.position = next.convert(point, from: nil).y > next.bounds.midY }
+        }
+        override func mouseUp(with event: NSEvent) {
+            defer {
+                grip?.row.drag.source = nil
+                target?.grip?.position = nil
+                target = nil
+            }
+            guard let target, target.window === window, let row = target.grip?.row else { return }
+            _ = row.drag.drop(scope: row.scope, target: row.id, siblings: row.ids,
+                              y: target.convert(event.locationInWindow, from: nil).y, height: target.bounds.height,
+                              move: row.move)
         }
     }
 }

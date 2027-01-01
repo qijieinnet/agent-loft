@@ -149,7 +149,7 @@ struct SettingsView: View {
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 816, idealWidth: 980, minHeight: 590, idealHeight: 710)
+        .frame(minWidth: 816, idealWidth: 980, maxWidth: .infinity, minHeight: 590, idealHeight: 710, maxHeight: .infinity)
         .navigationTitle("设置")
         .environment(\.openSettingsPage, { path in if path == ".." { back() } else { navigate(path, mode: .follow) } })
         .background(SettingsCloseGuard(dirty: dirty, saving: saving) { close in

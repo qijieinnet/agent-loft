@@ -3,6 +3,39 @@ import LoftKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Retain the system title bar and its buttons while drawing the conversation to the top edge.
+private struct WorkspaceWindowChrome: NSViewRepresentable {
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(apply),
+                name: NSWindow.didExitFullScreenNotification, object: window)
+            apply()
+            // SwiftUI finishes installing the split-view toolbar after the content attaches.
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            NotificationCenter.default.removeObserver(self)
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        @objc private func apply() {
+            guard let window, !window.styleMask.contains(.fullScreen) else { return }
+            let required: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            if !window.styleMask.isSuperset(of: required) { window.styleMask.formUnion(required) }
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(button)?.isHidden = false
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ nsView: Probe, context: Context) {}
+}
+
 struct MainShellView: View {
     @Bindable var fleet: FleetStore
     @ViewState private var tools = SidebarWindows()
@@ -37,7 +70,7 @@ struct MainShellView: View {
             .overlay { ApprovalTray(fleet: fleet) }
         }
         .loftScrollbars()
-        .toolbar(.hidden, for: .windowToolbar)
+        .background(WorkspaceWindowChrome())
         .sheet(isPresented: $fleet.showAddServerSheet, onDismiss: {
             fleet.editingServerProfile = nil
         }) {

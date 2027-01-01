@@ -163,7 +163,13 @@ struct SettingsCloseGuard: NSViewRepresentable {
             if let window, window !== newWindow, window.delegate === self { window.delegate = original }
             super.viewWillMove(toWindow: newWindow)
         }
-        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); update() }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window, !window.styleMask.contains(.resizable) {
+                window.styleMask.insert(.resizable)
+            }
+            update()
+        }
         func update() {
             guard let window else { return }
             if state?.dirty == true || state?.saving == true {

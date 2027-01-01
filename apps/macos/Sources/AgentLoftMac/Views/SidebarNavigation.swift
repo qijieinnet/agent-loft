@@ -6,7 +6,7 @@ struct SidebarNavigation: View {
     let tools: SidebarWindows
     @Environment(\.openSettings) private var openSettings
     @ViewState private var popup: SidebarMenuState
-    @ViewState private var editor: ServerProfile? = nil
+    @ViewState private var editor: SidebarScope? = nil
     @FocusState private var focused: SidebarMenuState.Menu?
 
     init(fleet: FleetStore, tools: SidebarWindows, popup: SidebarMenuState = SidebarMenuState()) {
@@ -43,12 +43,12 @@ struct SidebarNavigation: View {
     }
 
     var commands: [SidebarNavItemDTO] {
-        let saved = profile.flatMap { fleet.sidebarNavByServer[$0.id] } ?? []
+        let saved = fleet.sidebarScope.map { fleet.navigation(for: $0) } ?? SidebarLayoutHelper.navigation([])
         let showRemote = fleet.sidebarProfiles.contains { profile in
             let access = fleet.sidebarRemoteByServer[profile.id]
             return access?.canOpenTerminal == true || access?.canOpenDesktop == true
         }
-        return SidebarLayoutHelper.navigation(saved).filter { $0.id != "remote" || showRemote }
+        return saved.filter { $0.id != "remote" || showRemote }
     }
 
     var servers: [SidebarMenuItem] {
@@ -76,7 +76,7 @@ struct SidebarNavigation: View {
             guard item.visible == false, let command = SidebarCommand(rawValue: item.id) else { return nil }
             return row(command)
         }
-        rows.append(.init(id: .edit, title: "编辑侧边栏", icon: "pencil", separator: !rows.isEmpty, disabled: profile == nil))
+        rows.append(.init(id: .edit, title: "编辑侧边栏", icon: "pencil", separator: !rows.isEmpty, disabled: fleet.sidebarScope == nil))
         return rows
     }
 
@@ -86,7 +86,7 @@ struct SidebarNavigation: View {
                 (fleet.sidebarRemoteByServer[id]?.canOpenTerminal == true || fleet.sidebarRemoteByServer[id]?.canOpenDesktop == true)
         }
         return .init(id: .command(command), title: command.label, icon: command.icon, selected: active == command, live: live,
-                     disabled: profile == nil && [.tasks, .memos, .library].contains(command))
+                     disabled: fleet.sidebarScope == nil && [.tasks, .memos, .library].contains(command))
     }
 
     var body: some View {
@@ -127,7 +127,7 @@ struct SidebarNavigation: View {
             }
         }
         .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 8)
-        .sheet(item: $editor, onDismiss: { focused = .more }) { SidebarEditor(fleet: fleet, profile: $0) }
+        .sheet(item: $editor, onDismiss: { focused = .more }) { SidebarEditor(fleet: fleet, scope: $0) }
         .onChange(of: items) { if popup.menu != .servers { popup.close() } }
         .onChange(of: popup.menu == .remote ? remoteItems.map(\.id) : []) { old, new in
             if popup.menu == .remote && !old.isEmpty && new != old { popup.close() }
@@ -168,7 +168,7 @@ struct SidebarNavigation: View {
             if let server = fleet.sidebarManager { fleet.settingsDestination = .init(server: server, page: "servers") }
         case .terminal(let id): tools.open(.terminal, fleet: fleet, on: id)
         case .desktop(let id): tools.open(.desktop, fleet: fleet, on: id)
-        case .edit: editor = profile
+        case .edit: editor = fleet.sidebarScope
         case .command(let command):
             switch command {
             case .new: fleet.openNewConversation()

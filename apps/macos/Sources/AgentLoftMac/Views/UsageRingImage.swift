@@ -15,7 +15,7 @@ enum UsageRingImage {
         "process": #"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 10 10"><path d="M1 1h8v2H1zM1 4h6v2H1zM1 7h4v2H1z"/></svg>"#,
     ].compactMapValues { NSImage(data: Data($0.utf8)) }
 
-    static func image(_ rings: [UsageRing], alert: Bool = false) -> NSImage {
+    static func image(_ rings: [UsageRing], alert: Bool = false, waiting: Bool = false) -> NSImage {
         let size: CGFloat = 18
         let gap: CGFloat = 5
         let split = rings.contains(where: \.isMetric) && rings.contains(where: { !$0.isMetric })
@@ -34,7 +34,7 @@ enum UsageRingImage {
                     NSRect(x: x + 1, y: 5, width: 1, height: 12).fill()
                     x += 8
                 }
-                draw(ring, center: NSPoint(x: x + size / 2, y: 11))
+                draw(ring, center: NSPoint(x: x + size / 2, y: 11), waiting: waiting)
                 x += size + gap
             }
             return true
@@ -43,7 +43,7 @@ enum UsageRingImage {
         return image
     }
 
-    private static func draw(_ ring: UsageRing, center: NSPoint) {
+    private static func draw(_ ring: UsageRing, center: NSPoint, waiting: Bool) {
         func arc(_ start: CGFloat, _ span: CGFloat, _ percent: Int) {
             func stroke(_ fraction: CGFloat, _ opacity: CGFloat) {
                 let path = NSBezierPath()
@@ -55,7 +55,7 @@ enum UsageRingImage {
                 path.stroke()
             }
             stroke(1, 0.30)
-            if percent > 0 { stroke(CGFloat(percent) / 100, 1) }
+            if !waiting && percent > 0 { stroke(CGFloat(percent) / 100, 1) }
         }
         if let bottom = ring.second {
             // Two ~14° gaps, with a 40:60 split for the short and long windows.
