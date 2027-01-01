@@ -62,11 +62,12 @@ struct TranscriptRows<Row: Identifiable, Content: View>: View {
 
 private extension View {
     // The first scrollTo can run before AppKit has resolved the lazy history's extent.
-    // Set only the opening offset, leaving short chats top-aligned and later resizes
-    // under TranscriptViewport's control. macOS 14 uses the ScrollViewReader fallback.
-    @ViewBuilder func initialTranscriptOffset(pinned: Bool) -> some View {
+    // Approval cards can grow over multiple layout passes. Anchor those size changes
+    // only while following the tail. Keep short chats top-aligned.
+    @ViewBuilder func transcriptAnchors(pinned: Bool, following: Bool) -> some View {
         if #available(macOS 15.0, *) {
             defaultScrollAnchor(pinned ? nil : .bottom, for: .initialOffset)
+                .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
         } else {
             self
         }
@@ -130,7 +131,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         if ruler.visible { activity.mark() }
                     }
                 }
-                .initialTranscriptOffset(pinned: target != nil)
+                .transcriptAnchors(pinned: target != nil, following: !interactionIDs.isEmpty && position.mode == .tail)
                 .coordinateSpace(name: coordinateSpace)
                 .overlayPreferenceValue(ChatRowBounds.self) { anchors in
                     if ruler.visible {
