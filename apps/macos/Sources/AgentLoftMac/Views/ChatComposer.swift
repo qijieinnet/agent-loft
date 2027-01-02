@@ -298,6 +298,7 @@ struct ChatComposer: View {
 private struct StagedPreview: View {
     let path: String
     @ViewState private var image: NSImage? = nil
+    @ViewState private var rawData: Data? = nil
     @ViewState private var preview = false
     var body: some View {
         Group {
@@ -305,12 +306,16 @@ private struct StagedPreview: View {
             else { Image(systemName: "photo") }
         }
         .frame(width: 54, height: 54).clipShape(RoundedRectangle(cornerRadius: 9))
-        .task(id: path) { image = NSImage(contentsOfFile: path) }
+        .task(id: path) {
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            rawData = data
+            image = data.flatMap { PhotoImageDecoder.decode(data: $0)?.image } ?? NSImage(contentsOfFile: path)
+        }
         .onTapGesture { preview = image != nil }
         .help("预览待发送图片")
-        .loftWindow("图片预览", isPresented: $preview) {
+        .loftPhotoWindow("图片预览", isPresented: $preview) {
             if let image {
-                ChatPhotoViewer(source: .memory(image, data: nil), items: [ChatPhotoItem(path: path)])
+                ChatPhotoViewer(source: .memory(image, data: rawData), items: [ChatPhotoItem(path: path)])
             }
         }
     }

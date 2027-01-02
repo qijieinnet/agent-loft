@@ -1,6 +1,7 @@
 // 侧栏左下角统一圆环工具条：额度与设备资源圆环混排、靠左对齐、无分隔竖线、自由拖动排序（持久化到 localStorage）。
 // 桌面端鼠标悬停展示详情浮窗；移动端/触控屏点击圆环展开或切换详情浮窗，点外部或再点一次收起。
 import { fill, h } from "../lib/dom.js";
+import { shouldToggleSideBottomTip } from "../lib/side-bottom-interaction.js";
 import { S, ui } from "../state.js";
 
 const state = {
@@ -19,6 +20,8 @@ const state = {
   /** @type {"quota" | "metric" | null} */
   pinnedTip: null,
   lastPointerType: "",
+  lastPointerAt: 0,
+  lastTouchAt: 0,
   hideTimer: 0,
   showTimer: 0,
   draggingId: null,
@@ -31,15 +34,29 @@ const state = {
   tipHostEl: null,
 };
 
+function isNoHoverDevice() {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(hover: none)")?.matches;
+}
+
 function isCoarsePointer() {
   return typeof window !== "undefined" && !!window.matchMedia?.("(hover: none), (pointer: coarse)")?.matches;
 }
 
+function isNarrowViewport() {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 768px)")?.matches;
+}
+
 function isTouchLikeInteraction(e) {
-  const pt = e?.pointerType || state.lastPointerType;
-  if (pt === "touch" || pt === "pen") return true;
-  if (pt === "mouse") return false;
-  return isCoarsePointer();
+  const now = Date.now();
+  return shouldToggleSideBottomTip({
+    eventPointerType: e?.pointerType || "",
+    lastPointerType: state.lastPointerType,
+    lastPointerAgeMs: state.lastPointerAt ? now - state.lastPointerAt : Infinity,
+    lastTouchAgeMs: state.lastTouchAt ? now - state.lastTouchAt : Infinity,
+    noHover: isNoHoverDevice(),
+    coarsePointer: isCoarsePointer(),
+    narrowViewport: isNarrowViewport(),
+  });
 }
 
 function orderStorageKey() {
@@ -181,7 +198,7 @@ function bindGlobalDismiss() {
     "pointerdown",
     (e) => {
       if (!state.pinnedTip && !state.activeTip) return;
-      if (ui.sideBottom?.contains(e.target)) return;
+      if (ui.sideBottom?.contains(e.target) || e.composedPath?.().includes(ui.sideBottom)) return;
       closeSideBottomTip();
     },
     true,
@@ -202,13 +219,32 @@ function ensureContainers() {
       role: "toolbar",
       "aria-label": "额度与设备资源（可拖动调整顺序）",
     });
+    state.barEl.addEventListener(
+      "touchstart",
+      () => {
+        state.lastTouchAt = Date.now();
+      },
+      { passive: true },
+    );
+    state.barEl.addEventListener(
+      "pointerdown",
+      (e) => {
+        const now = Date.now();
+        state.lastPointerType = e.pointerType || "";
+        state.lastPointerAt = now;
+        if (e.pointerType === "mouse" && now - state.lastTouchAt > 500) {
+          state.lastTouchAt = 0;
+        }
+      },
+      { passive: true },
+    );
     state.tipHostEl = h("div", {
       class: "usage-tip-host",
       onpointerenter: (e) => {
-        if (e.pointerType === "mouse") clearTimeout(state.hideTimer);
+        if (e.pointerType === "mouse" && !isNoHoverDevice()) clearTimeout(state.hideTimer);
       },
       onpointerleave: (e) => {
-        if (e.pointerType === "mouse" && !state.pinnedTip) setActiveTip(null);
+        if (e.pointerType === "mouse" && !isNoHoverDevice() && !state.pinnedTip) setActiveTip(null);
       },
     });
     ui.sideBottom.append(state.barEl, state.tipHostEl);
@@ -263,7 +299,7 @@ export function renderSideBottomBar() {
     return;
   }
 
-  const allowDrag = !isCoarsePointer();
+  const allowDrag = !(isCoarsePointer() || isNarrowViewport());
   const buttons = items.map((item) => {
     const btn = h(
       "button",
@@ -279,9 +315,6 @@ export function renderSideBottomBar() {
         "aria-label": item.ariaLabel,
         "aria-describedby": item.kind === "quota" ? "quota-detail" : "sys-metrics-detail",
         "aria-expanded": "false",
-        onpointerdown: (e) => {
-          state.lastPointerType = e.pointerType || "";
-        },
         onclick: (e) => {
           if (state.suppressNextClick) {
             state.suppressNextClick = false;
@@ -298,11 +331,11 @@ export function renderSideBottomBar() {
           item.onClick?.();
         },
         onpointerenter: (e) => {
-          if (e.pointerType !== "mouse" || state.pinnedTip) return;
+          if (e.pointerType !== "mouse" || isNoHoverDevice() || state.pinnedTip) return;
           setActiveTip(item.kind);
         },
         onpointerleave: (e) => {
-          if (e.pointerType !== "mouse" || state.pinnedTip) return;
+          if (e.pointerType !== "mouse" || isNoHoverDevice() || state.pinnedTip) return;
           setActiveTip(null);
         },
         onfocus: (e) => {

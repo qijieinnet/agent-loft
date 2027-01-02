@@ -167,6 +167,8 @@ public struct EndpointRaceRouter: Sendable {
         let expectedFingerprint = profile.trustedFingerprint
         let allowInsecureHTTP = profile.allowInsecureRemoteHTTP
         let gateway = profile.runtimeScopedGateway()
+        let bestPossiblePriority = profile.endpoints.map(\.effectivePriority).min() ?? 0
+        let bestPriorityCount = profile.endpoints.filter { $0.effectivePriority == bestPossiblePriority }.count
 
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             for endpoint in profile.endpoints {
@@ -204,6 +206,14 @@ public struct EndpointRaceRouter: Sendable {
             var collected: [Outcome] = []
             for await outcome in group {
                 collected.append(outcome)
+                // Short-circuit immediately when the sole highest-priority endpoint (e.g. local 127.0.0.1) succeeds,
+                // so a slow or unreachable WAN endpoint never blocks local loopback connections.
+                if bestPriorityCount == 1,
+                   case .success(let resolved) = outcome,
+                   resolved.endpoint.effectivePriority == bestPossiblePriority {
+                    group.cancelAll()
+                    break
+                }
             }
             return collected
         }

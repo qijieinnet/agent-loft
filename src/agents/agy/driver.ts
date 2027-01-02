@@ -9,6 +9,7 @@ import { AcpError } from "../acp/connection.js";
 import { withConnection } from "./protocol.js";
 import { probeQuota } from "./quota.js";
 import { AgySession } from "./session.js";
+import { markAgyAuthState } from "../health.js";
 
 const QUOTA_FALLBACK: QuotaInfo = { windows: [], extra: "暂时读不到 AGY 订阅额度，请检查 CLI 登录状态后刷新。" };
 
@@ -37,6 +38,10 @@ function loadPersistedQuota(key: string): { cached: QuotaInfo | null; updatedAt:
   } catch {
     return { cached: null, updatedAt: 0 };
   }
+}
+
+export function hasPersistedAgyQuota(cliPath: string, owner: string): boolean {
+  return loadPersistedQuota(JSON.stringify([cliPath, owner])).cached !== null;
 }
 
 function savePersistedQuota(key: string, data: QuotaInfo, at: number) {
@@ -140,6 +145,7 @@ export class AgyDriver implements AgentDriver {
           state.dirty = false;
           state.failedAt = 0;
           savePersistedQuota(key, value, at);
+          markAgyAuthState(true);
           return value;
         }
         state.failedAt = Date.now();
@@ -166,6 +172,7 @@ export class AgyDriver implements AgentDriver {
     const message = err instanceof Error ? err.message : String(err);
     if (message === "interrupted") return { chatMessage: "这一轮已中断。", consoleHint: message, kind: "turn_aborted" };
     const login = err instanceof AcpError && err.code === -32000;
+    if (login) markAgyAuthState(false);
     const hint = login ? "请在运行 Loft 的系统账号下执行 agy acp --login" : message;
     return { chatMessage: hint, consoleHint: hint, kind: login ? "auth" : "agy" };
   }

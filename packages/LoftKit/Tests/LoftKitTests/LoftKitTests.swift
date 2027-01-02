@@ -1395,3 +1395,60 @@ func keychainVaultLegacyAuthDenialAndCooldown() throws {
     }
     #expect(deniedBackend.readCounts[KeychainCredentialStore.vaultAccount] == 1)
 }
+
+@Test("LoftWebSocketClient buffers fast loopback hello frames emitted before events() is subscribed")
+func testWebSocketBuffersHelloBeforeEventsSubscription() async throws {
+    let api = LoftAPIClient(
+        profileId: "local-mac",
+        baseURL: URL(string: "http://127.0.0.1:8800")!,
+        credentialStore: InMemoryCredentialStore()
+    )
+    let ws = LoftWebSocketClient(apiClient: api)
+    // Simulate loopback server delivering `hello` before caller awaits `ws.events()`
+    let hello = Data(#"{"t":"hello","epoch":"ep_fast","seq":7,"version":"0.2.278"}"#.utf8)
+    await ws.handleTextFrame(hello)
+
+    let stream = await ws.events()
+    var receivedEpoch: String?
+    for await event in stream {
+        if case .connected(let epoch, let seq, let version) = event {
+            receivedEpoch = epoch
+            #expect(seq == 7)
+            #expect(version == "0.2.278")
+            break
+        }
+    }
+    #expect(receivedEpoch == "ep_fast")
+    await ws.disconnect()
+}
+
+@Test("EndpointRaceRouter short-circuits immediately when local loopback succeeds without waiting for slow WAN")
+func testEndpointRaceRouterShortCircuitsOnLocalSuccess() async throws {
+    struct FastLocalSlowWANProber: EndpointProber {
+        func probe(endpoint: ServerEndpoint, headers: [String: String], timeout: TimeInterval) async throws -> (identity: ServerIdentity, latencyMs: Int) {
+            if endpoint.kind == .local {
+                return (ServerIdentity(serverId: "srv-mac", fingerprint: "fp-mac", name: "Mac", protocolVersion: 1), 1)
+            }
+            // Simulate a slow/blackholed WAN endpoint
+            try await Task.sleep(for: .seconds(3))
+            throw URLError(.timedOut)
+        }
+    }
+
+    let profile = ServerProfile(
+        id: "mac",
+        serverId: "srv-mac",
+        trustedFingerprint: "fp-mac",
+        name: "Mac",
+        endpoints: [
+            ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://agents-m.example.com")!)
+        ]
+    )
+    let router = EndpointRaceRouter(prober: FastLocalSlowWANProber(), timeout: 4.0)
+    let start = ContinuousClock.now
+    let resolved = try await router.resolve(profile: profile)
+    let elapsed = ContinuousClock.now - start
+    #expect(resolved.endpoint.kind == .local)
+    #expect(elapsed < .seconds(1))
+}

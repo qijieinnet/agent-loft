@@ -142,6 +142,13 @@ CREATE TABLE IF NOT EXISTS quota_cache (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_catalog_cache (
+  agent TEXT PRIMARY KEY,
+  cache_key TEXT NOT NULL,
+  data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS footers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,

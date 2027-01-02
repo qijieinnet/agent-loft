@@ -16,6 +16,8 @@ import { listProviders, MIN_NODE, nodeOk } from "./pi/sdk.js";
 import { onOAuthDone } from "./pi/oauth.js";
 import { dshHome } from "./dsh/sdk.js";
 import { ompEnv, ompPath, parseModelsJson } from "./omp/sdk.js";
+import { hasPersistedAgyCatalog, invalidateAgyCatalog } from "./agy/catalog.js";
+import { hasPersistedAgyQuota } from "./agy/driver.js";
 import fs from "node:fs";
 
 
@@ -248,17 +250,58 @@ async function traeHealth(): Promise<AgentHealth> {
     ...(loggedIn === false ? { fix: { action: "login", title: "登录 TRAE 企业版", commands: [quote(cfg.path) + " login"] } } : {}) };
 }
 
-async function agyHealth(): Promise<AgentHealth> {
+const NULL_LOG = process.platform === "win32" ? "NUL" : "/dev/null";
+const AGY_UNLOGGED_RETRY_MS = 30 * 60_000;
+let agyLoginCache: { key: string; loggedIn: boolean; at: number } | null = null;
+
+/** 真实 AGY 会话/配额已验证登录态时同步刷新，避免后台体检重复拉起 agy models */
+export function markAgyAuthState(loggedIn: boolean): void {
+  if (!loggedIn) {
+    agyLoginCache = null;
+    cache = null;
+    return;
+  }
+  if (agyLoginCache) {
+    agyLoginCache = { ...agyLoginCache, loggedIn: true, at: Date.now() };
+  }
+}
+
+async function agyHealth(refresh = false): Promise<AgentHealth> {
   const cfg = config().agents.agy;
   const base = { id: "agy" as const, label: "Antigravity", enabled: cfg.enabled, loggedIn: null };
   if (!cfg.enabled) return { ...base, installed: true };
   const result = await run(cfg.path, ["--version"], 5000);
-  if (result.code !== 0) return { ...base, installed: false, problem: "找不到官方 agy CLI，请安装后填写可执行文件路径" };
-  const models = await run(cfg.path, ["models"], 15_000);
+  if (result.code !== 0) {
+    agyLoginCache = null;
+    return { ...base, installed: false, problem: "找不到官方 agy CLI，请安装后填写可执行文件路径" };
+  }
+  const version = result.out.trim().split(/\r?\n/)[0]?.trim() || result.out;
+  const key = JSON.stringify([cfg.path, cfg.owner, version]);
+  const loginFix: AgentFix = { action: "login", title: "登录 Antigravity", commands: [quote(cfg.path) + " acp --login"] };
+  const now = Date.now();
+
+  if (!refresh) {
+    if (agyLoginCache?.key === key) {
+      if (agyLoginCache.loggedIn) return { ...base, installed: true, version, loggedIn: true };
+      if (now - agyLoginCache.at < AGY_UNLOGGED_RETRY_MS) {
+        return { ...base, installed: true, version, loggedIn: false, fix: loginFix };
+      }
+    } else if (hasPersistedAgyQuota(cfg.path, cfg.owner) || hasPersistedAgyCatalog(cfg.path, cfg.owner, version)) {
+      // 重启后若本地已有同路径/账号的有效配额或同版本目录缓存，视为已登录，避免无谓冷启 Language Server
+      agyLoginCache = { key, loggedIn: true, at: now };
+      return { ...base, installed: true, version, loggedIn: true };
+    }
+  }
+
+  let models = await run(cfg.path, ["--log-file", NULL_LOG, "models"], 15_000);
+  if (models.code !== 0 && /unknown (?:flag|option)|flag provided but not defined|unrecognized (?:option|flag)/i.test(models.out)) {
+    models = await run(cfg.path, ["models"], 15_000);
+  }
   const loggedIn = models.code === 0 && /^\S+\t.+$/m.test(models.out) ? true
     : /authentication required|not logged in|please (?:log|sign) in/i.test(models.out) ? false : null;
-  return { ...base, installed: true, version: result.out, loggedIn,
-    ...(loggedIn === false ? { fix: { action: "login", title: "登录 Antigravity", commands: [quote(cfg.path) + " acp --login"] } } : {}) };
+  if (loggedIn !== null) agyLoginCache = { key, loggedIn, at: Date.now() };
+  return { ...base, installed: true, version, loggedIn,
+    ...(loggedIn === false ? { fix: loginFix } : {}) };
 }
 
 let cache: { at: number; value: AgentHealth[] } | null = null;
@@ -387,6 +430,8 @@ export function agentAvailability(id: AgentHealth["id"]): { available: boolean; 
 /** 装了 / 登录了什么之后，下次体检不用缓存 */
 export function invalidateHealth(): void {
   cache = null;
+  agyLoginCache = null;
+  invalidateAgyCatalog(false);
 }
 let inflight: Promise<AgentHealth[]> | null = null;
 
@@ -404,7 +449,7 @@ export function agentHealth(refresh = false): Promise<AgentHealth[]> {
     config().agents.dsh.enabled ? dshHealth() : Promise.resolve<AgentHealth>({ id: "dsh", label: "dsh", enabled: false, installed: true, loggedIn: null });
   const omp = () =>
     config().agents.omp.enabled ? ompHealth() : Promise.resolve<AgentHealth>({ id: "omp", label: "OMP", enabled: false, installed: true, loggedIn: null });
-  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "Pi", piHealth), dsh(), omp(), agyHealth(), traeHealth()])
+  inflight ??= Promise.all([managed("claude", "Claude Code", claudeHealth), codexHealth(), managed("workbuddy", "WorkBuddy", workbuddyHealth), managed("pi", "Pi", piHealth), dsh(), omp(), agyHealth(refresh), traeHealth()])
     .then((value) => {
       cache = { at: Date.now(), value };
       return value;

@@ -225,26 +225,65 @@ struct MenuBarView: View {
                 if !pending.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(pending.prefix(3)) { ix in
-                            Button {
-                                if let onOpenServer { onOpenServer(profile.id) }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle().fill(Color.orange).frame(width: 6, height: 6)
-                                    Text(ix.spec.title)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                    Spacer()
+                            HStack(spacing: 6) {
+                                Button {
+                                    if ix.spec.kind == "approval" {
+                                        MenuBarStatusController.shared.showApprovalPopover(activateApp: false)
+                                    } else if let onOpenServer {
+                                        onOpenServer(profile.id)
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                        Text(ix.spec.title)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                                .buttonStyle(.plain)
+                                .help("查看并处理授权详情")
+
+                                if ix.spec.kind == "approval" {
+                                    Button {
+                                        Task { await fleet.submitApproval(serverProfileId: profile.id, ids: [ix.id], decision: "allow-once") }
+                                    } label: {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(ApprovalPalette.ok)
+                                            .frame(width: 20, height: 20)
+                                            .background(ApprovalPalette.ok.opacity(0.14), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("允许一次")
+
+                                    Button {
+                                        Task { await fleet.submitApproval(serverProfileId: profile.id, ids: [ix.id], decision: "deny") }
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(ApprovalPalette.danger)
+                                            .frame(width: 20, height: 20)
+                                            .background(ApprovalPalette.danger.opacity(0.14), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("拒绝")
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
                         }
                         if pending.count > 3 {
-                            Text("还有 \(pending.count - 3) 项待处理…")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            Button {
+                                MenuBarStatusController.shared.showApprovalPopover(activateApp: false)
+                            } label: {
+                                Text("查看全部 \(pending.count) 项待授权…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -353,7 +392,15 @@ struct DeviceSettings: View {
                                 .fill(serverDotColor(fleet.statuses[profile.id]))
                                 .frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(profile.icon) \(profile.name)").fontWeight(.medium)
+                                HStack(spacing: 6) {
+                                    Text("\(profile.icon) \(profile.name)").fontWeight(.medium)
+                                    if let badge = serverStatusBadge(fleet.statuses[profile.id]) {
+                                        Text(badge.text)
+                                            .font(.caption2)
+                                            .foregroundStyle(badge.color)
+                                            .lineLimit(1)
+                                    }
+                                }
                                 Text(profile.endpoints.map { "\($0.kind.displayLabel): \($0.url.absoluteString)" }.joined(separator: " · "))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -420,6 +467,31 @@ struct DeviceSettings: View {
         case .authRequired, .gatewayAuthRequired: return .yellow
         case .error: return .red
         case .offline, .none: return .secondary
+        }
+    }
+
+    private func serverStatusBadge(_ status: ServerConnectionStatus?) -> (text: String, color: Color)? {
+        switch status {
+        case .connected(let kind, let latencyMs):
+            return ("\(kind.displayLabel) · \(latencyMs)ms", .secondary)
+        case .probing:
+            return ("探测中…", .orange)
+        case .connecting(let kind):
+            return ("正在连接（\(kind.displayLabel)）…", .orange)
+        case .authRequired:
+            return ("需要重新登录", .orange)
+        case .gatewayAuthRequired:
+            return ("需要网关登录", .orange)
+        case .setupRequired:
+            return ("等待初始化密码", .orange)
+        case .serverUpgradeRequired:
+            return ("服务端需升级", .orange)
+        case .error(let msg):
+            return (msg, .red)
+        case .offline:
+            return ("离线", .secondary)
+        case .none:
+            return nil
         }
     }
 

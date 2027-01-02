@@ -12,6 +12,7 @@ final class MenuBarStatusController: NSObject {
     static let shared = MenuBarStatusController()
 
     private static let popoverWidth: CGFloat = 344
+    private static let approvalPopoverWidth: CGFloat = 392
     private static let peekDelayNs: UInt64 = 150_000_000
     private static let leaveDelayNs: UInt64 = 260_000_000
 
@@ -124,7 +125,12 @@ final class MenuBarStatusController: NSObject {
 
     private var panel: FloatingPopoverPanel?
     private var hostingView: NSHostingView<MenuBarView>?
+    private var approvalPanel: FloatingPopoverPanel?
+    private var approvalHostingView: NSHostingView<MenuBarApprovalPopoverView>?
+    private var approvalPolicy = MenuBarApprovalPolicy()
+    private var appActiveObserver: NSObjectProtocol?
     private weak var activeAnchorItem: ManagedItem?
+    private weak var approvalAnchorItem: ManagedItem?
     private weak var pendingPeekItem: ManagedItem?
     private var isPeeking = false
     private var peekTask: Task<Void, Never>?
@@ -143,10 +149,29 @@ final class MenuBarStatusController: NSObject {
         self.fleet = fleet
         self.openMainWindowAction = openMainWindow
         self.openSettingsAction = openSettings
+        installAppActiveObserverIfNeeded()
         reconcileStatusItems()
         if !isObserving {
             isObserving = true
             startObservationLoop()
+        }
+    }
+
+    private func installAppActiveObserverIfNeeded() {
+        guard appActiveObserver == nil else { return }
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Once the user brings Agent Loft's main window to the foreground, the main window's own
+                // inline approval card / ApprovalTray takes over seamlessly.
+                if NotificationManager.hasVisibleMainWindow() {
+                    self.hideApprovalPopover()
+                }
+            }
         }
     }
 
@@ -167,6 +192,7 @@ final class MenuBarStatusController: NSObject {
             _ = MenuBarContinuity.Selection(fleet)
             _ = fleet.menuBarRingItems
             _ = fleet.totalPendingApprovals
+            _ = fleet.pendingInteractionsByServer
             _ = fleet.showUsedQuota
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -210,6 +236,7 @@ final class MenuBarStatusController: NSObject {
                 statusItem.button?.toolTip = nil
                 defaultItem = ManagedItem(key: "default", statusItem: statusItem, signature: sig, owner: self)
             }
+            reconcileApprovalPopover()
             return
         }
 
@@ -277,6 +304,47 @@ final class MenuBarStatusController: NSObject {
             activeAnchorItem = firstLiveItem()
             positionPanel()
         }
+        reconcileApprovalPopover()
+    }
+
+    private func liveApprovalIds() -> Set<String> {
+        guard let fleet else { return [] }
+        var ids = Set<String>()
+        for (serverId, list) in fleet.pendingInteractionsByServer {
+            for item in list where item.settled == nil && item.spec.kind == "approval" {
+                ids.insert("\(serverId)::\(item.id)")
+            }
+        }
+        return ids
+    }
+
+    private func reconcileApprovalPopover() {
+        let liveIds = liveApprovalIds()
+        if liveIds.isEmpty {
+            _ = approvalPolicy.reconcile(
+                liveIds: [],
+                appActive: NSApp.isActive,
+                hasVisibleMainWindow: NotificationManager.hasVisibleMainWindow()
+            )
+            hideApprovalPopover()
+            return
+        }
+
+        let shouldAutoPop = approvalPolicy.reconcile(
+            liveIds: liveIds,
+            appActive: NSApp.isActive,
+            hasVisibleMainWindow: NotificationManager.hasVisibleMainWindow()
+        )
+        if shouldAutoPop {
+            if let anchor = alertItem ?? defaultItem ?? firstLiveItem() {
+                showApprovalPopover(anchor: anchor, activateApp: false)
+            }
+        } else if let approvalPanel, approvalPanel.isVisible {
+            if approvalAnchorItem == nil {
+                approvalAnchorItem = alertItem ?? defaultItem ?? firstLiveItem()
+            }
+            resizeAndPositionApprovalPanel()
+        }
     }
 
     // MARK: - Pointer & Click Handling
@@ -285,6 +353,11 @@ final class MenuBarStatusController: NSObject {
         leaveTask?.cancel()
         peekTask?.cancel()
         pendingPeekItem = nil
+
+        // Do not cover an active menu bar approval popover with a hover-peek quota card.
+        if let approvalPanel, approvalPanel.isVisible {
+            return
+        }
 
         if let panel, panel.isVisible {
             if isPeeking && activeAnchorItem !== item {
@@ -315,6 +388,7 @@ final class MenuBarStatusController: NSObject {
         leaveTask?.cancel()
         pendingPeekItem = nil
         hidePopover()
+        hideApprovalPopover()
     }
 
     private func handleClick(item: ManagedItem, clickCount: Int, commandHeld: Bool) {
@@ -325,7 +399,18 @@ final class MenuBarStatusController: NSObject {
 
         if clickCount >= 2 {
             hidePopover()
+            hideApprovalPopover()
             openMainWindow()
+            return
+        }
+
+        // Clicking the dedicated pending-approval bell icon opens the approval popover directly.
+        if item === alertItem {
+            if let approvalPanel, approvalPanel.isVisible {
+                dismissApprovalPopover()
+            } else {
+                showApprovalPopover(anchor: item, activateApp: false)
+            }
             return
         }
 
@@ -467,6 +552,7 @@ final class MenuBarStatusController: NSObject {
     }
 
     private func showPopover(anchor: ManagedItem, peek: Bool) {
+        hideApprovalPopover()
         guard let panel = ensurePanel() else { return }
         activeAnchorItem = anchor
         isPeeking = peek
@@ -502,29 +588,136 @@ final class MenuBarStatusController: NSObject {
         panel?.orderOut(nil)
     }
 
+    // MARK: - Menu Bar Approval Popover Panel
+
+    private func ensureApprovalPanel() -> FloatingPopoverPanel? {
+        if let approvalPanel { return approvalPanel }
+        guard let fleet else { return nil }
+
+        let panel = FloatingPopoverPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.approvalPopoverWidth, height: 260),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isMovableByWindowBackground = false
+        panel.hidesOnDeactivate = false
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: Self.approvalPopoverWidth, height: 260))
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 14
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 0.75
+        effect.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
+
+        let rootView = MenuBarApprovalPopoverView(
+            fleet: fleet,
+            onOpenSource: { [weak self] entry in
+                self?.hideApprovalPopover()
+                self?.openMainWindow()
+                Task { await entry.open(in: fleet) }
+            },
+            onOpenMainWindow: { [weak self] in
+                self?.hideApprovalPopover()
+                self?.openMainWindow()
+            },
+            onDismiss: { [weak self] in
+                self?.dismissApprovalPopover()
+            },
+            onPreferredHeightChange: { [weak self] in
+                self?.resizeAndPositionApprovalPanel()
+            }
+        )
+
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: effect.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+        ])
+
+        panel.contentView = effect
+        self.approvalPanel = panel
+        self.approvalHostingView = hosting
+        return panel
+    }
+
+    func showApprovalPopover(activateApp: Bool = false) {
+        showApprovalPopover(anchor: nil, activateApp: activateApp)
+    }
+
+    private func showApprovalPopover(anchor: ManagedItem?, activateApp: Bool = false) {
+        hidePopover()
+        guard let panel = ensureApprovalPanel() else { return }
+        approvalAnchorItem = anchor ?? alertItem ?? defaultItem ?? firstLiveItem()
+        resizeAndPositionApprovalPanel()
+        if activateApp {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            // Non-activating orderFrontRegardless lets the user click Approve/Deny immediately
+            // even over other apps or full-screen spaces without stealing keyboard focus.
+            panel.orderFrontRegardless()
+        }
+    }
+
+    func dismissApprovalPopover() {
+        approvalPolicy.dismiss(liveIds: liveApprovalIds())
+        hideApprovalPopover()
+    }
+
+    func hideApprovalPopover() {
+        approvalPanel?.orderOut(nil)
+    }
+
     private func resizeAndPositionPanel() {
         guard let panel, let hostingView else { return }
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
         let height = min(560, max(180, ceil(fitting.height)))
-        let width = Self.popoverWidth
-        panel.setContentSize(NSSize(width: width, height: height))
+        panel.setContentSize(NSSize(width: Self.popoverWidth, height: height))
         positionPanel()
+    }
+
+    private func resizeAndPositionApprovalPanel() {
+        guard let approvalPanel, let approvalHostingView else { return }
+        approvalHostingView.layoutSubtreeIfNeeded()
+        let fitting = approvalHostingView.fittingSize
+        let height = min(540, max(140, ceil(fitting.height)))
+        approvalPanel.setContentSize(NSSize(width: Self.approvalPopoverWidth, height: height))
+        position(panel: approvalPanel, anchor: approvalAnchorItem ?? alertItem ?? defaultItem ?? firstLiveItem())
     }
 
     private func positionPanel() {
         guard let panel else { return }
-        let anchor = activeAnchorItem ?? firstLiveItem()
-        guard let button = anchor?.statusItem.button,
-              let buttonWindow = button.window else { return }
-        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = buttonWindow.screen ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        position(panel: panel, anchor: activeAnchorItem ?? firstLiveItem())
+    }
+
+    private func position(panel: NSPanel, anchor: ManagedItem?) {
         let size = panel.frame.size
-        var x = round(buttonRect.midX - size.width / 2)
-        x = max(visible.minX + 8, min(visible.maxX - size.width - 8, x))
-        let y = round(buttonRect.minY - size.height - 4)
-        panel.setFrameOrigin(NSPoint(x: x, y: max(visible.minY + 8, y)))
+        if let button = anchor?.statusItem.button, let buttonWindow = button.window {
+            let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            let screen = buttonWindow.screen ?? NSScreen.main
+            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            var x = round(buttonRect.midX - size.width / 2)
+            x = max(visible.minX + 8, min(visible.maxX - size.width - 8, x))
+            let y = round(buttonRect.minY - size.height - 4)
+            panel.setFrameOrigin(NSPoint(x: x, y: max(visible.minY + 8, y)))
+        } else {
+            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            panel.setFrameOrigin(NSPoint(x: round(visible.maxX - size.width - 12), y: round(visible.maxY - size.height - 8)))
+        }
     }
 
     private func scheduleLeaveCheck() {

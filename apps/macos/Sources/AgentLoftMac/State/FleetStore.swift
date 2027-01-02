@@ -1375,7 +1375,10 @@ final class FleetStore {
 
             let ws = LoftWebSocketClient(apiClient: api, session: session)
             wsClients[profile.id] = ws
-            startWSListener(profileId: profile.id, generation: gen, kind: resolved.endpoint.kind, latencyMs: resolved.latencyMs, ws: ws)
+            // Register the event stream BEFORE ws.connect() so fast loopback `hello` / close frames (<1ms) are never lost.
+            let stream = await ws.events()
+            guard connectionGenerations[profile.id] == gen else { return }
+            startWSListener(profileId: profile.id, generation: gen, kind: resolved.endpoint.kind, latencyMs: resolved.latencyMs, ws: ws, stream: stream)
             // Keep status `.connecting` until actual `hello` arrives in WS listener (fixes P1-02)
             try await ws.connect()
         } catch EndpointProbeError.gatewayLoginRequired(let url) {
@@ -2703,8 +2706,18 @@ final class FleetStore {
                 self.networkSnapshot = snapshot
                 if snapshot.generation > 1 && snapshot.generation != lastGen && snapshot.isSatisfied {
                     lastGen = snapshot.generation
-                    self.reconnectAttempts.removeAll()
-                    await self.reconnectAll()
+                    // External Wi-Fi / WAN changes do not affect an already-healthy loopback (`127.0.0.1`) connection.
+                    let targets = self.profiles.filter { profile in
+                        if case .connected(.local, _) = self.statuses[profile.id] { return false }
+                        return true
+                    }
+                    for profile in targets {
+                        self.reconnectAttempts.removeValue(forKey: profile.id)
+                    }
+                    let tasks = targets.map { profile in
+                        Task { await self.connectServer(profile) }
+                    }
+                    for task in tasks { await task.value }
                 } else {
                     lastGen = snapshot.generation
                 }
@@ -2712,10 +2725,16 @@ final class FleetStore {
         }
     }
 
-    private func startWSListener(profileId: String, generation: UInt64, kind: EndpointKind, latencyMs: Int, ws: LoftWebSocketClient) {
+    private func startWSListener(
+        profileId: String,
+        generation: UInt64,
+        kind: EndpointKind,
+        latencyMs: Int,
+        ws: LoftWebSocketClient,
+        stream: AsyncStream<LoftWSEvent>
+    ) {
         wsTasks[profileId]?.cancel()
         wsTasks[profileId] = Task { [weak self] in
-            let stream = await ws.events()
             for await event in stream {
                 guard let self, !Task.isCancelled, self.connectionGenerations[profileId] == generation else { return }
                 switch event {
@@ -2866,12 +2885,24 @@ final class FleetStore {
                     } else {
                         list.append(record)
                         if record.settled == nil && PersonalSettings.notificationsEnabled(profileId) {
-                            NotificationManager.shared.deliverIfAppropriate(
-                                title: "待处理：\(record.spec.title)",
-                                body: record.spec.detail ?? "需要你的确认",
-                                threadIdentifier: record.convKey
-                            )
+                            if record.spec.kind == "approval" {
+                                let serverName = self.profiles.first(where: { $0.id == profileId })?.name
+                                NotificationManager.shared.deliverApprovalIfAppropriate(
+                                    serverProfileId: profileId,
+                                    serverName: serverName,
+                                    record: record
+                                )
+                            } else {
+                                NotificationManager.shared.deliverIfAppropriate(
+                                    title: "待处理：\(record.spec.title)",
+                                    body: record.spec.detail ?? "需要你的确认",
+                                    threadIdentifier: record.convKey
+                                )
+                            }
                         }
+                    }
+                    if record.settled != nil {
+                        NotificationManager.shared.removeDeliveredApproval(serverProfileId: profileId, id: record.id)
                     }
                     self.pendingInteractionsByServer[profileId] = list.filter { $0.settled == nil }
 

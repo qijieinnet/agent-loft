@@ -97,3 +97,83 @@ func replyGalleryRendering() throws {
         }
     }
 }
+
+@Test("PhotoViewportMath handles fit without upscaling small images, cursor-anchored zoom, pan clamping, and rotation")
+func photoViewportMathBehavior() {
+    // Large photo fits down to viewport without exceeding 100%
+    let largeFit = PhotoViewportMath.fitScale(
+        imageSize: CGSize(width: 2000, height: 1000),
+        viewportSize: CGSize(width: 1000, height: 600),
+        inset: 0
+    )
+    #expect(abs(largeFit - 0.5) < 0.001)
+
+    // Small icon/screenshot stays crisp at 100% instead of getting upscaled blurry
+    let smallFit = PhotoViewportMath.fitScale(
+        imageSize: CGSize(width: 240, height: 160),
+        viewportSize: CGSize(width: 1000, height: 600),
+        inset: 0
+    )
+    #expect(abs(smallFit - 1.0) < 0.001)
+
+    // 90° rotation swaps width and height for fit calculation
+    let rotatedFit = PhotoViewportMath.fitScale(
+        imageSize: CGSize(width: 2000, height: 1000),
+        viewportSize: CGSize(width: 1000, height: 1000),
+        quarterTurns: 1,
+        inset: 0
+    )
+    #expect(abs(rotatedFit - 0.5) < 0.001)
+
+    // Double-click toggles Fit -> 100% for large images, Fit -> 200% for small images, and back to Fit
+    #expect(abs(PhotoViewportMath.nextDoubleClickScale(currentScale: 0.5, fitScale: 0.5) - 1.0) < 0.001)
+    #expect(abs(PhotoViewportMath.nextDoubleClickScale(currentScale: 1.0, fitScale: 0.5) - 0.5) < 0.001)
+    #expect(abs(PhotoViewportMath.nextDoubleClickScale(currentScale: 1.0, fitScale: 1.0) - 2.0) < 0.001)
+    #expect(abs(PhotoViewportMath.nextDoubleClickScale(currentScale: 2.0, fitScale: 1.0) - 1.0) < 0.001)
+
+    // Cursor-anchored zoom keeps the hovered quadrant shifted cleanly toward the cursor and clamped inside bounds
+    let zoomed = PhotoViewportMath.zoomed(
+        currentScale: 0.5,
+        currentOffset: .zero,
+        targetScale: 1.0,
+        anchorInViewport: CGPoint(x: 750, y: 300),
+        viewportSize: CGSize(width: 1000, height: 600),
+        imageSize: CGSize(width: 2000, height: 1000),
+        fitScale: 0.5
+    )
+    #expect(abs(zoomed.scale - 1.0) < 0.001)
+    #expect(abs(zoomed.offset.width - (-250)) < 0.01)
+    #expect(abs(zoomed.offset.height - 0) < 0.01)
+
+    // Panning cannot drag the image past its edges into empty void
+    let clamped = PhotoViewportMath.clampedOffset(
+        CGSize(width: 9999, height: -9999),
+        scale: 1.0,
+        imageSize: CGSize(width: 2000, height: 1000),
+        viewportSize: CGSize(width: 1000, height: 600)
+    )
+    #expect(abs(clamped.width - 500) < 0.01)
+    #expect(abs(clamped.height - (-200)) < 0.01)
+    #expect(PhotoViewportMath.isPannable(scale: 1.0, imageSize: CGSize(width: 2000, height: 1000), viewportSize: CGSize(width: 1000, height: 600)))
+    #expect(!PhotoViewportMath.isPannable(scale: 0.5, imageSize: CGSize(width: 2000, height: 1000), viewportSize: CGSize(width: 1000, height: 600)))
+}
+
+@Test("PhotoImageDecoder extracts exact pixel dimensions and alpha channel from PNG data")
+func photoImageDecoderBehavior() throws {
+    let rep = try #require(NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: 320,
+        pixelsHigh: 180,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ))
+    let png = try #require(rep.representation(using: .png, properties: [:]))
+    let decoded = try #require(PhotoImageDecoder.decode(data: png))
+    #expect(decoded.pixelSize == CGSize(width: 320, height: 180))
+    #expect(decoded.hasAlpha == true)
+}

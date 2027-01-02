@@ -259,8 +259,9 @@ struct MemosWorkbenchView: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let path = store.activeFilePath {
-                if let imgData = store.activeImageData, let nsImage = NSImage(data: imgData) {
-                    imageViewer(nsImage, path: path)
+                if let imgData = store.activeImageData, let decoded = PhotoImageDecoder.decode(data: imgData) {
+                    MemoImageFilePreview(image: decoded.image, pixelSize: decoded.pixelSize, data: imgData, path: path)
+                        .id(path)
                 } else if let binaryMsg = store.activeBinaryMessage {
                     ContentUnavailableView(MemoMarkdownHelper.fileName(of: path), systemImage: "doc", description: Text(binaryMsg))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -610,23 +611,6 @@ struct MemosWorkbenchView: View {
         .frame(width: 260)
     }
 
-    private func imageViewer(_ image: NSImage, path: String) -> some View {
-        ScrollView([.horizontal, .vertical]) {
-            VStack(spacing: 12) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 780, maxHeight: 560)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                Text("\(MemoMarkdownHelper.fileName(of: path)) · \(Int(image.size.width)) × \(Int(image.size.height))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
     private func noteEmptyState(_ store: MemoWorkbenchStore) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "note.text")
@@ -737,6 +721,53 @@ struct MemosWorkbenchView: View {
             } catch {
                 store.showToast("导出失败：\(error.localizedDescription)")
             }
+        }
+    }
+}
+
+private struct MemoImageFilePreview: View {
+    let image: NSImage
+    let pixelSize: CGSize
+    let data: Data
+    let path: String
+    @ViewState private var showLightbox = false
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Button {
+                showLightbox = true
+            } label: {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 820, maxHeight: 580)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(SidebarPalette.border))
+            }
+            .buttonStyle(.plain)
+            .help("点击打开大图预览")
+
+            HStack(spacing: 10) {
+                Text("\(MemoMarkdownHelper.fileName(of: path)) · \(Int(pixelSize.width)) × \(Int(pixelSize.height)) · \(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button {
+                    showLightbox = true
+                } label: {
+                    Label("大图预览", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .loftPhotoWindow(MemoMarkdownHelper.fileName(of: path), isPresented: $showLightbox) {
+            ChatPhotoViewer(
+                source: .memory(image, data: data),
+                items: [ChatPhotoItem(path: path, title: MemoMarkdownHelper.fileName(of: path))]
+            )
         }
     }
 }

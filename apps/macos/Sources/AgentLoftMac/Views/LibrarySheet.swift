@@ -48,10 +48,14 @@ struct LibrarySheet: View {
         .task {
             await store.reload()
         }
-        .sheet(isPresented: Binding(
-            get: { galleryStartIndex != nil },
-            set: { if !$0 { galleryStartIndex = nil } }
-        )) {
+        .loftPhotoWindow(
+            "图片预览",
+            isPresented: Binding(
+                get: { galleryStartIndex != nil },
+                set: { if !$0 { galleryStartIndex = nil } }
+            ),
+            updateKey: galleryStartIndex
+        ) {
             if let start = galleryStartIndex {
                 let items = buildPhotoItems()
                 if !items.isEmpty {
@@ -60,7 +64,6 @@ struct LibrarySheet: View {
                         items: items,
                         start: min(start, items.count - 1)
                     )
-                    .frame(minWidth: 760, minHeight: 560)
                 }
             }
         }

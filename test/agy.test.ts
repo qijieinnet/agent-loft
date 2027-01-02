@@ -483,3 +483,95 @@ test("AGY 直读本地 transcript_full.jsonl 与 conversation_summaries.db，不
     saveConfig(restore);
   }
 });
+
+test("AGY 目录按 CLI 版本持久化缓存且 agyHealth 后台不反复拉起 agy models", { timeout: 15000 }, async () => {
+  const { readCatalog, invalidateAgyCatalog } = await import("../src/agents/agy/catalog.js");
+  const { agentHealth, invalidateHealth } = await import("../src/agents/health.js");
+  const cli = path.join(root, "fake-agy-catalog-health");
+  const versionFile = path.join(root, "agy-ver.txt");
+  const logFile = path.join(root, "agy-invocations.jsonl");
+  fs.writeFileSync(versionFile, "1.0.0\n");
+
+  const acpFixture = fileURLToPath(new URL("./fixtures/agy-acp.mjs", import.meta.url));
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args.includes("--version")) {
+  process.stdout.write(fs.readFileSync(${JSON.stringify(versionFile)}, "utf8"));
+  process.exit(0);
+}
+if (args.includes("models")) {
+  process.stdout.write("gemini-pro\\tGemini Pro\\n");
+  process.exit(0);
+}
+if (args.includes("acp")) {
+  const child = spawn(process.execPath, [${JSON.stringify(acpFixture)}], { stdio: "inherit" });
+  child.on("exit", code => process.exit(code ?? 0));
+} else {
+  process.exit(1);
+}
+`;
+  fs.writeFileSync(cli, script);
+  fs.chmodSync(cli, 0o700);
+
+  const prev = structuredClone(config().agents.agy);
+  const cfg = structuredClone(config());
+  cfg.agents.agy.enabled = true;
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  invalidateAgyCatalog(true);
+  invalidateHealth();
+
+  const invocations = () => fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l) as string[])
+    : [];
+  const acpCalls = () => invocations().filter(a => a.includes("acp"));
+  const modelsCalls = () => invocations().filter(a => a.includes("models"));
+
+  try {
+    // 1. 首次读取目录：拉起一次带 --log-file /dev/null 的 ACP 探针
+    const c1 = await readCatalog();
+    assert.ok(c1.models.length > 0 && c1.commands.length > 0);
+    assert.equal(acpCalls().length, 1);
+    assert.ok(acpCalls()[0]!.includes("--log-file"));
+
+    // 2. 再次读取 & 模拟服务重启（清内存缓存但保留 SQLite）：命中持久化缓存，零拉起 ACP
+    const c2 = await readCatalog();
+    assert.deepEqual(c2, c1);
+    invalidateAgyCatalog(false);
+    const c3 = await readCatalog();
+    assert.deepEqual(c3, c1);
+    assert.equal(acpCalls().length, 1);
+
+    // 3. 后台体检 agentHealth(false)：已有同版本持久化目录缓存，只跑 --version，不拉起 agy models
+    const h1 = (await agentHealth(false)).find(a => a.id === "agy");
+    assert.equal(h1?.installed, true);
+    assert.equal(h1?.loggedIn, true);
+    assert.equal(h1?.version, "1.0.0");
+    assert.equal(modelsCalls().length, 0);
+
+    // 4. 手动点击「重新检查」agentHealth(true)：走 --log-file /dev/null models 实时核验一次
+    const h2 = (await agentHealth(true)).find(a => a.id === "agy");
+    assert.equal(h2?.loggedIn, true);
+    assert.equal(modelsCalls().length, 1);
+    assert.ok(modelsCalls()[0]!.includes("--log-file"));
+
+    // 5. 模拟 AGY 升级到 2.0.0：清内存缓存后目录自动重探一次，随后再次稳定零拉起
+    fs.writeFileSync(versionFile, "2.0.0\n");
+    invalidateHealth();
+    const c4 = await readCatalog();
+    assert.ok(c4.models.length > 0);
+    assert.equal(acpCalls().length, 2);
+    invalidateAgyCatalog(false);
+    await readCatalog();
+    assert.equal(acpCalls().length, 2);
+  } finally {
+    invalidateAgyCatalog(true);
+    invalidateHealth();
+    const restore = structuredClone(config());
+    restore.agents.agy = prev;
+    saveConfig(restore);
+  }
+});

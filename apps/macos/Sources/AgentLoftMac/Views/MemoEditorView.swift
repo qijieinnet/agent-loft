@@ -810,16 +810,24 @@ private struct MemoInlineImageView: View {
     let alt: String
     let ref: String
     @ViewState private var image: NSImage? = nil
+    @ViewState private var imageData: Data? = nil
     @ViewState private var failed = false
+    @ViewState private var showPreview = false
 
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 420)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                Button {
+                    showPreview = true
+                } label: {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 420)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("点击预览大图")
             } else if failed {
                 Label(alt.isEmpty ? ref : alt, systemImage: "photo.badge.exclamationmark")
                     .font(.caption)
@@ -830,15 +838,28 @@ private struct MemoInlineImageView: View {
                 ProgressView().controlSize(.small).padding(12)
             }
         }
+        .loftPhotoWindow(alt.isEmpty ? (ref as NSString).lastPathComponent : alt, isPresented: $showPreview) {
+            if let image {
+                ChatPhotoViewer(
+                    source: .memory(image, data: imageData),
+                    items: [ChatPhotoItem(path: ref, title: alt)]
+                )
+            }
+        }
         .task(id: "\(store.selectedSourceId)::\(store.activeFilePath ?? "")::\(ref)") {
+            imageData = nil
             if let url = URL(string: ref), let scheme = url.scheme, scheme.hasPrefix("http") {
-                if let (data, _) = try? await URLSession.shared.data(from: url), let img = NSImage(data: data) {
-                    image = img
+                if let (data, _) = try? await URLSession.shared.data(from: url),
+                   let decoded = PhotoImageDecoder.decode(data: data) {
+                    imageData = data
+                    image = decoded.image
                 } else {
                     failed = true
                 }
-            } else if let data = await store.loadPreviewImage(relativeRef: ref), let img = NSImage(data: data) {
-                image = img
+            } else if let data = await store.loadPreviewImage(relativeRef: ref),
+                      let decoded = PhotoImageDecoder.decode(data: data) {
+                imageData = data
+                image = decoded.image
             } else {
                 failed = true
             }

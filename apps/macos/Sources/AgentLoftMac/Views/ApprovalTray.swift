@@ -10,11 +10,11 @@ struct ApprovalSource: Identifiable {
     let items: [InteractionRecord]
     let inline: Bool
 
-    @MainActor static func pending(in fleet: FleetStore) -> [Self] {
+    @MainActor static func pending(in fleet: FleetStore, includeAllServers: Bool = false) -> [Self] {
         var entries: [Self] = []
         for profile in fleet.profiles {
             let server = profile.id
-            if let selected = fleet.selectedServerFilterId, selected != server { continue }
+            if !includeAllServers, let selected = fleet.selectedServerFilterId, selected != server { continue }
             let approvals = fleet.pendingInteractionsByServer[server]?.filter { $0.spec.kind == "approval" } ?? []
             for group in InteractionGroup.pending(approvals) {
                 guard let first = group.items.first else { continue }
@@ -22,7 +22,7 @@ struct ApprovalSource: Identifiable {
                 let tab: WorkspaceTab
                 let inline: Bool
                 var parts: [String] = []
-                if fleet.selectedServerFilterId == nil && fleet.profiles.count > 1 { parts.append(profile.name) }
+                if (includeAllServers || fleet.selectedServerFilterId == nil) && fleet.profiles.count > 1 { parts.append(profile.name) }
                 let channelID = key.hasPrefix("ch:") ? key.split(separator: ":").dropFirst().first.map(String.init)
                     : key.hasPrefix("channel/") ? String(key.dropFirst("channel/".count)) : nil
                 if let channelID {

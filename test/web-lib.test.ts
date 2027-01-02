@@ -7,6 +7,8 @@ import { csvDelimiter, parseCsv } from "../web/lib/csv.js";
 import { detectEol, restoreEol } from "../web/lib/eol.js";
 // @ts-expect-error 前端模块没有类型声明
 import { diffStat, pairLines, parseUnifiedDiff } from "../web/lib/diff-parse.js";
+// @ts-expect-error 前端模块没有类型声明
+import { shouldToggleSideBottomTip } from "../web/lib/side-bottom-interaction.js";
 
 test("parseCsv：引号、转义、字段里的换行和分隔符", () => {
   assert.deepEqual(parseCsv('a,b\n1,"x,y"\n2,"say ""hi"""\n3,"l1\nl2"\n').rows, [["a", "b"], ["1", "x,y"], ["2", 'say "hi"'], ["3", "l1\nl2"]]);
@@ -101,4 +103,58 @@ test("pairLines：删除和紧跟的新增配对，多出来的一侧留空", ()
     { left: ctx, right: ctx },
   ]);
   assert.deepEqual(pairLines([a1]), [{ left: null, right: a1 }]);
+});
+
+test("shouldToggleSideBottomTip：兼容 iOS Safari 触控 click 上报 mouse，且保留桌面鼠标直达", () => {
+  // iOS Safari / WebKit Bug：pointerdown 是 touch，但 click 的 pointerType 错误报成 mouse
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    lastPointerType: "touch",
+    lastPointerAgeMs: 25,
+    lastTouchAgeMs: 30,
+    noHover: true,
+    coarsePointer: true,
+    narrowViewport: true,
+  }), true);
+  // iPad 请求桌面网站（宽屏 + hover 可用）：只要真实输入是 touch/pen，click 报 mouse 也要展开浮窗
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    lastPointerType: "touch",
+    lastPointerAgeMs: 40,
+    lastTouchAgeMs: Infinity,
+    noHover: false,
+    coarsePointer: false,
+    narrowViewport: false,
+  }), true);
+  // 无 hover 设备或移动端窄屏抽屉：即便无前序 touch/pointer 事件也允许点击展开
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    noHover: true,
+  }), true);
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    lastPointerType: "mouse",
+    lastPointerAgeMs: 15,
+    narrowViewport: true,
+  }), true);
+  // 桌面宽屏鼠标点击：不拦成展开浮窗（保持悬停看详情、点击直接刷新/跳设置）
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    lastPointerType: "mouse",
+    lastPointerAgeMs: 15,
+    lastTouchAgeMs: Infinity,
+    noHover: false,
+    coarsePointer: false,
+    narrowViewport: false,
+  }), false);
+  // 桌面触控本：早前的触控已过期（>1s），后续鼠标点击恢复桌面行为
+  assert.equal(shouldToggleSideBottomTip({
+    eventPointerType: "mouse",
+    lastPointerType: "touch",
+    lastPointerAgeMs: 1500,
+    lastTouchAgeMs: 1500,
+    noHover: false,
+    coarsePointer: false,
+    narrowViewport: false,
+  }), false);
 });

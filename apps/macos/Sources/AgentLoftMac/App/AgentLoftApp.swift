@@ -140,6 +140,10 @@ private struct MainShellHost: View {
         MainShellView(fleet: fleet)
             .frame(minWidth: 960, minHeight: 620)
             .task {
+                NotificationManager.shared.attach(
+                    fleet: fleet,
+                    openMainWindow: { openWindow(id: "main-workspace") }
+                )
                 MenuBarStatusController.shared.attach(
                     fleet: fleet,
                     openMainWindow: { openWindow(id: "main-workspace") },

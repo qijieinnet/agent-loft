@@ -56,9 +56,12 @@ public actor LoftWebSocketClient {
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private var helloTimeoutTask: Task<Void, Never>?
     private var nextRequestId: Int = 0
     private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
     private var continuation: AsyncStream<LoftWSEvent>.Continuation?
+    private var pendingEvents: [LoftWSEvent] = []
+    private var receivedHello = false
     private var stopped = false
     private var activeAccessToken: String?
     private var deliveredSeq: [String: Int64] = [:]
@@ -71,8 +74,24 @@ public actor LoftWebSocketClient {
 
     public func events() -> AsyncStream<LoftWSEvent> {
         continuation?.finish()
+        let buffered = pendingEvents
+        pendingEvents.removeAll()
         return AsyncStream { continuation in
             self.continuation = continuation
+            for event in buffered {
+                continuation.yield(event)
+            }
+        }
+    }
+
+    private func emit(_ event: LoftWSEvent) {
+        if let continuation {
+            continuation.yield(event)
+        } else {
+            if pendingEvents.count >= 64 {
+                pendingEvents.removeFirst()
+            }
+            pendingEvents.append(event)
         }
     }
 
@@ -109,15 +128,18 @@ public actor LoftWebSocketClient {
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
+        self.receivedHello = false
         task.resume()
 
         startReceiveLoop(for: task)
         startPingLoop(for: task)
+        startHelloWatchdog(for: task)
     }
 
     public func disconnect() {
         stopped = true
         tearDownSocketOnly()
+        pendingEvents.removeAll()
         continuation?.finish()
         continuation = nil
     }
@@ -234,6 +256,9 @@ public actor LoftWebSocketClient {
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
+        helloTimeoutTask?.cancel()
+        helloTimeoutTask = nil
+        receivedHello = false
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
         let pending = waiters
@@ -241,6 +266,20 @@ public actor LoftWebSocketClient {
         for waiter in pending.values {
             waiter.resume(throwing: LoftWSError.notConnected)
         }
+    }
+
+    private func startHelloWatchdog(for task: URLSessionWebSocketTask, timeoutSeconds: Double = 12) {
+        helloTimeoutTask?.cancel()
+        helloTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard let self, !Task.isCancelled else { return }
+            await self.handleHelloTimeout(for: task)
+        }
+    }
+
+    private func handleHelloTimeout(for task: URLSessionWebSocketTask) {
+        guard socketTask === task, !receivedHello else { return }
+        handleDisconnect(for: task, reason: "WebSocket 握手超时", authRevoked: false)
     }
 
     private func startPingLoop(for task: URLSessionWebSocketTask) {
@@ -302,12 +341,12 @@ public actor LoftWebSocketClient {
         let usedToken = activeAccessToken
         tearDownSocketOnly()
         if !stopped {
-            continuation?.yield(.disconnected(reason: reason, authRevoked: authRevoked, failedAccessToken: usedToken))
+            emit(.disconnected(reason: reason, authRevoked: authRevoked, failedAccessToken: usedToken))
         }
     }
 
     private func handleBinaryFrame(_ data: Data) {
-        continuation?.yield(.realtimeAudio(data))
+        emit(.realtimeAudio(data))
     }
 
     func handleTextFrame(_ data: Data) {
@@ -325,7 +364,10 @@ public actor LoftWebSocketClient {
             let version = object["version"] as? String
             deliveredSeq.removeAll()
             self.currentEpoch = epoch
-            continuation?.yield(.connected(epoch: epoch, seq: seq, version: version))
+            self.receivedHello = true
+            self.helloTimeoutTask?.cancel()
+            self.helloTimeoutTask = nil
+            emit(.connected(epoch: epoch, seq: seq, version: version))
 
         case "ack":
             if let rid = (object["rid"] as? NSNumber)?.intValue,

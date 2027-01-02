@@ -1719,8 +1719,7 @@ test("移动端点击侧栏左下角额度与设备资源图标可展开和切�
     refreshCalls++;
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({ quotas }) });
   });
-  // 打开移动端侧栏
-  await page.locator(".menu-btn").tap();
+  // fixture(mobile: true) 已打开移动端侧栏，直接等待侧栏就绪
   await page.locator(".layout.side-open .sidebar").waitFor({ state: "visible" });
 
   const quotaChip = page.locator(".usage-ring-chip.is-quota").first();
@@ -1749,7 +1748,14 @@ test("移动端点击侧栏左下角额度与设备资源图标可展开和切�
   await page.locator(".conv-list").tap();
   await page.waitForFunction(() => !document.querySelector(".quota-tip.is-open"));
 
-  // 4. 再次点击设备资源圆环并再点一次 -> 切换收起
+  // 4. 模拟 iOS Safari / WebKit 触控后 click 误报 pointerType: "mouse"，仍应展开额度详情浮窗
+  await quotaChip.evaluate(el => {
+    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    el.dispatchEvent(new PointerEvent("click", { bubbles: true, cancelable: true, pointerType: "mouse" }));
+  });
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+
+  // 5. 再次点击设备资源圆环并再点一次 -> 切换并收起
   await metricChip.tap();
   await page.locator("#sys-metrics-detail.is-open").waitFor({ state: "visible" });
   await metricChip.tap();

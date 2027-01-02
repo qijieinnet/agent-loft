@@ -229,3 +229,70 @@ func approvalInline() async throws {
     try await Task.sleep(for: .milliseconds(200))
     #expect(scroll.contentView.bounds.minY < 10)
 }
+
+@Test("MenuBarApprovalPolicy auto-pops only when main workspace is not foreground and respects dismissal")
+func menuBarApprovalPolicyBehavior() {
+    var policy = MenuBarApprovalPolicy()
+
+    // Main window active in foreground -> do NOT pop out from menu bar
+    let popWhenForeground = policy.reconcile(liveIds: ["mac::ix1"], appActive: true, hasVisibleMainWindow: true)
+    #expect(!popWhenForeground)
+
+    // App inactive (user working in another app) & new approval arrives -> pop out!
+    let popWhenInactive = policy.reconcile(liveIds: ["mac::ix1", "mac::ix2"], appActive: false, hasVisibleMainWindow: true)
+    #expect(popWhenInactive)
+    // Re-evaluating same IDs must not re-pop
+    let popSameIds = policy.reconcile(liveIds: ["mac::ix1", "mac::ix2"], appActive: false, hasVisibleMainWindow: true)
+    #expect(!popSameIds)
+
+    // Dismissing current approvals suppresses re-pop until a genuinely new approval arrives
+    policy.dismiss(liveIds: ["mac::ix1", "mac::ix2"])
+    let popAfterDismiss = policy.reconcile(liveIds: ["mac::ix1", "mac::ix2"], appActive: false, hasVisibleMainWindow: false)
+    #expect(!popAfterDismiss)
+
+    // App active but main window closed/minimized & brand-new approval arrives -> pop out!
+    let popWhenWindowClosed = policy.reconcile(liveIds: ["mac::ix1", "mac::ix2", "nas::ix3"], appActive: true, hasVisibleMainWindow: false)
+    #expect(popWhenWindowClosed)
+
+    // Once all approvals settle, IDs are cleared so future IDs behave cleanly
+    let popWhenEmpty = policy.reconcile(liveIds: [], appActive: false, hasVisibleMainWindow: false)
+    #expect(!popWhenEmpty)
+    #expect(policy.knownIds.isEmpty)
+    #expect(policy.dismissedIds.isEmpty)
+}
+
+@MainActor
+@Test("MenuBarApprovalPopover renders approvals across all servers regardless of active server filter")
+func menuBarApprovalPopoverRendersAllServers() throws {
+    _ = NSApplication.shared
+    let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    fleet.profiles = [
+        ServerProfile(id: "mac", name: "Mac", endpoints: []),
+        ServerProfile(id: "nas", name: "Qnap", endpoints: [])
+    ]
+    fleet.selectedServerFilterId = "nas"
+    let macReq = try request("ix_mac", key: "web:1", title: "执行测试命令", detail: "`swift test`", flags: ["allowSession": true])
+    let nasReq = try request("ix_nas", key: "web:2", title: "重启容器", detail: "`docker compose up -d`")
+    fleet.pendingInteractionsByServer = ["mac": [macReq], "nas": [nasReq]]
+
+    let allEntries = ApprovalSource.pending(in: fleet, includeAllServers: true)
+    #expect(allEntries.count == 2)
+    #expect(allEntries.map(\.tab.serverProfileId) == ["mac", "nas"])
+
+    let popover = MenuBarApprovalPopoverView(
+        fleet: fleet,
+        onOpenSource: { _ in },
+        onOpenMainWindow: {},
+        onDismiss: {}
+    )
+    let host = NSHostingView(rootView: popover)
+    host.appearance = NSAppearance(named: .aqua)
+    let size = host.fittingSize
+    #expect(size.width >= 390 && size.height > 120)
+    host.setFrameSize(size)
+    host.layoutSubtreeIfNeeded()
+    let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+    host.cacheDisplay(in: host.bounds, to: rep)
+    let png = try #require(rep.representation(using: .png, properties: [:]))
+    #expect(png.count > 4000)
+}

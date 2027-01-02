@@ -118,7 +118,7 @@ private struct ChatAlbum: View {
         }
         .buttonStyle(.plain)
         .help("查看图片")
-        .loftWindow("图片预览", isPresented: $preview) {
+        .loftPhotoWindow("图片预览", isPresented: $preview) {
             ChatPhotoViewer(source: .server(fleet, server, convKey: nil), items: photos.map(ChatPhotoItem.init))
         }
     }

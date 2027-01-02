@@ -519,7 +519,7 @@ export async function boot() {
   if (!isNarrowMobile) startBackground();
   else {
     document.addEventListener("aim:open-side", startBackground, { once: true });
-    ui.side?.addEventListener("transitionstart", startBackground, { once: true });
+    ui.sidebar?.addEventListener("transitionstart", startBackground, { once: true });
   }
 
   homeReady = true;
