@@ -1452,3 +1452,159 @@ func testEndpointRaceRouterShortCircuitsOnLocalSuccess() async throws {
     #expect(resolved.endpoint.kind == .local)
     #expect(elapsed < .seconds(1))
 }
+
+@Test("EndpointRaceRouter stops waiting for blackholed LAN once WAN succeeds after short grace period, and short-circuits immediately when higher priorities fail")
+func testEndpointRaceRouterGracePeriodAndDynamicShortCircuit() async throws {
+    // 1. Dead LAN blackhole (3s) + fast WAN (15ms): resolves WAN after grace period instead of waiting 3s
+    let wanWinsProber = MockProber { endpoint, _ in
+        if endpoint.kind == .lan {
+            try await Task.sleep(for: .seconds(3))
+            throw URLError(.timedOut)
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        return (ServerIdentity(serverId: "srv-home", fingerprint: "fp-home", name: "Home", protocolVersion: 1), 15)
+    }
+    let profile = ServerProfile(
+        id: "home",
+        serverId: "srv-home",
+        trustedFingerprint: "fp-home",
+        name: "Home",
+        endpoints: [
+            ServerEndpoint(kind: .lan, url: URL(string: "https://192.168.1.5:8800")!),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://home.example.com")!)
+        ]
+    )
+    let router = EndpointRaceRouter(prober: wanWinsProber, timeout: 4.0, higherPriorityGracePeriod: 0.12)
+    let start1 = ContinuousClock.now
+    let resolved1 = try await router.resolve(profile: profile)
+    let elapsed1 = ContinuousClock.now - start1
+    #expect(resolved1.endpoint.kind == .wan)
+    #expect(elapsed1 < .seconds(1))
+
+    // 2. Local fails immediately + LAN succeeds in 10ms + WAN hangs 3s: short-circuits immediately on LAN
+    let lanWinsProber = MockProber { endpoint, _ in
+        switch endpoint.kind {
+        case .local:
+            throw URLError(.cannotConnectToHost)
+        case .lan:
+            try await Task.sleep(for: .milliseconds(10))
+            return (ServerIdentity(serverId: "srv-home", fingerprint: "fp-home", name: "Home", protocolVersion: 1), 10)
+        default:
+            try await Task.sleep(for: .seconds(3))
+            throw URLError(.timedOut)
+        }
+    }
+    var threeEndpoints = profile
+    threeEndpoints.endpoints.insert(ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!), at: 0)
+    let start2 = ContinuousClock.now
+    let resolved2 = try await EndpointRaceRouter(prober: lanWinsProber, timeout: 4.0, higherPriorityGracePeriod: 0.5).resolve(profile: threeEndpoints)
+    let elapsed2 = ContinuousClock.now - start2
+    #expect(resolved2.endpoint.kind == .lan)
+    #expect(elapsed2 < .milliseconds(400))
+}
+
+@Test("LoftAPIClient.isGatewayRedirectResponse detects blocked 302 CF Access redirects without HTML and ignores 502 HTML")
+func testGatewayRedirectResponseDetection() throws {
+    let base = URL(string: "https://loft.example.com")!
+    let cf302 = try #require(HTTPURLResponse(
+        url: URL(string: "https://loft.example.com/api/channels/ch1/messages")!,
+        statusCode: 302,
+        httpVersion: nil,
+        headerFields: ["Location": "https://team.cloudflareaccess.com/cdn-cgi/access/login/loft.example.com"]
+    ))
+    #expect(LoftAPIClient.isGatewayRedirectResponse(cf302, baseURL: base) == true)
+
+    let html200 = try #require(HTTPURLResponse(
+        url: base,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "text/html; charset=utf-8"]
+    ))
+    #expect(LoftAPIClient.isGatewayRedirectResponse(html200, baseURL: base) == true)
+
+    let html502 = try #require(HTTPURLResponse(
+        url: base,
+        statusCode: 502,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "text/html"]
+    ))
+    #expect(LoftAPIClient.isGatewayRedirectResponse(html502, baseURL: base) == false)
+
+    let sameOrigin302 = try #require(HTTPURLResponse(
+        url: base,
+        statusCode: 302,
+        httpVersion: nil,
+        headerFields: ["Location": "/dashboard"]
+    ))
+    #expect(LoftAPIClient.isGatewayRedirectResponse(sameOrigin302, baseURL: base) == false)
+}
+
+@Test("LoftURLBuilder.attachGatewayCookies forwards ephemeral session cookies onto wss upgrade request")
+func testAttachGatewayCookiesToWebSocketRequest() throws {
+    let config = URLSessionConfiguration.ephemeral
+    let baseURL = URL(string: "https://agents.example.com")!
+    let cookie = try #require(HTTPCookie(properties: [
+        .name: "CF_Authorization",
+        .value: "jwt-cookie-abc",
+        .domain: "agents.example.com",
+        .path: "/",
+        .secure: "TRUE"
+    ]))
+    config.httpCookieStorage?.setCookie(cookie)
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+
+    var req = URLRequest(url: URL(string: "wss://agents.example.com/ws/term?id=t1")!)
+    LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &req)
+    #expect(req.value(forHTTPHeaderField: "Cookie")?.contains("CF_Authorization=jwt-cookie-abc") == true)
+}
+
+@Test("LoftWebSocketClient parses ch-ix interaction frames and absorbs pong frames cleanly")
+func testWebSocketHandlesChannelInteractionsAndPong() async throws {
+    let api = LoftAPIClient(profileId: "p1", baseURL: URL(string: "http://127.0.0.1:8800")!, credentialStore: InMemoryCredentialStore())
+    let ws = LoftWebSocketClient(apiClient: api)
+    let stream = await ws.events()
+
+    let pongJSON = #"{"t":"pong"}"#
+    let chIxJSON = """
+    {"t":"ch-ix","channelId":"ch_1","interaction":{"id":"ix_1","convKey":"ch:ch_1:bot_1","spec":{"kind":"approval","title":"Run shell"},"createdAt":1700000000000}}
+    """
+    await ws.handleTextFrame(Data(pongJSON.utf8))
+    await ws.handleTextFrame(Data(chIxJSON.utf8))
+
+    var receivedInteraction: InteractionRecord?
+    var receivedRawPong = false
+    for await event in stream {
+        switch event {
+        case .interactionUpdated(let record):
+            receivedInteraction = record
+            await ws.disconnect()
+        case .rawFrame("pong", _):
+            receivedRawPong = true
+        default:
+            break
+        }
+    }
+    #expect(receivedRawPong == false)
+    #expect(receivedInteraction?.id == "ix_1")
+    #expect(receivedInteraction?.convKey == "ch:ch_1:bot_1")
+}
+
+@Test("LoftDatabase.migrateOutbox preserves pending outbox items across duplicate profile deletion")
+func testDatabaseMigrateOutboxPreservesPendingEntries() async throws {
+    let db = try LoftDatabase(path: ":memory:")
+    let dup = ServerProfile(id: "dup-srv", name: "Local", endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)])
+    let canonical = ServerProfile(id: "main-srv", name: "Mac", endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://mac.example.com")!)])
+    try await db.upsertServerProfile(dup)
+    try await db.upsertServerProfile(canonical)
+
+    let entry = OutboxEntry(clientMsgId: "msg_keep_1", kind: .conv, serverProfileId: dup.id, convKey: "web:c1", text: "unsent message")
+    try await db.enqueueOutbox(entry)
+    try await db.migrateOutbox(fromServerProfileId: dup.id, toServerProfileId: canonical.id)
+    try await db.deleteServerProfile(id: dup.id)
+
+    let migrated = try await db.pendingOutbox(serverProfileId: canonical.id)
+    #expect(migrated.count == 1)
+    #expect(migrated[0].clientMsgId == "msg_keep_1")
+    #expect(migrated[0].text == "unsent message")
+}

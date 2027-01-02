@@ -318,10 +318,14 @@ final class RemoteDesktopStore {
                 screens = prepScreens
             }
         } catch let err as LoftAPIError {
+            fleet.handleRuntimeNetworkError(err, for: serverProfileId)
             let shouldRetry: Bool
-            if case .serverError(let code, _) = err, code == 403 || code == 503 {
+            switch err {
+            case .unauthorized, .missingCredentials, .gatewayLoginRequired:
                 shouldRetry = false
-            } else {
+            case .serverError(let code, _) where code == 403 || code == 503:
+                shouldRetry = false
+            default:
                 shouldRetry = true
             }
             handleFailure(err.localizedDescription, allowRetry: shouldRetry)
@@ -436,6 +440,41 @@ final class RemoteDesktopStore {
             } else {
                 phase = .idle
             }
+
+        case .authRevoked(let failedToken):
+            fleet.liveRemoteSessions[liveID] = nil
+            stopStatsPolling()
+            client = nil
+            guard wantConnected else {
+                phase = .idle
+                return
+            }
+            if let api = try? fleet.sessionClient(serverProfileId), let failedToken {
+                phase = .connecting("凭据已过期，正在刷新…")
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
+                        self.backoffMs = 1000
+                        await self.performConnect()
+                    } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                        self.fleet.statuses[self.serverProfileId] = .authRequired
+                        self.handleFailure("登录已失效，请重新登录服务器", allowRetry: false)
+                    } catch {
+                        self.handleFailure("刷新凭据失败：\(error.localizedDescription)", allowRetry: true)
+                    }
+                }
+            } else {
+                fleet.statuses[serverProfileId] = .authRequired
+                handleFailure("登录已失效，请重新登录服务器", allowRetry: false)
+            }
+
+        case .gatewayAuthRequired(let url):
+            fleet.liveRemoteSessions[liveID] = nil
+            stopStatsPolling()
+            client = nil
+            fleet.statuses[serverProfileId] = .gatewayAuthRequired(url)
+            handleFailure("需要重新完成网关登录", allowRetry: false)
         }
     }
 

@@ -26,8 +26,50 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTa
         }
     }
 
+    public func clearObservedFingerprints() {
+        lock.withLock { observedUntrustedFingerprints.removeAll() }
+    }
+
     public func lastObservedFingerprint(forHost host: String) -> String? {
         lock.withLock { observedUntrustedFingerprints[host.lowercased()] }
+    }
+
+    /// Returns true ONLY when `error` represents an actual TLS/certificate trust failure,
+    /// preventing HTTP 5xx/4xx/timeout errors on valid CA-signed HTTPS servers from triggering
+    /// false "untrusted self-signed certificate" prompts.
+    public static func isTLSCertificateError(_ error: Error) -> Bool {
+        let tlsCodes: Set<URLError.Code> = [
+            .serverCertificateHasBadDate,
+            .serverCertificateUntrusted,
+            .serverCertificateHasUnknownRoot,
+            .serverCertificateNotYetValid,
+            .secureConnectionFailed,
+            .clientCertificateRejected,
+            .clientCertificateRequired
+        ]
+        var cursor: Error? = error
+        var depth = 0
+        while let current = cursor, depth < 8 {
+            depth += 1
+            if let urlErr = current as? URLError {
+                if tlsCodes.contains(urlErr.code) { return true }
+                if urlErr.code == .cancelled {
+                    // Explicit pin mismatch cancels the authentication challenge.
+                    return true
+                }
+            }
+            let nsErr = current as NSError
+            if nsErr.domain == NSURLErrorDomain {
+                let code = URLError.Code(rawValue: nsErr.code)
+                if tlsCodes.contains(code) { return true }
+            }
+            if nsErr.domain == kCFErrorDomainCFNetwork as String,
+               (-1206 ... -1200).contains(nsErr.code) {
+                return true
+            }
+            cursor = nsErr.userInfo[NSUnderlyingErrorKey] as? Error
+        }
+        return false
     }
 
     public static func leafCertificateSHA256(from serverTrust: SecTrust) -> String? {
@@ -68,7 +110,13 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTa
             return
         }
 
-        if let actual {
+        // Only record an untrusted fingerprint when the system trust evaluation actually rejects
+        // the certificate. Valid CA-signed certs (e.g. Cloudflare / Let's Encrypt) MUST NOT be
+        // recorded as untrusted, otherwise subsequent HTTP 5xx/timeout errors falsely trigger
+        // self-signed certificate prompts and pin short-lived CA leaf certificates.
+        if SecTrustEvaluateWithError(serverTrust, nil) {
+            lock.withLock { _ = observedUntrustedFingerprints.removeValue(forKey: host) }
+        } else if let actual {
             lock.withLock { observedUntrustedFingerprints[host] = actual }
         }
         completionHandler(.performDefaultHandling, nil)

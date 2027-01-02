@@ -3,6 +3,7 @@ import Foundation
 public enum LoftWSEvent: Sendable {
     case connected(epoch: String, seq: Int64, version: String?)
     case disconnected(reason: String, authRevoked: Bool, failedAccessToken: String?)
+    case gatewayAuthRequired(URL)
     case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool, pending: [InteractionRecord])
     case hubSeq(convKey: String, seq: Int64)
     case streamDelta(convKey: String, text: String)
@@ -56,6 +57,7 @@ public actor LoftWebSocketClient {
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private var pongTimeoutTask: Task<Void, Never>?
     private var helloTimeoutTask: Task<Void, Never>?
     private var nextRequestId: Int = 0
     private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
@@ -64,6 +66,7 @@ public actor LoftWebSocketClient {
     private var receivedHello = false
     private var stopped = false
     private var activeAccessToken: String?
+    private var activeBaseURL: URL?
     private var deliveredSeq: [String: Int64] = [:]
     public private(set) var currentEpoch: String?
 
@@ -103,6 +106,7 @@ public actor LoftWebSocketClient {
         let token = try await apiClient.validAccessToken()
         let headers = await apiClient.currentGatewayHeaders()
         self.activeAccessToken = token
+        self.activeBaseURL = baseURL
 
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw LoftWSError.notConnected
@@ -119,12 +123,7 @@ public actor LoftWebSocketClient {
             request.setValue(v, forHTTPHeaderField: k)
         }
         // Forward per-server gateway cookies (e.g. Cloudflare Access `CF_Authorization`) explicitly on wss:// upgrade.
-        if let cookies = session.configuration.httpCookieStorage?.cookies(for: baseURL), !cookies.isEmpty {
-            let cookieHeaders = HTTPCookie.requestHeaderFields(with: cookies)
-            for (k, v) in cookieHeaders where request.value(forHTTPHeaderField: k) == nil {
-                request.setValue(v, forHTTPHeaderField: k)
-            }
-        }
+        LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &request)
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
@@ -256,6 +255,8 @@ public actor LoftWebSocketClient {
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
         helloTimeoutTask?.cancel()
         helloTimeoutTask = nil
         receivedHello = false
@@ -293,16 +294,49 @@ public actor LoftWebSocketClient {
         }
     }
 
-    private func sendPing(on task: URLSessionWebSocketTask) async {
+    /// Immediately probes the current socket for liveness (e.g. after macOS wake from sleep).
+    public func probeLivenessNow(timeoutSeconds: Double = 6) async {
+        guard let task = socketTask else { return }
+        await sendPing(on: task, pongTimeoutSeconds: timeoutSeconds)
+    }
+
+    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) async {
         guard socketTask === task else { return }
-        await sendRaw(["t": "ping"])
+        // Fire app-level ping without blocking the actor on a stalled send buffer.
+        Task { [weak self] in
+            await self?.sendRaw(["t": "ping"])
+        }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(pongTimeoutSeconds))
+            guard let self, !Task.isCancelled else { return }
+            await self.handlePongTimeout(for: task)
+        }
         task.sendPing { [weak self] error in
-            if let error {
-                Task {
-                    await self?.handleDisconnect(for: task, reason: error.localizedDescription, authRevoked: false)
-                }
+            Task {
+                await self?.handlePingResult(for: task, error: error)
             }
         }
+    }
+
+    private func handlePingResult(for task: URLSessionWebSocketTask, error: Error?) {
+        guard socketTask === task else { return }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
+        if let error {
+            handleDisconnect(for: task, reason: error.localizedDescription, authRevoked: false)
+        }
+    }
+
+    private func handlePongTimeout(for task: URLSessionWebSocketTask) {
+        guard socketTask === task else { return }
+        handleDisconnect(for: task, reason: "WebSocket 心跳超时", authRevoked: false)
+    }
+
+    private func markInboundLiveness(for task: URLSessionWebSocketTask) {
+        guard socketTask === task else { return }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
@@ -312,6 +346,7 @@ public actor LoftWebSocketClient {
                 do {
                     let message = try await task.receive()
                     guard let self else { return }
+                    await self.markInboundLiveness(for: task)
                     switch message {
                     case .string(let text):
                         if let data = text.data(using: .utf8) {
@@ -325,14 +360,29 @@ public actor LoftWebSocketClient {
                 } catch {
                     guard let self else { return }
                     let closeCode = task.closeCode.rawValue
+                    let httpResp = task.response as? HTTPURLResponse
+                    let httpStatus = httpResp?.statusCode
+                    if let httpResp, let baseURL = await self.activeBaseURL,
+                       LoftAPIClient.isGatewayRedirectResponse(httpResp, baseURL: baseURL) {
+                        await self.handleGatewayAuthRequired(for: task, url: baseURL)
+                        return
+                    }
                     await self.handleDisconnect(
                         for: task,
                         reason: error.localizedDescription,
-                        authRevoked: closeCode == 4401
+                        authRevoked: closeCode == 4401 || httpStatus == 401
                     )
                     return
                 }
             }
+        }
+    }
+
+    private func handleGatewayAuthRequired(for task: URLSessionWebSocketTask, url: URL) {
+        guard socketTask === task else { return }
+        tearDownSocketOnly()
+        if !stopped {
+            emit(.gatewayAuthRequired(url))
         }
     }
 
@@ -415,11 +465,15 @@ public actor LoftWebSocketClient {
                 continuation?.yield(.conversationUpdated(frame.info))
             }
 
-        case "ix":
+        case "pong":
+            pongTimeoutTask?.cancel()
+            pongTimeoutTask = nil
+
+        case "ix", "ch-ix":
             if let ixRaw = object["interaction"],
                let ixData = try? JSONSerialization.data(withJSONObject: ixRaw),
                let record = try? decoder.decode(InteractionRecord.self, from: ixData) {
-                continuation?.yield(.interactionUpdated(record))
+                emit(.interactionUpdated(record))
             }
 
         case "ch-msg":

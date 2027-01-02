@@ -458,9 +458,14 @@ final class MenuBarStatusController: NSObject {
     @objc private func menuRefreshAll() {
         guard let fleet else { return }
         Task {
-            for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
-                await fleet.refreshQuota(for: profile.id, force: true)
-                await fleet.refreshMetrics(for: profile.id)
+            let connectedIds = fleet.profiles.map(\.id).filter { fleet.statuses[$0]?.isConnected == true }
+            await withTaskGroup(of: Void.self) { group in
+                for id in connectedIds {
+                    group.addTask {
+                        await fleet.refreshQuota(for: id, force: true)
+                        await fleet.refreshMetrics(for: id)
+                    }
+                }
             }
         }
     }
@@ -569,10 +574,15 @@ final class MenuBarStatusController: NSObject {
 
         if let fleet {
             Task {
-                for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
-                    await fleet.refreshMetrics(for: profile.id)
-                    if fleet.quotasByServer[profile.id] == nil {
-                        await fleet.refreshQuota(for: profile.id)
+                let connectedIds = fleet.profiles.map(\.id).filter { fleet.statuses[$0]?.isConnected == true }
+                await withTaskGroup(of: Void.self) { group in
+                    for id in connectedIds {
+                        group.addTask {
+                            await fleet.refreshMetrics(for: id)
+                            if await MainActor.run(body: { fleet.quotasByServer[id] == nil }) {
+                                await fleet.refreshQuota(for: id)
+                            }
+                        }
                     }
                 }
             }

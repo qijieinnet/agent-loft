@@ -215,10 +215,13 @@ private struct GatewayWebViewRepresentable: NSViewRepresentable {
                 return
             }
             let host = challenge.protectionSpace.host.lowercased()
-            if let pinned = trustedCertPins[host],
-               let actual = TOFUTrustDelegate.leafCertificateSHA256(from: serverTrust),
-               actual == pinned {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            if let pinned = trustedCertPins[host] {
+                if let actual = TOFUTrustDelegate.leafCertificateSHA256(from: serverTrust),
+                   actual == pinned {
+                    completionHandler(.useCredential, URLCredential(trust: serverTrust))
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
                 return
             }
             completionHandler(.performDefaultHandling, nil)

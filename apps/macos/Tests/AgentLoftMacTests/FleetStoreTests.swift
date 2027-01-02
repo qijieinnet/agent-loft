@@ -769,3 +769,110 @@ func channelStreamingMergeProtectsLiveContent() {
     #expect(regressed.status == "completed")
     #expect(regressed.text == "最终完整答复")
 }
+
+@MainActor
+@Test("Merged local+WAN profile preserves WAN URL and Cloudflare Access gateway origins during editing")
+func mergedLocalAndWANProfileEditingPreservesGatewayAuth() {
+    // After mergeDuplicateProfilesByServerId sorts by effectivePriority, .local (0) precedes .wan (30).
+    let localEp = ServerEndpoint(id: "loc", kind: .local, url: URL(string: "http://127.0.0.1:8800")!)
+    let wanEp = ServerEndpoint(id: "wan", kind: .wan, url: URL(string: "https://agents-m.example.com")!)
+    let mergedProfile = ServerProfile(
+        id: "mac-merged",
+        serverId: "srv_mac",
+        name: "Mac",
+        endpoints: [localEp, wanEp],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cf-mac", allowedOrigins: ["https://agents-m.example.com"])
+    )
+
+    let fields = ServerEndpointEditor.initialFormFields(for: mergedProfile)
+    #expect(fields.primaryURLText == "https://agents-m.example.com")
+    #expect(fields.lanURLText.isEmpty)
+
+    let rebuilt = ServerEndpointEditor.buildEndpoints(
+        primaryURLText: fields.primaryURLText,
+        lanURLText: fields.lanURLText,
+        existing: mergedProfile
+    )
+    #expect(rebuilt == [localEp, wanEp])
+    #expect(ServerEndpointEditor.allowedGatewayOrigins(primaryURLText: fields.primaryURLText) == ["https://agents-m.example.com"])
+}
+
+@MainActor
+@Test("mergeDuplicateProfilesByServerId migrates CF secret, injects cookies into live session, preserves outbox, and cleans duplicate Keychain")
+func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
+    let creds = InMemoryCredentialStore()
+    let db = try LoftDatabase(path: ":memory:")
+    let store = FleetStore(credentialStore: creds, database: db)
+
+    let localP = ServerProfile(
+        id: "dup-local",
+        serverId: "srv_shared_2",
+        name: "本机",
+        endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)]
+    )
+    let wanP = ServerProfile(
+        id: "canon-wan",
+        serverId: "srv_shared_2",
+        name: "Mac",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://mac.example.com")!)]
+    )
+    store.profiles = [localP, wanP]
+    try await db.upsertServerProfile(localP)
+    try await db.upsertServerProfile(wanP)
+
+    // Pre-instantiate canonical URLSession BEFORE merge to verify cookies are injected into existing storage!
+    let existingSession = store.sessionFor(profile: wanP)
+    defer { existingSession.invalidateAndCancel() }
+
+    let cfCookie = try #require(HTTPCookie(properties: [
+        .name: "CF_Authorization",
+        .value: "migrated-cookie-val",
+        .domain: "mac.example.com",
+        .path: "/",
+        .secure: "TRUE",
+        .expires: Date().addingTimeInterval(3600)
+    ]))
+    store.persistGatewayCookies([cfCookie], forProfileId: localP.id)
+
+    let pendingMsg = OutboxEntry(clientMsgId: "msg_merge_outbox", kind: .conv, serverProfileId: localP.id, convKey: "web:c1", text: "queued offline")
+    try await db.enqueueOutbox(pendingMsg)
+
+    let merged = await store.mergeDuplicateProfilesByServerId()
+    #expect(merged == true)
+    #expect(store.profiles.count == 1)
+    #expect(store.profiles[0].id == wanP.id)
+
+    // Migrated cookie is both persisted under canonical AND live in the already-created URLSession!
+    let liveCookies = existingSession.configuration.httpCookieStorage?.cookies(for: URL(string: "https://mac.example.com/api/me")!) ?? []
+    #expect(liveCookies.contains(where: { $0.name == "CF_Authorization" && $0.value == "migrated-cookie-val" }))
+    // Duplicate Keychain entries cleaned up
+    #expect((try? creds.loadSecret(account: "gateway-cookies:\(localP.id)")) == nil)
+    // Outbox entry migrated safely to canonical server
+    let outbox = try await db.pendingOutbox(serverProfileId: wanP.id)
+    #expect(outbox.contains(where: { $0.clientMsgId == "msg_merge_outbox" }))
+}
+
+@MainActor
+@Test("Multi-server TLS trust prompt queue preserves all servers and local monitoring works offline")
+func multiServerTLSPromptQueueAndOfflineLocalMonitoring() throws {
+    let store = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
+    let p1 = PendingTLSTrustPrompt(serverProfileId: "srv1", serverName: "NAS 1", host: "nas1.local", fingerprint: "aaaa")
+    let p2 = PendingTLSTrustPrompt(serverProfileId: "srv2", serverName: "NAS 2", host: "nas2.local", fingerprint: "bbbb")
+
+    store.enqueueTLSTrustPrompt(p1)
+    store.enqueueTLSTrustPrompt(p2)
+    #expect(store.pendingTLSTrustPrompt == p1)
+    store.dismissCurrentTLSTrustPrompt()
+    #expect(store.pendingTLSTrustPrompt == p2)
+    store.dismissCurrentTLSTrustPrompt()
+    #expect(store.pendingTLSTrustPrompt == nil)
+
+    // Offline local server remains monitorable while WAN server pauses monitoring
+    store.networkSnapshot = NetworkSnapshot(isSatisfied: false, interfaceKind: .none, generation: 2)
+    store.statuses["local-srv"] = .connected(.local, latencyMs: 1)
+    store.statuses["wan-srv"] = .connected(.wan, latencyMs: 40)
+    store.currentUserByServer["local-srv"] = PublicUser(id: "u1", name: "admin", role: "admin")
+    store.currentUserByServer["wan-srv"] = PublicUser(id: "u1", name: "admin", role: "admin")
+    #expect(store.canMonitor("local-srv") == true)
+    #expect(store.canMonitor("wan-srv") == false)
+}

@@ -10,6 +10,8 @@ public enum DesktopStreamEvent: Sendable {
     case resized(width: Int, height: Int)
     case clipboard(String)
     case disconnected(String)
+    case authRevoked(failedAccessToken: String?)
+    case gatewayAuthRequired(URL)
 }
 
 /// Pure Swift RFB 3.8 WebSocket client for `/ws/desktop` (zero WebView / zero noVNC JS).
@@ -24,6 +26,10 @@ public actor LoftDesktopClient {
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var rfbTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var pongTimeoutTask: Task<Void, Never>?
+    private var activeAccessToken: String?
+    private var activeBaseURL: URL?
     private var continuation: AsyncStream<DesktopStreamEvent>.Continuation?
     private var buffer = Data()
     private var bufferCursor = 0
@@ -60,6 +66,8 @@ public actor LoftDesktopClient {
         let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
         let headers = await apiClient.currentGatewayHeaders()
+        self.activeAccessToken = token
+        self.activeBaseURL = baseURL
 
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw LoftWSError.notConnected
@@ -79,6 +87,7 @@ public actor LoftDesktopClient {
         var request = URLRequest(url: wsURL, timeoutInterval: 20)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+        LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &request)
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
@@ -88,8 +97,40 @@ public actor LoftDesktopClient {
             await self?.pumpSocket(task: task)
         }
 
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !Task.isCancelled else { return }
+                await self.sendPing(on: task)
+            }
+        }
+
         rfbTask = Task { [weak self] in
             await self?.runRFBLoop(task: task, preferH264: preferH264)
+        }
+    }
+
+    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 12) {
+        guard socketTask === task else { return }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(pongTimeoutSeconds))
+            guard let self, !Task.isCancelled else { return }
+            await self.handleDisconnect(for: task, reason: "远程桌面心跳超时")
+        }
+        task.sendPing { [weak self] error in
+            Task {
+                await self?.handlePingResult(for: task, error: error)
+            }
+        }
+    }
+
+    private func handlePingResult(for task: URLSessionWebSocketTask, error: Error?) {
+        guard socketTask === task else { return }
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
+        if let error {
+            handleDisconnect(for: task, reason: error.localizedDescription)
         }
     }
 
@@ -177,6 +218,8 @@ public actor LoftDesktopClient {
         while !Task.isCancelled && socketTask === task {
             do {
                 let msg = try await task.receive()
+                pongTimeoutTask?.cancel()
+                pongTimeoutTask = nil
                 switch msg {
                 case .data(let data):
                     appendBuffer(data)
@@ -186,6 +229,17 @@ public actor LoftDesktopClient {
                     break
                 }
             } catch {
+                let closeCode = task.closeCode.rawValue
+                let httpResp = task.response as? HTTPURLResponse
+                if let httpResp, let baseURL = activeBaseURL,
+                   LoftAPIClient.isGatewayRedirectResponse(httpResp, baseURL: baseURL) {
+                    handleGatewayAuthRequired(for: task, url: baseURL)
+                    return
+                }
+                if closeCode == 4401 || httpResp?.statusCode == 401 {
+                    handleAuthRevoked(for: task)
+                    return
+                }
                 let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
                 handleDisconnect(for: task, reason: (reason?.isEmpty == false ? reason! : error.localizedDescription))
                 return
@@ -455,11 +509,34 @@ public actor LoftDesktopClient {
         receiveTask = nil
         rfbTask?.cancel()
         rfbTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        pongTimeoutTask?.cancel()
+        pongTimeoutTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
         let pending = waiters
         waiters.removeAll()
         for w in pending { w.resume(throwing: LoftWSError.notConnected) }
+    }
+
+    private func handleAuthRevoked(for task: URLSessionWebSocketTask) {
+        guard socketTask === task else { return }
+        let usedToken = activeAccessToken
+        closed = true
+        tearDownSocketOnly()
+        continuation?.yield(.authRevoked(failedAccessToken: usedToken))
+        continuation?.finish()
+        continuation = nil
+    }
+
+    private func handleGatewayAuthRequired(for task: URLSessionWebSocketTask, url: URL) {
+        guard socketTask === task else { return }
+        closed = true
+        tearDownSocketOnly()
+        continuation?.yield(.gatewayAuthRequired(url))
+        continuation?.finish()
+        continuation = nil
     }
 
     private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String) {

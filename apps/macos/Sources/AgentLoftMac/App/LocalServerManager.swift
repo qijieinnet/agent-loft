@@ -476,7 +476,11 @@ enum LocalServerManager {
     }
 
     private static func probeLocal(url: URL) async -> (running: Bool, needsSetup: Bool) {
-        var req = URLRequest(url: url.appendingPathComponent("api/me"), timeoutInterval: 2.5)
+        var req = URLRequest(
+            url: url.appendingPathComponent("api/me"),
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: 2.5
+        )
         req.httpMethod = "GET"
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)

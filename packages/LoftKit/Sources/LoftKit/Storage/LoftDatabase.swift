@@ -637,6 +637,16 @@ public actor LoftDatabase {
         try stepDone(stmt)
     }
 
+    /// Reassigns pending outbox entries when merging a duplicate server profile into its canonical profile.
+    public func migrateOutbox(fromServerProfileId oldId: String, toServerProfileId newId: String) throws {
+        guard oldId != newId else { return }
+        let stmt = try prepare("UPDATE outbox SET server_profile_id = ? WHERE server_profile_id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, newId)
+        bindText(stmt, 2, oldId)
+        try stepDone(stmt)
+    }
+
     // MARK: - SQLite Helpers
 
     private func execute(_ sql: String) throws {

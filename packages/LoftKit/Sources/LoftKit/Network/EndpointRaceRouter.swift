@@ -72,8 +72,7 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw EndpointProbeError.invalidResponse(-1)
         }
-        if let contentType = http.value(forHTTPHeaderField: "Content-Type"),
-           contentType.lowercased().contains("text/html") {
+        if LoftAPIClient.isGatewayRedirectResponse(http, baseURL: endpoint.url) {
             // Always return the server's own origin URL, NEVER the already-consumed Cloudflare Access
             // redirect URL (`cloudflareaccess.com/cdn-cgi/access/login/...`), which fails with "Invalid login session".
             throw EndpointProbeError.gatewayLoginRequired(endpoint.url)
@@ -112,8 +111,7 @@ public final class URLEndpointProber: EndpointProber, Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw EndpointProbeError.invalidResponse(-1)
         }
-        if let contentType = http.value(forHTTPHeaderField: "Content-Type"),
-           contentType.lowercased().contains("text/html") {
+        if LoftAPIClient.isGatewayRedirectResponse(http, baseURL: endpoint.url) {
             throw EndpointProbeError.gatewayLoginRequired(endpoint.url)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -142,10 +140,16 @@ public final class URLEndpointProber: EndpointProber, Sendable {
 public struct EndpointRaceRouter: Sendable {
     private let prober: EndpointProber
     private let timeout: TimeInterval
+    private let higherPriorityGracePeriod: TimeInterval
 
-    public init(prober: EndpointProber = URLEndpointProber(), timeout: TimeInterval = 4.0) {
+    public init(
+        prober: EndpointProber = URLEndpointProber(),
+        timeout: TimeInterval = 4.0,
+        higherPriorityGracePeriod: TimeInterval = 0.45
+    ) {
         self.prober = prober
         self.timeout = timeout
+        self.higherPriorityGracePeriod = higherPriorityGracePeriod
     }
 
     public func resolve(
@@ -158,23 +162,29 @@ public struct EndpointRaceRouter: Sendable {
         }
 
         enum Outcome: Sendable {
-            case success(ResolvedEndpoint)
-            case failure(String)
-            case gatewayAuth(URL)
+            case success(ResolvedEndpoint, priority: Int)
+            case failure(String, priority: Int)
+            case gatewayAuth(URL, priority: Int)
+            case graceExpired
         }
 
         let expectedServerId = profile.serverId
         let expectedFingerprint = profile.trustedFingerprint
         let allowInsecureHTTP = profile.allowInsecureRemoteHTTP
         let gateway = profile.runtimeScopedGateway()
-        let bestPossiblePriority = profile.endpoints.map(\.effectivePriority).min() ?? 0
-        let bestPriorityCount = profile.endpoints.filter { $0.effectivePriority == bestPossiblePriority }.count
+        let grace = higherPriorityGracePeriod
 
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
+            var inFlightPriorities: [Int] = []
             for endpoint in profile.endpoints {
+                let epPriority = endpoint.effectivePriority
+                inFlightPriorities.append(epPriority)
                 group.addTask {
                     if !endpoint.isLoopback && !endpoint.isHTTPS && !allowInsecureHTTP {
-                        return .failure(EndpointProbeError.insecureRemoteEndpointBlocked(endpoint.url.absoluteString).localizedDescription)
+                        return .failure(
+                            EndpointProbeError.insecureRemoteEndpointBlocked(endpoint.url.absoluteString).localizedDescription,
+                            priority: epPriority
+                        )
                     }
 
                     let scopedHeaders = headersForEndpoint?(endpoint)
@@ -187,39 +197,97 @@ public struct EndpointRaceRouter: Sendable {
                             timeout: timeout
                         )
                         if let expectedServerId, !expectedServerId.isEmpty, identity.serverId != expectedServerId {
-                            return .failure("\(endpoint.kind.displayLabel): \(EndpointProbeError.serverIdentityMismatch(expected: expectedServerId, actual: identity.serverId).localizedDescription)")
+                            return .failure(
+                                "\(endpoint.kind.displayLabel): \(EndpointProbeError.serverIdentityMismatch(expected: expectedServerId, actual: identity.serverId).localizedDescription)",
+                                priority: epPriority
+                            )
                         }
                         if let expectedFingerprint, !expectedFingerprint.isEmpty,
                            expectedFingerprint != "legacy-unverified",
                            identity.fingerprint != expectedFingerprint {
-                            return .failure("\(endpoint.kind.displayLabel): \(EndpointProbeError.fingerprintMismatch(expected: expectedFingerprint, actual: identity.fingerprint).localizedDescription)")
+                            return .failure(
+                                "\(endpoint.kind.displayLabel): \(EndpointProbeError.fingerprintMismatch(expected: expectedFingerprint, actual: identity.fingerprint).localizedDescription)",
+                                priority: epPriority
+                            )
                         }
-                        return .success(ResolvedEndpoint(endpoint: endpoint, identity: identity, latencyMs: latencyMs))
+                        return .success(ResolvedEndpoint(endpoint: endpoint, identity: identity, latencyMs: latencyMs), priority: epPriority)
                     } catch EndpointProbeError.gatewayLoginRequired(let url) {
-                        return .gatewayAuth(url)
+                        return .gatewayAuth(url, priority: epPriority)
                     } catch {
-                        return .failure("\(endpoint.kind.displayLabel)(\(endpoint.url.host() ?? endpoint.url.absoluteString)): \(error.localizedDescription)")
+                        return .failure(
+                            "\(endpoint.kind.displayLabel)(\(endpoint.url.host() ?? endpoint.url.absoluteString)): \(error.localizedDescription)",
+                            priority: epPriority
+                        )
                     }
                 }
             }
 
+            func removeInFlight(priority: Int) {
+                if let idx = inFlightPriorities.firstIndex(of: priority) {
+                    inFlightPriorities.remove(at: idx)
+                }
+            }
+
             var collected: [Outcome] = []
+            var bestSuccess: ResolvedEndpoint? = nil
+            var graceScheduled = false
+
             for await outcome in group {
-                collected.append(outcome)
-                // Short-circuit immediately when the sole highest-priority endpoint (e.g. local 127.0.0.1) succeeds,
-                // so a slow or unreachable WAN endpoint never blocks local loopback connections.
-                if bestPriorityCount == 1,
-                   case .success(let resolved) = outcome,
-                   resolved.endpoint.effectivePriority == bestPossiblePriority {
+                switch outcome {
+                case .graceExpired:
+                    if bestSuccess != nil {
+                        group.cancelAll()
+                        return collected
+                    }
+                    continue
+                case .success(let resolved, let priority):
+                    removeInFlight(priority: priority)
+                    collected.append(outcome)
+                    if let current = bestSuccess {
+                        if resolved.endpoint.effectivePriority < current.endpoint.effectivePriority ||
+                            (resolved.endpoint.effectivePriority == current.endpoint.effectivePriority && resolved.latencyMs < current.latencyMs) {
+                            bestSuccess = resolved
+                        }
+                    } else {
+                        bestSuccess = resolved
+                    }
+                case .failure(_, let priority), .gatewayAuth(_, let priority):
+                    removeInFlight(priority: priority)
+                    collected.append(outcome)
+                }
+
+                if inFlightPriorities.isEmpty {
                     group.cancelAll()
                     break
+                }
+
+                if let best = bestSuccess {
+                    // Short-circuit immediately when no remaining in-flight endpoint can beat or tie the best winner
+                    // (e.g., local loopback succeeded, or higher-priority local/LAN already failed and WAN succeeded).
+                    if inFlightPriorities.allSatisfy({ $0 > best.endpoint.effectivePriority }) {
+                        group.cancelAll()
+                        break
+                    }
+                    // Otherwise a higher/equal-priority endpoint (e.g. LAN when away from home) is still hanging:
+                    // wait only a short grace period so healthy LAN still wins without stalling 4s on dead IPs.
+                    if !graceScheduled {
+                        graceScheduled = true
+                        if grace <= 0 {
+                            group.cancelAll()
+                            break
+                        }
+                        group.addTask {
+                            try? await Task.sleep(for: .seconds(grace))
+                            return .graceExpired
+                        }
+                    }
                 }
             }
             return collected
         }
 
         let successes = outcomes.compactMap { outcome -> ResolvedEndpoint? in
-            if case .success(let resolved) = outcome { return resolved }
+            if case .success(let resolved, _) = outcome { return resolved }
             return nil
         }
 
@@ -233,13 +301,13 @@ public struct EndpointRaceRouter: Sendable {
         }
 
         for outcome in outcomes {
-            if case .gatewayAuth(let url) = outcome {
+            if case .gatewayAuth(let url, _) = outcome {
                 throw EndpointProbeError.gatewayLoginRequired(url)
             }
         }
 
         let failures = outcomes.compactMap { outcome -> String? in
-            if case .failure(let message) = outcome { return message }
+            if case .failure(let message, _) = outcome { return message }
             return nil
         }
         throw EndpointProbeError.allEndpointsFailed(failures)

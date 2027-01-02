@@ -59,6 +59,18 @@ public enum LoftURLBuilder {
         }
         return components.url
     }
+
+    /// Forwards per-server gateway cookies (e.g. Cloudflare Access `CF_Authorization`) explicitly
+    /// onto `URLRequest` headers — essential for `wss://` upgrade requests on ephemeral `URLSession`s.
+    public static func attachGatewayCookies(from session: URLSession, for baseURL: URL, to request: inout URLRequest) {
+        guard let cookies = session.configuration.httpCookieStorage?.cookies(for: baseURL), !cookies.isEmpty else {
+            return
+        }
+        let cookieHeaders = HTTPCookie.requestHeaderFields(with: cookies)
+        for (k, v) in cookieHeaders where request.value(forHTTPHeaderField: k) == nil {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+    }
 }
 
 /// Native OS HTTP client (URLSession-backed, respects macOS system proxies, PAC, VPN, and Keychain).
@@ -558,8 +570,39 @@ public actor LoftAPIClient {
         return try await sendJSON(segments: ["api", "quota"], query: query, method: "GET", authenticated: true)
     }
 
+    /// Detects whether an HTTP response was intercepted by a reverse-proxy/SSO gateway
+    /// (HTML login page on non-5xx, or a blocked cross-origin 3xx redirect such as Cloudflare Access
+    /// intercepting a POST/PUT request where `TOFUTrustDelegate` refused to follow the redirect).
+    public static func isGatewayRedirectResponse(_ http: HTTPURLResponse, baseURL: URL) -> Bool {
+        if let ct = http.value(forHTTPHeaderField: "Content-Type"),
+           ct.lowercased().contains("text/html"),
+           !(500...599).contains(http.statusCode) {
+            return true
+        }
+        if (300..<400).contains(http.statusCode),
+           let location = http.value(forHTTPHeaderField: "Location"),
+           !location.isEmpty,
+           let locURL = URL(string: location, relativeTo: baseURL)?.absoluteURL {
+            if ServerEndpoint.originString(for: locURL) != ServerEndpoint.originString(for: baseURL) {
+                return true
+            }
+            if locURL.path.lowercased().contains("/cdn-cgi/access/") {
+                return true
+            }
+        }
+        return false
+    }
+
     public func downloadFileData(path filePath: String) async throws -> Data {
         try await downloadData(segments: ["api", "file"], query: [URLQueryItem(name: "path", value: filePath)])
+    }
+
+    public func downloadWorkspaceFile(convKey: String, path filePath: String) async throws -> Data {
+        try await downloadData(
+            segments: ["api", "conversations", convKey, "workspace-file"],
+            query: [URLQueryItem(name: "path", value: filePath)],
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
     }
 
     public func downloadReplyFile(convKey: String, path: String) async throws -> Data {
@@ -573,19 +616,40 @@ public actor LoftAPIClient {
 
     func downloadData(segments: [String], query: [URLQueryItem],
                       cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad) async throws -> Data {
-        let token = try await validAccessToken()
         guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
         }
-        var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: 30)
-        request.httpMethod = "GET"
-        for (k, v) in gatewayHeaders { request.setValue(v, forHTTPHeaderField: k) }
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        func fetch(token: String) async throws -> (Data, HTTPURLResponse) {
+            var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: 30)
+            request.httpMethod = "GET"
+            for (k, v) in gatewayHeaders { request.setValue(v, forHTTPHeaderField: k) }
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw LoftAPIError.invalidResponse
+            }
+            return (data, http)
+        }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw LoftAPIError.serverError(statusCode: code, message: "附件加载失败")
+        let token = try await validAccessToken()
+        var (data, http) = try await fetch(token: token)
+        if http.statusCode == 401 {
+            let refreshed = try await refreshCredentials(failedAccessToken: token)
+            (data, http) = try await fetch(token: refreshed.accessToken)
+        }
+        if Self.isGatewayRedirectResponse(http, baseURL: baseURL) {
+            throw LoftAPIError.gatewayLoginRequired(baseURL)
+        }
+        if let ct = http.value(forHTTPHeaderField: "Content-Type"),
+           ct.lowercased().contains("text/html"),
+           (500...599).contains(http.statusCode) {
+            throw LoftAPIError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+        }
+        if http.statusCode == 401 {
+            throw LoftAPIError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw LoftAPIError.serverError(statusCode: http.statusCode, message: "附件加载失败")
         }
         return data
     }
@@ -1067,6 +1131,12 @@ public actor LoftAPIClient {
                         let refreshed = try await self.refreshCredentials(failedAccessToken: token)
                         (bytes, http) = try await openStream(token: refreshed.accessToken)
                     }
+                    if Self.isGatewayRedirectResponse(http, baseURL: self.baseURL) {
+                        throw LoftAPIError.gatewayLoginRequired(self.baseURL)
+                    }
+                    if http.statusCode == 401 {
+                        throw LoftAPIError.unauthorized
+                    }
                     guard (200..<300).contains(http.statusCode) else {
                         var errBytes = Data()
                         for try await b in bytes { errBytes.append(b) }
@@ -1358,7 +1428,7 @@ public actor LoftAPIClient {
 
     /// Single-flight refresh guarded against stale-token double rotation:
     /// if another concurrent request already rotated `failedAccessToken` to a newer token, reuses the stored token.
-    private func refreshCredentials(failedAccessToken: String) async throws -> DeviceCredentials {
+    func refreshCredentials(failedAccessToken: String) async throws -> DeviceCredentials {
         if let existing = refreshTask {
             return try await existing.value
         }
@@ -1496,12 +1566,13 @@ public actor LoftAPIClient {
         guard let http = response as? HTTPURLResponse else {
             throw LoftAPIError.invalidResponse
         }
-        if let ct = http.value(forHTTPHeaderField: "Content-Type"),
-           ct.lowercased().contains("text/html") {
-            if (500...599).contains(http.statusCode) {
-                throw LoftAPIError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
-            }
+        if Self.isGatewayRedirectResponse(http, baseURL: baseURL) {
             throw LoftAPIError.gatewayLoginRequired(baseURL)
+        }
+        if let ct = http.value(forHTTPHeaderField: "Content-Type"),
+           ct.lowercased().contains("text/html"),
+           (500...599).contains(http.statusCode) {
+            throw LoftAPIError.serverError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
         }
         if http.statusCode == 401 {
             throw LoftAPIError.unauthorized

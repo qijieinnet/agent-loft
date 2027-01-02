@@ -16,11 +16,13 @@ enum ServerEndpointEditor {
     }
 
     /// Populates form fields without converting LAN-only or Overlay-only profiles into WAN primary endpoints.
+    /// Prefers `.wan` over `.local` when a merged profile contains both, so editing never hides WAN or wipes gateway origins.
     static func initialFormFields(for existing: ServerProfile?) -> (primaryURLText: String, lanURLText: String) {
         guard let existing else {
             return ("http://127.0.0.1:8800", "")
         }
-        let primary = existing.endpoints.first(where: { $0.kind == .wan || $0.kind == .local })?.url.absoluteString ?? ""
+        let primary = (existing.endpoints.first(where: { $0.kind == .wan })
+            ?? existing.endpoints.first(where: { $0.kind == .local }))?.url.absoluteString ?? ""
         let lan = existing.endpoints.first(where: { $0.kind == .lan })?.url.absoluteString ?? ""
         return (primary, lan)
     }
@@ -32,7 +34,8 @@ enum ServerEndpointEditor {
 
         if let existing {
             var updated = existing.endpoints
-            let primaryIndex = updated.firstIndex(where: { $0.kind == .wan || $0.kind == .local })
+            let primaryIndex = updated.firstIndex(where: { $0.kind == .wan })
+                ?? updated.firstIndex(where: { $0.kind == .local })
             if let primaryURL {
                 let kind: EndpointKind = isLoopback(primaryURL) ? .local : .wan
                 if let idx = primaryIndex {
@@ -345,10 +348,18 @@ struct AddServerSheet: View {
         }
         let probeSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { probeSession.invalidateAndCancel() }
+        let effectiveCFSecret: String?
+        if !cfClientSecret.isEmpty {
+            effectiveCFSecret = cfClientSecret
+        } else if let existing = editingProfile {
+            effectiveCFSecret = fleet.loadBoundCFSecret(for: existing)
+        } else {
+            effectiveCFSecret = nil
+        }
         do {
             let resolved = try await EndpointRaceRouter(prober: URLEndpointProber(session: probeSession)).resolve(
                 profile: tempProfile,
-                cfAccessClientSecret: cfClientSecret.isEmpty ? nil : cfClientSecret
+                cfAccessClientSecret: effectiveCFSecret
             )
             pendingCertPin = nil
             gatewayLoginURL = nil
@@ -363,12 +374,14 @@ struct AddServerSheet: View {
             gatewayLoginURL = gwURL
             errorMessage = nil
         } catch {
-            for ep in endpoints where ep.isHTTPS {
-                if let host = ep.url.host(),
-                   let fp = delegate.lastObservedFingerprint(forHost: host),
-                   trustedCertPins[host.lowercased()] != fp.lowercased() {
-                    pendingCertPin = (host: host, fingerprint: fp)
-                    break
+            if !(error is LoftAPIError) {
+                for ep in endpoints where ep.isHTTPS {
+                    if let host = ep.url.host(),
+                       let fp = delegate.lastObservedFingerprint(forHost: host),
+                       trustedCertPins[host.lowercased()] != fp.lowercased() {
+                        pendingCertPin = (host: host, fingerprint: fp)
+                        break
+                    }
                 }
             }
             errorMessage = error.localizedDescription

@@ -136,11 +136,11 @@ struct MainShellView: View {
             "确认信任自签名 TLS 证书",
             isPresented: Binding(
                 get: { fleet.pendingTLSTrustPrompt != nil },
-                set: { if !$0 { fleet.pendingTLSTrustPrompt = nil } }
+                set: { if !$0 { fleet.dismissCurrentTLSTrustPrompt() } }
             ),
             presenting: fleet.pendingTLSTrustPrompt
         ) { prompt in
-            Button("取消", role: .cancel) { fleet.pendingTLSTrustPrompt = nil }
+            Button("取消", role: .cancel) { fleet.dismissCurrentTLSTrustPrompt() }
             Button("信任此指纹并重连") {
                 Task { await fleet.trustObservedTLSCertificate(prompt) }
             }

@@ -344,13 +344,39 @@ final class TerminalWorkbenchStore {
                     return
 
                 case .disconnected(let reason, let closeCode):
+                    let failedToken = await client.lastAccessToken()
                     tab.client = nil
                     self.updateLiveIndicator()
                     if closeCode == 4000 {
                         tab.state = .exited(code: nil, reason: reason)
                         return
                     }
-                    if closeCode == 4401 || closeCode == 4403 {
+                    if closeCode == 4401 {
+                        if let api = try? self.fleet.sessionClient(self.serverProfileId), let failedToken {
+                            do {
+                                _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
+                                tab.backoffMs = 500
+                                tab.state = .reconnecting("凭据已刷新，正在重连…")
+                                self.scheduleReconnect(tab: tab)
+                                return
+                            } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                                self.fleet.statuses[self.serverProfileId] = .authRequired
+                                tab.state = .error("登录已失效，请重新登录服务器")
+                                return
+                            } catch {
+                                tab.state = .reconnecting("凭据刷新失败，正在重试…")
+                                self.scheduleReconnect(tab: tab)
+                                return
+                            }
+                        }
+                        self.fleet.statuses[self.serverProfileId] = .authRequired
+                        tab.state = .error(reason)
+                        return
+                    }
+                    if closeCode == 4403 {
+                        if reason.contains("网关"), let base = self.fleet.resolvedEndpoints[self.serverProfileId]?.endpoint.url {
+                            self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(base)
+                        }
                         tab.state = .error(reason)
                         return
                     }

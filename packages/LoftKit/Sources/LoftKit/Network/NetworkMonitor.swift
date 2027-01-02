@@ -33,12 +33,21 @@ public struct NetworkSnapshot: Sendable, Equatable {
 }
 
 public final class NetworkPathObserver: @unchecked Sendable {
+    private struct PathSignature: Equatable {
+        let isSatisfied: Bool
+        let interfaceKind: NetworkInterfaceKind
+        let isExpensive: Bool
+        let isConstrained: Bool
+        let interfaceNames: [String]
+    }
+
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.qijieinnet.agentloft.netmonitor")
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var continuations: [UUID: AsyncStream<NetworkSnapshot>.Continuation] = [:]
     private var started = false
+    private var lastSignature: PathSignature? = nil
     private var current = NetworkSnapshot(isSatisfied: true, interfaceKind: .other)
 
     public init() {}
@@ -72,18 +81,33 @@ public final class NetworkPathObserver: @unchecked Sendable {
                 kind = .other
             }
 
-            let snapshot = self.lock.withLock { () -> NetworkSnapshot in
+            let signature = PathSignature(
+                isSatisfied: path.status == .satisfied,
+                interfaceKind: kind,
+                isExpensive: path.isExpensive,
+                isConstrained: path.isConstrained,
+                interfaceNames: path.availableInterfaces.map(\.name).sorted()
+            )
+
+            let snapshot = self.lock.withLock { () -> NetworkSnapshot? in
+                // Suppress redundant macOS NWPathMonitor ticks (e.g. IPv6 RA / DNS / AWDL churn)
+                // when effective connectivity and active interfaces did not change.
+                if self.lastSignature == signature {
+                    return nil
+                }
+                self.lastSignature = signature
                 self.generation &+= 1
                 let next = NetworkSnapshot(
-                    isSatisfied: path.status == .satisfied,
-                    interfaceKind: kind,
-                    isExpensive: path.isExpensive,
-                    isConstrained: path.isConstrained,
+                    isSatisfied: signature.isSatisfied,
+                    interfaceKind: signature.interfaceKind,
+                    isExpensive: signature.isExpensive,
+                    isConstrained: signature.isConstrained,
                     generation: self.generation
                 )
                 self.current = next
                 return next
             }
+            guard let snapshot else { return }
             let targets = self.lock.withLock { Array(self.continuations.values) }
             for continuation in targets {
                 continuation.yield(snapshot)
