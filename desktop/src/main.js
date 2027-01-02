@@ -1241,7 +1241,7 @@ ipcMain.on("page:moved", (e, url) => {
 
 ipcMain.on("page:quota-refresh", (e) => {
   const id = pageOwner(e);
-  if (id) void refreshQuota([id], { full: true });
+  if (id) void refreshQuota([id], { full: true, force: true });
 });
 
 const canSetupHere = (status) => status.needsSetup && !!readSetupToken();
@@ -1623,11 +1623,15 @@ ipcMain.handle("shell:call", async (e, method, ...args) => {
 let quotaTimer = null;
 function scheduleQuota() {
   clearInterval(quotaTimer);
-  quotaTimer = setInterval(() => refreshAll({ quota: true }), store.prefs().quotaRefreshMin * 60_000);
+  quotaTimer = null;
+  if (quitting || suspended || locked) return;
+  quotaTimer = setInterval(() => {
+    if (!quitting && !suspended && !locked) refreshAll({ quota: true });
+  }, store.prefs().quotaRefreshMin * 60_000);
 }
 
 function manualRefresh() {
-  refreshAll({ quota: true, metrics: true });
+  refreshAll({ quota: true, metrics: true, forceQuota: true });
   triggerDirectorySync({ force: true });
 }
 
@@ -1718,6 +1722,7 @@ if (hasSingleInstanceLock) {
         else locked = event === "lock-screen";
         const state = snapshot();
         scheduleMetrics(state.servers);
+        scheduleQuota();
         if (isWin) updateTray(state);
       });
     }

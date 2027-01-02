@@ -3,12 +3,53 @@ import { flushAcpShutdowns } from "../acp/protocol.js";
 import { listLocalSessions, localSessionExists, localSessionTitle, readLocalHistory, savedCards } from "./history.js";
 import { readCatalog } from "./catalog.js";
 import { config } from "../../core/config.js";
-import type { AgentDriver, AgentEvents, AgentSession, InteractionHost, SessionOptions } from "../../core/types.js";
+import { sql } from "../../core/db.js";
+import type { AgentDriver, AgentEvents, AgentSession, InteractionHost, QuotaInfo, SessionOptions } from "../../core/types.js";
 import { AcpError } from "../acp/connection.js";
-import { cachedProbe } from "../claude/probe.js";
 import { withConnection } from "./protocol.js";
 import { probeQuota } from "./quota.js";
 import { AgySession } from "./session.js";
+
+const QUOTA_FALLBACK: QuotaInfo = { windows: [], extra: "暂时读不到 AGY 订阅额度，请检查 CLI 登录状态后刷新。" };
+
+type QuotaState = {
+  key: string;
+  cached: QuotaInfo | null;
+  updatedAt: number;
+  dirty: boolean;
+  failedAt: number;
+  inflight: Promise<QuotaInfo | null> | null;
+};
+
+function hasRealQuota(q: QuotaInfo | null | undefined): q is QuotaInfo {
+  return !!q && (q.windows.length > 0 || (!!q.extra && q.extra !== QUOTA_FALLBACK.extra));
+}
+
+function loadPersistedQuota(key: string): { cached: QuotaInfo | null; updatedAt: number } {
+  try {
+    const row = sql("SELECT cache_key, data, updated_at FROM quota_cache WHERE agent = 'agy' LIMIT 1").get() as
+      | { cache_key: string; data: string; updated_at: number }
+      | undefined;
+    if (!row || row.cache_key !== key) return { cached: null, updatedAt: 0 };
+    const parsed = JSON.parse(row.data) as QuotaInfo;
+    if (!hasRealQuota(parsed)) return { cached: null, updatedAt: 0 };
+    return { cached: parsed, updatedAt: Number(row.updated_at) || 0 };
+  } catch {
+    return { cached: null, updatedAt: 0 };
+  }
+}
+
+function savePersistedQuota(key: string, data: QuotaInfo, at: number) {
+  try {
+    sql("INSERT OR REPLACE INTO quota_cache (agent, cache_key, data, updated_at) VALUES ('agy', ?, ?, ?)").run(
+      key,
+      JSON.stringify(data),
+      at,
+    );
+  } catch {
+    // 持久化缓存失败不影响当次返回
+  }
+}
 
 function sessions(cwd: string | undefined, limit: number, id?: string) {
   return withConnection(cwd, conn => listAcpSessions(conn, cwd, limit, id));
@@ -18,11 +59,15 @@ export class AgyDriver implements AgentDriver {
   readonly id = "agy";
   readonly label = "Antigravity";
   readonly capabilities = { effort: true, fork: false, cost: false, streaming: true };
+  /** AGY 配额采用事件驱动 + 按需刷新，避免后台定时拉起短命进程频繁检查点 26MB 主库 */
+  quotaTiming = { dirtyCooldownMs: 120_000, forceCooldownMs: 10_000, failureBackoffMs: 600_000 };
+  private quotaState?: QuotaState;
+  private pendingDirty = false;
 
   async start() {}
   async stop() { await flushAcpShutdowns(); }
   createSession(opts: SessionOptions, events: AgentEvents, host: InteractionHost) {
-    return new AgySession(opts, events, host);
+    return new AgySession(opts, events, host, () => this.markQuotaDirty());
   }
   async listSessions(cwd?: string, limit = 10) {
     return listLocalSessions(cwd, limit) ?? sessions(cwd, limit);
@@ -52,13 +97,66 @@ export class AgyDriver implements AgentDriver {
     const cfg = config().agents.agy;
     return { model: cfg.defaultModel || undefined, effort: cfg.defaultEffort || undefined };
   }
-  private quotaCache?: { key: string; read: () => ReturnType<typeof probeQuota> };
-  quota() {
+  markQuotaDirty() {
+    if (this.quotaState) this.quotaState.dirty = true;
+    else this.pendingDirty = true;
+  }
+  private ensureQuotaState(key: string): QuotaState {
+    if (this.quotaState?.key === key) return this.quotaState;
+    const persisted = loadPersistedQuota(key);
+    this.quotaState = {
+      key,
+      cached: persisted.cached,
+      updatedAt: persisted.updatedAt,
+      dirty: this.pendingDirty,
+      failedAt: 0,
+      inflight: null,
+    };
+    this.pendingDirty = false;
+    return this.quotaState;
+  }
+  quota(opts?: { force?: boolean }): Promise<QuotaInfo | null> {
     const { path, owner } = config().agents.agy;
     const key = JSON.stringify([path, owner]);
-    if (this.quotaCache?.key !== key) this.quotaCache = { key, read: cachedProbe(60_000, "Antigravity 额度", () => probeQuota(path),
-      { windows: [], extra: "暂时读不到 AGY 订阅额度，请检查 CLI 登录状态后刷新。" }) };
-    return this.quotaCache.read();
+    const state = this.ensureQuotaState(key);
+    if (state.inflight) return state.inflight;
+    const force = !!opts?.force;
+    const now = Date.now();
+    const hasReal = hasRealQuota(state.cached);
+    const shouldProbe = force
+      ? !hasReal || now - state.updatedAt >= this.quotaTiming.forceCooldownMs
+      : state.dirty
+        ? now - state.updatedAt >= this.quotaTiming.dirtyCooldownMs
+        : !hasReal && now - state.failedAt >= this.quotaTiming.failureBackoffMs;
+    if (!shouldProbe) {
+      return Promise.resolve(hasReal ? state.cached : QUOTA_FALLBACK);
+    }
+    const pending = probeQuota(path)
+      .then((value) => {
+        if (hasRealQuota(value)) {
+          const at = Date.now();
+          state.cached = value;
+          state.updatedAt = at;
+          state.dirty = false;
+          state.failedAt = 0;
+          savePersistedQuota(key, value, at);
+          return value;
+        }
+        state.failedAt = Date.now();
+        state.dirty = false;
+        return hasRealQuota(state.cached) ? state.cached : QUOTA_FALLBACK;
+      })
+      .catch((err) => {
+        console.error("[Antigravity 额度] 读取失败:", err instanceof Error ? err.message : err);
+        state.failedAt = Date.now();
+        state.dirty = false;
+        return hasRealQuota(state.cached) ? state.cached : QUOTA_FALLBACK;
+      })
+      .finally(() => {
+        if (state.inflight === pending) state.inflight = null;
+      });
+    state.inflight = pending;
+    return pending;
   }
   async statusLines() {
     const q = config().web.quotaEnabled ? await this.quota() : null;

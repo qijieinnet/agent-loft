@@ -276,8 +276,8 @@ export function searchRemoteServer(serverId, q, expert) {
   return federation.searchRemote(serverId, q, expert);
 }
 
-export function fetchRemoteQuota(serverId) {
-  return federation.fetchQuota(serverId);
+export function fetchRemoteQuota(serverId, opts) {
+  return federation.fetchQuota(serverId, opts);
 }
 
 export function fetchRemoteMetrics(serverId) {
@@ -1146,7 +1146,7 @@ async function handleGuestFedReq(m) {
         body: JSON.stringify(m.body ?? {}),
       };
     } else if (m.action === "quota") {
-      url = "/api/quota";
+      url = m.force ? "/api/quota?refresh=1" : "/api/quota";
     } else if (m.action === "metrics") {
       url = "/api/system/metrics";
     } else {

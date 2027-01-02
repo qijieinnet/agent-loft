@@ -1,4 +1,4 @@
-import { agentIcon, h } from "../lib/dom.js";
+import { agentIcon, fill, h } from "../lib/dom.js";
 import { api } from "../lib/api.js";
 import { relTime } from "../lib/time.js";
 import { usageRingSvg } from "../lib/usage-ring.js";
@@ -39,7 +39,7 @@ function remoteQuotaEntry(serverId) {
   return entry;
 }
 
-export async function loadQuota(targetId = currentQuotaTarget().serverId) {
+export async function loadQuota(targetId = currentQuotaTarget().serverId, { force = false } = {}) {
   // Guest 处于融合模式隐藏侧栏时，由外壳按需拉取，避免重复轮询。
   if (isStageOnly()) return;
   if (targetId !== HOME && isAllMode()) {
@@ -54,7 +54,7 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
     entry.loading = true;
     if (currentQuotaTarget().serverId === targetId) setQuotaRingLoading(true);
     try {
-      const res = await fetchRemoteQuota(targetId);
+      const res = await fetchRemoteQuota(targetId, { force });
       if (res.ok && Array.isArray(res.data?.quotas)) {
         entry.data = res.data.quotas;
         entry.at = Date.now();
@@ -84,7 +84,7 @@ export async function loadQuota(targetId = currentQuotaTarget().serverId) {
   quotaState.loading = true;
   if (!currentQuotaTarget().remote) setQuotaRingLoading(true);
   try {
-    const data = await api("/api/quota");
+    const data = await api(force ? "/api/quota?refresh=1" : "/api/quota");
     quotaState.data = data.quotas;
     quotaState.at = Date.now();
     desktop?.setQuota(data.quotas);
@@ -388,7 +388,7 @@ export function renderQuota(keepTipOpen = false) {
         group: ring.group,
         node: svg,
         ariaLabel: `${serverPrefix}${ring.title} 订阅额度，点击刷新，拖动可排序`,
-        onClick: () => void loadQuota(target.serverId),
+        onClick: () => void loadQuota(target.serverId, { force: true }),
       });
     }
   }
@@ -399,7 +399,7 @@ export function renderQuota(keepTipOpen = false) {
       isFallback: true,
       node: h("span", { class: "usage-ring-fallback" }, "额度"),
       ariaLabel: `${serverPrefix}订阅额度，点击刷新`,
-      onClick: () => void loadQuota(target.serverId),
+      onClick: () => void loadQuota(target.serverId, { force: true }),
     });
   }
 
@@ -435,7 +435,23 @@ export function renderQuota(keepTipOpen = false) {
         ),
       );
     }),
-    h("div", { class: "qt-foot" }, `${serverPrefix}${relTime(updatedAt)}更新 · 点击刷新 · 拖动图标可排序`),
+    h(
+      "div",
+      { class: "qt-foot" },
+      h("span", {}, `${serverPrefix}${relTime(updatedAt)}更新`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "qt-foot-btn",
+          onclick: (e) => {
+            e.stopPropagation();
+            void loadQuota(target.serverId, { force: true });
+          },
+        },
+        "刷新",
+      ),
+    ),
   );
 
   setQuotaBarData({ items, tip, keepTipOpen });

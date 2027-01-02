@@ -15,6 +15,7 @@ import { isFederatedDragging, renderFederatedSidebar } from "./sidebar-federated
 import { pickImEntryConv } from "../lib/shell-federation.js";
 import { discardConversationDraft } from "./composer.js";
 import { draftIndicator } from "./drafts.js";
+import { closeSideBottomTip } from "./side-bottom-bar.js";
 
 // ---------- 侧栏标题跑马灯：名字被省略时，hover 来回滚动显示全名 ----------
 
@@ -105,6 +106,7 @@ export function openSide() {
 }
 
 export function closeSide() {
+  closeSideBottomTip();
   if (!ui.layout?.classList.contains("side-open")) return;
   ui.layout.classList.remove("side-open");
   requestAnimationFrame(() => WS.presence());

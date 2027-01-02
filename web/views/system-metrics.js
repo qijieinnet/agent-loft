@@ -4,7 +4,7 @@ import { activeStageServer, fetchRemoteMetrics, getFederationState, HOME, isAllM
 import { relTime } from "../lib/time.js";
 import { usageRingSvg } from "../lib/usage-ring.js";
 import { isAdmin, S, ui } from "../state.js";
-import { renderSideBottomBar, setMetricBarData } from "./side-bottom-bar.js";
+import { closeSideBottomTip, renderSideBottomBar, setMetricBarData } from "./side-bottom-bar.js";
 
 // ---------- 侧栏底部 & 设置页的设备资源监控（仅管理员） ----------
 // 服务端按需采样（有请求才开 2 秒定时器，闲置 30 秒自动停采并重置基线）。
@@ -235,7 +235,10 @@ async function fetchMetrics() {
 
 function buildSidebarRings(data, prefs, serverId, footPrefix) {
   const items = [];
-  const openDetail = () => metricsState.onOpenDetail?.(serverId);
+  const openDetail = () => {
+    closeSideBottomTip();
+    metricsState.onOpenDetail?.(serverId);
+  };
 
   if (prefs.cpu) {
     const pct = Math.round(data.cpu?.percent ?? 0);
@@ -371,7 +374,24 @@ export function renderSidebarMetrics() {
       ),
       tipRows,
     ),
-    h("div", { class: "qt-foot" }, `${footPrefix}${relTime(updatedAt)}更新 · 点击查看详情 · 拖动图标可排序`),
+    h(
+      "div",
+      { class: "qt-foot" },
+      h("span", {}, `${footPrefix}${relTime(updatedAt)}更新`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "qt-foot-btn",
+          onclick: (e) => {
+            e.stopPropagation();
+            closeSideBottomTip();
+            metricsState.onOpenDetail?.(target.serverId);
+          },
+        },
+        "查看详情",
+      ),
+    ),
   );
 
   setMetricBarData({ items, tip });

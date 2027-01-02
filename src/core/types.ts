@@ -422,7 +422,7 @@ export interface AgentDriver {
   /** /status 里额外的几行（比如 Codex 的额度） */
   statusLines(): Promise<string[]>;
   /** 账号额度，侧栏显示用；读不到 / 没有订阅额度时返回 null */
-  quota?(): Promise<QuotaInfo | null>;
+  quota?(opts?: { force?: boolean }): Promise<QuotaInfo | null>;
   diagnose(err: unknown): Diagnosis;
   /**
    * 一次性的后台调用（聊完后整理记忆用）：不留会话记录、不用任何工具，按 schema 返回 JSON。

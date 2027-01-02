@@ -524,8 +524,17 @@ button.conv-group:hover {
   padding: 0 8px;
 }
 
-.usage-ring-chip:hover {
+.usage-ring-chip:hover,
+.usage-ring-chip.is-active {
   background: var(--bg-hover);
+}
+
+@media (hover: none), (pointer: coarse) {
+  .usage-ring-chip {
+    min-width: 34px;
+    height: 36px;
+    cursor: pointer;
+  }
 }
 
 .usage-ring-chip:active {
@@ -598,7 +607,14 @@ button.conv-group:hover {
   transform: translateY(4px);
   transition: opacity 0.12s, transform 0.12s, visibility 0.12s;
   pointer-events: none;
-  z-index: 20;
+  z-index: 40;
+}
+
+@media (max-width: 768px) {
+  .quota-tip {
+    width: min(312px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+  }
 }
 
 .quota-tip.is-open {
@@ -767,6 +783,27 @@ button.conv-group:hover {
   padding-top: 8px;
   font-size: 11px;
   color: var(--fg-faint);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qt-foot-btn {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  min-height: 26px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
+  transition: background 0.12s;
+}
+
+.qt-foot-btn:hover,
+.qt-foot-btn:active {
+  background: color-mix(in srgb, var(--accent, #2563eb) 18%, transparent);
 }
 
 .conv-item .wt-mark {

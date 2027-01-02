@@ -1,5 +1,5 @@
 // 记忆长期使用的回归：整理不丢内容、分层、可撤销、全文索引、摘要、备份导出。
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -9,6 +9,7 @@ import zlib from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-longterm-"));
+after(() => { fs.rmSync(home, { recursive: true, force: true }); });
 process.env.AGENT_LOFT_HOME = home;
 delete process.env.AGENT_LOFT_BACKUP_DIR;
 fs.mkdirSync(path.join(home, "data"), { recursive: true });

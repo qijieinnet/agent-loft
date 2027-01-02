@@ -18,7 +18,7 @@ const vendor = {
 };
 const defaults = ["new", "search", "tasks", "library", "memos", "remote", "settings"].map((id) => ({ id, visible: true }));
 
-async function fixture(t, { mobile = false, colorScheme = "light", feishu = false, projects = false, order = null, recentConvs = null, quotas = [], bootstrap = {} } = {}) {
+async function fixture(t, { mobile = false, colorScheme = "light", feishu = false, projects = false, order = null, recentConvs = null, quotas = [], metrics = null, bootstrap = {} } = {}) {
   const browser = await chromium.launch({
     headless: true,
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}),
@@ -62,6 +62,7 @@ async function fixture(t, { mobile = false, colorScheme = "light", feishu = fals
     if (url.pathname.startsWith("/api/")) {
       let data = { ok: true };
       if (url.pathname === "/api/quota") data = { quotas };
+      if (url.pathname === "/api/system/metrics" && metrics) data = metrics;
       if (url.pathname === "/api/account/feishu") data = { bots: [], links: [] };
       if (url.pathname === "/api/web-sessions") data = [];
       if (url.pathname === "/api/me") data = { authed: true, user: { id: "u1", role: "admin" } };
@@ -1690,6 +1691,69 @@ test("侧栏底部以圆环图标展示快捷额度，AGY 按 Gemini 优先分�
   await button.locator(".usage-ring-chip").first().hover();
   await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
   assert.deepEqual(await page.locator("#quota-detail .qt-name").allTextContents(), windows.map(w => w.label));
+});
+
+test("移动端点击侧栏左下角额度与设备资源图标可展开和切换详情浮窗，点外部收起", async t => {
+  const metrics = {
+    hostname: "mac-mini",
+    platform: "darwin",
+    cpu: { percent: 34, cores: 10, loadAvg: [1.2, 1.5, 1.8] },
+    memory: { percent: 52, usedBytes: 16 * 1024 ** 3, totalBytes: 32 * 1024 ** 3, source: "vm_stat" },
+    disk: { percent: 41, usedBytes: 200 * 1024 ** 3, totalBytes: 500 * 1024 ** 3 },
+    process: { rssBytes: 180 * 1024 ** 2 },
+  };
+  const quotas = [{
+    agent: "claude",
+    label: "Claude",
+    plan: "Max",
+    windows: [{ id: "5h", short: "5h", label: "5 小时窗口", percent: 25 }],
+  }];
+  let refreshCalls = 0;
+  const { page } = await fixture(t, {
+    mobile: true,
+    quotas,
+    metrics,
+    bootstrap: { quotaEnabled: true, agents: [{ id: "claude", enabled: true, allowed: true }] },
+  });
+  await page.route("**/api/quota?refresh=1", async route => {
+    refreshCalls++;
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ quotas }) });
+  });
+  // 打开移动端侧栏
+  await page.locator(".menu-btn").tap();
+  await page.locator(".layout.side-open .sidebar").waitFor({ state: "visible" });
+
+  const quotaChip = page.locator(".usage-ring-chip.is-quota").first();
+  const metricChip = page.locator(".usage-ring-chip.is-metric").first();
+  await quotaChip.waitFor({ state: "visible" });
+  await metricChip.waitFor({ state: "visible" });
+
+  // 1. 点击额度圆环 -> 展示额度详情浮窗
+  await quotaChip.tap();
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#quota-detail .qt-name").textContent(), "5 小时窗口");
+
+  // 点击浮窗内的「刷新」触发强制刷新且保持浮窗展开
+  await page.locator("#quota-detail .qt-foot-btn").tap();
+  await page.waitForFunction(() => true);
+  assert.equal(refreshCalls, 1);
+  await page.locator("#quota-detail.is-open").waitFor({ state: "visible" });
+
+  // 2. 点击设备资源圆环 -> 直接切换到设备资源详情浮窗
+  await metricChip.tap();
+  await page.locator("#sys-metrics-detail.is-open").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#quota-detail.is-open").count(), 0);
+  assert.match(await page.locator("#sys-metrics-detail").textContent(), /mac-mini/);
+
+  // 3. 点击外部区域（侧栏列表）-> 收起浮窗
+  await page.locator(".conv-list").tap();
+  await page.waitForFunction(() => !document.querySelector(".quota-tip.is-open"));
+
+  // 4. 再次点击设备资源圆环并再点一次 -> 切换收起
+  await metricChip.tap();
+  await page.locator("#sys-metrics-detail.is-open").waitFor({ state: "visible" });
+  await metricChip.tap();
+  await page.waitForFunction(() => !document.querySelector("#sys-metrics-detail.is-open"));
 });
 
 test("AGY 问答卡点选时提交问题和选项序号", async t => {

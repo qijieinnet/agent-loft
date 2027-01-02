@@ -61,7 +61,7 @@ if (window.parent !== window) {
         return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
       }
       if (m.action === "quota") {
-        const r = await readJson("/api/quota");
+        const r = await readJson(m.force ? "/api/quota?refresh=1" : "/api/quota");
         return reply({ ok: r.ok, status: r.status, authRequired: r.status === 401, data: r.data, error: r.data?.error });
       }
       if (m.action === "metrics") {

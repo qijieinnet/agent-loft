@@ -997,13 +997,17 @@ function shareQuota(from, fresh, at) {
   }
 }
 
-/** 查一台的额度。agents 给了就只问这几个 agent，不给就全问。 */
-async function fetchQuota(id, agents) {
+/** 查一台的额度。agents 给了就只问这几个 agent，不给就全问；force 表示用户主动触发刷新。 */
+async function fetchQuota(id, agents, { force = false } = {}) {
   if (quotaLoading.has(id) || !monitoredServer(id)) return;
   const request = Symbol();
   quotaLoading.set(id, request);
   try {
-    const query = agents ? `?agent=${agents.map(encodeURIComponent).join(",")}` : "";
+    const params = new URLSearchParams();
+    if (agents) params.set("agent", agents.join(","));
+    if (force) params.set("refresh", "1");
+    const qs = params.toString();
+    const query = qs ? `?${qs}` : "";
     const result = await getJson(id, `/api/quota${query}`, 30_000);
     if (quotaLoading.get(id) !== request || !monitoredServer(id)) return;
     if (result.gate) return gated(id, result.gate);
@@ -1030,10 +1034,10 @@ async function fetchQuota(id, agents) {
  * 刷新额度。ids 不给就是所有在线的服务器；full 表示这几台都全量问一遍（页面上点了刷新、
  * 刚跑完一轮的那台：就是要它自己的最新数）。
  */
-export async function refreshQuota(ids, { full = false } = {}) {
+export async function refreshQuota(ids, { full = false, force = false } = {}) {
   const targets = (ids ?? monitoredServers().filter((s) => rt(s.id).status === "online").map((s) => s.id)).filter((id) => monitoredServer(id));
   const now = Date.now();
-  const needFull = (id) => full || !rt(id).quotas || now - (rt(id).quotaFullAt ?? 0) > FULL_EVERY;
+  const needFull = (id) => full || force || !rt(id).quotas || now - (rt(id).quotaFullAt ?? 0) > FULL_EVERY;
   /** @type {[string, string[] | undefined][]} */
   const plan = [];
   const covered = new Set();
@@ -1053,7 +1057,7 @@ export async function refreshQuota(ids, { full = false } = {}) {
     }
     if (agents.length) plan.push([id, agents]);
   }
-  await Promise.all(plan.map(([id, agents]) => fetchQuota(id, agents)));
+  await Promise.all(plan.map(([id, agents]) => fetchQuota(id, agents, { force })));
 }
 
 /** 跑完一轮：等服务端那 60 秒缓存过期再全量问这台（至少等 10 秒），连着跑完几轮只问一次 */
@@ -1071,17 +1075,17 @@ function quotaAfterTurn(id) {
 
 /** 页面要额度（刚加载完）：有就直接推，还没有就去查 */
 export function pageWantsQuota(id) {
-  if (rt(id).quotaAt && !rt(id).quotas?.some(q => q.agent === "agy")) pushQuota(id);
+  if (rt(id).quotaAt) pushQuota(id);
   else void refreshQuota([id], { full: true });
 }
 
-export function refreshAll({ quota = false, metrics = false } = {}) {
+export function refreshAll({ quota = false, metrics = false, forceQuota = false } = {}) {
   for (const { id } of monitoredServers()) {
     void probe(id).then(() => {
       if (metrics) void refreshMetrics([id]);
     });
   }
-  if (quota) void refreshQuota();
+  if (quota) void refreshQuota(undefined, { full: forceQuota, force: forceQuota });
 }
 
 // ---------- 页面上报 ----------

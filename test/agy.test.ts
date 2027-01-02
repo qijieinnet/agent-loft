@@ -271,7 +271,7 @@ test("plan approval uses the actual artifact and only a current approval starts 
 });
 
 test("状态栏额度区分比例、余额、未启用和未知重置时间", async () => {
-  const { parseQuota } = await import("../src/agents/agy/quota.js");
+  const { parseQuota, parseUsageOutput } = await import("../src/agents/agy/quota.js");
   const q = parseQuota({ quota: {
     "gemini-weekly": { remaining_fraction: 0.25, reset_in_seconds: 30 },
     "3p-5h": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
@@ -281,6 +281,103 @@ test("状态栏额度区分比例、余额、未启用和未知重置时间", as
   assert.deepEqual(q?.windows.map(w => [w.id, w.percent, w.resetsAt]), [["gemini-weekly", 75, 31000], ["3p-5h", 0, undefined]]);
   assert.match(q?.extra ?? "", /23/);
   assert.equal(parseQuota({}), null);
+
+  const usageJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", remaining_fraction: 0.9, reset_time: "2027-01-03T01:00:00Z" },
+              { id: "gemini-5h", remaining_fraction: 0.75, reset_time: "2027-01-02T04:00:00Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", remaining_fraction: 1 },
+              { id: "3p-5h", remaining_fraction: 0.5 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const parsed = parseUsageOutput(`warning line before json\n${usageJson}`);
+  assert.deepEqual(
+    parsed?.windows.map(w => [w.id, Math.round(w.percent)]),
+    [["gemini-5h", 25], ["gemini-weekly", 10], ["3p-5h", 50], ["3p-weekly", 0]],
+  );
+  assert.equal(parsed?.windows[0]?.resetsAt, Date.parse("2027-01-02T04:00:00Z"));
+});
+
+test("AGY 额度采用 usage --json + 持久化缓存 + 仅回合后/手动触发，闲置轮询零拉起", { timeout: 10000 }, async () => {
+  const cli = path.join(root, "fake-agy-usage");
+  const countFile = path.join(root, "usage-calls.log");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const lines = fs.existsSync(${JSON.stringify(countFile)}) ? fs.readFileSync(${JSON.stringify(countFile)}, "utf8").trim().split("\\n").filter(Boolean) : [];
+const n = lines.length + 1;
+fs.appendFileSync(${JSON.stringify(countFile)}, JSON.stringify(args) + "\\n");
+const remaining = Math.max(0, 1 - n * 0.1);
+console.log(JSON.stringify({
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      groups: [{ name: "Gemini", buckets: [{ id: "gemini-5h", remaining_fraction: remaining }] }],
+    },
+  },
+}));
+`;
+  fs.writeFileSync(cli, script);
+  fs.chmodSync(cli, 0o700);
+  const prevPath = config().agents.agy.path;
+  const cfg = structuredClone(config());
+  cfg.agents.agy.path = cli;
+  saveConfig(cfg);
+  try {
+    const d1 = new AgyDriver();
+    d1.quotaTiming = { dirtyCooldownMs: 0, forceCooldownMs: 0, failureBackoffMs: 600_000 };
+    const first = await d1.quota();
+    assert.equal(Math.round(first?.windows[0]?.percent ?? -1), 10);
+    const loggedArgs = JSON.parse(fs.readFileSync(countFile, "utf8").trim().split("\n")[0]!);
+    assert.deepEqual(loggedArgs, ["--log-file", process.platform === "win32" ? "NUL" : "/dev/null", "usage", "--json"]);
+
+    // 连续后台轮询不拉起进程
+    const second = await d1.quota();
+    assert.equal(Math.round(second?.windows[0]?.percent ?? -1), 10);
+    assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+
+    // 重启后（新 Driver 实例）直接命中持久化缓存，仍不拉起进程
+    const d2 = new AgyDriver();
+    d2.quotaTiming = { dirtyCooldownMs: 0, forceCooldownMs: 0, failureBackoffMs: 600_000 };
+    const afterRestart = await d2.quota();
+    assert.equal(Math.round(afterRestart?.windows[0]?.percent ?? -1), 10);
+    assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+
+    // 标记 AGY 回合完成后，下一次被动查询才刷新一次，随后继续回到零拉起
+    d2.markQuotaDirty();
+    const afterTurn = await d2.quota();
+    assert.equal(Math.round(afterTurn?.windows[0]?.percent ?? -1), 20);
+    assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 2);
+    const idleAgain = await d2.quota();
+    assert.equal(Math.round(idleAgain?.windows[0]?.percent ?? -1), 20);
+    assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 2);
+
+    // 手动强制刷新可立即拉取最新额度
+    const forced = await d2.quota({ force: true });
+    assert.equal(Math.round(forced?.windows[0]?.percent ?? -1), 30);
+    assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 3);
+  } finally {
+    const restore = structuredClone(config());
+    restore.agents.agy.path = prevPath;
+    saveConfig(restore);
+  }
 });
 
 test("ACP 多题表单回传各个选项原值，取消和超时不开授权", async () => {

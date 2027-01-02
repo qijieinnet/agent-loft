@@ -1,4 +1,5 @@
 // 侧栏左下角统一圆环工具条：额度与设备资源圆环混排、靠左对齐、无分隔竖线、自由拖动排序（持久化到 localStorage）。
+// 桌面端鼠标悬停展示详情浮窗；移动端/触控屏点击圆环展开或切换详情浮窗，点外部或再点一次收起。
 import { fill, h } from "../lib/dom.js";
 import { S, ui } from "../state.js";
 
@@ -14,16 +15,32 @@ const state = {
   quotaLoading: false,
   /** @type {"quota" | "metric" | null} */
   activeTip: null,
+  /** 触控/点击固定展开的浮窗类别，点外部或再次点击同类图标时收起 */
+  /** @type {"quota" | "metric" | null} */
+  pinnedTip: null,
+  lastPointerType: "",
   hideTimer: 0,
   showTimer: 0,
   draggingId: null,
   staleWhileDragging: false,
   suppressNextClick: false,
+  globalBound: false,
   /** @type {HTMLElement | null} */
   barEl: null,
   /** @type {HTMLElement | null} */
   tipHostEl: null,
 };
+
+function isCoarsePointer() {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(hover: none), (pointer: coarse)")?.matches;
+}
+
+function isTouchLikeInteraction(e) {
+  const pt = e?.pointerType || state.lastPointerType;
+  if (pt === "touch" || pt === "pen") return true;
+  if (pt === "mouse") return false;
+  return isCoarsePointer();
+}
 
 function orderStorageKey() {
   return `loft.sideBottom.order.${S.user?.id ?? ""}`;
@@ -87,18 +104,30 @@ function clearDropMarks() {
   }
 }
 
+export function closeSideBottomTip() {
+  clearTimeout(state.hideTimer);
+  clearTimeout(state.showTimer);
+  state.pinnedTip = null;
+  state.activeTip = null;
+  syncTipVisibility();
+}
+
 function setActiveTip(kind, instant = false) {
   clearTimeout(state.hideTimer);
   clearTimeout(state.showTimer);
   if (state.draggingId) {
     state.activeTip = null;
+    state.pinnedTip = null;
     syncTipVisibility();
     return;
   }
   if (!kind) {
+    if (state.pinnedTip) return;
     state.hideTimer = setTimeout(() => {
-      state.activeTip = null;
-      syncTipVisibility();
+      if (!state.pinnedTip) {
+        state.activeTip = null;
+        syncTipVisibility();
+      }
     }, 120);
     return;
   }
@@ -115,16 +144,58 @@ function setActiveTip(kind, instant = false) {
   }
 }
 
+function togglePinnedTip(kind) {
+  clearTimeout(state.hideTimer);
+  clearTimeout(state.showTimer);
+  if (state.pinnedTip === kind) {
+    state.pinnedTip = null;
+    state.activeTip = null;
+  } else {
+    state.pinnedTip = kind;
+    state.activeTip = kind;
+  }
+  syncTipVisibility();
+}
+
 function syncTipVisibility() {
   if (!state.tipHostEl) return;
+  const openKind = state.draggingId ? null : state.activeTip;
   const qTip = state.quotaTip;
   const mTip = state.metricTip;
-  if (qTip) qTip.classList.toggle("is-open", state.activeTip === "quota" && !state.draggingId);
-  if (mTip) mTip.classList.toggle("is-open", state.activeTip === "metric" && !state.draggingId);
+  if (qTip) qTip.classList.toggle("is-open", openKind === "quota");
+  if (mTip) mTip.classList.toggle("is-open", openKind === "metric");
+  if (state.barEl) {
+    for (const btn of state.barEl.querySelectorAll(".usage-ring-chip")) {
+      const k = btn.dataset.kind;
+      const expanded = openKind === k;
+      btn.classList.toggle("is-active", state.pinnedTip === k && expanded);
+      btn.setAttribute("aria-expanded", String(expanded));
+    }
+  }
+}
+
+function bindGlobalDismiss() {
+  if (state.globalBound) return;
+  state.globalBound = true;
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!state.pinnedTip && !state.activeTip) return;
+      if (ui.sideBottom?.contains(e.target)) return;
+      closeSideBottomTip();
+    },
+    true,
+  );
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && (state.pinnedTip || state.activeTip)) {
+      closeSideBottomTip();
+    }
+  });
 }
 
 function ensureContainers() {
   if (!ui.sideBottom) return false;
+  bindGlobalDismiss();
   if (!state.barEl || !state.barEl.isConnected) {
     state.barEl = h("div", {
       class: "usage-ring-bar quota-btn",
@@ -133,8 +204,12 @@ function ensureContainers() {
     });
     state.tipHostEl = h("div", {
       class: "usage-tip-host",
-      onpointerenter: () => clearTimeout(state.hideTimer),
-      onpointerleave: () => setActiveTip(null),
+      onpointerenter: (e) => {
+        if (e.pointerType === "mouse") clearTimeout(state.hideTimer);
+      },
+      onpointerleave: (e) => {
+        if (e.pointerType === "mouse" && !state.pinnedTip) setActiveTip(null);
+      },
     });
     ui.sideBottom.append(state.barEl, state.tipHostEl);
   }
@@ -149,7 +224,10 @@ export function setQuotaRingLoading(loading) {
 export function setQuotaBarData({ items, tip, keepTipOpen = false }) {
   state.quotaItems = items ?? [];
   state.quotaTip = tip ?? null;
-  if (keepTipOpen && state.quotaTip) {
+  if (!state.quotaTip) {
+    if (state.activeTip === "quota") state.activeTip = null;
+    if (state.pinnedTip === "quota") state.pinnedTip = null;
+  } else if (keepTipOpen) {
     state.activeTip = "quota";
   }
   if (ui.quota) ui.quota.hidden = state.quotaItems.length === 0;
@@ -159,6 +237,10 @@ export function setQuotaBarData({ items, tip, keepTipOpen = false }) {
 export function setMetricBarData({ items, tip }) {
   state.metricItems = items ?? [];
   state.metricTip = tip ?? null;
+  if (!state.metricTip) {
+    if (state.activeTip === "metric") state.activeTip = null;
+    if (state.pinnedTip === "metric") state.pinnedTip = null;
+  }
   if (ui.sysMetrics) ui.sysMetrics.hidden = state.metricItems.length === 0;
   renderSideBottomBar();
 }
@@ -177,16 +259,18 @@ export function renderSideBottomBar() {
     fill(state.barEl);
     fill(state.tipHostEl);
     state.activeTip = null;
+    state.pinnedTip = null;
     return;
   }
 
+  const allowDrag = !isCoarsePointer();
   const buttons = items.map((item) => {
     const btn = h(
       "button",
       {
         type: "button",
         class: `usage-ring-chip${item.kind === "quota" ? " is-quota" : " is-metric"}${item.isFallback ? " is-fallback" : ""}`,
-        draggable: "true",
+        ...(allowDrag ? { draggable: "true" } : {}),
         "data-ring-id": item.id,
         "data-kind": item.kind,
         ...(item.agent ? { "data-agent": item.agent } : {}),
@@ -194,24 +278,47 @@ export function renderSideBottomBar() {
         ...(item.metric ? { "data-metric": item.metric } : {}),
         "aria-label": item.ariaLabel,
         "aria-describedby": item.kind === "quota" ? "quota-detail" : "sys-metrics-detail",
+        "aria-expanded": "false",
+        onpointerdown: (e) => {
+          state.lastPointerType = e.pointerType || "";
+        },
         onclick: (e) => {
           if (state.suppressNextClick) {
             state.suppressNextClick = false;
             e.preventDefault();
             return;
           }
+          if (isTouchLikeInteraction(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            togglePinnedTip(item.kind);
+            return;
+          }
           e.currentTarget?.blur?.();
           item.onClick?.();
         },
-        onpointerenter: () => setActiveTip(item.kind),
-        onpointerleave: () => setActiveTip(null),
+        onpointerenter: (e) => {
+          if (e.pointerType !== "mouse" || state.pinnedTip) return;
+          setActiveTip(item.kind);
+        },
+        onpointerleave: (e) => {
+          if (e.pointerType !== "mouse" || state.pinnedTip) return;
+          setActiveTip(null);
+        },
         onfocus: (e) => {
           if (e.currentTarget?.matches?.(":focus-visible")) setActiveTip(item.kind, true);
         },
-        onblur: () => setActiveTip(null),
+        onblur: () => {
+          if (!state.pinnedTip) setActiveTip(null);
+        },
         ondragstart: (e) => {
+          if (!allowDrag) {
+            e.preventDefault();
+            return;
+          }
           state.draggingId = item.id;
           state.activeTip = null;
+          state.pinnedTip = null;
           syncTipVisibility();
           e.dataTransfer.effectAllowed = "move";
           e.dataTransfer.setData("text/plain", item.id);

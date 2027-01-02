@@ -724,8 +724,8 @@ export function createFederation({
     return res.ok && Array.isArray(res.data?.results) ? res.data.results : [];
   }
 
-  async function fetchQuota(serverId) {
-    return request(serverId, "quota");
+  async function fetchQuota(serverId, opts = {}) {
+    return request(serverId, "quota", opts?.force ? { force: true } : {});
   }
 
   async function fetchMetrics(serverId) {

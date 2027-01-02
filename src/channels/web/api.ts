@@ -2396,13 +2396,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return;
     }
     const only = url.searchParams.get("agent")?.split(",").filter(Boolean);
+    const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("force") === "1";
     const results = await Promise.all(
       hub.enabledAgents().filter((d) => !only || only.includes(d.id)).map(async (d) => {
         const allowed = () => d.id !== "agy" || canUseExpert(user.id, "agy");
         if (!d.quota || !allowed()) return null;
         try {
           const quota = await Promise.race([
-            d.quota(),
+            d.quota({ force }),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 20_000).unref()),
           ]);
           return quota && allowed() ? { agent: d.id, label: d.label, ...quota } : null;

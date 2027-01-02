@@ -34,7 +34,12 @@ export class AgySession implements AgentSession {
   private permissionRevision = 0;
   private readonly owner = config().agents.agy.owner;
 
-  constructor(private opts: SessionOptions, private events: AgentEvents, private host: InteractionHost) {
+  constructor(
+    private opts: SessionOptions,
+    private events: AgentEvents,
+    private host: InteractionHost,
+    private readonly onTurnComplete?: () => void,
+  ) {
     if (opts.fork || opts.expert) throw new Error("Antigravity 只支持内置专家和原会话续聊");
     this.sessionId = opts.resumeId;
     this.contextPending = !opts.skipInitialContext;
@@ -268,6 +273,7 @@ export class AgySession implements AgentSession {
 
   private async prompt(conn: AcpConnection, turn: Turn, prompt: object[]) {
     const res = await conn.request<PromptReply>("session/prompt", { sessionId: this.sessionId, prompt });
+    this.onTurnComplete?.();
     const usage = turnUsage(res.usage);
     if (usage && !this.disposed) {
       this.events.onUsage?.(usage);
