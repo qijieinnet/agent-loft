@@ -92,6 +92,8 @@ func renderSessionHeaders() async throws {
         try await Task.sleep(for: .milliseconds(100))
         host.layoutSubtreeIfNeeded()
         #expect(window.styleMask.contains(.miniaturizable))
+        #expect(window.titleVisibility == .hidden)
+        #expect(window.titlebarAppearsTransparent)
         for kind in buttons {
             let button = try #require(window.standardWindowButton(kind))
             #expect(!button.isHiddenOrHasHiddenAncestor && button.isEnabled && button.window === window)
@@ -101,6 +103,22 @@ func renderSessionHeaders() async throws {
         let gap = window.frame.height - frame.maxY
         #expect(abs(gap) < 1)
         #expect(frame.height == 44 && frame.minX >= 200)
+        let themeFrame = try #require(host.superview)
+        let avatarPoint = NSPoint(x: frame.minX + 25, y: frame.midY)
+        let morePoint = NSPoint(x: frame.maxX - 27, y: frame.midY)
+        let avatarHit = try #require(themeFrame.hitTest(avatarPoint))
+        let moreHit = try #require(themeFrame.hitTest(morePoint))
+        #expect(avatarHit.isDescendant(of: host))
+        #expect(moreHit.isDescendant(of: host))
+        let closeButton = try #require(window.standardWindowButton(.closeButton))
+        let closeFrame = closeButton.convert(closeButton.bounds, to: nil)
+        let closeHit = try #require(themeFrame.hitTest(NSPoint(x: closeFrame.midX, y: closeFrame.midY)))
+        #expect(closeHit === closeButton || closeHit.isDescendant(of: closeButton))
+        window.titlebarAppearsTransparent = false
+        NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: window)
+        #expect(window.titlebarAppearsTransparent)
+        #expect(themeFrame.hitTest(avatarPoint)?.isDescendant(of: host) == true)
+        #expect(themeFrame.hitTest(morePoint)?.isDescendant(of: host) == true)
         let editor = try #require(descendant(EditorScrollView.self, in: host))
         let timeline = try #require(descendant(NSScrollView.self, in: host) {
             $0.bounds.width > 400 && $0.bounds.height > 200

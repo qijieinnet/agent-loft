@@ -38,7 +38,7 @@ struct AgentLoftApp: App {
             MainShellHost(fleet: fleet)
                 .tint(SidebarPalette.text)
         }
-        .windowStyle(.titleBar)
+        .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .newItem) {

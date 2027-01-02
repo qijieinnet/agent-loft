@@ -9,8 +9,14 @@ private struct WorkspaceWindowChrome: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
-            NotificationCenter.default.addObserver(self, selector: #selector(apply),
-                name: NSWindow.didExitFullScreenNotification, object: window)
+            let center = NotificationCenter.default
+            for name in [
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didEndSheetNotification,
+            ] {
+                center.addObserver(self, selector: #selector(apply), name: name, object: window)
+            }
             apply()
             // SwiftUI finishes installing the split-view toolbar after the content attaches.
             DispatchQueue.main.async { [weak self] in self?.apply() }
@@ -21,19 +27,21 @@ private struct WorkspaceWindowChrome: NSViewRepresentable {
             super.viewWillMove(toWindow: newWindow)
         }
 
-        @objc private func apply() {
+        @objc func apply() {
             guard let window, !window.styleMask.contains(.fullScreen) else { return }
             let required: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             if !window.styleMask.isSuperset(of: required) { window.styleMask.formUnion(required) }
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
+            if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
+            if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
             for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-                window.standardWindowButton(button)?.isHidden = false
+                if let control = window.standardWindowButton(button), control.isHidden {
+                    control.isHidden = false
+                }
             }
         }
     }
     func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ nsView: Probe, context: Context) {}
+    func updateNSView(_ nsView: Probe, context: Context) { nsView.apply() }
 }
 
 struct MainShellView: View {
