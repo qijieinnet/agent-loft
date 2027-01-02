@@ -40,25 +40,24 @@ public actor LoftTerminalClient {
         let token = try await apiClient.validAccessToken()
         let ep = await apiClient.currentEndpoint()
         let baseURL = ep.baseURL
-        let headers = ep.validatedHeaders(for: baseURL)
-        self.activeAccessToken = token
-        self.activeBaseURL = baseURL
-
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+        guard let wsURL = LoftURLBuilder.buildWebSocketURL(
+            baseURL: baseURL,
+            path: "/ws/term",
+            query: [
+                URLQueryItem(name: "id", value: terminalId),
+                URLQueryItem(name: "since", value: String(since))
+            ]
+        ) else {
             throw LoftWSError.notConnected
         }
-        components.scheme = (components.scheme == "https") ? "wss" : "ws"
-        components.path = "/ws/term"
-        components.queryItems = [
-            URLQueryItem(name: "id", value: terminalId),
-            URLQueryItem(name: "since", value: String(since))
-        ]
-        guard let wsURL = components.url else { throw LoftWSError.notConnected }
+        let headers = ep.validatedWebSocketHeaders(for: wsURL)
+        self.activeAccessToken = token
+        self.activeBaseURL = baseURL
 
         var request = URLRequest(url: wsURL, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-        LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &request)
+        LoftURLBuilder.attachGatewayCookies(from: session, for: wsURL, to: &request)
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
@@ -134,6 +133,8 @@ public actor LoftTerminalClient {
 
     private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
+        guard let timeoutTask = pingTimeouts.removeValue(forKey: seq) else { return }
+        timeoutTask.cancel()
         if let error {
             handleDisconnect(for: task, reason: error.localizedDescription, closeCode: nil)
         } else {

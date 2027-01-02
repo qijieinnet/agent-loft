@@ -41,12 +41,22 @@ struct LoftTLSUntrustedError: Error, LocalizedError, Equatable {
             return "证书尚未受信任（\(host)），请确认指纹：\(fingerprint.prefix(16))…"
         case .pinnedFingerprintMismatch:
             return "服务器证书指纹已变更（\(host)），请核对新指纹：\(fingerprint.prefix(16))…"
+        case .certificateValidationFailed(let reason):
+            return "\(reason)（\(host)）"
         }
     }
 }
 
 struct PendingTLSTrustPrompt: Identifiable, Equatable {
-    var id: String { "\(serverProfileId)::\(host)::\(fingerprint)::\(kind.rawValue)" }
+    private var kindKey: String {
+        switch kind {
+        case .untrustedCertificate: return "untrusted"
+        case .pinnedFingerprintMismatch: return "mismatch"
+        case .certificateValidationFailed(let reason): return "invalid:\(reason)"
+        }
+    }
+
+    var id: String { "\(serverProfileId)::\(host)::\(fingerprint)::\(kindKey)" }
     let serverProfileId: String
     let serverName: String
     let host: String
@@ -311,6 +321,7 @@ final class FleetStore {
     private var netMonitorTask: Task<Void, Never>?
     private var netDebounceTask: Task<Void, Never>?
     private var recoveryTasks: [String: Task<Void, Never>] = [:]
+    private var pendingUpgradeProfiles: Set<String> = []
     private var consecutiveAuthRecoveries: [String: Int] = [:]
     private var mergingProfiles: Set<String> = []
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
@@ -474,31 +485,61 @@ final class FleetStore {
         canonical: ServerProfile,
         duplicate: ServerProfile,
         canonicalUserId: String?,
-        duplicateUserId: String?
+        duplicateUserId: String?,
+        requiresConfirmedOwner: Bool = false
     ) -> Bool {
         guard let cSid = canonical.serverId, !cSid.isEmpty, !cSid.hasPrefix("legacy:"),
               let dSid = duplicate.serverId, cSid == dSid else {
             return false
         }
-        if let cFP = canonical.trustedFingerprint, !cFP.isEmpty, cFP != "legacy-unverified",
-           let dFP = duplicate.trustedFingerprint, !dFP.isEmpty, dFP != "legacy-unverified",
-           cFP != dFP {
+        let cFP = (canonical.trustedFingerprint?.isEmpty == false && canonical.trustedFingerprint != "legacy-unverified")
+            ? canonical.trustedFingerprint : nil
+        let dFP = (duplicate.trustedFingerprint?.isEmpty == false && duplicate.trustedFingerprint != "legacy-unverified")
+            ? duplicate.trustedFingerprint : nil
+        if let cFP, let dFP, cFP != dFP {
             return false
         }
-        if let cUid = canonicalUserId, !cUid.isEmpty,
-           let dUid = duplicateUserId, !dUid.isEmpty,
-           cUid != dUid {
+        if requiresConfirmedOwner, (cFP != nil) != (dFP != nil) {
+            return false
+        }
+        let cUid = canonicalUserId?.isEmpty == false ? canonicalUserId : nil
+        let dUid = duplicateUserId?.isEmpty == false ? duplicateUserId : nil
+        if let cUid, let dUid, cUid != dUid {
+            return false
+        }
+        if requiresConfirmedOwner && (cUid == nil || dUid == nil) {
             return false
         }
         return true
     }
 
     private func knownUserId(for profileId: String) -> String? {
-        if let live = currentUserByServer[profileId]?.id, !live.isEmpty { return live }
+        // Prefer persisted Keychain credentials over in-memory cache so re-login immediately reflects the new owner.
         if let stored = try? credentialStore.loadCredentials(forServerProfileId: profileId)?.user?.id, !stored.isEmpty {
             return stored
         }
+        if let live = currentUserByServer[profileId]?.id, !live.isEmpty { return live }
         return nil
+    }
+
+    private static func mergeStoredGatewayCookieJSONs(canonicalJSON: String?, duplicateJSON: String?) -> String? {
+        let decoder = JSONDecoder()
+        let canonItems = canonicalJSON?.data(using: .utf8).flatMap { try? decoder.decode([StoredGatewayCookie].self, from: $0) } ?? []
+        let dupItems = duplicateJSON?.data(using: .utf8).flatMap { try? decoder.decode([StoredGatewayCookie].self, from: $0) } ?? []
+        var merged = canonItems
+        var seen = Set(canonItems.map { "\($0.domain.lowercased())|\($0.path)|\($0.name)" })
+        for item in dupItems {
+            let key = "\(item.domain.lowercased())|\(item.path)|\(item.name)"
+            if seen.insert(key).inserted {
+                merged.append(item)
+            }
+        }
+        guard !merged.isEmpty,
+              let data = try? JSONEncoder().encode(merged),
+              let json = String(data: data, encoding: .utf8) else {
+            return canonicalJSON ?? duplicateJSON
+        }
+        return json
     }
 
     /// Merges duplicate `ServerProfile` entries that resolve to the exact same `serverId` AND same user account
@@ -522,7 +563,6 @@ final class FleetStore {
                 (try? credentialStore.loadCredentials(forServerProfileId: p.id)) != nil
             }) ?? group[0]
 
-            let canonicalUserId = knownUserId(for: canonical.id)
             var combined = canonical
             var mergedAnyInGroup = false
 
@@ -532,21 +572,80 @@ final class FleetStore {
                       !mergingProfiles.contains(combined.id), !mergingProfiles.contains(dup.id) else {
                     continue
                 }
-                let dupUserId = knownUserId(for: dup.id)
-                guard Self.canSafelyMerge(
-                    canonical: combined,
-                    duplicate: dup,
-                    canonicalUserId: canonicalUserId ?? knownUserId(for: combined.id),
-                    duplicateUserId: dupUserId
-                ) else {
-                    continue
-                }
 
                 mergingProfiles.insert(combined.id)
                 mergingProfiles.insert(dup.id)
                 defer {
                     mergingProfiles.remove(combined.id)
                     mergingProfiles.remove(dup.id)
+                }
+
+                // Read outbox & credentials strictly (throwing) before making merge safety decisions.
+                let dupOutbox: [OutboxEntry]
+                let canonOutbox: [OutboxEntry]
+                do {
+                    if let db = database {
+                        dupOutbox = try await db.pendingOutbox(serverProfileId: dup.id)
+                        canonOutbox = try await db.pendingOutbox(serverProfileId: combined.id)
+                    } else {
+                        dupOutbox = []
+                        canonOutbox = []
+                    }
+                } catch {
+                    continue
+                }
+
+                let dupPrefix = "\(dup.id)::"
+                let canonPrefix = "\(combined.id)::"
+                let dupDraftUploads = stagedUploadsByConv.filter { $0.key.hasPrefix(dupPrefix) && !$0.value.isEmpty }
+                let dupHasDrafts = draftTextByConv.contains { $0.key.hasPrefix(dupPrefix) && !$0.value.isEmpty }
+                    || draftTextByChannelBucket.contains { $0.key.hasPrefix(dupPrefix) && !$0.value.isEmpty }
+                    || !dupDraftUploads.isEmpty
+                let canonHasDrafts = draftTextByConv.contains { $0.key.hasPrefix(canonPrefix) && !$0.value.isEmpty }
+                    || draftTextByChannelBucket.contains { $0.key.hasPrefix(canonPrefix) && !$0.value.isEmpty }
+                    || stagedUploadsByConv.contains { $0.key.hasPrefix(canonPrefix) && !$0.value.isEmpty }
+
+                let prevCanonCreds: DeviceCredentials?
+                let dupCreds: DeviceCredentials?
+                let prevCanonCookies: String?
+                let dupCookies: String?
+                let prevCanonCFSecret: String?
+                let prevCanonCFOrigins: String?
+                let prevCanonCFClientId: String?
+                let dupCFSecret: String?
+                do {
+                    prevCanonCreds = try credentialStore.loadCredentials(forServerProfileId: combined.id)
+                    dupCreds = try credentialStore.loadCredentials(forServerProfileId: dup.id)
+                    prevCanonCookies = try credentialStore.loadSecret(account: "gateway-cookies:\(combined.id)")
+                    dupCookies = try credentialStore.loadSecret(account: "gateway-cookies:\(dup.id)")
+                    prevCanonCFSecret = try credentialStore.loadSecret(account: "cf-secret:\(combined.id)")
+                    prevCanonCFOrigins = try credentialStore.loadSecret(account: "cf-secret-origins:\(combined.id)")
+                    prevCanonCFClientId = try credentialStore.loadSecret(account: "cf-secret-client-id:\(combined.id)")
+                    dupCFSecret = try loadBoundCFSecretThrowing(for: dup)
+                } catch {
+                    // Never treat Keychain read failures as absent secrets.
+                    continue
+                }
+
+                let requiresConfirmedOwner = !dupOutbox.isEmpty || !canonOutbox.isEmpty
+                    || dupHasDrafts || canonHasDrafts
+                    || (prevCanonCreds != nil && dupCreds != nil)
+                let canonicalUserId = knownUserId(for: combined.id)
+                let dupUserId = knownUserId(for: dup.id)
+                guard Self.canSafelyMerge(
+                    canonical: combined,
+                    duplicate: dup,
+                    canonicalUserId: canonicalUserId,
+                    duplicateUserId: dupUserId,
+                    requiresConfirmedOwner: requiresConfirmedOwner
+                ) else {
+                    continue
+                }
+
+                // Also verify no outbox row in dup belongs to a different user than canonical!
+                if let canonicalUserId, !canonicalUserId.isEmpty,
+                   dupOutbox.contains(where: { $0.ownerUserId?.isEmpty == false && $0.ownerUserId != canonicalUserId }) {
+                    continue
                 }
 
                 var candidate = combined
@@ -568,39 +667,76 @@ final class FleetStore {
                 candidate.allowInsecureRemoteHTTP = allowInsecure
                 candidate.updatedAt = Date()
 
-                // 1. Copy staged outbox attachment files to canonical staging dir BEFORE mutating SQLite or deleting dup.
+                // Pre-check multi-WAN CF gateway compatibility: never silently drop & delete dup's CF secret!
+                var cfMigrationPayload: (secret: String, origins: String, clientId: String, gateway: GatewayAuthConfig)? = nil
+                if let dupSecret = dupCFSecret {
+                    let dupScoped = dup.runtimeScopedGateway()
+                    let canonScoped = candidate.runtimeScopedGateway()
+                    let dupClientId = dupScoped.cfAccessClientId ?? ""
+                    let dupOrigin = dupScoped.allowedOrigins.first?.lowercased() ?? ""
+                    if !canonScoped.allowedOrigins.isEmpty {
+                        // Candidate already has its own gateway config: only safe to merge if identical origin, clientId, and secret.
+                        let canonOrigin = canonScoped.allowedOrigins.first?.lowercased() ?? ""
+                        let canonClientId = canonScoped.cfAccessClientId ?? ""
+                        let canonBoundSecret = try? loadBoundCFSecretThrowing(for: candidate)
+                        guard canonOrigin == dupOrigin, canonClientId == dupClientId, canonBoundSecret == dupSecret else {
+                            continue
+                        }
+                    } else {
+                        // Candidate has no gateway yet: only safe if dup's origin matches candidate's primary HTTPS WAN endpoint.
+                        guard dupScoped.allowedOrigins.count == 1,
+                              !dupClientId.isEmpty,
+                              let primaryWAN = candidate.primaryHTTPSWANEndpoint,
+                              dupOrigin == primaryWAN.canonicalOrigin else {
+                            continue
+                        }
+                        candidate.gateway = dupScoped
+                        cfMigrationPayload = (
+                            secret: dupSecret,
+                            origins: dupScoped.allowedOrigins.sorted().joined(separator: ","),
+                            clientId: dupClientId,
+                            gateway: dupScoped
+                        )
+                    }
+                }
+
+                // 1. Copy ALL staged outbox attachment files AND staged draft attachment files to canonical staging dir.
+                //    Abort cleanly if ANY referenced attachment file is missing or cannot be copied!
                 var copiedStagingFiles: [String] = []
                 var pathRewrites: [String: String] = [:]
                 var stagingCopyFailed = false
-                if let db = database, let dupOutbox = try? await db.pendingOutbox(serverProfileId: dup.id), !dupOutbox.isEmpty {
-                    let neededPaths = Set(dupOutbox.flatMap(\.allLocalFilePaths))
-                    if !neededPaths.isEmpty {
-                        if let destDir = Self.stagingDirectory(for: candidate.id) {
-                            do {
-                                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-                                for oldPath in neededPaths {
-                                    guard FileManager.default.fileExists(atPath: oldPath) else { continue }
-                                    let oldURL = URL(fileURLWithPath: oldPath)
-                                    let newURL = destDir.appendingPathComponent(oldURL.lastPathComponent)
-                                    if oldURL.standardizedFileURL.path != newURL.standardizedFileURL.path {
-                                        if FileManager.default.fileExists(atPath: newURL.path) {
-                                            try FileManager.default.removeItem(at: newURL)
-                                        }
-                                        try FileManager.default.copyItem(at: oldURL, to: newURL)
-                                        guard FileManager.default.fileExists(atPath: newURL.path) else {
-                                            stagingCopyFailed = true
-                                            break
-                                        }
-                                        copiedStagingFiles.append(newURL.path)
-                                    }
-                                    pathRewrites[oldPath] = newURL.path
+                let outboxPaths = Set(dupOutbox.flatMap(\.allLocalFilePaths))
+                let draftPaths = Set(dupDraftUploads.values.flatMap { $0.compactMap(\.localPath) }.filter { !$0.isEmpty })
+                let allNeededPaths = outboxPaths.union(draftPaths)
+                if !allNeededPaths.isEmpty {
+                    if let destDir = Self.stagingDirectory(for: candidate.id) {
+                        do {
+                            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                            for oldPath in allNeededPaths {
+                                guard FileManager.default.fileExists(atPath: oldPath) else {
+                                    stagingCopyFailed = true
+                                    break
                                 }
-                            } catch {
-                                stagingCopyFailed = true
+                                let oldURL = URL(fileURLWithPath: oldPath)
+                                let newURL = destDir.appendingPathComponent(oldURL.lastPathComponent)
+                                if oldURL.standardizedFileURL.path != newURL.standardizedFileURL.path {
+                                    if FileManager.default.fileExists(atPath: newURL.path) {
+                                        try FileManager.default.removeItem(at: newURL)
+                                    }
+                                    try FileManager.default.copyItem(at: oldURL, to: newURL)
+                                    guard FileManager.default.fileExists(atPath: newURL.path) else {
+                                        stagingCopyFailed = true
+                                        break
+                                    }
+                                    copiedStagingFiles.append(newURL.path)
+                                }
+                                pathRewrites[oldPath] = newURL.path
                             }
-                        } else {
+                        } catch {
                             stagingCopyFailed = true
                         }
+                    } else {
+                        stagingCopyFailed = true
                     }
                 }
                 if stagingCopyFailed {
@@ -608,88 +744,155 @@ final class FleetStore {
                     continue
                 }
 
-                // 2. Migrate Keychain secrets using throwing writes + read-back verification BEFORE committing/deleting dup.
+                // 2. Migrate Keychain secrets using throwing writes + read-back verification + exact per-key rollback.
                 var migratedGatewayCookies = false
-                var wroteCreds = false
-                var wroteCookies = false
-                var wroteCF = false
+                var touchedCreds = false
+                var touchedCookies = false
+                var touchedCFSecret = false
+                var touchedCFOrigins = false
+                var touchedCFClientId = false
                 do {
-                    if (try credentialStore.loadCredentials(forServerProfileId: candidate.id)) == nil,
-                       let dupCreds = try credentialStore.loadCredentials(forServerProfileId: dup.id) {
+                    if prevCanonCreds == nil, let dupCreds {
+                        touchedCreds = true
                         try credentialStore.saveCredentials(dupCreds, forServerProfileId: candidate.id)
                         guard (try credentialStore.loadCredentials(forServerProfileId: candidate.id)) != nil else {
                             throw KeychainStoreError.invalidData
                         }
-                        wroteCreds = true
                     }
 
-                    if (try credentialStore.loadSecret(account: "gateway-cookies:\(candidate.id)")) == nil,
-                       let dupCookies = try credentialStore.loadSecret(account: "gateway-cookies:\(dup.id)") {
-                        try credentialStore.saveSecret(dupCookies, account: "gateway-cookies:\(candidate.id)")
-                        guard (try credentialStore.loadSecret(account: "gateway-cookies:\(candidate.id)")) == dupCookies else {
-                            throw KeychainStoreError.invalidData
+                    if let dupCookies, !dupCookies.isEmpty {
+                        let mergedCookieJSON: String
+                        if let prevCanonCookies, !prevCanonCookies.isEmpty {
+                            mergedCookieJSON = Self.mergeStoredGatewayCookieJSONs(
+                                canonicalJSON: prevCanonCookies,
+                                duplicateJSON: dupCookies
+                            ) ?? prevCanonCookies
+                        } else {
+                            mergedCookieJSON = dupCookies
                         }
-                        wroteCookies = true
-                        migratedGatewayCookies = true
-                    }
-
-                    // Only migrate CF Access secret when candidate has NO bound gateway AND dup's bound origin
-                    // matches candidate's primary HTTPS WAN endpoint (so runtimeScopedGateway will honor it).
-                    if candidate.runtimeScopedGateway().allowedOrigins.isEmpty {
-                        let dupScoped = dup.runtimeScopedGateway()
-                        if dupScoped.allowedOrigins.count == 1,
-                           let primaryWAN = candidate.primaryHTTPSWANEndpoint,
-                           dupScoped.allowedOrigins[0].lowercased() == primaryWAN.canonicalOrigin,
-                           let dupSecret = loadBoundCFSecret(for: dup) {
-                            candidate.gateway = dupScoped
-                            let boundOrigins = dupScoped.allowedOrigins.sorted().joined(separator: ",")
-                            try credentialStore.saveSecret(dupSecret, account: "cf-secret:\(candidate.id)")
-                            try credentialStore.saveSecret(boundOrigins, account: "cf-secret-origins:\(candidate.id)")
-                            guard loadBoundCFSecret(for: candidate) == dupSecret else {
+                        if mergedCookieJSON != prevCanonCookies {
+                            touchedCookies = true
+                            try credentialStore.saveSecret(mergedCookieJSON, account: "gateway-cookies:\(candidate.id)")
+                            guard (try credentialStore.loadSecret(account: "gateway-cookies:\(candidate.id)")) == mergedCookieJSON else {
                                 throw KeychainStoreError.invalidData
                             }
-                            wroteCF = true
+                            migratedGatewayCookies = true
                         }
                     }
 
-                    // 3. Commit profile upsert + outbox path rewrite + dup deletion in ONE atomic SQLite transaction.
+                    if let cfMig = cfMigrationPayload {
+                        touchedCFSecret = true
+                        try credentialStore.saveSecret(cfMig.secret, account: "cf-secret:\(candidate.id)")
+                        touchedCFOrigins = true
+                        try credentialStore.saveSecret(cfMig.origins, account: "cf-secret-origins:\(candidate.id)")
+                        touchedCFClientId = true
+                        try credentialStore.saveSecret(cfMig.clientId, account: "cf-secret-client-id:\(candidate.id)")
+                        guard (try loadBoundCFSecretThrowing(for: candidate)) == cfMig.secret else {
+                            throw KeychainStoreError.invalidData
+                        }
+                    }
+
+                    // 3. Commit profile upsert + outbox path rewrite (verifying ALL rows rewritten) + dup deletion atomically.
                     if let db = database {
                         try await db.commitProfileMerge(
                             canonicalProfile: candidate,
                             duplicateProfileId: dup.id,
-                            pathRewrites: pathRewrites
+                            pathRewrites: pathRewrites,
+                            requireAllLocalPathsRewritten: true
                         )
                     }
                 } catch {
-                    // Roll back staged files & newly migrated secrets; keep duplicate profile intact!
+                    // Roll back staged files & restore every touched Keychain key to its exact pre-merge state!
                     for p in copiedStagingFiles { try? FileManager.default.removeItem(atPath: p) }
-                    if wroteCreds { try? credentialStore.deleteCredentials(forServerProfileId: candidate.id) }
-                    if wroteCookies { try? credentialStore.deleteSecret(account: "gateway-cookies:\(candidate.id)") }
-                    if wroteCF {
-                        try? credentialStore.deleteSecret(account: "cf-secret:\(candidate.id)")
-                        try? credentialStore.deleteSecret(account: "cf-secret-origins:\(candidate.id)")
+                    if touchedCreds {
+                        if let prev = prevCanonCreds {
+                            try? credentialStore.saveCredentials(prev, forServerProfileId: candidate.id)
+                        } else {
+                            try? credentialStore.deleteCredentials(forServerProfileId: candidate.id)
+                        }
+                    }
+                    if touchedCookies {
+                        if let prev = prevCanonCookies {
+                            try? credentialStore.saveSecret(prev, account: "gateway-cookies:\(candidate.id)")
+                        } else {
+                            try? credentialStore.deleteSecret(account: "gateway-cookies:\(candidate.id)")
+                        }
+                    }
+                    if touchedCFSecret {
+                        if let prev = prevCanonCFSecret {
+                            try? credentialStore.saveSecret(prev, account: "cf-secret:\(candidate.id)")
+                        } else {
+                            try? credentialStore.deleteSecret(account: "cf-secret:\(candidate.id)")
+                        }
+                    }
+                    if touchedCFOrigins {
+                        if let prev = prevCanonCFOrigins {
+                            try? credentialStore.saveSecret(prev, account: "cf-secret-origins:\(candidate.id)")
+                        } else {
+                            try? credentialStore.deleteSecret(account: "cf-secret-origins:\(candidate.id)")
+                        }
+                    }
+                    if touchedCFClientId {
+                        if let prev = prevCanonCFClientId {
+                            try? credentialStore.saveSecret(prev, account: "cf-secret-client-id:\(candidate.id)")
+                        } else {
+                            try? credentialStore.deleteSecret(account: "cf-secret-client-id:\(candidate.id)")
+                        }
                     }
                     continue
                 }
 
-                // 4. Commit succeeded: inject migrated cookies into any already-created URLSession, preserve drafts, remap tabs, detach dup.
+                // 4. Commit succeeded: inject migrated cookies into any already-created URLSession, preserve drafts & staged uploads, remap tabs, detach dup.
                 if migratedGatewayCookies, let existingSession = sessionsByServer[candidate.id] {
                     restoreGatewayCookies(forProfileId: candidate.id, into: existingSession.configuration.httpCookieStorage)
                 }
 
-                let dupPrefix = "\(dup.id)::"
-                let canonPrefix = "\(candidate.id)::"
                 for (k, text) in draftTextByConv where k.hasPrefix(dupPrefix) && !text.isEmpty {
                     let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
-                    if (draftTextByConv[targetKey] ?? "").isEmpty {
+                    let existingText = draftTextByConv[targetKey] ?? ""
+                    if existingText.isEmpty {
                         draftTextByConv[targetKey] = text
+                    } else if existingText != text {
+                        draftTextByConv[targetKey] = existingText + "\n\n" + text
                     }
                 }
                 for (k, text) in draftTextByChannelBucket where k.hasPrefix(dupPrefix) && !text.isEmpty {
                     let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
-                    if (draftTextByChannelBucket[targetKey] ?? "").isEmpty {
+                    let existingText = draftTextByChannelBucket[targetKey] ?? ""
+                    if existingText.isEmpty {
                         draftTextByChannelBucket[targetKey] = text
+                    } else if existingText != text {
+                        draftTextByChannelBucket[targetKey] = existingText + "\n\n" + text
                     }
+                }
+                for (k, uploads) in dupDraftUploads {
+                    let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
+                    let remapped = uploads.map { item -> StagedUpload in
+                        let newPath = item.localPath.flatMap { pathRewrites[$0] ?? $0 }
+                        var copy = StagedUpload(id: item.id, name: item.name, kind: item.kind, size: item.size, localPath: newPath)
+                        copy.state = item.state
+                        return copy
+                    }
+                    stagedUploadsByConv[targetKey, default: []].append(contentsOf: remapped)
+                    stagedUploadsByConv.removeValue(forKey: k)
+                }
+                for (k, quote) in quoteByConv where k.hasPrefix(dupPrefix) {
+                    let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
+                    if quoteByConv[targetKey] == nil { quoteByConv[targetKey] = quote }
+                }
+                for (k, quote) in quoteByChannelBucket where k.hasPrefix(dupPrefix) {
+                    let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
+                    if quoteByChannelBucket[targetKey] == nil { quoteByChannelBucket[targetKey] = quote }
+                }
+                for (k, bots) in mentionedBotIdsByChannelBucket where k.hasPrefix(dupPrefix) && !bots.isEmpty {
+                    let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
+                    if (mentionedBotIdsByChannelBucket[targetKey] ?? []).isEmpty {
+                        mentionedBotIdsByChannelBucket[targetKey] = bots
+                    }
+                }
+                for (k, botId) in preferredBotByChannelBucket where k.hasPrefix(dupPrefix) {
+                    let targetKey = canonPrefix + k.dropFirst(dupPrefix.count)
+                    if preferredBotByChannelBucket[targetKey] == nil { preferredBotByChannelBucket[targetKey] = botId }
                 }
 
                 combined = candidate
@@ -739,6 +942,7 @@ final class FleetStore {
     private func detachDuplicateProfileWithoutLogout(_ profile: ServerProfile, skipDatabaseDelete: Bool = false) async {
         connectionGenerations[profile.id] = (connectionGenerations[profile.id] ?? 0) &+ 1
         recoveryTasks.removeValue(forKey: profile.id)?.cancel()
+        pendingUpgradeProfiles.remove(profile.id)
         reconnectTasks.removeValue(forKey: profile.id)?.cancel()
         reconnectAttempts.removeValue(forKey: profile.id)
         consecutiveAuthRecoveries.removeValue(forKey: profile.id)
@@ -758,6 +962,7 @@ final class FleetStore {
         try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
         try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
         try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profile.id)")
+        try? credentialStore.deleteSecret(account: "cf-secret-client-id:\(profile.id)")
         try? credentialStore.deleteSecret(account: "gateway-cookies:\(profile.id)")
         if !skipDatabaseDelete {
             try? await database?.deleteServerProfile(id: profile.id)
@@ -1094,13 +1299,16 @@ final class FleetStore {
         let normalizedNewOrigins = Set(allowedGatewayOrigins.map { $0.lowercased() })
         let oldAllowedOrigins = Set((existing?.gateway.allowedOrigins ?? []).map { $0.lowercased() })
         let wanOriginChanged = (existing != nil) && (normalizedNewOrigins != oldAllowedOrigins)
+        let normalizedNewClientId = cfAccessClientId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveClientId = (normalizedNewClientId?.isEmpty == false) ? normalizedNewClientId : nil
+        let cfClientIdChanged = (existing != nil) && (existing?.gateway.cfAccessClientId != effectiveClientId)
 
         if let secret = cfAccessClientSecret, !secret.isEmpty, normalizedNewOrigins.isEmpty {
             throw EndpointProbeError.invalidResponse(400)
         }
 
         let effectiveAllowedOrigins: [String]
-        if wanOriginChanged && (cfAccessClientSecret?.isEmpty != false) {
+        if (wanOriginChanged || cfClientIdChanged) && (cfAccessClientSecret?.isEmpty != false) {
             effectiveAllowedOrigins = []
         } else {
             effectiveAllowedOrigins = Array(normalizedNewOrigins).sorted()
@@ -1119,7 +1327,7 @@ final class FleetStore {
             icon: icon.isEmpty ? (identity?.icon ?? existing?.icon ?? "🖥️") : icon,
             endpoints: endpoints,
             gateway: GatewayAuthConfig(
-                cfAccessClientId: (cfAccessClientId?.isEmpty == true || (wanOriginChanged && cfAccessClientSecret?.isEmpty != false)) ? nil : cfAccessClientId,
+                cfAccessClientId: (effectiveClientId == nil || ((wanOriginChanged || cfClientIdChanged) && cfAccessClientSecret?.isEmpty != false)) ? nil : effectiveClientId,
                 allowedOrigins: effectiveAllowedOrigins,
                 customHeaders: existing?.gateway.customHeaders ?? [:]
             ),
@@ -1135,10 +1343,10 @@ final class FleetStore {
         let stagedSecret: String?
         if let secret = cfAccessClientSecret, !secret.isEmpty {
             stagedSecret = secret
-        } else if !wanOriginChanged,
+        } else if !wanOriginChanged, !cfClientIdChanged,
                   let existing,
-                  !(cfAccessClientId?.isEmpty == true),
-                  existing.gateway.cfAccessClientId == cfAccessClientId {
+                  effectiveClientId != nil,
+                  existing.gateway.cfAccessClientId == effectiveClientId {
             stagedSecret = loadBoundCFSecret(for: runtimeProfile)
         } else {
             stagedSecret = nil
@@ -1164,7 +1372,7 @@ final class FleetStore {
             for ep in profile.endpoints where ep.isHTTPS {
                 if let host = ep.url.host()?.lowercased(),
                    failure.tlsFailedHosts.contains(host),
-                   let issue = stagedDelegate.lastObservedIssue(forHost: host),
+                   let issue = failure.tlsIssuesByHost[host] ?? stagedDelegate.lastObservedIssue(forHost: host),
                    profile.trustedTLSCertFingerprints[host] != issue.fingerprint.lowercased() {
                     throw LoftTLSUntrustedError(host: host, fingerprint: issue.fingerprint, kind: issue.kind)
                 }
@@ -1182,16 +1390,69 @@ final class FleetStore {
 
         let scopedHeaders = profile.runtimeScopedGateway().scopedHeaders(for: resolved.endpoint, cfAccessClientSecret: stagedSecret)
 
+        // Snapshot pre-existing SQLite & Keychain state for symmetric rollback on any persistence error.
+        let prevProfile = existing
+        let prevCreds = existing != nil ? (try? credentialStore.loadCredentials(forServerProfileId: profile.id)) : nil
+        let prevCFSecret = existing != nil ? (try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)")) : nil
+        let prevCFOrigins = existing != nil ? (try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)")) : nil
+        let prevCFClientId = existing != nil ? (try? credentialStore.loadSecret(account: "cf-secret-client-id:\(profile.id)")) : nil
+        let prevCookies = existing != nil ? (try? credentialStore.loadSecret(account: "gateway-cookies:\(profile.id)")) : nil
+
+        func rollbackPersistedState(dbWritten: Bool, credsWritten: Bool) async {
+            if dbWritten {
+                if let prevProfile {
+                    try? await database?.upsertServerProfile(prevProfile)
+                } else {
+                    try? await database?.deleteServerProfile(id: profile.id)
+                }
+            }
+            if credsWritten {
+                if let prevCreds {
+                    try? credentialStore.saveCredentials(prevCreds, forServerProfileId: profile.id)
+                } else {
+                    try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
+                }
+            }
+            if let prevCFSecret {
+                try? credentialStore.saveSecret(prevCFSecret, account: "cf-secret:\(profile.id)")
+            } else {
+                try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
+            }
+            if let prevCFOrigins {
+                try? credentialStore.saveSecret(prevCFOrigins, account: "cf-secret-origins:\(profile.id)")
+            } else {
+                try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profile.id)")
+            }
+            if let prevCFClientId {
+                try? credentialStore.saveSecret(prevCFClientId, account: "cf-secret-client-id:\(profile.id)")
+            } else {
+                try? credentialStore.deleteSecret(account: "cf-secret-client-id:\(profile.id)")
+            }
+            if let prevCookies {
+                try? credentialStore.saveSecret(prevCookies, account: "gateway-cookies:\(profile.id)")
+            } else {
+                try? credentialStore.deleteSecret(account: "gateway-cookies:\(profile.id)")
+            }
+        }
+
         if resolved.identity.protocolVersion < 1 {
-            try await database?.upsertServerProfile(profile)
-            try commitStagedGatewayCredentials(
-                profileId: profile.id,
-                cfAccessClientId: cfAccessClientId,
-                cfAccessClientSecret: cfAccessClientSecret,
-                normalizedNewOrigins: normalizedNewOrigins,
-                wanOriginChanged: wanOriginChanged,
-                initialGatewayCookies: initialGatewayCookies
-            )
+            var dbWritten = false
+            do {
+                try await database?.upsertServerProfile(profile)
+                dbWritten = true
+                try commitStagedGatewayCredentials(
+                    profileId: profile.id,
+                    cfAccessClientId: effectiveClientId,
+                    cfAccessClientSecret: cfAccessClientSecret,
+                    normalizedNewOrigins: normalizedNewOrigins,
+                    wanOriginChanged: wanOriginChanged,
+                    cfClientIdChanged: cfClientIdChanged,
+                    initialGatewayCookies: initialGatewayCookies
+                )
+            } catch {
+                await rollbackPersistedState(dbWritten: dbWritten, credsWritten: false)
+                throw error
+            }
             let liveSession = sessionFor(profile: profile.withRuntimeScopedGateway())
             for cookie in initialGatewayCookies {
                 liveSession.configuration.httpCookieStorage?.setCookie(cookie)
@@ -1215,8 +1476,9 @@ final class FleetStore {
             )
         }
 
-        let previousCreds = existing != nil ? (try? credentialStore.loadCredentials(forServerProfileId: profile.id)) : nil
-        var loggedInNewCreds = false
+        // Perform login in staged mode (`deviceId: nil`, `persistCredentials: false`) so we NEVER revoke the
+        // old server session or overwrite formal Keychain credentials before SQLite & Keychain commit succeed.
+        var stagedLoginResp: DeviceLoginResponse? = nil
         if !password.isEmpty {
             let stagedAPI = LoftAPIClient(
                 profileId: profile.id,
@@ -1227,39 +1489,54 @@ final class FleetStore {
                 session: stagedSession
             )
             let deviceName = Host.current().localizedName ?? "Mac"
-            _ = try await stagedAPI.deviceLogin(
+            stagedLoginResp = try await stagedAPI.deviceLogin(
                 name: username?.isEmpty == true ? nil : username,
                 password: password,
                 deviceName: deviceName,
                 platform: "macos",
-                deviceId: previousCreds?.deviceId
+                deviceId: nil,
+                persistCredentials: false
             )
-            loggedInNewCreds = true
         }
 
-        // Persist SQLite profile & Keychain gateway secrets; roll back newly created credentials on DB failure.
+        // Persist SQLite profile, new device credentials & Keychain gateway secrets with full symmetric rollback.
+        var dbWritten = false
+        var credsWritten = false
         do {
             try await database?.upsertServerProfile(profile)
+            dbWritten = true
+            if let loginResp = stagedLoginResp {
+                let newCreds = DeviceCredentials(
+                    deviceId: loginResp.deviceId,
+                    accessToken: loginResp.accessToken,
+                    refreshToken: loginResp.refreshToken,
+                    expiresAt: loginResp.expiresAt,
+                    refreshExpiresAt: loginResp.refreshExpiresAt,
+                    user: loginResp.user
+                )
+                try credentialStore.saveCredentials(newCreds, forServerProfileId: profile.id)
+                credsWritten = true
+            }
             try commitStagedGatewayCredentials(
                 profileId: profile.id,
-                cfAccessClientId: cfAccessClientId,
+                cfAccessClientId: effectiveClientId,
                 cfAccessClientSecret: cfAccessClientSecret,
                 normalizedNewOrigins: normalizedNewOrigins,
                 wanOriginChanged: wanOriginChanged,
+                cfClientIdChanged: cfClientIdChanged,
                 initialGatewayCookies: initialGatewayCookies
             )
         } catch {
-            if loggedInNewCreds {
-                if let previousCreds {
-                    try? credentialStore.saveCredentials(previousCreds, forServerProfileId: profile.id)
-                } else {
-                    try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
-                }
-            }
+            await rollbackPersistedState(dbWritten: dbWritten, credsWritten: credsWritten)
             throw error
         }
 
-        // All validation & persistence succeeded: apply to live session & state.
+        // All validation & persistence succeeded: update owner identity immediately before merge check (fixes P0-05).
+        if let loginResp = stagedLoginResp {
+            currentUserByServer[profile.id] = loginResp.user
+        }
+
+        // Apply to live session & state.
         clearResolvedTLSTrustPrompts(serverProfileId: profile.id)
         let liveSession = sessionFor(profile: profile.withRuntimeScopedGateway())
         for cookie in initialGatewayCookies {
@@ -1295,38 +1572,37 @@ final class FleetStore {
         cfAccessClientSecret: String?,
         normalizedNewOrigins: Set<String>,
         wanOriginChanged: Bool,
+        cfClientIdChanged: Bool,
         initialGatewayCookies: [HTTPCookie]
     ) throws {
-        if let secret = cfAccessClientSecret, !secret.isEmpty {
+        if let secret = cfAccessClientSecret, !secret.isEmpty, let clientId = cfAccessClientId, !clientId.isEmpty {
             let bound = normalizedNewOrigins.sorted().joined(separator: ",")
             try credentialStore.saveSecret(secret, account: "cf-secret:\(profileId)")
-            do {
-                try credentialStore.saveSecret(bound, account: "cf-secret-origins:\(profileId)")
-            } catch {
-                try? credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
-                throw error
-            }
-        } else if cfAccessClientId?.isEmpty == true || wanOriginChanged {
-            try? credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
-            try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profileId)")
+            try credentialStore.saveSecret(bound, account: "cf-secret-origins:\(profileId)")
+            try credentialStore.saveSecret(clientId, account: "cf-secret-client-id:\(profileId)")
+        } else if cfAccessClientId == nil || wanOriginChanged || cfClientIdChanged {
+            try credentialStore.deleteSecret(account: "cf-secret:\(profileId)")
+            try credentialStore.deleteSecret(account: "cf-secret-origins:\(profileId)")
+            try credentialStore.deleteSecret(account: "cf-secret-client-id:\(profileId)")
         }
         if !initialGatewayCookies.isEmpty {
-            persistGatewayCookies(initialGatewayCookies, forProfileId: profileId)
+            try persistGatewayCookiesThrowing(initialGatewayCookies, forProfileId: profileId)
         }
     }
 
-    /// Loads stored Cloudflare Access secret ONLY when BOTH runtime gateway scope AND Keychain origin binding
-    /// contain the exact same single primary HTTPS WAN origin (blocks legacy multi-origin configs, fixes P0-01).
-    func loadBoundCFSecret(for profile: ServerProfile) -> String? {
+    /// Loads stored Cloudflare Access secret ONLY when runtime gateway scope, Keychain origin binding,
+    /// AND Keychain Client ID binding all match (blocks cross-origin and changed-clientId reuse, fixes P0-01).
+    func loadBoundCFSecretThrowing(for profile: ServerProfile) throws -> String? {
         let effectiveGateway = profile.runtimeScopedGateway()
         guard effectiveGateway.allowedOrigins.count == 1,
-              let targetOrigin = effectiveGateway.allowedOrigins.first?.lowercased() else {
+              let targetOrigin = effectiveGateway.allowedOrigins.first?.lowercased(),
+              let targetClientId = effectiveGateway.cfAccessClientId, !targetClientId.isEmpty else {
             return nil
         }
-        guard let secret = try? credentialStore.loadSecret(account: "cf-secret:\(profile.id)"), !secret.isEmpty else {
+        guard let secret = try credentialStore.loadSecret(account: "cf-secret:\(profile.id)"), !secret.isEmpty else {
             return nil
         }
-        guard let boundRaw = try? credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty else {
+        guard let boundRaw = try credentialStore.loadSecret(account: "cf-secret-origins:\(profile.id)"), !boundRaw.isEmpty else {
             return nil
         }
         let boundList = boundRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
@@ -1334,7 +1610,16 @@ final class FleetStore {
         guard boundList.count == 1, boundList[0] == targetOrigin else {
             return nil
         }
+        if let boundClientId = try credentialStore.loadSecret(account: "cf-secret-client-id:\(profile.id)"),
+           !boundClientId.isEmpty,
+           boundClientId != targetClientId {
+            return nil
+        }
         return secret
+    }
+
+    func loadBoundCFSecret(for profile: ServerProfile) -> String? {
+        try? loadBoundCFSecretThrowing(for: profile)
     }
 
     /// Narrows any legacy multi-origin persisted profiles on startup so historical dual-WAN configs never leak secrets on auto-reconnect.
@@ -1390,6 +1675,7 @@ final class FleetStore {
         // Invalidate all in-flight async connection/sync tasks immediately (fixes P1-06)
         connectionGenerations[profile.id] = (connectionGenerations[profile.id] ?? 0) &+ 1
         recoveryTasks.removeValue(forKey: profile.id)?.cancel()
+        pendingUpgradeProfiles.remove(profile.id)
         reconnectTasks.removeValue(forKey: profile.id)?.cancel()
         reconnectAttempts.removeValue(forKey: profile.id)
         consecutiveAuthRecoveries.removeValue(forKey: profile.id)
@@ -1411,10 +1697,11 @@ final class FleetStore {
         purgeProfileRuntimeState(for: profile)
         openTabs.removeAll { $0.serverProfileId == profile.id }
         if activeTab?.serverProfileId == profile.id { activeTab = openTabs.last }
-        // Clean device credentials, CF secret, origin binding, gateway cookies, and cascade-delete SQLite cache (fixes P1-06)
+        // Clean device credentials, CF secret, origin/clientId binding, gateway cookies, and cascade-delete SQLite cache (fixes P1-06)
         try? credentialStore.deleteCredentials(forServerProfileId: profile.id)
         try? credentialStore.deleteSecret(account: "cf-secret:\(profile.id)")
         try? credentialStore.deleteSecret(account: "cf-secret-origins:\(profile.id)")
+        try? credentialStore.deleteSecret(account: "cf-secret-client-id:\(profile.id)")
         try? credentialStore.deleteSecret(account: "gateway-cookies:\(profile.id)")
         try? await database?.deleteServerProfile(id: profile.id)
     }
@@ -1493,14 +1780,18 @@ final class FleetStore {
         await connectServer(profile)
     }
 
-    func persistGatewayCookies(_ cookies: [HTTPCookie], forProfileId profileId: String) {
+    func persistGatewayCookiesThrowing(_ cookies: [HTTPCookie], forProfileId profileId: String) throws {
         let stored = cookies.compactMap(StoredGatewayCookie.init(cookie:))
-        guard !stored.isEmpty,
-              let data = try? JSONEncoder().encode(stored),
-              let json = String(data: data, encoding: .utf8) else {
-            return
+        guard !stored.isEmpty else { return }
+        let data = try JSONEncoder().encode(stored)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw KeychainStoreError.invalidData
         }
-        try? credentialStore.saveSecret(json, account: "gateway-cookies:\(profileId)")
+        try credentialStore.saveSecret(json, account: "gateway-cookies:\(profileId)")
+    }
+
+    func persistGatewayCookies(_ cookies: [HTTPCookie], forProfileId profileId: String) {
+        try? persistGatewayCookiesThrowing(cookies, forProfileId: profileId)
     }
 
     func restoreGatewayCookies(forProfileId profileId: String, into storage: HTTPCookieStorage?) {
@@ -1579,15 +1870,26 @@ final class FleetStore {
         }
     }
 
-    /// Idempotently dismisses a specific TLS prompt by ID so SwiftUI's button action + `isPresented`
-    /// setter firing back-to-back can never dequeue a second server's prompt.
+    /// Idempotently dismisses a specific TLS prompt by ID.
+    /// Synchronously clears `pendingTLSTrustPrompt` to `nil` and defers advancing to the next queued prompt
+    /// onto the next MainActor turn so SwiftUI's `isPresented.set(false)` firing immediately after the
+    /// Cancel button action sees `nil` and NEVER double-dequeues the second server's prompt (fixes P1-01).
     func dismissTLSTrustPrompt(id: String) {
         guard pendingTLSTrustPrompt?.id == id || queuedTLSTrustPrompts.contains(where: { $0.id == id }) else {
             return
         }
         queuedTLSTrustPrompts.removeAll { $0.id == id }
         if pendingTLSTrustPrompt?.id == id {
-            pendingTLSTrustPrompt = queuedTLSTrustPrompts.first
+            pendingTLSTrustPrompt = nil
+            scheduleNextTLSTrustPromptIfNeeded()
+        }
+    }
+
+    private func scheduleNextTLSTrustPromptIfNeeded() {
+        guard pendingTLSTrustPrompt == nil, !queuedTLSTrustPrompts.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.pendingTLSTrustPrompt == nil else { return }
+            self.pendingTLSTrustPrompt = self.queuedTLSTrustPrompts.first
         }
     }
 
@@ -1599,7 +1901,8 @@ final class FleetStore {
     private func removeTLSTrustPrompts(forServerProfileId serverProfileId: String) {
         queuedTLSTrustPrompts.removeAll { $0.serverProfileId == serverProfileId }
         if pendingTLSTrustPrompt?.serverProfileId == serverProfileId {
-            pendingTLSTrustPrompt = queuedTLSTrustPrompts.first
+            pendingTLSTrustPrompt = nil
+            scheduleNextTLSTrustPromptIfNeeded()
         }
     }
 
@@ -1725,24 +2028,36 @@ final class FleetStore {
                 throw error
             }
         } catch EndpointProbeError.gatewayLoginRequired(let url) {
+            guard connectionGenerations[profile.id] == gen else { return }
             statuses[profile.id] = .gatewayAuthRequired(url)
         } catch LoftAPIError.gatewayLoginRequired(let url) {
+            guard connectionGenerations[profile.id] == gen else { return }
             statuses[profile.id] = .gatewayAuthRequired(url)
         } catch LoftAPIError.missingCredentials, LoftAPIError.unauthorized {
+            guard connectionGenerations[profile.id] == gen else { return }
             if let api = apiClients[profile.id], let me = try? await api.fetchMe(), me.needsSetup {
+                guard connectionGenerations[profile.id] == gen else { return }
                 statuses[profile.id] = .setupRequired
             } else {
+                guard connectionGenerations[profile.id] == gen else { return }
                 statuses[profile.id] = .authRequired
             }
         } catch let raceFailure as EndpointRaceFailure {
             guard connectionGenerations[profile.id] == gen else { return }
             var foundTLS = false
-            if let delegate = trustDelegatesByServer[profile.id] {
-                for ep in profile.endpoints where ep.isHTTPS {
-                    if let host = ep.url.host()?.lowercased(),
-                       raceFailure.tlsFailedHosts.contains(host),
-                       let issue = delegate.lastObservedIssue(forHost: host),
-                       profile.trustedTLSCertFingerprints[host] != issue.fingerprint.lowercased() {
+            var foundBlockingTLS = false
+            let delegate = trustDelegatesByServer[profile.id]
+            for ep in profile.endpoints where ep.isHTTPS {
+                if let host = ep.url.host()?.lowercased(),
+                   raceFailure.tlsFailedHosts.contains(host),
+                   let issue = raceFailure.tlsIssuesByHost[host] ?? delegate?.lastObservedIssue(forHost: host) {
+                    if case .certificateValidationFailed(let reason) = issue.kind {
+                        statuses[profile.id] = .error("\(reason)（\(host)）")
+                        foundTLS = true
+                        foundBlockingTLS = true
+                        break
+                    }
+                    if profile.trustedTLSCertFingerprints[host] != issue.fingerprint.lowercased() {
                         enqueueTLSTrustPrompt(PendingTLSTrustPrompt(
                             serverProfileId: profile.id,
                             serverName: profile.name,
@@ -1755,17 +2070,28 @@ final class FleetStore {
                             : "证书尚未受信任（\(host)），请确认指纹"
                         statuses[profile.id] = .error(label)
                         foundTLS = true
+                        foundBlockingTLS = true
                         break
                     }
                 }
             }
-            if !foundTLS {
-                statuses[profile.id] = .error(raceFailure.localizedDescription)
-            }
-            // Even when one endpoint (e.g. self-signed LAN) failed TLS, keep auto-reconnecting
-            // if another endpoint (e.g. WAN 502) failed transiently (fixes P1-02).
-            if !foundTLS || raceFailure.hasRetryableNonTLSFailure {
-                scheduleReconnect(profileId: profile.id)
+            if let gwURL = raceFailure.gatewayLoginURL {
+                if !foundBlockingTLS {
+                    statuses[profile.id] = .gatewayAuthRequired(gwURL)
+                }
+                // If another endpoint (e.g. LAN) failed with a transient retryable error, keep auto-reconnecting!
+                if raceFailure.hasRetryableNonTLSFailure {
+                    scheduleReconnect(profileId: profile.id)
+                }
+            } else {
+                if !foundTLS {
+                    statuses[profile.id] = .error(raceFailure.localizedDescription)
+                }
+                // Even when one endpoint (e.g. self-signed LAN) failed TLS, keep auto-reconnecting
+                // if another endpoint (e.g. WAN 502) failed transiently (fixes P1-02).
+                if !foundTLS || raceFailure.hasRetryableNonTLSFailure {
+                    scheduleReconnect(profileId: profile.id)
+                }
             }
         } catch {
             guard connectionGenerations[profile.id] == gen else { return }
@@ -1936,6 +2262,10 @@ final class FleetStore {
         let trimmed = quotePrefix + rawTrimmed
 
         // Always persist into the unified idempotent outbox FIRST; NEVER clear draft if DB fails (fixes P1-03)
+        guard !mergingProfiles.contains(conv.serverProfileId) else {
+            lastActionError = "正在合并重复服务器配置，请稍后重试，草稿已保留"
+            return false
+        }
         guard let db = database else {
             lastActionError = "本地发送队列未就绪，草稿已保留"
             return false
@@ -1948,7 +2278,8 @@ final class FleetStore {
             text: trimmed,
             uploadIds: staged.compactMap(\.uploadID),
             localFilePaths: staged.compactMap(\.localPath),
-            attachments: structuredAttachments
+            attachments: structuredAttachments,
+            ownerUserId: knownUserId(for: conv.serverProfileId)
         )
         do {
             try await db.enqueueOutbox(entry)
@@ -1992,11 +2323,21 @@ final class FleetStore {
         let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
         let text = (prompt + extra).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        guard !mergingProfiles.contains(serverProfileId) else {
+            lastActionError = "正在合并重复服务器配置，请稍后重试"
+            return
+        }
         guard let db = database else {
             lastActionError = "本地发送队列未就绪"
             return
         }
-        let entry = OutboxEntry(kind: .conv, serverProfileId: serverProfileId, convKey: convKey, text: text)
+        let entry = OutboxEntry(
+            kind: .conv,
+            serverProfileId: serverProfileId,
+            convKey: convKey,
+            text: text,
+            ownerUserId: knownUserId(for: serverProfileId)
+        )
         do {
             try await db.enqueueOutbox(entry)
             beginSentPin(bucket: "\(serverProfileId)::\(convKey)", entry: entry, waitForStart: true)
@@ -2033,6 +2374,10 @@ final class FleetStore {
 
     func stageAttachment(_ data: Data, name: String, server: String, bucket: String) {
         guard bucket.hasPrefix(server + "::") else { return }
+        guard !mergingProfiles.contains(server) else {
+            lastActionError = "正在合并重复服务器配置，请稍后重试"
+            return
+        }
         guard data.count <= 50 * 1024 * 1024 else {
             lastActionError = "\(name) 超过 50 MB"
             return
@@ -2395,6 +2740,10 @@ final class FleetStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !staged.isEmpty else { return false }
         guard staged.allSatisfy(\.canQueue) else { return false }
+        guard !mergingProfiles.contains(serverProfileId) else {
+            lastActionError = "正在合并重复服务器配置，请稍后重试，草稿已保留"
+            return false
+        }
         guard let db = database else {
             lastActionError = "本地发送队列未就绪，草稿已保留"
             return false
@@ -2411,7 +2760,8 @@ final class FleetStore {
             localFilePaths: staged.compactMap(\.localPath),
             attachments: staged.map(\.attachment),
             replyToId: replyToId,
-            quoteText: quoteText
+            quoteText: quoteText,
+            ownerUserId: knownUserId(for: serverProfileId)
         )
         do {
             try await db.enqueueOutbox(entry)
@@ -2795,13 +3145,27 @@ final class FleetStore {
             }
             guard !endpoints.isEmpty else { continue }
             let incomingNonLocalOrigins = Set(endpoints.filter { $0.kind == .wan || $0.kind == .overlay }.map(\.canonicalOrigin))
+            let baseDirectoryId = "hub_\(profileId)_\(item.id)"
 
             // 1. Exact serverId match (authoritative identity)
             var matchedIndex: Int? = nil
             if let sid = itemServerId {
                 matchedIndex = profiles.firstIndex(where: { $0.serverId == sid })
             }
-            // 2. Fallback origin match ONLY when neither side has a conflicting serverId,
+            // 2. Stable directory-entry ID match (prevents duplicate IDs & SQLite overwrites on repeated syncs, fixes P0-04).
+            //    If the existing profile with `baseDirectoryId` belongs to a DIFFERENT confirmed `serverId`,
+            //    NEVER overwrite or reuse its credential/session namespace — allocate a fresh independent profile ID below.
+            if matchedIndex == nil,
+               let sameIdIdx = profiles.firstIndex(where: { $0.id == baseDirectoryId }) {
+                let existingAtId = profiles[sameIdIdx]
+                let existingSid = (existingAtId.serverId?.isEmpty == false && existingAtId.serverId?.hasPrefix("legacy:") != true)
+                    ? existingAtId.serverId : nil
+                let identityConflict = (existingSid != nil && itemServerId != nil && existingSid != itemServerId)
+                if !identityConflict {
+                    matchedIndex = sameIdIdx
+                }
+            }
+            // 3. Fallback origin match ONLY when neither side has a conflicting serverId,
             //    and ONLY on globally meaningful WAN/overlay origins (never merge distinct hosts on 127.0.0.1/LAN IP).
             if matchedIndex == nil && !incomingNonLocalOrigins.isEmpty {
                 matchedIndex = profiles.firstIndex(where: { p in
@@ -2822,11 +3186,16 @@ final class FleetStore {
                    let sid = itemServerId, pSid != sid {
                     continue
                 }
-                // Only merge new HTTPS/loopback endpoints; directory sync MUST NEVER auto-enable plain remote HTTP.
+                // Only merge new HTTPS or loopback endpoints; directory sync MUST NEVER auto-accept
+                // unapproved remote plaintext HTTP endpoints even if the profile previously allowed one.
                 var existingOrigins = Set(existing.endpoints.map(\.canonicalOrigin))
                 var changed = false
+                if existing.serverId == nil, let sid = itemServerId {
+                    existing.serverId = sid
+                    changed = true
+                }
                 for ep in endpoints where existingOrigins.insert(ep.canonicalOrigin).inserted {
-                    guard ep.isLoopback || ep.isHTTPS || existing.allowInsecureRemoteHTTP else { continue }
+                    guard ep.isLoopback || ep.isHTTPS else { continue }
                     existing.endpoints.append(ep)
                     changed = true
                 }
@@ -2839,10 +3208,19 @@ final class FleetStore {
                 continue
             }
 
-            // Scope directory-imported ID by hub profileId to prevent cross-hub collisions (fixes P1-08).
-            // Never auto-enable `allowInsecureRemoteHTTP` from untrusted directory metadata; user must explicitly opt in.
+            // Guarantee a collision-free profile ID so a changed serverId at the same directory slot
+            // NEVER overwrites the previous server's SQLite row or inherits its Keychain/session namespace.
+            var newProfileId = baseDirectoryId
+            if profiles.contains(where: { $0.id == newProfileId }) {
+                if let sid = itemServerId {
+                    newProfileId = "\(baseDirectoryId)_\(sid)"
+                }
+                while profiles.contains(where: { $0.id == newProfileId }) {
+                    newProfileId = "\(baseDirectoryId)_\(UUID().uuidString.prefix(8).lowercased())"
+                }
+            }
             let peer = ServerProfile(
-                id: "hub_\(profileId)_\(item.id)",
+                id: newProfileId,
                 serverId: itemServerId,
                 name: item.name,
                 icon: item.icon ?? "🌐",
@@ -3197,21 +3575,37 @@ final class FleetStore {
                 // Never disturb loopback, user-action-gated, or already-in-flight connections.
                 continue
             case .connected, .error, .offline, .none:
-                // Coalesce concurrent wake & network-path triggers into one recovery task per server.
+                // Coalesce concurrent wake & network-path triggers into one recovery task per server,
+                // while preserving any higher-priority upgrade request arriving mid-wake (fixes P1-04).
+                if allowHigherPriorityUpgrade {
+                    pendingUpgradeProfiles.insert(profile.id)
+                }
                 if let existing = recoveryTasks[profile.id] {
                     tasks.append(existing)
                     continue
                 }
                 let task = Task { [weak self] in
                     guard let self else { return }
-                    defer { self.recoveryTasks.removeValue(forKey: profile.id) }
+                    defer {
+                        self.recoveryTasks.removeValue(forKey: profile.id)
+                        self.pendingUpgradeProfiles.remove(profile.id)
+                    }
                     guard let latest = self.profiles.first(where: { $0.id == profile.id }) else { return }
                     switch self.statuses[latest.id] {
                     case .connected(.local, _), .authRequired, .gatewayAuthRequired, .setupRequired, .serverUpgradeRequired, .probing, .connecting:
                         return
                     case .connected:
-                        await self.verifyOrUpgradeConnectedServer(latest, allowUpgrade: allowHigherPriorityUpgrade)
+                        let shouldUpgradeInitially = allowHigherPriorityUpgrade || (self.pendingUpgradeProfiles.remove(latest.id) != nil)
+                        await self.verifyOrUpgradeConnectedServer(latest, allowUpgrade: shouldUpgradeInitially)
+                        // If a network transition requested upgrade while wake liveness check was in flight, run upgrade probe now.
+                        if !shouldUpgradeInitially && self.pendingUpgradeProfiles.remove(latest.id) != nil {
+                            if let refreshed = self.profiles.first(where: { $0.id == latest.id }),
+                               case .connected = self.statuses[refreshed.id] {
+                                await self.probeHigherPriorityUpgradeIfConnected(refreshed)
+                            }
+                        }
                     case .error, .offline, .none:
+                        self.pendingUpgradeProfiles.remove(latest.id)
                         self.reconnectAttempts.removeValue(forKey: latest.id)
                         await self.connectServer(latest)
                     }
@@ -3229,8 +3623,13 @@ final class FleetStore {
             let alive = await ws.probeLivenessNow(timeoutSeconds: 5)
             guard alive, connectionGenerations[profile.id] == gen else { return }
         }
-        guard allowUpgrade,
-              case .connected = statuses[profile.id],
+        guard allowUpgrade else { return }
+        await probeHigherPriorityUpgradeIfConnected(profile, expectedGeneration: gen)
+    }
+
+    private func probeHigherPriorityUpgradeIfConnected(_ profile: ServerProfile, expectedGeneration: UInt64? = nil) async {
+        let gen = expectedGeneration ?? connectionGenerations[profile.id]
+        guard case .connected = statuses[profile.id],
               let current = resolvedEndpoints[profile.id] else {
             return
         }
@@ -3316,6 +3715,13 @@ final class FleetStore {
                         self.voiceCall.stop()
                     }
                     self.statuses[profileId] = .gatewayAuthRequired(url)
+
+                case .forbidden(let reason):
+                    self.quotaTimers.removeValue(forKey: profileId)?.cancel()
+                    if self.voiceCall.activeServerProfileId == profileId {
+                        self.voiceCall.stop()
+                    }
+                    self.statuses[profileId] = .error(reason)
 
                 case .disconnected(let reason, let revoked, let failedToken):
                     self.quotaTimers.removeValue(forKey: profileId)?.cancel()
@@ -3750,6 +4156,14 @@ final class FleetStore {
         guard let db = database else { return }
         guard let entries = try? await db.pendingOutbox(serverProfileId: profileId), !entries.isEmpty else { return }
         for entry in entries {
+            guard !mergingProfiles.contains(profileId) else { break }
+            // Protect against cross-account delivery if the server profile was re-logged in as a different user (fixes P0-05)
+            if let owner = entry.ownerUserId, !owner.isEmpty,
+               let activeOwner = knownUserId(for: profileId), !activeOwner.isEmpty,
+               owner != activeOwner {
+                try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: "该待发消息属于其他账号，已暂停自动发送")
+                continue
+            }
             // Protect against double-triggering after 24h backend idempotency window expires (fixes P1-03)
             if entry.isPastIdempotencyWindow {
                 try? await db.markOutboxAttempt(clientMsgId: entry.clientMsgId, error: "已超过 24 小时幂等期，请手动确认是否重发")

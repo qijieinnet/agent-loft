@@ -4,6 +4,7 @@ public enum LoftWSEvent: Sendable {
     case connected(epoch: String, seq: Int64, version: String?)
     case disconnected(reason: String, authRevoked: Bool, failedAccessToken: String?)
     case gatewayAuthRequired(URL)
+    case forbidden(String)
     case replay(convKey: String, reset: Bool, latestConvSeq: Int64?, seq: Int64, busy: Bool, pending: [InteractionRecord])
     case hubSeq(convKey: String, seq: Int64)
     case streamDelta(convKey: String, text: String)
@@ -59,7 +60,7 @@ public actor LoftWebSocketClient {
     private var pingTask: Task<Void, Never>?
     private var pingSequence: UInt64 = 0
     private var pingTimeouts: [UInt64: Task<Void, Never>] = [:]
-    private var livenessWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var livenessWaiters: [(seq: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
     private var helloTimeoutTask: Task<Void, Never>?
     private var nextRequestId: Int = 0
     private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
@@ -107,18 +108,12 @@ public actor LoftWebSocketClient {
         let token = try await apiClient.validAccessToken()
         let ep = await apiClient.currentEndpoint()
         let baseURL = ep.baseURL
-        let headers = ep.validatedHeaders(for: baseURL)
+        guard let wsURL = LoftURLBuilder.buildWebSocketURL(baseURL: baseURL, path: "/ws") else {
+            throw LoftWSError.notConnected
+        }
+        let headers = ep.validatedWebSocketHeaders(for: wsURL)
         self.activeAccessToken = token
         self.activeBaseURL = baseURL
-
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw LoftWSError.notConnected
-        }
-        components.scheme = (components.scheme == "https") ? "wss" : "ws"
-        components.path = "/ws"
-        guard let wsURL = components.url else {
-            throw LoftWSError.notConnected
-        }
 
         var request = URLRequest(url: wsURL, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -126,7 +121,7 @@ public actor LoftWebSocketClient {
             request.setValue(v, forHTTPHeaderField: k)
         }
         // Forward per-server gateway cookies (e.g. Cloudflare Access `CF_Authorization`) explicitly on wss:// upgrade.
-        LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &request)
+        LoftURLBuilder.attachGatewayCookies(from: session, for: wsURL, to: &request)
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
@@ -265,7 +260,7 @@ public actor LoftWebSocketClient {
         let liveness = livenessWaiters
         livenessWaiters.removeAll()
         for waiter in liveness {
-            waiter.resume(returning: false)
+            waiter.continuation.resume(returning: false)
         }
         helloTimeoutTask?.cancel()
         helloTimeoutTask = nil
@@ -310,13 +305,14 @@ public actor LoftWebSocketClient {
     public func probeLivenessNow(timeoutSeconds: Double = 6) async -> Bool {
         guard let task = socketTask, !stopped else { return false }
         return await withCheckedContinuation { continuation in
-            livenessWaiters.append(continuation)
-            sendPing(on: task, pongTimeoutSeconds: timeoutSeconds)
+            let seq = sendPing(on: task, pongTimeoutSeconds: timeoutSeconds)
+            livenessWaiters.append((seq: seq, continuation: continuation))
         }
     }
 
-    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) {
-        guard socketTask === task else { return }
+    @discardableResult
+    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) -> UInt64 {
+        guard socketTask === task else { return pingSequence }
         pingSequence &+= 1
         let seq = pingSequence
         // Fire app-level ping without blocking the actor on a stalled send buffer.
@@ -333,13 +329,26 @@ public actor LoftWebSocketClient {
                 await self?.handlePingResult(for: task, seq: seq, error: error)
             }
         }
+        return seq
     }
 
-    private func resolveLivenessWaiters(_ alive: Bool) {
-        let pending = livenessWaiters
-        livenessWaiters.removeAll()
-        for waiter in pending {
-            waiter.resume(returning: alive)
+    private func resolveLivenessWaiters(upTo maxSeq: UInt64?, alive: Bool) {
+        if let maxSeq {
+            var remaining: [(seq: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
+            for waiter in livenessWaiters {
+                if waiter.seq <= maxSeq {
+                    waiter.continuation.resume(returning: alive)
+                } else {
+                    remaining.append(waiter)
+                }
+            }
+            livenessWaiters = remaining
+        } else {
+            let pending = livenessWaiters
+            livenessWaiters.removeAll()
+            for waiter in pending {
+                waiter.continuation.resume(returning: alive)
+            }
         }
     }
 
@@ -357,12 +366,15 @@ public actor LoftWebSocketClient {
 
     private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
+        // Ignore stale callbacks for pings already satisfied by inbound traffic or earlier pongs.
+        guard let timeoutTask = pingTimeouts.removeValue(forKey: seq) else { return }
+        timeoutTask.cancel()
         if let error {
             clearPingTimeoutsUpTo(nil)
             handleDisconnect(for: task, reason: error.localizedDescription, authRevoked: false)
         } else {
             clearPingTimeoutsUpTo(seq)
-            resolveLivenessWaiters(true)
+            resolveLivenessWaiters(upTo: seq, alive: true)
         }
     }
 
@@ -373,8 +385,9 @@ public actor LoftWebSocketClient {
 
     private func markInboundLiveness(for task: URLSessionWebSocketTask) {
         guard socketTask === task else { return }
-        clearPingTimeoutsUpTo(nil)
-        resolveLivenessWaiters(true)
+        let confirmedSeq = pingSequence
+        clearPingTimeoutsUpTo(confirmedSeq)
+        resolveLivenessWaiters(upTo: confirmedSeq, alive: true)
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
@@ -405,6 +418,12 @@ public actor LoftWebSocketClient {
                         await self.handleGatewayAuthRequired(for: task, url: baseURL)
                         return
                     }
+                    if closeCode == 4403 || httpStatus == 403 {
+                        let closeReason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                        let msg = (closeReason?.isEmpty == false ? closeReason! : "当前账号无访问权限")
+                        await self.handleForbidden(for: task, reason: msg)
+                        return
+                    }
                     await self.handleDisconnect(
                         for: task,
                         reason: error.localizedDescription,
@@ -421,6 +440,14 @@ public actor LoftWebSocketClient {
         tearDownSocketOnly()
         if !stopped {
             emit(.gatewayAuthRequired(url))
+        }
+    }
+
+    private func handleForbidden(for task: URLSessionWebSocketTask, reason: String) {
+        guard socketTask === task else { return }
+        tearDownSocketOnly()
+        if !stopped {
+            emit(.forbidden(reason))
         }
     }
 
@@ -504,8 +531,9 @@ public actor LoftWebSocketClient {
             }
 
         case "pong":
-            clearPingTimeoutsUpTo(nil)
-            resolveLivenessWaiters(true)
+            let confirmedSeq = pingSequence
+            clearPingTimeoutsUpTo(confirmedSeq)
+            resolveLivenessWaiters(upTo: confirmedSeq, alive: true)
 
         case "ix", "ch-ix":
             if let ixRaw = object["interaction"],

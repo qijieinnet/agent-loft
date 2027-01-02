@@ -8,9 +8,19 @@ import Security
 /// Security guarantee: if a host has a pinned SHA-256 fingerprint, a mismatched certificate
 /// is STRICTLY REJECTED (never falls back to system default trust).
 public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-    public enum ObservedTLSIssueKind: String, Sendable, Equatable {
+    public enum ObservedTLSIssueKind: Sendable, Equatable {
         case untrustedCertificate
         case pinnedFingerprintMismatch
+        case certificateValidationFailed(String)
+
+        public var allowsTOFUTrust: Bool {
+            switch self {
+            case .untrustedCertificate, .pinnedFingerprintMismatch:
+                return true
+            case .certificateValidationFailed:
+                return false
+            }
+        }
     }
 
     public struct ObservedTLSIssue: Sendable, Equatable {
@@ -141,18 +151,39 @@ public final class TOFUTrustDelegate: NSObject, URLSessionDelegate, URLSessionTa
         // the certificate. Valid CA-signed certs (e.g. Cloudflare / Let's Encrypt) MUST NOT be
         // recorded as untrusted, otherwise subsequent HTTP 5xx/timeout errors falsely trigger
         // self-signed certificate prompts and pin short-lived CA leaf certificates.
-        if SecTrustEvaluateWithError(serverTrust, nil) {
+        var evalError: CFError?
+        if SecTrustEvaluateWithError(serverTrust, &evalError) {
             lock.withLock { _ = observedIssues.removeValue(forKey: host) }
         } else if let actual {
+            let issueKind = Self.classifyTrustFailure(evalError)
             lock.withLock {
                 observedIssues[host] = ObservedTLSIssue(
                     host: host,
                     fingerprint: actual,
-                    kind: .untrustedCertificate
+                    kind: issueKind
                 )
             }
         }
         completionHandler(.performDefaultHandling, nil)
+    }
+
+    /// Distinguishes expired / wrong-hostname / revoked certificates from self-signed/unknown-root
+    /// certificates so system validation errors are not blindly presented as TOFU prompts.
+    static func classifyTrustFailure(_ error: CFError?) -> ObservedTLSIssueKind {
+        guard let error else { return .untrustedCertificate }
+        let code = OSStatus(CFErrorGetCode(error))
+        let desc = (CFErrorCopyDescription(error) as String?) ?? ""
+        let lower = desc.lowercased()
+        if code == errSecCertificateExpired || lower.contains("expired") || lower.contains("not yet valid") {
+            return .certificateValidationFailed("服务器 TLS 证书已过期或尚未生效")
+        }
+        if code == errSecHostNameMismatch || lower.contains("hostname") || lower.contains("host name") {
+            return .certificateValidationFailed("服务器 TLS 证书域名不匹配")
+        }
+        if code == errSecCertificateRevoked || lower.contains("revoked") {
+            return .certificateValidationFailed("服务器 TLS 证书已被吊销")
+        }
+        return .untrustedCertificate
     }
 
     /// Blocks cross-origin redirects for requests carrying sensitive bodies or non-safe HTTP methods

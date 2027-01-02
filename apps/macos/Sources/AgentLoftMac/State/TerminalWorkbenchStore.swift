@@ -270,6 +270,7 @@ final class TerminalWorkbenchStore {
     // MARK: - Connection & Incremental Reconnect (`since`)
 
     private func detach(tab: TerminalTabModel) {
+        tab.connectGeneration &+= 1
         tab.reconnectTask?.cancel()
         tab.reconnectTask = nil
         tab.consumerTask?.cancel()
@@ -302,8 +303,30 @@ final class TerminalWorkbenchStore {
             let stream = await client.events()
             do {
                 try await client.attach(terminalId: tab.id, since: tab.receivedChars)
+            } catch LoftAPIError.gatewayLoginRequired(let url) {
+                guard tab.connectGeneration == gen, tab.client === client else { return }
+                tab.client = nil
+                self.updateLiveIndicator()
+                self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(url)
+                tab.state = .error("需要重新完成网关登录")
+                return
+            } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                guard tab.connectGeneration == gen, tab.client === client else { return }
+                tab.client = nil
+                self.updateLiveIndicator()
+                self.fleet.statuses[self.serverProfileId] = .authRequired
+                tab.state = .error("登录已失效，请重新登录服务器")
+                return
+            } catch LoftAPIError.serverError(let code, let message) where code == 403 {
+                guard tab.connectGeneration == gen, tab.client === client else { return }
+                tab.client = nil
+                self.updateLiveIndicator()
+                tab.state = .error(message.isEmpty ? "无权使用远程终端" : message)
+                return
             } catch {
                 guard tab.connectGeneration == gen, tab.client === client else { return }
+                tab.client = nil
+                self.updateLiveIndicator()
                 tab.state = .error(error.localizedDescription)
                 self.scheduleReconnect(tab: tab)
                 return

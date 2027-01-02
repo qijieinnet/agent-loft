@@ -118,7 +118,7 @@ struct AddServerSheet: View {
     @ViewState private var showGatewayOptions: Bool = false
     @ViewState private var probedIdentity: ServerIdentity? = nil
     @ViewState private var errorMessage: String? = nil
-    @ViewState private var pendingCertPin: (host: String, fingerprint: String)? = nil
+    @ViewState private var pendingCertPin: (host: String, fingerprint: String, kind: TOFUTrustDelegate.ObservedTLSIssueKind)? = nil
     @ViewState private var trustedCertPins: [String: String] = [:]
     @ViewState private var gatewayLoginURL: URL? = nil
     @ViewState private var capturedGatewayCookies: [HTTPCookie] = []
@@ -185,23 +185,35 @@ struct AddServerSheet: View {
 
                 if let pin = pendingCertPin {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("检测到未受信任的 TLS 证书（\(pin.host)）", systemImage: "lock.shield")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                        Text("SHA-256：\(pin.fingerprint)")
-                            .font(.caption2.monospaced())
-                            .textSelection(.enabled)
-                        Button("信任此指纹并继续") {
-                            trustedCertPins[pin.host.lowercased()] = pin.fingerprint.lowercased()
-                            pendingCertPin = nil
-                            errorMessage = nil
-                            Task { await probePrimary() }
+                        if case .certificateValidationFailed(let reason) = pin.kind {
+                            Label("\(reason)（\(pin.host)）", systemImage: "exclamationmark.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Text("SHA-256：\(pin.fingerprint)")
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                        } else {
+                            let title = pin.kind == .pinnedFingerprintMismatch
+                                ? "服务器 TLS 证书指纹已变更（\(pin.host)），请核对指纹谨防中间人攻击"
+                                : "检测到未受信任的 TLS 证书（\(pin.host)）"
+                            Label(title, systemImage: pin.kind == .pinnedFingerprintMismatch ? "exclamationmark.shield.fill" : "lock.shield")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(pin.kind == .pinnedFingerprintMismatch ? .red : .orange)
+                            Text("SHA-256：\(pin.fingerprint)")
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                            Button(pin.kind == .pinnedFingerprintMismatch ? "更新信任指纹并继续" : "信任此指纹并继续") {
+                                trustedCertPins[pin.host.lowercased()] = pin.fingerprint.lowercased()
+                                pendingCertPin = nil
+                                errorMessage = nil
+                                Task { await probePrimary() }
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
                     }
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill((pin.kind == .untrustedCertificate ? Color.orange : Color.red).opacity(0.1)))
                 }
 
                 if let identity = probedIdentity, identity.protocolVersion < 1 {
@@ -291,17 +303,12 @@ struct AddServerSheet: View {
                         showGatewayOptions = true
                     },
                     onCookiesCaptured: { cookies in
+                        // Stage captured cookies in the sheet until user explicitly clicks Save (fixes P2-02);
+                        // never mutate live session or Keychain cookies if the user cancels editing.
                         capturedGatewayCookies = cookies
                         gatewayLoginURL = nil
                         errorMessage = nil
-                        if let existing = editingProfile {
-                            Task {
-                                await fleet.applyGatewayCookies(cookies, for: existing)
-                                await probePrimary()
-                            }
-                        } else {
-                            Task { await probePrimary() }
-                        }
+                        Task { await probePrimary() }
                     }
                 )
             }
@@ -396,16 +403,19 @@ struct AddServerSheet: View {
             gatewayLoginURL = gwURL
             errorMessage = nil
         } catch let failure as EndpointRaceFailure {
+            if let gwURL = failure.gatewayLoginURL {
+                gatewayLoginURL = gwURL
+            }
             for ep in endpoints where ep.isHTTPS {
                 if let host = ep.url.host()?.lowercased(),
                    failure.tlsFailedHosts.contains(host),
-                   let issue = delegate.lastObservedIssue(forHost: host),
+                   let issue = failure.tlsIssuesByHost[host] ?? delegate.lastObservedIssue(forHost: host),
                    trustedCertPins[host] != issue.fingerprint.lowercased() {
-                    pendingCertPin = (host: host, fingerprint: issue.fingerprint)
+                    pendingCertPin = (host: host, fingerprint: issue.fingerprint, kind: issue.kind)
                     break
                 }
             }
-            errorMessage = failure.localizedDescription
+            errorMessage = failure.gatewayLoginURL == nil ? failure.localizedDescription : nil
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -437,7 +447,7 @@ struct AddServerSheet: View {
             gatewayLoginURL = gwURL
             errorMessage = nil
         } catch let tlsErr as LoftTLSUntrustedError {
-            pendingCertPin = (host: tlsErr.host, fingerprint: tlsErr.fingerprint)
+            pendingCertPin = (host: tlsErr.host, fingerprint: tlsErr.fingerprint, kind: tlsErr.kind)
             errorMessage = tlsErr.localizedDescription
         } catch {
             errorMessage = error.localizedDescription

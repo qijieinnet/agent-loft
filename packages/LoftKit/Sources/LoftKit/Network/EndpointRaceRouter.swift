@@ -35,6 +35,14 @@ public protocol EndpointProber: Sendable {
         headers: [String: String],
         timeout: TimeInterval
     ) async throws -> (identity: ServerIdentity, latencyMs: Int)
+
+    /// Returns any TLS challenge issue recorded by this prober's trust delegate for `host`,
+    /// allowing the router to distinguish true TLS pin cancellations from plain request cancellations.
+    func observedTLSIssue(forHost host: String) -> TOFUTrustDelegate.ObservedTLSIssue?
+}
+
+public extension EndpointProber {
+    func observedTLSIssue(forHost host: String) -> TOFUTrustDelegate.ObservedTLSIssue? { nil }
 }
 
 public final class URLEndpointProber: EndpointProber, Sendable {
@@ -42,6 +50,10 @@ public final class URLEndpointProber: EndpointProber, Sendable {
 
     public init(session: URLSession = .shared) {
         self.session = session
+    }
+
+    public func observedTLSIssue(forHost host: String) -> TOFUTrustDelegate.ObservedTLSIssue? {
+        (session.delegate as? TOFUTrustDelegate)?.lastObservedIssue(forHost: host)
     }
 
     public func probe(
@@ -137,14 +149,24 @@ public final class URLEndpointProber: EndpointProber, Sendable {
 public struct EndpointRaceFailure: Error, LocalizedError, Sendable {
     public let probeError: EndpointProbeError
     public let tlsFailedHosts: Set<String>
+    public let tlsIssuesByHost: [String: TOFUTrustDelegate.ObservedTLSIssue]
     public let hasRetryableNonTLSFailure: Bool
+    public let gatewayLoginURL: URL?
 
     public var errorDescription: String? { probeError.errorDescription }
 
-    public init(probeError: EndpointProbeError, tlsFailedHosts: Set<String>, hasRetryableNonTLSFailure: Bool) {
+    public init(
+        probeError: EndpointProbeError,
+        tlsFailedHosts: Set<String>,
+        tlsIssuesByHost: [String: TOFUTrustDelegate.ObservedTLSIssue] = [:],
+        hasRetryableNonTLSFailure: Bool,
+        gatewayLoginURL: URL? = nil
+    ) {
         self.probeError = probeError
         self.tlsFailedHosts = tlsFailedHosts
+        self.tlsIssuesByHost = tlsIssuesByHost
         self.hasRetryableNonTLSFailure = hasRetryableNonTLSFailure
+        self.gatewayLoginURL = gatewayLoginURL
     }
 }
 
@@ -193,9 +215,9 @@ public struct EndpointRaceRouter: Sendable {
         }
 
         enum Outcome: Sendable {
-            case success(ResolvedEndpoint, priority: Int)
-            case failure(String, priority: Int, host: String?, isTLS: Bool, retryable: Bool)
-            case gatewayAuth(URL, priority: Int)
+            case success(ResolvedEndpoint, priority: Int, order: Int)
+            case failure(String, priority: Int, host: String?, tlsIssue: TOFUTrustDelegate.ObservedTLSIssue?, isTLS: Bool, retryable: Bool)
+            case gatewayAuth(URL, priority: Int, order: Int)
             case graceExpired
             case cancelled
         }
@@ -208,7 +230,7 @@ public struct EndpointRaceRouter: Sendable {
 
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             var inFlightPriorities: [Int] = []
-            for endpoint in profile.endpoints {
+            for (orderIndex, endpoint) in profile.endpoints.enumerated() {
                 let epPriority = endpoint.effectivePriority
                 inFlightPriorities.append(epPriority)
                 group.addTask {
@@ -218,6 +240,7 @@ public struct EndpointRaceRouter: Sendable {
                             EndpointProbeError.insecureRemoteEndpointBlocked(endpoint.url.absoluteString).localizedDescription,
                             priority: epPriority,
                             host: endpoint.url.host()?.lowercased(),
+                            tlsIssue: nil,
                             isTLS: false,
                             retryable: false
                         )
@@ -237,6 +260,7 @@ public struct EndpointRaceRouter: Sendable {
                                 "\(endpoint.kind.displayLabel): \(EndpointProbeError.serverIdentityMismatch(expected: expectedServerId, actual: identity.serverId).localizedDescription)",
                                 priority: epPriority,
                                 host: endpoint.url.host()?.lowercased(),
+                                tlsIssue: nil,
                                 isTLS: false,
                                 retryable: false
                             )
@@ -248,24 +272,34 @@ public struct EndpointRaceRouter: Sendable {
                                 "\(endpoint.kind.displayLabel): \(EndpointProbeError.fingerprintMismatch(expected: expectedFingerprint, actual: identity.fingerprint).localizedDescription)",
                                 priority: epPriority,
                                 host: endpoint.url.host()?.lowercased(),
+                                tlsIssue: nil,
                                 isTLS: false,
                                 retryable: false
                             )
                         }
-                        return .success(ResolvedEndpoint(endpoint: endpoint, identity: identity, latencyMs: latencyMs), priority: epPriority)
+                        return .success(ResolvedEndpoint(endpoint: endpoint, identity: identity, latencyMs: latencyMs), priority: epPriority, order: orderIndex)
                     } catch EndpointProbeError.gatewayLoginRequired(let url) {
-                        return .gatewayAuth(url, priority: epPriority)
+                        return .gatewayAuth(url, priority: epPriority, order: orderIndex)
                     } catch is CancellationError {
                         return .cancelled
                     } catch {
-                        let isTLS = TOFUTrustDelegate.isTLSCertificateError(error)
-                        let isPinCancel = (error as? URLError)?.code == .cancelled && endpoint.isHTTPS
+                        let host = endpoint.url.host()?.lowercased()
+                        let observedIssue = (endpoint.isHTTPS && host != nil) ? prober.observedTLSIssue(forHost: host!) : nil
+                        let isTLSErr = TOFUTrustDelegate.isTLSCertificateError(error)
+                        let nsErr = error as NSError
+                        let isURLCancelled = (error as? URLError)?.code == .cancelled
+                            || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+                        // Only treat URLSession `.cancelled` as a TLS pin cancellation when the trust delegate
+                        // actually recorded a TLS challenge issue for this host.
+                        let isPinCancel = isURLCancelled && observedIssue != nil
+                        let isTLS = isTLSErr || isPinCancel
                         return .failure(
                             "\(endpoint.kind.displayLabel)(\(endpoint.url.host() ?? endpoint.url.absoluteString)): \(error.localizedDescription)",
                             priority: epPriority,
-                            host: endpoint.url.host()?.lowercased(),
-                            isTLS: isTLS || isPinCancel,
-                            retryable: !(isTLS || isPinCancel)
+                            host: host,
+                            tlsIssue: isTLS ? observedIssue : nil,
+                            isTLS: isTLS,
+                            retryable: !isTLS
                         )
                     }
                 }
@@ -291,7 +325,7 @@ public struct EndpointRaceRouter: Sendable {
                         return collected
                     }
                     continue
-                case .success(let resolved, let priority):
+                case .success(let resolved, let priority, _):
                     removeInFlight(priority: priority)
                     collected.append(outcome)
                     if let current = bestSuccess {
@@ -302,7 +336,7 @@ public struct EndpointRaceRouter: Sendable {
                     } else {
                         bestSuccess = resolved
                     }
-                case .failure(_, let priority, _, _, _), .gatewayAuth(_, let priority):
+                case .failure(_, let priority, _, _, _, _), .gatewayAuth(_, let priority, _):
                     removeInFlight(priority: priority)
                     collected.append(outcome)
                 }
@@ -344,7 +378,7 @@ public struct EndpointRaceRouter: Sendable {
         try Task.checkCancellation()
 
         let successes = outcomes.compactMap { outcome -> ResolvedEndpoint? in
-            if case .success(let resolved, _) = outcome { return resolved }
+            if case .success(let resolved, _, _) = outcome { return resolved }
             return nil
         }
 
@@ -357,28 +391,47 @@ public struct EndpointRaceRouter: Sendable {
             return best
         }
 
-        let gatewayAuths = outcomes.compactMap { outcome -> (URL, Int)? in
-            if case .gatewayAuth(let url, let priority) = outcome { return (url, priority) }
-            return nil
-        }
-        if let preferredGateway = gatewayAuths.sorted(by: { $0.1 < $1.1 }).first {
-            throw EndpointProbeError.gatewayLoginRequired(preferredGateway.0)
-        }
-
         var failures: [String] = []
         var tlsHosts = Set<String>()
+        var tlsIssuesByHost: [String: TOFUTrustDelegate.ObservedTLSIssue] = [:]
         var hasRetryableNonTLS = false
         for outcome in outcomes {
-            if case .failure(let message, _, let host, let isTLS, let retryable) = outcome {
+            if case .failure(let message, _, let host, let tlsIssue, let isTLS, let retryable) = outcome {
                 failures.append(message)
-                if isTLS, let host { tlsHosts.insert(host) }
+                if isTLS, let host {
+                    tlsHosts.insert(host)
+                    if let tlsIssue { tlsIssuesByHost[host] = tlsIssue }
+                }
                 if retryable { hasRetryableNonTLS = true }
             }
         }
+
+        let gatewayAuths = outcomes.compactMap { outcome -> (url: URL, priority: Int, order: Int)? in
+            if case .gatewayAuth(let url, let priority, let order) = outcome { return (url, priority, order) }
+            return nil
+        }
+        if let preferredGateway = gatewayAuths.sorted(by: { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.order < rhs.order
+        }).first {
+            if hasRetryableNonTLS || !tlsHosts.isEmpty {
+                throw EndpointRaceFailure(
+                    probeError: .gatewayLoginRequired(preferredGateway.url),
+                    tlsFailedHosts: tlsHosts,
+                    tlsIssuesByHost: tlsIssuesByHost,
+                    hasRetryableNonTLSFailure: hasRetryableNonTLS,
+                    gatewayLoginURL: preferredGateway.url
+                )
+            }
+            throw EndpointProbeError.gatewayLoginRequired(preferredGateway.url)
+        }
+
         throw EndpointRaceFailure(
             probeError: .allEndpointsFailed(failures),
             tlsFailedHosts: tlsHosts,
-            hasRetryableNonTLSFailure: hasRetryableNonTLS
+            tlsIssuesByHost: tlsIssuesByHost,
+            hasRetryableNonTLSFailure: hasRetryableNonTLS,
+            gatewayLoginURL: nil
         )
     }
 }

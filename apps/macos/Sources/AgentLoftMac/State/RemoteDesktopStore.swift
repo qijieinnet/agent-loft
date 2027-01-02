@@ -291,6 +291,7 @@ final class RemoteDesktopStore {
     }
 
     private func tearDownConnection(keepWant: Bool) {
+        connectGeneration &+= 1
         retryTask?.cancel()
         retryTask = nil
         streamTask?.cancel()
@@ -369,8 +370,23 @@ final class RemoteDesktopStore {
                 screen: selectedScreen,
                 preferH264: mode == "native"
             )
+        } catch let err as LoftAPIError {
+            guard connectGeneration == gen, client === desktopClient else { return }
+            client = nil
+            fleet.handleRuntimeNetworkError(err, for: serverProfileId)
+            let shouldRetry: Bool
+            switch err {
+            case .unauthorized, .missingCredentials, .gatewayLoginRequired:
+                shouldRetry = false
+            case .serverError(let code, _) where code == 403 || code == 503:
+                shouldRetry = false
+            default:
+                shouldRetry = true
+            }
+            handleFailure(err.localizedDescription, allowRetry: shouldRetry)
         } catch {
             guard connectGeneration == gen, client === desktopClient else { return }
+            client = nil
             handleFailure(error.localizedDescription, allowRetry: true)
         }
     }

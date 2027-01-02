@@ -106,6 +106,7 @@ public actor LoftDatabase {
             attachments_json TEXT,
             reply_to_id TEXT,
             quote_text TEXT,
+            owner_user_id TEXT,
             created_at INTEGER NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT
@@ -128,6 +129,7 @@ public actor LoftDatabase {
         try addColumnIfMissing(on: handle, table: "outbox", column: "attachments_json", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "reply_to_id", def: "TEXT")
         try addColumnIfMissing(on: handle, table: "outbox", column: "quote_text", def: "TEXT")
+        try addColumnIfMissing(on: handle, table: "outbox", column: "owner_user_id", def: "TEXT")
     }
 
     private static func addColumnIfMissing(on handle: OpaquePointer, table: String, column: String, def: String) throws {
@@ -526,8 +528,8 @@ public actor LoftDatabase {
         INSERT OR IGNORE INTO outbox (
             client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
             target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text,
-            created_at, attempts, last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            owner_user_id, created_at, attempts, last_error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -547,9 +549,10 @@ public actor LoftDatabase {
         bindOptionalText(stmt, 10, attachmentsJSON)
         bindOptionalText(stmt, 11, entry.replyToId)
         bindOptionalText(stmt, 12, entry.quoteText)
-        sqlite3_bind_int64(stmt, 13, entry.createdAt)
-        sqlite3_bind_int(stmt, 14, Int32(entry.attempts))
-        bindOptionalText(stmt, 15, entry.lastError)
+        bindOptionalText(stmt, 13, entry.ownerUserId)
+        sqlite3_bind_int64(stmt, 14, entry.createdAt)
+        sqlite3_bind_int(stmt, 15, Int32(entry.attempts))
+        bindOptionalText(stmt, 16, entry.lastError)
         try stepDone(stmt)
     }
 
@@ -557,12 +560,14 @@ public actor LoftDatabase {
         let sql = serverProfileId == nil
             ? """
               SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
-                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text, created_at, attempts, last_error
+                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text,
+                     owner_user_id, created_at, attempts, last_error
               FROM outbox ORDER BY created_at ASC;
               """
             : """
               SELECT client_msg_id, kind, server_profile_id, conv_key, text, topic_id,
-                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text, created_at, attempts, last_error
+                     target_bot_ids_json, uploads_json, local_file_paths_json, attachments_json, reply_to_id, quote_text,
+                     owner_user_id, created_at, attempts, last_error
               FROM outbox WHERE server_profile_id = ? ORDER BY created_at ASC;
               """
         let stmt = try prepare(sql)
@@ -591,9 +596,10 @@ public actor LoftDatabase {
                 attachments: attachments,
                 replyToId: readText(stmt, 10),
                 quoteText: readText(stmt, 11),
-                createdAt: sqlite3_column_int64(stmt, 12),
-                attempts: Int(sqlite3_column_int(stmt, 13)),
-                lastError: readText(stmt, 14)
+                ownerUserId: readText(stmt, 12),
+                createdAt: sqlite3_column_int64(stmt, 13),
+                attempts: Int(sqlite3_column_int(stmt, 14)),
+                lastError: readText(stmt, 15)
             ))
         }
         return rows
@@ -661,7 +667,8 @@ public actor LoftDatabase {
     public func commitProfileMerge(
         canonicalProfile: ServerProfile,
         duplicateProfileId: String,
-        pathRewrites: [String: String]
+        pathRewrites: [String: String],
+        requireAllLocalPathsRewritten: Bool = false
     ) throws {
         guard canonicalProfile.id != duplicateProfileId else { return }
         let profileData = try JSONEncoder().encode(canonicalProfile)
@@ -689,7 +696,8 @@ public actor LoftDatabase {
             try migrateOutboxInTransaction(
                 fromServerProfileId: duplicateProfileId,
                 toServerProfileId: canonicalProfile.id,
-                pathRewrites: pathRewrites
+                pathRewrites: pathRewrites,
+                requireAllLocalPathsRewritten: requireAllLocalPathsRewritten
             )
 
             for sql in [
@@ -712,7 +720,8 @@ public actor LoftDatabase {
     private func migrateOutboxInTransaction(
         fromServerProfileId oldId: String,
         toServerProfileId newId: String,
-        pathRewrites: [String: String]
+        pathRewrites: [String: String],
+        requireAllLocalPathsRewritten: Bool = false
     ) throws {
         let entries = try pendingOutbox(serverProfileId: oldId)
         guard !entries.isEmpty else { return }
@@ -725,6 +734,11 @@ public actor LoftDatabase {
         let stmt = try prepare(updateSQL)
         defer { sqlite3_finalize(stmt) }
         for entry in entries {
+            if requireAllLocalPathsRewritten {
+                for localPath in entry.allLocalFilePaths where pathRewrites[localPath] == nil {
+                    throw LoftDatabaseError.executeFailed("待发消息附件尚未完成迁移：\(localPath)")
+                }
+            }
             let rewrittenPaths = entry.localFilePaths.map { pathRewrites[$0] ?? $0 }
             let rewrittenAttachments = entry.attachments.map { att -> OutboxAttachment in
                 var copy = att

@@ -1797,14 +1797,26 @@ func testDownloadWorkspaceFileRefreshesOn401AndRespectsEndpointSwitch() async th
     )
 
     let lock = NSLock()
-    var seenRequests: [(url: String, auth: String?, cfId: String?)] = []
+    var seenRequests: [(url: String, auth: String?, cfId: String?, cfSecret: String?)] = []
     MockDownloadURLProtocol.handler = { req in
         let urlStr = req.url?.absoluteString ?? ""
         let auth = req.value(forHTTPHeaderField: "Authorization")
         let cfId = req.value(forHTTPHeaderField: "CF-Access-Client-Id")
-        lock.withLock { seenRequests.append((urlStr, auth, cfId)) }
+        let cfSecret = req.value(forHTTPHeaderField: "CF-Access-Client-Secret")
+        lock.withLock { seenRequests.append((urlStr, auth, cfId, cfSecret)) }
 
         if urlStr.contains("/api/auth/device/refresh") {
+            // Simulate a concurrent failover from LAN HTTP to WAN HTTPS mid-refresh!
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                await api.updateEndpoint(
+                    baseURL: URL(string: "https://wan.example.com")!,
+                    gatewayHeaders: ["CF-Access-Client-Id": "cf-id", "CF-Access-Client-Secret": "cf-sec"],
+                    authorizedOrigin: "https://wan.example.com"
+                )
+                sem.signal()
+            }
+            sem.wait()
             let body = """
             {"ok":true,"deviceId":"dev_1","accessToken":"new_tok","refreshToken":"rt_2","expiresAt":\(nowMs + 3_600_000),"refreshExpiresAt":\(nowMs + 86_400_000)}
             """
@@ -1823,7 +1835,151 @@ func testDownloadWorkspaceFileRefreshesOn401AndRespectsEndpointSwitch() async th
     #expect(String(data: pdf, encoding: .utf8) == "%PDF-1.7")
     let captured = lock.withLock { seenRequests }
     #expect(captured.count == 3)
-    #expect(captured[0].url.contains("/api/conversations/web%3Ac1/workspace-file?path=docs/report.pdf"))
+    // Attempt 1 ran against LAN HTTP with ZERO CF headers
+    #expect(captured[0].url.hasPrefix("http://192.168.1.50:8800/api/conversations/web%3Ac1/workspace-file?path=docs/report.pdf"))
     #expect(captured[0].auth == "Bearer old_tok")
+    #expect(captured[0].cfId == nil && captured[0].cfSecret == nil)
+    // Retry ran atomically against the switched WAN HTTPS endpoint WITH WAN CF headers (never mixed!)
+    #expect(captured[2].url.hasPrefix("https://wan.example.com/api/conversations/web%3Ac1/workspace-file?path=docs/report.pdf"))
     #expect(captured[2].auth == "Bearer new_tok")
+    #expect(captured[2].cfId == "cf-id" && captured[2].cfSecret == "cf-sec")
+}
+
+@Test("New P0: WebSocket URL builder normalizes uppercase HTTPS schemes and never attaches HTTPS gateway headers to ws://")
+func testWebSocketSchemeNormalizationAndHeaderScope() {
+    for raw in ["https://loft.example.com", "HTTPS://loft.example.com", "Https://loft.example.com:8443"] {
+        let base = URL(string: raw)!
+        let wsURL = LoftURLBuilder.buildWebSocketURL(baseURL: base, path: "/ws")
+        #expect(wsURL?.scheme == "wss")
+    }
+    #expect(LoftURLBuilder.buildWebSocketURL(baseURL: URL(string: "HTTP://127.0.0.1:8800")!, path: "/ws")?.scheme == "ws")
+    #expect(LoftURLBuilder.buildWebSocketURL(baseURL: URL(string: "ftp://loft.example.com")!, path: "/ws") == nil)
+
+    let wanConfig = LoftEndpointConfig(
+        baseURL: URL(string: "HTTPS://loft.example.com")!,
+        gatewayHeaders: ["CF-Access-Client-Id": "id1", "CF-Access-Client-Secret": "sec1"],
+        authorizedOrigin: "https://loft.example.com",
+        version: 1
+    )
+    #expect(wanConfig.validatedWebSocketHeaders(for: URL(string: "wss://loft.example.com/ws")!).count == 2)
+    // Plaintext ws:// MUST NEVER receive HTTPS gateway headers even for the same host!
+    #expect(wanConfig.validatedWebSocketHeaders(for: URL(string: "ws://loft.example.com/ws")!).isEmpty)
+    #expect(wanConfig.validatedWebSocketHeaders(for: URL(string: "wss://evil.example.com/ws")!).isEmpty)
+}
+
+private final class MockRefreshVersionURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Test("P1-02 & P0-03 & P1-05: Mixed gateway+retryable diagnostics, strict merge rollback, and refresh login-version guard")
+func testMixedGatewayDiagnosticsStrictMergeAndRefreshVersionGuard() async throws {
+    // 1. Mixed WAN gatewayLoginRequired + LAN 502 preserves BOTH gatewayLoginURL AND hasRetryableNonTLSFailure
+    let mixedGWProber = MockProber { endpoint, _ in
+        if endpoint.kind == .wan {
+            throw EndpointProbeError.gatewayLoginRequired(URL(string: "https://wan.example.com")!)
+        }
+        throw EndpointProbeError.invalidResponse(502)
+    }
+    let mixedProfile = ServerProfile(
+        id: "mixed-gw",
+        name: "Mixed GW",
+        endpoints: [
+            ServerEndpoint(kind: .lan, url: URL(string: "https://192.168.1.10:8800")!),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://wan.example.com")!)
+        ]
+    )
+    do {
+        _ = try await EndpointRaceRouter(prober: mixedGWProber).resolveWithDiagnostics(profile: mixedProfile)
+        Issue.record("Expected EndpointRaceFailure")
+    } catch let failure as EndpointRaceFailure {
+        #expect(failure.gatewayLoginURL?.absoluteString == "https://wan.example.com")
+        #expect(failure.hasRetryableNonTLSFailure == true)
+    }
+
+    // 2. Plain URLError(.cancelled) without an observed TLS challenge is NOT misclassified as TLS
+    let cancelProber = MockProber { _, _ in throw URLError(.cancelled) }
+    do {
+        _ = try await EndpointRaceRouter(prober: cancelProber).resolveWithDiagnostics(profile: mixedProfile)
+        Issue.record("Expected EndpointRaceFailure")
+    } catch let failure as EndpointRaceFailure {
+        #expect(failure.tlsFailedHosts.isEmpty)
+        #expect(failure.hasRetryableNonTLSFailure == true)
+    }
+
+    // 3. commitProfileMerge with requireAllLocalPathsRewritten rolls back cleanly if an outbox path is missing from pathRewrites
+    let db = try LoftDatabase(path: ":memory:")
+    let canon = ServerProfile(id: "c1", serverId: "s1", name: "C", endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://c.example.com")!)])
+    let dup = ServerProfile(id: "d1", serverId: "s1", name: "D", endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)])
+    try await db.upsertServerProfile(canon)
+    try await db.upsertServerProfile(dup)
+    try await db.enqueueOutbox(OutboxEntry(
+        clientMsgId: "m_unmigrated",
+        kind: .conv,
+        serverProfileId: dup.id,
+        convKey: "web:c1",
+        text: "late concurrent enqueue",
+        localFilePaths: ["/tmp/late.png"],
+        attachments: [OutboxAttachment(uploadId: nil, localPath: "/tmp/late.png", filename: "late.png", mimeType: "image/png")],
+        ownerUserId: "u1"
+    ))
+    do {
+        try await db.commitProfileMerge(canonicalProfile: canon, duplicateProfileId: dup.id, pathRewrites: [:], requireAllLocalPathsRewritten: true)
+        Issue.record("Expected strict merge failure")
+    } catch {
+        // Rolled back: duplicate profile and its outbox row remain completely intact!
+        let profiles = try await db.listServerProfiles()
+        #expect(profiles.count == 2)
+        let pending = try await db.pendingOutbox(serverProfileId: dup.id)
+        #expect(pending.count == 1)
+        #expect(pending[0].ownerUserId == "u1")
+    }
+
+    // 4. Stale refreshCredentials failing with 401 MUST NOT delete credentials replaced by a concurrent re-login
+    let creds = InMemoryCredentialStore()
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    try creds.saveCredentials(
+        DeviceCredentials(deviceId: "dev_old", accessToken: "old_a", refreshToken: "rt_old", expiresAt: nowMs - 1000, refreshExpiresAt: nowMs + 60_000),
+        forServerProfileId: "relogin-srv"
+    )
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.protocolClasses = [MockRefreshVersionURLProtocol.self]
+    let session = URLSession(configuration: cfg)
+    defer {
+        MockRefreshVersionURLProtocol.handler = nil
+        session.invalidateAndCancel()
+    }
+    MockRefreshVersionURLProtocol.handler = { req in
+        // While old refresh is in flight, user re-logs in as a new device session!
+        try creds.saveCredentials(
+            DeviceCredentials(deviceId: "dev_new", accessToken: "new_a", refreshToken: "rt_new", expiresAt: nowMs + 3_600_000, refreshExpiresAt: nowMs + 86_400_000),
+            forServerProfileId: "relogin-srv"
+        )
+        let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        return (resp, Data(#"{"error":"revoked"}"#.utf8))
+    }
+    let api = LoftAPIClient(profileId: "relogin-srv", baseURL: URL(string: "https://relogin.example.com")!, credentialStore: creds, session: session)
+    _ = try? await api.recoverAfterSocketAuthFailure(failedAccessToken: "old_a")
+    let surviving = try creds.loadCredentials(forServerProfileId: "relogin-srv")
+    #expect(surviving?.deviceId == "dev_new")
+    #expect(surviving?.accessToken == "new_a")
 }

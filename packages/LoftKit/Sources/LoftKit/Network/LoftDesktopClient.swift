@@ -68,15 +68,6 @@ public actor LoftDesktopClient {
         let token = try await apiClient.validAccessToken()
         let ep = await apiClient.currentEndpoint()
         let baseURL = ep.baseURL
-        let headers = ep.validatedHeaders(for: baseURL)
-        self.activeAccessToken = token
-        self.activeBaseURL = baseURL
-
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw LoftWSError.notConnected
-        }
-        components.scheme = (components.scheme == "https") ? "wss" : "ws"
-        components.percentEncodedPath = "/ws/desktop"
         var items = [
             URLQueryItem(name: "q", value: quality),
             URLQueryItem(name: "screen", value: String(max(0, screen))),
@@ -84,13 +75,17 @@ public actor LoftDesktopClient {
         if let mode, !mode.isEmpty {
             items.insert(URLQueryItem(name: "mode", value: mode), at: 0)
         }
-        components.queryItems = items
-        guard let wsURL = components.url else { throw LoftWSError.notConnected }
+        guard let wsURL = LoftURLBuilder.buildWebSocketURL(baseURL: baseURL, path: "/ws/desktop", query: items) else {
+            throw LoftWSError.notConnected
+        }
+        let headers = ep.validatedWebSocketHeaders(for: wsURL)
+        self.activeAccessToken = token
+        self.activeBaseURL = baseURL
 
         var request = URLRequest(url: wsURL, timeoutInterval: 20)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-        LoftURLBuilder.attachGatewayCookies(from: session, for: baseURL, to: &request)
+        LoftURLBuilder.attachGatewayCookies(from: session, for: wsURL, to: &request)
 
         let task = session.webSocketTask(with: request)
         self.socketTask = task
@@ -131,6 +126,8 @@ public actor LoftDesktopClient {
 
     private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
+        guard let timeoutTask = pingTimeouts.removeValue(forKey: seq) else { return }
+        timeoutTask.cancel()
         if let error {
             handleDisconnect(for: task, reason: error.localizedDescription)
         } else {

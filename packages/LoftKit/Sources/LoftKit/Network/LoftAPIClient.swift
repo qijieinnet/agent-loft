@@ -60,10 +60,50 @@ public enum LoftURLBuilder {
         return components.url
     }
 
+    /// Builds a WebSocket URL (`wss://` or `ws://`) from an HTTP/HTTPS `baseURL`, normalizing
+    /// case-insensitive URI schemes (RFC 3986 §3.1) and strictly rejecting non-HTTP(S) schemes.
+    public static func buildWebSocketURL(
+        baseURL: URL,
+        path: String,
+        query: [URLQueryItem] = []
+    ) -> URL? {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              let rawScheme = components.scheme?.lowercased(),
+              rawScheme == "https" || rawScheme == "http" else {
+            return nil
+        }
+        components.scheme = (rawScheme == "https") ? "wss" : "ws"
+        components.percentEncodedPath = path
+        components.queryItems = query.isEmpty ? nil : query
+        return components.url
+    }
+
+    /// Maps a `wss://` or `ws://` URL back to its canonical HTTP(S) origin URL for cookie/scope verification.
+    public static func httpOriginURL(forWebSocketURL wsURL: URL) -> URL? {
+        guard var components = URLComponents(url: wsURL, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "wss" || scheme == "ws" else {
+            return nil
+        }
+        components.scheme = (scheme == "wss") ? "https" : "http"
+        components.path = ""
+        components.query = nil
+        components.fragment = nil
+        return components.url
+    }
+
     /// Forwards per-server gateway cookies (e.g. Cloudflare Access `CF_Authorization`) explicitly
     /// onto `URLRequest` headers — essential for `wss://` upgrade requests on ephemeral `URLSession`s.
-    public static func attachGatewayCookies(from session: URLSession, for baseURL: URL, to request: inout URLRequest) {
-        guard let cookies = session.configuration.httpCookieStorage?.cookies(for: baseURL), !cookies.isEmpty else {
+    /// Cookie lookup is always derived from the actual WebSocket URL's transport scheme (`wss` -> `https`).
+    public static func attachGatewayCookies(from session: URLSession, for targetURL: URL, to request: inout URLRequest) {
+        let lookupURL: URL
+        if let scheme = targetURL.scheme?.lowercased(), scheme == "wss" || scheme == "ws" {
+            guard let mapped = httpOriginURL(forWebSocketURL: targetURL) else { return }
+            lookupURL = mapped
+        } else {
+            lookupURL = targetURL
+        }
+        guard let cookies = session.configuration.httpCookieStorage?.cookies(for: lookupURL), !cookies.isEmpty else {
             return
         }
         let cookieHeaders = HTTPCookie.requestHeaderFields(with: cookies)
@@ -115,6 +155,23 @@ public struct LoftEndpointConfig: Sendable, Equatable {
         let targetOrigin = ServerEndpoint.originString(for: targetURL)
         let allowed = authorizedOrigin ?? ServerEndpoint.originString(for: baseURL)
         guard targetOrigin == allowed else { return [:] }
+        return gatewayHeaders
+    }
+
+    /// Returns `gatewayHeaders` for a finalized WebSocket URL ONLY when its scheme is `wss` (if
+    /// authorized origin is HTTPS) and its canonical origin matches the authorized origin.
+    public func validatedWebSocketHeaders(for wsURL: URL) -> [String: String] {
+        guard !gatewayHeaders.isEmpty,
+              let scheme = wsURL.scheme?.lowercased(),
+              (scheme == "wss" || scheme == "ws"),
+              let httpURL = LoftURLBuilder.httpOriginURL(forWebSocketURL: wsURL) else {
+            return [:]
+        }
+        let allowed = authorizedOrigin ?? ServerEndpoint.originString(for: baseURL)
+        if allowed.hasPrefix("https://"), scheme != "wss" {
+            return [:]
+        }
+        guard ServerEndpoint.originString(for: httpURL) == allowed else { return [:] }
         return gatewayHeaders
     }
 }
@@ -263,7 +320,8 @@ public actor LoftAPIClient {
         password: String,
         deviceName: String,
         platform: String = "macos",
-        deviceId: String? = nil
+        deviceId: String? = nil,
+        persistCredentials: Bool = true
     ) async throws -> DeviceLoginResponse {
         let payload = DeviceLoginRequest(
             name: name,
@@ -278,15 +336,17 @@ public actor LoftAPIClient {
             body: payload,
             authenticated: false
         )
-        let creds = DeviceCredentials(
-            deviceId: response.deviceId,
-            accessToken: response.accessToken,
-            refreshToken: response.refreshToken,
-            expiresAt: response.expiresAt,
-            refreshExpiresAt: response.refreshExpiresAt,
-            user: response.user
-        )
-        try credentialStore.saveCredentials(creds, forServerProfileId: profileId)
+        if persistCredentials {
+            let creds = DeviceCredentials(
+                deviceId: response.deviceId,
+                accessToken: response.accessToken,
+                refreshToken: response.refreshToken,
+                expiresAt: response.expiresAt,
+                refreshExpiresAt: response.refreshExpiresAt,
+                user: response.user
+            )
+            try credentialStore.saveCredentials(creds, forServerProfileId: profileId)
+        }
         return response
     }
 
@@ -1520,6 +1580,9 @@ public actor LoftAPIClient {
             return current
         }
 
+        let startedDeviceId = current.deviceId
+        let startedRefreshToken = current.refreshToken
+
         let task = Task<DeviceCredentials, Error> {
             struct Payload: Encodable { let refreshToken: String }
             do {
@@ -1527,7 +1590,7 @@ public actor LoftAPIClient {
                     segments: ["api", "auth", "device", "refresh"],
                     query: [],
                     method: "POST",
-                    bodyData: try JSONEncoder().encode(Payload(refreshToken: current.refreshToken)),
+                    bodyData: try JSONEncoder().encode(Payload(refreshToken: startedRefreshToken)),
                     contentType: "application/json; charset=utf-8",
                     bearerToken: nil
                 )
@@ -1539,11 +1602,19 @@ public actor LoftAPIClient {
                     refreshExpiresAt: refreshed.refreshExpiresAt,
                     user: current.user
                 )
+                // Guard against a concurrent re-login that already replaced credentials while this refresh was in flight.
+                if let latest = try? self.credentialStore.loadCredentials(forServerProfileId: self.profileId),
+                   latest.deviceId != startedDeviceId || latest.refreshToken != startedRefreshToken {
+                    return latest
+                }
                 try self.credentialStore.saveCredentials(updated, forServerProfileId: self.profileId)
                 return updated
             } catch LoftAPIError.unauthorized {
-                // Refresh token rejected or revoked: purge local stale credentials immediately.
-                try? self.credentialStore.deleteCredentials(forServerProfileId: self.profileId)
+                // Only purge local credentials if they still match the exact login version we attempted to refresh.
+                if let latest = try? self.credentialStore.loadCredentials(forServerProfileId: self.profileId),
+                   latest.deviceId == startedDeviceId && latest.refreshToken == startedRefreshToken {
+                    try? self.credentialStore.deleteCredentials(forServerProfileId: self.profileId)
+                }
                 throw LoftAPIError.unauthorized
             }
         }

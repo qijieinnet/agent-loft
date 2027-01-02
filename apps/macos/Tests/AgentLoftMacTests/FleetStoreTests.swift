@@ -772,7 +772,7 @@ func channelStreamingMergeProtectsLiveContent() {
 
 @MainActor
 @Test("P0-01: ServerEndpointEditor refuses reusing stored CF secret when WAN domain or Client ID changes")
-func mergedLocalAndWANProfileEditingPreservesGatewayAuth() {
+func mergedLocalAndWANProfileEditingPreservesGatewayAuth() throws {
     // After mergeDuplicateProfilesByServerId sorts by effectivePriority, .local (0) precedes .wan (30).
     let localEp = ServerEndpoint(id: "loc", kind: .local, url: URL(string: "http://127.0.0.1:8800")!)
     let wanEp = ServerEndpoint(id: "wan", kind: .wan, url: URL(string: "https://agents-m.example.com")!)
@@ -816,10 +816,21 @@ func mergedLocalAndWANProfileEditingPreservesGatewayAuth() {
         candidatePrimaryURLText: "https://agents-m.example.com",
         candidateClientId: "cf-other"
     ) == false)
+
+    // Save/reconnect Keychain binding also enforces BOTH origin AND clientId (fixes P0-01 reconnect gap)
+    let creds = InMemoryCredentialStore()
+    let store = FleetStore(credentialStore: creds)
+    try creds.saveSecret("bound-sec", account: "cf-secret:\(mergedProfile.id)")
+    try creds.saveSecret("https://agents-m.example.com", account: "cf-secret-origins:\(mergedProfile.id)")
+    try creds.saveSecret("cf-mac", account: "cf-secret-client-id:\(mergedProfile.id)")
+    #expect(store.loadBoundCFSecret(for: mergedProfile) == "bound-sec")
+    var changedIdProfile = mergedProfile
+    changedIdProfile.gateway.cfAccessClientId = "cf-other"
+    #expect(store.loadBoundCFSecret(for: changedIdProfile) == nil)
 }
 
 @MainActor
-@Test("P0-03 & P1-03: mergeDuplicateProfilesByServerId migrates CF secret, cookies into live session, and real staged attachment files")
+@Test("P0-03 & P1-03: mergeDuplicateProfilesByServerId migrates CF secret, cookies across domains, staged draft attachments, and preserves both drafts")
 func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
     let creds = InMemoryCredentialStore()
     let db = try LoftDatabase(path: ":memory:")
@@ -842,19 +853,37 @@ func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
         name: "Mac Local",
         endpoints: [ServerEndpoint(kind: .lan, url: URL(string: "https://192.168.1.20:8800")!)]
     )
-    // Put canonLocal first so it is picked as canonical (both non-local, canonLocal is first) while dupWan holds the CF secret!
+    let sameUser = PublicUser(id: "user_qijie", name: "qijie", role: "admin")
+    try creds.saveCredentials(
+        DeviceCredentials(deviceId: "d_c", accessToken: "tc", refreshToken: "rc", expiresAt: 9999999999999, refreshExpiresAt: 9999999999999, user: sameUser),
+        forServerProfileId: canonLocal.id
+    )
+    try creds.saveCredentials(
+        DeviceCredentials(deviceId: "d_d", accessToken: "td", refreshToken: "rd", expiresAt: 9999999999999, refreshExpiresAt: 9999999999999, user: sameUser),
+        forServerProfileId: dupWan.id
+    )
+    // Put canonLocal first so it is picked as canonical while dupWan holds the CF secret!
     store.profiles = [canonLocal, dupWan]
     try await db.upsertServerProfile(canonLocal)
     try await db.upsertServerProfile(dupWan)
 
-    // Store CF secret & origin binding on duplicate profile
+    // Store CF secret, origin & clientId binding on duplicate profile
     try creds.saveSecret("super-cf-secret", account: "cf-secret:\(dupWan.id)")
     try creds.saveSecret("https://mac.example.com", account: "cf-secret-origins:\(dupWan.id)")
+    try creds.saveSecret("cf-id-mac", account: "cf-secret-client-id:\(dupWan.id)")
 
     // Pre-instantiate canonical URLSession BEFORE merge to verify cookies are injected into existing storage!
     let existingSession = store.sessionFor(profile: canonLocal)
     defer { existingSession.invalidateAndCancel() }
 
+    let canonCookie = try #require(HTTPCookie(properties: [
+        .name: "CF_Authorization",
+        .value: "canon-cookie-val",
+        .domain: "lan-gw.example.com",
+        .path: "/",
+        .secure: "TRUE",
+        .expires: Date().addingTimeInterval(3600)
+    ]))
     let cfCookie = try #require(HTTPCookie(properties: [
         .name: "CF_Authorization",
         .value: "migrated-cookie-val",
@@ -863,15 +892,20 @@ func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
         .secure: "TRUE",
         .expires: Date().addingTimeInterval(3600)
     ]))
+    store.persistGatewayCookies([canonCookie], forProfileId: canonLocal.id)
     store.persistGatewayCookies([cfCookie], forProfileId: dupWan.id)
 
-    // Create a REAL staged attachment file under dupWan's staging directory!
+    // Create REAL staged outbox attachment AND unsent draft attachment under dupWan's staging directory!
     let stagingRoot = try #require(FleetStore.stagingRootDirectory())
     let dupStagingDir = stagingRoot.appendingPathComponent(dupWan.id, isDirectory: true)
     try FileManager.default.createDirectory(at: dupStagingDir, withIntermediateDirectories: true)
     let oldFileURL = dupStagingDir.appendingPathComponent("\(UUID().uuidString)-attachment.png")
     let payload = Data("real-offline-image-bytes".utf8)
     try payload.write(to: oldFileURL)
+
+    let draftFileURL = dupStagingDir.appendingPathComponent("\(UUID().uuidString)-draft.txt")
+    let draftPayload = Data("unsent-draft-attachment".utf8)
+    try draftPayload.write(to: draftFileURL)
 
     let pendingMsg = OutboxEntry(
         clientMsgId: "msg_merge_outbox",
@@ -880,10 +914,15 @@ func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
         convKey: "web:c1",
         text: "queued offline with image",
         localFilePaths: [oldFileURL.path],
-        attachments: [OutboxAttachment(uploadId: nil, localPath: oldFileURL.path, filename: "shot.png", mimeType: "image/png")]
+        attachments: [OutboxAttachment(uploadId: nil, localPath: oldFileURL.path, filename: "shot.png", mimeType: "image/png")],
+        ownerUserId: sameUser.id
     )
     try await db.enqueueOutbox(pendingMsg)
-    store.draftTextByConv["\(dupWan.id)::web:c1"] = "unsent draft text"
+    store.draftTextByConv["\(canonLocal.id)::web:c1"] = "canon existing draft"
+    store.draftTextByConv["\(dupWan.id)::web:c1"] = "unsent dup draft"
+    store.stagedUploadsByConv["\(dupWan.id)::web:c1"] = [
+        StagedUpload(id: "local_draft_1", name: "draft.txt", kind: "file", size: Int64(draftPayload.count), localPath: draftFileURL.path)
+    ]
 
     let merged = await store.mergeDuplicateProfilesByServerId()
     #expect(merged == true)
@@ -894,12 +933,14 @@ func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
     #expect(store.loadBoundCFSecret(for: store.profiles[0]) == "super-cf-secret")
     #expect((try? creds.loadSecret(account: "cf-secret:\(dupWan.id)")) == nil)
 
-    // 2. Migrated cookie is live in the already-created URLSession and cleaned from duplicate!
-    let liveCookies = existingSession.configuration.httpCookieStorage?.cookies(for: URL(string: "https://mac.example.com/api/me")!) ?? []
-    #expect(liveCookies.contains(where: { $0.name == "CF_Authorization" && $0.value == "migrated-cookie-val" }))
+    // 2. Both canonical AND duplicate domain cookies preserved and live in the existing URLSession!
+    let macCookies = existingSession.configuration.httpCookieStorage?.cookies(for: URL(string: "https://mac.example.com/api/me")!) ?? []
+    let lanGwCookies = existingSession.configuration.httpCookieStorage?.cookies(for: URL(string: "https://lan-gw.example.com/api/me")!) ?? []
+    #expect(macCookies.contains(where: { $0.name == "CF_Authorization" && $0.value == "migrated-cookie-val" }))
+    #expect(lanGwCookies.contains(where: { $0.name == "CF_Authorization" && $0.value == "canon-cookie-val" }))
     #expect((try? creds.loadSecret(account: "gateway-cookies:\(dupWan.id)")) == nil)
 
-    // 3. Staged attachment file copied to canonical dir, paths rewritten in SQLite, old dir removed, bytes intact!
+    // 3. Staged outbox attachment AND draft attachment copied to canonical dir, old dir removed, bytes intact!
     let outbox = try await db.pendingOutbox(serverProfileId: canonLocal.id)
     let migrated = try #require(outbox.first(where: { $0.clientMsgId == "msg_merge_outbox" }))
     let newPath = try #require(migrated.attachments.first?.localPath)
@@ -908,8 +949,17 @@ func mergeDuplicateProfilesMigratesSecretsCookiesAndOutbox() async throws {
     #expect(FileManager.default.fileExists(atPath: newPath))
     #expect((try? Data(contentsOf: URL(fileURLWithPath: newPath))) == payload)
     #expect(!FileManager.default.fileExists(atPath: dupStagingDir.path))
-    // 4. Draft preserved under canonical profile!
-    #expect(store.draftTextByConv["\(canonLocal.id)::web:c1"] == "unsent draft text")
+
+    let migratedDraftUploads = store.stagedUploadsByConv["\(canonLocal.id)::web:c1"] ?? []
+    #expect(migratedDraftUploads.count == 1)
+    let migratedDraftPath = try #require(migratedDraftUploads.first?.localPath)
+    #expect(FileManager.default.fileExists(atPath: migratedDraftPath))
+    #expect((try? Data(contentsOf: URL(fileURLWithPath: migratedDraftPath))) == draftPayload)
+
+    // 4. Both canonical AND duplicate non-empty drafts preserved!
+    let mergedDraft = store.draftTextByConv["\(canonLocal.id)::web:c1"] ?? ""
+    #expect(mergedDraft.contains("canon existing draft"))
+    #expect(mergedDraft.contains("unsent dup draft"))
 
     // Clean up canonical staging directory after test
     try? FileManager.default.removeItem(at: stagingRoot.appendingPathComponent(canonLocal.id, isDirectory: true))
@@ -963,11 +1013,39 @@ func mergeDuplicateProfilesRefusesDifferentUsersOrFingerprints() async throws {
         canonicalUserId: "u1",
         duplicateUserId: "u1"
     ) == false)
+
+    // Unknown owner when private data/outbox exists MUST refuse merge
+    #expect(FleetStore.canSafelyMerge(
+        canonical: ServerProfile(id: "a", serverId: "s1", trustedFingerprint: "fp_A", name: "A", endpoints: []),
+        duplicate: ServerProfile(id: "b", serverId: "s1", trustedFingerprint: "fp_A", name: "B", endpoints: []),
+        canonicalUserId: nil,
+        duplicateUserId: "u1",
+        requiresConfirmedOwner: true
+    ) == false)
+
+    // Stale in-memory currentUserByServer (Alice) MUST NOT override persisted Keychain owner (Bob) after re-login!
+    store.currentUserByServer[adminProfile.id] = PublicUser(id: "user_bob", name: "bob", role: "member")
+    // Keychain for adminProfile is still user_admin while memberProfile is user_bob -> still refused!
+    #expect(await store.mergeDuplicateProfilesByServerId() == false)
+
+    // Outbox entry belonging to user_alice MUST NOT be sent when profile is currently logged in as user_bob
+    try await db.enqueueOutbox(OutboxEntry(
+        clientMsgId: "msg_alice_only",
+        kind: .conv,
+        serverProfileId: memberProfile.id,
+        convKey: "web:c1",
+        text: "alice private",
+        ownerUserId: "user_alice"
+    ))
+    await store.flushOutbox(forServerProfileId: memberProfile.id)
+    let bobOutbox = try await db.pendingOutbox(serverProfileId: memberProfile.id)
+    let blocked = try #require(bobOutbox.first(where: { $0.clientMsgId == "msg_alice_only" }))
+    #expect(blocked.lastError?.contains("其他账号") == true)
 }
 
 private final class FailingSecretWriteCredentialStore: CredentialStore, @unchecked Sendable {
     private let inner = InMemoryCredentialStore()
-    var failSecretWriteForProfile: String? = nil
+    var failSecretWriteForAccount: String? = nil
 
     func saveCredentials(_ credentials: DeviceCredentials, forServerProfileId profileId: String) throws {
         try inner.saveCredentials(credentials, forServerProfileId: profileId)
@@ -979,7 +1057,7 @@ private final class FailingSecretWriteCredentialStore: CredentialStore, @uncheck
         try inner.deleteCredentials(forServerProfileId: profileId)
     }
     func saveSecret(_ secret: String, account: String) throws {
-        if let blocked = failSecretWriteForProfile, account.hasSuffix(":\(blocked)") {
+        if let blocked = failSecretWriteForAccount, account == blocked {
             throw KeychainStoreError.unexpectedStatus(errSecAuthFailed)
         }
         try inner.saveSecret(secret, account: account)
@@ -989,31 +1067,70 @@ private final class FailingSecretWriteCredentialStore: CredentialStore, @uncheck
 }
 
 @MainActor
-@Test("P1-03: Keychain failure during merge aborts without deleting duplicate profile, secrets, or outbox")
+@Test("P1-03: Keychain second-write failure and multi-WAN CF conflict roll back cleanly without losing secrets or profiles")
 func mergeDuplicateProfilesAbortsCleanlyOnKeychainFailure() async throws {
     let creds = FailingSecretWriteCredentialStore()
     let db = try LoftDatabase(path: ":memory:")
     let store = FleetStore(credentialStore: creds, database: db)
+    let user = PublicUser(id: "u1", name: "qijie", role: "admin")
 
-    let canon = ServerProfile(id: "canon-fail", serverId: "srv_kfail", name: "Mac", endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://mac.example.com")!)])
-    let dup = ServerProfile(id: "dup-fail", serverId: "srv_kfail", name: "Local", endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)])
-    try creds.saveSecret("[{\"name\":\"CF_Authorization\",\"value\":\"v\",\"domain\":\"mac.example.com\",\"path\":\"/\",\"isSecure\":true}]", account: "gateway-cookies:\(dup.id)")
+    // Case 1: 2nd Keychain write (`cf-secret-origins`) fails AFTER `cf-secret` already succeeded -> rollback MUST delete `cf-secret`!
+    let canon = ServerProfile(id: "canon-fail", serverId: "srv_kfail", trustedFingerprint: "fp1", name: "Mac", endpoints: [ServerEndpoint(kind: .lan, url: URL(string: "https://192.168.1.9:8800")!)])
+    let dup = ServerProfile(
+        id: "dup-fail",
+        serverId: "srv_kfail",
+        trustedFingerprint: "fp1",
+        name: "WAN",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://mac.example.com")!)],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cid", allowedOrigins: ["https://mac.example.com"])
+    )
+    try creds.saveCredentials(DeviceCredentials(deviceId: "d1", accessToken: "a", refreshToken: "r", expiresAt: 9999999999999, refreshExpiresAt: 9999999999999, user: user), forServerProfileId: canon.id)
+    try creds.saveCredentials(DeviceCredentials(deviceId: "d2", accessToken: "a2", refreshToken: "r2", expiresAt: 9999999999999, refreshExpiresAt: 9999999999999, user: user), forServerProfileId: dup.id)
+    try creds.saveSecret("dup-secret", account: "cf-secret:\(dup.id)")
+    try creds.saveSecret("https://mac.example.com", account: "cf-secret-origins:\(dup.id)")
+    try creds.saveSecret("cid", account: "cf-secret-client-id:\(dup.id)")
     try await db.upsertServerProfile(canon)
     try await db.upsertServerProfile(dup)
-    try await db.enqueueOutbox(OutboxEntry(clientMsgId: "msg_keep", kind: .conv, serverProfileId: dup.id, convKey: "web:c1", text: "keep me"))
+    try await db.enqueueOutbox(OutboxEntry(clientMsgId: "msg_keep", kind: .conv, serverProfileId: dup.id, convKey: "web:c1", text: "keep me", ownerUserId: user.id))
     store.profiles = [canon, dup]
 
-    creds.failSecretWriteForProfile = canon.id
+    creds.failSecretWriteForAccount = "cf-secret-origins:\(canon.id)"
     let didMerge = await store.mergeDuplicateProfilesByServerId()
     #expect(didMerge == false)
     #expect(store.profiles.count == 2)
-    #expect((try? creds.loadSecret(account: "gateway-cookies:\(dup.id)")) != nil)
+    // Partial write to cf-secret on canonical MUST be rolled back!
+    #expect((try? creds.loadSecret(account: "cf-secret:\(canon.id)")) == nil)
+    #expect((try? creds.loadSecret(account: "cf-secret:\(dup.id)")) == "dup-secret")
     #expect((try await db.pendingOutbox(serverProfileId: dup.id)).count == 1)
+
+    // Case 2: Dual-WAN conflicting CF gateways MUST NOT drop & delete dup's CF secret
+    creds.failSecretWriteForAccount = nil
+    let wanA = ServerProfile(
+        id: "wan-a", serverId: "srv_dual_wan", trustedFingerprint: "fp2", name: "WAN A",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://a.example.com")!)],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cid-a", allowedOrigins: ["https://a.example.com"])
+    )
+    let wanB = ServerProfile(
+        id: "wan-b", serverId: "srv_dual_wan", trustedFingerprint: "fp2", name: "WAN B",
+        endpoints: [ServerEndpoint(kind: .wan, url: URL(string: "https://b.example.com")!)],
+        gateway: GatewayAuthConfig(cfAccessClientId: "cid-b", allowedOrigins: ["https://b.example.com"])
+    )
+    try creds.saveSecret("sec-a", account: "cf-secret:\(wanA.id)")
+    try creds.saveSecret("https://a.example.com", account: "cf-secret-origins:\(wanA.id)")
+    try creds.saveSecret("cid-a", account: "cf-secret-client-id:\(wanA.id)")
+    try creds.saveSecret("sec-b", account: "cf-secret:\(wanB.id)")
+    try creds.saveSecret("https://b.example.com", account: "cf-secret-origins:\(wanB.id)")
+    try creds.saveSecret("cid-b", account: "cf-secret-client-id:\(wanB.id)")
+    store.profiles = [wanA, wanB]
+    let mergedDual = await store.mergeDuplicateProfilesByServerId()
+    #expect(mergedDual == false)
+    #expect(store.profiles.count == 2)
+    #expect((try? creds.loadSecret(account: "cf-secret:\(wanB.id)")) == "sec-b")
 }
 
 @MainActor
-@Test("P1-01: Multi-server TLS trust prompt queue is idempotent on double-dismiss and local monitoring works offline")
-func multiServerTLSPromptQueueAndOfflineLocalMonitoring() throws {
+@Test("P1-01: Multi-server TLS trust prompt queue survives SwiftUI Cancel + isPresented setter sequence and local monitoring works offline")
+func multiServerTLSPromptQueueAndOfflineLocalMonitoring() async throws {
     let store = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let p1 = PendingTLSTrustPrompt(serverProfileId: "srv1", serverName: "NAS 1", host: "nas1.local", fingerprint: "aaaa")
     let p2 = PendingTLSTrustPrompt(serverProfileId: "srv2", serverName: "NAS 2", host: "nas2.local", fingerprint: "bbbb", kind: .pinnedFingerprintMismatch)
@@ -1021,13 +1138,21 @@ func multiServerTLSPromptQueueAndOfflineLocalMonitoring() throws {
     store.enqueueTLSTrustPrompt(p1)
     store.enqueueTLSTrustPrompt(p2)
     #expect(store.pendingTLSTrustPrompt == p1)
-    // Simulate SwiftUI Cancel button action + isPresented=false setter both firing for p1:
-    // second call with p1.id MUST be a no-op and MUST NOT dismiss p2!
+    // Exact SwiftUI Alert dismiss sequence:
+    // 1) Cancel button fires dismissTLSTrustPrompt(id: p1.id)
     store.dismissTLSTrustPrompt(id: p1.id)
-    store.dismissTLSTrustPrompt(id: p1.id)
+    // 2) SwiftUI immediately fires isPresented.set(false), which reads current pendingTLSTrustPrompt:
+    //    because advancing is deferred to the next turn, pendingTLSTrustPrompt is nil here so p2 is NOT touched!
+    #expect(store.pendingTLSTrustPrompt == nil)
+    if let current = store.pendingTLSTrustPrompt {
+        store.dismissTLSTrustPrompt(id: current.id)
+    }
+    // 3) Next MainActor turn presents p2 cleanly!
+    await Task.yield()
     #expect(store.pendingTLSTrustPrompt == p2)
     #expect(store.pendingTLSTrustPrompt?.kind == .pinnedFingerprintMismatch)
     store.dismissTLSTrustPrompt(id: p2.id)
+    await Task.yield()
     #expect(store.pendingTLSTrustPrompt == nil)
 
     // Offline local server remains monitorable while WAN server pauses monitoring
@@ -1124,4 +1249,43 @@ func directorySyncIsolatesDistinctServerIdsAndPreservesHTTPSPolicy() async throw
     #expect(otherPeer.allowInsecureRemoteHTTP == false)
     let lanEp = try #require(otherPeer.endpoints.first(where: { $0.canonicalOrigin == "http://192.168.1.99:8800" }))
     #expect(lanEp.kind == .lan)
+
+    // 3. Repeated sync of a no-serverId LAN item MUST NOT append duplicate profile IDs!
+    DirectoryMockProtocol.jsonBody = """
+    {
+      "self": {"id": "self", "name": "Hub", "serverId": "srv_hub"},
+      "list": [
+        {
+          "id": "lan-only-slot",
+          "name": "LAN Box",
+          "url": "http://192.168.1.88:8800",
+          "endpoints": [{"kind": "lan", "url": "http://192.168.1.88:8800"}]
+        }
+      ]
+    }
+    """
+    #expect(try await store.syncDirectoryFromServer(profileId: "hub-srv") == 1)
+    #expect(try await store.syncDirectoryFromServer(profileId: "hub-srv") == 0)
+    #expect(store.profiles.filter { $0.id == "hub_hub-srv_lan-only-slot" }.count == 1)
+
+    // 4. Changing serverId on an existing directory slot MUST allocate a brand-new profile ID instead of overwriting!
+    DirectoryMockProtocol.jsonBody = """
+    {
+      "self": {"id": "self", "name": "Hub", "serverId": "srv_hub"},
+      "list": [
+        {
+          "id": "peer-different",
+          "serverId": "srv_replaced_host",
+          "name": "Replaced Mac",
+          "url": "https://replaced.example.com",
+          "endpoints": [{"kind": "wan", "url": "https://replaced.example.com"}]
+        }
+      ]
+    }
+    """
+    #expect(try await store.syncDirectoryFromServer(profileId: "hub-srv") == 1)
+    let originalPeer = try #require(store.profiles.first(where: { $0.serverId == "srv_other_host" }))
+    let replacedPeer = try #require(store.profiles.first(where: { $0.serverId == "srv_replaced_host" }))
+    #expect(originalPeer.id != replacedPeer.id)
+    #expect(Set(store.profiles.map(\.id)).count == store.profiles.count)
 }

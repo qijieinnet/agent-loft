@@ -895,6 +895,8 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
     public let attachments: [OutboxAttachment]
     public let replyToId: String?
     public let quoteText: String?
+    /// Authenticated user ID that queued this entry (prevents cross-account delivery after re-login).
+    public let ownerUserId: String?
     public let createdAt: Int64
     public var attempts: Int
     public var lastError: String?
@@ -936,6 +938,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         attachments: [OutboxAttachment] = [],
         replyToId: String? = nil,
         quoteText: String? = nil,
+        ownerUserId: String? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         attempts: Int = 0,
         lastError: String? = nil
@@ -952,6 +955,7 @@ public struct OutboxEntry: Codable, Sendable, Hashable, Identifiable {
         self.attachments = attachments
         self.replyToId = replyToId
         self.quoteText = quoteText
+        self.ownerUserId = ownerUserId
         self.createdAt = createdAt
         self.attempts = attempts
         self.lastError = lastError
