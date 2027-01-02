@@ -51,11 +51,17 @@ struct CommandPaletteSheet: View {
             CommandPaletteItem(
                 id: "act:awake",
                 icon: AwakeManager.shared.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer",
-                title: AwakeManager.shared.isEnabled ? "关闭防休眠模式" : "开启防休眠（保持唤醒）",
-                subtitle: "防止 macOS 空闲休眠中断后台长任务",
+                title: AwakeManager.shared.prefs.awakeMode == .always ? "切换为跟随系统休眠" : "开启永不休眠（保持唤醒）",
+                subtitle: "当前：\(AwakeManager.shared.status.summaryLabel)",
                 badge: "系统"
             ) {
                 AwakeManager.shared.toggle()
+            },
+            CommandPaletteItem(id: "act:power-settings", icon: "moon.zzz", title: "打开启动与休眠设置", subtitle: "定时休眠时段、本机会话防休眠与合盖不休眠", badge: "系统") {
+                fleet.settingsDestination = SettingsDestination(server: fleet.workspaceServerId ?? "", page: "power")
+            },
+            CommandPaletteItem(id: "act:apple-mcp", icon: "calendar.badge.clock", title: "打开苹果应用与本机 MCP", subtitle: "连接日历、提醒事项、备忘录、通讯录、照片与邮件", badge: "系统") {
+                fleet.settingsDestination = SettingsDestination(server: fleet.workspaceServerId ?? "", page: "apple")
             },
             CommandPaletteItem(id: "act:tasks", icon: "brain", title: "定时任务与长期记忆", subtitle: "管理自动化任务与记忆条目", badge: "工具") {
                 tools.open(.tasks, fleet: fleet)

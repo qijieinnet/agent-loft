@@ -190,6 +190,19 @@ final class FleetStore {
     var menuBarMetricItems: [String] = UserDefaults.standard.stringArray(forKey: "usage.menuBarMetricItems") ?? [] {
         didSet { UserDefaults.standard.set(menuBarMetricItems, forKey: "usage.menuBarMetricItems") }
     }
+    var metricsRefreshSec: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "usage.metricsRefreshSec")
+        return (3...300).contains(saved) ? saved : 10
+    }() {
+        didSet {
+            let clamped = max(3, min(300, metricsRefreshSec))
+            if clamped != metricsRefreshSec {
+                metricsRefreshSec = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "usage.metricsRefreshSec")
+        }
+    }
     private var metricsInFlight: [String: UInt64] = [:]
     private var quotaInFlight: [String: UInt64] = [:]
     private(set) var metricsUnavailable: Set<String> = []
@@ -2929,7 +2942,8 @@ final class FleetStore {
         metricsTimerTask?.cancel()
         metricsTimerTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                let sec = max(3, min(300, self?.metricsRefreshSec ?? 10))
+                do { try await Task.sleep(for: .seconds(sec)) } catch { return }
                 guard let self else { return }
                 var targetIds = Set<String>()
                 if let id = self.usageProfile?.id { targetIds.insert(id) }

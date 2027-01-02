@@ -52,7 +52,9 @@ extension SettingsPage {
             "network": [("port", "监听端口", "改端口 端口号"), ("lan", "局域网访问", "允许局域网")],
             "servers": [("embed", "允许被嵌入", "嵌入授权 iframe")],
             "links": [("outbound", "已连接的实例", "添加实例 连接通道 Cloudflare Access 服务令牌 测试连通"), ("inbound", "实例配对码与连入授权", "允许其他实例连入 生成配对码 已配对实例 能力授权")],
-            "feishu": [("pair", "飞书机器人访客配对请求", "批准配对 飞书配对码 访客配对码"), ("slash", "指令面板", "同步指令 飞书同步状态")]
+            "feishu": [("pair", "飞书机器人访客配对请求", "批准配对 飞书配对码 访客配对码"), ("slash", "指令面板", "同步指令 飞书同步状态")],
+            "power": [("startup", "登录时自动启动", "开机 自启 静默"), ("schedule", "定时休眠与唤醒策略", "防休眠 永不休眠 定时休眠 休眠时段 锁屏"), ("lid", "合盖不休眠", "合盖 pmset 免密授权")],
+            "apple": [("apps", "苹果应用权限", "日历 提醒事项 备忘录 通讯录 照片 邮件 授权"), ("mcp", "苹果应用本机 MCP 服务", "Apple MCP 局域网 端口 Token Claude")]
         ]
         let names = ["dsh": "DeepSeek Harness", "omp": "Oh My Pi omp CLI ACP", "trae": "字节 traecli CLI", "agy": "Google agy CLI"]
         for id in AgentSettingsContext.engines {

@@ -513,35 +513,206 @@ struct QuotaAgentProgressSection: View {
 }
 
 /// Electron-faithful compact resource footer rendered at the bottom of each server card (`CPU` / `内存` / `磁盘`).
+/// Hovering or clicking opens the full resource detail popover (matching Electron `metric-detail.js`).
 struct ServerCompactMetricsFooter: View {
     let metrics: SystemMetricsDTO
+    var serverName: String? = nil
+    var updatedAt: Date? = nil
+
+    @ViewState private var showDetail = false
+    @ViewState private var hoveringBar = false
+    @ViewState private var hoveringPopover = false
+    @ViewState private var hoverTask: Task<Void, Never>? = nil
 
     var body: some View {
         let rings = UsageRing.hostRings(metrics)
         if !rings.isEmpty {
-            HStack(spacing: 10) {
-                ForEach(rings) { ring in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 3) {
-                            Text(ring.title)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            Text("\(ring.first.percent)%")
-                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(UsageFormatting.usageLevelColor(usedPercent: ring.first.percent))
+            Button {
+                hoverTask?.cancel()
+                showDetail.toggle()
+            } label: {
+                HStack(spacing: 10) {
+                    ForEach(rings) { ring in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 3) {
+                                Text(ring.title)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                Text("\(ring.first.percent)%")
+                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(UsageFormatting.usageLevelColor(usedPercent: ring.first.percent))
+                            }
+                            UsageProgressBar(percent: ring.first.percent, usedPercent: ring.first.percent, height: 3)
                         }
-                        UsageProgressBar(percent: ring.first.percent, usedPercent: ring.first.percent, height: 3)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
-                    .help(ring.help)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    Color.primary.opacity(hoveringBar || showDetail ? 0.08 : 0.045),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in
+                hoveringBar = inside
+                if inside {
+                    hoverTask?.cancel()
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled, hoveringBar else { return }
+                        showDetail = true
+                    }
+                } else {
+                    scheduleHideDetail()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+            .popover(isPresented: $showDetail, arrowEdge: .leading) {
+                ServerMetricsDetailPopover(
+                    metrics: metrics,
+                    serverName: serverName,
+                    updatedAt: updatedAt
+                )
+                .onHover { inside in
+                    hoveringPopover = inside
+                    if inside {
+                        hoverTask?.cancel()
+                    } else {
+                        scheduleHideDetail()
+                    }
+                }
+            }
         }
+    }
+
+    private func scheduleHideDetail() {
+        hoverTask?.cancel()
+        hoverTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            if !hoveringBar && !hoveringPopover {
+                showDetail = false
+            }
+        }
+    }
+}
+
+/// Full server host & process resource detail popover matching Electron `desktop/src/shell/metric-detail.js`.
+struct ServerMetricsDetailPopover: View {
+    let metrics: SystemMetricsDTO
+    var serverName: String? = nil
+    var updatedAt: Date? = nil
+
+    var body: some View {
+        let cpuPct = Int(min(100, max(0, metrics.cpu.percent)).rounded())
+        let memPct = Int(min(100, max(0, metrics.memory.percent)).rounded())
+        let loadText: String? = {
+            guard let load = metrics.cpu.loadAvg, load.count == 3, load.allSatisfy(\.isFinite) else { return nil }
+            return "负载 " + load.map { String(format: "%.1f", $0) }.joined(separator: " / ")
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text(serverName ?? metrics.hostname)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(updatedAt.map { UsageFormatting.relativeUpdateLabel($0) } ?? "设备资源")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            metricRow(
+                label: "CPU",
+                percent: metrics.cpu.percent,
+                usedPercent: cpuPct,
+                leftMeta: "\(metrics.cpu.cores) 核",
+                rightMeta: loadText,
+                sub: metrics.cpu.model
+            )
+
+            metricRow(
+                label: "内存",
+                percent: metrics.memory.percent,
+                usedPercent: memPct,
+                leftMeta: "已用 \(fmtBytes(metrics.memory.usedBytes)) / \(fmtBytes(metrics.memory.totalBytes))",
+                rightMeta: "可用 \(fmtBytes(metrics.memory.availableBytes))",
+                sub: nil
+            )
+
+            if let disk = metrics.disk {
+                let diskPct = Int(min(100, max(0, disk.percent)).rounded())
+                metricRow(
+                    label: "磁盘",
+                    percent: disk.percent,
+                    usedPercent: diskPct,
+                    leftMeta: "已用 \(fmtBytes(disk.usedBytes)) / \(fmtBytes(disk.totalBytes))",
+                    rightMeta: "可用 \(fmtBytes(disk.availableBytes))",
+                    sub: disk.path
+                )
+            }
+
+            Divider()
+
+            HStack {
+                Text("服务进程")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("RSS \(fmtBytes(metrics.process.rssBytes)) · 堆 \(fmtBytes(metrics.process.heapUsedBytes))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(width: 268)
+    }
+
+    private func metricRow(
+        label: String,
+        percent: Double,
+        usedPercent: Int,
+        leftMeta: String?,
+        rightMeta: String?,
+        sub: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Text(String(format: "%.1f%%", min(100, max(0, percent))))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(UsageFormatting.usageLevelColor(usedPercent: usedPercent))
+            }
+            UsageProgressBar(percent: usedPercent, usedPercent: usedPercent, height: 4)
+            if leftMeta != nil || rightMeta != nil {
+                HStack {
+                    Text(leftMeta ?? "")
+                    Spacer(minLength: 4)
+                    Text(rightMeta ?? "")
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+            if let sub, !sub.isEmpty {
+                Text(sub)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private func fmtBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
     }
 }
 

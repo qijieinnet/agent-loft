@@ -146,6 +146,8 @@ private struct MainShellHost: View {
         MainShellView(fleet: fleet)
             .frame(minWidth: 960, minHeight: 620)
             .task {
+                AwakeManager.shared.attach(fleet: fleet)
+                AppleBridgeManager.shared.startIfNeeded()
                 NotificationManager.shared.attach(
                     fleet: fleet,
                     openMainWindow: { openWindow(id: "main-workspace") }
@@ -158,6 +160,7 @@ private struct MainShellHost: View {
                 await fleet.bootstrapIfNeeded()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                AppleBridgeManager.shared.shutdown()
                 LocalServerManager.stopWithDesktopSyncIfNeeded()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in

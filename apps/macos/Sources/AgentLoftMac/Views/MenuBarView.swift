@@ -32,22 +32,56 @@ struct MenuBarView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Button {
-                    awake.toggle()
+                Menu {
+                    Section("当前状态：\(awake.status.summaryLabel)") {
+                        ForEach(AwakeMode.allCases) { mode in
+                            Button {
+                                awake.setMode(mode)
+                            } label: {
+                                if awake.prefs.awakeMode == mode {
+                                    Label(mode.label, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.label)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        awake.setKeepAwakeWhenBusy(!awake.prefs.keepAwakeWhenBusy)
+                    } label: {
+                        if awake.prefs.keepAwakeWhenBusy {
+                            Label("本机有会话时防休眠", systemImage: "checkmark")
+                        } else {
+                            Text("本机有会话时防休眠")
+                        }
+                    }
+                    Divider()
+                    Button("打开启动与休眠设置…") {
+                        fleet.settingsDestination = SettingsDestination(server: fleet.workspaceServerId ?? "", page: "power")
+                        if let onOpenSettings {
+                            onOpenSettings()
+                        } else {
+                            NSApp.activate(ignoringOtherApps: true)
+                            openSettings()
+                        }
+                    }
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: awake.isEnabled ? "cup.and.saucer.fill" : "cup.and.saucer")
+                        Image(systemName: awake.status.keeping ? "cup.and.saucer.fill" : (awake.status.waiting.isEmpty ? "cup.and.saucer" : "moon.zzz"))
                             .font(.caption2)
-                        Text(awake.isEnabled ? "防休眠" : "休眠")
+                        Text(awake.status.keeping ? (awake.status.reason.isEmpty ? "防休眠" : awake.status.reason) : (awake.status.waiting.isEmpty ? "休眠" : awake.status.waiting))
                             .font(.caption2)
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(awake.isEnabled ? Color.green.opacity(0.18) : Color.secondary.opacity(0.12)))
-                    .foregroundStyle(awake.isEnabled ? .green : .secondary)
+                    .background(Capsule().fill(awake.status.keeping ? Color.green.opacity(0.18) : (awake.status.waiting.isEmpty ? Color.secondary.opacity(0.12) : Color.orange.opacity(0.16))))
+                    .foregroundStyle(awake.status.keeping ? .green : (awake.status.waiting.isEmpty ? .secondary : .orange))
                 }
-                .buttonStyle(.plain)
-                .help("开启后阻止 macOS 空闲休眠，保障后台长任务持续运行")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("防休眠与休眠计划：\(awake.status.summaryLabel)")
 
                 Button {
                     Task {
@@ -217,9 +251,13 @@ struct MenuBarView: View {
                     }
                 }
 
-                // Compact per-server resource footer at the bottom of the server card (matches Electron `metricsBlock`)
+                // Compact per-server resource footer at the bottom of the server card (hover/click opens full breakdown)
                 if fleet.canMonitor(profile.id), let metrics = fleet.metricsByServer[profile.id] {
-                    ServerCompactMetricsFooter(metrics: metrics)
+                    ServerCompactMetricsFooter(
+                        metrics: metrics,
+                        serverName: "\(profile.icon) \(profile.name)",
+                        updatedAt: fleet.metricsUpdatedAtByServer[profile.id]
+                    )
                 }
 
                 if !pending.isEmpty {
@@ -330,6 +368,8 @@ struct DeviceSettings: View {
         Group {
             switch page {
             case "local-service": localServerSettingsTab
+            case "power": PowerSettingsView(fleet: fleet)
+            case "apple": AppleAppsSettingsView()
             case "resources": ResourcesAndCacheTab(fleet: fleet)
             case "about": AboutAndUpdatesTab()
             default: serverList
@@ -737,6 +777,18 @@ private struct ResourcesAndCacheTab: View {
             }
 
             Section("菜单栏服务器资源") {
+                LabeledContent("采样间隔") {
+                    HStack(spacing: 8) {
+                        Stepper(value: Binding(
+                            get: { fleet.metricsRefreshSec },
+                            set: { fleet.metricsRefreshSec = $0 }
+                        ), in: 3...300, step: 5) {
+                            Text("\(fleet.metricsRefreshSec) 秒")
+                                .monospacedDigit()
+                                .frame(minWidth: 46, alignment: .trailing)
+                        }
+                    }
+                }
                 if fleet.profiles.isEmpty {
                     Text("连接服务器后可勾选 CPU / 内存 / 磁盘图标")
                         .font(.caption)
@@ -824,7 +876,6 @@ private struct ResourcesAndCacheTab: View {
 }
 
 private struct AboutAndUpdatesTab: View {
-    @ViewState private var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
     @ViewState private var checkingUpdate: Bool = false
     @ViewState private var installingUpdate: Bool = false
     @ViewState private var updateStatus: String = ""
@@ -839,16 +890,6 @@ private struct AboutAndUpdatesTab: View {
             Section("应用") {
                 LabeledContent("版本", value: "\(currentVersion)（Apple Silicon arm64）")
                 LabeledContent("架构", value: "纯原生 SwiftUI / AppKit · 零浏览器内核")
-                Toggle("开机自动启动", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, next in
-                        if !LaunchAtLoginManager.setEnabled(next) {
-                            launchAtLogin = LaunchAtLoginManager.isEnabled
-                        }
-                    }
-                Toggle("保持唤醒（防止 macOS 空闲休眠）", isOn: Binding(
-                    get: { AwakeManager.shared.isEnabled },
-                    set: { AwakeManager.shared.setEnabled($0) }
-                ))
             }
 
             Section("更新（支持无开发者账号 App 内一键原地更新）") {

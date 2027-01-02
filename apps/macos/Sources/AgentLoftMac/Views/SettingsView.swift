@@ -57,8 +57,10 @@ struct SettingsPage: Identifiable, Hashable {
         .init("service", "服务维护", "wrench.and.screwdriver", "实例管理", "全量备份 WebDAV S3 升级 版本 重启 设备资源 CPU 内存 磁盘 负载", admin: true),
         device,
         .init("local-service", "本机服务", "desktopcomputer", "此 Mac", "启动 安装 卸载 本地 日志"),
-        .init("resources", "资源与缓存", "internaldrive", "此 Mac", "菜单栏 侧边栏 额度 清理"),
-        .init("about", "关于与更新", "info.circle", "此 Mac", "版本 开机 登录 启动 检查更新 保持唤醒 休眠")
+        .init("power", "启动与休眠", "moon.zzz", "此 Mac", "开机 自启 登录 防休眠 保持唤醒 定时休眠 休眠时段 合盖 pmset 锁屏"),
+        .init("apple", "苹果应用", "calendar.badge.clock", "此 Mac", "Apple Bridge 本机 MCP 日历 提醒事项 备忘录 通讯录 照片 邮件 授权 Token"),
+        .init("resources", "资源与缓存", "internaldrive", "此 Mac", "菜单栏 侧边栏 额度 采样 清理"),
+        .init("about", "关于与更新", "info.circle", "此 Mac", "版本 检查更新 升级 原地更新")
     ]
 
     static func pages(server: String?, user: PublicUser?) -> [Self] {

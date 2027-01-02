@@ -8,6 +8,7 @@ struct UsageSettings: View {
     let page: String
     @ViewState private var period = Calendar.Component.month
     @ViewState private var date = Date()
+    @ViewState private var aggregateAllServers = false
     @ViewState private var summary: UsageReport? = nil
     @ViewState private var baseline: QuotaPolicy? = nil
     @ViewState private var enabled = true
@@ -45,7 +46,7 @@ struct UsageSettings: View {
             else if let summary { UsageSummary(report: summary) }
         }
         .formStyle(.grouped)
-        .task(id: "\(page)-\(period)-\(interval.start)-\(retry)") { await load() }
+        .task(id: "\(page)-\(period)-\(interval.start)-\(aggregateAllServers)-\(retry)") { await load() }
         .settingsSaving(busy && baseline != nil)
         .preference(key: SettingsDirty.self, value: baseline != nil && draft != baseline)
     }
@@ -59,6 +60,15 @@ struct UsageSettings: View {
                 Text("按月").tag(Calendar.Component.month)
                 Text("按年").tag(Calendar.Component.year)
             }.labelsHidden().pickerStyle(.segmented).frame(width: 168)
+            if fleet.profiles.count > 1 {
+                Picker("范围", selection: $aggregateAllServers) {
+                    Text("当前服").tag(false)
+                    Text("全部汇总").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 132)
+            }
             Spacer()
             Button { shift(-1) } label: { Image(systemName: "chevron.left") }.accessibilityLabel("上一个周期")
             Text(title).monospacedDigit().frame(minWidth: 108)
@@ -142,11 +152,25 @@ struct UsageSettings: View {
                 formatter.locale = Locale(identifier: "en_US_POSIX")
                 formatter.dateFormat = "yyyy-MM-dd"
                 let range = interval
-                let result = try await api.settings(["usage"], query: [
+                let queryItems = [
                     URLQueryItem(name: "from", value: formatter.string(from: range.start)),
-                    URLQueryItem(name: "to", value: formatter.string(from: range.end.addingTimeInterval(-1)))])
-                try Task.checkCancellation()
-                summary = UsageReport(result, period: period, date: range.start, agents: fleet.agentsByServer[server] ?? [])
+                    URLQueryItem(name: "to", value: formatter.string(from: range.end.addingTimeInterval(-1)))
+                ]
+                if aggregateAllServers && fleet.profiles.count > 1 {
+                    var batches: [(serverId: String, serverName: String, data: SettingValue, agents: [AgentDescriptor])] = []
+                    for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
+                        guard let client = try? fleet.sessionClient(profile.id) else { continue }
+                        if let res = try? await client.settings(["usage"], query: queryItems) {
+                            batches.append((profile.id, "\(profile.icon) \(profile.name)", res, fleet.agentsByServer[profile.id] ?? []))
+                        }
+                    }
+                    try Task.checkCancellation()
+                    summary = UsageReport(aggregating: batches, period: period, date: range.start)
+                } else {
+                    let result = try await api.settings(["usage"], query: queryItems)
+                    try Task.checkCancellation()
+                    summary = UsageReport(result, period: period, date: range.start, agents: fleet.agentsByServer[server] ?? [])
+                }
             }
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
@@ -193,35 +217,62 @@ struct UsageReport {
     var reasoning = 0
     var composition: [String: Int] = [:]
     let activeDays: Int
-    let trend, engines, models, members: [Group]
+    let trend, servers, engines, models, members: [Group]
 
     init(_ data: SettingValue, period: Calendar.Component, date: Date, agents: [AgentDescriptor]) {
-        admin = data["admin"].bool == true
-        includesLocal = admin && data["localUsageIncluded"].bool == true
+        self.init(aggregating: [(serverId: "", serverName: "", data: data, agents: agents)], period: period, date: date)
+    }
+
+    init(aggregating batches: [(serverId: String, serverName: String, data: SettingValue, agents: [AgentDescriptor])], period: Calendar.Component, date: Date) {
+        let isMulti = batches.count > 1 || (batches.count == 1 && !batches[0].serverId.isEmpty)
+        admin = batches.contains { $0.data["admin"].bool == true }
+        includesLocal = batches.contains { $0.data["admin"].bool == true && $0.data["localUsageIncluded"].bool == true }
         var days = Set<String>()
+        var byServer = [String: Total]()
+        var serverLabels = [String: String]()
         var byEngine = [String: Total](), byModel = [String: Total](), byOwner = [String: Total](), buckets = [Int: Total]()
+        var userNames = [String: String]()
+        var allAgents = [AgentDescriptor]()
         var hasLocal = false
-        for row in data["rows"].array {
-            var count = 0
-            for (key, _) in Self.parts {
-                let n = row[key].int ?? 0
-                composition[key, default: 0] += n; count += n
+
+        for batch in batches {
+            allAgents.append(contentsOf: batch.agents)
+            let batchAdmin = batch.data["admin"].bool == true
+            if isMulti && !batch.serverId.isEmpty {
+                serverLabels[batch.serverId] = batch.serverName
             }
-            let usd = row["costUsd"].double ?? 0
-            reasoning += row["reasoning"].int ?? 0
-            if row["estimated"].bool == true { estimated += usd }
-            if usd == 0 { unpriced += count }
-            total.add(count, usd)
-            let source = row["source"].string ?? ""
-            if !source.isEmpty { hasLocal = true }
-            else if admin { byOwner[row["owner"].string ?? "", default: Total()].add(count, usd) }
-            let engine = row["agent"].string ?? "未知"
-            byEngine[engine + "/" + source, default: Total()].add(count, usd)
-            byModel[row["model"].string ?? "", default: Total()].add(count, usd)
-            if let day = row["day"].string {
-                days.insert(day)
-                let unit = period == .year ? day.prefix(7).suffix(2) : day.suffix(2)
-                if let index = Int(unit) { buckets[index, default: Total()].add(count, usd) }
+            for row in batch.data["rows"].array {
+                var count = 0
+                for (key, _) in Self.parts {
+                    let n = row[key].int ?? 0
+                    composition[key, default: 0] += n; count += n
+                }
+                let usd = row["costUsd"].double ?? 0
+                reasoning += row["reasoning"].int ?? 0
+                if row["estimated"].bool == true { estimated += usd }
+                if usd == 0 { unpriced += count }
+                total.add(count, usd)
+                if isMulti && !batch.serverId.isEmpty {
+                    byServer[batch.serverId, default: Total()].add(count, usd)
+                }
+                let source = row["source"].string ?? ""
+                if !source.isEmpty { hasLocal = true }
+                else if batchAdmin {
+                    let owner = row["owner"].string ?? ""
+                    let ownerKey = isMulti && !batch.serverId.isEmpty ? "\(batch.serverId):\(owner)" : owner
+                    if !owner.isEmpty, let name = batch.data["users"][owner].string {
+                        userNames[ownerKey] = isMulti ? "\(name)（\(batch.serverName)）" : name
+                    }
+                    byOwner[ownerKey, default: Total()].add(count, usd)
+                }
+                let engine = row["agent"].string ?? "未知"
+                byEngine[engine + "/" + source, default: Total()].add(count, usd)
+                byModel[row["model"].string ?? "", default: Total()].add(count, usd)
+                if let day = row["day"].string {
+                    days.insert(day)
+                    let unit = period == .year ? day.prefix(7).suffix(2) : day.suffix(2)
+                    if let index = Int(unit) { buckets[index, default: Total()].add(count, usd) }
+                }
             }
         }
         activeDays = days.count
@@ -235,16 +286,18 @@ struct UsageReport {
                 $0.value.tokens == $1.value.tokens ? $0.id < $1.id : $0.value.tokens > $1.value.tokens
             }
         }
+        servers = isMulti ? groups(byServer) { serverLabels[$0] ?? $0 } : []
         engines = groups(byEngine) { key in
             let pieces = key.components(separatedBy: "/")
             let id = pieces[0], source = pieces[1]
-            let label = agents.first { $0.id == id }?.label ?? id
+            let label = allAgents.first { $0.id == id }?.label ?? id
             if source.isEmpty { return hasLocal ? label + " · Agent Loft" : label }
             return label + " · " + (["desktop": "桌面端", "cli": "CLI", "other": "其他"][source] ?? source)
         }
         models = groups(byModel) { $0.isEmpty ? "未记录模型" : $0 }
         members = byOwner.keys.contains(where: { !$0.isEmpty }) ? groups(byOwner) {
-            $0.isEmpty ? "未归属（飞书等）" : data["users"][$0].string ?? "已删除的用户"
+            if $0.isEmpty || $0.hasSuffix(":") { return "未归属（飞书等）" }
+            return userNames[$0] ?? "已删除的用户"
         } : []
     }
 }
@@ -283,6 +336,7 @@ private struct UsageSummary: View {
             }.font(.caption).foregroundStyle(.secondary)
         }
         if total.tokens > 0 {
+            if !report.servers.isEmpty { breakdown("按服务器", report.servers) }
             breakdown("按引擎", report.engines)
             breakdown("按模型", report.models)
             if !report.members.isEmpty { breakdown("按成员", report.members) }
