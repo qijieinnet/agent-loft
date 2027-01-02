@@ -1493,8 +1493,9 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
       body: {},
     });
     const text = res?.draft?.text ?? m.text ?? "";
+    const restoredUploads = Array.isArray(res?.draft?.uploads) ? res.draft.uploads : [];
     if (C.id !== channelId || !inCurrentTopic(m)) return;
-    if (C.textareaEl && text) {
+    if (C.textareaEl && (text || restoredUploads.length > 0)) {
       if (m.replyToId) {
         const ref = C.msgViews.get(m.replyToId)?.m;
         C.replyTo = { id: m.replyToId, text: ref?.text, authorName: ref?.authorName, quoteText: m.quoteText };
@@ -1502,13 +1503,22 @@ async function cancelQueuedChannelMsg(m, btn, taskId) {
       }
       C.selectedBots = new Set(res.draft.targetBotIds);
       syncChannelTargetBar();
-      C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
-      autosizeChannelInput();
+      if (text) {
+        C.textareaEl.value = C.textareaEl.value.trim() ? `${C.textareaEl.value}\n${text}` : text;
+        autosizeChannelInput();
+      }
+      if (restoredUploads.length > 0) {
+        const existing = new Set(C.uploads.map((u) => u.id));
+        const next = [...C.uploads, ...restoredUploads.filter((u) => u?.id && !existing.has(u.id))];
+        const key = currentDraftKey();
+        drafts.setUploads(key, next);
+        refreshChannelUploads(key);
+      }
       saveChannelDraft();
       syncChannelSendBtn();
       C.textareaEl.focus();
     }
-    toast("已撤销排队，内容已放回输入框");
+    toast(res?.draft?.missing > 0 ? "已撤销排队，部分附件已被清理请重新添加" : "已撤销排队，内容已放回输入框");
   } catch (err) {
     if (btn) btn.disabled = false;
     toast(err.message);

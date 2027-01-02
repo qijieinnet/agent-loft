@@ -40,6 +40,27 @@ public struct AttachmentUploadResponse: Codable, Sendable, Hashable, Identifiabl
     public let name: String
     public let kind: String
     public let size: Int64?
+    public let path: String?
+    public let url: String?
+
+    public init(id: String, name: String, kind: String, size: Int64? = nil, path: String? = nil, url: String? = nil) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.path = path
+        self.url = url
+    }
+
+    /// Resolves the server-side file path from either `path` or `/api/file?path=...`.
+    public var resolvedRemotePath: String? {
+        if let path, !path.isEmpty { return path }
+        guard let url, !url.isEmpty,
+              let components = URLComponents(string: url),
+              let value = components.queryItems?.first(where: { $0.name == "path" })?.value,
+              !value.isEmpty else { return nil }
+        return value
+    }
 }
 
 public struct AgentDescriptor: Codable, Sendable, Hashable, Identifiable {

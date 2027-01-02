@@ -95,8 +95,8 @@ import { claimMessage } from "../../core/idempotency.js";
 import { hub } from "../../core/hub.js";
 import { getConversation } from "../../core/store.js";
 import { createTask, listChannelScheduledTasks } from "../../core/tasks.js";
-import type { SavedAttachment } from "../../core/types.js";
-import { saveBuffer } from "../../core/uploads.js";
+import type { AttachmentInfo, SavedAttachment } from "../../core/types.js";
+import { resolveUploadFile, saveBuffer, sniff, uploadKeyOf } from "../../core/uploads.js";
 import { getUser, isAdmin, type User } from "../../core/users.js";
 import { HttpError, readBody, readJsonBody, sendJson } from "./http.js";
 
@@ -114,6 +114,40 @@ function resolveChannelUploads(channelId: string, ids: unknown): SavedAttachment
   const bad = entries.filter((e) => !e || e.channelId !== channelId || !fs.existsSync(e.attachment.path)).length;
   if (bad > 0) throw new HttpError(410, `有 ${bad} 个附件已失效，请重新上传`);
   return entries.map((e) => e!.attachment);
+}
+
+/** 撤销排队群组消息时，将原附件重新注册为有效 uploadId 供编辑重发。 */
+function restoreChannelDraftUploads(channelId: string, files: readonly AttachmentInfo[]) {
+  let missing = 0;
+  const expectedKey = `channel:${channelId}`;
+  const restored = files.flatMap((file) => {
+    const resolved = resolveUploadFile(file.path);
+    if (!resolved || uploadKeyOf(resolved) !== expectedKey || !fs.existsSync(resolved)) {
+      missing++;
+      return [];
+    }
+    try {
+      const head = Buffer.alloc(12);
+      const fd = fs.openSync(resolved, "r");
+      try { fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
+      const size = fs.statSync(resolved).size;
+      const attachment: SavedAttachment = { ...file, path: resolved, size, mediaType: sniff(head)?.mediaType };
+      const id = `cu_${crypto.randomBytes(6).toString("hex")}`;
+      channelUploads.set(id, { channelId, attachment, at: Date.now() });
+      return [{
+        id,
+        name: file.name,
+        kind: file.kind,
+        size,
+        path: resolved,
+        ...(file.kind === "image" ? { url: `/api/file?path=${encodeURIComponent(resolved)}` } : {}),
+      }];
+    } catch {
+      missing++;
+      return [];
+    }
+  });
+  return { uploads: restored, missing };
 }
 
 function buildChannelBotItem(
@@ -624,8 +658,9 @@ export async function handleBotChannelsApi(
   const msgCancelMatch = /^messages\/([^/]+)\/cancel-queued$/.exec(sub);
   if (msgCancelMatch && method === "POST") {
     try {
-      const draft = cancelQueuedChannelMessage(user.id, channelId, decodeURIComponent(msgCancelMatch[1]!), url.searchParams.get("taskId") || undefined);
-      sendJson(res, 200, { ok: true, draft });
+      const { attachments, ...rest } = cancelQueuedChannelMessage(user.id, channelId, decodeURIComponent(msgCancelMatch[1]!), url.searchParams.get("taskId") || undefined);
+      const { uploads: restoredUploads, missing } = restoreChannelDraftUploads(channelId, attachments);
+      sendJson(res, 200, { ok: true, draft: { ...rest, uploads: restoredUploads, missing } });
     } catch (err) {
       mapErr(err);
     }

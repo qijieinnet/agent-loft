@@ -407,4 +407,46 @@ struct TasksLibraryTests {
         let formatted = TaskDisplayHelper.whenText(ms: sameDayMs, timeZoneId: "Asia/Shanghai", now: now)
         #expect(formatted == "今天 09:30")
     }
+
+    @Test("TasksListResponse decodes backend ExpertBadge objects and legacy string convExpert payloads")
+    func tasksListResponseDecodesConvExpertObject() throws {
+        let json = #"""
+        {
+          "tz": "Asia/Shanghai",
+          "now": 1798881200000,
+          "channels": { "feishu": [{ "id": "f1", "name": "助手" }], "weixin": true },
+          "tasks": [
+            {
+              "id": "t_1",
+              "owner": "u1",
+              "title": "每日巡检",
+              "prompt": "检查服务状态",
+              "schedule": { "kind": "daily", "time": "09:00", "times": ["09:00"] },
+              "summary": "每天 09:00",
+              "notify": "smart",
+              "target": { "kind": "conv", "key": "conv_1" },
+              "agent": "codex",
+              "enabled": true,
+              "running": false,
+              "convKey": "conv_1",
+              "convTitle": "运维对话",
+              "convPermission": "edit",
+              "convPermissionMax": "full",
+              "convExpert": { "id": "codex", "name": "Codex", "builtin": true, "engine": "codex" },
+              "convCwd": "/workspace",
+              "runs": []
+            },
+            {
+              "id": "t_2",
+              "title": "兼容旧字符串",
+              "convExpert": "claude"
+            }
+          ]
+        }
+        """#
+        let decoded = try JSONDecoder().decode(TasksListResponse.self, from: Data(json.utf8))
+        #expect(decoded.tasks.count == 2)
+        #expect(decoded.tasks[0].convExpert == "codex")
+        #expect(decoded.tasks[1].convExpert == "claude")
+    }
 }

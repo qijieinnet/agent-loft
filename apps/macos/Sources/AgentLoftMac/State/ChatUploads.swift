@@ -14,14 +14,16 @@ struct StagedUpload: Identifiable, Hashable {
     let kind: String
     let size: Int64?
     let localPath: String?
+    let remotePath: String?
     var state: State
 
-    init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil) {
+    init(id: String, name: String, kind: String, size: Int64?, localPath: String? = nil, remotePath: String? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
         self.size = size
         self.localPath = localPath
+        self.remotePath = remotePath
         state = localPath == nil ? .ready(id) : .waiting
     }
 

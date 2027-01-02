@@ -246,7 +246,7 @@ function editableDraft(key: string, user: User, message: { text: string; attachm
       const attachment: SavedAttachment = { ...file, path: resolved, size: fs.statSync(resolved).size, mediaType: sniff(head)?.mediaType };
       const id = crypto.randomBytes(12).toString("hex");
       uploads.set(id, { key, attachment, at: Date.now() });
-      return [{ id, name: file.name, kind: file.kind, ...(file.kind === "image" ? { url: `/api/file?path=${encodeURIComponent(resolved)}` } : {}) }];
+      return [{ id, name: file.name, kind: file.kind, size: attachment.size, path: resolved, ...(file.kind === "image" ? { url: `/api/file?path=${encodeURIComponent(resolved)}` } : {}) }];
     } catch {
       missing++;
       return [];

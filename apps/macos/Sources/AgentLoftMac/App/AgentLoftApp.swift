@@ -33,6 +33,12 @@ struct DetachedWindowTarget: Codable, Hashable {
 struct AgentLoftApp: App {
     @ViewState private var fleet = FleetStore()
 
+    init() {
+        Task { @MainActor in
+            AppScrollbarCoordinator.shared.install()
+        }
+    }
+
     var body: some Scene {
         WindowGroup("Agent Loft", id: "main-workspace") {
             MainShellHost(fleet: fleet)

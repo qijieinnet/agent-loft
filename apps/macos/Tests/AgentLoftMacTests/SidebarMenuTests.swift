@@ -257,20 +257,30 @@ func sidebarAllLayout() async throws {
     window.orderBack(nil)
     defer { window.close() }
     try await Task.sleep(for: .milliseconds(160))
-    func handles(_ view: NSView) -> [NSView] {
+    func tracks(_ view: NSView) -> [SidebarRowTrack.TrackView] {
+        var found: [SidebarRowTrack.TrackView] = []
+        if let track = view as? SidebarRowTrack.TrackView { found.append(track) }
+        for child in view.subviews { found.append(contentsOf: tracks(child)) }
+        return found
+    }
+    func grips(_ view: NSView) -> [NSView] {
         if view.identifier?.rawValue == "SidebarReorderGrip" { return [view] }
-        return view.subviews.flatMap { handles($0) }
+        return view.subviews.flatMap { grips($0) }
     }
     let root = try #require(window.contentView)
-    let grips = handles(root).sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
-    try #require(grips.count >= 2)
-    let start = grips[0].convert(NSPoint(x: 5, y: 16), to: nil)
-    let dest = grips[1].convert(NSPoint(x: 5, y: 26), to: nil)
+    #expect(grips(root).isEmpty)
+    let rows = tracks(root).sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
+    try #require(rows.count >= 2)
+    let drag = try #require(rows[0].row?.drag)
+    let start = rows[0].convert(NSPoint(x: rows[0].bounds.midX, y: rows[0].bounds.midY), to: nil)
+    let dest = rows[1].convert(NSPoint(x: rows[1].bounds.midX, y: rows[1].bounds.maxY - 2), to: nil)
     for (type, point) in [(NSEvent.EventType.leftMouseDown, start), (.leftMouseDragged, dest), (.leftMouseUp, dest)] {
         let event = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             eventNumber: 1, clickCount: 1, pressure: 1))
-        window.sendEvent(event)
+        if !drag.processConsumes(event) {
+            window.sendEvent(event)
+        }
     }
     try await waitSidebar { fleet.localSidebarOrders["allSections"] == ["recent", "bots::b"] }
     #expect(fleet.dirOrderByServer.isEmpty)
@@ -282,4 +292,22 @@ func sidebarAllLayout() async throws {
     #expect(restored.localSidebarOrders["allSections"] == ["recent", "bots::b"])
     restored.switchServer(to: "a")
     #expect(nav.commands.first?.id == "new" && nav.commands[1].visible != false)
+}
+
+@MainActor @Test("Workbench windows expose a trailing titlebar server switcher when multiple servers exist")
+func workbenchTitlebarServerSwitcher() async throws {
+    _ = NSApplication.shared
+    let suite = "WorkbenchSwitcher." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let fleet = try sidebarFleet(defaults: defaults)
+    let tools = SidebarWindows()
+    for tool in [SidebarWindows.Tool.tasks, .library, .memos] {
+        tools.open(tool, fleet: fleet, on: "a")
+        let panel = try #require(NSApp.windows.first { $0.title == "\(tool.title) · Mac Studio" })
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+        let trailing = try #require(panel.titlebarAccessoryViewControllers.first { $0.layoutAttribute == .trailing })
+        #expect(trailing.view.bounds.width > 40)
+    }
 }

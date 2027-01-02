@@ -19,7 +19,13 @@ private struct WorkspaceWindowChrome: NSViewRepresentable {
             }
             apply()
             // SwiftUI finishes installing the split-view toolbar after the content attaches.
-            DispatchQueue.main.async { [weak self] in self?.apply() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.apply()
+                if let window = self.window {
+                    AppScrollbarCoordinator.shared.apply(in: window)
+                }
+            }
         }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {

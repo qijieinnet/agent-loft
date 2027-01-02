@@ -239,35 +239,28 @@ struct ChatComposer: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(uploads) { upload in
-                    HStack(spacing: 6) {
-                        if upload.kind == "image", let path = upload.localPath {
-                            StagedPreview(path: path)
-                        } else {
-                            Image(systemName: "doc").padding(.leading, 6)
-                            Text(upload.name).lineLimit(1).frame(maxWidth: 142)
-                        }
-                        switch upload.state {
-                        case .waiting:
-                            Image(systemName: "clock").help(fleet.statuses[target.server]?.isConnected == true ? "等待上传" : "已暂存，联网后上传")
-                        case .uploading:
-                            ProgressView().controlSize(.mini).help("正在上传")
-                        case .ready:
-                            Image(systemName: "checkmark.circle").help("已上传")
-                        case .failed(let message):
-                            Button("重试", systemImage: "arrow.clockwise") {
-                                fleet.retryStagedUpload(id: upload.id, target: target)
-                            }
-                            .buttonStyle(.plain).foregroundStyle(.red).help("上传失败：\(message)")
-                        }
-                        ChatIcon("xmark", "移除附件", size: 22) {
-                            fleet.removeStagedUpload(id: upload.id, target: target)
-                        }.disabled(sending)
+                    if upload.kind == "image" && (upload.localPath != nil || upload.remotePath != nil) {
+                        StagedImageChip(
+                            upload: upload,
+                            target: target,
+                            fleet: fleet,
+                            connected: fleet.statuses[target.server]?.isConnected == true,
+                            sending: sending,
+                            onRetry: { fleet.retryStagedUpload(id: upload.id, target: target) },
+                            onRemove: { fleet.removeStagedUpload(id: upload.id, target: target) }
+                        )
+                    } else {
+                        StagedFileChip(
+                            upload: upload,
+                            connected: fleet.statuses[target.server]?.isConnected == true,
+                            sending: sending,
+                            onRetry: { fleet.retryStagedUpload(id: upload.id, target: target) },
+                            onRemove: { fleet.removeStagedUpload(id: upload.id, target: target) }
+                        )
                     }
-                    .help(upload.name)
-                    .padding(4).background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 12))
                 }
-            }.padding(.horizontal, 12)
-        }.padding(.top, 10)
+            }.padding(.horizontal, 14)
+        }.padding(.top, 12)
     }
 
     private func complete(_ choice: ChatCompletion) {
@@ -295,28 +288,224 @@ struct ChatComposer: View {
     }
 }
 
-private struct StagedPreview: View {
-    let path: String
+private struct StagedImageChip: View {
+    let upload: StagedUpload
+    let target: ChatTarget
+    let fleet: FleetStore
+    let connected: Bool
+    let sending: Bool
+    let onRetry: () -> Void
+    let onRemove: () -> Void
+
     @ViewState private var image: NSImage? = nil
     @ViewState private var rawData: Data? = nil
     @ViewState private var preview = false
-    var body: some View {
-        Group {
-            if let image { Image(nsImage: image).resizable().scaledToFill() }
-            else { Image(systemName: "photo") }
+    @ViewState private var hovered = false
+
+    private var isFailed: Bool {
+        if case .failed = upload.state { return true }
+        return false
+    }
+
+    private var isBusy: Bool {
+        switch upload.state {
+        case .uploading, .waiting: true
+        case .ready, .failed: false
         }
-        .frame(width: 54, height: 54).clipShape(RoundedRectangle(cornerRadius: 9))
-        .task(id: path) {
+    }
+
+    var body: some View {
+        ZStack {
+            Group {
+                if upload.localPath != nil {
+                    if let image {
+                        Image(nsImage: image).resizable().scaledToFill()
+                    } else {
+                        Rectangle().fill(ChatColor.soft)
+                            .overlay { Image(systemName: "photo").foregroundStyle(SidebarPalette.faint) }
+                    }
+                } else if let remotePath = upload.remotePath {
+                    ChatThumbnail(
+                        source: .server(fleet, target.server, convKey: target.conversation?.key),
+                        item: ChatPhotoItem(AttachmentInfo(kind: "image", name: upload.name, path: remotePath, size: upload.size))
+                    )
+                }
+            }
+            .frame(width: 56, height: 56)
+            .opacity(isBusy || isFailed ? 0.5 : 1)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if upload.localPath != nil { preview = image != nil }
+                else if upload.remotePath != nil { preview = true }
+            }
+
+            switch upload.state {
+            case .uploading:
+                ProgressView().controlSize(.small)
+                    .allowsHitTesting(false)
+            case .waiting:
+                Image(systemName: "clock")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(5)
+                    .background(.black.opacity(0.55), in: Circle())
+                    .allowsHitTesting(false)
+                    .help(connected ? "等待上传" : "已暂存，联网后上传")
+            case .failed(let message):
+                Button(action: onRetry) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color.red.opacity(0.88), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("上传失败：\(message)（点击重试）")
+            case .ready:
+                EmptyView()
+            }
+        }
+        .frame(width: 56, height: 56)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isFailed ? Color.red.opacity(0.65) : SidebarPalette.border, lineWidth: isFailed ? 1 : 0.5)
+                .allowsHitTesting(false)
+        )
+        .overlay(alignment: .topTrailing) {
+            if !sending {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 18, height: 18)
+                        .background(.black.opacity(0.62), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(3)
+                .opacity(hovered || isFailed ? 1 : 0)
+                .animation(.easeOut(duration: 0.12), value: hovered)
+                .accessibilityLabel("移除附件")
+                .help("移除")
+            }
+        }
+        .onHover { hovered = $0 }
+        .help(upload.name)
+        .task(id: upload.localPath) {
+            guard let path = upload.localPath else { return }
             let data = try? Data(contentsOf: URL(fileURLWithPath: path))
             rawData = data
             image = data.flatMap { PhotoImageDecoder.decode(data: $0)?.image } ?? NSImage(contentsOfFile: path)
         }
-        .onTapGesture { preview = image != nil }
-        .help("预览待发送图片")
         .loftPhotoWindow("图片预览", isPresented: $preview) {
-            if let image {
+            if let path = upload.localPath, let image {
                 ChatPhotoViewer(source: .memory(image, data: rawData), items: [ChatPhotoItem(path: path)])
+            } else if let remotePath = upload.remotePath {
+                ChatPhotoViewer(
+                    source: .server(fleet, target.server, convKey: target.conversation?.key),
+                    items: [ChatPhotoItem(AttachmentInfo(kind: "image", name: upload.name, path: remotePath, size: upload.size))]
+                )
             }
         }
+    }
+}
+
+private struct StagedFileChip: View {
+    let upload: StagedUpload
+    let connected: Bool
+    let sending: Bool
+    let onRetry: () -> Void
+    let onRemove: () -> Void
+
+    @ViewState private var hovered = false
+
+    private var isFailed: Bool {
+        if case .failed = upload.state { return true }
+        return false
+    }
+
+    private var ext: String {
+        let e = (upload.name as NSString).pathExtension.uppercased()
+        return e.isEmpty ? "" : String(e.prefix(4))
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isFailed ? Color.red.opacity(0.14) : SidebarPalette.hover)
+                    .frame(width: 24, height: 24)
+                switch upload.state {
+                case .uploading:
+                    ProgressView().controlSize(.mini)
+                case .waiting:
+                    Image(systemName: "clock")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SidebarPalette.soft)
+                        .help(connected ? "等待上传" : "已暂存，联网后上传")
+                case .failed(let message):
+                    Button(action: onRetry) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .help("上传失败：\(message)（点击重试）")
+                case .ready:
+                    if ext.isEmpty {
+                        Image(systemName: "doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SidebarPalette.soft)
+                    } else {
+                        Text(ext)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(SidebarPalette.soft)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(upload.name)
+                    .font(.system(size: 12.5))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 150, alignment: .leading)
+                if case .failed = upload.state {
+                    Text("上传失败")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.red)
+                } else if let size = upload.size, size > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SidebarPalette.faint)
+                }
+            }
+
+            if !sending {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(hovered ? SidebarPalette.text : SidebarPalette.faint)
+                        .frame(width: 18, height: 18)
+                        .background(hovered ? SidebarPalette.hover : .clear, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除附件")
+                .help("移除")
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 6)
+        .frame(height: 38)
+        .background(ChatColor.soft, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isFailed ? Color.red.opacity(0.6) : SidebarPalette.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+        .onHover { hovered = $0 }
+        .help(upload.name)
     }
 }

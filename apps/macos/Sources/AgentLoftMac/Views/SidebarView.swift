@@ -400,7 +400,7 @@ struct WebFaithfulSidebarView: View {
     }
 
     private func localReorder(_ scope: String, id: String, ids: [String]) -> SidebarReorder {
-        SidebarReorder(drag: drag, scope: scope, id: id, ids: ids, showGrip: true) { from, to, after in
+        SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
             let saved = fleet.localSidebarOrders[scope] ?? []
             if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {
                 fleet.localSidebarOrders[scope] = next
@@ -412,7 +412,7 @@ struct WebFaithfulSidebarView: View {
         let server = profile?.id ?? ""
         let scope = category + ":" + server
         if isAllServerMode { return localReorder(scope, id: id, ids: ids) }
-        return SidebarReorder(drag: drag, scope: scope, id: id, ids: ids, showGrip: true) { from, to, after in
+        return SidebarReorder(drag: drag, scope: scope, id: id, ids: ids) { from, to, after in
             let bots = category == "bots"
             let saved = (bots ? fleet.botItemOrderByServer[server] : fleet.dirOrderByServer[server]) ?? []
             if let next = SidebarLayoutHelper.movedOrder(ids, saved: saved, from: from, to: to, after: after) {

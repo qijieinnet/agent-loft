@@ -336,8 +336,15 @@ test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本
   assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true })).status, 400);
   assert.equal((await req("POST", `/api/channels/${channel.id}/stop`, { all: true, confirm: channel.id }, memberCookie)).status, 400);
   assert.equal((await req("POST", `/api/conversations/${encodeURIComponent(chBotConvKey)}/action`, { action: "stop" }, memberCookie)).status, 403);
+  const queuedUploadRes = await fetch(`${base}/api/channels/${channel.id}/upload?name=${encodeURIComponent("spec.txt")}`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "text/plain" },
+    body: Buffer.from("queued attachment body"),
+  });
+  assert.equal(queuedUploadRes.status, 200);
+  const queuedUpload = (await queuedUploadRes.json()) as { id: string; name: string };
   const cancelTargetRes = await req("POST", `/api/channels/${channel.id}/messages`, {
-    text: "@架构师 待撤销排队", replyToId: first.userMessage.id, quoteText: "占位",
+    text: "@架构师 待撤销排队", replyToId: first.userMessage.id, quoteText: "占位", uploads: [queuedUpload.id],
   });
   assert.equal(cancelTargetRes.status, 200);
   const cancelTarget = (await cancelTargetRes.json()) as { userMessage: { id: string; status: string; quoteText: string } };
@@ -351,9 +358,17 @@ test("Bot 群组 REST API 端到端流程（创建、成员、消息、状态本
 
   const canceledRes = await req("POST", `/api/channels/${channel.id}/messages/${cancelTarget.userMessage.id}/cancel-queued`, {});
   assert.equal(canceledRes.status, 200);
-  const canceledBody = (await canceledRes.json()) as { ok: boolean; draft: { text: string; quoteText: string } };
+  const canceledBody = (await canceledRes.json()) as {
+    ok: boolean;
+    draft: { text: string; quoteText: string; uploads?: { id: string; name: string; kind: string; size?: number; path?: string }[]; missing?: number };
+  };
   assert.equal(canceledBody.draft.quoteText, "占位");
   assert.equal(canceledBody.draft.text, "@架构师 待撤销排队");
+  assert.equal(canceledBody.draft.missing, 0);
+  assert.equal(canceledBody.draft.uploads?.length, 1);
+  assert.equal(canceledBody.draft.uploads?.[0]?.name, "spec.txt");
+  assert.ok(canceledBody.draft.uploads?.[0]?.id.startsWith("cu_"));
+  assert.ok(canceledBody.draft.uploads?.[0]?.path);
 
   holdApiTurn = false;
   const jumpedRes = await req("POST", `/api/channels/${channel.id}/messages/${jumpTarget.userMessage.id}/jump`, { blockerIds: [liveState.schedule[0]!.replyId] });

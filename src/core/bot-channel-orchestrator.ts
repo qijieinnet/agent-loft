@@ -1557,6 +1557,7 @@ export function cancelQueuedChannelMessage(actorId: string, channelId: string, m
     ...(msg.replyToId ? { replyToId: msg.replyToId } : {}),
     ...(msg.quoteText ? { quoteText: msg.quoteText } : {}),
     targetBotIds: removed.map(q => q.botId),
+    attachments: msg.attachments ?? [],
   };
 }
 

@@ -13,13 +13,20 @@ extension FleetStore {
         else { draftTextByChannelBucket[key] = combined }
     }
 
+    private func restoreUploads(_ draft: RewindDraftDTO?, to bucket: String) {
+        let existing = Set((stagedUploadsByConv[bucket] ?? []).map(\.id))
+        for file in draft?.uploads ?? [] where !existing.contains(file.id) {
+            stagedUploadsByConv[bucket, default: []].append(
+                StagedUpload(id: file.id, name: file.name, kind: file.kind, size: file.size, remotePath: file.resolvedRemotePath)
+            )
+        }
+        if (draft?.missing ?? 0) > 0 { lastActionError = "部分附件已被清理，请重新添加" }
+    }
+
     func restoreDraft(_ draft: RewindDraftDTO?, message: ChatMessage, to conv: ConversationSummary) {
         appendText(draft?.text ?? message.text, to: .direct(conv))
-        for file in draft?.uploads ?? [] {
-            stagedUploadsByConv[conv.id, default: []].append(StagedUpload(id: file.id, name: file.name, kind: file.kind, size: file.size))
-        }
+        restoreUploads(draft, to: conv.id)
         editFocusByBucket[conv.id, default: 0] += 1
-        if (draft?.missing ?? 0) > 0 { lastActionError = "部分附件已被清理，请重新添加" }
     }
 
     func rewind(_ conv: ConversationSummary, message: ChatMessage, api: LoftAPIClient) async throws {
@@ -61,6 +68,7 @@ extension FleetStore {
                 }
                 mentionedBotIdsByChannelBucket[key] = Set(draft.targetBotIds ?? [bot])
                 appendText(text, to: target)
+                restoreUploads(draft, to: key)
                 editFocusByBucket[key, default: 0] += 1
             case .steer(let peer): try await api.steerTask(channel: channel, task: peer, text: text)
             case .ask, .read:
@@ -73,6 +81,7 @@ extension FleetStore {
             }
         } catch {
             appendText(text, to: target)
+            restoreUploads(draft, to: key)
             throw error
         }
     }

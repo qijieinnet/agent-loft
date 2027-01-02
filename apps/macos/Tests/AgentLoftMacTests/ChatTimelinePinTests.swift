@@ -93,9 +93,10 @@ func approvalDuringHistoryScroll() {
 }
 
 @MainActor
-@Test("Starting a live scroll keeps the native timeline scroller and its original size")
+@Test("Timeline scrollbars stay overlay-transparent, hidden by default, and reveal on hover or live scroll")
 func nativeTimelineScroller() async throws {
     _ = NSApplication.shared
+    AppScrollbarCoordinator.shared.install()
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let conv = ConversationSummary(serverProfileId: "mac", key: "dm", title: "私聊")
     fleet.messagesByConv[conv.id] = [ChatMessage(id: "history", convKey: conv.key, seq: 1, role: .assistant,
@@ -104,19 +105,30 @@ func nativeTimelineScroller() async throws {
     defer { chat.window.orderOut(nil) }
     try await chat.settle { chat.offset > 100 }
     let scroll = chat.timeline
-    let original = try #require(scroll.verticalScroller)
-    let style = scroll.scrollerStyle
-    let size = original.controlSize
-    let native = NSScrollView()
-    native.hasVerticalScroller = true
-    #expect(size == native.verticalScroller?.controlSize)
-    #expect(style == native.scrollerStyle)
+    AppScrollbarCoordinator.shared.style(scroll)
+    AppScrollbarCoordinator.shared.updateHoveredScrollView(nil)
+    let scroller = try #require(scroll.verticalScroller as? HoverTransparentScroller)
+    #expect(scroll.scrollerStyle == .overlay)
+    #expect(scroll.autohidesScrollers)
+    #expect(!scroller.shouldDisplayKnob)
+    #expect(scroller.alphaValue == 0)
+
+    // Hovering the scroll region reveals the transparent-track scroller.
+    AppScrollbarCoordinator.shared.updateHoveredScrollView(scroll)
+    #expect(scroller.shouldDisplayKnob)
+
+    // Leaving the scroll region hides it again unless live scrolling.
+    AppScrollbarCoordinator.shared.updateHoveredScrollView(nil)
+    #expect(!scroller.shouldDisplayKnob)
+
     NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
     chat.scroll(to: 60)
     chat.window.layoutIfNeeded()
-    #expect(scroll.verticalScroller === original)
-    #expect(original.controlSize == size && scroll.scrollerStyle == style)
+    #expect(scroll.verticalScroller === scroller)
+    #expect(scroll.scrollerStyle == .overlay)
+    #expect(scroller.shouldDisplayKnob)
     NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    #expect(!scroller.shouldDisplayKnob)
 }
 
 @MainActor

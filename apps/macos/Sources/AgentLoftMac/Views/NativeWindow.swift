@@ -40,10 +40,12 @@ extension EnvironmentValues {
 final class LoftPanel: NSWindow, NSWindowDelegate {
     private var onClose: (() -> Void)?
     private let chromeStyle: LoftWindowStyle
+    private var trailingAccessory: NSTitlebarAccessoryViewController?
 
     init<Content: View>(
         title: String,
         style: LoftWindowStyle = .standard,
+        titlebarTrailing: AnyView? = nil,
         content: Content,
         onClose: @escaping () -> Void
     ) {
@@ -79,6 +81,29 @@ final class LoftPanel: NSWindow, NSWindowDelegate {
         }
         setContentSize(targetSize)
         center()
+        if let titlebarTrailing {
+            setTitlebarTrailing(titlebarTrailing)
+        }
+        DispatchQueue.main.async { [weak self] in
+            if let self { AppScrollbarCoordinator.shared.apply(in: self) }
+        }
+    }
+
+    func setTitlebarTrailing(_ view: AnyView?) {
+        if let existing = trailingAccessory,
+           let idx = titlebarAccessoryViewControllers.firstIndex(of: existing) {
+            removeTitlebarAccessoryViewController(at: idx)
+            trailingAccessory = nil
+        }
+        guard let view else { return }
+        let controller = NSTitlebarAccessoryViewController()
+        controller.layoutAttribute = .trailing
+        let hosting = NSHostingView(rootView: view.tint(SidebarPalette.text))
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.setFrameSize(hosting.fittingSize)
+        controller.view = hosting
+        addTitlebarAccessoryViewController(controller)
+        trailingAccessory = controller
     }
 
     func updateContent<Content: View>(title: String, content: Content) {

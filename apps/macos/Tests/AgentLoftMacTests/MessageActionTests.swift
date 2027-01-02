@@ -22,15 +22,59 @@ func messageActionDraft() throws {
     let fleet = FleetStore(credentialStore: InMemoryCredentialStore(), database: try LoftDatabase(path: ":memory:"))
     let conv = ConversationSummary(serverProfileId: "mac", key: "c", title: "设计")
     let msg = ChatMessage(id: "m", convKey: "c", seq: 1, role: .user, text: "旧消息", ts: 1)
-    let draft = try JSONDecoder().decode(RewindDraftDTO.self, from: Data(#"{"text":"恢复消息","uploads":[{"id":"u1","name":"截图.png","kind":"image"}],"missing":1}"#.utf8))
+    let draft = try JSONDecoder().decode(
+        RewindDraftDTO.self,
+        from: Data(#"{"text":"恢复消息","uploads":[{"id":"u1","name":"截图.png","kind":"image","size":4096,"url":"/api/file?path=%2Ftmp%2Fshot.png"}],"missing":1}"#.utf8)
+    )
     fleet.draftTextByConv[conv.id] = "新草稿"
     fleet.draftTextByConv["nas::c"] = "另一个服务器"
     fleet.restoreDraft(draft, message: msg, to: conv)
     #expect(fleet.draftTextByConv[conv.id] == "新草稿\n恢复消息")
     #expect(fleet.draftTextByConv["nas::c"] == "另一个服务器")
     #expect(fleet.stagedUploadsByConv[conv.id]?.first?.attachment.uploadId == "u1")
+    #expect(fleet.stagedUploadsByConv[conv.id]?.first?.remotePath == "/tmp/shot.png")
     #expect(fleet.lastActionError?.contains("部分附件") == true)
     #expect(SaveReplySheet.filename("## 问题：foo/bar?\n以下是正文") == "问题：foo bar.md")
+}
+
+private final class ChannelCancelQueueProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "queue-cancel.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let body = #"""
+        {"ok":true,"draft":{"text":"带图排队消息","targetBotIds":["b1"],"uploads":[{"id":"cu_restored","name":"截图.png","kind":"image","size":2048,"path":"/uploads/channel/shot.png","url":"/api/file?path=%2Fuploads%2Fchannel%2Fshot.png"}],"missing":0}}
+        """#
+        let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+@Test("Cancelling a queued channel message restores its attachments above the composer")
+func channelCancelQueuedRestoresAttachments() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ChannelCancelQueueProtocol.self]
+    let creds = InMemoryCredentialStore()
+    try creds.saveCredentials(
+        DeviceCredentials(deviceId: "d1", accessToken: "tok", refreshToken: "ref", expiresAt: 9_999_999_999_999, refreshExpiresAt: 9_999_999_999_999),
+        forServerProfileId: "mac"
+    )
+    let api = LoftAPIClient(profileId: "mac", baseURL: URL(string: "http://queue-cancel.invalid")!, credentialStore: creds, session: URLSession(configuration: config))
+    let fleet = FleetStore(credentialStore: creds, database: try LoftDatabase(path: ":memory:"))
+    let channel = try JSONDecoder().decode(ChannelSummary.self, from: Data(#"{"id":"ch_1","name":"开发群","bots":[{"botId":"b1","name":"莫斯"}]}"#.utf8))
+    let target = ChatTarget.group("mac", channel, nil)
+    let msg = ChannelMessage(id: "m_1", channelId: "ch_1", seq: 1, authorKind: "user", authorId: "u1", authorName: "qijie", text: "带图排队消息", createdAt: 100)
+    let task = try JSONDecoder().decode(ChannelScheduleItem.self, from: Data(#"{"taskId":"t_1","botId":"b1","messageId":"m_1","state":"queued"}"#.utf8))
+    try await fleet.changeQueued(target, message: msg, task: task, action: .edit, api: api)
+    #expect(fleet.draftTextByChannelBucket[target.bucket] == "带图排队消息")
+    let restored = try #require(fleet.stagedUploadsByConv[target.bucket]?.first)
+    #expect(restored.id == "cu_restored")
+    #expect(restored.attachment.uploadId == "cu_restored")
+    #expect(restored.remotePath == "/uploads/channel/shot.png")
+    #expect(restored.canQueue)
 }
 
 @MainActor

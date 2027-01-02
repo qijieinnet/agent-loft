@@ -539,6 +539,58 @@ public struct ScheduledTaskItem: Codable, Sendable, Hashable, Identifiable {
     public let createdAt: Int64?
     public let updatedAt: Int64?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, title, name, prompt, enabled, schedule, summary, running, nextRunAt
+        case notify, push, feishuBot, target, agent, expert, cwd, model, effort
+        case permission, freshContext, botId, channelId, goalCondition, goalStatus
+        case goalProgress, goalCompletedAt, runs, convKey, convTitle, convPermission
+        case convPermissionMax, convExpert, convCwd, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
+        schedule = try c.decodeIfPresent(TaskScheduleDTO.self, forKey: .schedule)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running)
+        nextRunAt = try c.decodeIfPresent(Int64.self, forKey: .nextRunAt)
+        notify = try c.decodeIfPresent(String.self, forKey: .notify)
+        push = try c.decodeIfPresent([String].self, forKey: .push)
+        feishuBot = try c.decodeIfPresent(String.self, forKey: .feishuBot)
+        target = try c.decodeIfPresent(TaskTargetDTO.self, forKey: .target)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent)
+        expert = try c.decodeIfPresent(String.self, forKey: .expert)
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        permission = try c.decodeIfPresent(String.self, forKey: .permission)
+        freshContext = try c.decodeIfPresent(Bool.self, forKey: .freshContext)
+        botId = try c.decodeIfPresent(String.self, forKey: .botId)
+        channelId = try c.decodeIfPresent(String.self, forKey: .channelId)
+        goalCondition = try c.decodeIfPresent(String.self, forKey: .goalCondition)
+        goalStatus = try c.decodeIfPresent(String.self, forKey: .goalStatus)
+        goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
+        goalCompletedAt = try c.decodeIfPresent(Int64.self, forKey: .goalCompletedAt)
+        runs = try c.decodeIfPresent([TaskRunDTO].self, forKey: .runs)
+        convKey = try c.decodeIfPresent(String.self, forKey: .convKey)
+        convTitle = try c.decodeIfPresent(String.self, forKey: .convTitle)
+        convPermission = try c.decodeIfPresent(String.self, forKey: .convPermission)
+        convPermissionMax = try c.decodeIfPresent(String.self, forKey: .convPermissionMax)
+        // Server returns `convExpert` as an ExpertBadge object (`{ id, name, ... }`); keep backward compatibility with string payloads.
+        if let badge = try? c.decodeIfPresent(BotExpertBadge.self, forKey: .convExpert) {
+            convExpert = badge.id ?? badge.name
+        } else {
+            convExpert = try? c.decodeIfPresent(String.self, forKey: .convExpert)
+        }
+        convCwd = try c.decodeIfPresent(String.self, forKey: .convCwd)
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt)
+    }
+
     public init(
         id: String,
         title: String? = nil,
