@@ -145,6 +145,15 @@ struct ChatPhotoViewer: View {
     }
 
     var body: some View {
+        if items.isEmpty {
+            ContentUnavailableView("暂无可预览的图片", systemImage: "photo")
+                .frame(minWidth: 420, minHeight: 320)
+        } else {
+            viewerBody
+        }
+    }
+
+    private var viewerBody: some View {
         ZStack {
             LinearGradient(
                 colors: [Color(white: 0.115), Color(white: 0.065)],

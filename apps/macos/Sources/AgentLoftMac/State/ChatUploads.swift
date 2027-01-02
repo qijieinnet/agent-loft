@@ -109,6 +109,7 @@ extension OutboxEntry {
 
 extension FleetStore {
     func stagePastedImage(_ data: Data, target: ChatTarget) {
+        guard target.channel?.archivedAt == nil else { return }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
               type.conforms(to: .image), let ext = type.preferredFilenameExtension else {
@@ -132,6 +133,7 @@ extension FleetStore {
     /// Serialize a draft's uploads so a multi-file paste never maps all files into
     /// requests at once. Other drafts and servers can proceed independently.
     func uploadStagedFiles(for target: ChatTarget) {
+        guard target.channel?.archivedAt == nil else { return }
         let bucket = target.bucket
         let server = target.server
         guard statuses[server]?.isConnected == true, !draftSubmissions.contains(bucket), draftUploadTasks[bucket] == nil,

@@ -50,6 +50,7 @@ struct ConversationActions: View {
     @ViewState private var renaming = false
     @ViewState private var newTitle = ""
     @ViewState private var deleting = false
+    @ViewState private var forceWorktreeDelete = false
     @ViewState private var rollover = false
     @ViewState private var pending: HandoffChoice? = nil
     @ViewState private var taskId = ""
@@ -96,7 +97,29 @@ struct ConversationActions: View {
         }
         .alert("删除「\(conv.title)」？", isPresented: $deleting) {
             Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { Task { await fleet.deleteConversation(conv) } }
+            if conv.worktreeBranch?.isEmpty == false && permissions.files {
+                Button("删除并清理工作树", role: .destructive) {
+                    deleteWithWorktree("remove")
+                }
+                Button("仅删除会话") {
+                    deleteWithWorktree("keep")
+                }
+            } else {
+                Button("删除", role: .destructive) {
+                    deleteWithWorktree(nil)
+                }
+            }
+        } message: {
+            if let branch = conv.worktreeBranch, !branch.isEmpty {
+                Text("此会话关联独立 Git 工作树分支（\(branch)），可选择一并清理磁盘目录与分支。")
+            }
+        }
+        .alert("工作树有未提交修改", isPresented: $forceWorktreeDelete) {
+            Button("取消", role: .cancel) {}
+            Button("仅删除会话") { deleteWithWorktree("keep") }
+            Button("强制删除工作树", role: .destructive) { deleteWithWorktree("force") }
+        } message: {
+            Text("该工作树存在未提交改动，强制删除会丢弃未提交的文件变更。")
         }
         .alert("开启新话题？", isPresented: $rollover) {
             Button("取消", role: .cancel) {}
@@ -210,6 +233,26 @@ struct ConversationActions: View {
                     if let icon = choice.icon, !icon.isEmpty { Text(icon) }
                     else { EngineBrandIcon(agent: choice.engine, size: 16, tint: SidebarPalette.soft) }
                 }
+            }
+        }
+    }
+
+    private func deleteWithWorktree(_ mode: String?) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await fleet.deleteConversation(conv, worktree: mode)
+            } catch LoftAPIError.conflict {
+                if mode == "remove" {
+                    forceWorktreeDelete = true
+                } else {
+                    notice = "删除会话失败：工作树状态冲突"
+                }
+            } catch LoftAPIError.serverError(statusCode: 409, message: _) where mode == "remove" {
+                forceWorktreeDelete = true
+            } catch {
+                notice = "删除会话失败：\(error.localizedDescription)"
             }
         }
     }

@@ -161,8 +161,13 @@ struct UserMessageActions: View {
     let text: String
     let hovered: Bool
     let queueState: String?
-    @ViewState private var confirm = false
-    @ViewState private var cancelling: ChannelScheduleItem? = nil
+    private enum PendingConfirm {
+        case cancelDirect
+        case cancelChannel(ChannelScheduleItem)
+        case rewind
+    }
+
+    @ViewState private var pendingConfirm: PendingConfirm? = nil
     @ViewState private var busy = false
 
     private var schedule: [ChannelScheduleItem] {
@@ -194,7 +199,7 @@ struct UserMessageActions: View {
             } else {
                 if group?.status == "cancelled" || queueState == "dropped" { Text("没有发出").foregroundStyle(.red) }
                 if group != nil || !text.isEmpty || canRewind {
-                    ActionStrip(visible: hovered || confirm) {
+                    ActionStrip(visible: hovered || pendingConfirm != nil) {
                         if let group {
                             if mine {
                                 ForEach(active.filter { $0.stopping != true }) { task in
@@ -211,25 +216,59 @@ struct UserMessageActions: View {
                         }
                         if !text.isEmpty { CopyMessageButton(text: text, kind: .user, trailing: !canRewind) }
                         if canRewind {
-                            MessageButton(glyph: .undo, label: "回退到此处", trailing: true) { confirm = true }
+                            MessageButton(glyph: .undo, label: "回退到此处", trailing: true) { pendingConfirm = .rewind }
                         }
                     }
                 }
             }
         }
         .font(.system(size: 12)).foregroundStyle(SidebarPalette.faint).disabled(busy)
-        .alert(queued || cancelling != nil ? "撤销排队并编辑这条消息？" : "回退到这条消息之前？", isPresented: $confirm) {
-            Button("取消", role: .cancel) { cancelling = nil }
-            if let task = cancelling, let group {
-                Button("撤销并编辑") { change(group, task, action: .edit); cancelling = nil }
-            } else if let conv = target.conversation, let message {
-                Button(queued ? "撤销并编辑" : "确认回退", role: queued ? nil : .destructive) {
-                    if queued { change(conv, message, action: .edit) }
-                    else { perform { try await fleet.rewind(conv, message: message, api: $0) } }
+        .alert(
+            confirmTitle,
+            isPresented: Binding(get: { pendingConfirm != nil }, set: { if !$0 { pendingConfirm = nil } }),
+            presenting: pendingConfirm
+        ) { action in
+            Button("取消", role: .cancel) { pendingConfirm = nil }
+            switch action {
+            case .cancelChannel(let task):
+                if let group {
+                    Button("撤销并编辑") { change(group, task, action: .edit); pendingConfirm = nil }
+                }
+            case .cancelDirect:
+                if let conv = target.conversation, let message {
+                    Button("撤销并编辑") {
+                        pendingConfirm = nil
+                        guard queued else {
+                            fleet.lastActionError = "该消息已开始处理，无法再撤销排队"
+                            return
+                        }
+                        change(conv, message, action: .edit)
+                    }
+                }
+            case .rewind:
+                if let conv = target.conversation, let message {
+                    Button("确认回退", role: .destructive) {
+                        pendingConfirm = nil
+                        perform { try await fleet.rewind(conv, message: message, api: $0) }
+                    }
                 }
             }
-        } message: {
-            Text(cancelling != nil ? "只撤销这个 Bot 的排队项，其他 Bot 继续处理。" : queued ? "内容和附件会放回输入框，当前回复和其他排队消息会继续。" : "这条消息及后续对话将被移除，正在进行的回复会停止。内容和附件会放回输入框，已执行的文件修改不会恢复。")
+        } message: { action in
+            switch action {
+            case .cancelChannel:
+                Text("只撤销这个 Bot 的排队项，其他 Bot 继续处理。")
+            case .cancelDirect:
+                Text("内容和附件会放回输入框，当前回复和其他排队消息会继续。")
+            case .rewind:
+                Text("这条消息及后续对话将被移除，正在进行的回复会停止。内容和附件会放回输入框，已执行的文件修改不会恢复。")
+            }
+        }
+    }
+
+    private var confirmTitle: String {
+        switch pendingConfirm {
+        case .cancelChannel, .cancelDirect: return "撤销排队并编辑这条消息？"
+        case .rewind, .none: return "回退到这条消息之前？"
         }
     }
 
@@ -245,12 +284,23 @@ struct UserMessageActions: View {
                 MessageButton(glyph: .steer, label: "补充到当前", kind: .queue) { change(conv, msg, action: .steer(steer)) }
             }
             MessageButton(glyph: .bolt, label: "打断并发送", kind: .queue) {
-                perform { try await $0.performConversationAction(convKey: conv.key, action: "jump", value: msg.id) }
+                perform { api in
+                    var expected = fleet.activeTurnIdByConv[conv.id]
+                    if expected == nil {
+                        expected = try? await api.fetchConversationTurnId(convKey: conv.key)
+                    }
+                    try await api.performConversationAction(
+                        convKey: conv.key,
+                        action: "jump",
+                        value: msg.id,
+                        expectedTurnId: expected
+                    )
+                }
             }
             if plain && text.utf16.count <= 4000 {
                 MessageButton(glyph: .spark, label: "独立问答", kind: .queue) { change(conv, msg, action: .ask) }
             }
-            MessageButton(glyph: .undo, label: "撤销并编辑", kind: .queue, trailing: true) { confirm = true }
+            MessageButton(glyph: .undo, label: "撤销并编辑", kind: .queue, trailing: true) { pendingConfirm = .cancelDirect }
         }
     }
 
@@ -274,7 +324,7 @@ struct UserMessageActions: View {
                     }
                     MessageButton(glyph: .spark, label: "独立问答", kind: .queue) { change(msg, task, action: .ask) }
                 }
-                MessageButton(glyph: .undo, label: "撤销并编辑", kind: .queue, trailing: true) { cancelling = task; confirm = true }
+                MessageButton(glyph: .undo, label: "撤销并编辑", kind: .queue, trailing: true) { pendingConfirm = .cancelChannel(task) }
             }
         }
     }

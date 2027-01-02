@@ -98,6 +98,15 @@ struct ComposerSelection {
         pending = fleet.pendingModels[key] != nil
     }
 
+    @MainActor func hasRichCatalog(_ agent: String, fleet: FleetStore) -> Bool {
+        let live = agent == active.agent && !pending ? detail : nil
+        if let list = live?.models, !list.isEmpty { return true }
+        if let list = fleet.agentCatalogsByServer[target.server]?.first(where: { $0.id == agent })?.models, !list.isEmpty {
+            return true
+        }
+        return false
+    }
+
     @MainActor func catalog(_ agent: String, fleet: FleetStore) -> AgentCatalogItem {
         let catalog = fleet.agentCatalogsByServer[target.server]?.first { $0.id == agent }
         let descriptor = fleet.agentsByServer[target.server]?.first { $0.id == agent }

@@ -189,6 +189,10 @@ private struct WindowPresentation<Panel: View, UpdateKey: Equatable>: ViewModifi
                 existing.updateContent(title: title, content: panel())
                 existing.makeKeyAndOrderFront(nil)
             }
+            .onDisappear {
+                window?.close()
+                window = nil
+            }
     }
 }
 
@@ -198,9 +202,23 @@ extension View {
         modifier(WindowPresentation(title: title, style: .standard, presented: isPresented, updateKey: 0, onDismiss: onDismiss, panel: content))
     }
 
+    func loftWindow<UpdateKey: Equatable, Panel: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        updateKey: UpdateKey,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Panel
+    ) -> some View {
+        modifier(WindowPresentation(title: title, style: .standard, presented: isPresented, updateKey: updateKey, onDismiss: onDismiss, panel: content))
+    }
+
     func loftWindow<Item: Identifiable, Panel: View>(_ title: String, item: Binding<Item?>,
                                                     @ViewBuilder content: @escaping (Item) -> Panel) -> some View {
-        loftWindow(title, isPresented: Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })) {
+        loftWindow(
+            title,
+            isPresented: Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } }),
+            updateKey: item.wrappedValue?.id
+        ) {
             if let value = item.wrappedValue { content(value) }
         }
     }

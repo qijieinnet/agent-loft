@@ -43,6 +43,7 @@ struct ChannelWorkDelegations: View {
     @ViewState private var target: String? = nil
     @ViewState private var stopping: SettingValue? = nil
     @ViewState private var verdict = ""
+    @ViewState private var inspectingIds: Set<String> = []
 
     private var runs: [SettingValue] { store.detail["delegations"].array }
     private var selected: SettingValue? { runs.first { $0.delegationID == target } }
@@ -95,8 +96,9 @@ struct ChannelWorkDelegations: View {
         else if ChannelDelegationAction.stop.allowed(run, userID: store.user?.id) {
             HStack {
                 if run["canInspect"].bool == true {
-                    Button(run["checkinInFlight"].bool == true ? "巡检中…" : "让主 Bot 检查") { perform(.inspect, run) }
-                        .disabled(!ChannelDelegationAction.inspect.allowed(run, userID: store.user?.id))
+                    let isInspecting = run["checkinInFlight"].bool == true || inspectingIds.contains(run.delegationID)
+                    Button(isInspecting ? "巡检中…" : "让主 Bot 检查") { perform(.inspect, run) }
+                        .disabled(isInspecting || !ChannelDelegationAction.inspect.allowed(run, userID: store.user?.id))
                 }
                 if ChannelDelegationAction.steer.allowed(run, userID: store.user?.id) {
                     Button("补充纠偏") { target = run.delegationID }.disabled(target != nil)
@@ -108,15 +110,32 @@ struct ChannelWorkDelegations: View {
 
     private func perform(_ action: ChannelDelegationAction, _ run: SettingValue) {
         guard action.allowed(run, userID: store.user?.id) else { return }
+        if action == .inspect {
+            let id = run.delegationID
+            guard inspectingIds.insert(id).inserted else { return }
+            Task {
+                defer { inspectingIds.remove(id) }
+                do {
+                    let api = try store.api
+                    let response = try await api.settings(store.path + ["tasks", id, action.rawValue], method: "POST", body: [:])
+                    guard (try? store.api) === api else { return }
+                    let result = response["result"]
+                    let label = ["ok": "巡检正常", "steer": "已发出纠偏", "stop": "已叫停任务"][result["verdict"].string ?? ""] ?? "已巡检"
+                    verdict = (result["byBotName"].string ?? "主 Bot") + label + "：" + (result["summary"].string ?? "")
+                    try? await store.refreshDetail(api)
+                } catch {
+                    verdict = "巡检失败：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
         let body: AgentFields = action == .steer ? ["text": .string(trimmed)] : [:]
         store.perform("", reload: false) { api in
-            let response = try await api.settings(store.path + ["tasks", run.delegationID, action.rawValue], method: "POST", body: body)
+            _ = try await api.settings(store.path + ["tasks", run.delegationID, action.rawValue], method: "POST", body: body)
             guard try store.api === api else { return }
             switch action {
             case .inspect:
-                let result = response["result"]
-                let label = ["ok": "巡检正常", "steer": "已发出纠偏", "stop": "已叫停任务"][result["verdict"].string ?? ""] ?? "已巡检"
-                verdict = (result["byBotName"].string ?? "主 Bot") + label + "：" + (result["summary"].string ?? "")
+                break
             case .steer:
                 target = nil
                 instruction = ""

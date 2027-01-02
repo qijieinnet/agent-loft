@@ -235,8 +235,12 @@ final class FleetStore {
     var modelsByConv: [String: ConversationModelsResponse] = [:]
     var draftSubmissions: Set<String> = []
     var sentMessagePins: [String: String] = [:]
-    var pendingSentPins: [String: SentPin] = [:]
+    var pendingSentPins: [String: [SentPin]] = [:]
     var queuedSentPins: [String: Set<String>] = [:]
+    var agentCommandsCache: [String: [CustomSlashCommand]] = [:]
+    var loadingEarlierChannelBuckets: Set<String> = []
+    private var openUISkipCommandIds: Set<String> = []
+    private var settledInteractionTombstones: [String: Date] = [:]
     var stagedUploadsByConv: [String: [StagedUpload]] = [:]
     @ObservationIgnored var draftUploadTasks: [String: Task<Void, Never>] = [:]
 
@@ -1225,6 +1229,7 @@ final class FleetStore {
         Task { await loadSchedule(server: serverProfileId, channel: channelId) }
         await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
         if activeTab == tab, topicId == channelTopicIdByKey["\(serverProfileId)::ch::\(channelId)"], let api = apiClients[serverProfileId] {
+            clearLocalChannelUnread(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
             try? await api.markChannelRead(channelId: channelId, topicId: topicId)
         }
     }
@@ -1244,30 +1249,57 @@ final class FleetStore {
         }
         await syncChannelDelta(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
         if let api = apiClients[serverProfileId] {
+            clearLocalChannelUnread(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
             try? await api.markChannelRead(channelId: channelId, topicId: topicId)
         }
+    }
+
+    private func clearLocalChannelUnread(serverProfileId: String, channelId: String, topicId: String?) {
+        guard var channels = channelsByServer[serverProfileId],
+              let idx = channels.firstIndex(where: { $0.id == channelId }) else { return }
+        if let topicId, var topics = channels[idx].topics,
+           let tIdx = topics.firstIndex(where: { $0.id == topicId }) {
+            let cleared = topics[tIdx].unreadCount ?? 0
+            topics[tIdx].unreadCount = 0
+            channels[idx].topics = topics
+            if let total = channels[idx].unreadCount {
+                channels[idx].unreadCount = max(0, total - cleared)
+            }
+        } else if topicId == nil {
+            let topicSum = (channels[idx].topics ?? []).reduce(0) { $0 + ($1.unreadCount ?? 0) }
+            channels[idx].unreadCount = topicSum
+        }
+        channelsByServer[serverProfileId] = channels
     }
 
     func loadEarlierChannelMessages(serverProfileId: String, channelId: String, topicId: String?) async {
         guard let api = apiClients[serverProfileId] else { return }
         let bucket = channelMessageBucketKey(serverProfileId: serverProfileId, channelId: channelId, topicId: topicId)
+        guard loadingEarlierChannelBuckets.insert(bucket).inserted else { return }
+        defer { loadingEarlierChannelBuckets.remove(bucket) }
+
         let firstSeq = channelMessagesById[bucket]?.first?.seq
         let group = "\(serverProfileId)::ch::\(channelId)"
         let revision = channelRevisions[group]
-        guard let page = try? await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: firstSeq, limit: 50),
-              apiClients[serverProfileId] === api, revision == channelRevisions[group] else {
-            return
+        do {
+            let page = try await api.fetchChannelMessagesPage(channelId: channelId, topicId: topicId, beforeSeq: firstSeq, limit: 50)
+            guard apiClients[serverProfileId] === api, revision == channelRevisions[group] else { return }
+            var existing = channelMessagesById[bucket] ?? []
+            let existingIds = Set(existing.map(\.id))
+            let older = page.messages.filter { msg in
+                let delKey = "\(serverProfileId)::\(channelId)::\(msg.id)"
+                return !existingIds.contains(msg.id) && !deletedChannelMessages.contains(delKey)
+            }
+            for m in older {
+                channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(m.id)"] = m.topicId
+            }
+            existing.insert(contentsOf: older, at: 0)
+            existing.sort { $0.seq < $1.seq }
+            channelMessagesById[bucket] = existing
+            channelHasMoreById[bucket] = page.hasMore
+        } catch {
+            lastActionError = "加载更早消息失败：\(error.localizedDescription)"
         }
-        var existing = channelMessagesById[bucket] ?? []
-        let existingIds = Set(existing.map(\.id))
-        let older = page.messages.filter { !existingIds.contains($0.id) }
-        for m in older {
-            channelMessageTopicMap["\(serverProfileId)::\(channelId)::\(m.id)"] = m.topicId
-        }
-        existing.insert(contentsOf: older, at: 0)
-        existing.sort { $0.seq < $1.seq }
-        channelMessagesById[bucket] = existing
-        channelHasMoreById[bucket] = page.hasMore
     }
 
     func closeTab(_ tab: WorkspaceTab) {
@@ -2254,7 +2286,7 @@ final class FleetStore {
         configureQuota(for: profileId, policy: QuotaPolicy(enabled: bootstrap.quotaEnabled ?? true, minutes: bootstrap.quotaRefreshMin ?? 10))
         sidebarRemoteByServer[profileId] = bootstrap.remote
         sidebarNavByServer[profileId] = bootstrap.sidebarNav
-        pendingInteractionsByServer[profileId] = bootstrap.pending ?? []
+        pendingInteractionsByServer[profileId] = (bootstrap.pending ?? []).filter { !isSettledTombstone(profileId: profileId, id: $0.id) }
 
         let mapped = mergeConversationPage(bootstrap.conversations, server: profileId, revision: revision, refreshBots: true)
         try? await database?.upsertConversations(mapped)
@@ -2328,8 +2360,23 @@ final class FleetStore {
             messagesByConv[conv.id, default: []].append(optimistic)
         }
 
-        await flushOutbox(forServerProfileId: conv.serverProfileId)
+        Task { [weak self] in
+            await self?.flushOutbox(forServerProfileId: conv.serverProfileId)
+        }
         return true
+    }
+
+    func cachedAgentCommands(serverProfileId: String, agent: String, cwd: String?) -> [CustomSlashCommand]? {
+        agentCommandsCache["\(serverProfileId)::\(agent)::\(cwd ?? "")"]
+    }
+
+    func loadAgentCommandsIfNeeded(serverProfileId: String, agent: String, convKey: String?, cwd: String?) async {
+        let cacheKey = "\(serverProfileId)::\(agent)::\(cwd ?? "")"
+        if agentCommandsCache[cacheKey] != nil { return }
+        guard let api = apiClients[serverProfileId] else { return }
+        if let list = try? await api.fetchAgentCommands(agent: agent, convKey: convKey) {
+            agentCommandsCache[cacheKey] = list
+        }
     }
 
     func sendOpenUIAssistantPrompt(serverProfileId: String, convKey: String, prompt: String, payload: [String: String]) async {
@@ -2351,12 +2398,16 @@ final class FleetStore {
             text: text,
             ownerUserId: knownUserId(for: serverProfileId)
         )
+        openUISkipCommandIds.insert(entry.clientMsgId)
         do {
             try await db.enqueueOutbox(entry)
             beginSentPin(bucket: "\(serverProfileId)::\(convKey)", entry: entry, waitForStart: true)
             await reloadOutbox()
-            await flushOutbox(forServerProfileId: serverProfileId)
+            Task { [weak self] in
+                await self?.flushOutbox(forServerProfileId: serverProfileId)
+            }
         } catch {
+            openUISkipCommandIds.remove(entry.clientMsgId)
             lastActionError = "交互提交失败：\(error.localizedDescription)"
         }
     }
@@ -2364,6 +2415,7 @@ final class FleetStore {
     /// Keep the local copy until the outbox receives an acknowledgement. The same upload
     /// pipeline handles online and offline drafts, including channel messages without text.
     func stageFileURLs(_ urls: [URL], target: ChatTarget) {
+        guard target.channel?.archivedAt == nil else { return }
         for url in urls where url.isFileURL {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -2466,6 +2518,11 @@ final class FleetStore {
         guard apiClients[server] === api else { throw CancellationError() }
         if let idx = agentCatalogsByServer[server]?.firstIndex(where: { $0.id == agent }) {
             agentCatalogsByServer[server]?[idx].models = items
+        } else {
+            let label = agentsByServer[server]?.first(where: { $0.id == agent })?.label ?? agent
+            var list = agentCatalogsByServer[server] ?? []
+            list.append(AgentCatalogItem(id: agent, label: label, models: items))
+            agentCatalogsByServer[server] = list
         }
         return items
     }
@@ -2498,14 +2555,13 @@ final class FleetStore {
             }
             guard apiClients[server] === api else { throw CancellationError() }
             guard let info, info.key == conv.key else { throw LoftAPIError.invalidResponse }
-            sessionInfo[conv.id] = info
-            modelsByConv[conv.id] = nil
-            if let i = conversations.firstIndex(where: { $0.id == conv.id }) {
-                conversations[i].agent = info.agent ?? next.agent
-                conversations[i].model = info.runtimeModel ?? info.model
-                conversations[i].effort = info.runtimeEffort ?? info.effort
-                let saved = conversations[i]
-                try? await database?.upsertConversations([saved])
+            applyConversationInfoDTO(info, serverProfileId: server)
+            if switching {
+                modelsByConv[conv.id] = nil
+                Task { [weak self] in
+                    guard let self, let refreshed = self.conversations.first(where: { $0.id == conv.id }) else { return }
+                    try? await self.loadModels(for: refreshed)
+                }
             }
         } else if let channel = target.channel, let bot = selection.bot {
             result = try await api.switchChannelEngine(channelId: channel.id, botId: bot.botId, change: change)
@@ -2518,6 +2574,7 @@ final class FleetStore {
         if result?.defaultUpdated == true, let id = selection.bot?.botId ?? target.conversation?.botId,
            let i = botsByServer[server]?.firstIndex(where: { $0.id == id }) {
             botsByServer[server]?[i].engine = next.agent
+            botsByServer[server]?[i].agent = next.agent
         }
         return result?.deferred == true
     }
@@ -2535,13 +2592,19 @@ final class FleetStore {
         }
     }
 
-    func deleteConversation(_ conv: ConversationSummary) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
-        do {
-            try await api.deleteConversation(convKey: conv.key)
-            await forgetConversation(server: conv.serverProfileId, key: conv.key)
-        } catch {
-            lastActionError = "删除会话失败：\(error.localizedDescription)"
+    func deleteConversation(_ conv: ConversationSummary, worktree: String? = nil) async throws {
+        guard let api = apiClients[conv.serverProfileId] else {
+            let err = LoftAPIError.missingCredentials
+            lastActionError = "连接已断开，无法删除会话"
+            throw err
+        }
+        try await api.deleteConversation(convKey: conv.key, worktree: worktree)
+        await forgetConversation(server: conv.serverProfileId, key: conv.key)
+    }
+
+    func forgetBotConversations(server: String, keys: [String]) async {
+        for key in keys {
+            await forgetConversation(server: server, key: key)
         }
     }
 
@@ -2643,7 +2706,10 @@ final class FleetStore {
     }
 
     func stopConversation(_ conv: ConversationSummary) async {
-        guard let api = apiClients[conv.serverProfileId] else { return }
+        guard let api = apiClients[conv.serverProfileId] else {
+            lastActionError = "连接已断开，无法停止当前回复"
+            return
+        }
         // Resolve authoritative current `expectedTurnId` from WS or `/history?limit=1` (fixes P2-02)
         let turnId: String?
         if let cached = activeTurnIdByConv[conv.id], !cached.isEmpty {
@@ -2667,7 +2733,10 @@ final class FleetStore {
     }
 
     func setConversationPermission(serverProfileId: String, convKey: String, level: String) async {
-        guard let api = apiClients[serverProfileId] else { return }
+        guard let api = apiClients[serverProfileId] else {
+            lastActionError = "连接已断开，无法切换权限"
+            return
+        }
         let fullId = "\(serverProfileId)::\(convKey)"
         let prevIdx = conversations.firstIndex(where: { $0.id == fullId })
         let prevPermission = prevIdx.map { conversations[$0].permission } ?? convMetadataById[fullId]?.permission
@@ -2690,7 +2759,10 @@ final class FleetStore {
     }
 
     func setConversationPlan(serverProfileId: String, convKey: String, enabled: Bool) async {
-        guard let api = apiClients[serverProfileId] else { return }
+        guard let api = apiClients[serverProfileId] else {
+            lastActionError = "连接已断开，无法切换计划模式"
+            return
+        }
         let fullId = "\(serverProfileId)::\(convKey)"
         let prevIdx = conversations.firstIndex(where: { $0.id == fullId })
         let prevPlan = prevIdx.map { conversations[$0].plan } ?? convMetadataById[fullId]?.plan ?? false
@@ -2719,20 +2791,25 @@ final class FleetStore {
     // Permission and plan responses can predate a newer turn. They do not own the busy flag.
     private func applyConversationInfoDTO(_ dto: BootstrapConversationDTO, serverProfileId: String) {
         let fullId = "\(serverProfileId)::\(dto.key)"
+        sessionInfo[fullId] = dto
         if let idx = conversations.firstIndex(where: { $0.id == fullId }) {
             if let title = dto.title { conversations[idx].title = title }
             if let agent = dto.agent { conversations[idx].agent = agent }
-            if let model = dto.model { conversations[idx].model = model }
-            if let effort = dto.effort { conversations[idx].effort = effort }
+            if let model = dto.runtimeModel ?? dto.model { conversations[idx].model = model }
+            if let effort = dto.runtimeEffort ?? dto.effort { conversations[idx].effort = effort }
+            if let cwd = dto.cwd { conversations[idx].cwd = cwd }
+            if let worktree = dto.worktree { conversations[idx].worktreeBranch = worktree.branch }
             if let permission = dto.permission { conversations[idx].permission = permission }
             if let permissionMax = dto.permissionMax { conversations[idx].permissionMax = permissionMax }
-            conversations[idx].plan = dto.plan ?? false
+            if let plan = dto.plan { conversations[idx].plan = plan }
             if let context = dto.context { conversations[idx].context = context }
+            let saved = conversations[idx]
+            Task { [weak self] in try? await self?.database?.upsertConversations([saved]) }
         }
         if var meta = convMetadataById[fullId] {
             if let permission = dto.permission { meta.permission = permission }
             if let permissionMax = dto.permissionMax { meta.permissionMax = permissionMax }
-            meta.plan = dto.plan ?? false
+            if let plan = dto.plan { meta.plan = plan }
             if let context = dto.context { meta.context = context }
             convMetadataById[fullId] = meta
         }
@@ -2786,7 +2863,9 @@ final class FleetStore {
         beginSentPin(bucket: bucket, entry: entry, waitForStart: true)
         onQueued()
         await reloadOutbox()
-        await flushOutbox(forServerProfileId: serverProfileId)
+        Task { [weak self] in
+            await self?.flushOutbox(forServerProfileId: serverProfileId)
+        }
         return true
     }
 
@@ -2806,6 +2885,15 @@ final class FleetStore {
         guard let db = database else { return }
         do {
             try await removeQueuedEntry(entry, db: db)
+            if entry.kind == .conv {
+                let bucket = "\(entry.serverProfileId)::\(entry.convKey)"
+                messagesByConv[bucket]?.removeAll { $0.clientMsgId == entry.clientMsgId || $0.id == entry.clientMsgId }
+                removeSentPin(bucket: bucket, clientID: entry.clientMsgId)
+            } else {
+                let bucket = channelMessageBucketKey(serverProfileId: entry.serverProfileId, channelId: entry.convKey, topicId: entry.topicId)
+                removeSentPin(bucket: bucket, clientID: entry.clientMsgId)
+            }
+            openUISkipCommandIds.remove(entry.clientMsgId)
             await reloadOutbox()
         } catch {
             lastActionError = "放弃发送失败：\(error.localizedDescription)"
@@ -2817,12 +2905,57 @@ final class FleetStore {
         for path in entry.allLocalFilePaths { Self.removeManagedStagingFileIfOwned(path) }
     }
 
-    func stopChannel(serverProfileId: String, channelId: String) async {
-        guard let api = apiClients[serverProfileId] else { return }
+    func stopChannel(serverProfileId: String, channelId: String, botId: String? = nil, all: Bool = false) async {
+        guard let api = apiClients[serverProfileId] else {
+            lastActionError = "连接已断开，无法停止群组任务"
+            return
+        }
         do {
-            try await api.stopChannel(channelId: channelId)
+            try await api.stopChannel(channelId: channelId, botId: botId, all: all, confirm: all ? channelId : nil)
         } catch {
             lastActionError = "停止群组失败：\(error.localizedDescription)"
+        }
+    }
+
+    func stopChannelTask(serverProfileId: String, channelId: String, taskId: String) async {
+        guard let api = apiClients[serverProfileId] else {
+            lastActionError = "连接已断开，无法停止任务"
+            return
+        }
+        do {
+            try await api.stopTask(channel: channelId, task: taskId)
+        } catch {
+            lastActionError = "停止任务失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func markSettledTombstone(profileId: String, ids: [String]) {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-60)
+        settledInteractionTombstones = settledInteractionTombstones.filter { $0.value > cutoff }
+        for id in ids {
+            settledInteractionTombstones["\(profileId)::\(id)"] = now
+        }
+    }
+
+    private func isSettledTombstone(profileId: String, id: String) -> Bool {
+        let key = "\(profileId)::\(id)"
+        guard let at = settledInteractionTombstones[key] else { return false }
+        if Date().timeIntervalSince(at) > 60 {
+            settledInteractionTombstones.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    private func evictIfStaleInteractionError(_ error: Error, serverProfileId: String, ids: [String]) {
+        guard case LoftWSError.serverRejected(let msg) = error,
+              msg.contains("已失效") || msg.contains("已经处理过") || msg.contains("已过期") else { return }
+        markSettledTombstone(profileId: serverProfileId, ids: ids)
+        let idSet = Set(ids)
+        pendingInteractionsByServer[serverProfileId]?.removeAll { idSet.contains($0.id) }
+        for id in ids {
+            NotificationManager.shared.removeDeliveredApproval(serverProfileId: serverProfileId, id: id)
         }
     }
 
@@ -2839,35 +2972,63 @@ final class FleetStore {
                 try await ws.decideBatchInteractions(ids: ids, decision: decision)
             }
         } catch {
+            evictIfStaleInteractionError(error, serverProfileId: serverProfileId, ids: ids)
             lastActionError = "审批提交失败：\(error.localizedDescription)"
         }
     }
 
     func selectQuestionOption(serverProfileId: String, id: String, questionIndex: Int, optionIndex: Int, selected: Bool) async {
-        guard let ws = wsClients[serverProfileId] else { return }
-        try? await ws.selectQuestionOption(id: id, questionIndex: questionIndex, optionIndex: optionIndex, selected: selected)
+        guard let ws = wsClients[serverProfileId] else {
+            lastActionError = "连接已断开，请重新连接后再选择选项"
+            return
+        }
+        do {
+            try await ws.selectQuestionOption(id: id, questionIndex: questionIndex, optionIndex: optionIndex, selected: selected)
+        } catch {
+            evictIfStaleInteractionError(error, serverProfileId: serverProfileId, ids: [id])
+            lastActionError = "选择选项失败：\(error.localizedDescription)"
+        }
     }
 
     func submitQuestion(serverProfileId: String, id: String) async {
-        guard let ws = wsClients[serverProfileId] else { return }
+        guard let ws = wsClients[serverProfileId] else {
+            lastActionError = "连接已断开，请重新连接后再提交回答"
+            return
+        }
         do {
             try await ws.submitQuestion(id: id)
         } catch {
+            evictIfStaleInteractionError(error, serverProfileId: serverProfileId, ids: [id])
             lastActionError = "提交回答失败：\(error.localizedDescription)"
         }
     }
 
     func skipQuestion(serverProfileId: String, id: String) async {
-        guard let ws = wsClients[serverProfileId] else { return }
-        try? await ws.skipQuestion(id: id)
+        guard let ws = wsClients[serverProfileId] else {
+            lastActionError = "连接已断开，请重新连接后再跳过"
+            return
+        }
+        do {
+            try await ws.skipQuestion(id: id)
+        } catch {
+            evictIfStaleInteractionError(error, serverProfileId: serverProfileId, ids: [id])
+            lastActionError = "跳过提问失败：\(error.localizedDescription)"
+        }
     }
 
-    func answerQuestionText(serverProfileId: String, id: String, text: String) async {
-        guard let ws = wsClients[serverProfileId] else { return }
+    @discardableResult
+    func answerQuestionText(serverProfileId: String, id: String, text: String) async -> Bool {
+        guard let ws = wsClients[serverProfileId] else {
+            lastActionError = "连接已断开，请重新连接后再提交作答"
+            return false
+        }
         do {
             try await ws.answerQuestionText(id: id, text: text)
+            return true
         } catch {
+            evictIfStaleInteractionError(error, serverProfileId: serverProfileId, ids: [id])
             lastActionError = "提交作答失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -3797,6 +3958,10 @@ final class FleetStore {
                     } else { await self.syncConversationDelta(serverProfileId: profileId, convKey: convKey) }
 
                 case .conversationUpdated(let info):
+                    if info.hidden == true {
+                        await self.forgetConversation(server: profileId, key: info.key)
+                        break
+                    }
                     let fullId = "\(profileId)::\(info.key)"
                     if let previous = self.sessionInfo[fullId], previous.agent != info.agent || previous.runtimeModel != info.runtimeModel ||
                         previous.model != info.model || previous.effort != info.effort || previous.runtimeEffort != info.runtimeEffort || previous.fastModel != info.fastModel {
@@ -3813,6 +3978,8 @@ final class FleetStore {
                         if let agent = info.agent { self.conversations[idx].agent = agent }
                         self.conversations[idx].model = info.runtimeModel ?? info.model
                         self.conversations[idx].effort = info.runtimeEffort ?? info.effort
+                        if let cwd = info.cwd { self.conversations[idx].cwd = cwd }
+                        if let worktree = info.worktree { self.conversations[idx].worktreeBranch = worktree.branch }
                         if let permission { self.conversations[idx].permission = permission }
                         if let permissionMax { self.conversations[idx].permissionMax = permissionMax }
                         if let plan { self.conversations[idx].plan = plan }
@@ -3878,6 +4045,7 @@ final class FleetStore {
                         }
                     }
                     if record.settled != nil {
+                        self.markSettledTombstone(profileId: profileId, ids: [record.id])
                         NotificationManager.shared.removeDeliveredApproval(serverProfileId: profileId, id: record.id)
                     }
                     self.pendingInteractionsByServer[profileId] = list.filter { $0.settled == nil }
@@ -4042,23 +4210,13 @@ final class FleetStore {
 
         // Both are non-terminal (streaming/waiting/queued): preserve whichever copy has more live progress.
         var merged = incoming
-        let sameStatus = (incoming.status == existing.status) || (incoming.status == "streaming" && existing.isStreaming == true)
-        if sameStatus {
-            if existing.text.count > merged.text.count {
-                merged.text = existing.text
-            }
-            if existing.steps.count > merged.steps.count {
-                merged.steps = existing.steps
-            }
-        } else {
-            if merged.text.isEmpty && !existing.text.isEmpty {
-                merged.text = existing.text
-            }
-            if merged.steps.isEmpty && !existing.steps.isEmpty {
-                merged.steps = existing.steps
-            }
+        if existing.text.count > merged.text.count {
+            merged.text = existing.text
         }
-        if merged.status == "streaming" {
+        if existing.steps.count > merged.steps.count {
+            merged.steps = existing.steps
+        }
+        if merged.status == "streaming" || existing.isStreaming == true {
             merged.isStreaming = true
         }
         return merged
@@ -4066,7 +4224,7 @@ final class FleetStore {
 
     private func mergePendingInteractions(profileId: String, convKey: String, incoming: [InteractionRecord]) {
         var existing = (pendingInteractionsByServer[profileId] ?? []).filter { $0.convKey != convKey }
-        existing.append(contentsOf: incoming.filter { $0.settled == nil })
+        existing.append(contentsOf: incoming.filter { $0.settled == nil && !isSettledTombstone(profileId: profileId, id: $0.id) })
         pendingInteractionsByServer[profileId] = existing
     }
 
@@ -4224,12 +4382,37 @@ final class FleetStore {
         switch entry.kind {
         case .conv:
             guard let ws = wsClients[profileId] else { throw LoftWSError.notConnected }
-            try await ws.sendMessage(
+            let skipCmd = openUISkipCommandIds.remove(entry.clientMsgId) != nil
+            let ack = try await ws.sendMessage(
                 convKey: entry.convKey,
                 text: entry.text,
                 clientMsgId: entry.clientMsgId,
-                uploads: uploadIds
+                uploads: uploadIds,
+                skipCommand: skipCmd
             )
+            if ack.reply != nil || ack.info != nil {
+                let bucket = "\(profileId)::\(entry.convKey)"
+                messagesByConv[bucket]?.removeAll { $0.clientMsgId == entry.clientMsgId || $0.id == entry.clientMsgId }
+                removeSentPin(bucket: bucket, clientID: entry.clientMsgId)
+                if let info = ack.info {
+                    applyConversationInfoDTO(info, serverProfileId: profileId)
+                    if info.key != entry.convKey {
+                        await openSession(info, server: profileId)
+                    }
+                }
+                if let reply = ack.reply, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let targetKey = ack.info?.key ?? entry.convKey
+                    let targetBucket = "\(profileId)::\(targetKey)"
+                    messagesByConv[targetBucket, default: []].append(ChatMessage(
+                        id: "cmd_\(UUID().uuidString)",
+                        convKey: targetKey,
+                        seq: 0,
+                        role: .system,
+                        text: reply,
+                        ts: Int64(Date().timeIntervalSince1970 * 1000)
+                    ))
+                }
+            }
         case .channel:
             guard let api = apiClients[profileId] else { throw LoftWSError.notConnected }
             let id = try await api.sendChannelMessage(
@@ -4243,8 +4426,10 @@ final class FleetStore {
                 quoteText: entry.quoteText
             )
             let bucket = channelMessageBucketKey(serverProfileId: profileId, channelId: entry.convKey, topicId: entry.topicId)
-            if pendingSentPins[bucket]?.clientID == entry.clientMsgId {
-                pendingSentPins[bucket] = nil
+            if var list = pendingSentPins[bucket],
+               let idx = list.firstIndex(where: { $0.clientID == entry.clientMsgId }) {
+                list.remove(at: idx)
+                pendingSentPins[bucket] = list.isEmpty ? nil : list
                 if let id { sentMessagePins[bucket] = id }
             }
         }
@@ -4501,7 +4686,7 @@ final class FleetStore {
         let uploads = try await api.attachLibraryFiles(convKey: conv.key, ids: fileIds)
         var existing = stagedUploadsByConv[conv.id] ?? []
         for u in uploads {
-            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size))
+            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size, remotePath: u.resolvedRemotePath))
         }
         stagedUploadsByConv[conv.id] = existing
     }
@@ -4521,7 +4706,7 @@ final class FleetStore {
         let convId = "\(serverProfileId)::\(dto.key)"
         var existing = stagedUploadsByConv[convId] ?? []
         for u in uploads {
-            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size))
+            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size, remotePath: u.resolvedRemotePath))
         }
         stagedUploadsByConv[convId] = existing
     }
@@ -4551,17 +4736,24 @@ final class FleetStore {
         try await api.deleteUser(id: userId)
     }
 
-    func resetHistory(server: String, key: String, from seq: Int64) async {
+    func resetHistory(server: String, key: String, from seq: Int64, messageId: String? = nil) async {
         let id = "\(server)::\(key)"
         historyGeneration[id, default: 0] += 1
         clearDirectTurn(id)
+        clearSentPin(bucket: id)
         pendingUserRows[id] = nil
         if seq > 0, let index = messagesByConv[id]?.firstIndex(where: { $0.seq == seq }) {
             messagesByConv[id]?.removeSubrange(index...)
+        } else if let messageId, let index = messagesByConv[id]?.firstIndex(where: { $0.id == messageId }) {
+            messagesByConv[id]?.removeSubrange(index...)
         }
-        messagesByConv[id]?.removeAll { $0.seq >= seq && $0.clientMsgId == nil || $0.isStreaming }
-        do { try await database?.truncateHistory(serverProfileId: server, convKey: key, from: seq) }
-        catch { lastActionError = error.localizedDescription; return }
+        if seq > 0 {
+            messagesByConv[id]?.removeAll { ($0.seq >= seq && $0.clientMsgId == nil) || $0.isStreaming }
+            do { try await database?.truncateHistory(serverProfileId: server, convKey: key, from: seq) }
+            catch { lastActionError = error.localizedDescription; return }
+        } else {
+            messagesByConv[id]?.removeAll { $0.isStreaming }
+        }
         await syncConversationDelta(serverProfileId: server, convKey: key)
     }
 

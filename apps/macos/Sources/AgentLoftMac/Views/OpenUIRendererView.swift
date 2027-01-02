@@ -11,7 +11,8 @@ struct OpenUIRendererView: View {
 
     @ViewState private var reactiveState: [String: OpenUIValue] = [:]
     @ViewState private var activeTabs: [String: String] = [:]
-    @ViewState private var initialized = false
+    @ViewState private var formValidationError: String? = nil
+    @ViewState private var submittedKeys: Set<String> = []
 
     private final class RenderBudget {
         var remaining: Int
@@ -29,10 +30,9 @@ struct OpenUIRendererView: View {
             VStack(alignment: .leading, spacing: 10) {
                 renderNode(doc.root, in: doc, depth: 0, budget: budget)
             }
-            .onAppear {
-                if !initialized {
-                    reactiveState = doc.initialState
-                    initialized = true
+            .onChange(of: source, initial: true) { _, _ in
+                for (k, v) in doc.initialState where reactiveState[k] == nil {
+                    reactiveState[k] = v
                 }
             }
         } else {
@@ -283,8 +283,9 @@ struct OpenUIRendererView: View {
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "switch"
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
             let stateKey = (args.count > 2) ? stateKeyOf(args[2], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let initialVal = args.count > 2 ? eval(args[2], in: doc).boolValue : nil
             let binding = Binding<Bool>(
-                get: { reactiveState[stateKey]?.boolValue ?? false },
+                get: { (reactiveState[stateKey] ?? doc.initialState[stateKey])?.boolValue ?? initialVal ?? false },
                 set: { reactiveState[stateKey] = .bool($0) }
             )
             return AnyView(Toggle(label, isOn: binding).toggleStyle(.switch).controlSize(.small))
@@ -293,8 +294,9 @@ struct OpenUIRendererView: View {
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "check"
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
             let stateKey = (args.count > 2) ? stateKeyOf(args[2], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let initialVal = args.count > 2 ? eval(args[2], in: doc).boolValue : nil
             let binding = Binding<Bool>(
-                get: { reactiveState[stateKey]?.boolValue ?? false },
+                get: { (reactiveState[stateKey] ?? doc.initialState[stateKey])?.boolValue ?? initialVal ?? false },
                 set: { reactiveState[stateKey] = .bool($0) }
             )
             return AnyView(Toggle(label, isOn: binding).toggleStyle(.checkbox).controlSize(.small))
@@ -304,8 +306,9 @@ struct OpenUIRendererView: View {
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
             let placeholder = args.count > 2 ? (eval(args[2], in: doc).stringValue ?? "") : ""
             let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let initialVal = args.count > 3 ? eval(args[3], in: doc).stringValue : nil
             let binding = Binding<String>(
-                get: { reactiveState[stateKey]?.stringValue ?? "" },
+                get: { (reactiveState[stateKey] ?? doc.initialState[stateKey])?.stringValue ?? initialVal ?? "" },
                 set: { reactiveState[stateKey] = .string($0) }
             )
             return AnyView(
@@ -321,8 +324,9 @@ struct OpenUIRendererView: View {
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "textarea"
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
             let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let initialVal = args.count > 3 ? eval(args[3], in: doc).stringValue : nil
             let binding = Binding<String>(
-                get: { reactiveState[stateKey]?.stringValue ?? "" },
+                get: { (reactiveState[stateKey] ?? doc.initialState[stateKey])?.stringValue ?? initialVal ?? "" },
                 set: { reactiveState[stateKey] = .string($0) }
             )
             return AnyView(
@@ -338,11 +342,21 @@ struct OpenUIRendererView: View {
         case "Select", "RadioGroup":
             let nameKey = args.first.flatMap { eval($0, in: doc).stringValue } ?? "select"
             let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? nameKey) : nameKey
-            let options = (args.count > 2 ? (eval(args[2], in: doc).arrayValue ?? []) : []).compactMap { eval($0, in: doc).stringValue }
+            let rawOptions = args.count > 2 ? (eval(args[2], in: doc).arrayValue ?? []) : []
+            let options: [(value: String, label: String)] = rawOptions.compactMap { opt in
+                let resolved = eval(opt, in: doc)
+                if let s = resolved.stringValue { return (s, s) }
+                if let obj = resolved.objectDict,
+                   let v = obj["value"]?.stringValue ?? obj["label"]?.stringValue {
+                    return (v, obj["label"]?.stringValue ?? v)
+                }
+                return nil
+            }
             let stateKey = (args.count > 3) ? stateKeyOf(args[3], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
-            let fallback = options.first ?? ""
+            let initialVal = args.count > 3 ? eval(args[3], in: doc).stringValue : nil
+            let fallback = options.first?.value ?? ""
             let binding = Binding<String>(
-                get: { reactiveState[stateKey]?.stringValue ?? fallback },
+                get: { (reactiveState[stateKey] ?? doc.initialState[stateKey])?.stringValue ?? initialVal ?? fallback },
                 set: { reactiveState[stateKey] = .string($0) }
             )
             return AnyView(
@@ -350,8 +364,8 @@ struct OpenUIRendererView: View {
                     Text(label).font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Picker(label, selection: binding) {
-                        ForEach(options, id: \.self) { opt in
-                            Text(opt).tag(opt)
+                        ForEach(options, id: \.value) { opt in
+                            Text(opt.label).tag(opt.value)
                         }
                     }
                     .labelsHidden()
@@ -369,9 +383,10 @@ struct OpenUIRendererView: View {
             let maxVal = (maxRaw.isFinite && maxRaw > minVal) ? maxRaw : (minVal + 100)
             let stepVal = (stepRaw.isFinite && stepRaw > 0) ? stepRaw : 1
             let stateKey = (args.count > 5) ? stateKeyOf(args[5], doc: doc) ?? "$\(nameKey)" : "$\(nameKey)"
+            let initialVal = args.count > 5 ? eval(args[5], in: doc).doubleValue : nil
             let binding = Binding<Double>(
                 get: {
-                    let v = reactiveState[stateKey]?.doubleValue ?? minVal
+                    let v = (reactiveState[stateKey] ?? doc.initialState[stateKey])?.doubleValue ?? initialVal ?? minVal
                     return v.isFinite ? min(max(v, minVal), maxVal) : minVal
                 },
                 set: { reactiveState[stateKey] = .number($0) }
@@ -388,20 +403,27 @@ struct OpenUIRendererView: View {
             )
 
         case "Form":
+            let formName = args.first.flatMap { eval($0, in: doc).stringValue } ?? "form"
             let children = args.count > 1 ? (eval(args[1], in: doc).arrayValue ?? []) : []
-            let submitLabel = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
+            let submitLabel = args.count > 2 ? eval(args[2], in: doc).stringValue : "提交"
             let actionExpr = args.count > 3 ? doc.resolve(args[3]) : .null
+            let submitKey = "form:\(formName):\(submitLabel ?? "")"
+            let isSubmitted = submittedKeys.contains(submitKey)
             return AnyView(
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(children.prefix(64).enumerated()), id: \.offset) { _, child in
                         renderNode(child, in: doc, depth: depth + 1, budget: budget)
                     }
+                    if let formValidationError {
+                        Text(formValidationError).font(.caption).foregroundStyle(.red)
+                    }
                     if let submitLabel, !submitLabel.isEmpty {
-                        Button(submitLabel) {
-                            runAction(actionExpr, in: doc)
+                        Button(isSubmitted ? "已提交" : submitLabel) {
+                            submitFormNode(children: children, submitLabel: submitLabel, actionExpr: actionExpr, submitKey: submitKey, in: doc)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(isSubmitted)
                     }
                 }
             )
@@ -420,6 +442,7 @@ struct OpenUIRendererView: View {
             let label = args.first.flatMap { eval($0, in: doc).stringValue } ?? "操作"
             let actionExpr = args.count > 1 ? doc.resolve(args[1]) : .null
             let variant = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
+            let isDisabled = args.count > 4 ? (eval(args[4], in: doc).boolValue ?? false) : false
             return AnyView(
                 Button(label) {
                     runAction(actionExpr, in: doc)
@@ -427,6 +450,7 @@ struct OpenUIRendererView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(variant == "ghost" ? .secondary : SidebarPalette.text)
                 .controlSize(.small)
+                .disabled(isDisabled)
             )
 
         default:
@@ -434,10 +458,108 @@ struct OpenUIRendererView: View {
         }
     }
 
+    private func collectFormFields(from nodes: [OpenUIValue], in doc: OpenUIDocument, depth: Int = 0) -> (values: [String: String], missingRequired: [String]) {
+        guard depth < 12 else { return ([:], []) }
+        var values: [String: String] = [:]
+        var missing: [String] = []
+        for raw in nodes {
+            let node = doc.resolve(raw)
+            guard case .component(let kind, let args) = node else { continue }
+            switch kind {
+            case "Input", "TextArea":
+                let name = args.first.flatMap { eval($0, in: doc).stringValue } ?? kind.lowercased()
+                let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? name) : name
+                let stateKey = args.count > 3 ? (stateKeyOf(args[3], doc: doc) ?? "$\(name)") : "$\(name)"
+                let val = (reactiveState[stateKey] ?? doc.initialState[stateKey])?.stringValue ?? (args.count > 3 ? eval(args[3], in: doc).stringValue : nil) ?? ""
+                let required = args.count > 4 ? (eval(args[4], in: doc).boolValue ?? false) : false
+                if required && val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    missing.append(label)
+                }
+                values[name] = val
+            case "Select", "RadioGroup":
+                let name = args.first.flatMap { eval($0, in: doc).stringValue } ?? kind.lowercased()
+                let label = args.count > 1 ? (eval(args[1], in: doc).stringValue ?? name) : name
+                let rawOptions = args.count > 2 ? (eval(args[2], in: doc).arrayValue ?? []) : []
+                let firstOpt: String = rawOptions.first.flatMap { opt in
+                    let r = eval(opt, in: doc)
+                    return r.stringValue ?? r.objectDict?["value"]?.stringValue ?? r.objectDict?["label"]?.stringValue
+                } ?? ""
+                let stateKey = args.count > 3 ? (stateKeyOf(args[3], doc: doc) ?? "$\(name)") : "$\(name)"
+                let val = (reactiveState[stateKey] ?? doc.initialState[stateKey])?.stringValue ?? (args.count > 3 ? eval(args[3], in: doc).stringValue : nil) ?? firstOpt
+                let required = args.count > 4 ? (eval(args[4], in: doc).boolValue ?? false) : false
+                if required && val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    missing.append(label)
+                }
+                values[name] = val
+            case "Switch", "Checkbox":
+                let name = args.first.flatMap { eval($0, in: doc).stringValue } ?? kind.lowercased()
+                let stateKey = args.count > 2 ? (stateKeyOf(args[2], doc: doc) ?? "$\(name)") : "$\(name)"
+                let val = (reactiveState[stateKey] ?? doc.initialState[stateKey])?.boolValue ?? (args.count > 2 ? eval(args[2], in: doc).boolValue : nil) ?? false
+                values[name] = val ? "true" : "false"
+            case "Slider":
+                let name = args.first.flatMap { eval($0, in: doc).stringValue } ?? "slider"
+                let minVal = args.count > 2 ? (eval(args[2], in: doc).doubleValue ?? 0) : 0
+                let stateKey = args.count > 5 ? (stateKeyOf(args[5], doc: doc) ?? "$\(name)") : "$\(name)"
+                let val = (reactiveState[stateKey] ?? doc.initialState[stateKey])?.doubleValue ?? (args.count > 5 ? eval(args[5], in: doc).doubleValue : nil) ?? minVal
+                values[name] = String(safeInt(val, default: 0))
+            default:
+                if let childArr = args.first.flatMap({ eval($0, in: doc).arrayValue }) {
+                    let sub = collectFormFields(from: childArr, in: doc, depth: depth + 1)
+                    values.merge(sub.values) { _, new in new }
+                    missing.append(contentsOf: sub.missingRequired)
+                }
+            }
+        }
+        return (values, missing)
+    }
+
+    private func submitFormNode(children: [OpenUIValue], submitLabel: String, actionExpr: OpenUIValue, submitKey: String, in doc: OpenUIDocument) {
+        let collected = collectFormFields(from: children, in: doc)
+        if !collected.missingRequired.isEmpty {
+            formValidationError = "请填写必填项：\(collected.missingRequired.joined(separator: "、"))"
+            return
+        }
+        formValidationError = nil
+        submittedKeys.insert(submitKey)
+        if case .null = actionExpr {
+            onToAssistant?(submitLabel, collected.values)
+        } else if case .action("ToAssistant", let args) = actionExpr {
+            let prompt = args.first.flatMap { eval($0, in: doc).stringValue } ?? submitLabel
+            var merged = collected.values
+            if args.count > 1, let dict = eval(args[1], in: doc).objectDict {
+                for (k, v) in dict {
+                    merged[k] = eval(v, in: doc).stringValue ?? ""
+                }
+            }
+            onToAssistant?(prompt, merged)
+        } else {
+            runAction(actionExpr, in: doc)
+        }
+    }
+
     private func renderTable(args: [OpenUIValue], in doc: OpenUIDocument) -> AnyView {
-        let columns = (eval(args.first ?? .array([]), in: doc).arrayValue ?? []).compactMap { eval($0, in: doc).stringValue }
-        let rows = (args.count > 1 ? (eval(args[1], in: doc).arrayValue ?? []) : []).map { rowVal in
-            (eval(rowVal, in: doc).arrayValue ?? []).map { eval($0, in: doc).stringValue ?? "" }
+        let rawCols = eval(args.first ?? .array([]), in: doc).arrayValue ?? []
+        let parsedCols: [(key: String?, label: String)] = rawCols.compactMap { col in
+            let r = eval(col, in: doc)
+            if let s = r.stringValue { return (nil, s) }
+            if let obj = r.objectDict, let label = obj["label"]?.stringValue ?? obj["key"]?.stringValue {
+                return (obj["key"]?.stringValue, label)
+            }
+            return nil
+        }
+        let columns = parsedCols.map(\.label)
+        let rows: [[String]] = (args.count > 1 ? (eval(args[1], in: doc).arrayValue ?? []) : []).map { rowVal in
+            let r = eval(rowVal, in: doc)
+            if let arr = r.arrayValue {
+                return arr.map { eval($0, in: doc).stringValue ?? "" }
+            }
+            if let obj = r.objectDict {
+                return parsedCols.map { col in
+                    guard let k = col.key ?? col.label as String? else { return "" }
+                    return obj[k].flatMap { eval($0, in: doc).stringValue } ?? ""
+                }
+            }
+            return []
         }
         let caption = args.count > 2 ? eval(args[2], in: doc).stringValue : nil
 

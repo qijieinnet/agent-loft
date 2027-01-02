@@ -70,17 +70,26 @@ struct WorkspaceInspectorView: View {
                 networkPane
             }
         }
-        .task(id: selectedTab) {
+        .task(id: "\(conv.id)::\(conv.cwd ?? "")::\(selectedTab.rawValue)") {
             currentDir = ""
             treeEntries = []
             gitStatus = nil
             errorMessage = nil
             await refreshActivePane()
         }
-        .loftWindow(previewTitle ?? "文件", isPresented: Binding(
-            get: { previewContent != nil },
-            set: { if !$0 { previewContent = nil; previewTitle = nil; previewBaseHash = nil; previewConv = nil } }
-        )) {
+        .onChange(of: conv.id) { _, _ in
+            searchQuery = ""
+            searchHits = []
+            searchTruncated = false
+        }
+        .loftWindow(
+            previewTitle ?? "文件",
+            isPresented: Binding(
+                get: { previewContent != nil },
+                set: { if !$0 { previewContent = nil; previewTitle = nil; previewBaseHash = nil; previewConv = nil } }
+            ),
+            updateKey: "\(previewTitle ?? "")::\(previewBaseHash ?? "")::\(previewIsDiff)::\(previewContent?.count ?? 0)"
+        ) {
             if let title = previewTitle, let content = previewContent {
                 CodeOrDiffSheet(
                     fleet: fleet,
@@ -128,10 +137,14 @@ struct WorkspaceInspectorView: View {
                 }
             }
         }
-        .loftWindow(previewTitle ?? "PDF", isPresented: Binding(
-            get: { previewPDFData != nil },
-            set: { if !$0 { previewPDFData = nil; previewTitle = nil } }
-        )) {
+        .loftWindow(
+            previewTitle ?? "PDF",
+            isPresented: Binding(
+                get: { previewPDFData != nil },
+                set: { if !$0 { previewPDFData = nil; previewTitle = nil } }
+            ),
+            updateKey: "\(previewTitle ?? "")::\(previewPDFData?.count ?? 0)"
+        ) {
             if let pdfData = previewPDFData {
                 NativePDFPreviewSheet(data: pdfData)
             }
@@ -269,7 +282,10 @@ struct WorkspaceInspectorView: View {
 
             Divider()
 
-            if let status = gitStatus, !status.isGitRepo {
+            if loading && gitStatus == nil {
+                ProgressView("正在读取 Git 状态…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let status = gitStatus, !status.isGitRepo {
                 ContentUnavailableView("此目录不是 Git 仓库", systemImage: "folder.badge.questionmark")
             } else {
                 let stagedFiles = gitStatus?.stagedFiles ?? []
@@ -444,7 +460,7 @@ struct WorkspaceInspectorView: View {
                 }
                 List(searchHits) { hit in
                     Button {
-                        Task { await openFile(conv: conv, path: hit.path) }
+                        Task { await openRepoSearchHit(conv: conv, path: hit.path) }
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 4) {
@@ -524,6 +540,18 @@ struct WorkspaceInspectorView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func openRepoSearchHit(conv: ConversationSummary, path: String) async {
+        // git-search returns paths relative to repo root; strip repo prefix if conv.cwd is a subfolder.
+        var relative = path
+        if let prefix = gitStatus?.prefix, !prefix.isEmpty {
+            let normPrefix = prefix.hasSuffix("/") ? prefix : prefix + "/"
+            if relative.hasPrefix(normPrefix) {
+                relative = String(relative.dropFirst(normPrefix.count))
+            }
+        }
+        await openFile(conv: conv, path: relative)
     }
 
     private func openFile(conv: ConversationSummary, path: String) async {

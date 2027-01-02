@@ -45,24 +45,65 @@ enum NativeMarkdownParser {
         func cells(_ line: String) -> [String] {
             var raw = line.trimmingCharacters(in: .whitespaces)
             if raw.first == "|" { raw.removeFirst() }
-            if raw.last == "|" { raw.removeLast() }
-            return raw.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            if raw.last == "|" && !raw.hasSuffix("\\|") { raw.removeLast() }
+            var out: [String] = []
+            var current = ""
+            var inCode = false
+            var escaped = false
+            for ch in raw {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                    continue
+                }
+                if ch == "\\" && !inCode {
+                    escaped = true
+                    continue
+                }
+                if ch == "`" {
+                    inCode.toggle()
+                    current.append(ch)
+                    continue
+                }
+                if ch == "|" && !inCode {
+                    out.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            }
+            if escaped { current.append("\\") }
+            out.append(current.trimmingCharacters(in: .whitespaces))
+            return out
+        }
+
+        func fenceStart(_ trimmed: String) -> (char: Character, length: Int, info: String)? {
+            guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+            let count = trimmed.prefix(while: { $0 == first }).count
+            guard count >= 3 else { return nil }
+            let info = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+            if first == "`" && info.contains("`") { return nil }
+            return (first, count, info)
+        }
+
+        func isFenceClose(_ trimmed: String, char: Character, minLength: Int) -> Bool {
+            let count = trimmed.prefix(while: { $0 == char }).count
+            return count >= minLength && trimmed.dropFirst(count).allSatisfy(\.isWhitespace)
         }
 
         while i < lines.count {
             let line = lines[i]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            if trimmed.hasPrefix("```") {
+            if let fence = fenceStart(trimmed) {
                 flushParagraph()
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                 var codeLines: [String] = []
                 i += 1
-                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                while i < lines.count && !isFenceClose(lines[i].trimmingCharacters(in: .whitespaces), char: fence.char, minLength: fence.length) {
                     codeLines.append(lines[i])
                     i += 1
                 }
-                blocks.append(.code(id: nextId, language: lang, code: codeLines.joined(separator: "\n")))
+                blocks.append(.code(id: nextId, language: fence.info, code: codeLines.joined(separator: "\n")))
                 nextId += 1
                 i += 1
                 continue
@@ -79,14 +120,14 @@ enum NativeMarkdownParser {
             if trimmed.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|") {
                 let titles = cells(trimmed)
                 let rules = cells(lines[i + 1])
-                if rules.count == titles.count && rules.allSatisfy({ rule in
+                if !titles.isEmpty && rules.count == titles.count && rules.allSatisfy({ rule in
                     let dashes = rule.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-                    return dashes.count >= 3 && dashes.allSatisfy { $0 == "-" }
+                    return dashes.count >= 1 && dashes.allSatisfy { $0 == "-" }
                 }) {
                     flushParagraph()
                     var rows = [titles]
                     i += 2
-                    while i < lines.count && lines[i].contains("|") && !lines[i].hasPrefix("```") {
+                    while i < lines.count && lines[i].contains("|") && fenceStart(lines[i].trimmingCharacters(in: .whitespaces)) == nil {
                         let row = cells(lines[i])
                         rows.append(Array((row + Array(repeating: "", count: max(0, titles.count - row.count))).prefix(titles.count)))
                         i += 1
@@ -111,33 +152,27 @@ enum NativeMarkdownParser {
                 }
             }
 
-            if trimmed.hasPrefix("### ") {
+            let hashes = trimmed.prefix(while: { $0 == "#" }).count
+            if (1...6).contains(hashes), trimmed.dropFirst(hashes).first == " " {
                 flushParagraph()
-                blocks.append(.heading(id: nextId, level: 3, text: String(trimmed.dropFirst(4))))
-                nextId += 1
-                i += 1
-                continue
-            }
-            if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                blocks.append(.heading(id: nextId, level: 2, text: String(trimmed.dropFirst(3))))
-                nextId += 1
-                i += 1
-                continue
-            }
-            if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                blocks.append(.heading(id: nextId, level: 1, text: String(trimmed.dropFirst(2))))
+                blocks.append(.heading(id: nextId, level: hashes, text: String(trimmed.dropFirst(hashes + 1))))
                 nextId += 1
                 i += 1
                 continue
             }
 
-            if trimmed.hasPrefix("> ") {
+            if trimmed == ">" || trimmed.hasPrefix("> ") {
                 flushParagraph()
                 var qLines: [String] = []
-                while i < lines.count && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("> ") {
-                    qLines.append(String(lines[i].trimmingCharacters(in: .whitespaces).dropFirst(2)))
+                while i < lines.count {
+                    let qt = lines[i].trimmingCharacters(in: .whitespaces)
+                    if qt == ">" {
+                        qLines.append("")
+                    } else if qt.hasPrefix("> ") {
+                        qLines.append(String(qt.dropFirst(2)))
+                    } else {
+                        break
+                    }
                     i += 1
                 }
                 blocks.append(.quote(id: nextId, text: qLines.joined(separator: "\n")))

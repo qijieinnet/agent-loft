@@ -14,6 +14,7 @@ struct ComposerModelPicker: View {
     @ViewState private var error: String? = nil
     @ViewState private var deferred = false
     @ViewState private var openingEffort: String? = nil
+    @ViewState private var lastCommittedAgent: String? = nil
     @FocusState private var focused: String?
 
     private var target: ChatTarget { selection.target }
@@ -53,7 +54,7 @@ struct ComposerModelPicker: View {
             modelList(models, options: options, height: listHeight)
             if !options.levels.isEmpty || hasFast {
                 line.padding(.top, 4)
-                EffortControls(options: options, openingEffort: openingEffort, apply: commit)
+                EffortControls(options: options, openingEffort: options.current ? openingEffort : nil, apply: commit)
                     .id([agent, options.selected?.id ?? ""])
             }
             if defaults {
@@ -79,9 +80,15 @@ struct ComposerModelPicker: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(SidebarPalette.border).allowsHitTesting(false))
         .shadow(color: SidebarPalette.text.opacity(0.09), radius: 9, y: 6)
         .disabled(selection.pending)
-        .onAppear { openingEffort = options.effort }
+        .onAppear {
+            openingEffort = options.effort
+            lastCommittedAgent = active.agent
+        }
         .onChange(of: selection.active.agent) { _, new in
-            if !selection.pending { browsing = new }
+            if !selection.pending && new != lastCommittedAgent {
+                lastCommittedAgent = new
+                browsing = new
+            }
         }
         .task {
             if let conv = target.conversation {
@@ -93,11 +100,11 @@ struct ComposerModelPicker: View {
             }
         }
         .task(id: agent) {
-            error = nil
+            let needsRich = !selection.hasRichCatalog(agent, fleet: fleet)
+            guard needsRich else { loading = false; return }
             loading = models.isEmpty
-            guard loading else { return }
             do { _ = try await fleet.agentModels(server: target.server, agent: agent) }
-            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            catch { if !Task.isCancelled && models.isEmpty { self.error = error.localizedDescription } }
             if !Task.isCancelled { loading = false }
         }
     }
@@ -212,6 +219,7 @@ struct ComposerModelPicker: View {
         Task {
             do {
                 deferred = try await fleet.switchChatModel(selection, update: update, makeDefault: useDefault)
+                lastCommittedAgent = selection.active.agent
                 if useDefault { makeDefault = false }
             } catch { self.error = error.localizedDescription }
         }

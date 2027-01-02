@@ -531,9 +531,25 @@ public actor LoftAPIClient {
         return receipt.userMessage?.id
     }
 
-    public func stopChannel(channelId: String) async throws {
+    public func stopChannel(
+        channelId: String,
+        botId: String? = nil,
+        all: Bool = false,
+        confirm: String? = nil
+    ) async throws {
+        struct Payload: Encodable {
+            let botId: String?
+            let all: Bool?
+            let confirm: String?
+        }
         struct EmptyResponse: Decodable {}
-        let _: EmptyResponse = try await sendJSON(segments: ["api", "channels", channelId, "stop"], method: "POST", authenticated: true)
+        let payload = Payload(botId: botId, all: all ? true : nil, confirm: confirm)
+        let _: EmptyResponse = try await sendJSON(
+            segments: ["api", "channels", channelId, "stop"],
+            method: "POST",
+            body: payload,
+            authenticated: true
+        )
     }
 
     public func markChannelRead(channelId: String, topicId: String? = nil) async throws {
@@ -558,13 +574,43 @@ public actor LoftAPIClient {
         )
     }
 
-    public func deleteConversation(convKey: String) async throws {
+    public func deleteConversation(convKey: String, worktree: String? = nil) async throws {
         struct EmptyResponse: Decodable {}
+        var query: [URLQueryItem] = []
+        if let worktree, !worktree.isEmpty {
+            query.append(URLQueryItem(name: "worktree", value: worktree))
+        }
         let _: EmptyResponse = try await sendJSON(
             segments: ["api", "conversations", convKey],
+            query: query,
             method: "DELETE",
             authenticated: true
         )
+    }
+
+    public func fetchAgentCommands(agent: String, convKey: String? = nil) async throws -> [CustomSlashCommand] {
+        struct Item: Decodable {
+            let name: String
+            let description: String?
+            let prompt: String?
+            let hidden: Bool?
+        }
+        struct Envelope: Decodable {
+            let commands: [Item]?
+        }
+        var query = [URLQueryItem(name: "channel", value: "web")]
+        if let convKey, !convKey.isEmpty {
+            query.append(URLQueryItem(name: "key", value: convKey))
+        }
+        let res: Envelope = try await sendJSON(
+            segments: ["api", "agents", agent, "commands"],
+            query: query,
+            method: "GET",
+            authenticated: true
+        )
+        return (res.commands ?? [])
+            .filter { $0.hidden != true && !$0.name.isEmpty }
+            .map { CustomSlashCommand(name: $0.name, description: $0.description, prompt: $0.prompt) }
     }
 
     public func forkConversation(convKey: String, anchor: String? = nil) async throws -> BootstrapConversationDTO {

@@ -86,19 +86,46 @@ struct ChannelRouting {
 struct ChatCompletion: Identifiable, Equatable {
     let prefix: String
     let token: String
+    let suffix: String
     let detail: String
     var id: String { token }
-    var replacement: String { prefix + token + " " }
+    var replacement: String { prefix + token + " " + suffix }
+    var cursorAfterUTF16: Int { (prefix + token + " ").utf16.count }
 
-    static func matches(_ text: String, bots: [ChannelBotItem], commands: [CustomSlashCommand]) -> [Self] {
-        let start = text.lastIndex(where: { $0.isWhitespace }).map { text.index(after: $0) } ?? text.startIndex
-        let prefix = String(text[..<start])
-        let token = text[start...]
+    static func matches(
+        _ text: String,
+        cursorUTF16: Int? = nil,
+        bots: [ChannelBotItem],
+        commands: [CustomSlashCommand]
+    ) -> [Self] {
+        let clampedOffset = min(max(0, cursorUTF16 ?? text.utf16.count), text.utf16.count)
+        let cursorIdx = String.Index(utf16Offset: clampedOffset, in: text)
+        let beforeCursor = text[..<cursorIdx]
+        let afterCursor = String(text[cursorIdx...])
+
+        let start = beforeCursor.lastIndex(where: { $0.isWhitespace || $0 == "(" || $0 == "（" })
+            .map { beforeCursor.index(after: $0) } ?? beforeCursor.startIndex
+        let prefix = String(beforeCursor[..<start])
+        let token = beforeCursor[start...]
+        guard !token.isEmpty else { return [] }
         let query = String(token.dropFirst())
+        let suffix = afterCursor.hasPrefix(" ") ? String(afterCursor.dropFirst()) : afterCursor
+
         if token.first == "@" {
-            return bots.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }.map {
-                Self(prefix: prefix, token: "@" + $0.name, detail: $0.isLead == true ? "群负责人" : $0.model ?? "")
+            var results: [Self] = []
+            if bots.count > 1 {
+                let allMatches = query.isEmpty
+                    || "all".localizedCaseInsensitiveContains(query)
+                    || "全体".localizedCaseInsensitiveContains(query)
+                    || "所有人".localizedCaseInsensitiveContains(query)
+                if allMatches {
+                    results.append(Self(prefix: prefix, token: "@全体", suffix: suffix, detail: "通知群内全部 Bot"))
+                }
             }
+            for bot in bots where query.isEmpty || bot.name.localizedCaseInsensitiveContains(query) {
+                results.append(Self(prefix: prefix, token: "@" + bot.name, suffix: suffix, detail: bot.isLead == true ? "群负责人" : bot.model ?? ""))
+            }
+            return results
         }
         guard token.first == "/" || token.first == "／",
               !prefix.contains("\n"), prefix.split(whereSeparator: \.isWhitespace).allSatisfy({ $0.hasPrefix("@") })
@@ -116,7 +143,7 @@ struct ChatCompletion: Identifiable, Equatable {
             else if description.localizedCaseInsensitiveContains(query) || prompt.localizedCaseInsensitiveContains(query) { tier = 2 }
             else { continue }
             let detail = description.isEmpty ? String(prompt.prefix(80)) : description
-            matches[tier].append(Self(prefix: prefix, token: "/" + command.name, detail: detail))
+            matches[tier].append(Self(prefix: prefix, token: "/" + command.name, suffix: suffix, detail: detail))
         }
         return matches.flatMap { $0 }
     }

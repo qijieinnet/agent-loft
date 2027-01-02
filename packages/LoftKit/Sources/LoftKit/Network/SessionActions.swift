@@ -44,6 +44,18 @@ extension LoftAPIClient {
         return try await sendJSON(segments: path, method: "POST", body: ["worktree": worktree], authenticated: true)
     }
 
+    public func renameThread(bot: String, key: String, title: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "bots", bot, "threads", key], method: "PATCH", body: ["title": title], authenticated: true)
+    }
+
+    public func archiveThread(bot: String, key: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "bots", bot, "threads", key], method: "PATCH", body: ["archived": true], authenticated: true)
+    }
+
+    public func deleteThread(bot: String, key: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "bots", bot, "threads", key], method: "DELETE", authenticated: true)
+    }
+
     public func archivedTopics(channel: String) async throws -> [ChannelTopicItem] {
         struct Response: Decodable { let topics: [ChannelTopicItem] }
         let response: Response = try await sendJSON(segments: ["api", "channels", channel, "topics"],
@@ -61,6 +73,18 @@ extension LoftAPIClient {
             response = try await sendJSON(segments: path, method: "POST", body: ["mode": mode], authenticated: true)
         }
         return response.topic
+    }
+
+    public func renameTopic(channel: String, id: String, title: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "channels", channel, "topics", id], method: "PATCH", body: ["title": title], authenticated: true)
+    }
+
+    public func archiveTopic(channel: String, id: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "channels", channel, "topics", id], method: "PATCH", body: ["archived": true], authenticated: true)
+    }
+
+    public func deleteTopic(channel: String, id: String) async throws {
+        let _: Acknowledgement = try await sendJSON(segments: ["api", "channels", channel, "topics", id], method: "DELETE", authenticated: true)
     }
 
     public func channelPanel(_ id: String) async throws -> ChannelPanelDetail {

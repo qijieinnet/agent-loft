@@ -31,12 +31,23 @@ enum ChatTransfer: Transferable {
 
     static let pasteboardTypes = [.fileURL] + imageTypes
 
+    private static let richTextTypes: [NSPasteboard.PasteboardType] = [
+        .rtf, .rtfd, .tabularText, .html
+    ]
+
     init?(_ item: NSPasteboardItem) {
         if let value = item.string(forType: .fileURL), let url = URL(string: value), url.isFileURL {
             self = .file(url)
             return
         }
-        guard let type = item.availableType(from: Self.imageTypes),
+        // Office / spreadsheet / rich-text apps attach a TIFF/PNG preview alongside RTF/tabular text.
+        // Prefer pasting text in that case so copying cells or formatted text does not upload a screenshot.
+        if (item.availableType(from: Self.richTextTypes) ?? Self.richTextTypes.first(where: { item.types.contains($0) })) != nil,
+           let plain = item.string(forType: .string),
+           !plain.isEmpty {
+            return nil
+        }
+        guard let type = item.availableType(from: Self.imageTypes) ?? Self.imageTypes.first(where: { item.types.contains($0) }),
               let data = item.data(forType: type) else { return nil }
         self = .image(data)
     }

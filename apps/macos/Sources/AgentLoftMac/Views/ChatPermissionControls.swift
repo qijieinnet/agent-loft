@@ -321,7 +321,6 @@ private struct PermissionPickerPopover: View {
 /// Web-faithful context window circular ring placed immediately before the model button in direct chats.
 struct ComposerContextRing: View {
     let context: ContextUsageDTO
-    @ViewState private var hovered = false
 
     private var clampedPercent: Double {
         max(0, min(100, context.percent))
@@ -352,23 +351,7 @@ struct ComposerContextRing: View {
         .offset(y: 0.5)
         .frame(width: 22, height: 30)
         .contentShape(Rectangle())
-        .onHover { hovered = $0 }
         .help(summaryText)
         .accessibilityLabel("上下文已用 \(roundedPercent)%")
-        .popover(isPresented: $hovered, arrowEdge: .top) {
-            VStack(spacing: 3) {
-                Text("上下文窗口")
-                    .font(.system(size: 12))
-                    .foregroundStyle(SidebarPalette.faint)
-                Text("\(roundedPercent)% 已用（剩余 \(max(0, 100 - roundedPercent))%）")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(SidebarPalette.text)
-                Text("已用 \(ChatPermissionRule.formatTokens(context.used)) tokens，共 \(ChatPermissionRule.formatTokens(context.window))")
-                    .font(.system(size: 12))
-                    .foregroundStyle(SidebarPalette.soft)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-        }
     }
 }

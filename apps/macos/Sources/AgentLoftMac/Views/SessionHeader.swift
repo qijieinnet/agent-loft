@@ -28,7 +28,7 @@ struct SessionHeader<Icon: View, Card: View, Tabs: View, Actions: View>: View {
         HStack(spacing: 6) {
             avatar
             Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                .truncationMode(.tail).help(title).allowsHitTesting(false)
+                .truncationMode(.tail).layoutPriority(1).help(title).allowsHitTesting(false)
             tabs()
             Spacer(minLength: 8)
             actions()
@@ -137,7 +137,7 @@ struct SessionIcon: View {
                 SidebarAvatar(source: avatar, fallback: bot.displayEmoji, size: size)
             } else {
                 ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: bot.expert,
-                           agent: bot.agent ?? conv.agent, size: size, engineSize: engineSize)
+                           agent: bot.engine ?? bot.agent ?? conv.agent, size: size, engineSize: engineSize)
             }
         } else {
             ExpertMark(fleet: fleet, server: conv.serverProfileId, expert: fleet.sessionInfo[conv.id]?.expert,

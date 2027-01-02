@@ -158,17 +158,24 @@ struct QuickAskSheet: View {
         }
         .frame(minWidth: 540, idealWidth: 640, minHeight: 420, idealHeight: 540)
         .onAppear {
-            if !initialQuestion.isEmpty {
-                selectedText = "独立问答"
-                question = initialQuestion
-                sendQuestion()
-            } else if !fleet.quickAskSeedText.isEmpty {
-                selectedText = String(fleet.quickAskSeedText.prefix(4000))
-                fleet.quickAskSeedText = ""
-            }
+            applyInitialPrompt(initialQuestion)
+        }
+        .onChange(of: initialQuestion) { _, next in
+            applyInitialPrompt(next)
         }
         .onDisappear {
             streamTask?.cancel()
+        }
+    }
+
+    private func applyInitialPrompt(_ prompt: String) {
+        if !prompt.isEmpty {
+            selectedText = "独立问答"
+            question = prompt
+            sendQuestion()
+        } else if !fleet.quickAskSeedText.isEmpty {
+            selectedText = String(fleet.quickAskSeedText.prefix(4000))
+            fleet.quickAskSeedText = ""
         }
     }
 

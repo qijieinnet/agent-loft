@@ -60,13 +60,17 @@ struct ChatEditor: NSViewRepresentable {
 
     @Binding var text: String
     @Binding var height: CGFloat
+    var isEditable: Bool = true
     let placeholder: String
     let submit: () -> Void
+    var acceptSuggestion: () -> Bool = { false }
     let navigate: (Int) -> Bool
     let dismissSuggestions: () -> Bool
     let pasteImage: (Data) -> Void
     let addFiles: ([URL]) -> Void
     let focusRequest: Int
+    var desiredCursorUTF16: Int? = nil
+    var onSelectionChange: ((Int) -> Void)? = nil
 
     final class Input: NSTextView {
         var owner: ChatEditor?
@@ -106,7 +110,7 @@ struct ChatEditor: NSViewRepresentable {
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if window?.firstResponder === self, event.modifierFlags.intersection([.shift, .option, .command, .control]) == .command,
-               event.charactersIgnoringModifiers == "v", receiveAttachments(from: .general) { return true }
+               event.charactersIgnoringModifiers?.lowercased() == "v", receiveAttachments(from: .general) { return true }
             return super.performKeyEquivalent(with: event)
         }
 
@@ -120,12 +124,13 @@ struct ChatEditor: NSViewRepresentable {
         }
 
         override func keyDown(with event: NSEvent) {
-            guard !hasMarkedText(), let owner else { super.keyDown(with: event); return }
+            guard isEditable, !hasMarkedText(), let owner else { super.keyDown(with: event); return }
             let modifiers = event.modifierFlags.intersection([.shift, .option, .command, .control])
             switch event.keyCode {
             case 36, 76:
                 if modifiers.isEmpty || modifiers == .command { owner.submit() }
                 else { insertNewlineIgnoringFieldEditor(nil) }
+            case 48 where modifiers.isEmpty && owner.acceptSuggestion(): break
             case 125 where modifiers.isEmpty && owner.navigate(1): break
             case 126 where modifiers.isEmpty && owner.navigate(-1): break
             case 53 where owner.dismissSuggestions(): break
@@ -133,9 +138,19 @@ struct ChatEditor: NSViewRepresentable {
             }
         }
 
+        override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+            super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+            if !hasMarkedText(), let first = ranges.first?.rangeValue {
+                owner?.onSelectionChange?(first.location)
+            }
+        }
+
         override func didChangeText() {
             super.didChangeText()
-            if !hasMarkedText() { owner?.text = string }
+            if !hasMarkedText() {
+                owner?.text = string
+                owner?.onSelectionChange?(selectedRange().location)
+            }
             resizeEditor()
         }
 
@@ -216,9 +231,14 @@ struct ChatEditor: NSViewRepresentable {
     func updateNSView(_ scroll: EditorScrollView, context: Context) {
         guard let input = scroll.documentView as? Input else { return }
         input.owner = self
+        if input.isEditable != isEditable {
+            input.isEditable = isEditable
+            input.needsDisplay = true
+        }
         if input.string != text && !input.hasMarkedText() {
             input.string = text
-            input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+            let loc = min(max(0, desiredCursorUTF16 ?? text.utf16.count), text.utf16.count)
+            input.setSelectedRange(NSRange(location: loc, length: 0))
             input.undoManager?.removeAllActions(withTarget: input)
             input.resizeEditor()
             if scroll.hasVerticalScroller {
@@ -230,7 +250,9 @@ struct ChatEditor: NSViewRepresentable {
         }
         if input.focusRequest != focusRequest {
             input.focusRequest = focusRequest
-            input.window?.makeFirstResponder(input)
+            if isEditable {
+                input.window?.makeFirstResponder(input)
+            }
         }
     }
 }

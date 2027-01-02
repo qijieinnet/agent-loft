@@ -413,7 +413,7 @@ public struct BotSummary: Codable, Sendable, Hashable, Identifiable {
     public let name: String
     public let description: String?
     public let avatar: String?
-    public let agent: String?
+    public var agent: String?
     public var engine: String?
     public let expertId: String?
     public let cwd: String?
@@ -464,7 +464,7 @@ public struct ChannelTopicItem: Codable, Sendable, Hashable, Identifiable {
     public let mode: String?
     public let readOnly: Bool?
     public let busy: Bool?
-    public let unreadCount: Int?
+    public var unreadCount: Int?
     public let pendingCount: Int?
 
     public var isReadOnly: Bool {
@@ -589,7 +589,7 @@ public struct ChannelSummary: Codable, Sendable, Hashable, Identifiable {
     public let archivedAt: Int64?
     public let botCount: Int?
     public var busy: Bool?
-    public let unreadCount: Int?
+    public var unreadCount: Int?
     public let pendingCount: Int?
     public var bots: [ChannelBotItem]?
     public var topics: [ChannelTopicItem]?

@@ -61,6 +61,9 @@ extension FleetStore {
                 guard row.clientMsgId != nil else { return false }
                 if sentText.isEmpty { return row.text == "[\(message.attachments.count) 个附件]" }
                 return row.text == sentText
+            }) ?? messagesByConv[bucket]?.firstIndex(where: { row in
+                // Bot/custom slash commands are expanded server-side before echoing back.
+                row.clientMsgId != nil && row.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
             }) {
                 messagesByConv[bucket]?.remove(at: i)
             }
@@ -179,11 +182,37 @@ extension FleetStore {
             await syncConversationDelta(serverProfileId: profileId, convKey: key)
         case .streamError(let key, let message):
             let bucket = "\(profileId)::\(key)"
-            endDirectTurn(bucket, note: message)
-            liveStatusByConv[bucket] = "错误：\(message)"
+            let errNote = "⚠️ 错误：\(message)"
+            if let i = messagesByConv[bucket]?.lastIndex(where: \.isStreaming) {
+                clearDirectTurn(bucket)
+                if messagesByConv[bucket]?[i].text.isEmpty == true {
+                    messagesByConv[bucket]?[i].text = errNote
+                } else {
+                    messagesByConv[bucket]?[i].text += "\n\n\(errNote)"
+                }
+                messagesByConv[bucket]?[i].isStreaming = false
+            } else {
+                clearDirectTurn(bucket)
+                messagesByConv[bucket, default: []].append(ChatMessage(
+                    id: "err_\(UUID().uuidString)", convKey: key, seq: 0, role: .system,
+                    text: errNote, ts: Int64(Date().timeIntervalSince1970 * 1000)
+                ))
+            }
             setConversationBusy(profileId: profileId, convKey: key, busy: false)
         case .streamInterrupted(let key, let text):
-            endDirectTurn("\(profileId)::\(key)", note: text)
+            let bucket = "\(profileId)::\(key)"
+            let note = text.isEmpty ? "已停止回复" : text
+            if let i = messagesByConv[bucket]?.lastIndex(where: \.isStreaming) {
+                clearDirectTurn(bucket)
+                if messagesByConv[bucket]?[i].text.isEmpty == true {
+                    messagesByConv[bucket]?[i].text = "⏹ \(note)"
+                } else {
+                    messagesByConv[bucket]?[i].steps.append(note)
+                }
+                messagesByConv[bucket]?[i].isStreaming = false
+            } else {
+                clearDirectTurn(bucket)
+            }
             setConversationBusy(profileId: profileId, convKey: key, busy: false)
         default: break
         }

@@ -255,7 +255,9 @@ final class WorkspaceSettingsStore {
             guard try api === client else { return }
             closed = true
             if isBot {
+                let botKeys = fleet.botsByServer[server]?.first(where: { $0.id == id })?.allConvKeys ?? []
                 fleet.botsByServer[server]?.removeAll { $0.id == id }
+                await fleet.forgetBotConversations(server: server, keys: botKeys)
             } else {
                 fleet.discardChannelHistory(server: server, channel: id)
                 fleet.channelsByServer[server]?.removeAll { $0.id == id }

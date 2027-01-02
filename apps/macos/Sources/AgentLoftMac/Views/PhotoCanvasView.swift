@@ -344,13 +344,18 @@ final class PhotoCanvasNSView: NSView {
         }
 
         if image != nil, bounds.width > 1, bounds.height > 1 {
-            if !hasInitializedForPhoto || isFitted {
+            if !hasInitializedForPhoto || (isFitted && animTimer == nil) {
                 let fit = currentFitScale()
+                let changed = !hasInitializedForPhoto || abs(scale - fit) > 0.001 || offset != .zero
                 scale = fit
                 offset = .zero
                 isFitted = true
                 hasInitializedForPhoto = true
-                emitMetrics(fromGesture: false)
+                if changed {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.emitMetrics(fromGesture: false)
+                    }
+                }
             } else if oldSize.width > 0, oldSize.height > 0, pixelSize != oldSize {
                 // Upgraded from thumbnail to full-res while already zoomed: preserve apparent visual size
                 let oldEff = PhotoViewportMath.effectiveImageSize(oldSize, quarterTurns: quarterTurns)
@@ -362,7 +367,9 @@ final class PhotoCanvasNSView: NSView {
                 offset = PhotoViewportMath.clampedOffset(
                     offset, scale: scale, imageSize: pixelSize, viewportSize: bounds.size, quarterTurns: quarterTurns
                 )
-                emitMetrics(fromGesture: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.emitMetrics(fromGesture: false)
+                }
             }
         }
         needsDisplay = true
@@ -599,7 +606,10 @@ final class PhotoCanvasNSView: NSView {
 
         if mods == .command {
             switch chars {
-            case "c": onCopy?(); return true
+            case "c":
+                guard window?.firstResponder === self else { return false }
+                onCopy?()
+                return true
             case "s": onSave?(); return true
             case "o": onOpenExternal?(); return true
             case "r": perform(command: .rotate(1)); return true

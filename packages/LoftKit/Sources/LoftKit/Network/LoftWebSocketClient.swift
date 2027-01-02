@@ -36,6 +36,16 @@ public enum LoftWSEvent: Sendable {
     case rawFrame(type: String, payload: Data)
 }
 
+public struct WSMessageAck: Decodable, Sendable {
+    public let reply: String?
+    public let info: BootstrapConversationDTO?
+
+    public init(reply: String? = nil, info: BootstrapConversationDTO? = nil) {
+        self.reply = reply
+        self.info = info
+    }
+}
+
 public enum LoftWSError: Error, LocalizedError {
     case notConnected
     case ackTimeout
@@ -63,7 +73,7 @@ public actor LoftWebSocketClient {
     private var livenessWaiters: [(seq: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
     private var helloTimeoutTask: Task<Void, Never>?
     private var nextRequestId: Int = 0
-    private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
+    private var waiters: [Int: CheckedContinuation<Data, Error>] = [:]
     private var continuation: AsyncStream<LoftWSEvent>.Continuation?
     private var pendingEvents: [LoftWSEvent] = []
     private var receivedHello = false
@@ -162,7 +172,14 @@ public actor LoftWebSocketClient {
         await sendRaw(["t": "ch-unsub", "channelId": channelId])
     }
 
-    public func sendMessage(convKey: String, text: String, clientMsgId: String, uploads: [String] = []) async throws {
+    @discardableResult
+    public func sendMessage(
+        convKey: String,
+        text: String,
+        clientMsgId: String,
+        uploads: [String] = [],
+        skipCommand: Bool = false
+    ) async throws -> WSMessageAck {
         var frame: [String: Any] = [
             "t": "send",
             "key": convKey,
@@ -172,7 +189,11 @@ public actor LoftWebSocketClient {
         if !uploads.isEmpty {
             frame["uploads"] = uploads
         }
-        try await sendRequest(frame)
+        if skipCommand {
+            frame["skipCommand"] = true
+        }
+        let ackData = try await sendRequest(frame, timeoutSeconds: 45)
+        return (try? JSONDecoder().decode(WSMessageAck.self, from: ackData)) ?? WSMessageAck()
     }
 
     public func steer(convKey: String, text: String, steerId: String) async throws {
@@ -489,7 +510,7 @@ public actor LoftWebSocketClient {
                let waiter = waiters.removeValue(forKey: rid) {
                 let ok = object["ok"] as? Bool ?? false
                 if ok {
-                    waiter.resume()
+                    waiter.resume(returning: data)
                 } else {
                     let err = object["error"] as? String ?? "请求被拒绝"
                     waiter.resume(throwing: LoftWSError.serverRejected(err))
@@ -697,7 +718,8 @@ public actor LoftWebSocketClient {
         try? await task.send(.string(text))
     }
 
-    private func sendRequest(_ dict: [String: Any], timeoutSeconds: Double = 15) async throws {
+    @discardableResult
+    private func sendRequest(_ dict: [String: Any], timeoutSeconds: Double = 15) async throws -> Data {
         guard let task = socketTask else {
             throw LoftWSError.notConnected
         }
@@ -711,7 +733,7 @@ public actor LoftWebSocketClient {
             throw LoftWSError.notConnected
         }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             waiters[rid] = continuation
             Task {
                 do {

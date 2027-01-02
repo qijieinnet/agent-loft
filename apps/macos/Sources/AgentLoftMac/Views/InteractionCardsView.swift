@@ -76,9 +76,22 @@ private struct QuestionCardView: View {
     let item: InteractionRecord
     @Bindable var fleet: FleetStore
     @ViewState private var freeText: String = ""
+    @ViewState private var submitting: Bool = false
+
+    private var questions: [QuestionSpecDTO] { item.spec.questions ?? [] }
+
+    private var hasUnansweredQuestion: Bool {
+        for idx in questions.indices {
+            let picked = item.selections?.indices.contains(idx) == true ? item.selections![idx] : []
+            let recordedText = item.freeText?[String(idx)]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if picked.isEmpty && recordedText.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
 
     var body: some View {
-        let questions = item.spec.questions ?? []
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "questionmark.circle.fill")
@@ -90,10 +103,25 @@ private struct QuestionCardView: View {
 
             ForEach(Array(questions.enumerated()), id: \.offset) { qIdx, q in
                 VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        if let header = q.header, !header.isEmpty {
+                            Text(header)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                        if q.multiSelect == true {
+                            Text("可多选")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Text(q.question)
                         .font(.callout)
                     let selectedSet = Set((item.selections?.indices.contains(qIdx) == true ? item.selections![qIdx] : []))
-                    FlowOptionsView(options: q.options, selectedIndices: selectedSet) { oIdx in
+                    FlowOptionsView(options: q.options, selectedIndices: selectedSet, multiSelect: q.multiSelect == true) { oIdx in
                         let nextSelected = !selectedSet.contains(oIdx)
                         Task {
                             await fleet.selectQuestionOption(
@@ -105,43 +133,73 @@ private struct QuestionCardView: View {
                             )
                         }
                     }
+                    if let recorded = item.freeText?[String(qIdx)], !recorded.isEmpty {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                            Text("已作答：\(recorded)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.09)))
+                    }
                 }
             }
 
             HStack(spacing: 8) {
-                TextField("补充说明或自由作答…", text: $freeText)
+                TextField(hasUnansweredQuestion ? "自由作答未选问题…" : "已选好选项，点右侧提交", text: $freeText)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
-                Button("提交") {
-                    Task {
-                        let trimmed = freeText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            await fleet.answerQuestionText(serverProfileId: serverProfileId, id: item.id, text: trimmed)
-                            freeText = ""
-                        } else {
-                            await fleet.submitQuestion(serverProfileId: serverProfileId, id: item.id)
-                        }
-                    }
+                    .disabled(submitting || !hasUnansweredQuestion)
+                    .onSubmit { performSubmit() }
+
+                Button(submitting ? "提交中…" : "提交") {
+                    performSubmit()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(submitting)
 
                 Button("跳过") {
-                    Task { await fleet.skipQuestion(serverProfileId: serverProfileId, id: item.id) }
+                    Task {
+                        submitting = true
+                        defer { submitting = false }
+                        await fleet.skipQuestion(serverProfileId: serverProfileId, id: item.id)
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(submitting)
             }
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(SidebarPalette.text.opacity(0.07)))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(SidebarPalette.text.opacity(0.3), lineWidth: 1))
     }
+
+    private func performSubmit() {
+        guard !submitting else { return }
+        Task {
+            submitting = true
+            defer { submitting = false }
+            let trimmed = freeText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && hasUnansweredQuestion {
+                let ok = await fleet.answerQuestionText(serverProfileId: serverProfileId, id: item.id, text: trimmed)
+                if ok { freeText = "" }
+            } else {
+                await fleet.submitQuestion(serverProfileId: serverProfileId, id: item.id)
+            }
+        }
+    }
 }
 
 private struct FlowOptionsView: View {
     let options: [QuestionOptionDTO]
     let selectedIndices: Set<Int>
+    let multiSelect: Bool
     let onToggle: (Int) -> Void
 
     var body: some View {
@@ -152,7 +210,9 @@ private struct FlowOptionsView: View {
                     onToggle(idx)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        Image(systemName: multiSelect
+                              ? (isSelected ? "checkmark.square.fill" : "square")
+                              : (isSelected ? "checkmark.circle.fill" : "circle"))
                             .foregroundStyle(isSelected ? SidebarPalette.text : .secondary)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(opt.label).font(.caption.weight(isSelected ? .semibold : .regular))

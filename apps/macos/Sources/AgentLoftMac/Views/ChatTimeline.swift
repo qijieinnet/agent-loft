@@ -86,12 +86,14 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
     let ruler: ChatRulerIndex
     let interactionIDs: [String]
     var pinID: String? = nil
+    var prependAnchorToken: Int = 0
     @ViewBuilder let content: () -> Content
     @ViewBuilder let interactions: () -> Interactions
     @ViewState private var position = ChatTimelinePosition()
     @ViewState private var placement: ChatPinPlacement? = nil
     @ViewState private var coordinateSpace = UUID()
     @ViewState private var activity = RulerActivity()
+    @ViewState private var jumpToBottomToken = 0
     private let fadeHeight: CGFloat = 20
 
     var body: some View {
@@ -127,7 +129,16 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     // A minimum rather than a fixed spacer: replies and approval cards
                     // consume the remaining viewport in the very same layout pass.
                     .frame(minHeight: pinTop.map { $0 + visibleHeight }, alignment: .top)
-                    .background(TranscriptViewport(position: position, pinID: target).frame(width: 0, height: 0).allowsHitTesting(false))
+                    .background(
+                        TranscriptViewport(
+                            position: position,
+                            pinID: target,
+                            jumpToBottomToken: jumpToBottomToken,
+                            prependAnchorToken: prependAnchorToken
+                        )
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                    )
                     .id(coordinateSpace)
                     .onGeometryChange(for: ChatTimelinePosition.Layout.self) {
                         .init(document: $0.frame(in: .named(space)), viewportHeight: visibleHeight)
@@ -162,10 +173,11 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if !position.bottom && position.mode != .tail {
+                    if !position.bottom {
                         ChatIcon("arrow.down", "回到最新消息", size: 34) {
                             position.mode = .tail
-                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(coordinateSpace, anchor: .bottom) }
+                            jumpToBottomToken += 1
+                            proxy.scrollTo(coordinateSpace, anchor: .bottom)
                         }
                         .background(ChatColor.background, in: Circle())
                         .overlay(Circle().strokeBorder(SidebarPalette.border))
@@ -217,9 +229,10 @@ struct ChatDrop: ViewModifier {
                 }
             }
             .dropDestination(for: ChatTransfer.self) { items, _ in
-                ChatTransfer.receive(items, addFiles: { fleet.stageFileURLs($0, target: target) },
-                                     pasteImage: { fleet.stagePastedImage($0, target: target) })
-            } isTargeted: { dropping = $0 }
+                guard target.channel?.archivedAt == nil else { return false }
+                return ChatTransfer.receive(items, addFiles: { fleet.stageFileURLs($0, target: target) },
+                                            pasteImage: { fleet.stagePastedImage($0, target: target) })
+            } isTargeted: { dropping = $0 && target.channel?.archivedAt == nil }
     }
 }
 
@@ -417,7 +430,7 @@ struct ChatRow: View {
             }
             if !working, message?.segment != true, group != nil || !bodyText.isEmpty || message?.footer?.isEmpty == false {
                 ReplyActions(fleet: fleet, target: target, message: message, group: group,
-                             text: group?.text ?? bodyText, timestamp: timestampMs, model: formattedModel,
+                             text: isSilent ? bodyText : (group?.text ?? bodyText), timestamp: timestampMs, model: formattedModel,
                              visible: isLatestAssistant || hovered)
             }
         }
@@ -484,14 +497,20 @@ struct ChatRow: View {
 
     private func submitForm(_ prompt: String, _ payload: [String: String]) {
         let destination = target
+        let refGroup = group
         Task {
             if let conv = destination.conversation {
                 await fleet.sendOpenUIAssistantPrompt(serverProfileId: destination.server, convKey: conv.key,
                                                       prompt: prompt, payload: payload)
             } else if let channel = destination.channel {
                 let extra = payload.isEmpty ? "" : "\n" + payload.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+                let botIds: [String] = (refGroup?.authorKind == "bot" && !(refGroup?.authorId.isEmpty ?? true))
+                    ? [refGroup!.authorId]
+                    : []
                 await fleet.sendChannelMessage(serverProfileId: destination.server, channelId: channel.id,
-                                               text: prompt + extra, topicId: destination.topic, targetBotIds: [])
+                                               text: prompt + extra, topicId: destination.topic,
+                                               targetBotIds: botIds, replyToId: refGroup?.id,
+                                               quoteText: refGroup.map { String($0.text.prefix(160)) })
             }
         }
     }
@@ -514,6 +533,7 @@ private struct UserBubble: View {
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: Bool.self) { $0.size.height > 260 } action: { long = $0 }
             .frame(maxHeight: expanded ? nil : 260, alignment: .top)
+            .clipped()
             // Measure the capped bubble at its intrinsic height even when the pinned timeline has room to spare.
             .fixedSize(horizontal: false, vertical: true)
             .mask {

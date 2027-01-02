@@ -11,7 +11,10 @@ struct ChatComposer: View {
     @ViewState private var height: CGFloat = 26
     @ViewState private var focus = 0
     @ViewState private var cursor = 0
+    @ViewState private var cursorUTF16: Int? = nil
+    @ViewState private var desiredCursorUTF16: Int? = nil
     @ViewState private var dismissFor: String? = nil
+    @ViewState private var confirmStopAllChannel = false
 
     private var key: String { target.bucket }
     private var draft: Binding<String> {
@@ -29,27 +32,59 @@ struct ChatComposer: View {
         if let reply = fleet.quoteByChannelBucket[key] { return "\(reply.authorName)  \(reply.text)" }
         return fleet.quoteByConv[key]?.text
     }
-    private var busy: Bool { target.channel?.busy ?? target.conversation?.busy ?? false }
+    private var isArchivedChannel: Bool {
+        target.channel?.archivedAt != nil
+    }
+    private var topicActiveTasks: [ChannelScheduleItem] {
+        guard let ch = target.channel else { return [] }
+        let items = fleet.channelScheduleById["\(target.server)::ch::\(ch.id)"] ?? []
+        let activeTopic = target.topic ?? "main"
+        return items.filter { item in
+            let itemTopic = item.topicId ?? "main"
+            return itemTopic == activeTopic && (item.state == "running" || item.state == "queued") && item.stopping != true
+        }
+    }
+    private var myTopicRunningTasks: [ChannelScheduleItem] {
+        let me = fleet.currentUserByServer[target.server]?.id
+        return topicActiveTasks.filter { $0.state == "running" && (me == nil || $0.actorId == nil || $0.actorId == me) }
+    }
+    private var busy: Bool {
+        if let ch = target.channel {
+            if !topicActiveTasks.isEmpty { return true }
+            if (fleet.channelMessagesById[key] ?? []).contains(where: { $0.status == "streaming" || $0.status == "waiting" }) {
+                return true
+            }
+            if target.topic == nil {
+                return ch.mainState?.busy == true
+            }
+            return ch.topics?.first(where: { $0.id == target.topic })?.busy == true
+        }
+        return target.conversation?.busy ?? false
+    }
     private var sending: Bool { fleet.draftSubmissions.contains(key) }
     private var hasDraft: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty
     }
     private var canSend: Bool {
-        !sending && target.channel?.archivedAt == nil && hasDraft && uploads.allSatisfy(\.canQueue)
+        !sending && !isArchivedChannel && hasDraft && uploads.allSatisfy(\.canQueue)
     }
     private var showStopButton: Bool {
-        !sending && busy && !hasDraft && target.channel?.archivedAt == nil
+        !sending && busy && !hasDraft && !isArchivedChannel
     }
     private var choices: [ChatCompletion] {
-        guard dismissFor != text else { return [] }
+        guard !isArchivedChannel, dismissFor != text else { return [] }
         var commands = target.channel?.commands ?? []
         if let botID = target.conversation?.botId {
             commands = fleet.botsByServer[target.server]?.first(where: { $0.id == botID })?.commands ?? []
-        } else if target.conversation != nil {
-            commands = [("new", "开启新会话"), ("compact", "压缩上下文"), ("status", "查看会话状态"),
-                         ("fork", "分叉当前会话"), ("stop", "停止回复")].map { CustomSlashCommand(name: $0.0, description: $0.1) }
+        } else if let conv = target.conversation {
+            if let cached = fleet.cachedAgentCommands(serverProfileId: target.server, agent: conv.agent, cwd: conv.cwd), !cached.isEmpty {
+                commands = cached
+            } else {
+                commands = [("new", "开启新会话"), ("compact", "压缩上下文"), ("status", "查看会话状态"),
+                             ("fork", "分叉当前会话"), ("stop", "停止回复")].map { CustomSlashCommand(name: $0.0, description: $0.1) }
+            }
         }
-        return ChatCompletion.matches(text, bots: target.bots, commands: commands)
+        return ChatCompletion.matches(text, cursorUTF16: cursorUTF16, bots: target.bots, commands: commands)
     }
 
     var body: some View {
@@ -73,31 +108,69 @@ struct ChatComposer: View {
         .frame(maxWidth: 820)
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
+        .onAppear {
+            if !isArchivedChannel { focus += 1 }
+            if let conv = target.conversation, conv.botId == nil {
+                Task { await fleet.loadAgentCommandsIfNeeded(serverProfileId: target.server, agent: conv.agent, convKey: conv.key, cwd: conv.cwd) }
+            }
+        }
         .onChange(of: text) { _, value in
             cursor = 0
             if dismissFor != value { dismissFor = nil }
         }
+        .onChange(of: choices.count) { _, count in
+            if count == 0 { cursor = 0 }
+            else if cursor >= count { cursor = count - 1 }
+        }
         .onChange(of: fleet.quoteByChannelBucket[key]?.id) { _, id in
+            if id != nil { focus += 1 }
+        }
+        .onChange(of: fleet.quoteByConv[key]?.id) { _, id in
             if id != nil { focus += 1 }
         }
         .onChange(of: fleet.editFocusByBucket[key]) { _, request in
             if request != nil { focus += 1 }
         }
         .onChange(of: target.bots.map(\.botId)) { _, ids in
-            if let pinned = fleet.preferredBotByChannelBucket[key], !ids.contains(pinned) {
+            let idSet = Set(ids)
+            if let pinned = fleet.preferredBotByChannelBucket[key], !idSet.contains(pinned) {
                 fleet.preferredBotByChannelBucket[key] = nil
+            }
+            if let existing = fleet.mentionedBotIdsByChannelBucket[key] {
+                let pruned = existing.intersection(idSet)
+                fleet.mentionedBotIdsByChannelBucket[key] = pruned.isEmpty ? nil : pruned
             }
         }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard !isArchivedChannel else { return }
             if case .success(let urls) = result { fleet.stageFileURLs(urls, target: target) }
+        }
+        .alert("停止群组中的全部任务？", isPresented: $confirmStopAllChannel) {
+            Button("取消", role: .cancel) {}
+            Button("全部停止", role: .destructive) {
+                if let ch = target.channel {
+                    Task { await fleet.stopChannel(serverProfileId: target.server, channelId: ch.id, all: true) }
+                }
+            }
+        } message: {
+            Text("将中断本群组中所有成员（含其他用户）当前正在运行的 Bot 任务。")
         }
     }
 
     private var editor: some View {
-        ChatEditor(text: draft, height: $height, placeholder: target.channel.map { "发消息到 #\($0.name)，输入 @ 提及 Bot" } ?? "输入消息…",
+        ChatEditor(text: draft, height: $height, isEditable: !isArchivedChannel,
+                   placeholder: isArchivedChannel ? "此群组已归档，仅可查看历史消息" : (target.channel.map { "发消息到 #\($0.name)，输入 @ 提及 Bot" } ?? "输入消息…"),
                    submit: {
-                       if choices.indices.contains(cursor) { complete(choices[cursor]) }
+                       let options = choices
+                       let idx = min(cursor, max(0, options.count - 1))
+                       if options.indices.contains(idx) { complete(options[idx]) }
                        else { send() }
+                   }, acceptSuggestion: {
+                       let options = choices
+                       let idx = min(cursor, max(0, options.count - 1))
+                       guard options.indices.contains(idx) else { return false }
+                       complete(options[idx])
+                       return true
                    }, navigate: { step in
                        let count = choices.count
                        guard count > 0 else { return false }
@@ -108,8 +181,13 @@ struct ChatComposer: View {
                        dismissFor = text
                        return true
                    }, pasteImage: { fleet.stagePastedImage($0, target: target) },
-                   addFiles: { fleet.stageFileURLs($0, target: target) }, focusRequest: focus)
-            .onChange(of: !sending && fleet.statuses[target.server]?.isConnected == true, initial: true) { _, available in
+                   addFiles: { fleet.stageFileURLs($0, target: target) }, focusRequest: focus,
+                   desiredCursorUTF16: desiredCursorUTF16,
+                   onSelectionChange: { loc in
+                       cursorUTF16 = loc
+                       desiredCursorUTF16 = nil
+                   })
+            .onChange(of: !sending && !isArchivedChannel && fleet.statuses[target.server]?.isConnected == true, initial: true) { _, available in
                 if available { fleet.uploadStagedFiles(for: target) }
             }
             .frame(height: height)
@@ -120,7 +198,9 @@ struct ChatComposer: View {
 
     private var actions: some View {
         HStack(spacing: 4) {
-            ChatIcon("plus", "添加文件或图片") { importer = true }
+            ChatIcon("plus", isArchivedChannel ? "已归档群组不可上传附件" : "添加文件或图片") { importer = true }
+                .disabled(isArchivedChannel || sending)
+                .opacity(isArchivedChannel ? 0.4 : 1)
             if let conv = target.conversation {
                 ComposerPermissionButton(conversation: conv, fleet: fleet)
             }
@@ -128,27 +208,60 @@ struct ChatComposer: View {
             if let conv = target.conversation, let ctx = conv.context {
                 ComposerContextRing(context: ctx)
             }
-            if target.conversation != nil || (!target.bots.isEmpty && target.channel?.archivedAt == nil) {
+            if target.conversation != nil || (!target.bots.isEmpty && !isArchivedChannel) {
                 ComposerModelButton(selection: .init(target: target, fleet: fleet), fleet: fleet, expanded: picker)
             }
-            Button(action: primaryAction) {
-                Group {
-                    if sending {
-                        ProgressView().controlSize(.mini)
-                    } else if showStopButton {
-                        Image(systemName: "stop.fill").font(.system(size: 11, weight: .bold))
-                    } else {
-                        Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
+            if showStopButton, let ch = target.channel, (myTopicRunningTasks.count > 1 || (myTopicRunningTasks.isEmpty && ch.isOwner == true)) {
+                Menu {
+                    ForEach(myTopicRunningTasks) { task in
+                        if let tid = task.taskId {
+                            let label = ch.bots?.first(where: { $0.botId == task.botId })?.name ?? task.botName ?? "Bot"
+                            Button("停止 \(label)") {
+                                Task { await fleet.stopChannelTask(serverProfileId: target.server, channelId: ch.id, taskId: tid) }
+                            }
+                        }
                     }
+                    if !myTopicRunningTasks.isEmpty {
+                        Divider()
+                        Button("停止我的全部任务") {
+                            Task { await fleet.stopChannel(serverProfileId: target.server, channelId: ch.id) }
+                        }
+                    }
+                    if ch.isOwner == true {
+                        Button("停止群组全部成员任务…", role: .destructive) {
+                            confirmStopAllChannel = true
+                        }
+                    }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 30, height: 30)
+                        .foregroundStyle(ChatColor.background)
+                        .background(SidebarPalette.text, in: Circle())
                 }
-                .frame(width: 30, height: 30)
-                .foregroundStyle(ChatColor.background)
-                .background(SidebarPalette.text, in: Circle())
-                .opacity((sending || showStopButton || canSend) ? 1 : 0.4)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("选择要停止的群组任务")
+            } else {
+                Button(action: primaryAction) {
+                    Group {
+                        if sending {
+                            ProgressView().controlSize(.mini)
+                        } else if showStopButton {
+                            Image(systemName: "stop.fill").font(.system(size: 11, weight: .bold))
+                        } else {
+                            Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .foregroundStyle(ChatColor.background)
+                    .background(SidebarPalette.text, in: Circle())
+                    .opacity((sending || showStopButton || canSend) ? 1 : 0.4)
+                }
+                .buttonStyle(.plain)
+                .help(showStopButton ? "停止当前回复" : "发送消息（回车），换行（⇧ 回车）")
+                .disabled(!sending && !showStopButton && !canSend)
             }
-            .buttonStyle(.plain)
-            .help(showStopButton ? "停止当前回复" : "发送消息（回车），换行（⇧ 回车）")
-            .disabled(!sending && !showStopButton && !canSend)
         }
         .padding(.leading, 8).padding(.trailing, 10).padding(.top, 4).padding(.bottom, 10)
     }
@@ -168,6 +281,7 @@ struct ChatComposer: View {
                             Button("放弃") { Task { await fleet.discardOutboxEntry(entry) } }
                         } else if entry.lastError != nil {
                             Button("重试") { Task { await fleet.flushOutbox(forServerProfileId: target.server) } }
+                            Button("放弃") { Task { await fleet.discardOutboxEntry(entry) } }
                         }
                     }
                 }
@@ -264,6 +378,8 @@ struct ChatComposer: View {
     }
 
     private func complete(_ choice: ChatCompletion) {
+        desiredCursorUTF16 = choice.cursorAfterUTF16
+        cursorUTF16 = choice.cursorAfterUTF16
         draft.wrappedValue = choice.replacement
         focus += 1
     }
@@ -271,8 +387,17 @@ struct ChatComposer: View {
     private func primaryAction() {
         if showStopButton {
             Task {
-                if let c = target.conversation { await fleet.stopConversation(c) }
-                else if let c = target.channel { await fleet.stopChannel(serverProfileId: target.server, channelId: c.id) }
+                if let c = target.conversation {
+                    await fleet.stopConversation(c)
+                } else if let c = target.channel {
+                    if myTopicRunningTasks.count == 1, let tid = myTopicRunningTasks[0].taskId {
+                        await fleet.stopChannelTask(serverProfileId: target.server, channelId: c.id, taskId: tid)
+                    } else if !myTopicRunningTasks.isEmpty {
+                        await fleet.stopChannel(serverProfileId: target.server, channelId: c.id)
+                    } else {
+                        fleet.lastActionError = "当前话题中的任务由其他成员发起，仅群主可停止全部任务"
+                    }
+                }
             }
         } else {
             send()
@@ -326,7 +451,7 @@ private struct StagedImageChip: View {
                     }
                 } else if let remotePath = upload.remotePath {
                     ChatThumbnail(
-                        source: .server(fleet, target.server, convKey: target.conversation?.key),
+                        source: .server(fleet, target.server, convKey: nil),
                         item: ChatPhotoItem(AttachmentInfo(kind: "image", name: upload.name, path: remotePath, size: upload.size))
                     )
                 }
@@ -403,7 +528,7 @@ private struct StagedImageChip: View {
                 ChatPhotoViewer(source: .memory(image, data: rawData), items: [ChatPhotoItem(path: path)])
             } else if let remotePath = upload.remotePath {
                 ChatPhotoViewer(
-                    source: .server(fleet, target.server, convKey: target.conversation?.key),
+                    source: .server(fleet, target.server, convKey: nil),
                     items: [ChatPhotoItem(AttachmentInfo(kind: "image", name: upload.name, path: remotePath, size: upload.size))]
                 )
             }

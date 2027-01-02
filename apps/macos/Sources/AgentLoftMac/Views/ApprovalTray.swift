@@ -74,8 +74,8 @@ struct ApprovalTray: View {
         GeometryReader { bounds in
             if !entries.isEmpty {
                 let width = min(420, max(0, bounds.size.width - 24))
-                let height = max(42, min(bounds.size.height * 0.68, bounds.size.height - 88))
-                let limit = min(220, bounds.size.height * 0.26)
+                let height = max(42, min(bounds.size.height * 0.56, bounds.size.height - 170))
+                let limit = min(200, bounds.size.height * 0.24)
                 let shape = RoundedRectangle(cornerRadius: expanded ? 16 : 22)
                 VStack(spacing: 0) {
                     toggle(entries, expanded: expanded)

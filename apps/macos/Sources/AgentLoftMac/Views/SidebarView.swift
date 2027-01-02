@@ -886,7 +886,10 @@ struct WebFaithfulSidebarView: View {
             }
             Divider()
             Button("删除会话", role: .destructive) {
-                Task { await fleet.deleteConversation(conv) }
+                Task {
+                    do { try await fleet.deleteConversation(conv) }
+                    catch { fleet.lastActionError = "删除会话失败：\(error.localizedDescription)" }
+                }
             }
         }
     }

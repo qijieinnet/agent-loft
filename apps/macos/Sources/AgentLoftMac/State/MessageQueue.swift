@@ -34,7 +34,7 @@ extension FleetStore {
                                                       sessionId: sessionInfo[conv.id]?.sessionId)
         restoreDraft(result.draft, message: message, to: conv)
         if result.queued != true, messagesByConv[conv.id]?.contains(where: { $0.id == message.id }) == true {
-            await resetHistory(server: conv.serverProfileId, key: conv.key, from: message.seq)
+            await resetHistory(server: conv.serverProfileId, key: conv.key, from: message.seq, messageId: message.id)
         }
     }
 
@@ -64,7 +64,22 @@ extension FleetStore {
             switch action {
             case .edit:
                 if let reply = message.replyToId {
-                    quoteByChannelBucket[key] = channelMessagesById[key]?.first { $0.id == reply }
+                    if let found = channelMessagesById[key]?.first(where: { $0.id == reply }) {
+                        quoteByChannelBucket[key] = found
+                    } else if let quoteText = message.quoteText, !quoteText.isEmpty {
+                        quoteByChannelBucket[key] = ChannelMessage(
+                            id: reply,
+                            channelId: channel,
+                            seq: 0,
+                            authorKind: "user",
+                            authorId: "",
+                            authorName: "引用消息",
+                            text: quoteText,
+                            status: "done",
+                            topicId: message.topicId,
+                            createdAt: message.createdAt
+                        )
+                    }
                 }
                 mentionedBotIdsByChannelBucket[key] = Set(draft.targetBotIds ?? [bot])
                 appendText(text, to: target)

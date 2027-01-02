@@ -6,6 +6,8 @@ import SwiftUI
 struct TranscriptViewport: NSViewRepresentable {
     let position: ChatTimelinePosition
     let pinID: String?
+    var jumpToBottomToken: Int = 0
+    var prependAnchorToken: Int = 0
 
     func makeNSView(context: Context) -> Probe { Probe() }
     func updateNSView(_ view: Probe, context: Context) {
@@ -14,13 +16,24 @@ struct TranscriptViewport: NSViewRepresentable {
             view.pinID = pinID
             view.following = pinID == nil
         }
+        if view.jumpToBottomToken != jumpToBottomToken {
+            view.jumpToBottomToken = jumpToBottomToken
+            view.scrollToBottomNow()
+        }
+        if view.prependAnchorToken != prependAnchorToken {
+            view.prependAnchorToken = prependAnchorToken
+            view.armPrependCompensation()
+        }
     }
 
     final class Probe: NSView {
         weak var position: ChatTimelinePosition?
         var pinID: String?
         var following = true
+        var jumpToBottomToken = 0
+        var prependAnchorToken = 0
         private var height: CGFloat = 0
+        private var pendingPrependCompensation = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -35,6 +48,25 @@ struct TranscriptViewport: NSViewRepresentable {
             center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         }
 
+        func scrollToBottomNow() {
+            following = true
+            pendingPrependCompensation = false
+            position?.mode = .tail
+            guard let scroll = enclosingScrollView, let doc = scroll.documentView else { return }
+            height = doc.frame.height
+            let clip = scroll.contentView
+            let targetY = max(0, height - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: targetY))
+            scroll.reflectScrolledClipView(clip)
+        }
+
+        func armPrependCompensation() {
+            pendingPrependCompensation = true
+            if let doc = enclosingScrollView?.documentView {
+                height = doc.frame.height
+            }
+        }
+
         @objc private func scrolled() {
             guard let scroll = enclosingScrollView, scroll.documentView?.frame.height == height else { return }
             following = height - scroll.contentView.bounds.maxY < 4
@@ -45,8 +77,16 @@ struct TranscriptViewport: NSViewRepresentable {
             let previous = height
             height = doc.frame.height
             let clip = scroll.contentView
-            guard height > previous, following, position?.mode == .tail,
-                  previous - clip.bounds.maxY < 4, height > clip.bounds.maxY else { return }
+            let delta = height - previous
+            if pendingPrependCompensation && delta > 1 {
+                pendingPrependCompensation = false
+                let targetY = max(0, min(height - clip.bounds.height, clip.bounds.origin.y + delta))
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: targetY))
+                scroll.reflectScrolledClipView(clip)
+                return
+            }
+            guard delta > 0, following, position?.mode == .tail,
+                  previous - clip.bounds.maxY < 8, height > clip.bounds.maxY else { return }
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: height - clip.bounds.height))
             scroll.reflectScrolledClipView(clip)
         }

@@ -148,14 +148,20 @@ struct ScheduleSheet: View {
 
     private func submit() {
         guard when > Date() else { error = "请选择未来的发送时间"; return }
+        error = nil
         busy = true
         let submitted = text
         Task {
             defer { busy = false }
             do {
-                try await fleet.scheduleMessage(conv: conv, text: submitted, at: when)
-                if let edit { await fleet.cancelScheduledMessage(conv: conv, scheduledId: edit.id) }
-                else if fleet.draftTextByConv[conv.id] == submitted { fleet.draftTextByConv[conv.id] = "" }
+                if let edit {
+                    // Cancel before re-scheduling so editing at SCHEDULED_MAX (20) does not hit the limit.
+                    await fleet.cancelScheduledMessage(conv: conv, scheduledId: edit.id)
+                    try await fleet.scheduleMessage(conv: conv, text: submitted, at: when)
+                } else {
+                    try await fleet.scheduleMessage(conv: conv, text: submitted, at: when)
+                    if fleet.draftTextByConv[conv.id] == submitted { fleet.draftTextByConv[conv.id] = "" }
+                }
                 dismiss()
             } catch { self.error = error.localizedDescription }
         }
@@ -217,6 +223,15 @@ struct EditSessionTask: View {
                 scheduleFields
             }
             Button("保存") {
+                error = nil
+                if schedule.kind == "cron", (schedule.expr?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    error = "请填写 Cron 表达式"
+                    return
+                }
+                if schedule.kind == "weekly", (schedule.days?.isEmpty ?? true) {
+                    error = "请至少选择一天"
+                    return
+                }
                 busy = true
                 Task {
                     defer { busy = false }
@@ -226,7 +241,7 @@ struct EditSessionTask: View {
                         dismiss()
                     } catch { self.error = error.localizedDescription }
                 }
-            }.buttonStyle(.borderedProminent).disabled(title.isEmpty || prompt.isEmpty)
+            }.buttonStyle(.borderedProminent).disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }.task {
             busy = true
             defer { busy = false }
@@ -268,7 +283,9 @@ struct EditSessionTask: View {
                 }
             }
             TextField("时间（逗号分隔）", text: Binding(get: { schedule.times?.joined(separator: ",") ?? schedule.time ?? "" }, set: {
-                let values = $0.components(separatedBy: ",")
+                let values = $0.components(separatedBy: CharacterSet(charactersIn: ",，"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
                 schedule.time = values.first
                 schedule.times = values.count > 1 ? values : nil
             }))

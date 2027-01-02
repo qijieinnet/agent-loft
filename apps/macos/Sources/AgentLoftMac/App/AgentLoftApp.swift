@@ -71,7 +71,7 @@ struct AgentLoftApp: App {
                 Button("快速提问…") {
                     fleet.openQuickAsk()
                 }
-                .keyboardShortcut("q", modifiers: [.command, .shift])
+                .keyboardShortcut("q", modifiers: [.command, .option])
 
                 Button("管理中心（Bots / Skills / MCP）…") {
                     fleet.showAdminCenterSheet = true
@@ -122,8 +122,15 @@ struct AgentLoftApp: App {
             .tint(SidebarPalette.text)
             .frame(minWidth: 680, minHeight: 500)
             .ignoresSafeArea(.container, edges: .top)
-            .task {
+            .background(WorkspaceWindowChrome())
+            .task(id: target) {
                 await fleet.bootstrapIfNeeded()
+                guard let target else { return }
+                if target.kind == "channel" {
+                    await fleet.syncChannelDelta(serverProfileId: target.serverProfileId, channelId: target.targetId, topicId: nil)
+                } else if target.kind == "conversation" {
+                    await fleet.syncConversationDelta(serverProfileId: target.serverProfileId, convKey: target.targetId)
+                }
             }
         }
         .windowStyle(.hiddenTitleBar)

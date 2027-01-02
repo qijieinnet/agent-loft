@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Retain the system title bar and its buttons while drawing the conversation to the top edge.
-private struct WorkspaceWindowChrome: NSViewRepresentable {
+struct WorkspaceWindowChrome: NSViewRepresentable {
     final class Probe: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -76,6 +76,7 @@ struct MainShellView: View {
                         detached: false
                     )
                 } else {
+                    DragRegion().frame(height: 44)
                     SessionNotices(fleet: fleet)
                     EmptyCanvasView(fleet: fleet)
                 }
@@ -123,7 +124,7 @@ struct MainShellView: View {
             if let window = note.object as? NSWindow { tools.activated(window) }
         }
         .onChange(of: fleet.profiles.map(\.id)) { _, ids in tools.closeRemovedServers(ids) }
-        .loftWindow("快速提问", isPresented: $fleet.showQuickAskSheet, onDismiss: { fleet.queuedQuestion = nil }) {
+        .loftWindow("快速提问", isPresented: $fleet.showQuickAskSheet, updateKey: "\(fleet.queuedQuestion?.conversation.id ?? ""):\(fleet.queuedQuestion?.text ?? "")", onDismiss: { fleet.queuedQuestion = nil }) {
             QuickAskSheet(fleet: fleet, conversation: fleet.queuedQuestion?.conversation ?? fleet.activeConversation,
                           channel: fleet.activeChannel?.channel.id, server: fleet.workspaceServerId,
                           initialQuestion: fleet.queuedQuestion?.text ?? "")
@@ -211,6 +212,9 @@ struct ConversationDetailView: View {
     @Bindable var fleet: FleetStore
     let conversation: ConversationSummary
     var detached = true
+    @ViewState private var renamingThread: BotThreadSummary? = nil
+    @ViewState private var threadTitleDraft: String = ""
+    @ViewState private var deletingThread: BotThreadSummary? = nil
     private var botSummary: BotSummary? {
         guard let botId = conversation.botId else { return nil }
         return fleet.botsByServer[conversation.serverProfileId]?.first(where: { $0.id == botId })
@@ -241,7 +245,7 @@ struct ConversationDetailView: View {
 
         VStack(spacing: 0) {
             header
-            if !detached { SessionNotices(fleet: fleet) }
+            SessionNotices(fleet: fleet)
             ChatTimeline(lastID: queued.last?.id ?? history.last?.id,
                          ruler: ChatRulerIndex(queued.isEmpty ? history : history + queued.map(\.message)),
                          interactionIDs: pending.map(\.id), pinID: fleet.sentMessagePins[target.bucket]) {
@@ -277,6 +281,37 @@ struct ConversationDetailView: View {
         .modifier(ComposerModelLayer(target: target, fleet: fleet))
         .modifier(ChatDrop(target: target, fleet: fleet))
         .modifier(WorkspaceSettingsHost(fleet: fleet, subject: subject, detached: detached))
+        .alert("重命名窗口", isPresented: Binding(get: { renamingThread != nil }, set: { if !$0 { renamingThread = nil } }), presenting: renamingThread) { thread in
+            TextField("窗口名称", text: $threadTitleDraft)
+            Button("取消", role: .cancel) { renamingThread = nil }
+            Button("保存") {
+                let name = threadTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, let bot = botSummary else { return }
+                renamingThread = nil
+                Task {
+                    do {
+                        try await fleet.sessionClient(conversation.serverProfileId).renameThread(bot: bot.id, key: thread.key, title: name)
+                        await fleet.refreshBootstrap(for: conversation.serverProfileId)
+                    } catch { fleet.lastActionError = error.localizedDescription }
+                }
+            }
+        }
+        .alert("删除窗口「\(deletingThread?.title ?? "")」？", isPresented: Binding(get: { deletingThread != nil }, set: { if !$0 { deletingThread = nil } }), presenting: deletingThread) { thread in
+            Button("取消", role: .cancel) { deletingThread = nil }
+            Button("删除", role: .destructive) {
+                guard let bot = botSummary else { return }
+                deletingThread = nil
+                Task {
+                    do {
+                        try await fleet.sessionClient(conversation.serverProfileId).deleteThread(bot: bot.id, key: thread.key)
+                        await fleet.refreshBootstrap(for: conversation.serverProfileId)
+                        if conversation.key == thread.key, let mainKey = bot.primaryConvKey {
+                            await fleet.openConversation(serverProfileId: conversation.serverProfileId, convKey: mainKey)
+                        }
+                    } catch { fleet.lastActionError = error.localizedDescription }
+                }
+            }
+        } message: { _ in Text("此窗口的对话记录将被永久删除。") }
         .id(target.bucket)
     }
 
@@ -290,9 +325,85 @@ struct ConversationDetailView: View {
         } card: {
             ConversationInfoCard(fleet: fleet, conv: conversation, bot: botSummary)
         } tabs: {
-            EmptyView()
+            if let bot = botSummary, let threads = bot.threads, !threads.isEmpty {
+                Divider().frame(height: 16).padding(.horizontal, 4)
+                ViewThatFits(in: .horizontal) {
+                    botThreadTabRow(bot: bot, threads: threads)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        botThreadTabRow(bot: bot, threads: threads)
+                    }
+                    .frame(maxWidth: 420)
+                }
+                .frame(height: 28)
+            }
         } actions: {
             ConversationActions(fleet: fleet, conv: conversation, bot: botSummary)
+        }
+    }
+
+    private func botThreadTabRow(bot: BotSummary, threads: [BotThreadSummary]) -> some View {
+        let mainKey = bot.mainConvKey ?? bot.sharedConvKey ?? bot.dmConvKey ?? bot.defaultConvKey
+        return HStack(spacing: 3) {
+            if let mainKey {
+                let isMain = conversation.key == mainKey
+                Button {
+                    Task { await fleet.openConversation(serverProfileId: conversation.serverProfileId, convKey: mainKey) }
+                } label: {
+                    Text("主会话")
+                        .font(.system(size: 12.5, weight: isMain ? .semibold : .regular))
+                        .lineLimit(1)
+                        .padding(.horizontal, 9).frame(height: 28)
+                        .background(isMain ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+            ForEach(threads) { thread in
+                let selected = conversation.key == thread.key
+                let threadTitle = (thread.title?.isEmpty == false ? thread.title! : "并行窗口")
+                let hasWorktree = fleet.conversations.first(where: { $0.id == "\(conversation.serverProfileId)::\(thread.key)" })?.worktreeBranch?.isEmpty == false
+                Button {
+                    Task { await fleet.openConversation(serverProfileId: conversation.serverProfileId, convKey: thread.key) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if thread.busy == true {
+                            Circle().fill(SidebarPalette.accent).frame(width: 6, height: 6)
+                        } else if (thread.pending ?? 0) > 0 {
+                            Circle().fill(Color.orange).frame(width: 6, height: 6)
+                        }
+                        if hasWorktree {
+                            Image(systemName: "arrow.triangle.branch").font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Text(threadTitle)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .frame(maxWidth: 140)
+                    }
+                    .padding(.horizontal, 9).frame(height: 28)
+                    .background(selected ? SidebarPalette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("重命名…") {
+                        threadTitleDraft = threadTitle
+                        renamingThread = thread
+                    }
+                    Button("归档窗口") {
+                        Task {
+                            do {
+                                try await fleet.sessionClient(conversation.serverProfileId).archiveThread(bot: bot.id, key: thread.key)
+                                await fleet.refreshBootstrap(for: conversation.serverProfileId)
+                                if conversation.key == thread.key, let mainKey = bot.primaryConvKey, mainKey != thread.key {
+                                    await fleet.openConversation(serverProfileId: conversation.serverProfileId, convKey: mainKey)
+                                }
+                            } catch { fleet.lastActionError = error.localizedDescription }
+                        }
+                    }
+                    Divider()
+                    Button("删除窗口…", role: .destructive) {
+                        deletingThread = thread
+                    }
+                }
+            }
         }
     }
 }
