@@ -5,6 +5,9 @@ public enum TerminalStreamEvent: Sendable {
     case output(String)
     case exited(code: Int?, reason: String?)
     case disconnected(reason: String, closeCode: Int?)
+    case authRevoked(failedAccessToken: String?)
+    case gatewayAuthRequired(URL)
+    case forbidden(String)
 }
 
 /// Native `/ws/term` client over URLSessionWebSocketTask + Bearer authentication.
@@ -14,7 +17,8 @@ public actor LoftTerminalClient {
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
-    private var pongTimeoutTask: Task<Void, Never>?
+    private var pingSequence: UInt64 = 0
+    private var pingTimeouts: [UInt64: Task<Void, Never>] = [:]
     private var activeAccessToken: String?
     private var activeBaseURL: URL?
     private var continuation: AsyncStream<TerminalStreamEvent>.Continuation?
@@ -33,9 +37,10 @@ public actor LoftTerminalClient {
 
     public func attach(terminalId: String, since: Int = -1) async throws {
         tearDownSocketOnly()
-        let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
-        let headers = await apiClient.currentGatewayHeaders()
+        let ep = await apiClient.currentEndpoint()
+        let baseURL = ep.baseURL
+        let headers = ep.validatedHeaders(for: baseURL)
         self.activeAccessToken = token
         self.activeBaseURL = baseURL
 
@@ -69,21 +74,27 @@ public actor LoftTerminalClient {
                         await self.handleFrame(data)
                     }
                 } catch {
+                    guard let self else { return }
                     let closeCode = task.closeCode.rawValue
                     let httpResp = task.response as? HTTPURLResponse
-                    let httpStatus = httpResp?.statusCode
                     let closeReason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
-                    var resolvedCode: Int? = closeCode == 0 ? nil : closeCode
-                    var msg = (closeReason?.isEmpty == false ? closeReason! : error.localizedDescription)
-                    if httpStatus == 401 {
-                        resolvedCode = 4401
-                        msg = "登录凭据已失效"
-                    } else if let httpResp, let baseURL = await self?.activeBaseURL,
-                              LoftAPIClient.isGatewayRedirectResponse(httpResp, baseURL: baseURL) {
-                        resolvedCode = 4403
-                        msg = "需要重新完成网关登录"
+                    let msg = (closeReason?.isEmpty == false ? closeReason! : error.localizedDescription)
+                    // Check gateway redirect BEFORE 401 so all 3 WS clients classify identically.
+                    if let httpResp, let baseURL = await self.activeBaseURL,
+                       LoftAPIClient.isGatewayRedirectResponse(httpResp, baseURL: baseURL) {
+                        await self.handleTerminalEvent(.gatewayAuthRequired(baseURL), for: task)
+                        return
                     }
-                    await self?.handleDisconnect(for: task, reason: msg, closeCode: resolvedCode)
+                    if closeCode == 4401 || httpResp?.statusCode == 401 {
+                        let failedToken = await self.activeAccessToken
+                        await self.handleTerminalEvent(.authRevoked(failedAccessToken: failedToken), for: task)
+                        return
+                    }
+                    if closeCode == 4403 || httpResp?.statusCode == 403 {
+                        await self.handleTerminalEvent(.forbidden(msg.isEmpty ? "无权使用远程终端" : msg), for: task)
+                        return
+                    }
+                    await self.handleDisconnect(for: task, reason: msg, closeCode: closeCode == 0 ? nil : closeCode)
                     return
                 }
             }
@@ -102,37 +113,46 @@ public actor LoftTerminalClient {
         activeAccessToken
     }
 
-    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) async {
+    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) {
         guard socketTask === task else { return }
+        pingSequence &+= 1
+        let seq = pingSequence
         Task { [weak self] in
             await self?.sendRaw(["t": "ping"])
         }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = Task { [weak self] in
+        pingTimeouts[seq] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(pongTimeoutSeconds))
             guard let self, !Task.isCancelled else { return }
-            await self.handleDisconnect(for: task, reason: "终端心跳超时", closeCode: nil)
+            await self.handlePongTimeout(for: task, seq: seq)
         }
         task.sendPing { [weak self] error in
             Task {
-                await self?.handlePingResult(for: task, error: error)
+                await self?.handlePingResult(for: task, seq: seq, error: error)
             }
         }
     }
 
-    private func handlePingResult(for task: URLSessionWebSocketTask, error: Error?) {
+    private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
         if let error {
             handleDisconnect(for: task, reason: error.localizedDescription, closeCode: nil)
+        } else {
+            for (k, t) in pingTimeouts where k <= seq {
+                t.cancel()
+                pingTimeouts.removeValue(forKey: k)
+            }
         }
+    }
+
+    private func handlePongTimeout(for task: URLSessionWebSocketTask, seq: UInt64) {
+        guard socketTask === task, pingTimeouts.removeValue(forKey: seq) != nil else { return }
+        handleDisconnect(for: task, reason: "终端心跳超时", closeCode: nil)
     }
 
     private func markInboundLiveness(for task: URLSessionWebSocketTask) {
         guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
+        for (_, t) in pingTimeouts { t.cancel() }
+        pingTimeouts.removeAll()
     }
 
     public func sendInput(_ text: String) async {
@@ -156,18 +176,22 @@ public actor LoftTerminalClient {
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
+        for (_, t) in pingTimeouts { t.cancel() }
+        pingTimeouts.removeAll()
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
     }
 
-    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String, closeCode: Int?) {
+    private func handleTerminalEvent(_ event: TerminalStreamEvent, for task: URLSessionWebSocketTask) {
         guard socketTask === task else { return }
         tearDownSocketOnly()
-        continuation?.yield(.disconnected(reason: reason, closeCode: closeCode))
+        continuation?.yield(event)
         continuation?.finish()
         continuation = nil
+    }
+
+    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String, closeCode: Int?) {
+        handleTerminalEvent(.disconnected(reason: reason, closeCode: closeCode), for: task)
     }
 
     private func sendRaw(_ dict: [String: Any]) async {

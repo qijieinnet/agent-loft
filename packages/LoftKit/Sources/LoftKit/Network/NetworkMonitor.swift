@@ -39,6 +39,7 @@ public final class NetworkPathObserver: @unchecked Sendable {
         let isExpensive: Bool
         let isConstrained: Bool
         let interfaceNames: [String]
+        let gateways: [String]
     }
 
     private let monitor = NWPathMonitor()
@@ -86,12 +87,13 @@ public final class NetworkPathObserver: @unchecked Sendable {
                 interfaceKind: kind,
                 isExpensive: path.isExpensive,
                 isConstrained: path.isConstrained,
-                interfaceNames: path.availableInterfaces.map(\.name).sorted()
+                interfaceNames: path.availableInterfaces.map(\.name).sorted(),
+                gateways: path.gateways.map(\.debugDescription).sorted()
             )
 
             let snapshot = self.lock.withLock { () -> NetworkSnapshot? in
-                // Suppress redundant macOS NWPathMonitor ticks (e.g. IPv6 RA / DNS / AWDL churn)
-                // when effective connectivity and active interfaces did not change.
+                // Suppress redundant macOS NWPathMonitor ticks when effective connectivity,
+                // active interfaces, and default gateways did not change.
                 if self.lastSignature == signature {
                     return nil
                 }

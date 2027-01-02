@@ -12,6 +12,7 @@ public enum DesktopStreamEvent: Sendable {
     case disconnected(String)
     case authRevoked(failedAccessToken: String?)
     case gatewayAuthRequired(URL)
+    case forbidden(String)
 }
 
 /// Pure Swift RFB 3.8 WebSocket client for `/ws/desktop` (zero WebView / zero noVNC JS).
@@ -27,7 +28,8 @@ public actor LoftDesktopClient {
     private var receiveTask: Task<Void, Never>?
     private var rfbTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
-    private var pongTimeoutTask: Task<Void, Never>?
+    private var pingSequence: UInt64 = 0
+    private var pingTimeouts: [UInt64: Task<Void, Never>] = [:]
     private var activeAccessToken: String?
     private var activeBaseURL: URL?
     private var continuation: AsyncStream<DesktopStreamEvent>.Continuation?
@@ -63,9 +65,10 @@ public actor LoftDesktopClient {
         buffer.removeAll(keepingCapacity: false)
         bufferCursor = 0
 
-        let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
-        let headers = await apiClient.currentGatewayHeaders()
+        let ep = await apiClient.currentEndpoint()
+        let baseURL = ep.baseURL
+        let headers = ep.validatedHeaders(for: baseURL)
         self.activeAccessToken = token
         self.activeBaseURL = baseURL
 
@@ -112,26 +115,35 @@ public actor LoftDesktopClient {
 
     private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 12) {
         guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = Task { [weak self] in
+        pingSequence &+= 1
+        let seq = pingSequence
+        pingTimeouts[seq] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(pongTimeoutSeconds))
             guard let self, !Task.isCancelled else { return }
-            await self.handleDisconnect(for: task, reason: "远程桌面心跳超时")
+            await self.handlePongTimeout(for: task, seq: seq)
         }
         task.sendPing { [weak self] error in
             Task {
-                await self?.handlePingResult(for: task, error: error)
+                await self?.handlePingResult(for: task, seq: seq, error: error)
             }
         }
     }
 
-    private func handlePingResult(for task: URLSessionWebSocketTask, error: Error?) {
+    private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
         if let error {
             handleDisconnect(for: task, reason: error.localizedDescription)
+        } else {
+            for (k, t) in pingTimeouts where k <= seq {
+                t.cancel()
+                pingTimeouts.removeValue(forKey: k)
+            }
         }
+    }
+
+    private func handlePongTimeout(for task: URLSessionWebSocketTask, seq: UInt64) {
+        guard socketTask === task, pingTimeouts.removeValue(forKey: seq) != nil else { return }
+        handleDisconnect(for: task, reason: "远程桌面心跳超时")
     }
 
     public func disconnect() {
@@ -218,8 +230,8 @@ public actor LoftDesktopClient {
         while !Task.isCancelled && socketTask === task {
             do {
                 let msg = try await task.receive()
-                pongTimeoutTask?.cancel()
-                pongTimeoutTask = nil
+                for (_, t) in pingTimeouts { t.cancel() }
+                pingTimeouts.removeAll()
                 switch msg {
                 case .data(let data):
                     appendBuffer(data)
@@ -241,6 +253,10 @@ public actor LoftDesktopClient {
                     return
                 }
                 let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                if closeCode == 4403 || httpResp?.statusCode == 403 {
+                    handleForbidden(for: task, reason: (reason?.isEmpty == false ? reason! : "当前账号无权使用远程桌面"))
+                    return
+                }
                 handleDisconnect(for: task, reason: (reason?.isEmpty == false ? reason! : error.localizedDescription))
                 return
             }
@@ -511,13 +527,22 @@ public actor LoftDesktopClient {
         rfbTask = nil
         pingTask?.cancel()
         pingTask = nil
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
+        for (_, t) in pingTimeouts { t.cancel() }
+        pingTimeouts.removeAll()
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
         let pending = waiters
         waiters.removeAll()
         for w in pending { w.resume(throwing: LoftWSError.notConnected) }
+    }
+
+    private func handleForbidden(for task: URLSessionWebSocketTask, reason: String) {
+        guard socketTask === task else { return }
+        closed = true
+        tearDownSocketOnly()
+        continuation?.yield(.forbidden(reason))
+        continuation?.finish()
+        continuation = nil
     }
 
     private func handleAuthRevoked(for task: URLSessionWebSocketTask) {

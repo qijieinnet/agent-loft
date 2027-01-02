@@ -57,7 +57,9 @@ public actor LoftWebSocketClient {
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
-    private var pongTimeoutTask: Task<Void, Never>?
+    private var pingSequence: UInt64 = 0
+    private var pingTimeouts: [UInt64: Task<Void, Never>] = [:]
+    private var livenessWaiters: [CheckedContinuation<Bool, Never>] = []
     private var helloTimeoutTask: Task<Void, Never>?
     private var nextRequestId: Int = 0
     private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
@@ -102,9 +104,10 @@ public actor LoftWebSocketClient {
         stopped = false
         tearDownSocketOnly()
 
-        let baseURL = await apiClient.currentBaseURL()
         let token = try await apiClient.validAccessToken()
-        let headers = await apiClient.currentGatewayHeaders()
+        let ep = await apiClient.currentEndpoint()
+        let baseURL = ep.baseURL
+        let headers = ep.validatedHeaders(for: baseURL)
         self.activeAccessToken = token
         self.activeBaseURL = baseURL
 
@@ -255,8 +258,15 @@ public actor LoftWebSocketClient {
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
+        for (_, timeoutTask) in pingTimeouts {
+            timeoutTask.cancel()
+        }
+        pingTimeouts.removeAll()
+        let liveness = livenessWaiters
+        livenessWaiters.removeAll()
+        for waiter in liveness {
+            waiter.resume(returning: false)
+        }
         helloTimeoutTask?.cancel()
         helloTimeoutTask = nil
         receivedHello = false
@@ -294,49 +304,77 @@ public actor LoftWebSocketClient {
         }
     }
 
-    /// Immediately probes the current socket for liveness (e.g. after macOS wake from sleep).
-    public func probeLivenessNow(timeoutSeconds: Double = 6) async {
-        guard let task = socketTask else { return }
-        await sendPing(on: task, pongTimeoutSeconds: timeoutSeconds)
+    /// Immediately probes the current socket for liveness (e.g. after macOS wake from sleep)
+    /// and awaits the actual pong / inbound-frame confirmation (`true` = alive, `false` = dead/timed out).
+    @discardableResult
+    public func probeLivenessNow(timeoutSeconds: Double = 6) async -> Bool {
+        guard let task = socketTask, !stopped else { return false }
+        return await withCheckedContinuation { continuation in
+            livenessWaiters.append(continuation)
+            sendPing(on: task, pongTimeoutSeconds: timeoutSeconds)
+        }
     }
 
-    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) async {
+    private func sendPing(on task: URLSessionWebSocketTask, pongTimeoutSeconds: Double = 10) {
         guard socketTask === task else { return }
+        pingSequence &+= 1
+        let seq = pingSequence
         // Fire app-level ping without blocking the actor on a stalled send buffer.
         Task { [weak self] in
             await self?.sendRaw(["t": "ping"])
         }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = Task { [weak self] in
+        pingTimeouts[seq] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(pongTimeoutSeconds))
             guard let self, !Task.isCancelled else { return }
-            await self.handlePongTimeout(for: task)
+            await self.handlePongTimeout(for: task, seq: seq)
         }
         task.sendPing { [weak self] error in
             Task {
-                await self?.handlePingResult(for: task, error: error)
+                await self?.handlePingResult(for: task, seq: seq, error: error)
             }
         }
     }
 
-    private func handlePingResult(for task: URLSessionWebSocketTask, error: Error?) {
-        guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
-        if let error {
-            handleDisconnect(for: task, reason: error.localizedDescription, authRevoked: false)
+    private func resolveLivenessWaiters(_ alive: Bool) {
+        let pending = livenessWaiters
+        livenessWaiters.removeAll()
+        for waiter in pending {
+            waiter.resume(returning: alive)
         }
     }
 
-    private func handlePongTimeout(for task: URLSessionWebSocketTask) {
+    private func clearPingTimeoutsUpTo(_ maxSeq: UInt64?) {
+        if let maxSeq {
+            for (seq, task) in pingTimeouts where seq <= maxSeq {
+                task.cancel()
+                pingTimeouts.removeValue(forKey: seq)
+            }
+        } else {
+            for (_, task) in pingTimeouts { task.cancel() }
+            pingTimeouts.removeAll()
+        }
+    }
+
+    private func handlePingResult(for task: URLSessionWebSocketTask, seq: UInt64, error: Error?) {
         guard socketTask === task else { return }
+        if let error {
+            clearPingTimeoutsUpTo(nil)
+            handleDisconnect(for: task, reason: error.localizedDescription, authRevoked: false)
+        } else {
+            clearPingTimeoutsUpTo(seq)
+            resolveLivenessWaiters(true)
+        }
+    }
+
+    private func handlePongTimeout(for task: URLSessionWebSocketTask, seq: UInt64) {
+        guard socketTask === task, pingTimeouts.removeValue(forKey: seq) != nil else { return }
         handleDisconnect(for: task, reason: "WebSocket 心跳超时", authRevoked: false)
     }
 
     private func markInboundLiveness(for task: URLSessionWebSocketTask) {
         guard socketTask === task else { return }
-        pongTimeoutTask?.cancel()
-        pongTimeoutTask = nil
+        clearPingTimeoutsUpTo(nil)
+        resolveLivenessWaiters(true)
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
@@ -466,8 +504,8 @@ public actor LoftWebSocketClient {
             }
 
         case "pong":
-            pongTimeoutTask?.cancel()
-            pongTimeoutTask = nil
+            clearPingTimeoutsUpTo(nil)
+            resolveLivenessWaiters(true)
 
         case "ix", "ch-ix":
             if let ixRaw = object["interaction"],

@@ -156,6 +156,8 @@ final class RemoteDesktopStore {
     @ObservationIgnored private var screenPollTask: Task<Void, Never>? = nil
     @ObservationIgnored private var toastTask: Task<Void, Never>? = nil
     @ObservationIgnored private var backoffMs: UInt64 = 1000
+    @ObservationIgnored private var connectGeneration: UInt64 = 0
+    @ObservationIgnored private var authRecoveryCount: Int = 0
     @ObservationIgnored private var backingContext: CGContext? = nil
     @ObservationIgnored private var backingDirty = false
     @ObservationIgnored private let h264Decoder = DesktopH264Decoder()
@@ -305,19 +307,22 @@ final class RemoteDesktopStore {
 
     private func performConnect() async {
         guard wantConnected else { return }
+        connectGeneration &+= 1
+        let gen = connectGeneration
         let mode = effectiveMode
         phase = .connecting(mode == "native" ? "正在启动原生高速桌面…" : "正在准备远程桌面会话…")
         accessibilityGranted = nil
 
         do {
             let prep = try await fleet.prepareDesktopSession(serverProfileId: serverProfileId, mode: mode)
-            guard wantConnected else { return }
+            guard wantConnected, connectGeneration == gen else { return }
             activeSource = prep.source ?? mode
             accessibilityGranted = prep.accessibility
             if let prepScreens = prep.screens, !prepScreens.isEmpty {
                 screens = prepScreens
             }
         } catch let err as LoftAPIError {
+            guard connectGeneration == gen else { return }
             fleet.handleRuntimeNetworkError(err, for: serverProfileId)
             let shouldRetry: Bool
             switch err {
@@ -331,12 +336,16 @@ final class RemoteDesktopStore {
             handleFailure(err.localizedDescription, allowRetry: shouldRetry)
             return
         } catch {
+            guard connectGeneration == gen else { return }
             handleFailure(error.localizedDescription, allowRetry: true)
             return
         }
 
-        guard wantConnected, let desktopClient = fleet.makeDesktopClient(serverProfileId: serverProfileId) else {
-            handleFailure("当前服务器尚未登录", allowRetry: false)
+        guard wantConnected, connectGeneration == gen,
+              let desktopClient = fleet.makeDesktopClient(serverProfileId: serverProfileId) else {
+            if connectGeneration == gen {
+                handleFailure("当前服务器尚未登录", allowRetry: false)
+            }
             return
         }
 
@@ -347,8 +356,8 @@ final class RemoteDesktopStore {
         streamTask = Task { [weak self, weak desktopClient] in
             guard let self else { return }
             for await event in stream {
-                if Task.isCancelled || self.client !== desktopClient { break }
-                self.handleEvent(event)
+                if Task.isCancelled || self.connectGeneration != gen || self.client !== desktopClient { break }
+                self.handleEvent(event, generation: gen)
             }
         }
 
@@ -361,16 +370,17 @@ final class RemoteDesktopStore {
                 preferH264: mode == "native"
             )
         } catch {
-            guard client === desktopClient else { return }
+            guard connectGeneration == gen, client === desktopClient else { return }
             handleFailure(error.localizedDescription, allowRetry: true)
         }
     }
 
-    private func handleEvent(_ event: DesktopStreamEvent) {
+    private func handleEvent(_ event: DesktopStreamEvent, generation: UInt64) {
         switch event {
         case .ready(let w, let h, let name):
             fleet.liveRemoteSessions[liveID] = serverProfileId
             backoffMs = 1000
+            authRecoveryCount = 0
             desktopTitle = name.isEmpty ? "远程桌面" : name
             resizeBackingContext(width: w, height: h)
             phase = .connected
@@ -449,18 +459,31 @@ final class RemoteDesktopStore {
                 phase = .idle
                 return
             }
+            authRecoveryCount += 1
+            if authRecoveryCount > 2 {
+                fleet.statuses[serverProfileId] = .authRequired
+                handleFailure("登录已失效，请重新登录服务器", allowRetry: false)
+                return
+            }
             if let api = try? fleet.sessionClient(serverProfileId), let failedToken {
                 phase = .connecting("凭据已过期，正在刷新…")
                 Task { [weak self] in
                     guard let self else { return }
                     do {
                         _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
+                        guard self.connectGeneration == generation, self.wantConnected else { return }
                         self.backoffMs = 1000
                         await self.performConnect()
+                    } catch LoftAPIError.gatewayLoginRequired(let url) {
+                        guard self.connectGeneration == generation else { return }
+                        self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(url)
+                        self.handleFailure("需要重新完成网关登录", allowRetry: false)
                     } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                        guard self.connectGeneration == generation else { return }
                         self.fleet.statuses[self.serverProfileId] = .authRequired
                         self.handleFailure("登录已失效，请重新登录服务器", allowRetry: false)
                     } catch {
+                        guard self.connectGeneration == generation else { return }
                         self.handleFailure("刷新凭据失败：\(error.localizedDescription)", allowRetry: true)
                     }
                 }
@@ -475,6 +498,12 @@ final class RemoteDesktopStore {
             client = nil
             fleet.statuses[serverProfileId] = .gatewayAuthRequired(url)
             handleFailure("需要重新完成网关登录", allowRetry: false)
+
+        case .forbidden(let reason):
+            fleet.liveRemoteSessions[liveID] = nil
+            stopStatsPolling()
+            client = nil
+            handleFailure(reason, allowRetry: false)
         }
     }
 

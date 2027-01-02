@@ -37,6 +37,8 @@ final class TerminalTabModel: Identifiable {
     @ObservationIgnored var consumerTask: Task<Void, Never>? = nil
     @ObservationIgnored var reconnectTask: Task<Void, Never>? = nil
     @ObservationIgnored var backoffMs: UInt64 = 500
+    @ObservationIgnored var authRecoveryCount: Int = 0
+    @ObservationIgnored var connectGeneration: UInt64 = 0
     @ObservationIgnored var lastSentSize: (Int, Int) = (0, 0)
 
     init(info: TerminalInfo, cols: Int, rows: Int) {
@@ -285,6 +287,8 @@ final class TerminalWorkbenchStore {
 
     private func attach(tab: TerminalTabModel) {
         detach(tab: tab)
+        tab.connectGeneration &+= 1
+        let gen = tab.connectGeneration
         guard let client = fleet.makeTerminalClient(serverProfileId: serverProfileId) else {
             tab.state = .error("当前服务器尚未登录")
             return
@@ -299,18 +303,19 @@ final class TerminalWorkbenchStore {
             do {
                 try await client.attach(terminalId: tab.id, since: tab.receivedChars)
             } catch {
-                guard tab.client === client else { return }
+                guard tab.connectGeneration == gen, tab.client === client else { return }
                 tab.state = .error(error.localizedDescription)
                 self.scheduleReconnect(tab: tab)
                 return
             }
 
             for await event in stream {
-                if Task.isCancelled || tab.client !== client { break }
+                if Task.isCancelled || tab.connectGeneration != gen || tab.client !== client { break }
                 switch event {
                 case .snapshot(let text, let reset, let total):
                     tab.state = .connected
                     tab.backoffMs = 500
+                    tab.authRecoveryCount = 0
                     tab.receivedChars = total
                     if reset { tab.buffer.reset() }
                     tab.buffer.feed(text)
@@ -325,6 +330,7 @@ final class TerminalWorkbenchStore {
                     if tab.state != .connected {
                         tab.state = .connected
                         tab.backoffMs = 500
+                        tab.authRecoveryCount = 0
                         self.updateLiveIndicator()
                     }
                     tab.receivedChars = max(0, tab.receivedChars) + chunk.utf16.count
@@ -343,41 +349,62 @@ final class TerminalWorkbenchStore {
                     self.updateLiveIndicator()
                     return
 
+                case .authRevoked(let failedToken):
+                    tab.client = nil
+                    self.updateLiveIndicator()
+                    tab.authRecoveryCount += 1
+                    if tab.authRecoveryCount > 2 {
+                        self.fleet.statuses[self.serverProfileId] = .authRequired
+                        tab.state = .error("登录已失效，请重新登录服务器")
+                        return
+                    }
+                    if let api = try? self.fleet.sessionClient(self.serverProfileId), let failedToken {
+                        do {
+                            _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
+                            guard tab.connectGeneration == gen else { return }
+                            tab.backoffMs = 500
+                            tab.state = .reconnecting("凭据已刷新，正在重连…")
+                            self.scheduleReconnect(tab: tab)
+                            return
+                        } catch LoftAPIError.gatewayLoginRequired(let url) {
+                            guard tab.connectGeneration == gen else { return }
+                            self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(url)
+                            tab.state = .error("需要重新完成网关登录")
+                            return
+                        } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
+                            guard tab.connectGeneration == gen else { return }
+                            self.fleet.statuses[self.serverProfileId] = .authRequired
+                            tab.state = .error("登录已失效，请重新登录服务器")
+                            return
+                        } catch {
+                            guard tab.connectGeneration == gen else { return }
+                            tab.state = .reconnecting("凭据刷新失败，正在重试…")
+                            self.scheduleReconnect(tab: tab)
+                            return
+                        }
+                    }
+                    self.fleet.statuses[self.serverProfileId] = .authRequired
+                    tab.state = .error("登录已失效，请重新登录服务器")
+                    return
+
+                case .gatewayAuthRequired(let url):
+                    tab.client = nil
+                    self.updateLiveIndicator()
+                    self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(url)
+                    tab.state = .error("需要重新完成网关登录")
+                    return
+
+                case .forbidden(let reason):
+                    tab.client = nil
+                    self.updateLiveIndicator()
+                    tab.state = .error(reason)
+                    return
+
                 case .disconnected(let reason, let closeCode):
-                    let failedToken = await client.lastAccessToken()
                     tab.client = nil
                     self.updateLiveIndicator()
                     if closeCode == 4000 {
                         tab.state = .exited(code: nil, reason: reason)
-                        return
-                    }
-                    if closeCode == 4401 {
-                        if let api = try? self.fleet.sessionClient(self.serverProfileId), let failedToken {
-                            do {
-                                _ = try await api.recoverAfterSocketAuthFailure(failedAccessToken: failedToken)
-                                tab.backoffMs = 500
-                                tab.state = .reconnecting("凭据已刷新，正在重连…")
-                                self.scheduleReconnect(tab: tab)
-                                return
-                            } catch LoftAPIError.unauthorized, LoftAPIError.missingCredentials {
-                                self.fleet.statuses[self.serverProfileId] = .authRequired
-                                tab.state = .error("登录已失效，请重新登录服务器")
-                                return
-                            } catch {
-                                tab.state = .reconnecting("凭据刷新失败，正在重试…")
-                                self.scheduleReconnect(tab: tab)
-                                return
-                            }
-                        }
-                        self.fleet.statuses[self.serverProfileId] = .authRequired
-                        tab.state = .error(reason)
-                        return
-                    }
-                    if closeCode == 4403 {
-                        if reason.contains("网关"), let base = self.fleet.resolvedEndpoints[self.serverProfileId]?.endpoint.url {
-                            self.fleet.statuses[self.serverProfileId] = .gatewayAuthRequired(base)
-                        }
-                        tab.state = .error(reason)
                         return
                     }
                     tab.state = .reconnecting("连接中断，正在重连…")

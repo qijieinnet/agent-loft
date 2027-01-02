@@ -133,19 +133,29 @@ struct MainShellView: View {
             CreateChannelSheet(fleet: fleet)
         }
         .alert(
-            "确认信任自签名 TLS 证书",
+            fleet.pendingTLSTrustPrompt?.kind == .pinnedFingerprintMismatch
+                ? "服务器 TLS 证书指纹已变更"
+                : "确认信任自签名 TLS 证书",
             isPresented: Binding(
                 get: { fleet.pendingTLSTrustPrompt != nil },
-                set: { if !$0 { fleet.dismissCurrentTLSTrustPrompt() } }
+                set: { presented in
+                    if !presented, let current = fleet.pendingTLSTrustPrompt {
+                        fleet.dismissTLSTrustPrompt(id: current.id)
+                    }
+                }
             ),
             presenting: fleet.pendingTLSTrustPrompt
         ) { prompt in
-            Button("取消", role: .cancel) { fleet.dismissCurrentTLSTrustPrompt() }
-            Button("信任此指纹并重连") {
+            Button("取消", role: .cancel) { fleet.dismissTLSTrustPrompt(id: prompt.id) }
+            Button(prompt.kind == .pinnedFingerprintMismatch ? "更新信任指纹并重连" : "信任此指纹并重连") {
                 Task { await fleet.trustObservedTLSCertificate(prompt) }
             }
         } message: { prompt in
-            Text("服务器「\(prompt.serverName)」(\(prompt.host)) 返回了未受系统信任的 TLS 证书。\nSHA-256 指纹：\n\(prompt.fingerprint)")
+            if prompt.kind == .pinnedFingerprintMismatch {
+                Text("服务器「\(prompt.serverName)」(\(prompt.host)) 返回的 TLS 证书与此前钉选的指纹不一致。请确认是否为预期的证书更换，谨防中间人攻击。\n新 SHA-256 指纹：\n\(prompt.fingerprint)")
+            } else {
+                Text("服务器「\(prompt.serverName)」(\(prompt.host)) 返回了未受系统信任的 TLS 证书。\nSHA-256 指纹：\n\(prompt.fingerprint)")
+            }
         }
     }
 

@@ -637,14 +637,112 @@ public actor LoftDatabase {
         try stepDone(stmt)
     }
 
-    /// Reassigns pending outbox entries when merging a duplicate server profile into its canonical profile.
-    public func migrateOutbox(fromServerProfileId oldId: String, toServerProfileId newId: String) throws {
+    /// Reassigns pending outbox entries (and rewrites staged local file paths inside both
+    /// `local_file_paths_json` and `attachments_json`) when merging a duplicate server profile.
+    public func migrateOutbox(
+        fromServerProfileId oldId: String,
+        toServerProfileId newId: String,
+        pathRewrites: [String: String] = [:]
+    ) throws {
         guard oldId != newId else { return }
-        let stmt = try prepare("UPDATE outbox SET server_profile_id = ? WHERE server_profile_id = ?;")
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            try migrateOutboxInTransaction(fromServerProfileId: oldId, toServerProfileId: newId, pathRewrites: pathRewrites)
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    /// Atomically commits a duplicate-profile merge in a single SQLite transaction:
+    /// upserts `canonicalProfile`, migrates `duplicateProfileId`'s outbox rows with rewritten
+    /// attachment paths, and deletes `duplicateProfileId`'s stale cache rows & profile record.
+    public func commitProfileMerge(
+        canonicalProfile: ServerProfile,
+        duplicateProfileId: String,
+        pathRewrites: [String: String]
+    ) throws {
+        guard canonicalProfile.id != duplicateProfileId else { return }
+        let profileData = try JSONEncoder().encode(canonicalProfile)
+        guard let profileJSON = String(data: profileData, encoding: .utf8) else {
+            throw LoftDatabaseError.executeFailed("无法序列化服务器配置")
+        }
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let upsertSQL = """
+            INSERT INTO server_profiles (id, server_id, payload_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                server_id = excluded.server_id,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at;
+            """
+            let upsertStmt = try prepare(upsertSQL)
+            defer { sqlite3_finalize(upsertStmt) }
+            bindText(upsertStmt, 1, canonicalProfile.id)
+            bindOptionalText(upsertStmt, 2, canonicalProfile.serverId)
+            bindText(upsertStmt, 3, profileJSON)
+            sqlite3_bind_int64(upsertStmt, 4, Int64(canonicalProfile.updatedAt.timeIntervalSince1970 * 1000))
+            try stepDone(upsertStmt)
+
+            try migrateOutboxInTransaction(
+                fromServerProfileId: duplicateProfileId,
+                toServerProfileId: canonicalProfile.id,
+                pathRewrites: pathRewrites
+            )
+
+            for sql in [
+                "DELETE FROM messages WHERE server_profile_id = ?;",
+                "DELETE FROM conversations WHERE server_profile_id = ?;",
+                "DELETE FROM server_profiles WHERE id = ?;"
+            ] {
+                let stmt = try prepare(sql)
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, 1, duplicateProfileId)
+                try stepDone(stmt)
+            }
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func migrateOutboxInTransaction(
+        fromServerProfileId oldId: String,
+        toServerProfileId newId: String,
+        pathRewrites: [String: String]
+    ) throws {
+        let entries = try pendingOutbox(serverProfileId: oldId)
+        guard !entries.isEmpty else { return }
+        let encoder = JSONEncoder()
+        let updateSQL = """
+        UPDATE outbox
+        SET server_profile_id = ?, local_file_paths_json = ?, attachments_json = ?
+        WHERE client_msg_id = ?;
+        """
+        let stmt = try prepare(updateSQL)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, newId)
-        bindText(stmt, 2, oldId)
-        try stepDone(stmt)
+        for entry in entries {
+            let rewrittenPaths = entry.localFilePaths.map { pathRewrites[$0] ?? $0 }
+            let rewrittenAttachments = entry.attachments.map { att -> OutboxAttachment in
+                var copy = att
+                if let oldPath = copy.localPath, let newPath = pathRewrites[oldPath] {
+                    copy.localPath = newPath
+                }
+                return copy
+            }
+            let pathsJSON = rewrittenPaths.isEmpty ? nil : (try? String(data: encoder.encode(rewrittenPaths), encoding: .utf8))
+            let attJSON = rewrittenAttachments.isEmpty ? nil : (try? String(data: encoder.encode(rewrittenAttachments), encoding: .utf8))
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            bindText(stmt, 1, newId)
+            bindOptionalText(stmt, 2, pathsJSON)
+            bindOptionalText(stmt, 3, attJSON)
+            bindText(stmt, 4, entry.clientMsgId)
+            try stepDone(stmt)
+        }
     }
 
     // MARK: - SQLite Helpers

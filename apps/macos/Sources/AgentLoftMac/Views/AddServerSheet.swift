@@ -82,6 +82,23 @@ enum ServerEndpointEditor {
         guard ep.isHTTPS else { return [] }
         return [ep.canonicalOrigin]
     }
+
+    /// Returns true ONLY when the edited form still targets the exact same single authorized HTTPS WAN origin
+    /// AND the exact same CF-Access-Client-Id as `existing`. Changing the host or Client ID strictly forbids
+    /// reusing the stored Keychain secret during probe (fixes P0-01).
+    static func canReuseStoredCFSecret(
+        existing: ServerProfile?,
+        candidatePrimaryURLText: String,
+        candidateClientId: String
+    ) -> Bool {
+        guard let existing else { return false }
+        let existingOrigins = existing.runtimeScopedGateway().allowedOrigins.map { $0.lowercased() }
+        let candidateOrigins = allowedGatewayOrigins(primaryURLText: candidatePrimaryURLText).map { $0.lowercased() }
+        guard existingOrigins.count == 1, existingOrigins == candidateOrigins else { return false }
+        let oldClientId = (existing.gateway.cfAccessClientId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let newClientId = candidateClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !oldClientId.isEmpty && oldClientId == newClientId
+    }
 }
 
 struct AddServerSheet: View {
@@ -351,13 +368,18 @@ struct AddServerSheet: View {
         let effectiveCFSecret: String?
         if !cfClientSecret.isEmpty {
             effectiveCFSecret = cfClientSecret
-        } else if let existing = editingProfile {
+        } else if let existing = editingProfile,
+                  ServerEndpointEditor.canReuseStoredCFSecret(
+                    existing: existing,
+                    candidatePrimaryURLText: primaryURLText,
+                    candidateClientId: cfClientId
+                  ) {
             effectiveCFSecret = fleet.loadBoundCFSecret(for: existing)
         } else {
             effectiveCFSecret = nil
         }
         do {
-            let resolved = try await EndpointRaceRouter(prober: URLEndpointProber(session: probeSession)).resolve(
+            let resolved = try await EndpointRaceRouter(prober: URLEndpointProber(session: probeSession)).resolveWithDiagnostics(
                 profile: tempProfile,
                 cfAccessClientSecret: effectiveCFSecret
             )
@@ -373,17 +395,18 @@ struct AddServerSheet: View {
         } catch EndpointProbeError.gatewayLoginRequired(let gwURL) {
             gatewayLoginURL = gwURL
             errorMessage = nil
-        } catch {
-            if !(error is LoftAPIError) {
-                for ep in endpoints where ep.isHTTPS {
-                    if let host = ep.url.host(),
-                       let fp = delegate.lastObservedFingerprint(forHost: host),
-                       trustedCertPins[host.lowercased()] != fp.lowercased() {
-                        pendingCertPin = (host: host, fingerprint: fp)
-                        break
-                    }
+        } catch let failure as EndpointRaceFailure {
+            for ep in endpoints where ep.isHTTPS {
+                if let host = ep.url.host()?.lowercased(),
+                   failure.tlsFailedHosts.contains(host),
+                   let issue = delegate.lastObservedIssue(forHost: host),
+                   trustedCertPins[host] != issue.fingerprint.lowercased() {
+                    pendingCertPin = (host: host, fingerprint: issue.fingerprint)
+                    break
                 }
             }
+            errorMessage = failure.localizedDescription
+        } catch {
             errorMessage = error.localizedDescription
         }
     }

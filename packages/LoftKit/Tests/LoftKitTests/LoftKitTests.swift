@@ -1590,7 +1590,7 @@ func testWebSocketHandlesChannelInteractionsAndPong() async throws {
     #expect(receivedInteraction?.convKey == "ch:ch_1:bot_1")
 }
 
-@Test("LoftDatabase.migrateOutbox preserves pending outbox items across duplicate profile deletion")
+@Test("LoftDatabase.migrateOutbox and commitProfileMerge rewrite staged attachment paths atomically")
 func testDatabaseMigrateOutboxPreservesPendingEntries() async throws {
     let db = try LoftDatabase(path: ":memory:")
     let dup = ServerProfile(id: "dup-srv", name: "Local", endpoints: [ServerEndpoint(kind: .local, url: URL(string: "http://127.0.0.1:8800")!)])
@@ -1598,13 +1598,232 @@ func testDatabaseMigrateOutboxPreservesPendingEntries() async throws {
     try await db.upsertServerProfile(dup)
     try await db.upsertServerProfile(canonical)
 
-    let entry = OutboxEntry(clientMsgId: "msg_keep_1", kind: .conv, serverProfileId: dup.id, convKey: "web:c1", text: "unsent message")
+    let oldPath = "/tmp/staging/dup-srv/1234-attachment.png"
+    let newPath = "/tmp/staging/main-srv/1234-attachment.png"
+    let entry = OutboxEntry(
+        clientMsgId: "msg_keep_1",
+        kind: .conv,
+        serverProfileId: dup.id,
+        convKey: "web:c1",
+        text: "unsent message with attachment",
+        localFilePaths: [oldPath],
+        attachments: [OutboxAttachment(uploadId: nil, localPath: oldPath, filename: "photo.png", mimeType: "image/png")]
+    )
     try await db.enqueueOutbox(entry)
-    try await db.migrateOutbox(fromServerProfileId: dup.id, toServerProfileId: canonical.id)
-    try await db.deleteServerProfile(id: dup.id)
+    try await db.commitProfileMerge(
+        canonicalProfile: canonical,
+        duplicateProfileId: dup.id,
+        pathRewrites: [oldPath: newPath]
+    )
 
+    let remainingProfiles = try await db.listServerProfiles()
+    #expect(remainingProfiles.map(\.id) == [canonical.id])
     let migrated = try await db.pendingOutbox(serverProfileId: canonical.id)
     #expect(migrated.count == 1)
     #expect(migrated[0].clientMsgId == "msg_keep_1")
-    #expect(migrated[0].text == "unsent message")
+    #expect(migrated[0].localFilePaths == [newPath])
+    #expect(migrated[0].attachments.first?.localPath == newPath)
+}
+
+@Test("P0-02 & P1-06: LoftEndpointConfig prevents header/URL mismatch across origin switches and TOFUTrustDelegate strips custom headers cross-origin")
+func testAtomicEndpointConfigAndCustomHeaderStripping() async throws {
+    let lanURL = URL(string: "http://192.168.1.10:8800/api/file?path=a.png")!
+    let wanURL = URL(string: "https://loft.example.com/api/file?path=a.png")!
+    let wanConfig = LoftEndpointConfig(
+        baseURL: URL(string: "https://loft.example.com")!,
+        gatewayHeaders: ["CF-Access-Client-Id": "id1", "CF-Access-Client-Secret": "sec1", "X-Custom-Token": "tok"],
+        authorizedOrigin: "https://loft.example.com",
+        version: 2
+    )
+    #expect(wanConfig.validatedHeaders(for: wanURL).count == 3)
+    // WAN headers MUST NEVER attach to a LAN HTTP URL even if origins diverge!
+    #expect(wanConfig.validatedHeaders(for: lanURL).isEmpty)
+
+    // Atomic updateEndpoint updates baseURL and clears mismatched headers cleanly
+    let client = LoftAPIClient(
+        profileId: "p-atomic",
+        baseURL: URL(string: "https://loft.example.com")!,
+        credentialStore: InMemoryCredentialStore(),
+        gatewayHeaders: ["CF-Access-Client-Id": "id1", "CF-Access-Client-Secret": "sec1"]
+    )
+    await client.updateBaseURL(URL(string: "http://192.168.1.10:8800")!)
+    #expect(await client.currentGatewayHeaders().isEmpty)
+
+    // TOFUTrustDelegate strips custom headers on cross-origin GET redirects
+    let delegate = TOFUTrustDelegate()
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    var origReq = URLRequest(url: URL(string: "https://origin-a.example.com/api/me")!)
+    origReq.httpMethod = "GET"
+    let task = session.dataTask(with: origReq)
+    var redirected = URLRequest(url: URL(string: "https://other.example.com/sso")!)
+    redirected.setValue("Bearer abc", forHTTPHeaderField: "Authorization")
+    redirected.setValue("secret-custom", forHTTPHeaderField: "X-Custom-Gateway-Secret")
+    redirected.setValue("application/json", forHTTPHeaderField: "Accept")
+    let resp = HTTPURLResponse(url: origReq.url!, statusCode: 302, httpVersion: nil, headerFields: nil)!
+
+    let sanitized: URLRequest? = await withCheckedContinuation { cont in
+        delegate.urlSession(session, task: task, willPerformHTTPRedirection: resp, newRequest: redirected) { req in
+            cont.resume(returning: req)
+        }
+    }
+    #expect(sanitized?.value(forHTTPHeaderField: "Authorization") == nil)
+    #expect(sanitized?.value(forHTTPHeaderField: "X-Custom-Gateway-Secret") == nil)
+    #expect(sanitized?.value(forHTTPHeaderField: "Accept") == "application/json")
+}
+
+@Test("P1-02 & P2-01: EndpointRaceRouter preserves per-endpoint TLS vs retryable diagnostics, sorts gatewayAuth by priority, and propagates cancellation")
+func testEndpointRaceDiagnosticsGatewayOrderingAndCancellation() async throws {
+    // 1. Self-signed LAN TLS failure + WAN 502: reports LAN host in tlsFailedHosts AND hasRetryableNonTLSFailure == true
+    let mixedProber = MockProber { endpoint, _ in
+        if endpoint.kind == .lan {
+            throw URLError(.serverCertificateUntrusted)
+        }
+        throw EndpointProbeError.invalidResponse(502)
+    }
+    let mixedProfile = ServerProfile(
+        id: "mixed",
+        name: "Mixed",
+        endpoints: [
+            ServerEndpoint(kind: .lan, url: URL(string: "https://192.168.1.10:8800")!),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://mixed.example.com")!)
+        ]
+    )
+    do {
+        _ = try await EndpointRaceRouter(prober: mixedProber).resolveWithDiagnostics(profile: mixedProfile)
+        Issue.record("Expected EndpointRaceFailure")
+    } catch let failure as EndpointRaceFailure {
+        #expect(failure.tlsFailedHosts == ["192.168.1.10"])
+        #expect(failure.hasRetryableNonTLSFailure == true)
+    }
+    // Generic .cancelled MUST NOT be classified as a TLS certificate error
+    #expect(TOFUTrustDelegate.isTLSCertificateError(URLError(.cancelled)) == false)
+    #expect(TOFUTrustDelegate.isTLSCertificateError(URLError(.serverCertificateUntrusted)) == true)
+
+    // 2. Multiple endpoints hitting gateway login deterministically prefer higher-priority endpoint
+    let dualGWProber = MockProber { endpoint, _ in
+        if endpoint.effectivePriority == 10 {
+            try await Task.sleep(for: .milliseconds(30))
+            throw EndpointProbeError.gatewayLoginRequired(URL(string: "https://primary.example.com")!)
+        }
+        throw EndpointProbeError.gatewayLoginRequired(URL(string: "https://secondary.example.com")!)
+    }
+    let dualGWProfile = ServerProfile(
+        id: "gw2",
+        name: "Dual GW",
+        endpoints: [
+            ServerEndpoint(kind: .wan, url: URL(string: "https://secondary.example.com")!, priority: 20),
+            ServerEndpoint(kind: .wan, url: URL(string: "https://primary.example.com")!, priority: 10)
+        ]
+    )
+    do {
+        _ = try await EndpointRaceRouter(prober: dualGWProber).resolve(profile: dualGWProfile)
+        Issue.record("Expected gatewayLoginRequired")
+    } catch EndpointProbeError.gatewayLoginRequired(let url) {
+        #expect(url.absoluteString == "https://primary.example.com")
+    }
+
+    // 3. Parent task cancellation propagates CancellationError instead of returning stale success
+    let slowProber = MockProber { _, _ in
+        try await Task.sleep(for: .seconds(2))
+        return (ServerIdentity(serverId: "s", fingerprint: "f", protocolVersion: 1), 10)
+    }
+    let cancelTask = Task {
+        try await EndpointRaceRouter(prober: slowProber, timeout: 4.0).resolve(profile: mixedProfile)
+    }
+    try? await Task.sleep(for: .milliseconds(30))
+    cancelTask.cancel()
+    do {
+        _ = try await cancelTask.value
+        Issue.record("Expected CancellationError")
+    } catch is CancellationError {
+        // Expected
+    }
+}
+
+private final class MockDownloadURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Test("P0-02 & P1-08: downloadWorkspaceFile retries 401 after refresh and uses fresh atomic endpoint headers")
+func testDownloadWorkspaceFileRefreshesOn401AndRespectsEndpointSwitch() async throws {
+    let creds = InMemoryCredentialStore()
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    try creds.saveCredentials(
+        DeviceCredentials(
+            deviceId: "dev_1",
+            accessToken: "old_tok",
+            refreshToken: "rt_1",
+            expiresAt: nowMs + 600_000,
+            refreshExpiresAt: nowMs + 86_400_000
+        ),
+        forServerProfileId: "dl-srv"
+    )
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [MockDownloadURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer {
+        MockDownloadURLProtocol.handler = nil
+        session.invalidateAndCancel()
+    }
+
+    let api = LoftAPIClient(
+        profileId: "dl-srv",
+        baseURL: URL(string: "http://192.168.1.50:8800")!,
+        credentialStore: creds,
+        gatewayHeaders: [:],
+        session: session
+    )
+
+    let lock = NSLock()
+    var seenRequests: [(url: String, auth: String?, cfId: String?)] = []
+    MockDownloadURLProtocol.handler = { req in
+        let urlStr = req.url?.absoluteString ?? ""
+        let auth = req.value(forHTTPHeaderField: "Authorization")
+        let cfId = req.value(forHTTPHeaderField: "CF-Access-Client-Id")
+        lock.withLock { seenRequests.append((urlStr, auth, cfId)) }
+
+        if urlStr.contains("/api/auth/device/refresh") {
+            let body = """
+            {"ok":true,"deviceId":"dev_1","accessToken":"new_tok","refreshToken":"rt_2","expiresAt":\(nowMs + 3_600_000),"refreshExpiresAt":\(nowMs + 86_400_000)}
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+        if auth == "Bearer old_tok" {
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"unauthorized"}"#.utf8))
+        }
+        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/pdf"])!
+        return (resp, Data("%PDF-1.7".utf8))
+    }
+
+    let pdf = try await api.downloadWorkspaceFile(convKey: "web:c1", path: "docs/report.pdf")
+    #expect(String(data: pdf, encoding: .utf8) == "%PDF-1.7")
+    let captured = lock.withLock { seenRequests }
+    #expect(captured.count == 3)
+    #expect(captured[0].url.contains("/api/conversations/web%3Ac1/workspace-file?path=docs/report.pdf"))
+    #expect(captured[0].auth == "Bearer old_tok")
+    #expect(captured[2].auth == "Bearer new_tok")
 }

@@ -134,6 +134,20 @@ public final class URLEndpointProber: EndpointProber, Sendable {
     }
 }
 
+public struct EndpointRaceFailure: Error, LocalizedError, Sendable {
+    public let probeError: EndpointProbeError
+    public let tlsFailedHosts: Set<String>
+    public let hasRetryableNonTLSFailure: Bool
+
+    public var errorDescription: String? { probeError.errorDescription }
+
+    public init(probeError: EndpointProbeError, tlsFailedHosts: Set<String>, hasRetryableNonTLSFailure: Bool) {
+        self.probeError = probeError
+        self.tlsFailedHosts = tlsFailedHosts
+        self.hasRetryableNonTLSFailure = hasRetryableNonTLSFailure
+    }
+}
+
 /// Probes candidate endpoints in parallel with strict per-endpoint gateway credential scoping,
 /// enforces HTTPS for non-loopback endpoints (unless explicitly opted in), verifies host identity
 /// and TOFU fingerprint, and chooses the optimal reachable path.
@@ -157,15 +171,33 @@ public struct EndpointRaceRouter: Sendable {
         cfAccessClientSecret: String? = nil,
         headersForEndpoint: (@Sendable (ServerEndpoint) -> [String: String])? = nil
     ) async throws -> ResolvedEndpoint {
+        do {
+            return try await resolveWithDiagnostics(
+                profile: profile,
+                cfAccessClientSecret: cfAccessClientSecret,
+                headersForEndpoint: headersForEndpoint
+            )
+        } catch let failure as EndpointRaceFailure {
+            throw failure.probeError
+        }
+    }
+
+    public func resolveWithDiagnostics(
+        profile: ServerProfile,
+        cfAccessClientSecret: String? = nil,
+        headersForEndpoint: (@Sendable (ServerEndpoint) -> [String: String])? = nil
+    ) async throws -> ResolvedEndpoint {
+        try Task.checkCancellation()
         guard !profile.endpoints.isEmpty else {
             throw EndpointProbeError.noEndpointsConfigured
         }
 
         enum Outcome: Sendable {
             case success(ResolvedEndpoint, priority: Int)
-            case failure(String, priority: Int)
+            case failure(String, priority: Int, host: String?, isTLS: Bool, retryable: Bool)
             case gatewayAuth(URL, priority: Int)
             case graceExpired
+            case cancelled
         }
 
         let expectedServerId = profile.serverId
@@ -180,10 +212,14 @@ public struct EndpointRaceRouter: Sendable {
                 let epPriority = endpoint.effectivePriority
                 inFlightPriorities.append(epPriority)
                 group.addTask {
+                    if Task.isCancelled { return .cancelled }
                     if !endpoint.isLoopback && !endpoint.isHTTPS && !allowInsecureHTTP {
                         return .failure(
                             EndpointProbeError.insecureRemoteEndpointBlocked(endpoint.url.absoluteString).localizedDescription,
-                            priority: epPriority
+                            priority: epPriority,
+                            host: endpoint.url.host()?.lowercased(),
+                            isTLS: false,
+                            retryable: false
                         )
                     }
 
@@ -199,7 +235,10 @@ public struct EndpointRaceRouter: Sendable {
                         if let expectedServerId, !expectedServerId.isEmpty, identity.serverId != expectedServerId {
                             return .failure(
                                 "\(endpoint.kind.displayLabel): \(EndpointProbeError.serverIdentityMismatch(expected: expectedServerId, actual: identity.serverId).localizedDescription)",
-                                priority: epPriority
+                                priority: epPriority,
+                                host: endpoint.url.host()?.lowercased(),
+                                isTLS: false,
+                                retryable: false
                             )
                         }
                         if let expectedFingerprint, !expectedFingerprint.isEmpty,
@@ -207,16 +246,26 @@ public struct EndpointRaceRouter: Sendable {
                            identity.fingerprint != expectedFingerprint {
                             return .failure(
                                 "\(endpoint.kind.displayLabel): \(EndpointProbeError.fingerprintMismatch(expected: expectedFingerprint, actual: identity.fingerprint).localizedDescription)",
-                                priority: epPriority
+                                priority: epPriority,
+                                host: endpoint.url.host()?.lowercased(),
+                                isTLS: false,
+                                retryable: false
                             )
                         }
                         return .success(ResolvedEndpoint(endpoint: endpoint, identity: identity, latencyMs: latencyMs), priority: epPriority)
                     } catch EndpointProbeError.gatewayLoginRequired(let url) {
                         return .gatewayAuth(url, priority: epPriority)
+                    } catch is CancellationError {
+                        return .cancelled
                     } catch {
+                        let isTLS = TOFUTrustDelegate.isTLSCertificateError(error)
+                        let isPinCancel = (error as? URLError)?.code == .cancelled && endpoint.isHTTPS
                         return .failure(
                             "\(endpoint.kind.displayLabel)(\(endpoint.url.host() ?? endpoint.url.absoluteString)): \(error.localizedDescription)",
-                            priority: epPriority
+                            priority: epPriority,
+                            host: endpoint.url.host()?.lowercased(),
+                            isTLS: isTLS || isPinCancel,
+                            retryable: !(isTLS || isPinCancel)
                         )
                     }
                 }
@@ -234,8 +283,10 @@ public struct EndpointRaceRouter: Sendable {
 
             for await outcome in group {
                 switch outcome {
+                case .cancelled:
+                    continue
                 case .graceExpired:
-                    if bestSuccess != nil {
+                    if !Task.isCancelled, bestSuccess != nil {
                         group.cancelAll()
                         return collected
                     }
@@ -251,7 +302,7 @@ public struct EndpointRaceRouter: Sendable {
                     } else {
                         bestSuccess = resolved
                     }
-                case .failure(_, let priority), .gatewayAuth(_, let priority):
+                case .failure(_, let priority, _, _, _), .gatewayAuth(_, let priority):
                     removeInFlight(priority: priority)
                     collected.append(outcome)
                 }
@@ -277,14 +328,20 @@ public struct EndpointRaceRouter: Sendable {
                             break
                         }
                         group.addTask {
-                            try? await Task.sleep(for: .seconds(grace))
-                            return .graceExpired
+                            do {
+                                try await Task.sleep(for: .seconds(grace))
+                                return Task.isCancelled ? .cancelled : .graceExpired
+                            } catch {
+                                return .cancelled
+                            }
                         }
                     }
                 }
             }
             return collected
         }
+
+        try Task.checkCancellation()
 
         let successes = outcomes.compactMap { outcome -> ResolvedEndpoint? in
             if case .success(let resolved, _) = outcome { return resolved }
@@ -300,16 +357,28 @@ public struct EndpointRaceRouter: Sendable {
             return best
         }
 
-        for outcome in outcomes {
-            if case .gatewayAuth(let url, _) = outcome {
-                throw EndpointProbeError.gatewayLoginRequired(url)
-            }
-        }
-
-        let failures = outcomes.compactMap { outcome -> String? in
-            if case .failure(let message, _) = outcome { return message }
+        let gatewayAuths = outcomes.compactMap { outcome -> (URL, Int)? in
+            if case .gatewayAuth(let url, let priority) = outcome { return (url, priority) }
             return nil
         }
-        throw EndpointProbeError.allEndpointsFailed(failures)
+        if let preferredGateway = gatewayAuths.sorted(by: { $0.1 < $1.1 }).first {
+            throw EndpointProbeError.gatewayLoginRequired(preferredGateway.0)
+        }
+
+        var failures: [String] = []
+        var tlsHosts = Set<String>()
+        var hasRetryableNonTLS = false
+        for outcome in outcomes {
+            if case .failure(let message, _, let host, let isTLS, let retryable) = outcome {
+                failures.append(message)
+                if isTLS, let host { tlsHosts.insert(host) }
+                if retryable { hasRetryableNonTLS = true }
+            }
+        }
+        throw EndpointRaceFailure(
+            probeError: .allEndpointsFailed(failures),
+            tlsFailedHosts: tlsHosts,
+            hasRetryableNonTLSFailure: hasRetryableNonTLS
+        )
     }
 }

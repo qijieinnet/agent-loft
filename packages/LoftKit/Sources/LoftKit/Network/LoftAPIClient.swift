@@ -73,13 +73,58 @@ public enum LoftURLBuilder {
     }
 }
 
+/// Blocks cross-origin redirects on authenticated file downloads and personal data exports so
+/// neither Bearer tokens nor custom gateway headers can leak cross-origin and 302 SSO redirects
+/// remain directly observable as `gatewayLoginRequired`.
+final class AuthenticatedNoCrossOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        guard let oldURL = task.originalRequest?.url, let newURL = request.url else { return nil }
+        return ServerEndpoint.originString(for: oldURL) == ServerEndpoint.originString(for: newURL) ? request : nil
+    }
+}
+
+/// Immutable per-endpoint request configuration so URL and gateway headers can never diverge
+/// across actor suspension points (e.g. when a LAN/WAN failover completes mid-refresh).
+public struct LoftEndpointConfig: Sendable, Equatable {
+    public let baseURL: URL
+    public let gatewayHeaders: [String: String]
+    public let authorizedOrigin: String?
+    public let version: UInt64
+
+    public init(
+        baseURL: URL,
+        gatewayHeaders: [String: String] = [:],
+        authorizedOrigin: String? = nil,
+        version: UInt64 = 0
+    ) {
+        self.baseURL = baseURL
+        self.gatewayHeaders = gatewayHeaders
+        self.authorizedOrigin = authorizedOrigin?.lowercased()
+        self.version = version
+    }
+
+    /// Returns `gatewayHeaders` ONLY when `targetURL`'s canonical origin matches the endpoint's
+    /// authorized origin (or `baseURL`'s origin when unset).
+    public func validatedHeaders(for targetURL: URL) -> [String: String] {
+        guard !gatewayHeaders.isEmpty else { return [:] }
+        let targetOrigin = ServerEndpoint.originString(for: targetURL)
+        let allowed = authorizedOrigin ?? ServerEndpoint.originString(for: baseURL)
+        guard targetOrigin == allowed else { return [:] }
+        return gatewayHeaders
+    }
+}
+
 /// Native OS HTTP client (URLSession-backed, respects macOS system proxies, PAC, VPN, and Keychain).
 public actor LoftAPIClient {
     private let profileId: String
-    private var baseURL: URL
+    private var endpoint: LoftEndpointConfig
     let session: URLSession
     private let credentialStore: CredentialStore
-    private var gatewayHeaders: [String: String]
     private var refreshTask: Task<DeviceCredentials, Error>?
 
     public init(
@@ -87,29 +132,60 @@ public actor LoftAPIClient {
         baseURL: URL,
         credentialStore: CredentialStore,
         gatewayHeaders: [String: String] = [:],
+        authorizedOrigin: String? = nil,
         session: URLSession = .shared
     ) {
         self.profileId = profileId
-        self.baseURL = baseURL
+        self.endpoint = LoftEndpointConfig(
+            baseURL: baseURL,
+            gatewayHeaders: gatewayHeaders,
+            authorizedOrigin: authorizedOrigin ?? (gatewayHeaders.isEmpty ? nil : ServerEndpoint.originString(for: baseURL)),
+            version: 1
+        )
         self.credentialStore = credentialStore
-        self.gatewayHeaders = gatewayHeaders
         self.session = session
     }
 
+    /// Atomically updates baseURL and gateway headers together so concurrent requests never
+    /// observe a half-updated URL/header pair.
+    public func updateEndpoint(baseURL: URL, gatewayHeaders: [String: String], authorizedOrigin: String? = nil) {
+        let nextVersion = endpoint.version &+ 1
+        let origin = authorizedOrigin ?? (gatewayHeaders.isEmpty ? nil : ServerEndpoint.originString(for: baseURL))
+        self.endpoint = LoftEndpointConfig(
+            baseURL: baseURL,
+            gatewayHeaders: gatewayHeaders,
+            authorizedOrigin: origin,
+            version: nextVersion
+        )
+    }
+
     public func updateBaseURL(_ url: URL) {
-        self.baseURL = url
+        let sameOrigin = ServerEndpoint.originString(for: url) == ServerEndpoint.originString(for: endpoint.baseURL)
+        updateEndpoint(
+            baseURL: url,
+            gatewayHeaders: sameOrigin ? endpoint.gatewayHeaders : [:],
+            authorizedOrigin: sameOrigin ? endpoint.authorizedOrigin : nil
+        )
     }
 
     public func updateGatewayHeaders(_ headers: [String: String]) {
-        self.gatewayHeaders = headers
+        updateEndpoint(
+            baseURL: endpoint.baseURL,
+            gatewayHeaders: headers,
+            authorizedOrigin: headers.isEmpty ? nil : ServerEndpoint.originString(for: endpoint.baseURL)
+        )
+    }
+
+    public func currentEndpoint() -> LoftEndpointConfig {
+        endpoint
     }
 
     public func currentBaseURL() -> URL {
-        baseURL
+        endpoint.baseURL
     }
 
     public func currentGatewayHeaders() -> [String: String] {
-        gatewayHeaders
+        endpoint.validatedHeaders(for: endpoint.baseURL)
     }
 
     public func clearStoredCredentials() {
@@ -616,29 +692,30 @@ public actor LoftAPIClient {
 
     func downloadData(segments: [String], query: [URLQueryItem],
                       cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad) async throws -> Data {
-        guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
-            throw LoftAPIError.invalidResponse
-        }
-        func fetch(token: String) async throws -> (Data, HTTPURLResponse) {
+        func fetch(token: String) async throws -> (Data, HTTPURLResponse, LoftEndpointConfig) {
+            let ep = self.endpoint
+            guard let url = LoftURLBuilder.buildURL(baseURL: ep.baseURL, segments: segments, query: query) else {
+                throw LoftAPIError.invalidResponse
+            }
             var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: 30)
             request.httpMethod = "GET"
-            for (k, v) in gatewayHeaders { request.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in ep.validatedHeaders(for: url) { request.setValue(v, forHTTPHeaderField: k) }
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: AuthenticatedNoCrossOriginRedirectDelegate())
             guard let http = response as? HTTPURLResponse else {
                 throw LoftAPIError.invalidResponse
             }
-            return (data, http)
+            return (data, http, ep)
         }
 
         let token = try await validAccessToken()
-        var (data, http) = try await fetch(token: token)
+        var (data, http, ep) = try await fetch(token: token)
         if http.statusCode == 401 {
             let refreshed = try await refreshCredentials(failedAccessToken: token)
-            (data, http) = try await fetch(token: refreshed.accessToken)
+            (data, http, ep) = try await fetch(token: refreshed.accessToken)
         }
-        if Self.isGatewayRedirectResponse(http, baseURL: baseURL) {
-            throw LoftAPIError.gatewayLoginRequired(baseURL)
+        if Self.isGatewayRedirectResponse(http, baseURL: ep.baseURL) {
+            throw LoftAPIError.gatewayLoginRequired(ep.baseURL)
         }
         if let ct = http.value(forHTTPHeaderField: "Content-Type"),
            ct.lowercased().contains("text/html"),
@@ -647,6 +724,10 @@ public actor LoftAPIClient {
         }
         if http.statusCode == 401 {
             throw LoftAPIError.unauthorized
+        }
+        if let finalURL = http.url,
+           ServerEndpoint.originString(for: finalURL) != ServerEndpoint.originString(for: ep.baseURL) {
+            throw LoftAPIError.gatewayLoginRequired(ep.baseURL)
         }
         guard (200..<300).contains(http.statusCode) else {
             throw LoftAPIError.serverError(statusCode: http.statusCode, message: "附件加载失败")
@@ -1104,16 +1185,16 @@ public actor LoftAPIClient {
                         convKey: convKey,
                         channelId: channelId
                     ))
-                    guard let url = LoftURLBuilder.buildURL(baseURL: self.baseURL, segments: ["api", "quick-ask"], query: []) else {
-                        throw LoftAPIError.invalidResponse
-                    }
-
-                    func openStream(token: String) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+                    func openStream(token: String) async throws -> (URLSession.AsyncBytes, HTTPURLResponse, LoftEndpointConfig) {
+                        let ep = self.currentEndpoint()
+                        guard let url = LoftURLBuilder.buildURL(baseURL: ep.baseURL, segments: ["api", "quick-ask"], query: []) else {
+                            throw LoftAPIError.invalidResponse
+                        }
                         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 130)
                         request.httpMethod = "POST"
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-                        for (k, v) in self.gatewayHeaders {
+                        for (k, v) in ep.validatedHeaders(for: url) {
                             request.setValue(v, forHTTPHeaderField: k)
                         }
                         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1122,17 +1203,17 @@ public actor LoftAPIClient {
                         guard let http = response as? HTTPURLResponse else {
                             throw LoftAPIError.invalidResponse
                         }
-                        return (bytes, http)
+                        return (bytes, http, ep)
                     }
 
                     let token = try await self.validAccessToken()
-                    var (bytes, http) = try await openStream(token: token)
+                    var (bytes, http, ep) = try await openStream(token: token)
                     if http.statusCode == 401 {
                         let refreshed = try await self.refreshCredentials(failedAccessToken: token)
-                        (bytes, http) = try await openStream(token: refreshed.accessToken)
+                        (bytes, http, ep) = try await openStream(token: refreshed.accessToken)
                     }
-                    if Self.isGatewayRedirectResponse(http, baseURL: self.baseURL) {
-                        throw LoftAPIError.gatewayLoginRequired(self.baseURL)
+                    if Self.isGatewayRedirectResponse(http, baseURL: ep.baseURL) {
+                        throw LoftAPIError.gatewayLoginRequired(ep.baseURL)
                     }
                     if http.statusCode == 401 {
                         throw LoftAPIError.unauthorized
@@ -1534,7 +1615,8 @@ public actor LoftAPIClient {
         contentType: String?,
         bearerToken: String?
     ) async throws -> Response {
-        guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
+        let ep = self.endpoint
+        guard let url = LoftURLBuilder.buildURL(baseURL: ep.baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
         }
 
@@ -1549,7 +1631,7 @@ public actor LoftAPIClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        for (k, v) in gatewayHeaders {
+        for (k, v) in ep.validatedHeaders(for: url) {
             request.setValue(v, forHTTPHeaderField: k)
         }
         if let bearerToken {
@@ -1566,8 +1648,8 @@ public actor LoftAPIClient {
         guard let http = response as? HTTPURLResponse else {
             throw LoftAPIError.invalidResponse
         }
-        if Self.isGatewayRedirectResponse(http, baseURL: baseURL) {
-            throw LoftAPIError.gatewayLoginRequired(baseURL)
+        if Self.isGatewayRedirectResponse(http, baseURL: ep.baseURL) {
+            throw LoftAPIError.gatewayLoginRequired(ep.baseURL)
         }
         if let ct = http.value(forHTTPHeaderField: "Content-Type"),
            ct.lowercased().contains("text/html"),
