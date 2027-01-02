@@ -195,7 +195,14 @@ func settingsWindowControls() async throws {
             #expect(fleet.selectedServerFilterId == "mac")
         }
         #expect(panel.styleMask.contains(.resizable))
-        for size in [NSSize(width: 1150, height: 790), NSSize(width: 830, height: 600)] {
+        // AppKit clamps a visible panel to the screen, including the title bar and Dock.
+        let screen = try #require(panel.screen ?? NSScreen.main)
+        let available = panel.contentRect(forFrameRect: screen.visibleFrame).size
+        let large = NSSize(width: min(1150, floor(available.width) - 16),
+                           height: min(790, floor(available.height) - 16))
+        let small = NSSize(width: 830, height: 600)
+        try #require(large.width > small.width && large.height > small.height)
+        for size in [small, large, small] {
             panel.setContentSize(size)
             content.layoutSubtreeIfNeeded()
             #expect(content.bounds.size == size)

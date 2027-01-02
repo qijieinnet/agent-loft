@@ -51,10 +51,14 @@ struct TranscriptRows<Row: Identifiable, Content: View>: View {
     @ViewBuilder let content: (Row) -> Content
 
     var body: some View {
-        if liveStart > 0 {
+        // In short conversations a single tall reply can dominate the lazy stack's
+        // height estimate and shift ruler destinations as new rows are appended.
+        if liveStart > 20 {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(rows[..<liveStart], content: content)
             }
+        } else if liveStart > 0 {
+            ForEach(rows[..<liveStart], content: content)
         }
         ForEach(rows[liveStart...], content: content)
     }
@@ -64,10 +68,11 @@ private extension View {
     // The first scrollTo can run before AppKit has resolved the lazy history's extent.
     // Approval cards can grow over multiple layout passes. Anchor those size changes
     // only while following the tail. Keep short chats top-aligned.
-    @ViewBuilder func transcriptAnchors(pinned: Bool, following: Bool) -> some View {
+    @ViewBuilder func transcriptAnchors(pinned: Bool, mode: ChatTimelinePosition.Mode, hasActions: Bool) -> some View {
         if #available(macOS 15.0, *) {
+            let resize: UnitPoint? = mode == .reading ? .top : (hasActions && mode == .tail ? .bottom : nil)
             defaultScrollAnchor(pinned ? nil : .bottom, for: .initialOffset)
-                .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
+                .defaultScrollAnchor(resize, for: .sizeChanges)
         } else {
             self
         }
@@ -131,7 +136,7 @@ struct ChatTimeline<Content: View, Interactions: View>: View {
                         if ruler.visible { activity.mark() }
                     }
                 }
-                .transcriptAnchors(pinned: target != nil, following: !interactionIDs.isEmpty && position.mode == .tail)
+                .transcriptAnchors(pinned: target != nil, mode: position.mode, hasActions: !interactionIDs.isEmpty)
                 .coordinateSpace(name: coordinateSpace)
                 .overlayPreferenceValue(ChatRowBounds.self) { anchors in
                     if ruler.visible {
