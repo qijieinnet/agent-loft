@@ -199,6 +199,21 @@ public struct DesktopScreenDTO: Codable, Sendable, Hashable, Identifiable {
     public let name: String
     public let width: Int?
     public let height: Int?
+
+    public init(index: Int? = nil, name: String, width: Int? = nil, height: Int? = nil) {
+        self.index = index
+        self.name = name
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct RemoteTerminalStatusDTO: Codable, Sendable {
+    public let enabled: Bool?
+    public let allowed: Bool?
+    public let available: Bool?
+    public let reason: String?
+    public let keepAliveMin: Int?
 }
 
 public struct RemoteDesktopStatusDTO: Codable, Sendable {
@@ -212,10 +227,12 @@ public struct RemoteDesktopStatusDTO: Codable, Sendable {
 
 public struct RemoteStatusResponse: Codable, Sendable {
     public let allowed: Bool
+    public let terminal: RemoteTerminalStatusDTO?
     public let desktop: RemoteDesktopStatusDTO?
 }
 
 public struct DesktopSessionResponse: Codable, Sendable {
+    public let password: String?
     public let source: String?
     public let accessibility: Bool?
     public let screens: [DesktopScreenDTO]?
@@ -223,6 +240,37 @@ public struct DesktopSessionResponse: Codable, Sendable {
 
 public struct DesktopScreensResponse: Codable, Sendable {
     public let screens: [DesktopScreenDTO]
+}
+
+public struct DesktopStatsSnapshotDTO: Codable, Sendable, Equatable {
+    public let engine: String
+    public let codec: String
+    public let quality: String
+    public let width: Int
+    public let height: Int
+    public let srcWidth: Int
+    public let srcHeight: Int
+    public let fps: Double
+    public let kbps: Double
+    public let rttMs: Int?
+    public let captureMs: Double?
+    public let encodeMs: Double?
+    public let droppedFrames: Int
+    public let continuous: Bool
+    public let accessibility: Bool?
+    public let updatedAt: Int64
+}
+
+public struct DesktopStatsResponse: Codable, Sendable {
+    public let stats: DesktopStatsSnapshotDTO?
+}
+
+public struct DesktopPermissionsResponse: Codable, Sendable {
+    public let supported: Bool
+    public let screenRecording: Bool
+    public let accessibility: Bool
+    public let reason: String?
+    public let screens: [DesktopScreenDTO]?
 }
 
 // MARK: - Offline Full-Text Search
@@ -434,6 +482,12 @@ public struct LibraryConvRefDTO: Codable, Sendable, Hashable {
     public let key: String
     public let title: String
     public let hidden: Bool?
+
+    public init(key: String, title: String, hidden: Bool? = nil) {
+        self.key = key
+        self.title = title
+        self.hidden = hidden
+    }
 }
 
 public struct LibraryFileDTO: Codable, Sendable, Hashable, Identifiable {
@@ -445,21 +499,64 @@ public struct LibraryFileDTO: Codable, Sendable, Hashable, Identifiable {
     public let createdAt: Int64
     public let url: String
     public let conv: LibraryConvRefDTO?
+
+    public init(
+        id: String,
+        name: String,
+        kind: String,
+        size: Int64,
+        source: String? = nil,
+        createdAt: Int64,
+        url: String,
+        conv: LibraryConvRefDTO? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.source = source
+        self.createdAt = createdAt
+        self.url = url
+        self.conv = conv
+    }
 }
 
-public struct LibrarySummaryDTO: Codable, Sendable {
+public struct LibrarySummaryDTO: Codable, Sendable, Hashable {
     public let count: Int?
+    public let size: Int64?
     public let bytes: Int64?
+
+    public init(count: Int? = nil, size: Int64? = nil, bytes: Int64? = nil) {
+        self.count = count
+        self.size = size
+        self.bytes = bytes
+    }
+
+    /// Server returns `{ count, size }`; falls back to `bytes` for backward compatibility.
+    public var totalBytes: Int64 { size ?? bytes ?? 0 }
+    public var totalCount: Int { count ?? 0 }
 }
 
 public struct LibraryListResponse: Codable, Sendable {
     public let files: [LibraryFileDTO]
     public let more: Bool?
     public let summary: LibrarySummaryDTO?
+
+    public init(files: [LibraryFileDTO], more: Bool? = nil, summary: LibrarySummaryDTO? = nil) {
+        self.files = files
+        self.more = more
+        self.summary = summary
+    }
 }
 
 public struct LibraryDeleteResponse: Codable, Sendable {
     public let deleted: Int
+    public let summary: LibrarySummaryDTO?
+
+    public init(deleted: Int, summary: LibrarySummaryDTO? = nil) {
+        self.deleted = deleted
+        self.summary = summary
+    }
 }
 
 public struct AttachFromLibraryResponse: Codable, Sendable {

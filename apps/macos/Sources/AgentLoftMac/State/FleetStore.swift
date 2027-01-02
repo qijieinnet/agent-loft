@@ -2245,7 +2245,7 @@ final class FleetStore {
         }
     }
 
-    func refreshQuota(for profileId: String) async {
+    func refreshQuota(for profileId: String, force: Bool = false) async {
         guard let api = apiClients[profileId], quotaPolicyByServer[profileId]?.enabled != false,
               let generation = connectionGenerations[profileId], quotaInFlight[profileId] != generation else { return }
         let user = currentUserByServer[profileId]?.id
@@ -2261,7 +2261,7 @@ final class FleetStore {
                 user == currentUserByServer[profileId]?.id && quotaPolicyByServer[profileId]?.enabled != false
         }
         do {
-            let response = try await api.fetchQuotas()
+            let response = try await api.fetchQuotas(force: force)
             guard current() else { return }
             quotaErrors[profileId] = nil
             if response.disabled == true {
@@ -2273,9 +2273,9 @@ final class FleetStore {
         } catch { if current() && !Task.isCancelled { quotaErrors[profileId] = error.localizedDescription } }
     }
 
-    func refreshAllQuotas() async {
+    func refreshAllQuotas(force: Bool = false) async {
         for profile in profiles where statuses[profile.id]?.isConnected == true {
-            await refreshQuota(for: profile.id)
+            await refreshQuota(for: profile.id, force: force)
         }
     }
 
@@ -2373,19 +2373,19 @@ final class FleetStore {
         return (try? await api.listMemoSources()) ?? []
     }
 
-    func listMemoTree(serverProfileId: String, sourceId: String, path: String) async -> MemoTreeResponse? {
+    func listMemoTree(serverProfileId: String, sourceId: String, path: String, owner: String? = nil) async -> MemoTreeResponse? {
         guard let api = apiClients[serverProfileId] else { return nil }
-        return try? await api.listMemoTree(sourceId: sourceId, path: path)
+        return try? await api.listMemoTree(sourceId: sourceId, path: path, owner: owner)
     }
 
-    func readMemoFile(serverProfileId: String, sourceId: String, path: String) async -> MemoFileResponse? {
+    func readMemoFile(serverProfileId: String, sourceId: String, path: String, owner: String? = nil) async -> MemoFileResponse? {
         guard let api = apiClients[serverProfileId] else { return nil }
-        return try? await api.readMemoFile(sourceId: sourceId, path: path)
+        return try? await api.readMemoFile(sourceId: sourceId, path: path, owner: owner)
     }
 
-    func saveMemoFile(serverProfileId: String, sourceId: String, path: String, text: String, version: String?) async throws -> MemoSaveResponse {
+    func saveMemoFile(serverProfileId: String, sourceId: String, path: String, text: String, version: String?, owner: String? = nil) async throws -> MemoSaveResponse {
         guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
-        return try await api.saveMemoFile(sourceId: sourceId, path: path, text: text, version: version)
+        return try await api.saveMemoFile(sourceId: sourceId, path: path, text: text, version: version, owner: owner)
     }
 
     func syncDirectoryFromServer(profileId: String) async throws -> Int {
@@ -3489,6 +3489,26 @@ final class FleetStore {
             existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size))
         }
         stagedUploadsByConv[conv.id] = existing
+    }
+
+    func openNewConversationWithLibraryFiles(serverProfileId: String, fileIds: [String]) async throws {
+        guard let api = apiClients[serverProfileId] else { throw LoftAPIError.missingCredentials }
+        let defaultAgent = activeConversation?.serverProfileId == serverProfileId
+            ? activeConversation?.agent
+            : nil
+        let agent = defaultAgent
+            ?? agentsByServer[serverProfileId]?.first(where: { $0.enabled && ($0.allowed ?? true) })?.id
+            ?? agentsByServer[serverProfileId]?.first?.id
+            ?? "claude"
+        let dto = try await api.createConversation(agent: agent, cwd: nil, worktree: false)
+        let uploads = try await api.attachLibraryFiles(convKey: dto.key, ids: fileIds)
+        await openSession(dto, server: serverProfileId)
+        let convId = "\(serverProfileId)::\(dto.key)"
+        var existing = stagedUploadsByConv[convId] ?? []
+        for u in uploads {
+            existing.append(StagedUpload(id: u.id, name: u.name, kind: u.kind, size: u.size))
+        }
+        stagedUploadsByConv[convId] = existing
     }
 
     func downloadAuthorizedFile(serverProfileId: String, path: String) async throws -> Data {

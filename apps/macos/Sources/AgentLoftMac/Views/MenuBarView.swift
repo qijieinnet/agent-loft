@@ -139,7 +139,7 @@ struct MenuBarView: View {
             for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
                 group.addTask { await fleet.refreshMetrics(for: profile.id) }
                 if force || fleet.quotasByServer[profile.id] == nil {
-                    group.addTask { await fleet.refreshQuota(for: profile.id) }
+                    group.addTask { await fleet.refreshQuota(for: profile.id, force: force) }
                 }
             }
         }

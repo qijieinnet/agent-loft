@@ -4,7 +4,7 @@ public enum TerminalStreamEvent: Sendable {
     case snapshot(text: String, reset: Bool, total: Int)
     case output(String)
     case exited(code: Int?, reason: String?)
-    case disconnected(String)
+    case disconnected(reason: String, closeCode: Int?)
 }
 
 /// Native `/ws/term` client over URLSessionWebSocketTask + Bearer authentication.
@@ -62,7 +62,10 @@ public actor LoftTerminalClient {
                         await self.handleFrame(data)
                     }
                 } catch {
-                    await self?.handleDisconnect(for: task, reason: error.localizedDescription)
+                    let code = task.closeCode.rawValue
+                    let closeReason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                    let msg = (closeReason?.isEmpty == false ? closeReason! : error.localizedDescription)
+                    await self?.handleDisconnect(for: task, reason: msg, closeCode: code == 0 ? nil : code)
                     return
                 }
             }
@@ -82,7 +85,9 @@ public actor LoftTerminalClient {
     }
 
     public func resize(cols: Int, rows: Int) async {
-        await sendRaw(["t": "r", "c": cols, "r": rows])
+        let c = max(20, min(500, cols))
+        let r = max(5, min(200, rows))
+        await sendRaw(["t": "r", "c": c, "r": r])
     }
 
     public func disconnect() {
@@ -100,10 +105,10 @@ public actor LoftTerminalClient {
         socketTask = nil
     }
 
-    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String) {
+    private func handleDisconnect(for task: URLSessionWebSocketTask, reason: String, closeCode: Int?) {
         guard socketTask === task else { return }
         tearDownSocketOnly()
-        continuation?.yield(.disconnected(reason))
+        continuation?.yield(.disconnected(reason: reason, closeCode: closeCode))
         continuation?.finish()
         continuation = nil
     }
@@ -126,7 +131,7 @@ public actor LoftTerminalClient {
         case "a":
             let reset = obj["reset"] as? Bool ?? false
             let text = obj["d"] as? String ?? ""
-            let total = (obj["total"] as? NSNumber)?.intValue ?? text.count
+            let total = (obj["total"] as? NSNumber)?.intValue ?? text.utf8.count
             continuation?.yield(.snapshot(text: text, reset: reset, total: total))
         case "o":
             if let text = obj["d"] as? String {

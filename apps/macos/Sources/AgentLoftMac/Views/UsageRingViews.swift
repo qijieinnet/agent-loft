@@ -75,7 +75,7 @@ struct SidebarUsageStrip: View {
                 if ring.isMetric {
                     await fleet.refreshMetrics(for: profile.id)
                 } else {
-                    await fleet.refreshQuota(for: profile.id)
+                    await fleet.refreshQuota(for: profile.id, force: true)
                 }
             }
         } label: {
@@ -177,7 +177,7 @@ struct SidebarUsageStrip: View {
                 Button {
                     Task {
                         if kind == .quota {
-                            await fleet.refreshQuota(for: profile.id)
+                            await fleet.refreshQuota(for: profile.id, force: true)
                         } else {
                             await fleet.refreshMetrics(for: profile.id)
                         }

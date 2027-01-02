@@ -553,8 +553,9 @@ public actor LoftAPIClient {
         )
     }
 
-    public func fetchQuotas() async throws -> QuotaResponse {
-        try await sendJSON(segments: ["api", "quota"], method: "GET", authenticated: true)
+    public func fetchQuotas(force: Bool = false) async throws -> QuotaResponse {
+        let query = force ? [URLQueryItem(name: "refresh", value: "1")] : []
+        return try await sendJSON(segments: ["api", "quota"], query: query, method: "GET", authenticated: true)
     }
 
     public func downloadFileData(path filePath: String) async throws -> Data {
@@ -570,8 +571,8 @@ public actor LoftAPIClient {
         try await downloadData(segments: ["api", "experts", id, "avatar"], query: [URLQueryItem(name: "v", value: version)])
     }
 
-    private func downloadData(segments: [String], query: [URLQueryItem],
-                              cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad) async throws -> Data {
+    func downloadData(segments: [String], query: [URLQueryItem],
+                      cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad) async throws -> Data {
         let token = try await validAccessToken()
         guard let url = LoftURLBuilder.buildURL(baseURL: baseURL, segments: segments, query: query) else {
             throw LoftAPIError.invalidResponse
@@ -784,6 +785,18 @@ public actor LoftAPIClient {
         try await sendJSON(segments: ["api", "desktop", "screens"], method: "GET", authenticated: true)
     }
 
+    public func fetchDesktopStats() async throws -> DesktopStatsResponse {
+        try await sendJSON(segments: ["api", "desktop", "stats"], method: "GET", authenticated: true)
+    }
+
+    public func fetchDesktopPermissions() async throws -> DesktopPermissionsResponse {
+        try await sendJSON(segments: ["api", "desktop", "permissions"], method: "GET", authenticated: true)
+    }
+
+    public func requestDesktopPermissions() async throws -> DesktopPermissionsResponse {
+        try await sendJSON(segments: ["api", "desktop", "permissions"], method: "POST", body: [String: String](), authenticated: true)
+    }
+
     public func fetchGitStatus(convKey: String) async throws -> GitStatusResponse {
         try await sendJSON(segments: ["api", "conversations", convKey, "git-status"], method: "GET", authenticated: true)
     }
@@ -858,9 +871,7 @@ public actor LoftAPIClient {
         )
     }
 
-    public func listMemoSources() async throws -> [MemoSourceItem] {
-        try await sendJSON(segments: ["api", "memos", "sources"], method: "GET", authenticated: true)
-    }
+    // Memo APIs live in LoftAPIClient+Memos.swift.
 
     // MARK: - Bots & Group Channels Creation
 
@@ -927,56 +938,30 @@ public actor LoftAPIClient {
         return res.channel
     }
 
-    private func memoQuery(_ source: String, _ path: String, _ owner: String?) -> [URLQueryItem] {
-        var query = [URLQueryItem(name: "source", value: source), URLQueryItem(name: "path", value: path)]
-        if let owner { query.append(URLQueryItem(name: "owner", value: owner)) }
-        return query
-    }
-
-    public func listMemoTree(sourceId: String, path subPath: String = "", owner: String? = nil) async throws -> MemoTreeResponse {
-        try await sendJSON(segments: ["api", "memos", "tree"], query: memoQuery(sourceId, subPath, owner), method: "GET", authenticated: true)
-    }
-
-    public func readMemoFile(sourceId: String, path filePath: String, owner: String? = nil) async throws -> MemoFileResponse {
-        try await sendJSON(
-            segments: ["api", "memos", "file"],
-            query: memoQuery(sourceId, filePath, owner),
-            method: "GET",
-            authenticated: true
-        )
-    }
-
-    public func saveMemoFile(sourceId: String, path filePath: String, text: String, version: String?, owner: String? = nil) async throws -> MemoSaveResponse {
-        struct Payload: Encodable {
-            let text: String
-            let version: String?
-            func encode(to encoder: Encoder) throws {
-                var c = encoder.container(keyedBy: CodingKeys.self)
-                try c.encode(text, forKey: .text)
-                if let version {
-                    try c.encode(version, forKey: .version)
-                } else {
-                    try c.encodeNil(forKey: .version)
-                }
-            }
-            enum CodingKeys: String, CodingKey { case text, version }
-        }
-        return try await sendJSON(
-            segments: ["api", "memos", "file"],
-            query: memoQuery(sourceId, filePath, owner),
-            method: "PUT",
-            body: Payload(text: text, version: version),
-            authenticated: true
-        )
-    }
-
     public func listTasks() async throws -> TasksListResponse {
         try await sendJSON(segments: ["api", "tasks"], method: "GET", authenticated: true)
+    }
+
+    public func createTask(payload: [String: SettingValue]) async throws -> ScheduledTaskItem {
+        try await sendJSON(segments: ["api", "tasks"], method: "POST", body: payload, authenticated: true)
+    }
+
+    public func updateTask(id: String, payload: [String: SettingValue]) async throws -> ScheduledTaskItem {
+        try await sendJSON(segments: ["api", "tasks", id], method: "PATCH", body: payload, authenticated: true)
+    }
+
+    public func runTaskNowItem(id: String) async throws -> ScheduledTaskItem {
+        try await sendJSON(segments: ["api", "tasks", id, "run"], method: "POST", authenticated: true)
     }
 
     public func runTaskNow(id: String) async throws {
         struct EmptyResponse: Decodable {}
         let _: EmptyResponse = try await sendJSON(segments: ["api", "tasks", id, "run"], method: "POST", authenticated: true)
+    }
+
+    public func setTaskEnabledItem(id: String, enabled: Bool) async throws -> ScheduledTaskItem {
+        struct Payload: Encodable { let enabled: Bool }
+        return try await sendJSON(segments: ["api", "tasks", id], method: "PATCH", body: Payload(enabled: enabled), authenticated: true)
     }
 
     public func setTaskEnabled(id: String, enabled: Bool) async throws {
@@ -988,6 +973,13 @@ public actor LoftAPIClient {
     public func deleteTask(id: String) async throws {
         struct EmptyResponse: Decodable {}
         let _: EmptyResponse = try await sendJSON(segments: ["api", "tasks", id], method: "DELETE", authenticated: true)
+    }
+
+    public func updateTaskTimeZone(_ tz: String) async throws -> String {
+        struct Payload: Encodable { let tz: String }
+        struct Response: Decodable { let tz: String }
+        let res: Response = try await sendJSON(segments: ["api", "tasks", "timezone"], method: "PUT", body: Payload(tz: tz), authenticated: true)
+        return res.tz
     }
 
     public func fetchMemoryOverview() async throws -> MemoryOverviewResponse {
@@ -1409,7 +1401,7 @@ public actor LoftAPIClient {
         return try await task.value
     }
 
-    private func sendBinaryJSON<Response: Decodable>(
+    func sendBinaryJSON<Response: Decodable>(
         segments: [String],
         query: [URLQueryItem],
         bodyData: Data,

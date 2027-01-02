@@ -39,9 +39,26 @@ public struct TaskScheduleDTO: Codable, Sendable, Hashable {
     public var days: [Int]?
     public var day, every, minute: Int?
 
-    public init(kind: String, time: String? = nil) {
+    public init(
+        kind: String,
+        at: Int64? = nil,
+        time: String? = nil,
+        times: [String]? = nil,
+        days: [Int]? = nil,
+        day: Int? = nil,
+        every: Int? = nil,
+        minute: Int? = nil,
+        expr: String? = nil
+    ) {
         self.kind = kind
+        self.at = at
         self.time = time
+        self.times = times
+        self.days = days
+        self.day = day
+        self.every = every
+        self.minute = minute
+        self.expr = expr
     }
 }
 

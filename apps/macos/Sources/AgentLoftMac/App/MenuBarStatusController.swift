@@ -374,7 +374,7 @@ final class MenuBarStatusController: NSObject {
         guard let fleet else { return }
         Task {
             for profile in fleet.profiles where fleet.statuses[profile.id]?.isConnected == true {
-                await fleet.refreshQuota(for: profile.id)
+                await fleet.refreshQuota(for: profile.id, force: true)
                 await fleet.refreshMetrics(for: profile.id)
             }
         }

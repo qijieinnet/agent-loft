@@ -2,26 +2,35 @@ import Foundation
 
 public enum DesktopStreamEvent: Sendable {
     case ready(width: Int, height: Int, name: String)
+    case h264Frame(x: Int, y: Int, width: Int, height: Int, nalData: Data, resetAll: Bool)
     case jpegRect(x: Int, y: Int, width: Int, height: Int, jpegData: Data)
+    case fillRect(x: Int, y: Int, width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8)
     case rawRect(x: Int, y: Int, width: Int, height: Int, rgbaData: Data)
+    case frameComplete
     case resized(width: Int, height: Int)
+    case clipboard(String)
     case disconnected(String)
 }
 
-/// Pure Swift RFB 3.8 + Tight-JPEG WebSocket client for `/ws/desktop` (zero WebView / zero noVNC JS).
-/// Connects to Agent Loft's transcoded VNC WebSocket (`/ws/desktop?mode=vnc&q=...&screen=...`),
-/// handles RFB 3.8 NoAuth handshake, decodes Tight-JPEG & Raw rects natively, and sends Pointer/Key events.
+/// Pure Swift RFB 3.8 WebSocket client for `/ws/desktop` (zero WebView / zero noVNC JS).
+/// Supports:
+/// - macOS Native High-Speed mode (VideoToolbox H.264 encoding 50 + Metal JPEG)
+/// - Transcoded / Raw VNC mode (Tight JPEG 7, Tight Fill, Raw 0)
+/// - ContinuousUpdates (-313) for zero-RTT streaming & Fence (-312) for server RTT stats
+/// - Bidirectional clipboard (ServerCutText 3 & ClientCutText 6)
 public actor LoftDesktopClient {
     private let apiClient: LoftAPIClient
     private let session: URLSession
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var rfbTask: Task<Void, Never>?
     private var continuation: AsyncStream<DesktopStreamEvent>.Continuation?
     private var buffer = Data()
     private var bufferCursor = 0
     private var waiters: [CheckedContinuation<Void, Error>] = []
     private var fbWidth: Int = 0
     private var fbHeight: Int = 0
+    private var continuousEnabled = false
     private var closed = false
 
     public init(apiClient: LoftAPIClient, session: URLSession = .shared) {
@@ -36,9 +45,15 @@ public actor LoftDesktopClient {
         }
     }
 
-    public func connect(quality: String = "standard", screen: Int = 0) async throws {
+    public func connect(
+        mode: String? = nil,
+        quality: String = "standard",
+        screen: Int = 0,
+        preferH264: Bool = true
+    ) async throws {
         tearDownSocketOnly()
         closed = false
+        continuousEnabled = false
         buffer.removeAll(keepingCapacity: false)
         bufferCursor = 0
 
@@ -51,11 +66,14 @@ public actor LoftDesktopClient {
         }
         components.scheme = (components.scheme == "https") ? "wss" : "ws"
         components.percentEncodedPath = "/ws/desktop"
-        components.queryItems = [
-            URLQueryItem(name: "mode", value: "vnc"),
+        var items = [
             URLQueryItem(name: "q", value: quality),
-            URLQueryItem(name: "screen", value: String(max(0, screen)))
+            URLQueryItem(name: "screen", value: String(max(0, screen))),
         ]
+        if let mode, !mode.isEmpty {
+            items.insert(URLQueryItem(name: "mode", value: mode), at: 0)
+        }
+        components.queryItems = items
         guard let wsURL = components.url else { throw LoftWSError.notConnected }
 
         var request = URLRequest(url: wsURL, timeoutInterval: 20)
@@ -66,14 +84,12 @@ public actor LoftDesktopClient {
         self.socketTask = task
         task.resume()
 
-        // Start binary reader pump
         receiveTask = Task { [weak self] in
             await self?.pumpSocket(task: task)
         }
 
-        // Start RFB protocol loop in background task
-        Task { [weak self] in
-            await self?.runRFBLoop(task: task)
+        rfbTask = Task { [weak self] in
+            await self?.runRFBLoop(task: task, preferH264: preferH264)
         }
     }
 
@@ -110,6 +126,27 @@ public actor LoftDesktopClient {
         pkt.append(UInt8((keysym >> 8) & 0xff))
         pkt.append(UInt8(keysym & 0xff))
         try? await task.send(.data(pkt))
+    }
+
+    public func sendClientCutText(_ text: String) async {
+        guard let task = socketTask else { return }
+        // RFB ClientCutText is Latin-1; use ISO-8859-1 with UTF-8 fallback when characters fit
+        let payload = text.data(using: .isoLatin1) ?? Data(text.utf8)
+        let len = UInt32(clamping: min(payload.count, 512 * 1024))
+        var pkt = Data(capacity: 8 + Int(len))
+        pkt.append(6) // ClientCutText
+        pkt.append(contentsOf: [0, 0, 0])
+        pkt.append(UInt8((len >> 24) & 0xff))
+        pkt.append(UInt8((len >> 16) & 0xff))
+        pkt.append(UInt8((len >> 8) & 0xff))
+        pkt.append(UInt8(len & 0xff))
+        pkt.append(payload.prefix(Int(len)))
+        try? await task.send(.data(pkt))
+    }
+
+    public func requestFullUpdate() async {
+        guard let task = socketTask, fbWidth > 0, fbHeight > 0 else { return }
+        try? await sendFramebufferUpdateRequest(incremental: false, on: task)
     }
 
     // MARK: - Tight Compact Length Decoder (Testable Utility)
@@ -149,13 +186,14 @@ public actor LoftDesktopClient {
                     break
                 }
             } catch {
-                handleDisconnect(for: task, reason: error.localizedDescription)
+                let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                handleDisconnect(for: task, reason: (reason?.isEmpty == false ? reason! : error.localizedDescription))
                 return
             }
         }
     }
 
-    private func runRFBLoop(task: URLSessionWebSocketTask) async {
+    private func runRFBLoop(task: URLSessionWebSocketTask, preferH264: Bool) async {
         do {
             // 1. Server RFB version (12 bytes: "RFB 003.008\n")
             _ = try await readExact(12)
@@ -171,14 +209,22 @@ public actor LoftDesktopClient {
             }
             let types = try await readExact(Int(countByte))
             guard types.contains(1) else {
-                throw LoftWSError.serverRejected("不支持的远程桌面认证类型")
+                throw LoftWSError.serverRejected("不支持的远程桌面认证类型（请在服务端配置 VNC 凭证或启用原生高速模式）")
             }
-            try await sendBinary(Data([1]), on: task) // Select Security Type 1 (None - server already authenticated)
+            try await sendBinary(Data([1]), on: task) // Security Type 1 (None - already authenticated)
 
             // 3. SecurityResult (4 bytes == 0)
             let secResult = readUInt32(try await readExact(4))
-            guard secResult == 0 else {
-                throw LoftWSError.serverRejected("远程桌面认证失败")
+            if secResult != 0 {
+                var reason = "远程桌面认证失败"
+                if let lenData = try? await readExact(4) {
+                    let errLen = min(Int(readUInt32(lenData)), 4096)
+                    if errLen > 0, let errBytes = try? await readExact(errLen),
+                       let decoded = String(data: errBytes, encoding: .utf8), !decoded.isEmpty {
+                        reason = decoded
+                    }
+                }
+                throw LoftWSError.serverRejected(reason)
             }
 
             // 4. ClientInit (shared = 1)
@@ -194,14 +240,16 @@ public actor LoftDesktopClient {
 
             // 6. SetPixelFormat: 32bpp RGBX (matches macOS CGImage RGBA/RGBX natively)
             var setPF = Data(capacity: 20)
-            setPF.append(contentsOf: [0, 0, 0, 0]) // msg type 0 + 3 padding
-            setPF.append(contentsOf: [32, 24, 0, 1]) // bpp=32, depth=24, bigEndian=0, trueColor=1
-            setPF.append(contentsOf: [0, 255, 0, 255, 0, 255]) // max R, G, B = 255
-            setPF.append(contentsOf: [0, 8, 16, 0, 0, 0]) // shifts R=0, G=8, B=16 + 3 pad
+            setPF.append(contentsOf: [0, 0, 0, 0])
+            setPF.append(contentsOf: [32, 24, 0, 1])
+            setPF.append(contentsOf: [0, 255, 0, 255, 0, 255])
+            setPF.append(contentsOf: [0, 8, 16, 0, 0, 0])
             try await sendBinary(setPF, on: task)
 
-            // 7. SetEncodings: Tight(7), Raw(0), DesktopSize(-223)
-            let encodings: [Int32] = [7, 0, -223]
+            // 7. SetEncodings: H.264(50)?, Tight(7), Raw(0), DesktopSize(-223), Fence(-312), ContinuousUpdates(-313)
+            var encodings: [Int32] = []
+            if preferH264 { encodings.append(50) }
+            encodings.append(contentsOf: [7, 0, -223, -312, -313])
             var setEnc = Data(capacity: 4 + encodings.count * 4)
             setEnc.append(contentsOf: [2, 0, 0, UInt8(encodings.count)])
             for enc in encodings {
@@ -225,6 +273,7 @@ public actor LoftDesktopClient {
                 case 0: // FramebufferUpdate
                     let head = try await readExact(3) // 1 pad + 2 numRects
                     let rectCount = Int(readUInt16(head, at: 1))
+                    var drewVisual = false
                     for _ in 0..<rectCount {
                         let rHead = try await readExact(12)
                         let rx = Int(readUInt16(rHead, at: 0))
@@ -237,9 +286,20 @@ public actor LoftDesktopClient {
                             fbWidth = rw
                             fbHeight = rh
                             continuation?.yield(.resized(width: rw, height: rh))
+                            if continuousEnabled {
+                                try await sendEnableContinuousUpdates(enable: true, on: task)
+                            }
+                        case 50: // H.264 (OpenH264 / VideoToolbox RFB encoding 50)
+                            let meta = try await readExact(8)
+                            let nalLen = Int(readUInt32(meta, at: 0))
+                            let flags = readUInt32(meta, at: 4)
+                            let nal = try await readExact(nalLen)
+                            continuation?.yield(.h264Frame(x: rx, y: ry, width: rw, height: rh, nalData: nal, resetAll: (flags & 2) != 0))
+                            drewVisual = true
                         case 0: // Raw (32bpp RGBX)
                             let rawBytes = try await readExact(rw * rh * 4)
                             continuation?.yield(.rawRect(x: rx, y: ry, width: rw, height: rh, rgbaData: rawBytes))
+                            drewVisual = true
                         case 7: // Tight
                             let ctrl = try await readExact(1)[0]
                             let sub = ctrl & 0xf0
@@ -247,8 +307,11 @@ public actor LoftDesktopClient {
                                 let jpegLen = try await readTightCompactLength()
                                 let jpeg = try await readExact(jpegLen)
                                 continuation?.yield(.jpegRect(x: rx, y: ry, width: rw, height: rh, jpegData: jpeg))
+                                drewVisual = true
                             } else if sub == 0x80 { // Tight Fill (3 bytes RGB)
-                                _ = try await readExact(3)
+                                let rgb = try await readExact(3)
+                                continuation?.yield(.fillRect(x: rx, y: ry, width: rw, height: rh, r: rgb[0], g: rgb[1], b: rgb[2]))
+                                drewVisual = true
                             } else {
                                 // Basic Tight: read compact length and skip safely
                                 let len = try await readTightCompactLength()
@@ -258,7 +321,12 @@ public actor LoftDesktopClient {
                             throw LoftWSError.serverRejected("不支持的桌面编码 \(enc)")
                         }
                     }
-                    try await sendFramebufferUpdateRequest(incremental: true, on: task)
+                    if drewVisual {
+                        continuation?.yield(.frameComplete)
+                    }
+                    if !continuousEnabled {
+                        try await sendFramebufferUpdateRequest(incremental: true, on: task)
+                    }
 
                 case 1: // SetColourMapEntries
                     let head = try await readExact(5)
@@ -271,10 +339,37 @@ public actor LoftDesktopClient {
                 case 3: // ServerCutText
                     let head = try await readExact(7)
                     let len = Int(readUInt32(head, at: 3))
-                    _ = try await readExact(min(len, 1_048_576))
+                    let raw = try await readExact(min(len, 1_048_576))
+                    if let text = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1), !text.isEmpty {
+                        continuation?.yield(.clipboard(text))
+                    }
+
+                case 150: // EndOfContinuousUpdates (server announces ContinuousUpdates support)
+                    continuousEnabled = true
+                    try await sendEnableContinuousUpdates(enable: true, on: task)
+
+                case 248: // Fence
+                    let head = try await readExact(8) // 3 pad + 4 flags + 1 len
+                    let flags = readUInt32(head, at: 3)
+                    let len = Int(head[7])
+                    let payload = try await readExact(len)
+                    // Echo Fence reply if Request bit (bit 31) is set
+                    if (flags & 0x8000_0000) != 0 {
+                        var reply = Data(capacity: 9 + payload.count)
+                        reply.append(248)
+                        reply.append(contentsOf: [0, 0, 0])
+                        let replyFlags = flags & ~0x8000_0000
+                        reply.append(UInt8((replyFlags >> 24) & 0xff))
+                        reply.append(UInt8((replyFlags >> 16) & 0xff))
+                        reply.append(UInt8((replyFlags >> 8) & 0xff))
+                        reply.append(UInt8(replyFlags & 0xff))
+                        reply.append(UInt8(payload.count))
+                        reply.append(payload)
+                        try await sendBinary(reply, on: task)
+                    }
 
                 default:
-                    break
+                    throw LoftWSError.serverRejected("未知 RFB 消息类型 \(msgType)")
                 }
             }
         } catch {
@@ -286,7 +381,21 @@ public actor LoftDesktopClient {
         var pkt = Data(capacity: 10)
         pkt.append(3) // FramebufferUpdateRequest
         pkt.append(incremental ? 1 : 0)
-        pkt.append(contentsOf: [0, 0, 0, 0]) // x=0, y=0
+        pkt.append(contentsOf: [0, 0, 0, 0])
+        let w = UInt16(clamping: fbWidth)
+        let h = UInt16(clamping: fbHeight)
+        pkt.append(UInt8((w >> 8) & 0xff))
+        pkt.append(UInt8(w & 0xff))
+        pkt.append(UInt8((h >> 8) & 0xff))
+        pkt.append(UInt8(h & 0xff))
+        try await sendBinary(pkt, on: task)
+    }
+
+    private func sendEnableContinuousUpdates(enable: Bool, on task: URLSessionWebSocketTask) async throws {
+        var pkt = Data(capacity: 10)
+        pkt.append(150) // EnableContinuousUpdates
+        pkt.append(enable ? 1 : 0)
+        pkt.append(contentsOf: [0, 0, 0, 0])
         let w = UInt16(clamping: fbWidth)
         let h = UInt16(clamping: fbHeight)
         pkt.append(UInt8((w >> 8) & 0xff))
@@ -344,6 +453,8 @@ public actor LoftDesktopClient {
     private func tearDownSocketOnly() {
         receiveTask?.cancel()
         receiveTask = nil
+        rfbTask?.cancel()
+        rfbTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
         let pending = waiters

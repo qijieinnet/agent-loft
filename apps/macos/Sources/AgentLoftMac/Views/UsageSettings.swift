@@ -127,7 +127,7 @@ struct UsageSettings: View {
         defer { if !Task.isCancelled { busy = false } }
         do {
             if page == "quota" {
-                await fleet.refreshQuota(for: server)
+                await fleet.refreshQuota(for: server, force: retry > 0)
                 if !Task.isCancelled { error = fleet.quotaErrors[server] }
                 return
             }
